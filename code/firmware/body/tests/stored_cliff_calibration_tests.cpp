@@ -42,8 +42,8 @@ CliffConfig measured_config() {
   CliffConfig config{};
   config.calibrated = true;
   for (std::size_t lane = 0; lane < kFloorSensorCount; ++lane) {
-    config.floor[lane].min_mm = 30U + lane;
-    config.floor[lane].max_mm = 60U + lane;
+    config.floor[lane].min_mm = static_cast<std::uint16_t>(30U + lane);
+    config.floor[lane].max_mm = static_cast<std::uint16_t>(60U + lane);
   }
   config.front_obstacle_mm = 100U;
   config.front_max_mm = 800U;
@@ -98,8 +98,8 @@ void corrupt_thresholds_with_valid_checksum() {
   }
   for (std::size_t lane = 0; lane < kFloorSensorCount; ++lane) {
     auto bytes = encode_stored_calibration(measured_config());
-    write_calibration_le(bytes, 10 + 4 * lane, 2, 60U + lane);
-    write_calibration_le(bytes, 12 + 4 * lane, 2, 30U + lane);
+    write_calibration_le(bytes, 10 + 4 * lane, 2, static_cast<std::uint32_t>(60U + lane));
+    write_calibration_le(bytes, 12 + 4 * lane, 2, static_cast<std::uint32_t>(30U + lane));
     write_calibration_le(bytes, 36, 4, stored_calibration_checksum(bytes));
     check_hold(bytes);
   }
@@ -175,6 +175,74 @@ void bound_record_refuses_other_wroom_and_corruption() {
   CHECK(!guard.evaluate(11U));
   CHECK(guard.try_rearm(11U));
 }
+
+void bound_record_checks_both_checksums_and_semantic_bounds() {
+  constexpr CliffCalibrationOwner owner{0x24, 1, 2, 3, 4, 5};
+  const auto config = measured_config();
+  const auto good = encode_bound_calibration(config, owner);
+  // Independent fixed FNV-1a vectors pin the on-flash format, not just round trips.
+  CHECK(read_calibration_le(good, 36, 4) == 0xfa674611U);
+  CHECK(read_calibration_le(good, kCliffOwnerChecksumOffset, 4) == 0xd84ede0bU);
+  const auto rejects_without_overwriting = [&](const BoundStoredCliffCalibration& bytes) {
+    auto decoded = config;
+    CHECK(!decode_bound_calibration(bytes, owner, decoded));
+    CHECK(encode_bound_calibration(decoded, owner) == good);
+  };
+  auto corrupt = good;
+  corrupt[36] ^= 1U;
+  write_calibration_le(corrupt, kCliffOwnerChecksumOffset, 4,
+                       bound_calibration_checksum(corrupt));
+  rejects_without_overwriting(corrupt);
+  for (const auto freshness : {0U, 29U, 201U, 0xffffffffU}) {
+    auto invalid = config;
+    invalid.freshness_ms = freshness;
+    rejects_without_overwriting(encode_bound_calibration(invalid, owner));
+  }
+  for (std::size_t lane = 0; lane < kFloorSensorCount; ++lane) {
+    auto invalid = config;
+    invalid.floor[lane].min_mm = 1301U;
+    rejects_without_overwriting(encode_bound_calibration(invalid, owner));
+    invalid = config;
+    invalid.floor[lane].max_mm = 29U;
+    rejects_without_overwriting(encode_bound_calibration(invalid, owner));
+  }
+  auto invalid = config;
+  invalid.front_obstacle_mm = invalid.front_max_mm;
+  rejects_without_overwriting(encode_bound_calibration(invalid, owner));
+  invalid = config;
+  invalid.calibrated = false;
+  rejects_without_overwriting(encode_bound_calibration(invalid, owner));
+}
+
+void restored_freshness_expires_across_uint32_rollover() {
+  constexpr CliffCalibrationOwner owner{0x24, 1, 2, 3, 4, 5};
+  constexpr std::uint32_t start = 0xfffffff0U;
+  for (const auto freshness : {30U, 80U, 200U}) {
+    auto config = measured_config();
+    config.freshness_ms = freshness;
+    CliffConfig decoded{};
+    CHECK(decode_bound_calibration(encode_bound_calibration(config, owner), owner, decoded));
+    CliffGuard guard;
+    CHECK(guard.configure(decoded));
+    CHECK(!guard.try_rearm(start));
+    for (std::uint8_t lane = 0; lane < kCliffSensorCount; ++lane)
+      guard.sample(lane, lane == 4 ? 300 : 45, true, start);
+    CHECK(!guard.evaluate(start));
+    CHECK(guard.try_rearm(start));
+    CHECK(guard.evaluate(start + freshness - 1U));
+    CHECK(!guard.evaluate(start + freshness));
+    CHECK(guard.fault() == CliffFault::StaleSample);
+    CHECK(!guard.try_rearm(start + freshness));
+    // Observed expiry must survive even when modulo age looks fresh again.
+    CHECK(!guard.try_rearm(start));
+    const auto next = start + freshness + 1U;
+    for (std::uint8_t lane = 0; lane < kCliffSensorCount; ++lane)
+      guard.sample(lane, lane == 4 ? 300 : 45, true, next);
+    CHECK(!guard.evaluate(next));
+    CHECK(guard.try_rearm(next));
+    CHECK(guard.evaluate(next));
+  }
+}
 }  // namespace
 
 int main() {
@@ -184,6 +252,8 @@ int main() {
     corrupt_thresholds_with_valid_checksum();
     valid_legacy_record_still_requires_rearm();
     bound_record_refuses_other_wroom_and_corruption();
+    bound_record_checks_both_checksums_and_semantic_bounds();
+    restored_freshness_expires_across_uint32_rollover();
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';
     return EXIT_FAILURE;
