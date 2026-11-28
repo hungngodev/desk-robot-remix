@@ -356,6 +356,44 @@ static void paired_driver_extremes_are_independent() {
   }
 }
 
+static void dc_duty_ramp_slew_and_immediate_zero() {
+  for (int sign : {-1, 1}) {
+    desk_robot::DcDutyRamp ramp;
+    const int extreme = sign < 0 ? std::numeric_limits<int>::min()
+                                 : std::numeric_limits<int>::max();
+    std::uint32_t now = std::numeric_limits<std::uint32_t>::max() - 4999U;
+    CHECK(ramp.update(now, extreme, true) == 0);
+    now += 12500U;  // genuine rollover, exactly one percentage point
+    CHECK(ramp.update(now, extreme, true) == sign);
+    CHECK(ramp.update(now, extreme, true) == sign);  // no elapsed time
+    now += 1000000U;  // only 20 ms of slew credit, no catch-up burst
+    CHECK(ramp.update(now, extreme, true) == 2 * sign);
+    for (int i = 0; i < 24; ++i) {
+      now += 20000U;
+      ramp.update(now, extreme, true);
+    }
+    CHECK(ramp.update(now, extreme, true) == 40 * sign);
+    now += 12500U;
+    CHECK(ramp.update(now, 10 * sign, true) == 39 * sign);
+    CHECK(ramp.update(now, 0, true) == 0);  // STOP even if still armed
+    now += 1000000U;
+    CHECK(ramp.update(now, extreme, true) == 0);  // no stale duty/time debt
+    now += 12500U;
+    CHECK(ramp.update(now, extreme, true) == sign);
+    CHECK(ramp.update(now, extreme, false) == 0);  // fault, same timestamp
+    CHECK(ramp.update(now, extreme, false) == 0);
+    now += 1000000U;
+    CHECK(ramp.update(now, extreme, true) == 0);
+    now += 12500U;
+    CHECK(ramp.update(now, extreme, true) == sign);
+    CHECK(ramp.update(now, -40 * sign, true) == 0);  // reversal coasts first
+    now += 12500U;
+    CHECK(ramp.update(now, -40 * sign, true) == -sign);
+    ramp.reset();
+    CHECK(ramp.update(now, extreme, true) == 0);
+  }
+}
+
 // Raw asymmetry must be rejected before saturation can disguise it.
 static void guarded_extreme_drive_requests_do_not_bypass_direction_gate() {
   using desk_robot::BodyProfile;
@@ -4735,6 +4773,7 @@ int main() {
     receiver_recovery_authority_is_not_shared();
     std::cout << "PASS head receiver cannot borrow USB recovery authority\n";
     paired_driver_extremes_are_independent();
+    dc_duty_ramp_slew_and_immediate_zero();
     guarded_extreme_drive_requests_do_not_bypass_direction_gate();
     guarded_directional_drive_rejects_unqualified_sweep();
     std::cout << "PASS guarded reverse and turns need calibrated swept space\n";
