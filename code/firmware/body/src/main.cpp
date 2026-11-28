@@ -10,6 +10,11 @@
 #ifndef DESK_ROBOT_FULL_SENSORS
 #define DESK_ROBOT_FULL_SENSORS DESK_ROBOT_STEPPER
 #endif
+// Reject malformed profile selectors rather than treating any nonzero value as enabled.
+#if (DESK_ROBOT_STEPPER != 0 && DESK_ROBOT_STEPPER != 1) || \
+    (DESK_ROBOT_FULL_SENSORS != 0 && DESK_ROBOT_FULL_SENSORS != 1)
+#error Drivetrain profile flags must be 0 or 1
+#endif
 // Raw optical paw acquisition is a separate boot-time opt-in, not a
 // consequence of compiling the safety sensors or qualifying Mac interactions.
 #ifndef DESK_ROBOT_ENABLE_PAW_RAW

@@ -300,6 +300,11 @@ def test_drivetrain_compile_guard_matrix():
         (legacy, None),
         (stepper, None),
         (guarded, None),
+        ({**stepper, "STEPPER": 2}, "Drivetrain profile flags must be 0 or 1"),
+        ({**stepper, "STEPPER": -1}, "Drivetrain profile flags must be 0 or 1"),
+        ({**stepper, "FULL_SENSORS": 2}, "Drivetrain profile flags must be 0 or 1"),
+        ({**guarded, "FULL_SENSORS": -1}, "Drivetrain profile flags must be 0 or 1"),
+        ({**stepper, "FULL_SENSORS": 0}, "Stepper backend requires the full sensor guard"),
         ({**guarded, "DC_HARDWARE_CUTOFF_QUALIFIED": 1}, None),
         (
             {**dc, "ENABLE_DC_WATCHDOG": 1, "DC_HARDWARE_CUTOFF_QUALIFIED": 1},
@@ -316,18 +321,19 @@ def test_drivetrain_compile_guard_matrix():
     )
     for flags, error in cases:
         definitions = [f"-DDESK_ROBOT_{key}={value}" for key, value in flags.items()]
-        result = subprocess.run(
-            [compiler, "-std=c++17", "-x", "c++", "-fsyntax-only", *definitions, "-"],
-            input=prelude,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=10,
-        )
-        if error is None:
-            assert result.returncode == 0, (flags, result.stderr)
-        else:
-            assert result.returncode != 0 and error in result.stderr, (flags, result.stderr)
+        for standard in ("c++11", "c++17"):
+            result = subprocess.run(
+                [compiler, f"-std={standard}", "-x", "c++", "-fsyntax-only", *definitions, "-"],
+                input=prelude,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            if error is None:
+                assert result.returncode == 0, (flags, result.stderr)
+            else:
+                assert result.returncode != 0 and error in result.stderr, (flags, result.stderr)
 
 
 @pytest.mark.parametrize(("stepper", "full", "qualified"), [
