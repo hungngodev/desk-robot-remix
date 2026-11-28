@@ -5,6 +5,9 @@
 #endif
 
 namespace body_pins {
+// Reject accidental truthy values before selecting a physical motor harness.
+static_assert((DESK_ROBOT_STEPPER) == 0 || (DESK_ROBOT_STEPPER) == 1,
+              "DESK_ROBOT_STEPPER must be 0 or 1");
 // ESP32-WROOM-32: no flash, UART0 or strapping pins allocated; input-only
 // pins are reserved for inputs with appropriate external bias.
 constexpr int kUartRx = 16;
