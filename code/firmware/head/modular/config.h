@@ -61,15 +61,17 @@ constexpr bool valid_pin(int pin) {
     return pin >= 0 && pin <= 48 && pin != 3 && pin != 19 && pin != 20 &&
            !(pin >= 22 && pin <= 37) && pin != 43 && pin != 44 && pin != 48;
 }
-constexpr bool unique_before(const int* pins, int pin, std::size_t count) {
-    return count == 0 ||
-           (pins[count - 1] != pin && unique_before(pins, pin, count - 1));
+template <std::size_t N>
+constexpr bool unique_before(const int (&pins)[N], int pin, std::size_t count) {
+    return count <= N && (count == 0 ||
+           (pins[count - 1] != pin && unique_before(pins, pin, count - 1)));
 }
-constexpr bool valid_pins(const int* pins, std::size_t count) {
-    return count == 0 ||
+template <std::size_t N>
+constexpr bool valid_pins(const int (&pins)[N], std::size_t count) {
+    return count <= N && (count == 0 ||
            (valid_pin(pins[count - 1]) &&
             unique_before(pins, pins[count - 1], count - 1) &&
-            valid_pins(pins, count - 1));
+            valid_pins(pins, count - 1)));
 }
 constexpr int pins[] = {
     AUDIO_I2S_MIC_GPIO_WS,
