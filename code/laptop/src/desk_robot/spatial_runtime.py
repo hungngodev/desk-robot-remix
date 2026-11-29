@@ -383,6 +383,9 @@ class SpatialRuntime:
         if state.grid is None or state.envelope is None:
             return RouteResult("rejected", "unanchored_or_stale_map"), None, None
         current_us = self.now_us() if now_us is None else now_us
+        if (type(current_us) is not int or current_us < 0
+                or type(horizon_us) is not int or horizon_us <= 0):
+            return RouteResult("rejected", "invalid_budget"), None, None
         grid = state.grid
         envelope = state.envelope
         epoch = state.epoch
