@@ -26,7 +26,7 @@ class GestureDecoder {
                          std::uint8_t& direction) {
     direction = 0;
     if ((state & 0x02U) ||
-        (collecting_ && now_ms - started_ms_ > 700U)) invalidate();
+        session_expired(now_ms)) invalidate();
     if (discarding_) {
       if (state & 0x03U) return PollAction::Clear;
       discarding_ = false;
@@ -44,6 +44,11 @@ class GestureDecoder {
   }
   void begin_batch(std::uint32_t now_ms) {
     if (discarding_) return;
+    // A delayed FIFO batch must not bypass the status-poll deadline.
+    if (session_expired(now_ms)) {
+      invalidate();
+      return;
+    }
     if (!collecting_) {
       reset();
       started_ms_ = now_ms;
@@ -107,6 +112,10 @@ class GestureDecoder {
   }
 
  private:
+  bool session_expired(std::uint32_t now_ms) const {
+    return collecting_ &&
+           static_cast<std::uint32_t>(now_ms - started_ms_) > 700U;
+  }
   struct Quadrants {
     std::uint8_t up = 0, down = 0, left = 0, right = 0;
     Quadrants() = default;

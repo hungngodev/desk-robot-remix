@@ -316,6 +316,32 @@ static void check_gesture_session_recovery() {
   }
 }
 
+static void check_gesture_late_batch() {
+  using desk_robot::GestureDecoder;
+  using Action = GestureDecoder::PollAction;
+  for (const std::uint32_t start : {0U, 100U, 0xffffff80U}) {
+    for (const std::uint32_t elapsed : {700U, 701U, 0xffffffffU}) {
+      GestureDecoder g;
+      std::uint8_t direction = 99;
+      CHECK(g.poll_status(1, start, direction) == Action::Read && direction == 0);
+      g.push(180, 30, 85, 85);
+      g.push(90, 90, 85, 85);
+      g.begin_batch(start + elapsed);
+      g.push(30, 180, 85, 85);
+      CHECK(g.finish() == (elapsed == 700U ? 1 : 0));
+      if (elapsed != 700U) {
+        CHECK(g.poll_status(1, start + elapsed, direction) == Action::Clear && direction == 0);
+        CHECK(g.poll_status(0, start + elapsed + 1U, direction) == Action::None && direction == 0);
+        CHECK(g.poll_status(1, start + elapsed + 2U, direction) == Action::Read);
+        g.push(180, 30, 85, 85);
+        g.push(90, 90, 85, 85);
+        g.push(30, 180, 85, 85);
+        CHECK(g.poll_status(0, start + elapsed + 3U, direction) == Action::None && direction == 1);
+      }
+    }
+  }
+}
+
 static void check_gesture_stalled_fifo() {
   using desk_robot::GestureDecoder;
   using Action = GestureDecoder::PollAction;
@@ -533,6 +559,7 @@ int main() {
     check_gesture_session_recovery();
     check_gesture_chunked_diagonals();
     check_gesture_stalled_fifo();
+    check_gesture_late_batch();
     check_gesture_optical_faults();
     const std::uint8_t known[2] = {0xBE, 0xEF};
     CHECK(desk_robot::sensirion_crc(known, 2) == 0x92);
