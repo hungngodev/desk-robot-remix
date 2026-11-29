@@ -174,6 +174,7 @@ class DualIrEvidence {
       invalidate();
       return false;
     }
+    retire_expired(now_ms + receipt_window_ms);
     s.code = code;
     s.at_ms = now_ms;
     s.receipt_window_ms = receipt_window_ms;
@@ -195,13 +196,7 @@ class DualIrEvidence {
     // Retire expired sightings even during empty polls, before the 32-bit
     // clock can wrap all the way back to their original timestamps. Preserve
     // acquisition watermarks and diagnostic sequences for replay rejection.
-    const std::uint32_t observed_at_ms = now_ms + receipt_window_ms;
-    for (auto& side : next.sides_) {
-      if (side.valid && observed_at_ms - side.at_ms > 200U) {
-        side.code = 0;
-        side.valid = false;
-      }
-    }
+    next.retire_expired(now_ms + receipt_window_ms);
     for (unsigned side = 0; side != 2; ++side) {
       if (valid[side] && !next.accept(side, codes[side], now_ms, receipt_window_ms)) {
         invalidate();
@@ -238,6 +233,16 @@ class DualIrEvidence {
     return out;
   }
  private:
+  // Both acquisition paths retire stale evidence without erasing replay
+  // watermarks. Unsigned subtraction handles a normal clock rollover.
+  void retire_expired(std::uint32_t observed_at_ms) {
+    for (auto& side : sides_) {
+      if (side.valid && observed_at_ms - side.at_ms > 200U) {
+        side.code = 0;
+        side.valid = false;
+      }
+    }
+  }
   IrSideEvidence sides_[2]{};
 };
 } // namespace desk_robot

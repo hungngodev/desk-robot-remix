@@ -191,8 +191,34 @@ static void check_expiry_survives_full_clock_wrap() {
   CHECK(evidence.assess(130U).same_code);
 }
 
+static void check_direct_accept_expiry_survives_clock_wrap() {
+  constexpr std::uint32_t code = 0xcb34ed12U;
+  desk_robot::DualIrEvidence evidence;
+  CHECK(evidence.accept(0, code, 100U));
+  CHECK(evidence.accept(1, code, 290U, 10U));
+  CHECK(evidence.assess(300U).left_fresh);
+  CHECK(evidence.accept(1, code, 291U, 10U));
+  CHECK(!evidence.assess(301U).left_fresh);
+  // Continue receiving only on the right, through individually ordered
+  // timestamps. The expired left frame must never resurrect after wrap.
+  CHECK(evidence.accept(1, code, 0x70000000U));
+  CHECK(evidence.accept(1, code, 0xe0000000U));
+  CHECK(evidence.accept(1, code, 101U));
+  const auto expired = evidence.assess(101U);
+  CHECK(!expired.left_fresh && expired.right_fresh && !expired.same_code);
+  CHECK(expired.left_code == 0U && expired.right_code == code && expired.code == 0U);
+  CHECK(expired.left_seq == 1U && expired.right_seq == 5U);
+  CHECK(!expired.motor_authorized && !expired.charging_authorized);
+  // Retiring evidence does not erase the acquisition watermark.
+  CHECK(!evidence.accept(0, code, 100U));
+  CHECK(evidence.accept(0, code, 102U));
+  CHECK(evidence.accept(1, code, 103U));
+  CHECK(evidence.assess(103U).same_code);
+}
+
 int main() {
   try {
+    check_direct_accept_expiry_survives_clock_wrap();
     check_expiry_survives_full_clock_wrap();
     check_corrupt_complements_and_empty_batch();
     check_atomic_receiver_batch();
