@@ -326,9 +326,15 @@ class _InsufficientSceneDetail(ValueError):
 _PIL_IMAGE_OPEN = Image.open
 
 
+def _validate_camera_byte_limit(max_bytes: int) -> None:
+    if type(max_bytes) is not int or not 12 <= max_bytes <= 4_000_000:
+        raise ValueError("Bounded JPEG scene evidence required")
+
+
 @contextmanager
 def _open_camera_jpeg(frame: bytes, *, max_bytes: int) -> Iterator[Image.Image]:
     """Own one bounded camera JPEG decoder for the caller's entire inspection."""
+    _validate_camera_byte_limit(max_bytes)
     if (not isinstance(frame, bytes) or not 12 <= len(frame) <= max_bytes
             or not frame.startswith(b"\xff\xd8")
             or not frame.endswith(b"\xff\xd9")):
@@ -381,6 +387,7 @@ async def validated_camera_sizes(
     """Decode bounded immutable JPEGs before inference, away from the voice loop."""
     if type(frames) is not tuple or not 1 <= len(frames) <= 2:
         raise ValueError("Expected one or two camera JPEGs")
+    _validate_camera_byte_limit(max_bytes)
     if not _camera_validation_slot.acquire(blocking=False):
         raise RuntimeError("Camera JPEG validation busy")
 
