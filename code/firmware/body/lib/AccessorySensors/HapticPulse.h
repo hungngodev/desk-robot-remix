@@ -35,7 +35,8 @@ class HapticPulse {
   }
   void completed(Action action, bool acknowledged_low_or_high,
                  std::uint32_t now_ms) {
-    if (action == Action::None) return;
+    // Only a recognized GPIO write can discharge an outstanding LOW.
+    if (action != Action::TurnOn && action != Action::TurnOff) return;
     if (!acknowledged_low_or_high) {
       // Output state is unknown on a failed Wire transaction. A hardware
       // monostable must limit the external coin motor independently.

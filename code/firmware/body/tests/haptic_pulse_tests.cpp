@@ -168,7 +168,31 @@ static void check_request_storm(std::uint32_t start) {
   CHECK(!h.ready() && !h.request(start + 65001U));
 }
 
+// Unnamed enum values cannot acknowledge a GPIO write or erase an owed LOW.
+static void check_unknown_completion(std::uint32_t start) {
+  using Action = HapticPulse::Action;
+  for (unsigned raw = 3; raw <= 255; ++raw) {
+    const auto unknown = static_cast<Action>(raw);
+    for (bool ack : {false, true}) {
+      HapticPulse h;
+      h.configure(true);
+      CHECK(h.request(start));
+      CHECK(h.next(start, true) == Action::TurnOn);
+      h.completed(Action::TurnOn, true, start);
+      h.completed(unknown, ack, start + 1U);
+      CHECK(h.ready() && h.active());
+      CHECK(!h.request(start + 1500U));
+      CHECK(h.next(start + 251U, false) == Action::TurnOff);
+      h.completed(Action::TurnOff, true, start + 251U);
+      CHECK(!h.ready() && !h.active());
+      CHECK(!h.request(start + 1500U));
+    }
+  }
+}
+
 int main() try {
+ check_unknown_completion(100U);
+ check_unknown_completion(0xfffffffeU);
  check_request_storm(100U);
  check_request_storm(0xfffffff0U);
  check_safety_suppression(100U);
