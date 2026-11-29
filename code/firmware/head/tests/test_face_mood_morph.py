@@ -11,7 +11,8 @@ import pytest
 HEAD = Path(__file__).resolve().parents[1]
 
 
-def test_face_mood_morph_native(tmp_path):
+@pytest.mark.parametrize("standard", ["c++11", "c++17"])
+def test_face_mood_morph_native(tmp_path, standard):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
         pytest.skip("Native C++ compiler unavailable")
@@ -71,6 +72,8 @@ static void CheckGesturePriority(uint32_t start) {
     assert(face.Step(start + 609, "happy", true, false) == 0);
     assert(face.Step(start + 610, "happy", true, true) == 8);
     assert(face.Step(start + 611, "happy", true, false) == 0);
+    assert(face.Step(start + 612, nullptr, true, true) == 0);
+    assert(face.Step(start + 613, "sad", true, true) == 6);
 }
 
 // Compose the real status classifier and morph gate, as FaceTask does.
@@ -165,7 +168,7 @@ int main() {
     env = dict(os.environ, UBSAN_OPTIONS="halt_on_error=1", ASAN_OPTIONS="halt_on_error=1")
     subprocess.run(
         [
-            compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+            compiler, f"-std={standard}", "-Wall", "-Wextra", "-Werror",
             "-fsanitize=address,undefined", *pie, "-I", str(HEAD / "overlay"),
             str(source), "-o", str(binary),
         ],

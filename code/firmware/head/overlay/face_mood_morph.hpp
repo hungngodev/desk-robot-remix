@@ -1,7 +1,7 @@
 #pragma once
 
 #include <cstdint>
-#include <string_view>
+#include <cstring>
 
 namespace desk_robot {
 // A short cosmetic aperture bridge between the existing discrete OLED glyphs.
@@ -10,7 +10,7 @@ class FaceMoodMorph {
 public:
     static constexpr uint32_t kDurationMs = 300;
 
-    uint8_t Step(uint32_t now, std::string_view mood, bool allowed,
+    uint8_t Step(uint32_t now, const char* mood, bool allowed,
                  bool gesture_visible = false) noexcept {
         const uint8_t next = Aperture(mood);
         if (!allowed || next == 0) {
@@ -40,14 +40,15 @@ public:
     }
 
 private:
-    static uint8_t Aperture(std::string_view mood) noexcept {
-        if (mood == "happy") return 8;
-        if (mood == "surprised") return 14;
-        if (mood == "sleepy") return 2;
-        if (mood == "neutral") return 10;
-        if (mood == "thinking") return 9;
-        if (mood == "sad") return 6;
-        if (mood == "angry") return 5;
+    static uint8_t Aperture(const char* mood) noexcept {
+        if (!mood) return 0;
+        if (std::strcmp(mood, "happy") == 0) return 8;
+        if (std::strcmp(mood, "surprised") == 0) return 14;
+        if (std::strcmp(mood, "sleepy") == 0) return 2;
+        if (std::strcmp(mood, "neutral") == 0) return 10;
+        if (std::strcmp(mood, "thinking") == 0) return 9;
+        if (std::strcmp(mood, "sad") == 0) return 6;
+        if (std::strcmp(mood, "angry") == 0) return 5;
         return 0;
     }
 
