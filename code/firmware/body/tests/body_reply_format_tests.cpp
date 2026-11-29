@@ -93,6 +93,33 @@ void malformed_frames() {
   CHECK(std::strcmp(reply, "OK halt") == 0);
 }
 
+// Exact-sized objects let ASan detect reads or writes past the actual buffer,
+// not merely changes to canaries inside a larger allocation.
+void exact_object_bounds() {
+  char one[1] = {'X'};
+  CHECK(!desk_robot::format_reply(one, sizeof(one), "X"));
+  CHECK(one[0] == '\0');
+
+  // Precision bounds the read even though the source has no terminator.
+  const char raw[] = {'s', 't', 'o', 'p'};
+  char exact[sizeof("OK stop")];
+  CHECK(desk_robot::format_reply(exact, sizeof(exact), "OK %.*s", 4, raw));
+  CHECK(std::strcmp(exact, "OK stop") == 0);
+  char short_reply[sizeof("OK stop") - 1];
+  CHECK(!desk_robot::format_reply(short_reply, sizeof(short_reply), "OK %.*s", 4, raw));
+  CHECK(short_reply[0] == '\0');
+
+  // Reject delimiters at either end as well as inside a complete frame.
+  const int delimiters[] = {0, '\r', '\n'};
+  char invalid[sizeof("OK stop!")];
+  for (int delimiter : delimiters) {
+    CHECK(!desk_robot::format_reply(invalid, sizeof(invalid), "%cOK stop", delimiter));
+    CHECK(invalid[0] == '\0');
+    CHECK(!desk_robot::format_reply(invalid, sizeof(invalid), "OK stop%c", delimiter));
+    CHECK(invalid[0] == '\0');
+  }
+}
+
 void full_buffer_boundary() {
   char payload[1800];
   std::memset(payload, 'x', sizeof(payload));
@@ -112,4 +139,5 @@ int main() {
   full_buffer_boundary();
   invalid_arguments();
   malformed_frames();
+  exact_object_bounds();
 }
