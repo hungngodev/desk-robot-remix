@@ -106,3 +106,39 @@ def test_integration_unavailable_visual_result_is_not_correlated_as_an_observati
     assert "Visual observation_unavailable; no current sighting" in prompt
     assert "no clearance inference" not in prompt
     assert "Earlier local VLM guess" not in prompt
+
+
+@pytest.mark.parametrize("bad", [None, [], 42, "visual receipt"])
+def test_malformed_visual_container_is_ignored(bad):
+    assert visual_range_caveat(bad, [edge()]) == ""
+
+
+@pytest.mark.parametrize("bad", [None, 42, "sensor receipt", b"sensor receipt", {}])
+def test_malformed_timeline_container_is_ignored(bad):
+    assert visual_range_caveat(visual(), bad) == ""
+
+
+class _InvalidLabel:
+    def __eq__(self, other):
+        raise AssertionError("untrusted label compared")
+
+    def __ne__(self, other):
+        raise AssertionError("untrusted label compared")
+
+
+@pytest.mark.parametrize("field", ["channel", "kind", "source", "content"])
+def test_visual_labels_must_be_plain_strings(field):
+    assert visual_range_caveat(visual(**{field: _InvalidLabel()}), [edge()]) == ""
+
+
+@pytest.mark.parametrize("field", ["channel", "kind", "source", "fault_detail"])
+def test_invalid_range_label_does_not_hide_valid_edge(field):
+    assert visual_range_caveat(visual(), [edge(**{field: _InvalidLabel()}), edge()]) == (
+        "WROOM front obstacle edge near VLM receipt; no clearance inference. "
+    )
+
+
+@pytest.mark.parametrize("age", [float("nan"), float("inf"), -float("inf"), 2000.0, 2**32])
+def test_noninteger_or_overflow_receipt_age(age):
+    assert visual_range_caveat(visual(age_ms=age), [edge()]) == ""
+    assert visual_range_caveat(visual(), [edge(age_ms=age)]) == ""

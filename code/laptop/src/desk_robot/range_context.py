@@ -14,16 +14,24 @@ def _fresh_age(item: dict) -> int | None:
     return None
 
 
+def _label(item: dict, key: str) -> str | None:
+    value = item.get(key)
+    return value if type(value) is str else None
+
+
 def visual_range_caveat(visual: dict, timeline: Sequence[dict]) -> str:
     """Compare Mac receipt ages, not exposure times or sensor sample clocks.
 
     A range edge does not identify a visual object, and a camera guess cannot
     establish physical clearance. Preserve the WROOM fault independently.
     """
-    content = visual.get("content")
-    if (visual.get("channel") != "tool" or visual.get("kind") != "visual_look"
-            or visual.get("source") != "local_vlm_interpretation"
-            or not isinstance(content, str) or not content.strip()
+    if (type(visual) is not dict or not isinstance(timeline, Sequence)
+            or isinstance(timeline, (str, bytes, bytearray))):
+        return ""
+    content = _label(visual, "content")
+    if (_label(visual, "channel") != "tool" or _label(visual, "kind") != "visual_look"
+            or _label(visual, "source") != "local_vlm_interpretation"
+            or content is None or not content.strip()
             or content == "observation_unavailable"):
         return ""
     visual_age = _fresh_age(visual)
@@ -31,15 +39,15 @@ def visual_range_caveat(visual: dict, timeline: Sequence[dict]) -> str:
         return ""
     side_near = False
     for item in timeline:
-        if (not isinstance(item, dict) or item.get("channel") != "sensor"
-                or item.get("source") != "wroom_event"):
+        if (type(item) is not dict or _label(item, "channel") != "sensor"
+                or _label(item, "source") != "wroom_event"):
             continue
         age = _fresh_age(item)
         if age is None or abs(age - visual_age) > _MAX_RECEIPT_GAP_MS:
             continue
-        kind = item.get("kind")
+        kind = _label(item, "kind")
         if (kind == "safety_fault"
-                and item.get("fault_detail") in ("front_obstacle", "front_obstacle_ch4")):
+                and _label(item, "fault_detail") in ("front_obstacle", "front_obstacle_ch4")):
             return "WROOM front obstacle edge near VLM receipt; no clearance inference. "
         if kind == "side_object":
             side_near = True
