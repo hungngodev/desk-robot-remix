@@ -182,7 +182,58 @@ void test_drain_integer_boundaries() {
   }
 }
 
+// Exercise the minimum ring capacity and a backend that overreports writes.
+void test_minimum_capacity_and_overreported_writes() {
+  struct OverreportingSerial : FakeSerial {
+    std::size_t write(const std::uint8_t* data, std::size_t count) {
+      CHECK(FakeSerial::write(data, count) == count);
+      return std::numeric_limits<std::size_t>::max();
+    }
+  };
+  desk_robot::ReplyTxQueue<4> queue;
+  OverreportingSerial serial;
+  CHECK(queue.pending() == 0 && queue.dropped() == 0);
+  CHECK(!queue.enqueue_line(nullptr));
+  CHECK(!queue.enqueue_priority_line(nullptr));
+  CHECK(queue.pending() == 0 && queue.dropped() == 0);
+  CHECK(!queue.enqueue_line("abc"));
+  CHECK(queue.enqueue_line("ab"));
+  CHECK(queue.pending() == 4 && queue.dropped() == 1);
+  serial.free = 32;
+  CHECK(queue.drain(serial, 1) == 1);
+  const std::string first(62, 'a'), second(62, 'b');
+  CHECK(queue.enqueue_priority_line(first.c_str()));
+  CHECK(queue.enqueue_priority_line(second.c_str()));
+  CHECK(!queue.enqueue_priority_line("OK stop"));
+  CHECK(queue.pending() == 131 && queue.dropped() == 2);
+  serial.free = 32;
+  CHECK(queue.drain(serial) == 3);
+  CHECK(queue.pending() == 128 && serial.sent == "ab\r\n");
+  for (std::size_t remaining = 128; remaining > 0; remaining -= 32) {
+    serial.free = 32;
+    CHECK(queue.drain(serial) == 32);
+    CHECK(queue.pending() == remaining - 32);
+  }
+  CHECK(serial.sent == "ab\r\n" + first + "\r\n" + second + "\r\n");
+  // Three-byte frames advance the four-byte ring through every offset.
+  for (std::size_t round = 0; round < 4; ++round) {
+    CHECK(queue.enqueue_line("x"));
+    while (queue.pending()) {
+      const auto before = queue.pending();
+      serial.free = 32;
+      const auto accepted = queue.drain(serial);
+      CHECK(accepted > 0 && accepted <= before);
+      CHECK(queue.pending() == before - accepted);
+    }
+  }
+  CHECK(serial.sent == "ab\r\n" + first + "\r\n" + second +
+                           "\r\nx\r\nx\r\nx\r\nx\r\n");
+  CHECK(queue.dropped() == 2);
+  CHECK(queue.drain(serial) == 0);
+}
+
 int main() {
+  test_minimum_capacity_and_overreported_writes();
   test_drain_integer_boundaries();
   test_urgent_under_sustained_ring_pressure();
   test_distinct_urgent_receipt_survives_duplicate_burst();
