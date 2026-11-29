@@ -287,7 +287,11 @@ class BodyControl {
   void require_fuel_monitor(bool required) { fuel_monitor_required_ = required; }
   bool fuel_monitor_fresh(std::uint32_t now_ms) const {
     const auto& f = state_.accessories.gauge;
+    // Age alone cannot promote a previously unaccepted cached acquisition.
     return !fuel_provenance_bad_ && f.fuel_present && f.fuel_valid &&
+           fuel_sample_seen_ && f.fuel_sample_seq == fuel_last_seq_ &&
+           f.fuel_at_ms == fuel_last_at_ms_ && f.cell_mv == fuel_last_cell_mv_ &&
+           f.soc_centi == fuel_last_soc_centi_ &&
            f.fuel_sample_seq != 0U && now_ms - f.fuel_at_ms < 500U;
   }
   bool grip_feedback_fresh(std::uint32_t now_ms) const {
@@ -295,6 +299,8 @@ class BodyControl {
     // Composite validity cannot substitute for an acquired jaw channel.
     const bool jaw_valid = (f.valid_mask & 2U) != 0U;
     return !jaw_provenance_bad_ && f.present && jaw_valid &&
+           jaw_sample_seen_ && f.jaw_sample_seq == jaw_last_seq_ &&
+           f.jaw_at_ms == jaw_last_at_ms_ && f.adc[1] == jaw_last_adc_ &&
            f.jaw_sample_seq != 0U && now_ms - f.jaw_at_ms < 500U &&
            f.adc[1] != -32768 && f.adc[1] != 32767;
   }

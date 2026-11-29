@@ -3540,6 +3540,52 @@ static void fuel_voltage_replay_cannot_rearm_or_restore_drive() {
   CHECK(wrapped.fuel_monitor_fresh(5U));
 }
 
+static void freshness_requires_accepted_acquisition_identity() {
+  // A future-dated stored frame must not acquire authority merely because
+  // the clock reaches its timestamp, including across millis rollover.
+  for (const std::uint32_t now : {100U, 0xffffffffU}) {
+    desk_robot::BodyControl body;
+    desk_robot::AccessoryReadings r{};
+    r.force.present = true;
+    r.force.valid_mask = 2U;
+    r.force.adc[1] = 1000;
+    r.gauge.fuel_present = r.gauge.fuel_valid = true;
+    r.gauge.cell_mv = 3900U;
+    r.gauge.soc_centi = 8000U;
+    r.force.jaw_sample_seq = r.gauge.fuel_sample_seq = 1U;
+    r.force.jaw_at_ms = r.gauge.fuel_at_ms = now + 1U;
+    body.set_accessories(r, now);
+    CHECK(!body.grip_feedback_fresh(now));
+    CHECK(!body.fuel_monitor_fresh(now));
+    CHECK(!body.grip_feedback_fresh(now + 1U));
+    CHECK(!body.fuel_monitor_fresh(now + 1U));
+
+    r.force.jaw_sample_seq = r.gauge.fuel_sample_seq = 2U;
+    r.force.jaw_at_ms = r.gauge.fuel_at_ms = now + 2U;
+    body.set_accessories(r, now + 2U);
+    CHECK(body.grip_feedback_fresh(now + 2U));
+    CHECK(body.fuel_monitor_fresh(now + 2U));
+    CHECK(body.grip_feedback_fresh(now + 501U));
+    CHECK(body.fuel_monitor_fresh(now + 501U));
+    CHECK(!body.grip_feedback_fresh(now + 502U));
+    CHECK(!body.fuel_monitor_fresh(now + 502U));
+
+    // Even after a trusted acquisition, a different rejected cache entry
+    // is not the accepted sequence, timestamp or measurement.
+    r.force.jaw_sample_seq = r.gauge.fuel_sample_seq = 3U;
+    r.force.jaw_at_ms = r.gauge.fuel_at_ms = now + 4U;
+    body.set_accessories(r, now + 3U);
+    CHECK(!body.grip_feedback_fresh(now + 4U));
+    CHECK(!body.fuel_monitor_fresh(now + 4U));
+
+    r.force.jaw_sample_seq = r.gauge.fuel_sample_seq = 4U;
+    r.force.jaw_at_ms = r.gauge.fuel_at_ms = now + 5U;
+    body.set_accessories(r, now + 5U);
+    CHECK(body.grip_feedback_fresh(now + 5U));
+    CHECK(body.fuel_monitor_fresh(now + 5U));
+  }
+}
+
 static void invalid_fuel_identity_cannot_rearm_from_cached_conversion() {
   desk_robot::CliffGuard guard;
   CHECK(guard.configure(config()));
@@ -4725,6 +4771,7 @@ int main() {
     battery_undervoltage_rejects_arm_and_stops_motion();
     battery_cutoff_and_recovery_boundaries();
     optional_gauge_low_latch_requires_trusted_recovery();
+    freshness_requires_accepted_acquisition_identity();
     invalid_fuel_identity_cannot_rearm_from_cached_conversion();
     required_fuel_gauge_loss_stops_and_requires_local_rearm();
     fuel_voltage_replay_cannot_rearm_or_restore_drive();
