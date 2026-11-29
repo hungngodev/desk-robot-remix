@@ -558,8 +558,16 @@ async def test_simulation_runtime_never_constructs_physical_transports(settings,
 @pytest.mark.parametrize(
     ("status", "body", "exit_code", "report"),
     [
-        (200, {"robot_id": "pet", "health": {"state": "ready"}}, 0, True),
+        (200, {"robot_id": "pet", "health": {"state": "reported"}}, 0, True),
+        (200, {"robot_id": "pet", "health": {"state": "unverified"}}, 2, True),
         (200, {"robot_id": "pet", "health": {"state": "degraded"}}, 1, True),
+        (200, {"robot_id": "other", "health": {"state": "reported"}}, 1, False),
+        (200, [], 1, False),
+        (200, {"robot_id": "pet"}, 1, False),
+        (200, {"robot_id": "pet", "health": "reported"}, 1, False),
+        (200, {"robot_id": "pet", "health": {}}, 1, False),
+        (200, {"robot_id": "pet", "health": {"state": "ready"}}, 1, False),
+        (200, {"robot_id": "pet", "health": {"state": []}}, 1, False),
         (503, {"robot_id": "pet", "health": {"state": "degraded"}}, 1, True),
         (503, {"robot_id": "other", "health": {"state": "degraded"}}, 1, False),
         (503, {"robot_id": "pet", "health": "degraded"}, 1, False),
@@ -598,5 +606,10 @@ def test_cli_status_preserves_only_matching_degraded_error_report(
         assert not captured.err
     else:
         assert not captured.out
-        assert str(status) in captured.err
+        if status == 200:
+            assert captured.err.strip() == (
+                "Coordinator status response invalid; completion unconfirmed."
+            )
+        else:
+            assert str(status) in captured.err
         assert "Traceback" not in captured.err

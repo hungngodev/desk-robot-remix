@@ -419,13 +419,22 @@ def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, ob
     return result
 
 
-def _status_exit_code(value: object, robot_id: str) -> int:
+def _status_state(value: object, robot_id: str) -> str | None:
     if not isinstance(value, dict) or value.get("robot_id") != robot_id:
-        return 0
+        return None
     health = value.get("health")
     if not isinstance(health, dict):
-        return 0
+        return None
     state = health.get("state")
+    return state if isinstance(state, str) and state in (
+        "reported", "degraded", "unverified",
+    ) else None
+
+
+def _status_exit_code(value: object, robot_id: str) -> int:
+    state = _status_state(value, robot_id)
+    if state is None:
+        raise ValueError("Coordinator status response invalid; completion unconfirmed.")
     if state == "degraded":
         return 1
     if state == "unverified":
@@ -434,7 +443,7 @@ def _status_exit_code(value: object, robot_id: str) -> int:
 
 
 def _degraded_status(value: object, robot_id: str) -> bool:
-    return _status_exit_code(value, robot_id) == 1
+    return _status_state(value, robot_id) == "degraded"
 
 
 def _forward_sighup_to_sigterm(_signum: int, _frame: object) -> None:
@@ -485,11 +494,11 @@ def main() -> None:
             result = asyncio.run(demo(settings))
         else:
             result = asyncio.run(request(args, settings))
+        # Validate status provenance before exposing the payload or claiming success.
+        exit_code = _status_exit_code(result, args.robot) if args.action == "status" else 0
         print(json.dumps(result, indent=2))
-        if args.action == "status":
-            exit_code = _status_exit_code(result, args.robot)
-            if exit_code:
-                p.exit(exit_code)
+        if exit_code:
+            p.exit(exit_code)
     except httpx.HTTPStatusError as exc:
         if args.action == "status" and exc.response.status_code == 503:
             try:
