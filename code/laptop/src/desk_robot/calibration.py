@@ -62,8 +62,8 @@ class Calibration(BaseModel):
     servo_settle_seconds: float = Field(default=2, ge=0.5, le=5)
     hold_seconds: float = Field(default=0.7, ge=0.5, le=3)
     # Confirm motor polarity on stands before setting measured=true.
-    turn_sign: int = Field(default=1)
-    forward_sign: int = Field(default=1)
+    turn_sign: int = Field(default=1, strict=True)
+    forward_sign: int = Field(default=1, strict=True)
     # Recorded physical owner metadata, never an implicit motion permit.
     robot_id: str | None = Field(default=None, strict=True, min_length=1, max_length=160)
     head_device_id: str | None = Field(default=None, strict=True, min_length=1, max_length=160)
@@ -113,12 +113,17 @@ class Calibration(BaseModel):
         if np.linalg.matrix_rank(np.column_stack((source, np.ones(len(source))))) < 3:
             raise ValueError("Calibration points are collinear")
         rows = []
-        for (x, y), (u, v) in zip(source, target, strict=True):
-            rows.extend((
-                [x, y, 1, 0, 0, 0, -u * x, -u * y],
-                [0, 0, 0, x, y, 1, -v * x, -v * y],
-            ))
+        # Finite input coordinates can still overflow the products. Reject
+        # the derived values before passing them into LAPACK.
+        with np.errstate(over="ignore", invalid="ignore"):
+            for (x, y), (u, v) in zip(source, target, strict=True):
+                rows.extend((
+                    [x, y, 1, 0, 0, 0, -u * x, -u * y],
+                    [0, 0, 0, x, y, 1, -v * x, -v * y],
+                ))
         design = np.array(rows)
+        if not np.isfinite(design).all():
+            raise ValueError("Nonfinite calibration design")
         if np.linalg.matrix_rank(design) < 8:
             raise ValueError("Degenerate homography point pairs")
         h = np.append(np.linalg.lstsq(design, target.reshape(-1), rcond=None)[0], 1).reshape(3, 3)
