@@ -223,13 +223,15 @@ def fresh_room_summary(observation: RoomObservation, *, now: float) -> str | Non
     Legacy synthetic RoomObservation fixtures without sensor_ages_ms retain
     their precomputed summary within the aggregate caller window.
     """
-    if observation.sensor_ages_ms is None:
-        return observation.summary
+    try:
+        if not (math.isfinite(now) and math.isfinite(observation.received_at)):
+            return None
+    except (TypeError, OverflowError):
+        return None
     if now < observation.received_at:
         return None
-    elapsed_ms = round(1000 * (now - observation.received_at))
-    if elapsed_ms < 0:
-        return None
+    if observation.sensor_ages_ms is None:
+        return observation.summary
     filtered: dict[str, dict] = {}
     any_fresh = False
     for sensor in SENSORS:
@@ -238,7 +240,9 @@ def fresh_room_summary(observation: RoomObservation, *, now: float) -> str | Non
             filtered[sensor] = {"valid": False}
             continue
         age_at_receipt = observation.sensor_ages_ms.get(sensor)
-        if age_at_receipt is None or age_at_receipt + elapsed_ms > MAX_AGES_MS[sensor]:
+        # Compare the exact host deadline before rounding can extend freshness.
+        if (age_at_receipt is None or now > observation.received_at
+                + (MAX_AGES_MS[sensor] - age_at_receipt) / 1000):
             filtered[sensor] = {"valid": False}
         else:
             filtered[sensor] = raw

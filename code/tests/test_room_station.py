@@ -1498,3 +1498,31 @@ def test_room_feed_rejects_unavailable_device_before_serial_open(monkeypatch):
     feed = RoomSerialFeed("/dev/cu.test", lambda _: pytest.fail("Unexpected observation"))
     with pytest.raises(ValueError, match="unavailable"):
         feed._read_port(lambda: True)
+
+
+@pytest.mark.parametrize(
+    ("now", "expected"),
+    [(13.0, True), (13.0004, False), (float("nan"), False),
+     (float("inf"), False), (9.9996, False)],
+)
+def test_room_summary_strict_expiry_boundary(now, expected):
+    from desk_robot.room_station import fresh_room_summary
+
+    payload = frame()
+    for sensor in payload["readings"]:
+        if sensor != "bme688":
+            payload["readings"][sensor] = {"valid": False}
+    observation = accept(payload, now=10.0)
+    summary = fresh_room_summary(observation, now=now)
+    if expected:
+        assert summary is not None and "Station air 24.0 C" in summary
+    else:
+        assert summary is None
+
+
+@pytest.mark.parametrize("now", [9.9996, float("nan"), float("inf")])
+def test_room_summary_legacy_rejects_invalid_clock(now):
+    from desk_robot.room_station import fresh_room_summary
+
+    observation = replace(accept(frame(), now=10.0), sensor_ages_ms=None)
+    assert fresh_room_summary(observation, now=now) is None
