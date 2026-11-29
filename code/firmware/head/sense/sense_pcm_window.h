@@ -14,7 +14,7 @@ namespace desk_robot {
 // Serialized by the owning button or codec mutex. Never grants on boot.
 class FreshBenchPcmConsent {
  public:
-  static constexpr std::int64_t kLifetimeUs = 30'000'000;
+  static constexpr std::int64_t kLifetimeUs = 30000000;
   void Grant(std::int64_t now_us) noexcept { granted_us_ = now_us > 0 ? now_us : 0; }
   void Revoke() noexcept { granted_us_ = 0; }
   bool Take(std::int64_t now_us) noexcept {
@@ -36,8 +36,8 @@ class SensePcmWindow {
   // Timestamp validation for the *calibration recording*, not a runtime
   // microphone latency budget. Large stalled reads distort acoustic lag
   // even if 64,000 PCM samples eventually arrive in the output buffer.
-  static constexpr std::int64_t kMaxCallbackJitterUs = 40'000;
-  static constexpr std::int64_t kMaxWindowDriftUs = 80'000;
+  static constexpr std::int64_t kMaxCallbackJitterUs = 40000;
+  static constexpr std::int64_t kMaxWindowDriftUs = 80000;
 
   struct Complete {
     std::int16_t* interleaved = nullptr;
@@ -75,31 +75,31 @@ class SensePcmWindow {
     // callback finished after START. Drop the whole overlapping callback;
     // the next fresh callback begins the four-second source window.
     if (first_sample_us_ == 0 && frames > 0 && frames <= 2048 &&
-        end_us - (std::int64_t{frames} * 1'000'000 / kSampleRate) <
+        end_us - (std::int64_t{frames} * 1000000 / kSampleRate) <
             requested_us_) return;
     // Completion timestamps are host-clock estimates, not true PDM
     // per-sample timestamps. Allow 2 ms of scheduler jitter, but reject a
     // larger inferred overlap: it duplicates previously captured samples
     // while still increasing the four-second window's frame count.
     const std::int64_t callback_us =
-        std::int64_t{frames} * 1'000'000 / kSampleRate;
+        std::int64_t{frames} * 1000000 / kSampleRate;
     if (!mic || !reference || frames == 0 || frames > 2048 ||
         !reference_valid || end_us <= requested_us_ ||
-        end_us - requested_us_ > 6'000'000 ||
+        end_us - requested_us_ > 6000000 ||
         (last_sample_us_ != 0 &&
          (end_us <= last_sample_us_ ||
           end_us - last_sample_us_ >
               callback_us + kMaxCallbackJitterUs ||
           // The preceding bounds make this relative difference safe even
           // when end_us is close to INT64_MAX.
-          end_us - last_sample_us_ + 2'000 < callback_us)) ||
-        (last_sample_us_ == 0 && end_us - requested_us_ > 500'000)) {
+          end_us - last_sample_us_ + 2000 < callback_us)) ||
+        (last_sample_us_ == 0 && end_us - requested_us_ > 500000)) {
       failed_ = true;
       return;
     }
     if (first_sample_us_ == 0) {
       first_sample_us_ = end_us -
-          (std::int64_t{frames} * 1'000'000 / kSampleRate);
+          (std::int64_t{frames} * 1000000 / kSampleRate);
     }
     const std::uint32_t accepted =
         std::min(frames, kFrames - received_);
@@ -108,7 +108,7 @@ class SensePcmWindow {
     // as if they were in the WAV. That would bias physical AEC delay and
     // drift measurements despite an otherwise correct PCM buffer.
     const std::int64_t accepted_end_us = end_us -
-        (std::int64_t{frames - accepted} * 1'000'000 / kSampleRate);
+        (std::int64_t{frames - accepted} * 1000000 / kSampleRate);
     if (accepted_end_us <= first_sample_us_ ||
         (last_sample_us_ && accepted_end_us <= last_sample_us_)) {
       failed_ = true;
@@ -117,7 +117,7 @@ class SensePcmWindow {
     // Check phase throughout the window: a burst of delayed callbacks can
     // recover before the last read and conceal a discontinuity in the WAV.
     const auto elapsed = accepted_end_us - first_sample_us_;
-    const auto expected = std::int64_t{received_ + accepted} * 1'000'000 / kSampleRate;
+    const auto expected = std::int64_t{received_ + accepted} * 1000000 / kSampleRate;
     if (elapsed < expected - kMaxWindowDriftUs ||
         elapsed > expected + kMaxWindowDriftUs) {
       failed_ = true;
@@ -164,7 +164,11 @@ class SensePcmWindow {
 
   Complete take() noexcept {
     if (!ready()) return {};
-    Complete out{storage_, received_, first_sample_us_, last_sample_us_};
+    Complete out;
+    out.interleaved = storage_;
+    out.frames = received_;
+    out.first_sample_us = first_sample_us_;
+    out.last_sample_us = last_sample_us_;
     reset();
     return out;
   }
