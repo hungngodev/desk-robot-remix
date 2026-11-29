@@ -14,6 +14,8 @@ from dataclasses import dataclass
 # Historical descriptions outlive metric search hints. Use the original capture clock.
 MAX_SEARCH_HINT_AGE_US = 30_000_000
 
+_MAX_EVIDENCE_ROWS = 128
+
 _SOURCES = frozenset({"camera_seen", "camera_not_seen", "user_reported"})
 
 
@@ -165,9 +167,11 @@ def _result(
     confirmed: tuple[int, int] | None = None,
     hint: tuple[int, int] | None = None,
 ) -> ObjectTarget:
+    robot_id = query.robot_id if isinstance(query, ObjectQuery) else ""
+    label = query.label if isinstance(query, ObjectQuery) else ""
     return ObjectTarget(status, reason,
-                        query.robot_id if isinstance(query, ObjectQuery) else "",
-                        query.label if isinstance(query, ObjectQuery) else "",
+                        robot_id if _identity(robot_id) else "",
+                        label if _label(label) else "",
                         selected.source if selected else None,
                         selected.seen_at_wall_s if selected else None,
                         confirmed, hint,
@@ -186,7 +190,7 @@ def _request_rejection(
             or not 1 <= fresh_us <= 5_000_000
             or type(min_confidence) not in (int, float)
             or not 0 < min_confidence <= 1
-            or not isinstance(evidence, (tuple, list)) or len(evidence) > 128):
+            or type(evidence) not in (tuple, list) or len(evidence) > _MAX_EVIDENCE_ROWS):
         return "invalid_request_or_evidence_budget"
     if query.cancelled:
         return "cancelled"
@@ -383,6 +387,10 @@ def resolve_object_target(
     the caller after any await. The caller must also reject a superseded owner
     before planning or dispatch, even if this synchronous result was valid.
     """
+    # Freeze a bounded snapshot before validation and iteration. An extra row
+    # preserves the rejection of oversized inputs without copying an unbounded list.
+    if type(evidence) is list:
+        evidence = tuple(evidence[:_MAX_EVIDENCE_ROWS + 1])
     rejection = _request_rejection(query, owner, evidence, now_us, fresh_us, min_confidence)
     if rejection is not None:
         return _result(query, "rejected", rejection)

@@ -3,6 +3,7 @@
 from dataclasses import replace
 
 import pytest
+from desk_robot import object_targets
 from desk_robot.object_targets import (
     ObjectEvidence,
     ObjectOwner,
@@ -522,3 +523,62 @@ def test_user_report_must_strictly_postdate_all_unordered_history(wall_time):
         assert result.request_fence == query
         assert result.confirmed_floor_mm is None and result.search_hint_mm is None
         assert not result.arrived and not result.may_execute
+
+
+@pytest.mark.parametrize("value", [object(), "bad\x00id", "x" * 97])
+def test_rejected_query_does_not_echo_invalid_identifiers(value):
+    query, owner, seen = fixtures()
+    result = resolve_object_target(
+        replace(query, robot_id=value, label=value), owner, [seen], now_us=1_000_000,
+    )
+    assert (result.status, result.reason) == ("rejected", "invalid_request_or_evidence_budget")
+    assert result.robot_id == result.label == ""
+    assert result.request_fence is None
+    assert result.confirmed_floor_mm is None and result.search_hint_mm is None
+    assert not result.arrived and not result.may_execute
+
+
+def test_rejected_query_retains_only_valid_identifiers():
+    query, owner, seen = fixtures()
+    result = resolve_object_target(
+        replace(query, label="../../etc"), owner, [seen], now_us=1_000_000,
+    )
+    assert result.status == "rejected"
+    assert result.robot_id == query.robot_id and result.label == ""
+    denied = resolve_object_target(
+        query, replace(owner, turn_id="other"), [seen], now_us=1_000_000,
+    )
+    assert denied.status == "rejected"
+    assert (denied.robot_id, denied.label) == (query.robot_id, query.label)
+
+
+def test_evidence_list_subclass_cannot_bypass_budget():
+    class MisreportedRows(list):
+        def __len__(self):
+            return 1
+
+    query, owner, seen = fixtures()
+    result = resolve_object_target(query, owner, MisreportedRows([seen] * 129),
+                                   now_us=1_000_000)
+    assert (result.status, result.reason) == ("rejected", "invalid_request_or_evidence_budget")
+    assert result.request_fence is None and result.confirmed_floor_mm is None
+    assert not result.arrived and not result.may_execute
+
+
+def test_evidence_snapshot_is_stable_after_budget_check(monkeypatch):
+    query, owner, seen = fixtures()
+    rows = [seen] * 128
+    matching_records = object_targets._matching_records
+
+    def append_after_check(active_query, evidence, now_us):
+        rows.append(seen)
+        assert len(evidence) == 128
+        assert type(evidence) is tuple
+        return matching_records(active_query, evidence, now_us)
+
+    monkeypatch.setattr(object_targets, "_matching_records", append_after_check)
+    result = resolve_object_target(query, owner, rows, now_us=1_000_000)
+    assert len(rows) == 129
+    assert result.status == "current_sighting"
+    assert result.confirmed_floor_mm == seen.floor_mm
+    assert not result.arrived and not result.may_execute
