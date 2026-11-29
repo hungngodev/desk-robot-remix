@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from time import monotonic
 from typing import Awaitable, Callable, TypeVar
 
 from .command_framing import MAX_DRIVE_DURATION_MS, command_ack_matches, expected_ack
+from .sensor_event_contract import is_finite_number
 from .sleep_clock import continuous_monotonic
 
 __all__ = [
@@ -74,10 +76,13 @@ async def _bounded_head_reply(coro: Awaitable[_T], *, seconds: float,
                               timeout_message: str) -> _T:
     """Bound even adapters that suppress task cancellation; ignore late replies."""
     # Callers may already own a cancellable snapshot task for VAD preemption.
-    deadline = monotonic() + seconds
-    cont_deadline = continuous_monotonic() + seconds
-    task = asyncio.ensure_future(coro)
+    task = coro if isinstance(coro, asyncio.Future) else None
     try:
+        if not is_finite_number(seconds) or seconds <= 0:
+            raise TimeoutError(timeout_message)
+        deadline = monotonic() + seconds
+        cont_deadline = continuous_monotonic() + seconds
+        task = asyncio.ensure_future(coro)
         done, _ = await asyncio.wait({task}, timeout=seconds)
         if not done:
             raise TimeoutError(timeout_message)
@@ -93,18 +98,21 @@ async def _bounded_head_reply(coro: Awaitable[_T], *, seconds: float,
             raise TimeoutError(timeout_message)
         return await task
     finally:
-        if not task.done():
-            task.cancel()
-        # Cancellation may arrive after the child finishes but before the
-        # parent resumes from wait(). Observe failures in either state,
-        # without replacing the original cancellation or timeout.
-        if task.done():
-            if not task.cancelled():
-                task.exception()
+        if task is None:
+            # An invalid deadline must not schedule a fresh coroutine.
+            if inspect.iscoroutine(coro):
+                coro.close()
         else:
-            task.add_done_callback(
-                lambda done: None if done.cancelled() else done.exception()
-            )
+            if not task.done():
+                task.cancel()
+            # Observe late failures without replacing cancellation or timeout.
+            if task.done():
+                if not task.cancelled():
+                    task.exception()
+            else:
+                task.add_done_callback(
+                    lambda done: None if done.cancelled() else done.exception()
+                )
 
 
 async def _bounded_pulse_stop(head, robot_id: str) -> dict:
