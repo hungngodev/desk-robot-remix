@@ -124,10 +124,10 @@ private:
             case Motion::kNod:
             case Motion::kShake:
                 // Blend from the last displayed gaze when a new gesture
-                // interrupts an existing one. Repeated commands must not
-                // keep restarting the same in-progress transition.
-                if (motion == gaze_ && retarget_ &&
-                    now_ms - gaze_at_ms_ < kRetargetMs) break;
+                // interrupts an existing one. Duplicate commands cannot
+                // restart an active gesture, even at the retarget boundary.
+                // Step clears expired gestures before accepting a new one.
+                if (motion == gaze_) break;
                 retarget_ = gaze_ != Motion::kNone;
                 from_x_ = last_x_;
                 from_y_ = last_y_;
