@@ -40,3 +40,20 @@ def test_equal_range_stalls_and_one_ulp_closer_resets_exactly():
         assert progress.observe(closer) is (count == 3)
         assert progress.failed_attempts == count
         assert progress.best_distance_mm == closer
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        math.nan, math.inf, -math.inf, -1, 0, -0.0, True, False, None, "500",
+        pytest.param(10**1000, id="huge-int"),
+    ],
+)
+@pytest.mark.parametrize("distances", [(), (500, 510, 505)])
+def test_invalid_distance_requests_hold_without_mutating_progress(invalid, distances):
+    progress = DockApproachProgress()
+    for distance in distances:
+        assert not progress.observe(distance)
+    previous = (progress.best_distance_mm, progress.failed_attempts)
+    assert progress.observe(invalid) is True
+    assert (progress.best_distance_mm, progress.failed_attempts) == previous
