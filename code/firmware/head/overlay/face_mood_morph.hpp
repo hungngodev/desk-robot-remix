@@ -10,10 +10,12 @@ class FaceMoodMorph {
 public:
     static constexpr uint32_t kDurationMs = 300;
 
+    // A disabled expression ignores mood entirely. When enabled, mood must be
+    // null or a valid NUL-terminated string.
     uint8_t Step(uint32_t now, const char* mood, bool allowed,
                  bool gesture_visible = false) noexcept {
-        const uint8_t next = Aperture(mood);
-        if (!allowed || next == 0) {
+        const uint8_t next = allowed ? Aperture(mood) : 0;
+        if (next == 0) {
             known_ = false;
             active_ = false;
             return 0;

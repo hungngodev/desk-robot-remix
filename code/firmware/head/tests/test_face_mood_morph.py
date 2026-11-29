@@ -51,6 +51,17 @@ static void CheckRecovery(uint32_t start, uint32_t hold_ms) {
     assert(face.Step(recovery + 301, "neutral", true) == 0);
 }
 
+// A suppressed expression must not inspect an unused mood buffer.
+static void CheckSuppression(uint32_t start) {
+    FaceMoodMorph face;
+    assert(face.Step(start, "neutral", true, true) == 10);
+    assert(face.Step(start + 1U, "surprised", true, true) == 10);
+    const char unused[] = {'h'};
+    assert(face.Step(start + 150U, unused, false, true) == 0);
+    assert(face.Step(start + 151U, "sad", true, true) == 6);
+    assert(face.Step(start + 152U, "sad", true, false) == 0);
+}
+
 static void CheckGesturePriority(uint32_t start) {
     FaceMoodMorph face;
     assert(face.Step(start, "neutral", true, true) == 10);
@@ -134,6 +145,10 @@ static void CheckAllTransitions(uint32_t start) {
 int main() {
     CheckAllTransitions(0U);
     CheckAllTransitions(0xffffff00U);
+    CheckAllTransitions(0xffffffffU);
+    for (uint32_t start : {0U, 0xffffff00U, 0xffffffffU}) {
+        CheckSuppression(start);
+    }
     for (uint32_t start : {0U, 0xffffff00U}) {
         CheckStatusPriority(start);
         CheckGesturePriority(start);
@@ -168,7 +183,7 @@ int main() {
     env = dict(os.environ, UBSAN_OPTIONS="halt_on_error=1", ASAN_OPTIONS="halt_on_error=1")
     subprocess.run(
         [
-            compiler, f"-std={standard}", "-Wall", "-Wextra", "-Werror",
+            compiler, f"-std={standard}", "-Wall", "-Wextra", "-Wconversion", "-Werror",
             "-fsanitize=address,undefined", *pie, "-I", str(HEAD / "overlay"),
             str(source), "-o", str(binary),
         ],
