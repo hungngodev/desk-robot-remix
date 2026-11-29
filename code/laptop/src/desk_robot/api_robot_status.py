@@ -243,9 +243,9 @@ def _register_status_route(
         _require_current_voice_tool(request, robot_id, context, current_tool_context)
         head = owner.heads.get(robot_id)
         stop_reader = getattr(owner, "host_stop_state", None)
-        host_stop = stop_reader(robot_id) if callable(stop_reader) else None
         getter = getattr(head, "status", None)
         if not callable(getter):
+            host_stop = stop_reader(robot_id) if callable(stop_reader) else None
             detail = "Telemetry head unavailable" if head is None else "Status adapter unavailable"
             health = _status_health(
                 settings, request, "adapter_unavailable", "unconfirmed",
@@ -259,6 +259,7 @@ def _register_status_route(
             data = await getter()
         except (HeadError, TimeoutError) as exc:
             _require_current_voice_tool(request, robot_id, context, current_tool_context)
+            host_stop = stop_reader(robot_id) if callable(stop_reader) else None
             head_state, body_state = _failed_status_components(exc, robot_id)
             payload = {
                 "robot_id": robot_id, "error": "Robot status unavailable",
@@ -271,6 +272,8 @@ def _register_status_route(
             return JSONResponse(payload, status_code=503)
         _require_current_voice_tool(request, robot_id, context, current_tool_context)
         _require_telemetry_identity(data, robot_id, "Head status robot identity mismatch")
+        # The host STOP latch may change while the telemetry read is suspended.
+        host_stop = stop_reader(robot_id) if callable(stop_reader) else None
         remember_tool_context(
             context, robot_id, "robot_status", _status_summary(data, host_stop=host_stop),
         )
