@@ -4,6 +4,15 @@
 #include "WheelAngleCapture.h"
 
 namespace desk_robot {
+namespace detail {
+// Receipt identities are boot-scoped, not modulo sensor clocks. Never
+// recycle them after exhaustion, even after continuity is discarded.
+inline bool advance_wheel_pair_counter(std::uint32_t& value) {
+  if (value == 0xffffffffU) return false;
+  ++value;
+  return true;
+}
+}  // namespace detail
 
 // Synchronized raw AS5600 shaft increments only. A paired conversion is not
 // calibrated wheel travel, wheel slip evidence, or a navigation permit.
@@ -71,9 +80,8 @@ class WheelPairCapture {
       if (!baseline_[0] || !baseline_[1]) return Result::Waiting;
       if (skew(baseline_ms_[0], baseline_ms_[1]) > max_skew_ms_)
         return invalidate();
+      if (!detail::advance_wheel_pair_counter(segment_)) return invalidate();
       synchronized_ = true;
-      ++segment_;
-      if (segment_ == 0) return invalidate();
     }
     if (left_new) {
       if (pending_[0]) return invalidate(); // cannot silently skip ticks
@@ -90,9 +98,8 @@ class WheelPairCapture {
         return invalidate();
     if (!pending_[0] || !pending_[1]) return Result::Waiting;
     const std::uint32_t delay = skew(pending_ms_[0], pending_ms_[1]);
-    if (delay > max_skew_ms_ || pair_seq_ == 0xffffffffU)
+    if (delay > max_skew_ms_ || !detail::advance_wheel_pair_counter(pair_seq_))
       return invalidate();
-    ++pair_seq_;
     receipt_.valid = true;
     receipt_.left_delta = pending_delta_[0];
     receipt_.right_delta = pending_delta_[1];

@@ -432,7 +432,22 @@ static void rejected_same_timestamp_identity() {
   }
 }
 
+static void paired_counter_exhaustion() {
+  // Unlike sensor clocks, published boot-scoped identities cannot recycle.
+  std::uint32_t counter = 0;
+  check(desk_robot::detail::advance_wheel_pair_counter(counter));
+  check(counter == 1U);
+  counter = std::numeric_limits<std::uint32_t>::max() - 1U;
+  check(desk_robot::detail::advance_wheel_pair_counter(counter));
+  check(counter == std::numeric_limits<std::uint32_t>::max());
+  for (unsigned attempt = 0; attempt < 3; ++attempt) {
+    check(!desk_robot::detail::advance_wheel_pair_counter(counter));
+    check(counter == std::numeric_limits<std::uint32_t>::max());
+  }
+}
+
 int main() {
+  paired_counter_exhaustion();
   rejected_same_timestamp_identity();
   paired_baseline_freshness_and_recovery();
   fast_wrap_trajectories();
