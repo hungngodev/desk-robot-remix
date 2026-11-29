@@ -151,6 +151,10 @@ class DetectorPool:
 
     async def _request(self, jpeg: bytes, camera: DockCameraCalibration,
                        captured_at: float, sequence: int) -> DockPose | None:
+        # close() fences the pool before its cleanup task gets a turn.
+        # A queued exchange must not submit private camera bytes after that fence.
+        if self._closing:
+            raise asyncio.CancelledError
         if dock_time_remaining(time.monotonic() - captured_at) <= 0:
             raise TimeoutError("Stale AprilTag frame")
         process = self._ready.pop(0)

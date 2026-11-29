@@ -285,3 +285,28 @@ async def test_cancel_during_timeout_retirement_keeps_active_slot(pool, monkeypa
     finally:
         release.set()
         await pool.close()
+
+
+async def test_close_before_queued_exchange_never_writes_jpeg(pool, monkeypatch):
+    await pool.prewarm()
+    child = pool._ready[0]
+    writes = []
+    original_write = child.stdin.write
+
+    def record_write(payload):
+        writes.append(payload)
+        original_write(payload)
+
+    monkeypatch.setattr(child.stdin, "write", record_write)
+    # The observer schedules _request, then close sets its fence before
+    # that exchange or the separately scheduled close cleanup can run.
+    observer = asyncio.create_task(request(pool))
+    closer = asyncio.create_task(pool.close())
+    try:
+        await closer
+        with pytest.raises(asyncio.CancelledError):
+            await observer
+        assert not writes
+        assert not pool._owned
+    finally:
+        await pool.close()
