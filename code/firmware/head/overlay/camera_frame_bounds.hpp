@@ -4,18 +4,22 @@
 #include <cstdint>
 
 namespace desk_robot {
+namespace camera_frame_bounds_detail {
+constexpr std::size_t kMaxEdge = 640;
+constexpr std::size_t kMaxPixels = kMaxEdge * 480;
+constexpr std::size_t kBytesPerPixel = 2;
+}  // namespace camera_frame_bounds_detail
+
 // Both RGB565 candidates are configured at QVGA or VGA. This is a buffer
 // envelope, not an aspect ratio check: allow either orientation and any
 // smaller rectangle within the VGA pixel budget. Validate before multiplying
 // dimensions or reading the DMA frame buffer.
 constexpr bool ValidRgb565Frame(std::size_t width, std::size_t height,
                                 std::size_t bytes) {
-    constexpr std::size_t kMaxEdge = 640;
-    constexpr std::size_t kMaxPixels = kMaxEdge * 480;
-    constexpr std::size_t kBytesPerPixel = 2;
-    return width > 0 && height > 0 && width <= kMaxEdge && height <= kMaxEdge &&
-           width <= kMaxPixels / height &&
-           bytes == width * height * kBytesPerPixel;
+    return width > 0 && height > 0 && width <= camera_frame_bounds_detail::kMaxEdge &&
+           height <= camera_frame_bounds_detail::kMaxEdge &&
+           width <= camera_frame_bounds_detail::kMaxPixels / height &&
+           bytes == width * height * camera_frame_bounds_detail::kBytesPerPixel;
 }
 
 // Envelope check only, not a JPEG decoder. Reject a repeated leading SOI,

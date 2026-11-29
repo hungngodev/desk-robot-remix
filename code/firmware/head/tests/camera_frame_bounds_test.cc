@@ -7,13 +7,13 @@
 int main() {
     using desk_robot::ValidRgb565Frame;
     constexpr auto max = std::numeric_limits<std::size_t>::max();
-    static_assert(ValidRgb565Frame(320, 240, 153600));
-    static_assert(ValidRgb565Frame(640, 480, 614400));
-    static_assert(ValidRgb565Frame(480, 640, 614400));
-    static_assert(!ValidRgb565Frame(0, 240, 0));
-    static_assert(!ValidRgb565Frame(320, 0, 0));
-    static_assert(!ValidRgb565Frame(max, max, max));
-    static_assert(!ValidRgb565Frame(640, 640, 819200));
+    static_assert(ValidRgb565Frame(320, 240, 153600), "RGB565 envelope");
+    static_assert(ValidRgb565Frame(640, 480, 614400), "RGB565 envelope");
+    static_assert(ValidRgb565Frame(480, 640, 614400), "RGB565 envelope");
+    static_assert(!ValidRgb565Frame(0, 240, 0), "RGB565 envelope");
+    static_assert(!ValidRgb565Frame(320, 0, 0), "RGB565 envelope");
+    static_assert(!ValidRgb565Frame(max, max, max), "RGB565 envelope");
+    static_assert(!ValidRgb565Frame(640, 640, 819200), "RGB565 envelope");
     for (std::size_t bytes : {0u, 153599u, 153601u, 614400u}) {
         assert(!ValidRgb565Frame(320, 240, bytes));
     }
