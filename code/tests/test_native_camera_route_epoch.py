@@ -1,8 +1,10 @@
 """Native HTTP camera egress is bound to the admitted permission generation."""
+import json
 import time
 from types import SimpleNamespace
 
 import pytest
+from desk_robot import api_native_omni_routes
 from desk_robot.api import create_app
 from fastapi.testclient import TestClient
 
@@ -95,3 +97,57 @@ def test_native_push_drops_old_grant_jpeg_after_socket_await(
         assert response.content == b""
     else:
         assert b"jpeg_base64" in response.content
+
+
+@pytest.mark.parametrize("endpoint", ["omni-frame", "omni-stream"])
+@pytest.mark.parametrize("received_at,motion_fraction", [
+    (float("nan"), 0.1),
+    (float("inf"), 0.1),
+    (float("-inf"), 0.1),
+    (-1.0, 0.1),
+    (100.0001, 0.1),
+    (98.9999, 0.1),
+    (99.5, float("nan")),
+    (99.5, float("inf")),
+    (99.5, float("-inf")),
+])
+def test_native_camera_rejects_invalid_metadata(
+    settings, tokens, monkeypatch, endpoint, received_at, motion_fraction,
+):
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    monkeypatch.setattr(
+        api_native_omni_routes, "time", SimpleNamespace(monotonic=lambda: 100.0),
+    )
+    invalid = SimpleNamespace(
+        jpeg=b"invalid", received_at=received_at,
+        motion_fraction=motion_fraction, source="proactive",
+    )
+    valid = SimpleNamespace(
+        jpeg=b"valid", received_at=100.0, motion_fraction=0.1, source="proactive",
+    )
+
+    class Camera:
+        async def native_frame(self, robot_id):
+            return invalid
+
+        async def native_live_frames(self, robot_id):
+            yield invalid
+            yield valid
+
+    robot = settings.robots[0].id
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=Runtime(settings, Camera()))) as client:
+        response = client.get(f"/v1/pet/{robot}/{endpoint}", headers=headers)
+    if endpoint == "omni-frame":
+        assert response.status_code == 409
+        assert b"invalid" in response.content
+        assert response.headers.get("content-type") != "image/jpeg"
+    else:
+        assert response.status_code == 200
+        event = json.loads(response.content)
+        assert event["jpeg_base64"] == "dmFsaWQ="
+        assert event["camera_age_ms"] == 0
+        assert event["camera_receipt_us"] == 100_000_000
+        assert event["motion_ppm"] == 100_000
+        assert event["motor_authorized"] is False

@@ -20,6 +20,7 @@ from .api_ingress import require_configured_robot
 from .brain_context import compose_brain_context
 from .config import Settings
 from .controller import OperationError
+from .sensor_event_contract import is_finite_number
 
 
 class NativeHeardRequest(BaseModel):
@@ -44,6 +45,23 @@ class NativeSpokenRequest(BaseModel):
     model_text: str = Field(min_length=1, max_length=200)
     sent_at_us: int = Field(gt=0, le=9_223_372_036_854_775_807, strict=True)
 
+
+
+def _native_frame_metadata(
+    received_at: float, motion_fraction: float, now: float,
+) -> tuple[int, int, int] | None:
+    # Check the original receipt before rounding it for transport. Rounding
+    # first can admit slightly future or expired evidence and raise on NaN.
+    if not (is_finite_number(received_at) and is_finite_number(motion_fraction)):
+        return None
+    age = now - received_at
+    if not 0 <= age <= 1.0:
+        return None
+    return (
+        round(age * 1000),
+        round(received_at * 1_000_000),
+        round(max(0.0, min(1.0, motion_fraction)) * 1_000_000),
+    )
 
 
 def register_native_omni_routes(
@@ -460,19 +478,18 @@ def register_native_omni_routes(
                         or not settings.voice_vision_tools_enabled
                         or settings.camera_consent_generation != camera_grant):
                     return
-                now = time.monotonic()
-                age_ms = round((now - frame.received_at) * 1000)
-                if (not 0 <= age_ms <= 1000
-                        or frame.received_at - last_sent < 0.85):
+                metadata = _native_frame_metadata(
+                    frame.received_at, frame.motion_fraction, time.monotonic(),
+                )
+                if metadata is None or frame.received_at - last_sent < 0.85:
                     continue
+                age_ms, receipt_us, motion_ppm = metadata
                 last_sent = frame.received_at
                 yield (json.dumps({
                     "robot_id": robot_id,
                     "camera_age_ms": age_ms,
-                    "camera_receipt_us": round(frame.received_at * 1_000_000),
-                    "motion_ppm": round(
-                        max(0.0, min(1.0, frame.motion_fraction)) * 1_000_000
-                    ),
+                    "camera_receipt_us": receipt_us,
+                    "motion_ppm": motion_ppm,
                     "source": frame.source,
                     "jpeg_base64": base64.b64encode(frame.jpeg).decode("ascii"),
                     "motor_authorized": False,
@@ -509,9 +526,12 @@ def register_native_omni_routes(
         if (settings.mode != "hardware" or not settings.voice_vision_tools_enabled
                 or settings.camera_consent_generation != camera_grant):
             raise HTTPException(403, "Camera consent revoked during capture")
-        age_ms = round(1000 * (time.monotonic() - evidence.received_at))
-        if not 0 <= age_ms <= 1000:
-            raise OperationError("Stale video frame cannot be streamed to an audio model")
+        metadata = _native_frame_metadata(
+            evidence.received_at, getattr(evidence, "motion_fraction", 0.0), time.monotonic(),
+        )
+        if metadata is None:
+            raise OperationError("Stale or invalid video frame cannot be streamed to an audio model")
+        age_ms, receipt_us, motion_ppm = metadata
         return Response(
             content=evidence.jpeg,
             media_type="image/jpeg",
@@ -520,11 +540,8 @@ def register_native_omni_routes(
                 "X-Desk-Camera-Age-Ms": str(age_ms),
                 # Stable across rereads of ONE acquired frame. Monotonic
                 # reception identity, never a fabricated camera exposure.
-                "X-Desk-Camera-Receipt-Us": str(round(evidence.received_at * 1_000_000)),
-                "X-Desk-Frame-Motion-Ppm": str(round(
-                    max(0.0, min(1.0, getattr(evidence, "motion_fraction", 0.0)))
-                    * 1_000_000
-                )),
+                "X-Desk-Camera-Receipt-Us": str(receipt_us),
+                "X-Desk-Frame-Motion-Ppm": str(motion_ppm),
                 "Cache-Control": "no-store",
             },
         )
