@@ -63,7 +63,9 @@ public:
             baselined_ = true;
             return 0;
         }
-        return delta > 0 && delta <= cap ? static_cast<int>(delta) : 0;
+        // The widest supported sensor has eight touch zones. Reject invalid
+        // caller limits without replaying the consumed counter on recovery.
+        return cap <= 8U && delta > 0 && delta <= cap ? static_cast<int>(delta) : 0;
     }
 
 private:
