@@ -1830,13 +1830,14 @@ def test_playback_reference_clock_native_cpp_regression():
         subprocess.run([str(exe)], check=True)
 
 
-def test_reference_decimator_native_cpp_regression(tmp_path):
+@pytest.mark.parametrize("standard", ["c++11", "c++17"])
+def test_reference_decimator_native_cpp_regression(tmp_path, standard):
     """Run the same fixed point FIR as the Sense codec against spectral and state invariants."""
     compiler = shutil.which("c++")
-    assert compiler is not None, "A native C++17 compiler is required"
+    assert compiler is not None, "A native C++ compiler is required"
     executable = tmp_path / "reference_decimator"
     subprocess.run(
-        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+        [compiler, f"-std={standard}", "-Wall", "-Wextra", "-Werror",
          *test_overlay.native_cpp_sanitizer_flags(),
          "-I", str(HEAD / "sense"),
          str(HEAD / "tests/reference_decimator_test.cc"),
