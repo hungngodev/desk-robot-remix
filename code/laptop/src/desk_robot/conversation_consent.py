@@ -6,11 +6,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .brain_context import live_asr_in_current_grant
+from .sensor_event_contract import is_finite_number
 
 if TYPE_CHECKING:
     from .config import Settings
 
 ROOM_EVIDENCE_MAX_AGE_S = 12.0
+
+
+def _valid_clock(value: float) -> bool:
+    return is_finite_number(value) and value >= 0
 
 
 @dataclass
@@ -83,9 +88,13 @@ class GroupContextConsent:
         settings = self.settings
         if settings.mode != "hardware":
             return timeline
+        start = settings.camera_consent_started_at
+        if not _valid_clock(now) or not _valid_clock(start):
+            # Invalid media timing cannot suppress independent safety evidence.
+            return [item for item in timeline if item.get("channel") != "human_transcript"]
         live_relay_allowed = self._sharing_current() and self._camera_current()
         # Match the hub's 30-second visible ASR lifetime at the admission boundary.
-        earliest_source_at = max(settings.camera_consent_started_at, now - 30.0)
+        earliest_source_at = max(start, now - 30.0)
         return [
             item for item in timeline
             if live_asr_in_current_grant(
@@ -104,17 +113,26 @@ class GroupContextConsent:
     ) -> bool:
         """Use the same source predicate for speech admission and prompt cleanup."""
         settings = self.settings
-        room_stale = (
-            self.room_received_at is not None
-            and now is not None
-            and not 0 <= now - self.room_received_at <= ROOM_EVIDENCE_MAX_AGE_S
-        )
+        room_stale = False
+        if self.room_received_at is not None:
+            room_stale = not _valid_clock(self.room_received_at)
+            if now is not None:
+                room_stale = (
+                    room_stale or not _valid_clock(now)
+                    or not 0 <= now - self.room_received_at <= ROOM_EVIDENCE_MAX_AGE_S
+                )
         room_epoch_changed = (
             self.room_connection_epoch is not None
             and current_room_epoch is not None
             and current_room_epoch != self.room_connection_epoch
         )
-        room_hub_revoked = callable(room_current) and not room_current()
+        room_hub_revoked = False
+        if self.room_generation is not None and room_current is not None:
+            try:
+                room_hub_revoked = room_current() is not True
+            except Exception:
+                # Unavailable room evidence fails closed without exposing diagnostics.
+                room_hub_revoked = True
         return (
             (self.sharing_generation is not None and not self._sharing_current())
             or (self.memory_generation is not None
