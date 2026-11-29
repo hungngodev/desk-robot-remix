@@ -283,8 +283,46 @@ static void check_unconfigured_wire() {
   CHECK(imu.fresh(100) && imu.reading().accel[2] == 16384);
 }
 
+static void check_header_freshness_boundaries() {
+  using desk_robot::BerryImu;
+  using desk_robot::BerryModel;
+  for (const std::uint32_t start : {0U, 1000U, 0xffffff9bU, 0xffffffffU}) {
+    TwoWire wire;
+    wire.set_connected(0x68, true);
+    wire.registers[0x75] = 0x68;
+    wire.registers[0x3f] = 0x40;
+    BerryImu imu;
+    const auto& initial = imu.reading();
+    CHECK(initial.model == BerryModel::Unknown && !initial.valid);
+    CHECK(initial.at_ms == 0U && initial.temperature_raw == 0);
+    CHECK(!initial.low_g_status_valid && !initial.low_g_irq);
+    CHECK(initial.low_g_event_seq == 0U);
+    for (unsigned i = 0; i < 3; ++i) {
+      CHECK(initial.accel[i] == 0 && initial.gyro[i] == 0);
+    }
+    CHECK(!imu.configured() && !imu.fresh(start));
+    CHECK(imu.begin(wire, BerryModel::Mpu6050, 0x68, 0));
+    CHECK(imu.configured() && !imu.fresh(start));
+    imu.poll(start);
+    CHECK(imu.reading().at_ms == start && imu.fresh(start));
+    CHECK(!imu.fresh(start - 1U));
+    CHECK(imu.fresh(start + 199U));
+    CHECK(imu.fresh(start + 200U));
+    CHECK(!imu.fresh(start + 201U));
+    CHECK(!imu.fresh(start + 0x80000000U));
+    imu.invalidate_bus();
+    CHECK(!imu.fresh(start + 200U));
+    CHECK(imu.reading().at_ms == start);
+    CHECK(imu.begin(wire, BerryModel::Mpu6050, 0x68, 0));
+    CHECK(!imu.fresh(start + 201U));
+    imu.poll(start + 201U);
+    CHECK(imu.fresh(start + 201U));
+  }
+}
+
 int main() {
   try {
+    check_header_freshness_boundaries();
     check_unconfigured_wire();
     check_identity_reinitialization();
     check_wire_disconnect();
