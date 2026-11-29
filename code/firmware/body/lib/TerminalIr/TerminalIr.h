@@ -17,6 +17,13 @@ namespace desk_robot {
 // Do not promote a matching decoded ID into a charger or motor permit.
 class TerminalIr {
  public:
+  TerminalIr() = default;
+  // Fixed RMT channels and installed ring buffers have one owner.
+  TerminalIr(const TerminalIr&) = delete;
+  TerminalIr& operator=(const TerminalIr&) = delete;
+  TerminalIr(TerminalIr&&) = delete;
+  TerminalIr& operator=(TerminalIr&&) = delete;
+
   bool begin(int left_gpio, int right_gpio);
   void poll(std::uint32_t now_ms);
   IrPairEvidence evidence(std::uint32_t now_ms) const {

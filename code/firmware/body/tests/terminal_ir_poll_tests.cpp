@@ -9,9 +9,17 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
 namespace {
+using desk_robot::TerminalIr;
+static_assert(std::is_default_constructible<TerminalIr>::value, "receiver must remain default constructible");
+static_assert(!std::is_copy_constructible<TerminalIr>::value, "receiver handles must not be copied");
+static_assert(!std::is_copy_assignable<TerminalIr>::value, "receiver handles must not be copy assigned");
+static_assert(!std::is_move_constructible<TerminalIr>::value, "receiver handles must not be moved");
+static_assert(!std::is_move_assignable<TerminalIr>::value, "receiver handles must not be move assigned");
+
 struct Packet {
   std::array<rmt_item32_t, 34> symbols{};
   std::size_t bytes = 34 * sizeof(rmt_item32_t);
