@@ -123,7 +123,38 @@ void sticky_deadline_across_idle_and_wrap() {
   }
 }
 
+// Gaps beyond INT32_MAX must still trip, regardless of pin phase or the
+// caller losing authority. A timestamp cannot encode a full 2^32 ms lapse.
+void large_unsigned_deadline_gaps() {
+  for (const std::uint32_t start : {0U, 0xfffffff0U}) {
+    for (const std::uint32_t gap : {0x7fffffffU, 0x80000000U, 0x80000001U,
+                                    0xfffffffeU, 0xffffffffU}) {
+      for (const bool high : {false, true}) {
+        for (const bool authorized : {false, true}) {
+          for (const bool sensor_pass : {false, true}) {
+            MotorHeartbeat heartbeat;
+            CHECK(heartbeat.update(start, true));
+            const std::uint32_t edge = high ? start : start + 15U;
+            if (!high) CHECK(!heartbeat.update(edge, true));
+            const std::uint32_t now = edge + gap;
+            CHECK(!(sensor_pass ? heartbeat.update(now, authorized)
+                                : heartbeat.check_authority(now, authorized)));
+            CHECK(heartbeat.missed_deadline());
+            CHECK(!heartbeat.update(now + 1U, true));
+            CHECK(!heartbeat.check_authority(now + 2U, false));
+            CHECK(heartbeat.missed_deadline());
+            heartbeat.reset();
+            CHECK(!heartbeat.missed_deadline());
+            CHECK(heartbeat.update(now + 3U, true));
+          }
+        }
+      }
+    }
+  }
+}
+
 int main() {
+  large_unsigned_deadline_gaps();
   sticky_deadline_across_idle_and_wrap();
   touch_timing_boundary();
   lease_boundary_handoff();
