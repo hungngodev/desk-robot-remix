@@ -1,6 +1,7 @@
 #include "RangeScanOrder.h"
 #include "TofResult.h"
 
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 
@@ -176,6 +177,56 @@ static void check_raw_range_word_domain() {
   }
 }
 
+// Every signal and ambient word must survive big-endian decoding, including
+// high-bit values. Ambient is diagnostic only; do not introduce an SNR gate.
+static void check_optical_word_domain() {
+  constexpr desk_robot::TofResult empty{};
+  static_assert(empty.signal_97 == 0 && empty.ambient_97 == 0 &&
+                    empty.distance_mm == 0 && !empty.accepted,
+                "default result must be invalid and initialized");
+  constexpr std::uint8_t valid[12] = {88, 0, 0, 0, 0, 0, 0, 32, 255, 255, 0, 30};
+  static_assert(desk_robot::decode_tof_result(valid).accepted,
+                "minimum valid conversion must remain constexpr");
+  for (std::uint32_t word = 0; word <= 65535U; ++word) {
+    const auto ambient = 65535U - word;
+    std::uint8_t raw[12]{};
+    raw[0] = 88;
+    raw[6] = static_cast<std::uint8_t>(word >> 8);
+    raw[7] = static_cast<std::uint8_t>(word);
+    raw[8] = static_cast<std::uint8_t>(ambient >> 8);
+    raw[9] = static_cast<std::uint8_t>(ambient);
+    raw[11] = 30;
+    const auto result = desk_robot::decode_tof_result(raw);
+    CHECK(result.signal_97 == word);
+    CHECK(result.ambient_97 == ambient);
+    CHECK(result.distance_mm == 30U);
+    CHECK(result.accepted == (word >= 32U));
+  }
+}
+
+// Only status bits 3..6 encode range status. Test all byte values and
+// adjacent acceptance boundaries without changing the raw measurement.
+static void check_status_domain() {
+  for (unsigned status = 0; status < 256U; ++status) {
+    for (unsigned signal : {31U, 32U, 65535U}) {
+      for (unsigned distance : {0U, 29U, 30U, 1300U, 1301U, 8190U, 65535U}) {
+        std::uint8_t raw[12]{};
+        raw[0] = static_cast<std::uint8_t>(status);
+        raw[6] = static_cast<std::uint8_t>(signal >> 8);
+        raw[7] = static_cast<std::uint8_t>(signal);
+        raw[10] = static_cast<std::uint8_t>(distance >> 8);
+        raw[11] = static_cast<std::uint8_t>(distance);
+        const auto result = desk_robot::decode_tof_result(raw);
+        CHECK(result.signal_97 == signal);
+        CHECK(result.ambient_97 == 0U);
+        CHECK(result.distance_mm == distance);
+        CHECK(result.accepted == ((status & 0x78U) == 0x58U && signal >= 32U &&
+                                  distance >= 30U && distance <= 1300U));
+      }
+    }
+  }
+}
+
 int main() {
   try {
     desk_robot::RangeScanOrder five(false);
@@ -197,6 +248,8 @@ int main() {
     check_noncritical_recovery_isolation();
     check_recovery_budget_and_rotation();
     check_raw_range_word_domain();
+    check_optical_word_domain();
+    check_status_domain();
     std::cout << "PASS all 5 critical ToF channels sampled before one optional direction\n";
     return 0;
   } catch (const std::exception& e) {
