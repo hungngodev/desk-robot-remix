@@ -4,6 +4,7 @@ constexpr desk_robot::OpticalChannels cold_channels;
 static_assert(cold_channels.red == 0 && cold_channels.ir == 0, "FIFO evidence must start empty");
 #include <iostream>
 #include <stdexcept>
+#include <limits>
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
 int main() {
   try {
@@ -33,6 +34,20 @@ int main() {
     CHECK(!desk_robot::optical_channels_saturated({262142U, 262142U}));
     CHECK(desk_robot::optical_channels_saturated({262143U, 0U}));
     CHECK(desk_robot::optical_channels_saturated({0U, 262143U}));
+    CHECK(desk_robot::optical_channels_saturated({262144U, 0U}));
+    CHECK(desk_robot::optical_channels_saturated({0U, UINT32_MAX}));
+    const std::uint8_t short_frame[5] = {1, 2, 3, 4, 5};
+    desk_robot::OpticalChannels rejected{1U, 2U};
+    CHECK(!desk_robot::decode_optical_channels(short_frame, 0, false, rejected));
+    CHECK(rejected.red == 0U && rejected.ir == 0U);
+    CHECK(desk_robot::optical_fifo_uniform_fault(short_frame));
+    for (std::size_t offset : {std::size_t(1), std::size_t(6), std::size_t(7),
+                               std::numeric_limits<std::size_t>::max()}) {
+      rejected = {1U, 2U};
+      CHECK(!desk_robot::decode_optical_channels(two_led_fifo, offset, true, rejected));
+      CHECK(rejected.red == 0U && rejected.ir == 0U);
+      CHECK(desk_robot::optical_fifo_uniform_fault(two_led_fifo, offset));
+    }
     // Both channels can clip in the same FIFO record; reject either or both.
     const std::uint8_t both_clipped[6] = {0x03, 0xff, 0xff, 0x03, 0xff, 0xff};
     for (bool ir_first : {false, true}) {
@@ -70,14 +85,17 @@ int main() {
     const std::uint32_t reds[4] = {1U, 65536U, 262143U, 65535U};
     const std::uint32_t irs[4] = {262142U, 131073U, 0U, 196607U};
     for (unsigned i = 0; i < 4; ++i) {
-      const auto normal = desk_robot::decode_optical_channels(burst + 6 * i, false);
-      const auto swapped = desk_robot::decode_optical_channels(burst + 6 * i, true);
+      desk_robot::OpticalChannels normal, swapped;
+      CHECK(desk_robot::decode_optical_channels(burst, 6 * i, false, normal));
+      CHECK(desk_robot::decode_optical_channels(burst, 6 * i, true, swapped));
+      CHECK(!desk_robot::optical_fifo_uniform_fault(burst, 6 * i));
       CHECK(normal.red == reds[i] && normal.ir == irs[i]);
       CHECK(swapped.red == irs[i] && swapped.ir == reds[i]);
       CHECK(desk_robot::optical_channels_saturated(normal) == (i == 2));
     }
-    const desk_robot::OpticalRaw unknown{};
+    const desk_robot::OpticalRaw unknown;
     CHECK(!unknown.present && !unknown.valid && unknown.ir == 0);
+    CHECK(unknown.red == 0U && unknown.part_id == 0U && unknown.at_ms == 0U);
     CHECK(unknown.sample_seq == 0U); // boot cannot mimic a fresh touch
     std::cout << "PASS bounded MAX30102 red/IR raw decoder\n";
   } catch (const std::exception& e) {
