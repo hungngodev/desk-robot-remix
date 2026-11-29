@@ -462,3 +462,49 @@ def test_extreme_integer_monotonic_clocks_fail_with_value_error(bad_clock):
     with pytest.raises(ValueError, match="finite monotonic"):
         value.take_video_frame(now=bad_clock)
     assert value.take_video_frame(now=0) is None
+
+
+def test_pcm_copy_uses_the_validated_buffer_without_conversion_callbacks():
+    value = connected(max_audio_bytes=2)
+    epoch = value.epoch
+
+    class ReentrantPCM(bytes):
+        def __bytes__(self):
+            value.interrupt()
+            return b"oversized odd"
+
+    assert value.queue_audio(epoch, ReentrantPCM(b"\x01\x00"))
+    assert value.is_current(epoch)
+    assert value.queued_audio_bytes == 2
+    chunk = value.pop_audio()
+    assert chunk.epoch == epoch
+    assert chunk.pcm == b"\x01\x00"
+    assert value.queued_audio_bytes == 0
+
+
+def test_jpeg_capacity_uses_actual_buffer_and_keeps_previous_frame():
+    value = connected(max_jpeg_bytes=4)
+
+    class MisreportedJPEG(bytes):
+        def __len__(self):
+            return 1
+
+    assert offer(value, b"jpeg", captured_at=0)
+    with pytest.raises(BufferError, match="JPEG"):
+        offer(value, MisreportedJPEG(b"oversized"), captured_at=1)
+    assert value.take_video_frame(now=1).jpeg == b"jpeg"
+    assert offer(value, MisreportedJPEG(b"next"), captured_at=2)
+    frame = value.take_video_frame(now=2)
+    assert type(frame.jpeg) is bytes
+    assert frame.jpeg == b"next"
+
+
+def test_pcm_noncontiguous_view_and_mutable_buffer_remain_supported():
+    value = connected(max_audio_bytes=4)
+    pcm = bytearray(b"abcdefgh")
+    with memoryview(pcm)[::2] as view:
+        assert value.queue_audio(value.epoch, view)
+    pcm[:] = b"changed!"
+    assert value.pop_audio().pcm == b"aceg"
+    assert value.queued_audio_bytes == 0
+    pcm.extend(b"more")  # The queue does not retain an exported buffer.

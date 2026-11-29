@@ -189,14 +189,19 @@ class LiveTurns:
             return False
         if not isinstance(pcm, (bytes, bytearray, memoryview)):
             raise TypeError("PCM must be a bytes-like buffer")
-        size = memoryview(pcm).nbytes
-        if size % 2:
-            raise ValueError("PCM must contain complete 16-bit samples")
-        if not size:
-            return False
-        if self._audio_bytes + size > self.max_audio_bytes:
-            raise BufferError("Playback capacity exceeded; drain or explicitly cancel the turn")
-        self._audio.append(PlaybackChunk(epoch, bytes(pcm)))
+        # Keep the same exported buffer through validation and copying. A
+        # mutable buffer cannot resize here, and bytes subclasses cannot run
+        # a conversion callback that changes turn ownership or the byte count.
+        with memoryview(pcm) as buffer:
+            size = buffer.nbytes
+            if size % 2:
+                raise ValueError("PCM must contain complete 16-bit samples")
+            if not size:
+                return False
+            if self._audio_bytes + size > self.max_audio_bytes:
+                raise BufferError("Playback capacity exceeded; drain or explicitly cancel the turn")
+            snapshot = pcm if type(pcm) is bytes else buffer.tobytes()
+        self._audio.append(PlaybackChunk(epoch, snapshot))
         self._audio_bytes += size
         return True
 
@@ -218,13 +223,17 @@ class LiveTurns:
         now = _seconds(now)
         if not 0 <= now - captured_at <= self.frame_max_age:
             return False
-        if not isinstance(jpeg, bytes) or not jpeg:
+        if not isinstance(jpeg, bytes):
             raise ValueError("Supply nonempty JPEG bytes from a validated capture source")
-        if len(jpeg) > self.max_jpeg_bytes:
-            raise BufferError("JPEG slot capacity exceeded")
-        if self._frame is not None and captured_at < self._frame.captured_at:
-            return False
-        self._frame = VideoFrame(jpeg, captured_at, connection_epoch)
+        with memoryview(jpeg) as buffer:
+            if not buffer.nbytes:
+                raise ValueError("Supply nonempty JPEG bytes from a validated capture source")
+            if buffer.nbytes > self.max_jpeg_bytes:
+                raise BufferError("JPEG slot capacity exceeded")
+            if self._frame is not None and captured_at < self._frame.captured_at:
+                return False
+            snapshot = jpeg if type(jpeg) is bytes else buffer.tobytes()
+        self._frame = VideoFrame(snapshot, captured_at, connection_epoch)
         self._frame_serial += 1
         return True
 
