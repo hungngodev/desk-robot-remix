@@ -174,3 +174,15 @@ def test_signed_camera_mount_translation(forward, right, yaw):
     result = project(cal, cal.lens.cx, cal.lens.cy)
     assert result.x_mm == pytest.approx(forward + 80 * math.cos(math.radians(yaw)))
     assert result.y_mm == pytest.approx(-right - 80 * math.sin(math.radians(yaw)))
+
+
+@pytest.mark.parametrize("identity", ["caf\u00e9", "cal-\uff11", "cal-\u00b2"])
+def test_non_ascii_calibration_identity_rejected(identity):
+    with pytest.raises(ProjectionError, match="Invalid calibration identity"):
+        replace(calibration(), calibration_id=identity)
+
+
+@pytest.mark.parametrize("identity", ["A", "Cal_1-v2", "a" * 96])
+def test_ascii_calibration_identity_preserved(identity):
+    cal = replace(calibration(), calibration_id=identity)
+    assert project(cal, 320, 240).calibration_id == identity

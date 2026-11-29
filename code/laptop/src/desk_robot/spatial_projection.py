@@ -47,6 +47,7 @@ class FloorProjectionCalibration:
             raise ProjectionError("Existing dock lens calibration required")
         if (type(self.calibration_id) is not str or not self.calibration_id
                 or len(self.calibration_id) > 96
+                or not self.calibration_id.isascii()
                 or not self.calibration_id.replace("_", "").replace("-", "").isalnum()):
             raise ProjectionError("Invalid calibration identity")
         for name, lo, hi in (
