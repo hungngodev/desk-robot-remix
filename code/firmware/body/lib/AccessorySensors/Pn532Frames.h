@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace desk_robot {
 // Bounded protocol adapter for Seeed Studio PN532's BSD-3-Clause I2C framing.
@@ -17,6 +18,8 @@ inline std::size_t pn532_encode(
     std::uint8_t* out, std::size_t capacity) {
   if (!out || (size && !body) || size > 16 || capacity < size + 9)
     return 0;
+  // Move the body before writing the header: callers may reuse the same buffer.
+  if (size) std::memmove(out + 7, body, size);
   const std::uint8_t length = static_cast<std::uint8_t>(size + 2);
   out[0] = 0; out[1] = 0; out[2] = 0xff;
   out[3] = length;
@@ -25,8 +28,7 @@ inline std::size_t pn532_encode(
   out[6] = cmd;
   std::uint8_t sum = static_cast<std::uint8_t>(0xd4U + cmd);
   for (std::size_t i = 0; i < size; ++i) {
-    out[7 + i] = body[i];
-    sum = static_cast<std::uint8_t>(sum + body[i]);
+    sum = static_cast<std::uint8_t>(sum + out[7 + i]);
   }
   out[7 + size] = static_cast<std::uint8_t>(-sum);
   out[8 + size] = 0; // postamble

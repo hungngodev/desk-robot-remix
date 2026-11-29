@@ -265,6 +265,28 @@ static void check_encoder_boundaries() {
   CHECK(out[9] == 0x55);
 }
 
+static void check_encoder_overlap() {
+  // Exercise all supported body lengths and overlapping offsets in both
+  // directions, including the header and checksum positions.
+  for (std::size_t size = 1; size <= 16; ++size) {
+    std::vector<std::uint8_t> body(size);
+    for (std::size_t i = 0; i < size; ++i)
+      body[i] = static_cast<std::uint8_t>(0xa0U + i);
+    std::vector<std::uint8_t> expected(size + 9);
+    CHECK(desk_robot::pn532_encode(0x4a, body.data(), size,
+                                  expected.data(), expected.size()) == expected.size());
+    for (std::size_t offset = 0; offset <= 48; ++offset) {
+      std::vector<std::uint8_t> storage(64, 0x55);
+      for (std::size_t i = 0; i < size; ++i) storage[offset + i] = body[i];
+      auto want = storage;
+      for (std::size_t i = 0; i < expected.size(); ++i) want[16 + i] = expected[i];
+      CHECK(desk_robot::pn532_encode(0x4a, storage.data() + offset, size,
+                                    storage.data() + 16, expected.size()) == expected.size());
+      CHECK(storage == want);
+    }
+  }
+}
+
 int main() {
   try {
     check_frame_boundaries();
@@ -272,6 +294,7 @@ int main() {
     check_tag_boundaries();
     check_scan_payload_boundaries();
     check_encoder_boundaries();
+    check_encoder_overlap();
     check_ats_and_wire_limit();
     const std::uint8_t sam[] = {1, 0x14, 1};
     std::vector<std::uint8_t> encoded(32, 0x55);
