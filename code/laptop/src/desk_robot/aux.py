@@ -54,7 +54,9 @@ def _fresh_aux_acquisition(
     compatibility must not turn one indefinitely cached sensor value into a
     succession of new live observations for the model.
     """
-    if not isinstance(reading, dict) or reading.get("valid") is not True:
+    if (not is_int_in_range(max_age_ms, 1, 0xffffffff)
+            or (previous_seq is not None and not is_int_in_range(previous_seq, 1, 0xffffffff))
+            or not isinstance(reading, dict) or reading.get("valid") is not True):
         return False
     seq, age = reading.get("seq"), reading.get("age_ms")
     if (type(seq) is not int or not 1 <= seq <= 0xffffffff
@@ -104,7 +106,8 @@ class NoseDialGate:
     ) -> bool:
         seqs, ages = angles.get("seq"), angles.get("age_ms")
         # Legacy packets remain raw diagnostics; they cannot generate turns.
-        if (threshold is None or boot_id is None
+        # Match RobotConfig's calibrated range even after runtime assignment.
+        if (not is_int_in_range(threshold, 80, 1800) or boot_id is None
                 or type(angles.get("boot_id")) is not int or angles["boot_id"] != boot_id
                 or not _array(seqs, 3, lambda n: is_uint(n, 0xffffffff))
                 or not _array(ages, 3, lambda n: is_uint(n, 0xffffffff))):
