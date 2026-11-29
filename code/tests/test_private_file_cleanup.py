@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
-from desk_robot.private_files import replace_private_text
+from desk_robot.private_files import read_private_text, replace_private_text
 
 
 @pytest.mark.parametrize("failure_type", [OSError, asyncio.CancelledError])
@@ -40,3 +40,34 @@ def test_failed_replacement_preserves_primary_error(tmp_path, monkeypatch, failu
     else:
         assert not leftovers
         assert not getattr(caught.value, "__notes__", [])
+
+
+@pytest.mark.parametrize("failure_type", [OSError, asyncio.CancelledError])
+def test_failed_read_preserves_primary_error(tmp_path, monkeypatch, failure_type):
+    path = tmp_path / "credentials.env"
+    path.touch(mode=0o600)
+    failure = failure_type("original failure")
+    real_close = os.close
+    opened_fd = None
+    close_calls = []
+
+    def fail_stat(fd):
+        nonlocal opened_fd
+        opened_fd = fd
+        raise failure
+
+    def fail_close(fd):
+        if fd != opened_fd:
+            return real_close(fd)
+        close_calls.append(fd)
+        real_close(fd)
+        raise OSError("private cleanup detail")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fail_stat)
+        patch.setattr(os, "close", fail_close)
+        with pytest.raises(failure_type) as caught:
+            read_private_text(path)
+    assert caught.value is failure
+    assert caught.value.__notes__ == ["Private credential descriptor cleanup failed"]
+    assert close_calls == [opened_fd]

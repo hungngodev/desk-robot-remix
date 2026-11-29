@@ -80,7 +80,13 @@ def read_private_text(path: Path, *, missing_ok: bool = False) -> str:
             raise ValueError("Credentials must be owner-only (chmod 600)")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             raw = stream.read(65537)
-    finally:
+    except BaseException as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            exc.add_note("Private credential descriptor cleanup failed")
+        raise
+    else:
         os.close(fd)
     if len(raw) > 65536:
         raise ValueError("Credential file is too large")
