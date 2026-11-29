@@ -281,3 +281,27 @@ def test_wave_setup_failure_closes_file_and_receiver(tmp_path, monkeypatch):
         assert stat.S_IMODE(output.stat().st_mode) == 0o600
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
             receiver.bind(("127.0.0.1", target))
+
+
+def test_output_setup_consumes_capture_deadline(tmp_path, monkeypatch):
+    output = tmp_path / "setup-delay.wav"
+    target = port()
+    now = [10.0]
+    real_wave_open = wave.open
+
+    def slow_wave_open(raw, mode):
+        writer = real_wave_open(raw, mode)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(b"ab" * 800, ("127.0.0.1", target))
+        now[0] += .2
+        return writer
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server.time, "monotonic", lambda: now[0])
+        patch.setattr(server.wave, "open", slow_wave_open)
+        with pytest.raises(ValueError, match="no valid PCM"):
+            server.capture("127.0.0.1", "127.0.0.1", target, 8000, 1, .1, output, consent=True)
+    with wave.open(str(output)) as wav:
+        assert wav.getnframes() == 0
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        receiver.bind(("127.0.0.1", target))

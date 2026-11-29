@@ -54,10 +54,11 @@ def capture(
         raise ValueError("invalid capture limits: duration below one PCM frame")
     written = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+        # Start the budget before the socket can queue any audio.
+        deadline = time.monotonic() + duration
         receiver.bind((bind, port))
         with open(output, "xb", opener=_private_opener) as raw, wave.open(raw, "wb") as wav:
             wav.setparams((channels, 2, samplerate, 0, "NONE", "not compressed"))
-            deadline = time.monotonic() + duration
             while remaining:
                 timeout = deadline - time.monotonic()
                 if timeout <= 0:
