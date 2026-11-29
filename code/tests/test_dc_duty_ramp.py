@@ -8,7 +8,8 @@ import pytest
 BODY = Path(__file__).resolve().parents[1] / "firmware/body"
 
 
-def test_dc_duty_ramp(tmp_path):
+@pytest.mark.parametrize("standard", ["c++11", "c++17"])
+def test_dc_duty_ramp(tmp_path, standard):
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
@@ -50,13 +51,29 @@ int main() {
         CHECK(ramp.update(reverse + 1000000U, request, true) == sign);
         CHECK(ramp.update(reverse + 1000001U, request, false) == 0);
         CHECK(ramp.update(reverse + 2000000U, request, true) == 0);
+
+        // Reverse before any duty accumulated, including across clock rollover.
+        ramp.reset();
+        CHECK(ramp.update(start, request, true) == 0);
+        const auto early_reverse = start + 20000U;
+        CHECK(ramp.update(early_reverse, -sign * 40, true) == 0);
+        CHECK(ramp.update(early_reverse, request, true) == 0);
+        CHECK(ramp.update(early_reverse + 12499U, request, true) == 0);
+        CHECK(ramp.update(early_reverse + 12500U, request, true) == sign);
+
+        // A backward timestamp or ambiguous half-range gap must not add duty.
+        CHECK(ramp.update(early_reverse + 12499U, request, true) == 0);
+        CHECK(ramp.update(early_reverse + 24999U, request, true) == sign);
+        const auto ambiguous = early_reverse + 24999U + 0x80000000U;
+        CHECK(ramp.update(ambiguous, request, true) == 0);
+        CHECK(ramp.update(ambiguous + 12500U, request, true) == sign);
     }
     return EXIT_SUCCESS;
 }
 '''
     binary = tmp_path / "dc_duty_ramp"
     subprocess.run(
-        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+        [compiler, f"-std={standard}", "-Wall", "-Wextra", "-Wconversion", "-Werror",
          "-I", str(BODY / "lib/BodyControl"), "-x", "c++", "-", "-o", str(binary)],
         input=source, text=True, capture_output=True, check=True, timeout=15,
     )
