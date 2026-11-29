@@ -69,3 +69,64 @@ def test_repeated_mixed_group_claims_match_rolling_reference():
         assert len(accepted) <= 10
         for other_size, limit in limits.items():
             assert budget.remaining(other_size) == max(0, limit - len(accepted))
+
+
+@pytest.mark.parametrize(
+    "bad", [float("nan"), float("inf"), -float("inf"), -1, True, "1000", 10**400]
+)
+@pytest.mark.parametrize("operation", ["remaining", "claim"])
+def test_invalid_clock_preserves_allowance(bad, operation):
+    now = [1000.0]
+    budget = RollingGroupBudget(lambda: now[0])
+    for _ in range(6):
+        budget.claim(2)
+    now[0] = bad
+    with pytest.raises(RuntimeError, match="Invalid fleet dialogue clock"):
+        getattr(budget, operation)(2)
+    now[0] = 1000.0
+    assert budget.remaining(2) == 0
+    now[0] = 1300.0
+    assert budget.remaining(2) == 6
+
+
+def test_clock_regression_preserves_history():
+    now = [1000.0]
+    budget = RollingGroupBudget(lambda: now[0])
+    budget.claim(2)
+    now[0] = 1100.0
+    assert budget.remaining(2) == 5
+    now[0] = 1099.0
+    with pytest.raises(RuntimeError, match="Invalid fleet dialogue clock"):
+        budget.claim(2)
+    now[0] = 1100.0
+    assert budget.remaining(2) == 5
+
+
+def test_claim_uses_one_clock_sample():
+    samples = iter([1000.0, 1300.0])
+    budget = RollingGroupBudget(lambda: next(samples))
+    budget.claim(2)
+    assert budget.remaining(2) == 6
+
+
+def test_clock_failure_sanitized_and_recoverable():
+    def clock():
+        if failing[0]:
+            raise ValueError("private clock detail")
+        return 1000.0
+
+    failing = [False]
+    budget = RollingGroupBudget(clock)
+    budget.claim(2)
+    failing[0] = True
+    with pytest.raises(RuntimeError, match="^Invalid fleet dialogue clock$") as exc:
+        budget.claim(2)
+    assert exc.value.__suppress_context__
+    failing[0] = False
+    assert budget.remaining(2) == 5
+
+
+def test_large_finite_timestamp_does_not_instantly_expire():
+    budget = RollingGroupBudget(lambda: 1e100)
+    budget.claim(2)
+    assert budget.remaining(2) == 5
