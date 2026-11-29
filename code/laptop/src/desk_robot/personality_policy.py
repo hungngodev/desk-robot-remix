@@ -24,12 +24,18 @@ _QUALIFICATION_NEGATION_RE = re.compile(
     r"|estimate|estimated|raw|approx|approximately)\b",
     re.IGNORECASE,
 )
+# Match the entire numeric token so signs, leading decimals and exponents
+# cannot be discarded before comparing against physical evidence.
+_DIGIT_NUM_PATTERN = (
+    r"(?<![\w.])([+\-−]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-]?\d+)?"
+    r"|nan|inf(?:inity)?))"
+)
 _DIGIT_VOLTAGE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*(mv|millivolts?|v|volts?)\b",
+    rf"{_DIGIT_NUM_PATTERN}\s*(mv|millivolts?|v|volts?)\b",
     re.IGNORECASE,
 )
 _DIGIT_PERCENT_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(\d+(?:\.\d+)?)\s*(?:%|(?:percent|per\s+cent)\b)"
+    rf"{_DIGIT_NUM_PATTERN}\s*(?:%|(?:percent|per\s+cent)\b)"
     r"(\s*(?:rh|relative\s+humidity|humidity)\b)?",
     re.IGNORECASE,
 )
@@ -184,7 +190,7 @@ def proactive_battery_claim_violates_receipt(
 
     voltage_claims: list[tuple[float, str]] = []
     for match in _DIGIT_VOLTAGE_RE.finditer(normalized):
-        val = float(match.group(1))
+        val = float(match.group(1).replace("−", "-"))
         if not math.isfinite(val):
             return True
         voltage_claims.append((val, match.group(2).lower()))
@@ -204,7 +210,7 @@ def proactive_battery_claim_violates_receipt(
 
     percent_claims: list[tuple[float, bool]] = []
     for match in _DIGIT_PERCENT_RE.finditer(normalized):
-        val = float(match.group(1))
+        val = float(match.group(1).replace("−", "-"))
         if not math.isfinite(val):
             return True
         percent_claims.append((val, bool(match.group(2))))
@@ -214,7 +220,11 @@ def proactive_battery_claim_violates_receipt(
             return True
         percent_claims.append((parsed, bool(match.group(2))))
     for val, explicit_humidity in percent_claims:
-        if explicit_humidity and expected_rh is not None and abs(val - expected_rh) <= 0.55:
+        if not 0 <= val <= 100:
+            return True
+        if explicit_humidity:
+            if expected_rh is None or abs(val - expected_rh) > 0.55:
+                return True
             continue
         if (
             not has_power_term

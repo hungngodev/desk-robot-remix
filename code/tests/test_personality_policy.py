@@ -8,6 +8,7 @@ from desk_robot.personality_policy import (
     expression_guidance,
     fleet_speech_elapsed,
     passive_interval,
+    proactive_battery_claim_violates_receipt,
     profile_waits_beyond_fleet_floor,
 )
 
@@ -126,3 +127,44 @@ def test_bounded_wait_elapsed_releases_calm_and_dramatic_after_peer_resets():
         assert profile_waits_beyond_fleet_floor(
             "calm", elapsed=125, base=120, wait_elapsed=bad_wait,
         )
+
+
+@pytest.mark.parametrize("claim", [
+    "48% humidity", "forty eight percent RH", "48 percent relative humidity",
+])
+@pytest.mark.parametrize("rh", [None, 3200, -1, True, math.nan])
+def test_explicit_humidity_never_borrows_battery(claim, rh):
+    receipt = {"source": "authenticated_wroom_read_only_aux_status", "data": {
+        "battery": {"percent": 48}, "sht41": {"rh_centi": rh},
+    }}
+    assert proactive_battery_claim_violates_receipt(claim, receipt)
+
+
+@pytest.mark.parametrize("claim", [
+    "Battery -48%", "Battery −48%", "Battery .48%", "Battery 1e-48%", "Cell -3.8 V",
+    "Battery NaN%", "Battery inf%", "Cell 1e999 V", "Cell -infinity V",
+])
+def test_numeric_claim_cannot_be_reinterpreted(claim):
+    receipt = {"source": "authenticated_wroom_read_only_aux_status", "data": {
+        "fuel_gauge": {"soc_centi": 4800, "cell_mv": 3800},
+    }}
+    assert proactive_battery_claim_violates_receipt(claim, receipt)
+
+
+@pytest.mark.parametrize("claim", ["100.5% battery", "100.5% humidity"])
+def test_claim_must_be_in_physical_percent_range(claim):
+    receipt = {"source": "authenticated_wroom_read_only_aux_status", "data": {
+        "battery": {"percent": 100}, "sht41": {"rh_centi": 10000},
+    }}
+    assert proactive_battery_claim_violates_receipt(claim, receipt)
+
+
+@pytest.mark.parametrize("claim", [
+    "48% battery", "32% humidity", "thirty two percent RH",
+    "Battery 48%, humidity 32% RH", "Cell 3.8 V", "Battery 4.8e1%",
+])
+def test_correct_typed_claim_still_allowed(claim):
+    receipt = {"source": "authenticated_wroom_read_only_aux_status", "data": {
+        "fuel_gauge": {"soc_centi": 4800, "cell_mv": 3800}, "sht41": {"rh_centi": 3200},
+    }}
+    assert not proactive_battery_claim_violates_receipt(claim, receipt)
