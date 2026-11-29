@@ -131,8 +131,12 @@ private:
                   "AEC output clock must match speaker rate");
     // Per-unit ESP-IDF private build setting, default 90 ms only as a bench
     // starting point. It is not a physical acoustic calibration.
+    // Mirror the generated Kconfig range before converting to unsigned samples.
+    static_assert(CONFIG_DESK_ROBOT_AEC_DELAY_MS >= 0 &&
+                  CONFIG_DESK_ROBOT_AEC_DELAY_MS <= 250,
+                  "Sense AEC delay must be within 0..250 ms");
     static constexpr uint32_t kDelaySamples =
-        CONFIG_DESK_ROBOT_AEC_DELAY_MS * (kMicRate / 1000);
+        static_cast<uint32_t>(CONFIG_DESK_ROBOT_AEC_DELAY_MS) * (kMicRate / 1000);
 #ifdef CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED
     // The captured digital reference already includes this delay. Require
     // zero for measuring absolute acoustic lag rather than residual lag.
@@ -140,11 +144,16 @@ private:
                   "Raw acoustic calibration capture needs AEC delay 0 ms");
 #endif
     static constexpr uint32_t kMaxGapSamples = kRingSize;
-    static_assert((kRingSize & (kRingSize - 1)) == 0);
+    static_assert(kRingSize != 0 && (kRingSize & (kRingSize - 1)) == 0,
+                  "Sense AEC ring must have a nonzero power-of-two size");
     // Reuse fixed bounded mic/reference frame scratch buffers instead of
     // allocating twice on every realtime 16 kHz microphone callback.
     // One capture reader owns the scratch buffers at a time.
     static constexpr int kMaxReadFrames = 2048;
+    static_assert(kMaxReadFrames > 0 &&
+                  static_cast<uint32_t>(kMaxReadFrames) <= kRingSize &&
+                  kDelaySamples <= kRingSize - static_cast<uint32_t>(kMaxReadFrames),
+                  "Sense AEC ring must fit the delay and maximum read window");
     std::atomic<bool> microphone_privacy_muted_{false};
     std::atomic<uint32_t> microphone_privacy_epoch_{0};
     std::mutex input_read_mutex_;
