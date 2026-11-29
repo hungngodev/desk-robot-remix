@@ -1210,6 +1210,33 @@ static void touch_sample_boundaries_survive_rollover() {
   CHECK(sparse.baseline_ready());
 }
 
+static void touch_rejects_nonchronological_samples() {
+  // A stale poll cannot qualify a baseline or publish a press/release.
+  for (const std::uint32_t start : {0U, 0xfffffff0U}) {
+    desk_robot::TouchDebounce touch;
+    CHECK(!touch.baseline_ready() && !touch.stable());
+    for (std::uint32_t phase = 0; phase < 3U; ++phase) {
+      const bool active = phase == 1U;
+      const std::uint32_t at = start + phase * 100U;
+      CHECK(!touch.poll(active, at));
+      CHECK(!touch.poll(active, at + 25U));
+      touch.observe(active, at + 40U);  // newer raw read, not a gesture sample
+      CHECK(!touch.poll(active, at + 39U));
+      CHECK(!touch.poll(active, at + 24U));
+      CHECK(!touch.poll(active, at + 40U + 0x80000000U));
+      CHECK(touch.baseline_ready() == (phase != 0U));
+      CHECK(touch.stable() == (phase == 2U));
+      // Stale opposite-level reads cannot replace the latest raw candidate.
+      touch.observe(!active, at + 38U);
+      CHECK(!touch.poll(!active, at + 39U));
+      CHECK(!touch.poll(active, at + 49U));
+      CHECK(touch.poll(active, at + 50U) == (phase != 0U));
+      CHECK(touch.baseline_ready() && touch.stable() == active);
+      CHECK(!touch.poll(active, at + 50U));
+    }
+  }
+}
+
 static void raw_touch_observations_restart_gesture_debounce() {
   desk_robot::TouchDebounce touch;
   CHECK(!touch.poll(false, 0));
@@ -4812,6 +4839,7 @@ int main() {
     stuck_touch_requires_real_release();
     rapid_touch_bursts_do_not_forge_edges();
     touch_sample_boundaries_survive_rollover();
+    touch_rejects_nonchronological_samples();
     raw_touch_observations_restart_gesture_debounce();
     touch_telemetry_never_grants_motion();
     raw_touch_trip_preempts_debounce_without_forging_a_tap();

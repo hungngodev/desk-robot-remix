@@ -289,6 +289,8 @@ int main(){
   assert(control.edges==1 && touch_debounce.stable() && output_calls==1);
   for(std::uint32_t t=60102;t<=60160;++t) sample(t,false);
   assert(!touch_debounce.stable() && control.edges==1);
+  // Advance through the uint32 clock domain without an ambiguous jump.
+  sample(0x70000000u,false); sample(0xe0000000u,false);
   sample(0xffffffe0u,true);
   sample(0xfffffff0u,true); assert(!touch_debounce.stable());
   sample(8u,true); assert(!touch_debounce.stable());
