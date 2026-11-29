@@ -122,20 +122,27 @@ void stored_cliff_calibration_v1() {
 void range_sample_clock_boundaries() {
   using desk_robot::range_sample_accepts;
   using desk_robot::range_sample_expired;
-  for (const auto previous : {0U, 1000U, 0xffffffffU - 100U}) {
-    CHECK(range_sample_accepts(false, previous, previous));
-    CHECK(!range_sample_accepts(true, previous, previous));
-    CHECK(range_sample_accepts(true, previous + 1U, previous));
-    CHECK(range_sample_accepts(true, previous + 0x7fffffffU, previous));
-    CHECK(!range_sample_accepts(true, previous + 0x80000000U, previous));
-    CHECK(!range_sample_accepts(true, previous - 1U, previous));
-    CHECK(!range_sample_expired(false, true, previous + 200U, previous));
-    CHECK(!range_sample_expired(false, false, previous + 351U, previous));
-    CHECK(!range_sample_expired(true, true, previous + 199U, previous));
-    CHECK(range_sample_expired(true, true, previous + 200U, previous));
-    CHECK(range_sample_expired(true, true, previous + 201U, previous));
-    CHECK(!range_sample_expired(true, false, previous + 350U, previous));
-    CHECK(range_sample_expired(true, false, previous + 351U, previous));
+  // Generate the timestamp with widened addition, independently of the
+  // production unsigned subtraction. Check both sides of every boundary.
+  const std::uint32_t previous_values[] = {
+      0U, 1U, 1000U, 0x7fffffffU, 0x80000000U,
+      0xffffffffU - 100U, 0xfffffffeU, 0xffffffffU};
+  const std::uint32_t elapsed_values[] = {
+      0U, 1U, 198U, 199U, 200U, 201U, 349U, 350U, 351U, 352U,
+      0x7ffffffeU, 0x7fffffffU, 0x80000000U, 0x80000001U,
+      0xfffffffeU, 0xffffffffU};
+  for (const auto previous : previous_values) {
+    for (const auto elapsed : elapsed_values) {
+      const auto now = static_cast<std::uint32_t>(
+          static_cast<std::uint64_t>(previous) + elapsed);
+      CHECK(range_sample_accepts(false, now, previous));
+      CHECK(range_sample_accepts(true, now, previous) ==
+            (elapsed != 0U && elapsed < 0x80000000U));
+      CHECK(!range_sample_expired(false, true, now, previous));
+      CHECK(!range_sample_expired(false, false, now, previous));
+      CHECK(range_sample_expired(true, true, now, previous) == (elapsed >= 200U));
+      CHECK(range_sample_expired(true, false, now, previous) == (elapsed >= 351U));
+    }
   }
 }
 
