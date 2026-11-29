@@ -60,7 +60,7 @@ struct Recovery {
   unsigned starts = 0, steps = 0;
   bool pending = false, ready = false;
   void begin() { ++starts; pending = true; }
-  void reset() { starts = steps = 0; pending = ready = false; }
+  void reset() { pending = ready = false; }
   bool active() const { return pending; }
   bool step(Bus&, uint32_t) {
     ++steps;
@@ -98,13 +98,12 @@ int main() {
   assert(bme_started && bme_probes == 1);
   // Default-off thermal consent blocks AMG8833 recovery even when fitted.
   recover_sensors(clock_ms);
-  assert(amg_recovery.starts == 0);
-  if (ROOM_AMG_FITTED) {
-    for (const char ch : std::string("AMG_CONSENT ON\n")) {
-      thermal_consent.consume(static_cast<uint8_t>(ch));
-    }
-    assert(thermal_consent.allowed());
+  assert(amg_recovery.starts == 0 && amg_recovery.steps == 0);
+  // A runtime grant cannot override the compile-time hardware profile.
+  for (const char ch : std::string("AMG_CONSENT ON\n")) {
+    thermal_consent.consume(static_cast<uint8_t>(ch));
   }
+  assert(thermal_consent.allowed());
   recover_sensors(clock_ms);
   assert(amg_recovery.starts == ROOM_AMG_FITTED);
   recover_sensors(clock_ms);
@@ -121,7 +120,7 @@ int main() {
   if (ROOM_AMG_FITTED) {
     assert(telemetry.output.str().find("\"pixels_c\":[25") != std::string::npos);
   } else {
-    assert(amg_recovery.steps == 0);
+    assert(amg_recovery.starts == 0 && amg_recovery.steps == 0);
     assert(!thermal_valid);
     assert(telemetry.output.str() == "\"amg8833\":{\"valid\":false}");
   }
