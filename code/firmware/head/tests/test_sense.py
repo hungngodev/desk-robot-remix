@@ -2808,9 +2808,12 @@ public:
         status_label_->hidden = false;
         notification_text.clear();
     }
-    virtual void ShowNotification(const char* value, int = 3000) {
+    virtual void ShowNotification(const char* value, int duration = 3000) {
         DisplayLockGuard lock(this);
         if (!status_label_) return;
+        // Match the pinned upstream signed microsecond conversion so UBSan
+        // catches an unguarded duration before it can reach the timer.
+        notification_duration_us = duration * 1000;
         status_label_->hidden = true;
         notification_text = value;
     }
@@ -2820,6 +2823,7 @@ public:
     std::string Status() const { return status_label_->text; }
     bool StatusVisible() const { return !status_label_->hidden; }
     int status_writes = 0;
+    int notification_duration_us = 0;
     std::string notification_text;
     virtual bool SetEmotion(const char* value) {
         DisplayLockGuard lock(this);
@@ -2864,6 +2868,7 @@ protected:
 #include "../sense/face_speech_envelope.hpp"
 #include <array>
 #include <cassert>
+#include <limits>
 #include <thread>
 using Framebuffer = std::array<unsigned char, 128 * 64>;
 
@@ -2992,6 +2997,33 @@ int main() {
     desk_robot::LocalEyeDisplay display;
     OledDisplay* upstream = &display;
     display.SetupUI();
+    // Invalid cosmetic notifications must not hide the normal status or
+    // replace a valid notice. Both virtual overloads share the same guard.
+    constexpr int max_ms = std::numeric_limits<int>::max() / 1000;
+    const auto invalid_durations = {
+        std::numeric_limits<int>::min(), -1, 0, max_ms + 1,
+        std::numeric_limits<int>::max()
+    };
+    for (int duration : invalid_durations) {
+        upstream->ShowNotification("invalid", duration);
+        upstream->ShowNotification(std::string("invalid"), duration);
+        assert(display.StatusVisible() && display.notification_text.empty());
+        assert(display.notification_duration_us == 0);
+    }
+    upstream->ShowNotification("one millisecond", 1);
+    assert(!display.StatusVisible() && display.notification_duration_us == 1000);
+    upstream->ShowNotification("default");
+    assert(display.notification_duration_us == 3000000);
+    upstream->ShowNotification(std::string("maximum"), max_ms);
+    assert(display.notification_text == "maximum");
+    assert(display.notification_duration_us == max_ms * 1000);
+    for (int duration : invalid_durations) {
+        upstream->ShowNotification("invalid", duration);
+        upstream->ShowNotification(std::string("invalid"), duration);
+        assert(!display.StatusVisible() && display.notification_text == "maximum");
+        assert(display.notification_duration_us == max_ms * 1000);
+    }
+    upstream->SetStatus("Initializing");
     auto* popup = display.BatteryPopup();
     assert(screen.children.size() == 2 && screen.children.back() == popup);
     auto* layer = screen.children.at(0);

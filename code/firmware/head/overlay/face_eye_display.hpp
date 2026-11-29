@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 
 #include "display/oled_display.h"
@@ -102,7 +103,11 @@ public:
     }
 
     void ShowNotification(const char* notification, int duration_ms = 3000) override {
-        if (!notification) return;
+        // Pinned Xiaozhi multiplies the signed int duration by 1000 before
+        // passing it to esp_timer_start_once. Reject invalid intervals before
+        // it can hide the status label or overflow the microsecond conversion.
+        if (!notification || duration_ms <= 0 ||
+            duration_ms > std::numeric_limits<int>::max() / 1000) return;
         DisplayLockGuard lock(this);
         if (!lock || local_status_ != FaceStatus::kNormal) return;
         OledDisplay::ShowNotification(notification, duration_ms);
