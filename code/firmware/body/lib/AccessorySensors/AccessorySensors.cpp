@@ -494,7 +494,9 @@ void AccessorySensors::climate(std::uint32_t now_ms) {
     else { const int v = wire_->read(); if (v < 0) c.valid = false;
            else b[i] = static_cast<std::uint8_t>(v); }
   }
-  sht41_accept_frame(c, b, now_ms, c.valid);
+  // Like ADS1115, age the sample from the conversion command, not the
+  // later mux visit that retrieves the completed single-shot result.
+  sht41_accept_frame(c, b, sht_started_, c.valid);
   sht_pending_ = false;
 }
 void AccessorySensors::barometer(std::uint32_t now_ms) {

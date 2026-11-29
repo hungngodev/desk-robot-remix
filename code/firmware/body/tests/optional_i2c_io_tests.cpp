@@ -421,6 +421,26 @@ static void check_short_power_reads() {
     CHECK(sensors.readings().gauge.monitor_sample_seq > before.monitor_sample_seq);
   }
 }
+static void check_sht_conversion_timestamp() {
+  // Lane 3 issues the command on slot 2 and reads it seven slots later.
+  // Include a command at timestamp zero and a conversion spanning rollover.
+  for (const std::uint32_t base : {0U, 0xffffffe8U, 0xffffffc0U}) {
+    TwoWire wire;
+    desk_robot::AccessorySensors sensors;
+    CHECK(sensors.begin(wire));
+    for (std::uint32_t offset = 0; offset < 108U; offset += 12U)
+      CHECK(sensors.poll(base + offset));
+    CHECK(!sensors.readings().climate.valid);
+    CHECK(sensors.readings().climate.sample_seq == 0U);
+    CHECK(sensors.poll(base + 108U));
+    const auto& c = sensors.readings().climate;
+    CHECK(c.valid && c.sample_seq == 1U);
+    CHECK(c.at_ms == base + 24U);
+    CHECK(base + 108U - c.at_ms == 84U);
+    CHECK(!wire.unsafe_parallel_mux);
+  }
+}
+
 static void check_sht_crc_provenance() {
   // The bus-access callback runs immediately after requestFrom(), before
   // the production poller consumes the six bytes. Corrupt just one CRC.
@@ -645,6 +665,7 @@ int main() {
     check_cap_transport_faults();
     check_uniform_sensor_faults();
     check_cap_interrupted_recovery();
+    check_sht_conversion_timestamp();
     check_sht_crc_provenance();
     check_mux_write_boundary();
     check_empty_accessory_mux();
@@ -1466,7 +1487,7 @@ int main() {
     CHECK(climate_fault.readings().climate.valid);
     CHECK(climate_fault.readings().climate.sample_seq ==
           pre_fault_climate.sample_seq + 1U);
-    CHECK(climate_fault.readings().climate.at_ms == 864U);
+    CHECK(climate_fault.readings().climate.at_ms == 780U);
     CHECK(!climate_fault_wire.unsafe_parallel_mux);
     CHECK(climate_fault_wire.ranges == 0 && climate_fault_wire.extras == 0);
     // A shared mux failure invalidates BOTH ADS1115 channels, not only
