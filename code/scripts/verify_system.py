@@ -30,10 +30,12 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
             ("python-lint", [sys.executable, "-m", "ruff", "check",
                              "laptop/src", "laptop/server/overlay",
                              "laptop/server", "tests", "scripts",
-                             # Match CI's explicitly pinned head overlay Python
-                             # targets, without recursively linting vendor C++.
+                             # Match CI's head Python files and test directory.
+                             "firmware/head/audio_debug_server.py",
                              "firmware/head/install_overlay.py",
-                             "firmware/head/private_config.py"], CODE, 180),
+                             "firmware/head/private_config.py",
+                             "firmware/head/verify_sense_ci_assets.py",
+                             "firmware/head/tests"], CODE, 180),
         ]
     if suite in ("body", "all"):
         jobs += [
@@ -43,7 +45,7 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
             ("body-compile", ["cmake", "--build", str(build),
                               "--parallel", "2"], ROOT, 300),
             ("body-ctest", ["ctest", "--test-dir", str(build),
-                            "--output-on-failure"], ROOT, 300),
+                            "--output-on-failure", "--no-tests=error"], ROOT, 300),
         ]
     if suite in ("wroom", "all"):
         jobs += [
@@ -64,6 +66,11 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
                              "--board", "sense"], CODE, 2100)
         )
     if suite in ("room", "all"):
+        jobs.append(
+            ("room-host-tests", [sys.executable,
+                                 str(CODE / "scripts/verify_room_station_host.py")],
+             ROOT, 1200)
+        )
         jobs += [
             (f"room-{env}", ["pio", "run", "-d",
                              str(CODE / "firmware/room_station"), "-e", env],

@@ -25,7 +25,7 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
         "wroom-esp32_dc_integrated_lab",
         "wroom-esp32_servo_center_bench",
         "wroom-esp32_stepper", "wroom-esp32dev",
-        "wroom-esp32_vl53l0x_bench", "sense-build",
+        "wroom-esp32_vl53l0x_bench", "sense-build", "room-host-tests",
         "room-feather_nrf52840_room_bench",
         "room-feather_nrf52840_room_full",
         "room-feather_nrf52840_room_bench_thermal",
@@ -34,7 +34,7 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
     ]
     assert verify.steps("body", tmp_path)[-1][0] == "body-ctest"
     assert [job[0] for job in verify.steps("room", tmp_path)] == [
-        "room-feather_nrf52840_room_bench",
+        "room-host-tests", "room-feather_nrf52840_room_bench",
         "room-feather_nrf52840_room_full",
         "room-feather_nrf52840_room_bench_thermal",
         "room-feather_nrf52840_room_full_thermal",
@@ -42,9 +42,21 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
     assert [job[0] for job in verify.steps("dock", tmp_path)] == [
         "dock-01", "dock-02", "dock-03", "dock-04", "dock-05"
     ]
-    assert len(verify.steps("all", tmp_path)) == 26
+    assert len(names) == len(set(names)) == 27
     with pytest.raises(ValueError):
         verify.steps("physical-accepted-by-a-badge", tmp_path)
+
+
+def test_native_room_runner_and_empty_body_suite_guard(tmp_path):
+    for suite in ("room", "all"):
+        jobs = {name: (argv, cwd, timeout) for name, argv, cwd, timeout in
+                verify.steps(suite, tmp_path)}
+        assert jobs["room-host-tests"] == (
+            [verify.sys.executable, str(verify.CODE / "scripts/verify_room_station_host.py")],
+            ROOT, 1200,
+        )
+    body = {name: argv for name, argv, _, _ in verify.steps("body", tmp_path)}
+    assert "--no-tests=error" in body["body-ctest"]
 
 
 def test_all_five_ci_jobs_check_the_reviewed_pr_head_not_synthetic_merge():
@@ -76,11 +88,12 @@ def test_local_lint_covers_same_head_python_sources_as_ci(tmp_path):
     local_paths = set(jobs["python-lint"][4:])
     workflow = (ROOT / ".github/workflows/host-verification.yml").read_text()
     assert "ruff check laptop/src laptop/server/overlay " in workflow
-    for name in ("install_overlay.py", "private_config.py"):
-        target = "firmware/head/" + name
-        assert target in local_paths
-        assert (ROOT / "code" / target).is_file()
-    assert "firmware/head/*.py" in workflow
+    head = ROOT / "code/firmware/head"
+    expected = {"firmware/head/" + path.name for path in head.glob("*.py")}
+    assert expected
+    assert expected <= local_paths
+    assert "firmware/head/tests" in local_paths
+    assert "firmware/head/*.py firmware/head/tests" in workflow
 
 
 def test_every_declared_platformio_environment_is_exercised(tmp_path):
@@ -98,7 +111,10 @@ def test_every_declared_platformio_environment_is_exercised(tmp_path):
         expected = {prefix + name for name in environments}
         if directory == "dock":
             expected = {"dock-" + name[-2:] for name in environments}
-        assert {stage for stage in stages if stage.startswith(prefix)} == expected
+        actual = {stage for stage in stages if stage.startswith(prefix)}
+        if directory == "room_station":
+            actual.remove("room-host-tests")
+        assert actual == expected
 
 
 def test_github_actions_also_compiles_all_body_and_room_envs():
