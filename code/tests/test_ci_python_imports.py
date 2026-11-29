@@ -171,7 +171,15 @@ _EXTERNAL_MODULES = {
 def _surface_imports(source, *, path, local, project):
     required = _names(project["dependencies"])
     extras = project["optional-dependencies"]
-    if path.startswith("scripts/"):
+    if path.startswith("firmware/head/"):
+        # Head provisioning runs outside the Mac venv.
+        required = set()
+    elif path.startswith("laptop/server/") and not path.startswith("laptop/server/overlay/"):
+        # Standalone Xiaozhi launcher/configuration only require PyYAML.
+        required &= {"pyyaml"} if path in {
+            "laptop/server/configure.py", "laptop/server/run_server.py",
+        } else set()
+    elif path.startswith("scripts/"):
         extra = _SCRIPT_EXTRAS.get(path.removeprefix("scripts/"))
         if extra:
             group, distribution = extra
@@ -190,12 +198,24 @@ def _surface_imports(source, *, path, local, project):
     )
 
 
+_SURFACE_ROOTS = ("scripts", "laptop/server", "firmware/head")
+_SURFACE_EXCLUDED_DIRS = {"build", "private", "tests", "__pycache__", ".venv", "upstream"}
+
+
+def _surface_paths(root):
+    return sorted(
+        path for path in root.rglob("*.py")
+        if not _SURFACE_EXCLUDED_DIRS.intersection(path.relative_to(root).parts[:-1])
+    )
+
+
 def test_script_and_overlay_imports_match_dependency_owners():
     code = Path(__file__).resolve().parents[1]
     project = tomllib.loads((code / "pyproject.toml").read_text())["project"]
     errors = []
-    for root in (code / "scripts", code / "laptop/server/overlay"):
-        paths = sorted(root.rglob("*.py"))
+    for surface in _SURFACE_ROOTS:
+        root = code / surface
+        paths = _surface_paths(root)
         assert paths, f"No Python sources under {root}"
         for path in paths:
             relative = path.relative_to(code).as_posix()
@@ -206,7 +226,7 @@ def test_script_and_overlay_imports_match_dependency_owners():
                     path.read_text(), path=relative, local=local, project=project
                 )
             )
-    assert not errors, "Undeclared script or overlay imports:\n" + "\n".join(errors)
+    assert not errors, "Undeclared script, server or head imports:\n" + "\n".join(errors)
 
 
 @pytest.mark.parametrize(
@@ -224,11 +244,17 @@ def test_script_and_overlay_imports_match_dependency_owners():
         ("laptop/server/overlay/desk_robot_native_omni.py", "import opuslib_next", []),
         ("laptop/server/overlay/desk_robot_tools.py", "import opuslib_next", ["1: opuslib_next"]),
         ("laptop/server/overlay/new.py", "import pytest, cv2", ["1: pytest", "1: cv2"]),
+        ("laptop/server/configure.py", "import yaml", []),
+        ("laptop/server/run_server.py", "import yaml, httpx", ["1: httpx"]),
+        ("laptop/server/install_overlay.py", "import yaml", ["1: yaml"]),
+        ("firmware/head/private_config.py", "from desk_robot.private_files import read_private_env", []),
+        ("firmware/head/audio_debug_server.py", "import wave, yaml", ["1: yaml"]),
+        ("firmware/head/nested/new.py", "def run():\n    import httpx", ["2: httpx"]),
     ],
 )
 def test_surface_dependency_policy_is_scoped(path, source, expected):
     project = {
-        "dependencies": ["httpx>=0.27"],
+        "dependencies": ["httpx>=0.27", "PyYAML>=6"],
         "optional-dependencies": {
             "vision": ["opencv-python", "ultralytics"],
             "room": ["pyserial"],
@@ -247,6 +273,7 @@ def test_surface_dependency_policy_is_scoped(path, source, expected):
         ("scripts/serial_bench.py", "room", "serial"),
         ("scripts/omni_duplex_smoke.py", "dev", "aiohttp"),
         ("laptop/server/overlay/desk_robot_bridge.py", "dev", "aiohttp"),
+        ("laptop/server/configure.py", "dev", "yaml"),
     ],
 )
 def test_surface_dependency_policy_rejects_removed_extra(path, group, module):
@@ -254,6 +281,20 @@ def test_surface_dependency_policy_rejects_removed_extra(path, group, module):
     assert _surface_imports(
         f"import {module}", path=path, local=set(), project=project
     ) == [f"1: {module}"]
+
+
+@pytest.mark.parametrize("surface", _SURFACE_ROOTS)
+def test_surface_inventory_excludes_generated_and_test_sources(tmp_path, surface):
+    root = tmp_path / surface
+    names = ("main.py", "nested/new.py", "tests/test_tool.py", "build/generated.py",
+             "private/local.py", "upstream/vendor.py")
+    for name in names:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    assert [path.relative_to(root).as_posix() for path in _surface_paths(root)] == [
+        "main.py", "nested/new.py",
+    ]
 
 
 @pytest.mark.parametrize("flag", [
