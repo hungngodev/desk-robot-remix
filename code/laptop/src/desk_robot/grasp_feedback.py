@@ -180,6 +180,13 @@ async def verify_grasp_hold(
     tactile["grasped"] = False
     if require_current is not None:
         require_current()
+    baseline = tactile.get("baseline_raw")
+    previous_seq = tactile.get("jaw_seq")
+    previous_boot = tactile.get("boot_id")
+    if (type(baseline) is not int or not -32768 < baseline < 32767
+            or type(previous_seq) is not int or not 1 <= previous_seq <= 0xffffffff
+            or type(previous_boot) is not int or not 1 <= previous_boot <= 0xffffffff):
+        raise OperationError("grasp_unverified: invalid retained tactile evidence")
     threshold = calibration.grip_force_delta_raw
     ceiling = calibration.grip_force_limit_raw
     if threshold is None or ceiling is None:
@@ -201,20 +208,20 @@ async def verify_grasp_hold(
                 if (sample.get("robot_id") != robot_id
                         or group.get("jaw_valid") is not True
                         or type(boot) is not int or not 1 <= boot <= 0xffffffff
-                        or boot != tactile["boot_id"]
+                        or boot != previous_boot
                         or type(age) is not int
                         or time.monotonic() >= started + (500 - age) / 1000):
                     raise ValueError("Invalid jaw identity or acquisition age")
-                if _fresh_jaw_sequence(seq, tactile["jaw_seq"]):
+                if _fresh_jaw_sequence(seq, previous_seq):
                     break
-                if seq != tactile["jaw_seq"] or attempt == _JAW_MAX_POLLS - 1:
+                if seq != previous_seq or attempt == _JAW_MAX_POLLS - 1:
                     raise ValueError("No new ADS1115 hold sample")
                 await asyncio.sleep(_JAW_POLL_INTERVAL_S)
             else:
                 raise ValueError("No new ADS1115 hold sample")
     except (KeyError, TypeError, ValueError, TimeoutError) as exc:
         raise OperationError("grasp_unverified: fresh jaw hold evidence required") from exc
-    delta = (measured - tactile["baseline_raw"]) * calibration.grip_force_sign
+    delta = (measured - baseline) * calibration.grip_force_sign
     if delta <= -threshold or delta >= ceiling:
         raise OperationError("grasp_unverified: contradictory or excessive jaw force")
     if delta < threshold:

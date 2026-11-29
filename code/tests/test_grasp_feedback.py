@@ -1448,3 +1448,39 @@ async def test_hold_rejects_adc_rail_even_at_plausible_contact_delta(rail, sign,
         assert tactile["jaw_seq"] == 12
         assert tactile["contact_delta_raw"] == 139
     assert head.commands == []
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("baseline_raw", float("nan")), ("baseline_raw", float("inf")),
+    ("baseline_raw", True), ("baseline_raw", -32768), ("baseline_raw", 32767),
+    ("baseline_raw", 65536), ("baseline_raw", None),
+    ("jaw_seq", 0), ("jaw_seq", -1), ("jaw_seq", 0x10000000b),
+    ("jaw_seq", True), ("jaw_seq", 11.0),
+    ("boot_id", True), ("boot_id", 5103.0), ("boot_id", 0),
+])
+async def test_hold_rejects_invalid_retained_tactile_evidence(field, bad):
+    from desk_robot.grasp_feedback import verify_grasp_hold
+
+    tactile = {"grasped": True, "jaw_seq": 11, "boot_id": 5103,
+               "baseline_raw": 100, "contact_delta_raw": 150}
+    tactile[field] = bad
+    head = FakeHead([(240, 12)])
+    with pytest.raises(OperationError, match="invalid retained tactile evidence"):
+        await verify_grasp_hold(head, Settings(), tactile, robot_id="robot-01")
+    assert tactile["grasped"] is False
+    assert tactile["contact_delta_raw"] == 150
+    assert head.seq == 0
+    assert head.commands == []
+
+
+async def test_hold_retained_sequence_wrap():
+    from desk_robot.grasp_feedback import verify_grasp_hold
+
+    tactile = {"grasped": True, "jaw_seq": 0xffffffff, "boot_id": 5103,
+               "baseline_raw": 100, "contact_delta_raw": 150}
+    head = FakeHead([(240, 1)])
+    await verify_grasp_hold(head, Settings(), tactile, robot_id="robot-01")
+    assert tactile["grasped"] is True
+    assert tactile["jaw_seq"] == 1
+    assert tactile["contact_delta_raw"] == 140
+    assert head.commands == []
