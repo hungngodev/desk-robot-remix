@@ -212,6 +212,46 @@ void genuine_uint32_wrap_and_bumper_are_preserved() {
   CHECK(body.state().bumper_raw);
   CHECK(!body.state().armed);
 }
+
+void modular_ordering_and_freshness_boundaries() {
+  McpContactEvidence evidence;
+  CHECK(!evidence.reed_closed() && !evidence.pir_active());
+  CHECK(!evidence.observe(McpOptionalRaw{}, 0U));
+  // The source time is near rollover, but its age is exactly the allowed limit.
+  const auto cached = reading(9U, 0xffffff80U, true, true);
+  CHECK(evidence.observe(cached, 0x7aU));
+  CHECK(evidence.reed_closed() && evidence.pir_active());
+  CHECK(!evidence.observe(cached, 0x7bU));
+  CHECK(!evidence.reed_closed() && !evidence.pir_active());
+  // A one millisecond future source timestamp must not look fresh.
+  CHECK(!evidence.observe(reading(10U, 0U, true, true), 0xffffffffU));
+  CHECK(!evidence.observe(reading(0U, 0U, true, true), 0U));
+  // Sequence and timestamp half-range boundaries are ambiguous, not newer.
+  CHECK(evidence.observe(reading(1U, 10U, false, false), 10U));
+  CHECK(!evidence.observe(reading(0x80000001U, 11U, true, true), 11U));
+  CHECK(!evidence.reed_closed() && !evidence.pir_active());
+  CHECK(evidence.observe(reading(1U, 10U, false, false), 10U));
+  CHECK(!evidence.observe(reading(2U, 0x8000000aU, true, true), 0x8000000aU));
+  CHECK(evidence.observe(reading(1U, 10U, false, false), 10U));
+  CHECK(!evidence.observe(reading(2U, 10U, true, true), 10U));
+  CHECK(evidence.observe(reading(1U, 10U, false, false), 10U));
+  CHECK(!evidence.observe(reading(1U, 11U, false, false), 11U));
+  // The exact 250 ms acquisition gap remains continuous across rollover.
+  CHECK(evidence.observe(reading(0xfffffffeU, 0xffffff00U, false, false), 0xffffff00U));
+  CHECK(evidence.observe(reading(0xffffffffU, 0xfffffffaU, true, true), 0xfffffffaU));
+  CHECK(evidence.observe(reading(1U, 0xf4U, true, true), 0xf4U));
+  CHECK(!evidence.reed_closed() && !evidence.pir_active());
+  CHECK(evidence.observe(reading(2U, 0xf5U, true, true), 0xf5U));
+  CHECK(evidence.reed_closed() && evidence.pir_active());
+  // Many independent conversions cannot wrap the saturating uint8 streak.
+  for (std::uint32_t i = 1; i <= 1024U; ++i) {
+    CHECK(evidence.observe(reading(2U + i, 0xf5U + i, true, true), 0xf5U + i));
+    CHECK(evidence.reed_closed() && evidence.pir_active());
+  }
+  evidence.reset();
+  CHECK(!evidence.reed_closed() && !evidence.pir_active());
+  CHECK(evidence.observe(reading(1U, 0U, false, false), 0U));
+}
 } // namespace
 
 int main() {
@@ -223,7 +263,8 @@ int main() {
     stale_replay_and_conflicting_cache_rebaseline();
     acquisition_gaps_cannot_fabricate_edges();
     genuine_uint32_wrap_and_bumper_are_preserved();
-    std::cout << "seven MCP GPIOB acquisition provenance tests passed\n";
+    modular_ordering_and_freshness_boundaries();
+    std::cout << "eight MCP GPIOB acquisition provenance tests passed\n";
     return 0;
   } catch (const std::exception& exc) {
     std::cerr << "FAIL " << exc.what() << '\n';
