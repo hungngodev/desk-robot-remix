@@ -19,6 +19,7 @@ from pydantic import (
     PrivateAttr,
     StrictBool,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -197,6 +198,25 @@ class Settings(BaseModel):
     max_job_seconds: float = Field(default=45, strict=True, ge=1, le=120)
     trials_file: Path = Path("../../docs/records/physical-trials.csv")
     memory_dir: Path = Path("../data/private/memory")
+
+    @field_validator("dock_station_markers", mode="before")
+    @classmethod
+    def validate_dock_station_markers(cls, value: object) -> object:
+        if not isinstance(value, Mapping):
+            return value
+        normalized = {}
+        for beacon, marker in value.items():
+            # TOML table keys are strings; accept only canonical decimal IDs.
+            if type(beacon) is str and beacon in ("1", "2", "3", "4", "5"):
+                beacon = int(beacon)
+            if (
+                type(beacon) is not int or not 1 <= beacon <= 5
+                or type(marker) is not int or not 0 <= marker <= 586
+                or beacon in normalized
+            ):
+                raise ValueError("Invalid or duplicate dock station identity")
+            normalized[beacon] = marker
+        return normalized
 
     def model_post_init(self, __context: object) -> None:
         # A boot-time live grant also needs a local monotonic admission fence.

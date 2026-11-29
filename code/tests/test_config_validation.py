@@ -384,3 +384,33 @@ def test_unsupported_body_safety_fields_reject_every_value(field, value):
         Settings(robots=[_robot()], **{field: value})
     with pytest.raises(ValueError, match=field):
         RobotConfig(**_robot(), **{field: value})
+
+
+@pytest.mark.parametrize("mapping", [
+    {True: 7}, {1.0: 7}, {"01": 7}, {1: True}, {1: 7.0}, {1: "7"},
+    {1: 7, "1": 8}, {0: 7}, {6: 7}, {1: -1}, {1: 587},
+    {1: float("nan")}, {1: float("inf")}, {1: None},
+])
+def test_dock_station_map_rejects_invalid_identity_before_coercion(mapping):
+    with pytest.raises(ValueError, match="dock_station_markers"):
+        Settings(robots=[_robot()], dock_station_markers=mapping)
+
+
+@pytest.mark.parametrize("mapping", [{1: 0, 5: 586}, {"1": 0, "5": 586}])
+def test_dock_station_map_accepts_canonical_identity_boundaries(mapping):
+    settings = Settings(robots=[_robot()], dock_station_markers=mapping)
+    assert settings.dock_station_markers == {1: 0, 5: 586}
+    assert settings.robots[0].dock_motion_qualified is False
+
+
+def test_dock_station_map_toml_keys_remain_supported(tmp_path):
+    path = _file(tmp_path)
+    path.write_text(path.read_text() + '\n[dock_station_markers]\n1 = 0\n5 = 586\n')
+    assert load_settings(path).dock_station_markers == {1: 0, 5: 586}
+
+
+def test_dock_station_map_rejected_value_is_not_in_diagnostic(tmp_path):
+    marker = "synthetic-private-marker"
+    with pytest.raises(ValueError, match="dock_station_markers") as error:
+        load_settings(_file(tmp_path), overrides={"dock_station_markers": {1: marker}})
+    assert marker not in str(error.value)
