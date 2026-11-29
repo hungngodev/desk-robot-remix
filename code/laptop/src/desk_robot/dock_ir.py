@@ -28,7 +28,8 @@ _KNOWN_DOCK_CODES = frozenset(dock_beacon_code(i) for i in range(1, 6))
 
 def _validate_receipt_fields(data: dict, robot_id: str, elapsed_ms: float) -> None:
     """Check robot identity, types, authority and per-receiver freshness."""
-    if not isinstance(data, dict) or data.get("robot_id") != robot_id:
+    if (type(robot_id) is not str or not robot_id
+            or not isinstance(data, dict) or data.get("robot_id") != robot_id):
         raise ValueError("Wrong or missing NEC receiver robot identity")
     for key in ("left_valid", "right_valid", "match"):
         if type(data.get(key)) is not bool:
@@ -111,7 +112,9 @@ def validate_ir(data: dict, robot_id: str, *,
 def validate_motion_ir(data: dict, robot_id: str, *,
                        expected_dock_id: int, elapsed_ms: float,
                        require_receiver_codes: bool = False) -> dict:
-    """Require positive freshness budget for a new matched-beacon motor pulse."""
+    """Require an assigned dock and positive freshness budget for a motor pulse."""
+    if expected_dock_id is None:
+        raise ValueError("An assigned physical dock ID from 1 to 5 is required")
     reading = validate_ir(
         data, robot_id, expected_dock_id=expected_dock_id, elapsed_ms=elapsed_ms,
         require_receiver_codes=require_receiver_codes,

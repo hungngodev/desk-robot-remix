@@ -7,7 +7,7 @@ command or charger output.
 import httpx
 import pytest
 from desk_robot.config import RobotConfig, Settings
-from desk_robot.dock_ir import dock_beacon_code, validate_ir
+from desk_robot.dock_ir import dock_beacon_code, validate_ir, validate_motion_ir
 from desk_robot.transport import HeadError, HttpHead
 
 
@@ -228,3 +228,48 @@ def test_matched_nec_receiver_age_separation_respects_firmware_bound(
         # Individual fresh observations can still be reported as unmatched.
         reading.update(match=False, code=0)
         assert validate_ir(reading, "robot-01") == reading
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_motion_ir_requires_assigned_dock_even_for_unmatched_receipts(matched):
+    reading = evidence()
+    if not matched:
+        reading.update(match=False, code=0, left_valid=False, right_valid=False)
+    reading.update(left_code=reading["code"], right_code=reading["code"])
+    assert validate_ir(reading, "robot-01", require_receiver_codes=True) == reading
+    with pytest.raises(ValueError, match="assigned physical dock ID"):
+        validate_motion_ir(
+            reading, "robot-01", expected_dock_id=None, elapsed_ms=0,
+            require_receiver_codes=True,
+        )
+    assert validate_motion_ir(
+        reading, "robot-01", expected_dock_id=4, elapsed_ms=0,
+        require_receiver_codes=True,
+    ) == reading
+
+
+@pytest.mark.parametrize("invalid_id", [None, "", True, 1])
+def test_ir_rejects_missing_or_non_string_robot_identity(invalid_id):
+    reading = evidence()
+    reading["robot_id"] = invalid_id
+    with pytest.raises(ValueError, match="Wrong or missing NEC receiver robot identity"):
+        validate_ir(reading, invalid_id)
+    if invalid_id is None:
+        del reading["robot_id"]
+        with pytest.raises(ValueError, match="Wrong or missing NEC receiver robot identity"):
+            validate_ir(reading, invalid_id)
+
+
+@pytest.mark.parametrize("age", [float("nan"), float("inf"), -1, True, 2**32])
+def test_motion_ir_rejects_invalid_elapsed_age(age):
+    reading = evidence()
+    with pytest.raises(ValueError):
+        validate_motion_ir(reading, "robot-01", expected_dock_id=4, elapsed_ms=age)
+
+
+def test_motion_ir_requires_positive_remaining_budget():
+    reading = evidence()
+    assert validate_ir(reading, "robot-01", elapsed_ms=175) == reading
+    with pytest.raises(ValueError, match="no remaining motion budget"):
+        validate_motion_ir(reading, "robot-01", expected_dock_id=4, elapsed_ms=175)
+    assert validate_motion_ir(reading, "robot-01", expected_dock_id=4, elapsed_ms=174) == reading
