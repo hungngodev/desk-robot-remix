@@ -150,6 +150,27 @@ void attitude_norm_root_boundaries() {
     CHECK(attitude_norm_root(square + 1) == n);
   }
   CHECK(attitude_norm_root(std::numeric_limits<std::uint64_t>::max()) == 0xffffffffU);
+  // Exercise every base-four digit transition, including adjacent root bins.
+  for (unsigned bit = 1; bit < 32; ++bit) {
+    const auto boundary = std::uint64_t{1} << bit;
+    for (std::uint64_t n = boundary - 1; n <= boundary + 1; ++n) {
+      const auto square = n * n;
+      const auto next_square = (n + 1) * (n + 1);
+      CHECK(attitude_norm_root(square - 1) == n - 1);
+      CHECK(attitude_norm_root(square) == n);
+      CHECK(attitude_norm_root(next_square - 1) == n);
+    }
+  }
+  // The uppermost root bin has no representable next square in uint64_t.
+  const auto max_value = std::numeric_limits<std::uint64_t>::max();
+  const std::uint64_t max_root = std::numeric_limits<std::uint32_t>::max();
+  for (std::uint64_t n = max_root - 255; n <= max_root; ++n) {
+    const auto square = n * n;
+    CHECK(attitude_norm_root(square - 1) == n - 1);
+    CHECK(attitude_norm_root(square) == n);
+    const auto upper = n == max_root ? max_value : (n + 1) * (n + 1) - 1;
+    CHECK(attitude_norm_root(upper) == n);
+  }
   std::uint64_t sample = 0x123456789abcdef0ULL;
   for (unsigned i = 0; i < 10000; ++i) {
     sample = sample * 6364136223846793005ULL + 1;
