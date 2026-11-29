@@ -4258,6 +4258,31 @@ static void servo_step_clock_discards_physical_time_credit() {
     CHECK(take_servo_steps(start + 180U, last, false) == 1);
     CHECK(last == start + 180U);
   }
+  // Use a wider reference calculation at the full modulo-clock boundaries.
+  const auto maximum = std::numeric_limits<std::uint32_t>::max();
+  for (const std::uint32_t start : {0U, 1U, 0x7fffffffU, 0xfffffff0U, maximum}) {
+    for (const std::uint32_t elapsed : {0U, 19U, 20U, 21U, 39U, 40U, 41U,
+                                       0x7fffffffU, 0x80000000U,
+                                       maximum - 15U, maximum}) {
+      const auto now = static_cast<std::uint32_t>(
+          static_cast<std::uint64_t>(start) + elapsed);
+      for (const bool physical : {false, true}) {
+        auto last = start;
+        const std::uint64_t intervals = static_cast<std::uint64_t>(elapsed) / 20U;
+        const auto remainder = static_cast<std::uint32_t>(elapsed % 20U);
+        const auto expected = physical && intervals != 0 ? 1U : intervals;
+        CHECK(take_servo_steps(now, last, physical) == expected);
+        const auto expected_last = intervals == 0 ? start :
+            (physical ? now : static_cast<std::uint32_t>(now - remainder));
+        CHECK(last == expected_last);
+        CHECK(take_servo_steps(now, last, physical) == 0U);
+        const auto until_next = physical && intervals != 0 ? 20U : 20U - remainder;
+        CHECK(take_servo_steps(now + until_next - 1U, last, physical) == 0U);
+        CHECK(take_servo_steps(now + until_next, last, physical) == 1U);
+        CHECK(last == now + until_next);
+      }
+    }
+  }
 }
 
 static void guarded_lift_never_replays_missed_servo_steps_in_one_pwm_write() {
