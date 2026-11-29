@@ -368,3 +368,70 @@ def test_forget_rolls_back_cleanup_and_seal_without_touching_four_peers(
         assert remember(reopened, peer, "new-observation")
     with pytest.raises(MemoryWriteSealed):
         remember(reopened, target, event)
+
+
+def test_absent_reservations_seal_mutation_ledger_without_deletions(tmp_path, monkeypatch):
+    monkeypatch.setattr(memory_module, "_MAX_EPISODE_MUTATION_IDS", 3)
+    root = tmp_path / "private"
+    pet, peer = "robot-01", "robot-02"
+    store = MemoryStore(root, [pet, peer])
+    assert remember(store, pet, "retained")
+
+    def mutation_count():
+        with open_database(root / f"{pet}.sqlite3") as db:
+            return db.execute("SELECT COUNT(*) FROM episode_mutations").fetchone()[0]
+
+    for i in range(3):
+        event = f"absent-{i}"
+        generation = store.reserve_episode_mutation(pet, event, "Missing observation")
+        assert not store.correct_episode(
+            pet, event, "Missing observation", mutation_generation=generation,
+        )
+    assert read_fence(root, pet) == (0, 1)
+    assert mutation_count() == 3
+
+    store = MemoryStore(root, [pet, peer])
+    for i in range(20):
+        event = f"later-{i}"
+        generation = store.reserve_episode_mutation(pet, event, "Missing observation")
+        assert not store.correct_episode(
+            pet, event, "Missing observation", mutation_generation=generation,
+        )
+    assert mutation_count() == 3
+    with pytest.raises(MemoryWriteSealed):
+        remember(store, pet, "new")
+
+    old = store.reserve_episode_mutation(pet, "retained", "Older correction")
+    latest = store.reserve_episode_mutation(pet, "retained", "Newer correction")
+    assert store.correct_episode(
+        pet, "retained", "Newer correction", mutation_generation=latest,
+    )
+    with pytest.raises(EpisodeMemoryMutationSuperseded):
+        store.correct_episode(
+            pet, "retained", "Older correction", mutation_generation=old,
+        )
+    assert store.forget_episode(pet, "retained")
+    assert mutation_count() == 4
+    assert remember(store, peer, "new")
+    assert read_fence(root, peer) == (0, 0)
+
+
+def test_legacy_oversized_episode_mutation_ledger_seals_on_reopen(tmp_path, monkeypatch):
+    root = tmp_path / "private"
+    pet = "robot-01"
+    store = MemoryStore(root, [pet])
+    for i in range(4):
+        store.reserve_episode_mutation(pet, f"legacy-{i}", "Missing observation")
+    assert read_fence(root, pet) == (0, 0)
+
+    monkeypatch.setattr(memory_module, "_MAX_EPISODE_MUTATION_IDS", 3)
+    reopened = MemoryStore(root, [pet])
+    assert read_fence(root, pet) == (0, 1)
+    generation = reopened.reserve_episode_mutation(pet, "new", "Missing observation")
+    assert not reopened.correct_episode(
+        pet, "new", "Missing observation", mutation_generation=generation,
+    )
+    with open_database(root / f"{pet}.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM episode_mutations").fetchone() == (4,)
+    with pytest.raises(MemoryWriteSealed):
+        remember(reopened, pet, "new")

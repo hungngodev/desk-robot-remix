@@ -44,6 +44,11 @@ PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
 # Explicit correction and forget remain available.
 _MAX_DELETED_EPISODE_IDS = 100_000
 
+# Reservations can outlive missing episodes without creating deletion fences.
+# Seal new episodes at this independent budget too. After sealing, only the
+# already retained (at most 250) episodes can need a new mutation record.
+_MAX_EPISODE_MUTATION_IDS = 100_000
+
 # SQLite INTEGER is a signed 64-bit value. Mutation receipts use its positive range.
 _MAX_MUTATION_GENERATION = (1 << 63) - 1
 
@@ -273,6 +278,7 @@ class MemoryStore:
             self._initialize_deletion_fence(db)
             self._initialize_mutation_tables(db)
             self._migrate_mutation_replay_fences(db)
+            self._seal_episode_mutation_budget(db)
             self._initialize_search_index(db)
 
     @staticmethod
@@ -1149,6 +1155,16 @@ class MemoryStore:
             ).fetchone() is None
         )
 
+    @staticmethod
+    def _seal_episode_mutation_budget(db: sqlite3.Connection) -> None:
+        """Seal new episodes before an unbounded reservation ledger can grow."""
+        db.execute(
+            """UPDATE deletion_fence_guard SET writes_sealed=1
+               WHERE singleton=1 AND writes_sealed=0
+                 AND (SELECT COUNT(*) FROM episode_mutations) >= ?""",
+            (_MAX_EPISODE_MUTATION_IDS,),
+        )
+
     @classmethod
     def _advance_episode_mutation(cls, db: sqlite3.Connection, event_id: str) -> int:
         old = db.execute(
@@ -1168,6 +1184,8 @@ class MemoryStore:
                ON CONFLICT(event_id) DO UPDATE SET generation=excluded.generation""",
             (event_id, generation),
         )
+        if old is None:
+            cls._seal_episode_mutation_budget(db)
         return generation
 
     @classmethod
