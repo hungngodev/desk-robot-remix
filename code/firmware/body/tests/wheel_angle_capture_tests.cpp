@@ -413,7 +413,27 @@ static void paired_baseline_freshness_and_recovery() {
   }
 }
 
+static void rejected_same_timestamp_identity() {
+  for (std::uint32_t at : {100U, 0U}) {
+    for (bool invalid_payload : {false, true}) {
+      WheelAngleCapture wheel;
+      check(wheel.configure(4000, 100, 60));
+      check(wheel.observe(angle(100, 0xffffffffU, at), at) == Result::Baseline);
+      auto rejected = angle(101, 1U, at);
+      if (invalid_payload) rejected.magnet_status = 0;
+      check(wheel.observe(rejected, at) == Result::Invalid);
+      check(!wheel.continuous() && wheel.angular_counts() == 0);
+      check(wheel.observe(angle(101, 1U, at + 1U), at + 1U) == Result::Invalid);
+      check(wheel.observe(angle(102, 2U, at + 2U), at + 2U) == Result::Baseline);
+      check(wheel.segment() == 2U && wheel.angular_counts() == 0);
+      check(wheel.observe(angle(103, 3U, at + 3U), at + 3U) == Result::Delta);
+      check(wheel.last_delta() == 1);
+    }
+  }
+}
+
 int main() {
+  rejected_same_timestamp_identity();
   paired_baseline_freshness_and_recovery();
   fast_wrap_trajectories();
   exhaustive_magnet_status_and_replay();

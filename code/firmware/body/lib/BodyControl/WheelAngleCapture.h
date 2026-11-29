@@ -44,7 +44,7 @@ class WheelAngleCapture {
       const std::uint32_t time_delta = reading.at_ms - last_ms_;
       if (reading.sample_seq != 0 && now_ms - reading.at_ms <= max_age_ &&
           (!seen_ || (seq_delta != 0 && seq_delta < 0x80000000U &&
-                      time_delta != 0 && time_delta < 0x80000000U))) {
+                      time_delta < 0x80000000U))) {
         seen_ = true;
         last_seq_ = reading.sample_seq;
         last_ms_ = reading.at_ms;
@@ -62,8 +62,15 @@ class WheelAngleCapture {
       }
       const std::uint32_t seq_delta = reading.sample_seq - last_seq_;
       const std::uint32_t time_delta = reading.at_ms - last_ms_;
+      // A new identity at the same clock tick is unusable for a delta,
+      // but must still be fenced against replay with a changed timestamp.
+      if (seq_delta < 0x80000000U && time_delta == 0) {
+        last_seq_ = reading.sample_seq;
+        lose_continuity();
+        return Result::Invalid;
+      }
       if (seq_delta == 0 || seq_delta >= 0x80000000U ||
-          time_delta == 0 || time_delta >= 0x80000000U) {
+          time_delta >= 0x80000000U) {
         lose_continuity();
         return Result::Invalid;
       }
