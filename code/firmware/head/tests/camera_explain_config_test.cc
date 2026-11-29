@@ -2,10 +2,35 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <string>
 #include <thread>
 
+static void TestStringStorageTransitions() {
+    desk_robot::CameraExplainConfig config;
+    // Exercise short strings and heap-backed strings, including replacements
+    // with empty values while earlier snapshots retain their own storage.
+    const std::size_t sizes[] = {1, 15, 16, 31, 32, 4096};
+    for (const auto size : sizes) {
+        const std::string url = "https://camera/" + std::string(size, 'u');
+        const std::string token(size, 't');
+        config.Set(url, token);
+        const auto retained = config.Snapshot();
+        config.Set("", token);
+        const auto no_url = config.Snapshot();
+        assert(no_url.url.empty() && no_url.token == token);
+        config.Set(url, "");
+        const auto no_token = config.Snapshot();
+        assert(no_token.url == url && no_token.token.empty());
+        config.Set("", "");
+        const auto cleared = config.Snapshot();
+        assert(cleared.url.empty() && cleared.token.empty());
+        assert(retained.url == url && retained.token == token);
+    }
+}
+
 int main() {
+    TestStringStorageTransitions();
     desk_robot::CameraExplainConfig config;
     const auto initial = config.Snapshot();
     assert(initial.url.empty() && initial.token.empty());
