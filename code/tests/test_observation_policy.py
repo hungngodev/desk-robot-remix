@@ -91,3 +91,39 @@ def test_negative_boot_identity_rejected_before_persistence():
 
 def test_expired_receipt_is_rejected_before_identity_validation():
     assert _prepare(received_at=89.0, source_identity=(-1, 1, 1)) is None
+
+
+@pytest.mark.parametrize(
+    ("received_at", "now", "max_age"),
+    [(-1.0, 0.0, 10.0), (-2.0, -1.0, 10.0), (0.0, 0.0, -1.0)],
+)
+def test_negative_clock_inputs_are_rejected(received_at, now, max_age):
+    assert not receipt_age_is_current(received_at=received_at, now=now, max_age=max_age)
+    assert not camera_receipt_is_current(received_at=received_at, now=now, max_age=max_age)
+
+
+@pytest.mark.parametrize("stamp", [math.nan, math.inf, -math.inf, -1.0, True, "995", 10**400])
+def test_invalid_explicit_wall_receipt_is_not_reconstructed(stamp):
+    assert prepare_camera_receipt(
+        robot_id="pet1", event_id="event", wall_now=1000.0,
+        monotonic_now=100.0, received_at=95.0, max_age=10.0,
+        source_identity=None, receipt_wall_at=stamp,
+    ) is None
+
+
+@pytest.mark.parametrize("wall_now", [-1.0, 4.0])
+def test_negative_reconstructed_wall_receipt_is_rejected(wall_now):
+    assert prepare_camera_receipt(
+        robot_id="pet1", event_id="event", wall_now=wall_now,
+        monotonic_now=100.0, received_at=95.0, max_age=10.0,
+        source_identity=None,
+    ) is None
+
+
+@pytest.mark.parametrize("stamp", [0.0, 995.0])
+def test_valid_explicit_wall_receipt_survives_clock_offset_change(stamp):
+    assert prepare_camera_receipt(
+        robot_id="pet1", event_id="event", wall_now=2000.0,
+        monotonic_now=100.0, received_at=95.0, max_age=10.0,
+        source_identity=None, receipt_wall_at=stamp,
+    ) == ("event", stamp)

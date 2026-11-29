@@ -4,18 +4,18 @@ from __future__ import annotations
 import math
 
 
-def _finite_number(value: object) -> bool:
+def _valid_clock_value(value: object) -> bool:
     if type(value) not in (int, float):
         return False
     try:
-        return math.isfinite(value)
+        return math.isfinite(value) and value >= 0
     except OverflowError:
         return False
 
 
 def receipt_age_is_current(*, received_at: float, now: float, max_age: float) -> bool:
     """Reject impossible or expired Mac receipt times before admission."""
-    if not all(_finite_number(value) for value in (received_at, now, max_age)):
+    if not all(_valid_clock_value(value) for value in (received_at, now, max_age)):
         return False
     try:
         return 0 <= now - received_at <= max_age
@@ -37,16 +37,19 @@ def prepare_camera_receipt(
         received_at=received_at, now=monotonic_now, max_age=max_age,
     ):
         return None
-    if receipt_wall_at is not None and _finite_number(receipt_wall_at):
+    if receipt_wall_at is not None:
+        # Invalid supplied provenance is not equivalent to an absent legacy receipt.
+        if not _valid_clock_value(receipt_wall_at):
+            return None
         observed_at = float(receipt_wall_at)
     else:
-        if not _finite_number(wall_now):
+        if not _valid_clock_value(wall_now):
             return None
         try:
             observed_at = wall_now - (monotonic_now - received_at)
         except OverflowError:
             return None
-        if not _finite_number(observed_at):
+        if not _valid_clock_value(observed_at):
             return None
     if source_identity is not None:
         identity = source_identity
