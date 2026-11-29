@@ -1926,6 +1926,37 @@ async def test_delayed_body_status_cannot_clear_newer_fault(
         await pet.close()
 
 
+@pytest.mark.parametrize(("fault", "ready"), [("none", False), ("not_required", True)])
+async def test_rejected_safety_clear_fences_older_ready(fleet, tmp_path, fault, ready):
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    robot_id = "robot-01"
+    state = pet.states[robot_id]
+    state.enabled, state.generation = True, 4
+
+    async def report(stamp, name, is_ready):
+        await pet._observe_body_safety(
+            robot_id, 4, {"safety": {"required": True, "fault": name, "ready": is_ready}},
+            received_at=stamp,
+        )
+
+    try:
+        await report(1.0, "floor_out_of_range", False)
+        await report(3.0, fault, ready)
+        await report(2.0, "none", True)
+        assert state.last_safety_fault == "floor_out_of_range"
+        assert state.last_safety_received_at == 3.0
+        assert state.last_safety_ready is False
+        await report(3.0, "none", True)
+        assert state.last_safety_fault == "floor_out_of_range"
+        await report(4.0, "none", True)
+        assert state.last_safety_fault == "none"
+        assert state.last_safety_ready is True
+    finally:
+        await pet.close()
+
+
 async def test_wroom_stop_callback_runs_before_any_safety_camera_request(
     fleet, tmp_path,
 ):

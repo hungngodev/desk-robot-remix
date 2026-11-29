@@ -2149,6 +2149,10 @@ class PetController:
                 and fault in ("none", "not_required")
                 and (fault != "none" or safety["ready"] is not True
                      or received_at <= state.last_safety_received_at)):
+            # A rejected clear still carries newer evidence of unreadiness.
+            if received_at > state.last_safety_received_at:
+                state.last_safety_received_at = received_at
+                state.last_safety_ready = False
             return
         if received_at >= state.last_safety_received_at:
             state.last_safety_ready = safety["ready"]
