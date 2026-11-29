@@ -23,15 +23,22 @@ inline void publish_range_telemetry(const TofBus& bus, BodyControl& control,
   const auto optical_channel = bus.new_optical_channel();
   if (optical_channel < 8) {
     const auto raw = bus.optical_diagnostic(optical_channel, scan_ms);
-    if (raw.present) {
+    // Notifications belong to this poll only; never re-stamp cached evidence.
+    if (raw.present && raw.age_ms == 0U) {
       control.sample_range_optics(
           optical_channel, raw.ambient_97, raw.signal_97, raw.valid, scan_ms);
+    } else {
+      control.invalidate_range_lane(optical_channel);
     }
   }
   const auto extra = bus.new_extra_channel();
   if (extra < 3) {
     const auto sample = bus.extra_diagnostic(extra, scan_ms);
-    control.sample_side_range(extra, sample.distance_mm, sample.valid, scan_ms);
+    if (sample.present && sample.age_ms == 0U) {
+      control.sample_side_range(extra, sample.distance_mm, sample.valid, scan_ms);
+    } else {
+      control.invalidate_range_lane(static_cast<std::uint8_t>(extra + 5U));
+    }
   }
 }
 
