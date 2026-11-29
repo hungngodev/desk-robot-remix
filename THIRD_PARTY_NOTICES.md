@@ -35,7 +35,7 @@ fonts, or other assets.
 - Room station mmWave presence library (`ncmreynolds/ld2410` `v0.2.2`,
   pinned in `code/firmware/room_station/platformio.ini`): licensed under
   [GNU LGPL-2.1](docs/licenses/ld2410-LGPL-2.1.txt)
-  ([exact upstream license](https://github.com/ncmreynolds/ld2410/blob/v0.2.2/LICENSE)).
+  ([exact upstream license](https://github.com/ncmreynolds/ld2410/blob/9e202ad6f2340bc79ee0dd802e1ef58b0ae2cfa2/LICENSE)).
   For statically linked room-station firmware, Section 6(a) is one compliance
   route: distribute the applicable notices and license, complete corresponding
   library source including modifications, and application object code and/or
@@ -57,7 +57,8 @@ fonts, or other assets.
 Room station: the [toolchain lock](code/toolchain-lock.json) records the four
 commit-pinned direct drivers, the twelve historically resolved transitive
 library versions, and revision-specific upstream notice sources for all sixteen,
-including the Bosch BME68x notice. CI rejects library inventory drift. Registry
+including the Bosch BME68x notice. CI installs the exact locked registry versions
+before compilation and rejects resolved library inventory drift. Registry
 archive bytes and the full binary redistribution bundle are not yet verified;
 retain the actual notices and satisfy the LGPL obligations before distribution.
 

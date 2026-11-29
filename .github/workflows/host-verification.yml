@@ -337,6 +337,11 @@ jobs:
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_dc_integrated_lab
       - name: Compile isolated low-cost VL53L0X sample bench without motors
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_vl53l0x_bench
+      - name: Preinstall locked room station transitive dependencies
+        run: >-
+          python3 code/scripts/verify_room_station_dependencies.py --install-transitives
+          feather_nrf52840_room_bench feather_nrf52840_room_full
+          feather_nrf52840_room_bench_thermal feather_nrf52840_room_full_thermal
       - name: Compile one shared Feather room station with pinned upstream drivers
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_bench
       - name: Compile full Feather room station including soil analog ADC

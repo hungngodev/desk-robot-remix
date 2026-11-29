@@ -3,14 +3,16 @@
 import configparser
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE / 'scripts'))
-from verify_room_station_dependencies import verify_inventory  # noqa: E402
+from verify_room_station_dependencies import install_transitives, verify_inventory  # noqa: E402
 
 LOCK = json.loads((CODE / 'toolchain-lock.json').read_text())['room_station']
 
@@ -88,3 +90,42 @@ def test_room_station_notice_inventory():
     assert notices.keys() == LOCK['transitive_libraries'].keys()
     assert all(re.fullmatch(r'https://github\.com/[^/]+/[^/]+/blob/[0-9a-f]{40}/.+', url)
                for url in notices.values())
+
+
+def test_room_station_preinstalls_exact_transitives(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr(subprocess, 'run', run)
+    environments = [
+        'feather_nrf52840_room_bench', 'feather_nrf52840_room_full',
+        'feather_nrf52840_room_bench_thermal', 'feather_nrf52840_room_full_thermal',
+    ]
+    install_transitives(environments, LOCK)
+    run.assert_called_once()
+    (command,), kwargs = run.call_args
+    assert kwargs == {'check': True}
+    assert command[:6] == ['uvx', '--from', f"platformio=={LOCK['platformio']}", 'pio', 'pkg', 'install']
+    assert '--no-save' in command and '--skip-dependencies' in command
+    assert [command[i + 1] for i, arg in enumerate(command) if arg == '-e'] == environments
+    specs = [command[i + 1] for i, arg in enumerate(command) if arg == '-l']
+    owners = LOCK['transitive_registry_owners']
+    versions = LOCK['transitive_libraries']
+    assert owners.keys() == versions.keys()
+    assert len(specs) == len(versions)
+    assert set(specs) == {f'{owners[name]}/{name}@{version}' for name, version in versions.items()}
+
+
+def test_room_station_preinstall_requires_complete_owners(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr(subprocess, 'run', run)
+    with pytest.raises(ValueError, match='Registry owners'):
+        install_transitives(['bench'], {**LOCK, 'transitive_registry_owners': {}})
+    run.assert_not_called()
+
+
+def test_room_station_root_lgpl_notice_matches_lock():
+    root = CODE.parent
+    notices = (root / 'THIRD_PARTY_NOTICES.md').read_text()
+    assert LOCK['direct_libraries']['ld2410']['notice'] in notices
+    assert '(code/toolchain-lock.json)' in notices
+    assert '(docs/licenses/ld2410-LGPL-2.1.txt)' in notices
+    assert (root / 'docs/licenses/ld2410-LGPL-2.1.txt').is_file()

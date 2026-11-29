@@ -2,9 +2,27 @@
 
 import argparse
 import json
+import subprocess
 from pathlib import Path
 
 CODE = Path(__file__).resolve().parents[1]
+
+
+def install_transitives(environments, lock):
+    """Install the audited registry versions before recursive dependency resolution."""
+    versions = lock['transitive_libraries']
+    owners = lock['transitive_registry_owners']
+    if owners.keys() != versions.keys():
+        raise ValueError('Registry owners must cover every locked transitive library')
+    command = [
+        'uvx', '--from', f"platformio=={lock['platformio']}", 'pio', 'pkg', 'install',
+        '-d', str(CODE / 'firmware/room_station'), '--no-save', '--skip-dependencies',
+    ]
+    for environment in environments:
+        command.extend(['-e', environment])
+    for name, version in versions.items():
+        command.extend(['-l', f'{owners[name]}/{name}@{version}'])
+    subprocess.run(command, check=True)
 
 
 def verify_inventory(directory, lock):
@@ -46,9 +64,13 @@ def verify_inventory(directory, lock):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--install-transitives', action='store_true')
     parser.add_argument('environment', nargs='+')
     args = parser.parse_args()
     lock = json.loads((CODE / 'toolchain-lock.json').read_text())['room_station']
+    if args.install_transitives:
+        install_transitives(args.environment, lock)
+        return
     for environment in args.environment:
         directory = CODE / 'firmware/room_station/.pio/libdeps' / environment
         verify_inventory(directory, lock)

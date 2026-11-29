@@ -88,6 +88,20 @@
       "Adafruit TSC2007": "1.1.2",
       "Adafruit SH110X": "2.1.15"
     },
+    "transitive_registry_owners": {
+      "Sensirion Core": "sensirion",
+      "Adafruit Unified Sensor": "adafruit",
+      "Adafruit GFX Library": "adafruit",
+      "Adafruit BusIO": "adafruit",
+      "Adafruit SSD1306": "adafruit",
+      "Adafruit ST7735 and ST7789 Library": "adafruit",
+      "Adafruit seesaw Library": "adafruit",
+      "Adafruit ILI9341": "adafruit",
+      "Adafruit STMPE610": "adafruit",
+      "Adafruit TouchScreen": "adafruit",
+      "Adafruit TSC2007": "adafruit",
+      "Adafruit SH110X": "adafruit"
+    },
     "transitive_notice_sources": {
       "Sensirion Core": "https://github.com/Sensirion/arduino-core/blob/6c087aae9e11c66e2b01a0c79d9f1632e1821b65/LICENSE",
       "Adafruit Unified Sensor": "https://github.com/adafruit/Adafruit_Sensor/blob/0a9127a1e886ff1adb4c1b6f5958b24108d55aa6/LICENSE.txt",
