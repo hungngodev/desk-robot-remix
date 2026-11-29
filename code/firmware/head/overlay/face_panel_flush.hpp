@@ -1,7 +1,6 @@
 #pragma once
 
 #include <cstdint>
-#include <optional>
 
 #include <esp_lcd_panel_interface.h>
 #include <lvgl.h>
@@ -15,6 +14,11 @@ namespace desk_robot {
 class FacePanelFlushRecovery {
 public:
     static constexpr uint64_t kRetryMs = 1000;
+
+    // The installed panel stores this object's address for its entire lifetime.
+    FacePanelFlushRecovery() = default;
+    FacePanelFlushRecovery(const FacePanelFlushRecovery&) = delete;
+    FacePanelFlushRecovery& operator=(const FacePanelFlushRecovery&) = delete;
 
     esp_err_t Install(esp_lcd_panel_t* panel, int width, int height) {
         if (!panel || !panel->draw_bitmap || panel->user_data || original_ ||
@@ -30,13 +34,14 @@ public:
     // Call under the existing LVGL lock, AFTER applying the latest UI status.
     // Invalidate the scene, never replay a cached pixel buffer or old subtitle.
     void Retry(uint64_t now_ms) {
-        if (!pending_ || (last_retry_ && now_ms >= *last_retry_ &&
-                         now_ms - *last_retry_ < kRetryMs)) return;
+        if (!pending_ || (has_last_retry_ && now_ms >= last_retry_ms_ &&
+                         now_ms - last_retry_ms_ < kRetryMs)) return;
         auto* display = lv_display_get_default();
         if (!display) return;
         auto* screen = lv_display_get_screen_active(display);
         if (!screen) return;
-        last_retry_ = now_ms;
+        last_retry_ms_ = now_ms;
+        has_last_retry_ = true;
         lv_obj_invalidate(screen);
     }
 
@@ -52,7 +57,7 @@ private:
             if (auto* display = lv_display_get_default()) lv_display_flush_ready(display);
         } else if (x1 == 0 && y1 == 0 && x2 == self.width_ && y2 == self.height_) {
             self.pending_ = false;
-            self.last_retry_.reset();
+            self.has_last_retry_ = false;
         }
         return result;
     }
@@ -61,6 +66,7 @@ private:
     int width_ = 0;
     int height_ = 0;
     bool pending_ = false;
-    std::optional<uint64_t> last_retry_;
+    bool has_last_retry_ = false;
+    uint64_t last_retry_ms_ = 0;
 };
 }  // namespace desk_robot

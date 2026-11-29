@@ -11,7 +11,8 @@ import pytest
 OVERLAY = Path(__file__).resolve().parents[1] / "overlay"
 
 
-def test_synchronous_oled_flush_failure_recovers_current_frame(tmp_path):
+@pytest.mark.parametrize("standard", ["c++11", "c++17"])
+def test_synchronous_oled_flush_failure_recovers_current_frame(tmp_path, standard):
     compiler = shutil.which("g++") or shutil.which("clang++")
     if not compiler:
         pytest.skip("Native C++ compiler unavailable")
@@ -29,7 +30,7 @@ struct esp_lcd_panel_t {
 #include <cassert>
 struct lv_obj_t { int invalidations = 0; };
 struct lv_display_t { lv_obj_t screen; bool flushing = false; int completions = 0; };
-inline lv_display_t display;
+static lv_display_t display;
 inline lv_display_t* lv_display_get_default() { return &display; }
 inline lv_obj_t* lv_display_get_screen_active(lv_display_t* d) { return &d->screen; }
 inline void lv_display_flush_ready(lv_display_t* d) {
@@ -45,6 +46,8 @@ inline void lv_obj_invalidate(lv_obj_t* screen) { ++screen->invalidations; }
 #include "face_panel_flush.hpp"
 #include <array>
 #include <cassert>
+#include <limits>
+#include <type_traits>
 using desk_robot::FacePanelFlushRecovery;
 using Frame = std::array<unsigned char, 1024>;
 Frame panel_pixels{};
@@ -65,8 +68,17 @@ esp_err_t Transfer(esp_lcd_panel_t*, int, int, int x2, int y2, const void* pixel
 }
 
 int main() {
+    static_assert(!std::is_copy_constructible<FacePanelFlushRecovery>::value,
+                  "installed callback owner must not be copied");
+    static_assert(!std::is_move_constructible<FacePanelFlushRecovery>::value,
+                  "installed callback owner must not be moved");
     FacePanelFlushRecovery recovery;
-    esp_lcd_panel_t panel{Transfer};
+    esp_lcd_panel_t panel{};
+    panel.draw_bitmap = Transfer;
+    assert(recovery.Install(nullptr, 128, 64) == ESP_ERR_INVALID_STATE);
+    assert(recovery.Install(&panel, 0, 64) == ESP_ERR_INVALID_STATE);
+    recovery.Retry(0);
+    assert(display.screen.invalidations == 0);
     assert(recovery.Install(&panel, 128, 64) == ESP_OK);
     assert(recovery.Install(&panel, 128, 64) == ESP_ERR_INVALID_STATE);
     Frame subtitle{}, fault{};
@@ -103,13 +115,40 @@ int main() {
     recovery.Retry(3100);
     assert(display.screen.invalidations == 3);
     assert(!display.flushing && transfers == 5);
+
+    // Zero is a valid retry timestamp, including after a successful repair.
+    fail = true;
+    assert(draw(fault) == ESP_ERR_TIMEOUT);
+    recovery.Retry(0);
+    recovery.Retry(999);
+    assert(display.screen.invalidations == 4);
+    recovery.Retry(1000);
+    assert(display.screen.invalidations == 5);
+
+    // The production clock is uint64_t uptime, not the 32-bit animation clock.
+    const uint64_t boundary = std::numeric_limits<uint32_t>::max();
+    recovery.Retry(boundary - 499);
+    recovery.Retry(boundary + 500);
+    assert(display.screen.invalidations == 6);
+    recovery.Retry(boundary + 501);
+    assert(display.screen.invalidations == 7);
+
+    // A backwards clock starts a fresh retry interval without underflow.
+    const uint64_t top = std::numeric_limits<uint64_t>::max();
+    recovery.Retry(top);
+    recovery.Retry(0);
+    recovery.Retry(999);
+    assert(display.screen.invalidations == 9);
+    recovery.Retry(1000);
+    assert(display.screen.invalidations == 10);
+    assert(!display.flushing && display.completions == transfers);
 }
 """)
     pie_flags = [] if sys.platform == "darwin" else ["-fno-pie", "-no-pie"]
     env = dict(os.environ, UBSAN_OPTIONS="halt_on_error=1", ASAN_OPTIONS="halt_on_error=1")
     subprocess.run(
         [
-            compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+            compiler, f"-std={standard}", "-Wall", "-Wextra", "-Wconversion", "-Werror",
             "-fsanitize=address,undefined", *pie_flags,
             "-I", str(tmp_path), "-I", str(OVERLAY), str(source), "-o", str(binary),
         ],
