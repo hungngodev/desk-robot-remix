@@ -851,3 +851,30 @@ def test_i2s_start_requires_literal_boolean_authority(invalid):
     assert not prefix.begin_send()
     assert not prefix.accept(60)
     assert prefix.sent_ms == prefix.committed_ms == 0
+
+
+def test_speech_pause_does_not_release_barge_barrier():
+    wire = OmniDuplexWire()
+    wire.interrupt()
+    listen = {"type": "response.listen", "epoch": 2}
+    wire.append_audio(bytes(28800), speech=True)
+    wire.append_audio(bytes(3200), speech=False)
+    assert not wire.model_listen_current(listen)
+    wire.commit(final=False)
+    assert not wire.model_listen_current(listen)
+    wire.append_audio(bytes(32000), speech=False)
+    assert not wire.model_listen_current(listen)
+    wire.commit()
+    assert wire.model_listen_current(listen)
+
+
+def test_quiet_recovery_after_second_interrupt():
+    wire = OmniDuplexWire()
+    wire.interrupt()
+    wire.append_audio(bytes(3200), speech=True)
+    wire.interrupt()
+    listen = {"type": "response.listen", "epoch": 4}
+    wire.append_audio(bytes(31968), speech=False)
+    assert not wire.model_listen_current(listen)
+    wire.append_audio(bytes(32), speech=False)
+    assert wire.model_listen_current(listen)

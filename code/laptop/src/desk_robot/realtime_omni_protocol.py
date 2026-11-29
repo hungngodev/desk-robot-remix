@@ -210,6 +210,7 @@ class OmniDuplexWire:
         self._video_resume_audio_ms = 0  # one complete fresh unit after interruption
         self._needs_new_input = False
         self._input_after_interrupt = False
+        self._speech_after_interrupt = False
         self._server_response_epoch: int | None = None
         self._server_epoch_seen = 0
         self._session_created = False
@@ -273,11 +274,13 @@ class OmniDuplexWire:
         }
         if self._needs_new_input:
             self._input_after_interrupt = True
-            if (not speech and self.input_ms >= self._video_resume_audio_ms):
+            self._speech_after_interrupt |= speech
+            if (not self._speech_after_interrupt
+                    and self.input_ms >= self._video_resume_audio_ms):
                 # A quiet room must not permanently disable native proactive
                 # output after a brief interruption. Re-enable only after one
-                # full NEW unit of authenticated PCM; during actual speech,
-                # retain the existing commit/turn-end barrier.
+                # full NEW unit of quiet authenticated PCM. Once speech is
+                # observed, even a pause must retain the final-commit barrier.
                 self._needs_new_input = False
         # The upstream MiniCPM-o duplex prefill groups one FULL second of
         # audio with the chosen frame. Never strand a JPEG on a partial unit.
@@ -324,6 +327,7 @@ class OmniDuplexWire:
         self.played_ms = 0
         self._needs_new_input = True
         self._input_after_interrupt = False
+        self._speech_after_interrupt = False
         # An interrupted fractional audio unit cannot borrow a prior JPEG.
         # Resume proactive vision after one entire new model audio unit,
         # regardless of whether anyone is speaking.
@@ -355,6 +359,7 @@ class OmniDuplexWire:
             self._interrupted = False
             self._needs_new_input = False
             self._input_after_interrupt = False
+            self._speech_after_interrupt = False
             self.accept_output = True
             return None
         if kind == "response.listen":
