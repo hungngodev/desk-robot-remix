@@ -4,6 +4,7 @@ import asyncio
 import gc
 
 import pytest
+from desk_robot import operations
 from desk_robot.operations import _bounded_head_reply, require_active_operation
 
 
@@ -152,3 +153,21 @@ async def test_cancelled_parent_can_await_fresh_cleanup_reply():
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clock", ["monotonic", "continuous_monotonic"])
+@pytest.mark.parametrize("fails", [False, True])
+async def test_completed_child_after_deadline_is_not_accepted(monkeypatch, clock, fails):
+    now = 10.0
+    monkeypatch.setattr(operations, clock, lambda: now)
+
+    async def adapter():
+        nonlocal now
+        now = 11.0
+        if fails:
+            raise RuntimeError("late transport failure")
+        return {"ok": True}
+
+    with pytest.raises(TimeoutError, match="expired"):
+        await _bounded_head_reply(adapter(), seconds=1, timeout_message="expired")

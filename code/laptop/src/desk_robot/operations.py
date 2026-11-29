@@ -74,6 +74,8 @@ async def _bounded_head_reply(coro: Awaitable[_T], *, seconds: float,
                               timeout_message: str) -> _T:
     """Bound even adapters that suppress task cancellation; ignore late replies."""
     # Callers may already own a cancellable snapshot task for VAD preemption.
+    deadline = monotonic() + seconds
+    cont_deadline = continuous_monotonic() + seconds
     task = asyncio.ensure_future(coro)
     try:
         done, _ = await asyncio.wait({task}, timeout=seconds)
@@ -85,6 +87,10 @@ async def _bounded_head_reply(coro: Awaitable[_T], *, seconds: float,
         # terminal STOP cleanup may run inside a cancelling parent.
         if isinstance(task, asyncio.Task) and task.cancelling():
             raise asyncio.CancelledError
+        # wait() may report a completed child after its timer or a Mac sleep.
+        # Only publish outcomes while both deadline clocks remain live.
+        if monotonic() >= deadline or continuous_monotonic() >= cont_deadline:
+            raise TimeoutError(timeout_message)
         return await task
     finally:
         if not task.done():
