@@ -64,17 +64,26 @@ int main() {
     unsigned value;
     bool telemetry_valid, motor_safe, recovery_safe;
   };
+  // A narrowing conversion must not turn corrupted high bits into a
+  // healthy reading. Exercise each field independently and together.
+  const unsigned high_bit = invalid / 2U + 1U;
   const Boundary voltages[] = {
       {0U, false, false, false}, {2499U, false, false, false},
       {2500U, true, false, false}, {3299U, true, false, false},
       {3300U, true, true, false}, {3349U, true, true, false},
       {3350U, true, true, true}, {4500U, true, true, true},
-      {4501U, false, false, false}, {invalid, false, false, false}};
+      {4501U, false, false, false},
+      {65536U + 3800U, false, false, false},
+      {high_bit | 3800U, false, false, false},
+      {invalid - 1U, false, false, false}, {invalid, false, false, false}};
   const Boundary charges[] = {
       {0U, true, false, false}, {299U, true, false, false},
       {300U, true, true, false}, {499U, true, true, false},
       {500U, true, true, true}, {10000U, true, true, true},
-      {10001U, false, false, false}, {invalid, false, false, false}};
+      {10001U, false, false, false},
+      {65536U + 500U, false, false, false},
+      {high_bit | 500U, false, false, false},
+      {invalid - 1U, false, false, false}, {invalid, false, false, false}};
   for (const auto& voltage : voltages) {
     for (const auto& charge : charges) {
       if (fuel_below_motor_floor(voltage.value, charge.value) !=
