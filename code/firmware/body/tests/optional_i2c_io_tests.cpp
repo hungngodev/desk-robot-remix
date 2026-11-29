@@ -561,6 +561,50 @@ static void check_cap_interrupted_recovery() {
   }
 }
 
+// Exercise the normal 80 ms cadence and the 250 ms recovery cadence across
+// independent uint32_t rollovers, including an accepted poll at time zero.
+static void check_cap_clock_rollover() {
+  for (bool preferred : {false, true}) {
+    for (std::uint32_t base : {0U, 0xffffffb0U, 0xffffff00U}) {
+      TwoWire wire;
+      wire.cap_uses_0x29 = preferred;
+      desk_robot::ExpansionTouch touch;
+      std::uint8_t zones = 0x5A;
+      CHECK(!touch.poll(base, zones) && zones == 0x5A);
+      CHECK(wire.transactions == 0U);
+      CHECK(touch.begin(wire));
+      CHECK(touch.poll(base, zones) && zones == 0xA5);
+      auto transfers = wire.transactions;
+      CHECK(!touch.poll(base + 79U, zones) && zones == 0xA5);
+      CHECK(wire.transactions == transfers);
+      wire.cap_touch_bits = 0xFF;
+      CHECK(touch.poll(base + 80U, zones) && zones == 0xFF);
+      wire.cap_touch_bits = 0;
+      wire.next_read_nack_address = preferred ? 0x29 : 0x28;
+      CHECK(!touch.poll(base + 160U, zones) && !touch.verified());
+      CHECK(zones == 0xFF);
+      const auto clears = wire.cap_interrupt_clears;
+      std::uint32_t last = base + 160U;
+      for (unsigned step = 0; step < 7; ++step) {
+        transfers = wire.transactions;
+        CHECK(!touch.poll(last + 249U, zones) && !touch.verified());
+        CHECK(wire.transactions == transfers);
+        last += 250U;
+        CHECK(!touch.poll(last, zones) && zones == 0xFF);
+        CHECK(touch.verified() == (step == 6));
+        CHECK(wire.cap_interrupt_clears == clears);
+        CHECK(wire.ranges == 0 && wire.extras == 0 && !wire.unsafe_parallel_mux);
+      }
+      transfers = wire.transactions;
+      CHECK(!touch.poll(last + 79U, zones) && zones == 0xFF);
+      CHECK(wire.transactions == transfers);
+      CHECK(touch.poll(last + 80U, zones) && zones == 0U);
+      CHECK(wire.cap_interrupt_clears == clears + 1U);
+      CHECK(wire.ranges == 0 && wire.extras == 0 && !wire.unsafe_parallel_mux);
+    }
+  }
+}
+
 // A failed CAP1188 interrupt clear or read must not publish a false release.
 static void check_cap_transport_faults() {
   for (bool preferred : {false, true}) {
@@ -665,6 +709,7 @@ int main() {
     check_cap_transport_faults();
     check_uniform_sensor_faults();
     check_cap_interrupted_recovery();
+    check_cap_clock_rollover();
     check_sht_conversion_timestamp();
     check_sht_crc_provenance();
     check_mux_write_boundary();
