@@ -81,10 +81,14 @@ private:
 
 // Publish a complete WROOM observation, never independently sampled flags.
 struct BodyFaceStatus {
-    bool valid = false;
-    bool fault = true;
-    bool dock_lockout = false;
-    uint64_t at_ms = 0;
+    constexpr BodyFaceStatus(bool is_valid = false, bool has_fault = true,
+                             bool is_docked = false, uint64_t timestamp_ms = 0)
+        : valid(is_valid), fault(has_fault), dock_lockout(is_docked), at_ms(timestamp_ms) {}
+
+    bool valid;
+    bool fault;
+    bool dock_lockout;
+    uint64_t at_ms;
 
     bool Fresh(uint64_t now_ms) const {
         return valid && now_ms >= at_ms && now_ms - at_ms <= 1200U;

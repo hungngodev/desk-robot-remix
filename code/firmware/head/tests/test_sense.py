@@ -3315,12 +3315,14 @@ def test_body_face_snapshot_is_coherent_and_expires_across_clock_rollover():
         binary = Path(tmp) / "body_face_state"
         source.write_text(
             "#include <cassert>\n#include <cstdint>\n#include <mutex>\n"
-            "#include <atomic>\n#include <thread>\n"
+            "#include <atomic>\n#include <thread>\n#include <limits>\n"
             "inline bool lvgl_port_lock(int) { return true; }\n"
             "inline void lvgl_port_unlock() {}\n"
             + helper + r"""
 int main() {
     BodyFaceState state;
+    const auto initial = state.Read();
+    assert(!initial.valid && initial.fault && !initial.dock_lockout && initial.at_ms == 0);
     assert(!state.Read().Fresh(0));
     state.Publish({true, false, false, 0});
     assert(state.Read().Fresh(1200));
@@ -3339,6 +3341,16 @@ int main() {
     assert(!AudioListenRetryDue(boundary + 100, boundary - 4899));
     assert(AudioListenRetryDue(boundary + 101, boundary - 4899));
     assert(!AudioListenRetryDue(boundary - 1, boundary));
+    const uint64_t max_time = std::numeric_limits<uint64_t>::max();
+    state.Publish({true, false, false, max_time - 1200});
+    assert(state.Read().Fresh(max_time));
+    assert(!state.Read().Fresh(0));
+    state.Publish({true, false, false, max_time - 1201});
+    assert(!state.Read().Fresh(max_time));
+    assert(AudioListenRetryDue(max_time, max_time - 5000));
+    assert(!AudioListenRetryDue(max_time, max_time - 4999));
+    assert(!AudioListenRetryDue(0, max_time));
+    state.Publish({});
     std::atomic<bool> done{false};
     std::thread writer([&] {
         for (uint64_t i = 1; i <= 100000; ++i) {
@@ -3359,13 +3371,14 @@ int main() {
 """
         )
         pie_flags = [] if sys.platform == "darwin" else ["-fno-pie", "-no-pie"]
-        subprocess.run(
-            [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
-             "-fsanitize=address,undefined", *pie_flags,
-             str(source), "-o", str(binary)],
-            check=True, capture_output=True, text=True, env=native_cpp_env(),
-        )
-        subprocess.run([str(binary)], check=True, timeout=30, env=native_cpp_env())
+        for standard in ("c++11", "c++17"):
+            subprocess.run(
+                [compiler, f"-std={standard}", "-Wall", "-Wextra", "-Wconversion",
+                 "-Werror", "-pthread", "-fsanitize=address,undefined", *pie_flags,
+                 str(source), "-o", str(binary)],
+                check=True, capture_output=True, text=True, env=native_cpp_env(), timeout=60,
+            )
+            subprocess.run([str(binary)], check=True, timeout=30, env=native_cpp_env())
 
 
 def test_camera_receipt_exhaustion_and_monotonic_completion_are_fail_closed():
