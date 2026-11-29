@@ -152,7 +152,10 @@ void invalid_configuration() {
 
 void calibration_accepts_exact_wire_limits() {
   auto value = config();
-  for (auto& floor : value.floor) floor = {30U, 1300U};
+  for (auto& floor : value.floor) {
+    floor.min_mm = 30U;
+    floor.max_mm = 1300U;
+  }
   value.front_obstacle_mm = 30U;
   value.front_max_mm = 1300U;
   CliffGuard guard;
@@ -419,6 +422,38 @@ void invalid_channel_requires_five_new_measurements() {
       CHECK(guard.evaluate(102));
     }
   }
+}
+
+void boot_invalid_channel_is_sticky() {
+  const auto start = std::numeric_limits<std::uint32_t>::max() - 1U;
+  for (unsigned raw = desk_robot::kCliffSensorCount; raw <= 255U; ++raw) {
+    for (unsigned count = 0; count <= desk_robot::kCliffSensorCount; ++count) {
+      CliffGuard guard;
+      CHECK(guard.configure(config()));
+      for (std::uint8_t lane = 0; lane < count; ++lane)
+        guard.sample(lane, lane == 4 ? 300U : 45U, true, start);
+      guard.sample(static_cast<std::uint8_t>(raw), 45U, true, start + 1U);
+      CHECK(guard.fault() == CliffFault::InvalidChannel);
+      CHECK(guard.fault_sensor() == desk_robot::kNoFaultSensor);
+      CHECK(!guard.try_rearm(start + 1U));
+      for (std::uint8_t lane = 0; lane < desk_robot::kCliffSensorCount; ++lane) {
+        CHECK(!guard.diagnostic(lane, start + 1U).valid);
+        CHECK(!guard.try_rearm(start + 2U));
+        guard.sample(lane, lane == 4 ? 300U : 45U, true, start + 2U);
+      }
+      CHECK(!guard.evaluate(start + 2U));
+      CHECK(guard.fault() == CliffFault::InvalidChannel);
+      CHECK(guard.try_rearm(start + 2U));
+      CHECK(guard.evaluate(start + 2U));
+    }
+  }
+  CliffGuard guard;
+  guard.sample(255U, 45U, true, 1U);
+  CHECK(guard.fault() == CliffFault::Unconfigured);
+  CHECK(guard.configure(config()));
+  guard.bus_fault();
+  guard.sample(255U, 45U, true, 1U);
+  CHECK(guard.fault() == CliffFault::BusFailure);
 }
 
 void unsigned_clock_rollover() {
@@ -710,7 +745,8 @@ void single_value_clearance_window_boundaries() {
       cfg.front_obstacle_mm = safe - 1;
       cfg.front_max_mm = safe;
     } else {
-      cfg.floor[lane] = {safe, safe};
+      cfg.floor[lane].min_mm = safe;
+      cfg.floor[lane].max_mm = safe;
     }
     for (const int offset : {-2, -1, 0, 1, 2}) {
       CliffGuard guard;
@@ -839,6 +875,7 @@ int main(int argc, char** argv) {
        duplicate_conversion_timestamp_requires_new_sensor_evidence},
       {"invalid_channel_requires_five_new_measurements",
        invalid_channel_requires_five_new_measurements},
+      {"boot_invalid_channel_is_sticky", boot_invalid_channel_is_sticky},
       {"unsigned_clock_rollover", unsigned_clock_rollover},
       {"observed_stale_conversion_cannot_revive_after_full_clock_cycle",
        observed_stale_conversion_cannot_revive_after_full_clock_cycle},

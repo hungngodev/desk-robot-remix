@@ -129,7 +129,14 @@ void CliffGuard::sample(std::uint8_t channel, std::uint16_t distance_mm,
     // five old good readings from before the wrong-channel event. Keep raw
     // distances for diagnosis but require a complete fresh safety sweep.
     for (auto& sample : samples_) sample.valid = false;
-    latch(CliffFault::InvalidChannel);
+    // Like a bus fault, invalid routing is concrete startup evidence, not
+    // the replaceable MissingSample placeholder. Preserve earlier faults.
+    if (initial_sweep_pending_rearm_ && fault_ == CliffFault::MissingSample) {
+      fault_ = CliffFault::InvalidChannel;
+      fault_sensor_ = kNoFaultSensor;
+    } else {
+      latch(CliffFault::InvalidChannel);
+    }
     return;
   }
   auto& sample = samples_[channel];
