@@ -1,4 +1,5 @@
 import pytest
+
 from desk_robot.motion_authority import StopConfirmationTracker
 
 
@@ -102,5 +103,56 @@ def test_fault_observation_fences_recovery_without_pending_stop() -> None:
     tracker.finish("a", recovery, acknowledged=True)
     assert not tracker.pending
     assert tracker.blocked("a")
+    tracker.finish("a", tracker.begin("a"), acknowledged=True)
+    assert not tracker.blocked("a")
+
+
+def test_duplicate_completion_cannot_consume_another_pending_stop() -> None:
+    tracker = StopConfirmationTracker(["a", "b"])
+    older = tracker.begin("a")
+    newer = tracker.begin("a")
+    tracker.finish("a", older, acknowledged=True)
+    before = tracker.host_stop_state()
+    tracker.finish("a", older, acknowledged=True)
+    assert tracker.host_stop_state() == before
+    assert tracker.pending == {"a": 1}
+    tracker.finish("a", newer, acknowledged=True)
+    assert not tracker.blocked()
+
+
+@pytest.mark.parametrize("invalid", [True, 1.0, -1, 0, 2, float("nan"), float("inf"), "1"])
+def test_unmatched_completion_preserves_pending_and_fault(invalid) -> None:
+    tracker = StopConfirmationTracker(["a"])
+    generation = tracker.begin("a", local_fault=True)
+    before = tracker.host_stop_state()
+    tracker.finish("a", invalid, acknowledged=True)
+    assert tracker.host_stop_state() == before
+    tracker.finish("a", generation, acknowledged=True)
+    assert not tracker.blocked("a")
+
+
+def test_fault_generation_without_stop_cannot_confirm_recovery() -> None:
+    tracker = StopConfirmationTracker(["a"])
+    older = tracker.begin("a")
+    tracker.latch_fault("a")
+    before = tracker.host_stop_state()
+    tracker.finish("a", older + 1, acknowledged=True)
+    assert tracker.host_stop_state() == before
+    tracker.finish("a", older, acknowledged=True)
+    assert tracker.blocked("a")
+
+
+@pytest.mark.parametrize("invalid", [None, 1, "false", float("nan"), float("inf")])
+@pytest.mark.parametrize("field", ["acknowledged", "explicit_recovery"])
+def test_malformed_completion_flags_fail_closed(invalid, field) -> None:
+    tracker = StopConfirmationTracker(["a"])
+    generation = tracker.begin("a", local_fault=True)
+    flags = {"acknowledged": True, "explicit_recovery": True}
+    flags[field] = invalid
+    tracker.finish("a", generation, **flags)
+    assert tracker.unconfirmed == {"a"}
+    assert tracker.local_faults == {"a"}
+    assert not tracker.pending
+    assert tracker.blocked()
     tracker.finish("a", tracker.begin("a"), acknowledged=True)
     assert not tracker.blocked("a")

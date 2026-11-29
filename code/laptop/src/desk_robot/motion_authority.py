@@ -40,6 +40,7 @@ class StopConfirmationTracker:
 
     def __init__(self, robot_ids: Iterable[str]) -> None:
         self.pending: dict[str, int] = {}
+        self._pending_generations: dict[str, set[int]] = {}
         self.generation: dict[str, int] = dict.fromkeys(robot_ids, 0)
         self.unconfirmed: set[str] = set()
         self.local_faults: set[str] = set()
@@ -55,13 +56,25 @@ class StopConfirmationTracker:
             self.latch_fault(robot_id)
         else:
             self.generation[robot_id] += 1
-        self.pending[robot_id] = self.pending.get(robot_id, 0) + 1
-        return self.generation[robot_id]
+        generation = self.generation[robot_id]
+        attempts = self._pending_generations.setdefault(robot_id, set())
+        attempts.add(generation)
+        self.pending[robot_id] = len(attempts)
+        return generation
 
     def finish(
         self, robot_id: str, generation: int, *, acknowledged: bool,
         explicit_recovery: bool = True,
     ) -> None:
+        # Only an outstanding attempt can consume a completion. Replays and
+        # malformed generations must not clear a fault or another pending STOP.
+        if type(generation) is not int or type(robot_id) is not str:
+            return
+        attempts = self._pending_generations.get(robot_id)
+        if attempts is None or generation not in attempts:
+            return
+        if type(acknowledged) is not bool or type(explicit_recovery) is not bool:
+            acknowledged = False
         # Automatic HALT can confirm stopping but cannot authorize recovery.
         # A newer automatic success must not hide an older failed STOP.
         if acknowledged and explicit_recovery and self.generation[robot_id] == generation:
@@ -70,9 +83,12 @@ class StopConfirmationTracker:
             self.local_faults.discard(robot_id)
         elif not acknowledged and generation > self.recovered_generation[robot_id]:
             self.unconfirmed.add(robot_id)
-        self.pending[robot_id] -= 1
-        if not self.pending[robot_id]:
+        attempts.remove(generation)
+        if attempts:
+            self.pending[robot_id] = len(attempts)
+        else:
             del self.pending[robot_id]
+            del self._pending_generations[robot_id]
 
     def blocked(self, robot_id: str | None = None) -> bool:
         if robot_id is None:
