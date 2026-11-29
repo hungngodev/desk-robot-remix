@@ -1160,3 +1160,29 @@ def test_dock_camera_mount_forward_offset_and_chassis_pose_with_yaw():
                 fx=410, fy=410, cx=320, cy=240, tag_side_mm=60, marker_id=1,
                 mount_forward_offset_mm=bad,
             )
+
+
+@pytest.mark.parametrize("dtype", ["U16", "complex128", "object"])
+def test_coercible_nonreal_dock_corners_never_reach_pnp(monkeypatch, dtype):
+    """Native output must contain real numeric coordinates, not coercible data."""
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    points = np.array([[
+        [100., 100.], [140., 100.], [140., 140.], [100., 140.],
+    ]], dtype=dtype)
+
+    class Detector:
+        def __init__(self, dictionary):
+            pass
+
+        def detectMarkers(self, frame):
+            return [points], np.array([[12]], dtype=np.int32), []
+
+    monkeypatch.setattr(cv2.aruco, "ArucoDetector", Detector)
+    monkeypatch.setattr(cv2, "solvePnP", lambda *a, **kw: pytest.fail("Invalid dtype reached PnP"))
+    pose = detect_apriltag(_encoded_frame(), calibration(), captured_at=5)
+    assert pose is None
+    decision = assess_dock(pose, now=5.1, target_distance_mm=120)
+    assert decision.phase == "hold"
+    assert not decision.motor_authorized and not decision.charging_authorized

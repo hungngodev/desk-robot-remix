@@ -289,7 +289,12 @@ def detect_apriltag(
     # Native detectors may return a corrupt corner count or nonnumeric shape.
     # Reject it before reshape or solvePnP; neither is a motion authority.
     try:
-        raw_points = np.asarray(corners[candidates[0]], dtype=np.float64)
+        raw_points = np.asarray(corners[candidates[0]])
+        # Reject coercible non-real detector data before converting to float64.
+        # Numeric strings, object arrays and complex values are not pixel coordinates.
+        if raw_points.dtype.kind not in ("i", "u", "f"):
+            return None
+        raw_points = raw_points.astype(np.float64, copy=False)
     except (IndexError, TypeError, ValueError, OverflowError):
         return None
     if raw_points.size != 8 or raw_points.shape not in ((1, 4, 2), (4, 2)):
