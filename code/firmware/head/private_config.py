@@ -12,6 +12,8 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+MAX_TEMPLATE_BYTES = 65536
+MAX_TEMPLATE_DEPTH = 64
 
 # Provisioning runs in the head toolchain, without Mac package dependencies.
 _original_path = sys.path[:]
@@ -76,6 +78,19 @@ def unique_template_object(pairs: list[tuple[str, object]]) -> dict[str, object]
     return result
 
 
+def require_bounded_template_depth(config):
+    """Keep decoded metadata within a safe depth for JSON reserialization."""
+    pending = [(config, 0)]
+    while pending:
+        value, depth = pending.pop()
+        if depth > MAX_TEMPLATE_DEPTH:
+            raise ValueError("Private build template is too deeply nested")
+        if isinstance(value, dict):
+            pending.extend((child, depth + 1) for child in value.values())
+        elif isinstance(value, list):
+            pending.extend((child, depth + 1) for child in value)
+
+
 def read_template(directory, parser):
     try:
         descriptor = os.open("config.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -83,8 +98,12 @@ def read_template(directory, parser):
         try:
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise ValueError("Not a regular template")
-            with os.fdopen(descriptor, encoding="utf-8", closefd=False) as stream:
-                config = json.load(stream, object_pairs_hook=unique_template_object)
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                raw = stream.read(MAX_TEMPLATE_BYTES + 1)
+            if len(raw) > MAX_TEMPLATE_BYTES:
+                raise ValueError("Private build template is too large")
+            config = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_template_object)
+            require_bounded_template_depth(config)
             builds = config.get("builds") if isinstance(config, dict) else None
             if (not isinstance(builds, list) or len(builds) != 1
                     or not isinstance(builds[0], dict)):
@@ -97,7 +116,7 @@ def read_template(directory, parser):
             return config
         finally:
             os.close(descriptor)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         parser.error("Private build template is missing or invalid")
 
 
