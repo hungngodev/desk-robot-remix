@@ -60,9 +60,9 @@ publish private configuration or credential-bearing binaries.
 - [FluxGarage/RoboEyes](https://github.com/FluxGarage/RoboEyes),
   [Tech Talkies face fork](https://github.com/TechTalkies/Xiaozhi-for-XiaoESP32S3)
   and [chillibasket WALL-E](https://github.com/chillibasket/walle-replica): GPL3;
-  research/integration candidates only. No code/assets copied in this update.
-  Any future incorporation must preserve source/notices and applicable terms;
-  the project MIT file does not relicense these components.
+  GPL-3.0 references remain research only. No code/assets copied in this update.
+  Do not incorporate GPL-3.0 code into this MIT integration; the project MIT
+  file does not relicense these components.
 - Qubit README's MIT claim has no matching top-level LICENSE at the checked
   revision; copying permission remains unresolved. Creator binaries, Patreon
   releases and public videos are not assumed open source.
@@ -121,6 +121,9 @@ assets are copied here. [Research and archive audit](research/2026-11-03-fetch-a
 | [Python asyncio subprocess](https://docs.python.org/3.11/library/asyncio-subprocess.html) | **Standard-library API reuse**, PSF license | Isolated AprilTag worker lifecycle and bounded IPC; no vendored CPython code or claim that process isolation is a security sandbox. |
 
 **Truth rule:** whenever the documentation says *reused*, specify **copied unchanged**, **pinned dependency**, **adapted protocol**, or **design reference**. A GitHub link, an API sketch, a committed mock test or a source-level C++ driver is not proof that the electrical carrier, body shell, voice acoustics, Pogo charger or printed assembly works. CI status is revision-specific: inspect the exact commit's workflow runs and job results. Historical runner failures or successful runs do not qualify a newer head.
+Attribution does not establish software execution, physical qualification or distribution rights.
+See the [verification ledger](records/verification.md) for revision-specific software
+results and independent physical HOLD gates. License release remains a separate gate.
 
 
 ## Startup batch distribution rights and accepted prototype source

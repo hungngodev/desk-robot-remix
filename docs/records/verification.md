@@ -1,7 +1,7 @@
 # Exact head verification summary
 
-This table pins the **most recently verified first-unit integration
-checkpoint**, **not a live-head pass**. Shared workers must fetch
+This table records a **historical partial first-unit integration checkpoint**,
+**not a live-head pass** or a claim to be the latest CI result. Shared workers must fetch
 [the current PR #17 head](https://github.com/hungngodev/desk-robot-remix/pull/17/commits)
 and [its checks](https://github.com/hungngodev/desk-robot-remix/pull/17/checks)
 before updating acceptance. The table is manually maintained. A successful
@@ -9,7 +9,7 @@ job for one commit is not evidence that newer commits or an actual robot pass.
 
 | Verification gate | Exact source SHA and run | Executed outcome | Physical acceptance |
 | --- | --- | --- | --- |
-| Most recently verified integrated source | `e3bc1cca309173004f65d11316946d2b61e029cc`, [run 45272419290](https://github.com/hungngodev/desk-robot-remix/actions/runs/45272419290) | Partial run on this exact SHA; PR head may already be newer | **NO RELEASE** |
+| Historical integrated source checkpoint | `e3bc1cca309173004f65d11316946d2b61e029cc`, [run 45272419290](https://github.com/hungngodev/desk-robot-remix/actions/runs/45272419290) | Partial run on this exact SHA; PR head may already be newer | **NO RELEASE** |
 | Mac conversation, memory and fleet | Same SHA, job `138035391535` | **SUCCESS: 1,319 passed, 3 warnings** | A2 spoken cut-in and device playback still require real trials |
 | Body C++ host sanitizers | Same SHA, job `138035391843` | **SUCCESS** | Loaded STOP, WROOM cliff thresholds and independent cutoff unmeasured |
 | ESP32 WROOM firmware compile | Same SHA, job `138035391701` | **SUCCESS** | No physical motor, encoder or camera alignment qualification |
@@ -896,7 +896,7 @@ No test is a "pass" merely because it appears in this document. Every result is 
 | `host_software_passed` | Specified CI job and exact commit green, skipped tests reported | Physical robot safety, audio echo or motor torque |
 | `firmware_build_passed` | Correct selected board firmware actually builds at pinned toolchain | That firmware flashed, sensor connected or voice worked |
 | `bench_passed` | Real components measured under documented safe stand conditions | Real world operation on any surface/geometry |
-| `assembled_robot_accepted` | One final robot passes all mandatory A1–A12 and special gates | Fleet equivalence |
+| `assembled_robot_accepted` | One final robot passes A1–A6 and A8–A12 and the special first-unit gates; A7 is fleet-only | Fleet equivalence |
 | `fleet_accepted` | Five separately verified units pass identity, speech, social and applicable motion tests | Unrestricted simultaneous roaming, auto docking or all experimental sensors |
 
 ## Canonical product tests A1–A12, not negotiable
@@ -990,7 +990,15 @@ The [existing host workflow](../../.github/workflows/host-verification.yml) alre
 6. Actual provider-side cancellation, device FLUSH, delayed audio chunk rejection and model busy until playback finishes.
 7. Build/flash task for the real XIAO Sense ESP-IDF target with pinned upstream/toolchain. CI build is not an acoustic acceptance substitute.
 
-**Exit of final robot one** is all A1–A12 measured on final hardware plus E01–E10 experience evidence. Then test each duplicate and fleet goals before saying the project is completed.
+**Exit of final robot one** requires A1–A6 and A8–A12 measured on final
+hardware, Guide 60 spatial acceptance and all other first-unit gates in
+[Stage 9](../PLAN.md#stage-9-freeze-qualified-robot-one), including applicable
+E01–E10 experience evidence. A7 remains OPEN; only single-unit and host
+multi-session checks apply before duplication. E03 and E08 and the five-camera
+portion of A9 require physical fleet evidence from five separately identified physical robots
+in Stages 10–11. They remain OPEN until then; no software substitute counts as
+physical acceptance. Test each duplicate and the full fleet before declaring
+project completion.
 
 
 ## 2026-11-10 ten connected engineering passes, not ten physical trials
