@@ -163,3 +163,20 @@ def test_ranked_nested_metadata_is_detached_across_calls(limit):
     assert rank_cues(items, limit=limit, current_voice_at=0, direct_kinds=DIRECT)[0][
         "content"
     ] == {"values": [1, {"nested": []}]}
+
+
+@pytest.mark.parametrize("limit", [3, 20])
+@pytest.mark.parametrize("blank", ["", " \t\n"])
+def test_blank_routing_labels_cannot_displace_current_receipts(limit, blank):
+    items = [
+        cue(1, "sensor", "safety_fault"),
+        cue(2, "human_transcript", "asr"),
+        cue(3, "tool", "status"),
+        cue(4, "tool", blank),
+        cue(5, blank, "unknown"),
+    ]
+    original = deepcopy(items)
+    result = rank_cues(items, limit=limit, current_voice_at=2, direct_kinds=DIRECT)
+    assert kinds(result) == ["safety_fault", "asr", "status"]
+    assert "omitted_current_tool_kinds" not in result[1]
+    assert items == original

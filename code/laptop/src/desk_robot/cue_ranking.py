@@ -42,7 +42,9 @@ def rank_cues(
          and _finite_stamp(item[0])
          and type(item[1]) is dict
          and type(item[1].get("channel")) is str
-         and type(item[1].get("kind")) is str),
+         and item[1]["channel"].strip()
+         and type(item[1].get("kind")) is str
+         and item[1]["kind"].strip()),
         key=lambda item: item[0],
     )
     if len(ordered) <= limit:
