@@ -204,6 +204,10 @@ def test_raw_paw_collection_rejects_invalid_flags(section, value, diagnostic):
         ),
         ("env:esp32dev", "DC", "DC cutoff qualification requires the guarded DC profile"),
         ("env:esp32dev", "STEPPER", "Stepper cutoff qualification requires the stepper profile"),
+        (
+            "env:esp32_stepper", "STEPPER",
+            "Qualified stepper motion requires dock, fuel and bumper interlocks",
+        ),
         ("env:esp32_full", "STEPPER", None),
         ("env:esp32_dc_full", "DC", None),
     ],
@@ -218,3 +222,19 @@ def test_cutoff_qualification_is_profile_specific(section, backend, diagnostic, 
         assert result.returncode == 0, result.stderr
         assert ("left_stepper.update(" in result.stdout) == (backend == "STEPPER")
         assert ("left_duty_ramp.update(" in result.stdout) == (backend == "DC")
+
+
+@pytest.mark.parametrize("standard", ["c++11", "c++17"])
+@pytest.mark.parametrize("guard", [
+    "REQUIRE_DOCK_MONITOR", "REQUIRE_FUEL_MONITOR", "ENABLE_BUMPER",
+])
+@pytest.mark.parametrize("value", [None, "0", "2"])
+def test_qualified_stepper_requires_motor_interlocks(standard, guard, value):
+    qualified = "DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED"
+    flag = f"DESK_ROBOT_{guard}"
+    extra = (f"-U{qualified}", f"-D{qualified}=1", f"-U{flag}")
+    if value is not None:
+        extra += (f"-D{flag}={value}",)
+    result = _preprocess_body(_config(), "env:esp32_full", standard, extra)
+    assert result.returncode != 0
+    assert "Qualified stepper motion requires dock, fuel and bumper interlocks" in result.stderr

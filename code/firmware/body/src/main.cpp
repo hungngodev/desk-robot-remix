@@ -52,6 +52,14 @@
 #if DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED && !DESK_ROBOT_STEPPER
 #error Stepper cutoff qualification requires the stepper profile
 #endif
+// The historical five-ranger stepper bench must not acquire motor authority
+// merely by defining the cutoff qualification flag. Retain the full robot's
+// local dock, fuel and normally closed bumper interlocks in qualified builds.
+#if DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED && \
+    (DESK_ROBOT_REQUIRE_DOCK_MONITOR != 1 || DESK_ROBOT_REQUIRE_FUEL_MONITOR != 1 || \
+     DESK_ROBOT_ENABLE_BUMPER != 1)
+#error Qualified stepper motion requires dock, fuel and bumper interlocks
+#endif
 #if DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED && \
     (DESK_ROBOT_STEPPER || !DESK_ROBOT_FULL_SENSORS)
 #error DC cutoff qualification requires the guarded DC profile
