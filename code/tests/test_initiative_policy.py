@@ -1,4 +1,5 @@
 """Boundary regressions for the real proactive admission policy."""
+import asyncio
 import math
 
 import pytest
@@ -227,3 +228,74 @@ def test_camera_scene_signature_preserves_spatial_relations_and_paraphrases():
         == camera_scene_signature("red mug adjacent to laptop")
         == camera_scene_signature("red mug near laptop")
     )
+
+
+_INVALID_CLOCKS = [math.nan, math.inf, -1.0, True, None, "95", 10**1000]
+
+
+@pytest.mark.parametrize("stamp", _INVALID_CLOCKS, ids=[
+    "nan", "inf", "negative", "bool", "none", "text", "overflow",
+])
+@pytest.mark.parametrize("fence", ["quiet", "human"])
+def test_invalid_receipt_fence_suppresses_initiative(stamp, fence):
+    assert receipt_veto(
+        now=100.0, offered_at=95.0, max_age=10.0,
+        quiet_changed_at=stamp if fence == "quiet" else -math.inf,
+        latest_human_turn=lambda: stamp if fence == "human" else -math.inf,
+    ) == (
+        "quiet_transition_superseded_event" if fence == "quiet"
+        else "human_turn_superseded_event"
+    )
+
+
+def test_unset_receipt_fences_and_negative_receipt():
+    assert receipt_veto(
+        now=100.0, offered_at=95.0, max_age=10.0,
+        quiet_changed_at=-math.inf, latest_human_turn=lambda: -math.inf,
+    ) is None
+    assert receipt_veto(
+        now=0.0, offered_at=-1.0, max_age=10.0,
+        quiet_changed_at=-math.inf, latest_human_turn=None,
+    ) == "event_expired_before_admission"
+
+
+def test_receipt_probe_failure_is_sanitized_but_cancellation_propagates():
+    def broken():
+        raise RuntimeError("private data")
+
+    def cancelled():
+        raise asyncio.CancelledError
+
+    args = dict(now=100.0, offered_at=95.0, max_age=10.0, quiet_changed_at=-math.inf)
+    assert receipt_veto(**args, latest_human_turn=broken) == "human_turn_superseded_event"
+    with pytest.raises(asyncio.CancelledError):
+        receipt_veto(**args, latest_human_turn=cancelled)
+    assert receipt_veto(**{**args, "quiet_changed_at": math.nan},
+                        latest_human_turn=cancelled) == "quiet_transition_superseded_event"
+
+
+@pytest.mark.parametrize("value", _INVALID_CLOCKS, ids=[
+    "nan", "inf", "negative", "bool", "none", "text", "overflow",
+])
+def test_invalid_cooldown_values_block_and_preserve_event_fences(value):
+    assert cooldown_pending(now=value, last=-math.inf, interval=5.0)
+    assert cooldown_pending(now=100.0, last=value, interval=5.0)
+    assert cooldown_pending(now=100.0, last=-math.inf, interval=value)
+    assert math.isinf(event_cooldown(
+        camera_derived=False, direct_interaction=True,
+        speech_interval=value, interaction_interval=5.0,
+    ))
+    assert math.isinf(event_cooldown(
+        camera_derived=False, direct_interaction=True,
+        speech_interval=5.0, interaction_interval=value,
+    ))
+    entries = {(None, "key", str(index)): 100.0 for index in range(64)}
+    original = entries.copy()
+    key = (None, "key", "new")
+    assert not event_window_has_capacity(entries, key, now=value, window=5.0)
+    assert not event_window_has_capacity(entries, key, now=100.0, window=value)
+    assert entries == original
+    assert not event_window_has_capacity({}, key, now=value, window=5.0)
+    entries[(None, "key", "0")] = value
+    assert not event_window_has_capacity(entries, key, now=100.0, window=5.0)
+    assert len(entries) == 64

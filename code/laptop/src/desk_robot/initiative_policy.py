@@ -1,10 +1,29 @@
 """Pure admission rules for the existing fleet initiative owner."""
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable
 
 from .observation_policy import receipt_age_is_current
+
+
+def _valid_clock_value(value: object) -> bool:
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def _unset_stamp(value: object) -> bool:
+    return type(value) is float and value == -math.inf
+
+
+def _receipt_fence_allows(stamp: float, offered_at: float) -> bool:
+    """Only an unset fence or a valid earlier monotonic stamp permits initiative."""
+    return _unset_stamp(stamp) or (_valid_clock_value(stamp) and stamp <= offered_at)
 
 
 def receipt_veto(
@@ -12,12 +31,20 @@ def receipt_veto(
     latest_human_turn: Callable[[], float] | None,
 ) -> str | None:
     """Persistence and quiet toggles must not renew a receipt's lifetime."""
-    if not receipt_age_is_current(received_at=offered_at, now=now, max_age=max_age):
+    if not _valid_clock_value(offered_at) or not receipt_age_is_current(
+        received_at=offered_at, now=now, max_age=max_age,
+    ):
         return "event_expired_before_admission"
-    if offered_at < quiet_changed_at:
+    if not _receipt_fence_allows(quiet_changed_at, offered_at):
         return "quiet_transition_superseded_event"
-    if callable(latest_human_turn) and latest_human_turn() > offered_at:
-        return "human_turn_superseded_event"
+    if latest_human_turn is not None:
+        try:
+            human_at = latest_human_turn()
+        except Exception:
+            # A failed floor probe cannot authorize speech. Cancellation propagates.
+            return "human_turn_superseded_event"
+        if not _receipt_fence_allows(human_at, offered_at):
+            return "human_turn_superseded_event"
     return None
 
 
@@ -50,7 +77,13 @@ def quiet_voice_veto(
 
 
 def cooldown_pending(*, now: float, last: float, interval: float) -> bool:
-    """Only a receipt in the current monotonic epoch can consume optional budget."""
+    """Invalid clocks block optional budget; older epochs do not consume it."""
+    if not _valid_clock_value(now) or not _valid_clock_value(interval):
+        return True
+    if _unset_stamp(last):
+        return False
+    if not _valid_clock_value(last):
+        return True
     return 0 <= now - last < interval
 
 
@@ -79,7 +112,11 @@ def event_cooldown(
     speech_interval: float, interaction_interval: float,
 ) -> float:
     """Only deliberate noncamera interactions get the shorter budget."""
+    if not _valid_clock_value(speech_interval):
+        return math.inf
     if not camera_derived and direct_interaction:
+        if not _valid_clock_value(interaction_interval):
+            return math.inf
         return min(speech_interval, interaction_interval)
     return speech_interval
 
@@ -139,6 +176,8 @@ def event_window_has_capacity(
     key: tuple[str | None, str, str], *, now: float, window: float,
 ) -> bool:
     """Make room only by expiring old keys, never evict live admission fences."""
+    if not _valid_clock_value(now) or not _valid_clock_value(window):
+        return False
     if len(entries) >= _EVENT_WINDOW_CAPACITY:
         for expired in [
             key for key, stamp in entries.items()
