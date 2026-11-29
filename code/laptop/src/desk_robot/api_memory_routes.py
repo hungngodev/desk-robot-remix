@@ -154,14 +154,37 @@ def _retract_live_asr(app: FastAPI, robot_id: str, event_id: str) -> None:
     _invalidate_private_prompt(app, robot_id)
 
 
+_PUBLIC_MEMORY_VALIDATION_DETAILS = frozenset({
+    "Invalid memory event ID",
+    "Invalid core memory slot",
+    "Invalid bounded core memory value",
+    "Bounded nonempty description required",
+    "Bounded memory question and limit required",
+    "Robot core memory limited to 24 slots",
+    "Unknown robot memory identity",
+    "Core memory generation exhausted",
+    "Episode memory generation exhausted",
+    "Invalid core memory mutation generation",
+    "Invalid episode memory mutation generation",
+})
+
+
 @contextmanager
 def _mutation_errors(superseded):
     try:
         yield
     except superseded as exc:
-        raise HTTPException(409, str(exc)) from exc
+        detail = (
+            "A newer operator memory mutation superseded this request"
+            if superseded is CoreMemoryMutationSuperseded
+            else "A newer operator episode mutation superseded this request"
+        )
+        raise HTTPException(409, detail) from exc
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        detail = str(exc)
+        if detail not in _PUBLIC_MEMORY_VALIDATION_DETAILS:
+            detail = "Invalid memory request"
+        raise HTTPException(422, detail) from exc
 
 
 def _register_memory_read_routes(app: FastAPI, settings: Settings, operator):
@@ -332,12 +355,15 @@ async def _read_voice_records(memory, robot_id, query, sharing_at_start):
     method = memory.recent if query is None else memory.search
     params = __import__("inspect").signature(method).parameters
     kwargs = {"own_only": True} if not sharing_at_start and "own_only" in params else {}
-    if query is None:
-        return await asyncio.to_thread(method, robot_id, limit=6, **kwargs)
     try:
+        if query is None:
+            return await asyncio.to_thread(method, robot_id, limit=6, **kwargs)
         return await asyncio.to_thread(method, robot_id, query, limit=6, **kwargs)
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        detail = str(exc)
+        if detail != "Bounded memory question and limit required":
+            detail = "Invalid memory request"
+        raise HTTPException(422, detail) from exc
 
 
 def _without_camera_cues(tool_cues, timeline):

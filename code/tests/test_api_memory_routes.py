@@ -1,5 +1,6 @@
 """Preserve operator memory route contracts across registrar decomposition."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,6 +8,7 @@ import pytest
 from desk_robot.api_memory_routes import (
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
+    _read_voice_records,
     register_memory_routes,
 )
 from fastapi import FastAPI, Header, HTTPException
@@ -128,3 +130,51 @@ def test_read_limits(route_app):
         }
     memory.recent.assert_called_once_with("robot-01", limit=12)
     memory.core_facts.assert_called_once_with("robot-01", limit=24)
+
+
+@pytest.mark.parametrize("method,path,body,reserve,mutate,superseded", OPERATIONS)
+@pytest.mark.parametrize("phase", ["reserve", "mutate"])
+@pytest.mark.parametrize("status", [409, 422])
+@pytest.mark.parametrize("diagnostic", ["private backend /local/pet.db", "private\ud800"])
+def test_mutation_backend_diagnostic_not_exposed(
+    route_app, method, path, body, reserve, mutate, superseded, phase, status, diagnostic,
+):
+    app, memory, conversation, hub, attention = route_app
+    error = superseded if status == 409 else ValueError
+    getattr(memory, reserve).return_value = 7
+    getattr(memory, reserve if phase == "reserve" else mutate).side_effect = error(diagnostic)
+    with TestClient(app) as client:
+        response = client.request(
+            method, f"/v1/pet/robot-01/{path}",
+            json=body, headers={"Authorization": "operator"},
+        )
+    assert response.status_code == status
+    category = "episode" if path.startswith("memories") else "memory"
+    expected = (
+        f"A newer operator {category} mutation superseded this request"
+        if status == 409 else "Invalid memory request"
+    )
+    assert response.json() == {"detail": expected}
+    conversation.invalidate_private_memory.assert_not_called()
+    hub.discard_heard.assert_not_called()
+    attention.discard_heard.assert_not_called()
+
+
+@pytest.mark.parametrize("query", [None, "silver key"])
+@pytest.mark.parametrize("diagnostic", [
+    "private backend /local/pet.db",
+    "private\ud800",
+    "Bounded memory question and limit required",
+])
+def test_voice_read_backend_diagnostic_not_exposed(query, diagnostic):
+    memory = Mock()
+    memory.recent.side_effect = memory.search.side_effect = ValueError(diagnostic)
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(_read_voice_records(memory, "robot-01", query, True))
+    assert caught.value.status_code == 422
+    expected = (
+        diagnostic if diagnostic == "Bounded memory question and limit required"
+        else "Invalid memory request"
+    )
+    assert caught.value.detail == expected
+    caught.value.detail.encode("utf-8")
