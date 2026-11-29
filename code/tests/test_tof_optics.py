@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 import pytest
+from desk_robot import tof_optics
 from desk_robot.tof_optics import validate_optics
 
 
@@ -131,3 +132,23 @@ def test_all_lane_error_masks_preserve_optical_provenance(failure_mask):
         assert result[field] == tuple(optics[field])
     assert result["motor_authorized"] is False
     assert result["physical_qualified"] is False
+
+
+@pytest.mark.parametrize("replacement", [[float("nan")], [-1], [float("inf")], []])
+def test_optics_validates_the_snapshot_it_returns(monkeypatch, replacement):
+    data = sample()
+    ambient = data["optics"]["ambient_97"]
+    expected = tuple(ambient)
+    original = tof_optics.is_uint
+
+    def mutate_after_check(value, upper):
+        accepted = original(value, upper)
+        if value == 291 and upper == 65535:
+            # Deterministically interleave a producer update during validation.
+            ambient[:1] = replacement
+        return accepted
+
+    monkeypatch.setattr(tof_optics, "is_uint", mutate_after_check)
+    receipt = validate_optics(data, "robot-01")["optics"]
+    assert ambient != list(expected)
+    assert receipt["ambient_97"] == expected

@@ -45,10 +45,13 @@ def validate_optics(data: object, robot_id: str) -> dict:
         ("age_ms", 4294967295),
     ):
         values = optics.get(field)
-        if (type(values) is not list or len(values) != 8 or
-                any(not is_uint(value, max_value) for value in values)):
+        if type(values) is not list or len(values) != 8:
             raise ValueError(f"Missing or invalid eight channel {field}")
-        raw[field] = tuple(values)
+        # Validate the immutable snapshot we return, not the mutable input.
+        snapshot = tuple(values)
+        if len(snapshot) != 8 or any(not is_uint(value, max_value) for value in snapshot):
+            raise ValueError(f"Missing or invalid eight channel {field}")
+        raw[field] = snapshot
     for channel, age in enumerate(raw["age_ms"]):
         if not (present & (1 << channel)) and any(
                 raw[field][channel] for field in raw):
