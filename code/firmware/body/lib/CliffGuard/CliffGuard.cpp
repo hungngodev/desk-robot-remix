@@ -56,7 +56,7 @@ void CliffGuard::classify_complete_initial_sweep(
   fault_sensor_ = sensor;
 }
 
-CliffFault CliffGuard::sample_fault(std::uint8_t channel) const noexcept {
+CliffFault CliffGuard::sample_fault(std::size_t channel) const noexcept {
   const auto& sample = samples_[channel];
   if (!sample.present) return CliffFault::MissingSample;
   if (!sample.valid || sample.mm == 0) return CliffFault::InvalidSample;
@@ -99,7 +99,7 @@ bool CliffGuard::current_health(std::uint32_t now_ms, CliffFault& reason,
   return true;
 }
 
-void CliffGuard::sample(std::uint8_t channel, std::uint16_t distance_mm,
+void CliffGuard::sample(std::size_t channel, std::uint16_t distance_mm,
                         bool valid, std::uint32_t now_ms) noexcept {
   // Reject out-of-order completion BEFORE checking freshness at its older
   // timestamp. Otherwise unsigned subtraction misattributes a backward
@@ -115,7 +115,7 @@ void CliffGuard::sample(std::uint8_t channel, std::uint16_t distance_mm,
     // can immediately clear this fault from the old cached good reading,
     // without any fresh result from the affected physical sensor.
     samples_[channel].valid = false;
-    latch(CliffFault::InvalidSample, channel);
+    latch(CliffFault::InvalidSample, static_cast<std::uint8_t>(channel));
     return;
   }
   // A newly arriving valid-order sample must not erase evidence that earlier
@@ -145,7 +145,7 @@ void CliffGuard::sample(std::uint8_t channel, std::uint16_t distance_mm,
   sample.expired = false;
   sample.mm = distance_mm;
   sample.at_ms = now_ms;
-  if (configured_) latch(sample_fault(channel), channel);
+  if (configured_) latch(sample_fault(channel), static_cast<std::uint8_t>(channel));
 }
 
 void CliffGuard::bus_fault() noexcept {
@@ -163,7 +163,7 @@ void CliffGuard::bus_fault() noexcept {
   for (auto& sample : samples_) sample = Sample{};
 }
 
-RangeDiagnostic CliffGuard::diagnostic(std::uint8_t channel,
+RangeDiagnostic CliffGuard::diagnostic(std::size_t channel,
                                        std::uint32_t now_ms) const noexcept {
   if (channel >= kCliffSensorCount) return {};
   const auto& sample = samples_[channel];

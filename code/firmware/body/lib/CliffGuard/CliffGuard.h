@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -64,7 +65,8 @@ class CliffGuard {
   // Shared bounds policy for stored records and live configuration.
   static bool valid_config(const CliffConfig& config) noexcept;
   bool configure(const CliffConfig& config) noexcept;
-  void sample(std::uint8_t channel, std::uint16_t distance_mm, bool valid,
+  // Keep the caller's native index width until the bounds check.
+  void sample(std::size_t channel, std::uint16_t distance_mm, bool valid,
               std::uint32_t now_ms) noexcept;
   void bus_fault() noexcept;
   bool evaluate(std::uint32_t now_ms) noexcept;
@@ -73,7 +75,7 @@ class CliffGuard {
   const CliffConfig& configuration() const noexcept { return config_; }
   CliffFault fault() const noexcept { return fault_; }
   std::uint8_t fault_sensor() const noexcept { return fault_sensor_; }
-  RangeDiagnostic diagnostic(std::uint8_t channel, std::uint32_t now_ms) const noexcept;
+  RangeDiagnostic diagnostic(std::size_t channel, std::uint32_t now_ms) const noexcept;
   static const char* fault_name(CliffFault fault) noexcept;
 
  private:
@@ -95,7 +97,7 @@ class CliffGuard {
   CliffFault fault_ = CliffFault::Unconfigured;
   std::uint8_t fault_sensor_ = kNoFaultSensor;
 
-  CliffFault sample_fault(std::uint8_t channel) const noexcept;
+  CliffFault sample_fault(std::size_t channel) const noexcept;
   bool current_health(std::uint32_t now_ms, CliffFault& reason,
                       std::uint8_t& sensor) noexcept;
   void latch(CliffFault reason, std::uint8_t sensor = kNoFaultSensor) noexcept;

@@ -1,5 +1,6 @@
 #include "CliffGuard.h"
 
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -421,6 +422,31 @@ void invalid_channel_requires_five_new_measurements() {
       CHECK(guard.try_rearm(102));
       CHECK(guard.evaluate(102));
     }
+  }
+}
+
+void wide_invalid_channel_never_aliases_critical_lane() {
+  const std::size_t invalid[] = {256U, 257U, 260U, 65536U,
+                                 std::numeric_limits<std::size_t>::max()};
+  for (const auto channel : invalid) {
+    CliffGuard guard;
+    ready(guard, 100U);
+    const auto missing = guard.diagnostic(channel, 101U);
+    CHECK(!missing.present && !missing.valid);
+    CHECK(guard.evaluate(101U));
+    guard.sample(channel, 45U, true, 102U);
+    CHECK(guard.fault() == CliffFault::InvalidChannel);
+    CHECK(guard.fault_sensor() == desk_robot::kNoFaultSensor);
+    CHECK(!guard.evaluate(102U));
+    for (std::uint8_t lane = 0; lane < desk_robot::kCliffSensorCount; ++lane) {
+      const auto old = guard.diagnostic(lane, 102U);
+      CHECK(old.present && !old.valid);
+      CHECK(old.distance_mm == (lane == 4 ? 300U : 45U));
+      CHECK(!guard.try_rearm(103U));
+      guard.sample(lane, lane == 4 ? 300U : 45U, true, 103U);
+    }
+    CHECK(!guard.evaluate(103U));
+    CHECK(guard.try_rearm(103U));
   }
 }
 
@@ -875,6 +901,8 @@ int main(int argc, char** argv) {
        duplicate_conversion_timestamp_requires_new_sensor_evidence},
       {"invalid_channel_requires_five_new_measurements",
        invalid_channel_requires_five_new_measurements},
+      {"wide_invalid_channel_never_aliases_critical_lane",
+       wide_invalid_channel_never_aliases_critical_lane},
       {"boot_invalid_channel_is_sticky", boot_invalid_channel_is_sticky},
       {"unsigned_clock_rollover", unsigned_clock_rollover},
       {"observed_stale_conversion_cannot_revive_after_full_clock_cycle",
