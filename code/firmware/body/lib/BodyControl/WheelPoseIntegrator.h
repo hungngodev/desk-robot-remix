@@ -78,7 +78,7 @@ class WheelPoseIntegrator {
   bool observe(const Evidence& e, std::uint32_t now_ms) {
     if (!configured_) return false;
     const auto& w = e.wheel;
-    const auto reject = [this, &w, now_ms]() {
+    const auto reject = [this, &w, &e, now_ms]() {
       // Even a rejected complete packet must not be replayed as a new
       // stationary origin witness on a later call, nor may its freshly
       // observed wheel leg acquisitions be reused after invalidation.
@@ -96,6 +96,13 @@ class WheelPoseIntegrator {
       if (w.valid && w.segment != 0 && w.pair_seq != 0) {
         fence_leg(w.left_seq, w.left_ms, last_left_seq_, last_left_ms_);
         fence_leg(w.right_seq, w.right_ms, last_right_seq_, last_right_ms_);
+      }
+      // A fresh gyro conversion is consumed even when the wheel pair fails.
+      if (e.imu_valid && e.imu_segment != 0 &&
+          now_ms - e.imu_at_ms <= limits_.max_age_ms &&
+          (!imu_seen_ || advances(e.imu_at_ms, last_imu_ms_))) {
+        imu_seen_ = true;
+        last_imu_ms_ = e.imu_at_ms;
       }
       invalidate();
       return false;
@@ -115,6 +122,7 @@ class WheelPoseIntegrator {
          (!advances(w.right_seq, last_right_seq_) ||
           !advances(w.right_ms, last_right_ms_))) ||
         !e.imu_valid || e.imu_segment == 0 ||
+        (imu_seen_ && !advances(e.imu_at_ms, last_imu_ms_)) ||
         e.imu_yaw_urad < -3141593LL || e.imu_yaw_urad > 3141593LL ||
         w.skew_ms != skew(w.left_ms, w.right_ms) ||
         w.skew_ms > limits_.max_pair_skew_ms ||
@@ -128,8 +136,6 @@ class WheelPoseIntegrator {
         (have_source_ &&
          (!sources_fresh(now_ms) ||
           w.segment != wheel_segment_ || e.imu_segment != imu_segment_ ||
-          (e.imu_at_ms - last_imu_ms_ == 0U ||
-           e.imu_at_ms - last_imu_ms_ >= 0x80000000U) ||
           earlier - last_sample_ms_ == 0U ||
           earlier - last_sample_ms_ >= 0x80000000U)))
       return reject();
@@ -233,6 +239,7 @@ class WheelPoseIntegrator {
     last_right_ms_ = w.right_ms;
     last_sample_ms_ = earlier;
     last_imu_ms_ = e.imu_at_ms;
+    imu_seen_ = true;
     last_imu_yaw_urad_ = e.imu_yaw_urad;
     latest_imu_error_urad_ = e.imu_error_urad;
     return true;
@@ -270,8 +277,7 @@ class WheelPoseIntegrator {
     state_.sample_seq = last_pair_seq_;
     state_.sample_ms = last_sample_ms_;
     state_.yaw_error_mrad =
-        (heading_error_urad + 999U) /
-        1000U;
+        static_cast<std::uint32_t>((heading_error_urad + 999U) / 1000U);
     origin_yaw_urad_ = last_imu_yaw_urad_;
     heading_urad_ = 0;
     x_nm_ = y_nm_ = 0;
@@ -289,7 +295,7 @@ class WheelPoseIntegrator {
     stationary_streak_ = 0;
     x_nm_ = y_nm_ = heading_urad_ = 0;
     xy_error_nm_ = 0;
-    // Pair and individual wheel acquisition fences survive until body reboot.
+    // Pair, wheel and IMU acquisition fences survive until body reboot.
   }
   void reset_for_boot() { *this = WheelPoseIntegrator(); }
   const State& state() const { return state_; }
@@ -321,7 +327,7 @@ class WheelPoseIntegrator {
 
   Calibration limits_{};
   State state_{};
-  bool configured_ = false, have_source_ = false;
+  bool configured_ = false, have_source_ = false, imu_seen_ = false;
   std::uint8_t stationary_streak_ = 0;
   std::uint32_t next_origin_ = 1, last_pair_seq_ = 0;
   std::uint32_t last_sample_ms_ = 0, last_imu_ms_ = 0;

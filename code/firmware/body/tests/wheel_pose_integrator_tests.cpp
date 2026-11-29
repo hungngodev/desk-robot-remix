@@ -829,7 +829,51 @@ static void zero_elapsed_encoder_retires_paired_pose() {
   }
 }
 
+static void refuse_reused_imu_after_invalidation() {
+  using Quality = WheelPoseIntegrator::Quality;
+  // The second base makes the consumed IMU acquisition occur at millis()==0.
+  for (std::uint32_t base : {100U, 0xffffffcdU}) {
+    for (bool rejected : {false, true}) {
+      for (bool older : {false, true}) {
+        WheelPoseIntegrator pose;
+        check(pose.configure(calibration()));
+        auto first = observed(1, base + 46U);
+        if (rejected) first.wheel.skew_ms = 11U;
+        check(pose.observe(first, base + 56U) == !rejected);
+        pose.invalidate();
+        auto replay = observed(2, base + 66U);
+        replay.imu_at_ms = first.imu_at_ms - (older ? 1U : 0U);
+        // A changed segment does not make a cached timestamp a new conversion.
+        replay.imu_segment = 2U;
+        check(!pose.observe(replay, base + 76U));
+        check(pose.state().quality == Quality::Unavailable);
+        for (std::uint32_t i = 3; i <= 5; ++i) {
+          auto next = observed(i, base + 86U + (i - 3U) * 20U);
+          next.imu_segment = 2U;
+          check(pose.observe(next, next.wheel.right_ms));
+          if (i < 5) check(!pose.stationary_origin_ready());
+        }
+        check(pose.start_origin(base + 136U));
+        check(pose.state().origin == 1U);
+      }
+    }
+  }
+  // A future timestamp must not advance the fence and block the next
+  // genuinely acquired gyro conversion.
+  WheelPoseIntegrator pose;
+  check(pose.configure(calibration()));
+  check(pose.observe(observed(1, 100), 110));
+  auto future = observed(2, 120);
+  future.imu_at_ms = 150;
+  check(!pose.observe(future, 130));
+  check(pose.observe(observed(3, 140), 150));
+  pose.reset_for_boot();
+  check(pose.configure(calibration()));
+  check(pose.observe(observed(1, 100), 110));
+}
+
 int main() {
+  refuse_reused_imu_after_invalidation();
   zero_elapsed_encoder_retires_paired_pose();
   integer_encoder_evidence_contract();
   paired_step_limit_retires_moving_pose();
