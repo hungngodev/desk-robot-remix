@@ -86,6 +86,11 @@ class RouteResult:
     final_heading: int | None = None
 
 
+def _valid_cell(point: object) -> bool:
+    return (type(point) is tuple and len(point) == 2
+            and all(type(axis) is int for axis in point))
+
+
 def plan_route(
     grid: GridSnapshot,
     request: RouteRequest,
@@ -120,7 +125,7 @@ def plan_route(
             or type(grid.cell_mm) is not int or not 1 <= grid.width <= 128
             or not 1 <= grid.height <= 128 or grid.width * grid.height > 8192
             or not 1 <= grid.cell_mm <= 100
-            or not isinstance(grid.support, tuple)
+            or type(grid.support) is not tuple
             or len(grid.support) != grid.width * grid.height
             or any(type(s) is not str or s not in {
                 SAFE, "occupied", "unknown", "stale", "unsafe"
@@ -158,9 +163,7 @@ def plan_route(
     if (type(request.heading) is not int or request.heading not in range(4)
             or (request.goal_heading is not None and
                 (type(request.goal_heading) is not int or request.goal_heading not in range(4)))
-            or any(not isinstance(point, tuple) or len(point) != 2
-                   or any(type(axis) is not int for axis in point)
-                   for point in (request.start, request.goal))):
+            or not _valid_cell(request.start) or not _valid_cell(request.goal)):
         return refuse("invalid_pose")
     metrics = (envelope.footprint_radius_mm, envelope.localization_error_mm,
                envelope.stopping_margin_mm, envelope.swept_turn_radius_mm)
@@ -336,8 +339,8 @@ def revalidate_route_step(
             or type(route.map_observed_at_us) is not int
             or not 0 < route.map_observed_at_us <= now_us < route.valid_until_us
             or type(route.cells) is not tuple or not 1 <= len(route.cells) <= 4096
-            or any(type(cell) is not tuple or len(cell) != 2
-                   or any(type(axis) is not int for axis in cell) for cell in route.cells)
+            or any(not _valid_cell(cell) for cell in route.cells)
+            or not _valid_cell(start) or not _valid_cell(goal)
             or (grid.robot_id, grid.origin_id, grid.epoch, grid.anchor_id, grid.calibration_id)
             != (route.robot_id, route.origin_id, route.epoch, route.anchor_id, route.calibration_id)
             or type(grid.observed_at_us) is not int

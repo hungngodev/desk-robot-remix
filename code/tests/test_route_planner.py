@@ -9,6 +9,7 @@ from desk_robot.route_planner import (
     RouteRequest,
     SafetyEnvelope,
     plan_route,
+    revalidate_route_step,
 )
 
 
@@ -216,18 +217,19 @@ def test_monotonic_clock_rollback_invalidates_an_inflight_proposal():
     assert result.reason == "invalid_clock"
     assert result.cells == () and result.may_execute is False
 
-def test_same_pose_request_revoked_during_clearance_cannot_be_planned():
+def test_same_pose_request_revoked_during_clearance_cannot_be_planned(monkeypatch):
     grid, request, _ = fixtures()
     current = True
+    original_hypot = planner.math.hypot
 
-    class RevokingSupport(tuple):
-        def __getitem__(self, index):
-            nonlocal current
-            current = False
-            return super().__getitem__(index)
+    def revoking_hypot(*args):
+        nonlocal current
+        current = False
+        return original_hypot(*args)
 
+    monkeypatch.setattr(planner.math, "hypot", revoking_hypot)
     result = route(
-        grid=replace(grid, support=RevokingSupport(grid.support)),
+        grid=grid,
         request=replace(request, goal=request.start),
         request_is_current=lambda: current,
     )
@@ -344,3 +346,45 @@ def test_plan_route_rejects_tangential_unknown_at_start_clearance():
     assert result.status == "rejected"
     assert result.reason == "unsafe_start"
     assert result.cells == () and not result.may_execute
+
+
+def test_nonplain_support_is_refused_before_slice_access():
+    grid, _, _ = fixtures()
+
+    class NonPlainSupport(tuple):
+        def __getitem__(self, index):
+            raise RuntimeError("private implementation detail")
+
+    result = route(grid=replace(grid, support=NonPlainSupport(grid.support)))
+    assert (result.status, result.reason, result.cells, result.may_execute) == (
+        "rejected", "invalid_grid", (), False)
+
+
+@pytest.mark.parametrize("field", ["start", "goal"])
+def test_nonplain_pose_is_refused_before_comparison(field):
+    _, request, _ = fixtures()
+
+    class NonPlainPose(tuple):
+        def __eq__(self, other):
+            raise RuntimeError("private implementation detail")
+
+    malformed = NonPlainPose(getattr(request, field))
+    result = route(request=replace(request, **{field: malformed}))
+    assert (result.status, result.reason, result.cells, result.may_execute) == (
+        "rejected", "invalid_pose", (), False)
+
+
+@pytest.mark.parametrize("field", ["start", "goal"])
+def test_revalidation_refuses_nonplain_pose_before_comparison(field):
+    grid, request, envelope = fixtures()
+
+    class NonPlainPose(tuple):
+        def __eq__(self, other):
+            raise RuntimeError("private implementation detail")
+
+    proposal = route()
+    edge = {"start": proposal.cells[0], "goal": proposal.cells[1]}
+    edge[field] = NonPlainPose(edge[field])
+    assert not revalidate_route_step(
+        grid, proposal, envelope, heading=request.heading, now_us=1500, **edge,
+    )
