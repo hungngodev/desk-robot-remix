@@ -1,8 +1,9 @@
 import asyncio
 import gc
+from types import SimpleNamespace
 
 import pytest
-from desk_robot.conversation import _bounded_speaker_abort
+from desk_robot.conversation import _bounded_speaker_abort, _validate_head_drain_receipt
 
 
 def test_cancelled_abort_observes_already_failed_interrupt():
@@ -49,3 +50,52 @@ def test_abort_returns_success_receipt():
         return receipt
 
     assert asyncio.run(_bounded_speaker_abort(interrupt, object())) is receipt
+
+
+@pytest.mark.parametrize("generation", [0, 2, 100, True, -1])
+def test_head_drain_rejects_nonmatching_generation(generation):
+    robot = SimpleNamespace(device_id="head-one")
+    receipt = {
+        "device_id": robot.device_id,
+        "interrupted": True,
+        "head_flush_requested": True,
+        "head_flush_acknowledged": True,
+        "head_queue_drained": True,
+        "queued_pcm_samples": 0,
+        "flush_generation": generation,
+    }
+    with pytest.raises(RuntimeError, match="head drain unconfirmed"):
+        _validate_head_drain_receipt(robot, receipt, 1)
+
+
+def test_head_drain_accepts_exact_generation():
+    robot = SimpleNamespace(device_id="head-one")
+    receipt = {
+        "device_id": robot.device_id,
+        "interrupted": True,
+        "head_flush_requested": True,
+        "head_flush_acknowledged": True,
+        "head_queue_drained": True,
+        "queued_pcm_samples": 0,
+        "flush_generation": 1,
+    }
+    assert _validate_head_drain_receipt(robot, receipt, 1) is receipt
+
+
+@pytest.mark.parametrize("generation", [0, 2, -1, True])
+def test_head_drain_shape_validation_without_expected_generation(generation):
+    robot = SimpleNamespace(device_id="head-one")
+    receipt = {
+        "device_id": robot.device_id,
+        "interrupted": True,
+        "head_flush_requested": True,
+        "head_flush_acknowledged": True,
+        "head_queue_drained": True,
+        "queued_pcm_samples": 0,
+        "flush_generation": generation,
+    }
+    if type(generation) is int and generation >= 0:
+        assert _validate_head_drain_receipt(robot, receipt, None) is receipt
+    else:
+        with pytest.raises(RuntimeError, match="head drain unconfirmed"):
+            _validate_head_drain_receipt(robot, receipt, None)

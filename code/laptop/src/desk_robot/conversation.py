@@ -56,7 +56,7 @@ async def _bounded_speaker_abort(
 
 
 def _validate_head_drain_receipt(
-    robot: RobotConfig, receipt: object, expected_generation: int,
+    robot: RobotConfig, receipt: object, expected_generation: int | None,
 ) -> dict:
     """Verify current generation-bound head PCM drain without claiming acoustic stop."""
     if (not isinstance(receipt, dict)
@@ -68,7 +68,9 @@ def _validate_head_drain_receipt(
             or type(receipt.get("queued_pcm_samples")) is not int
             or receipt["queued_pcm_samples"] != 0
             or type(receipt.get("flush_generation")) is not int
-            or receipt["flush_generation"] < expected_generation):
+            or receipt["flush_generation"] < 0
+            or (expected_generation is not None
+                and receipt["flush_generation"] != expected_generation)):
         raise RuntimeError("Xiaozhi speaker head drain unconfirmed")
     return receipt
 
@@ -390,7 +392,7 @@ class KokoroHeadSpeaker:
                 or receipt.get("head_flush_requested") is not True):
             raise RuntimeError("Xiaozhi STOP request unconfirmed")
         if self.supports_head_drain_receipt:
-            _validate_head_drain_receipt(robot, receipt, 0)
+            _validate_head_drain_receipt(robot, receipt, None)
         return receipt
 
     async def interrupt(self, robot: RobotConfig):
