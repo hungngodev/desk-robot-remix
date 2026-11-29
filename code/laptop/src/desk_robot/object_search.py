@@ -328,13 +328,21 @@ def _route_to_viewpoint(
 
 def _valid_route_receipt(
     proposal: RouteResult, view: SearchViewpoint, object_query: ObjectQuery,
+    grid: GridSnapshot, route_request: RouteRequest,
 ) -> bool:
     return not (not proposal.cells or proposal.cells[-1] != view.cell
                 or type(proposal.final_heading) is not int
                 or proposal.final_heading != view.heading
                 or proposal.robot_id != object_query.robot_id
                 or proposal.origin_id != object_query.origin_id
+                or type(proposal.epoch) is not int
                 or proposal.epoch != object_query.epoch
+                or proposal.anchor_id != grid.anchor_id
+                or proposal.calibration_id != grid.calibration_id
+                or type(proposal.map_observed_at_us) is not int
+                or proposal.map_observed_at_us != grid.observed_at_us
+                or type(proposal.valid_until_us) is not int
+                or proposal.valid_until_us != min(grid.expires_at_us, route_request.deadline_us)
                 or proposal.session_id != object_query.session_id
                 or proposal.turn_id != object_query.turn_id)
 
@@ -359,7 +367,7 @@ def _search_candidates(
         if proposal.may_execute is not False:
             return _refuse("unexpected_route_authority", considered)
         if proposal.status == "planned":
-            if not _valid_route_receipt(proposal, view, object_query):
+            if not _valid_route_receipt(proposal, view, object_query, grid, route_request):
                 return _refuse("invalid_route_receipt", considered)
             return ObjectSearchResult(
                 "viewpoint_proposal", "must_reobserve_target", view.viewpoint_id,
