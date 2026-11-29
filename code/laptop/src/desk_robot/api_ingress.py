@@ -36,10 +36,20 @@ def require_configured_robot(settings: Settings, robot_id: str) -> RobotConfig |
     return None
 
 
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject ambiguous member names before the decoder discards them (RFC 8259 §4)."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON member")
+        result[key] = value
+    return result
+
+
 def _safe_json_body(body: bytearray) -> bool:
     """Bound parsed values before routing; do not echo unsafe input."""
     try:
-        value = json.loads(body)
+        value = json.loads(body, object_pairs_hook=_unique_json_object)
         pending = [(value, 0)]
         while pending:
             value, depth = pending.pop()
