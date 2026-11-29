@@ -3,6 +3,7 @@
 // Original independently written adapter around the documented register math.
 // This is an ambient read-only sensor, never a cliff, battery or motion gate.
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 namespace desk_robot {
 struct Bmp280Trim {
@@ -11,38 +12,38 @@ struct Bmp280Trim {
   std::int16_t p2 = 0, p3 = 0, p4 = 0, p5 = 0;
   std::int16_t p6 = 0, p7 = 0, p8 = 0, p9 = 0;
 };
-inline std::uint16_t bmp_u16(const std::uint8_t* v) {
-  return static_cast<std::uint16_t>(v[0] | (static_cast<unsigned>(v[1]) << 8));
+inline std::uint16_t bmp_u16(std::uint8_t lo, std::uint8_t hi) {
+  return static_cast<std::uint16_t>(lo | (static_cast<unsigned>(hi) << 8));
 }
-inline std::int16_t bmp_s16(const std::uint8_t* v) {
+inline std::int16_t bmp_s16(std::uint8_t lo, std::uint8_t hi) {
   // Decode the two's-complement register without out-of-range signed
   // narrowing (implementation-defined in C++17).
-  const std::int32_t word = bmp_u16(v);
+  const std::int32_t word = bmp_u16(lo, hi);
   return static_cast<std::int16_t>(word >= 32768 ? word - 65536 : word);
 }
-inline bool bmp280_trim(const std::uint8_t* b, Bmp280Trim& out) {
-  if (!b) return false;
+inline bool bmp280_trim(const std::uint8_t* b, std::size_t size, Bmp280Trim& out) {
+  if (!b || size < 24U) return false;
   // DS001 rev 1.26 table 17: zero and -1 are legal signed encodings.
   // Reject zero unsigned anchors (existing compensation policy) and an
   // entirely erased block, not individual 0xffff words.
-  if (!bmp_u16(b) || !bmp_u16(b + 6)) return false;
+  if (!bmp_u16(b[0], b[1]) || !bmp_u16(b[6], b[7])) return false;
   bool erased = true;
   for (unsigned i = 0; i < 24; ++i) {
     if (b[i] != 0xffU) erased = false;
   }
   if (erased) return false;
-  out.t1 = bmp_u16(b);
-  out.t2 = bmp_s16(b + 2);
-  out.t3 = bmp_s16(b + 4);
-  out.p1 = bmp_u16(b + 6);
-  out.p2 = bmp_s16(b + 8);
-  out.p3 = bmp_s16(b + 10);
-  out.p4 = bmp_s16(b + 12);
-  out.p5 = bmp_s16(b + 14);
-  out.p6 = bmp_s16(b + 16);
-  out.p7 = bmp_s16(b + 18);
-  out.p8 = bmp_s16(b + 20);
-  out.p9 = bmp_s16(b + 22);
+  out.t1 = bmp_u16(b[0], b[1]);
+  out.t2 = bmp_s16(b[2], b[3]);
+  out.t3 = bmp_s16(b[4], b[5]);
+  out.p1 = bmp_u16(b[6], b[7]);
+  out.p2 = bmp_s16(b[8], b[9]);
+  out.p3 = bmp_s16(b[10], b[11]);
+  out.p4 = bmp_s16(b[12], b[13]);
+  out.p5 = bmp_s16(b[14], b[15]);
+  out.p6 = bmp_s16(b[16], b[17]);
+  out.p7 = bmp_s16(b[18], b[19]);
+  out.p8 = bmp_s16(b[20], b[21]);
+  out.p9 = bmp_s16(b[22], b[23]);
   return true;
 }
 inline bool bmp280_compensate(const Bmp280Trim& d, std::uint32_t raw_t,
@@ -79,7 +80,9 @@ inline bool bmp280_compensate(const Bmp280Trim& d, std::uint32_t raw_t,
   pressure_pa = static_cast<unsigned>(std::round(p));
   return true;
 }
-inline std::uint32_t bmp280_raw20(const std::uint8_t* b) {
+inline std::uint32_t bmp280_raw20(const std::uint8_t* b, std::size_t size) {
+  // Use the existing disabled-conversion sentinel for an incomplete word.
+  if (!b || size < 3U) return 0x80000U;
   return (static_cast<std::uint32_t>(b[0]) << 12) |
          (static_cast<std::uint32_t>(b[1]) << 4) | (b[2] >> 4);
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include "Bmp280Math.h"
 #include <cfenv>
+#include <memory>
 #include <stdexcept>
 
 static void check_bmp280_register_rails() {
@@ -10,15 +11,15 @@ static void check_bmp280_register_rails() {
                                   static_cast<std::uint8_t>(word >> 8)};
     const auto expected = static_cast<std::int32_t>(word) -
                           (word >= 32768U ? 65536 : 0);
-    CHECK(desk_robot::bmp_u16(bytes) == word);
-    CHECK(desk_robot::bmp_s16(bytes) == expected);
+    CHECK(desk_robot::bmp_u16(bytes[0], bytes[1]) == word);
+    CHECK(desk_robot::bmp_s16(bytes[0], bytes[1]) == expected);
   }
   // Exercise every ADC value with the unused low nibble set.
   for (std::uint32_t raw = 0; raw <= 0xfffffU; ++raw) {
     const std::uint8_t bytes[] = {static_cast<std::uint8_t>(raw >> 12),
                                   static_cast<std::uint8_t>(raw >> 4),
                                   static_cast<std::uint8_t>((raw << 4) | 15U)};
-    CHECK(desk_robot::bmp280_raw20(bytes) == raw);
+    CHECK(desk_robot::bmp280_raw20(bytes, sizeof(bytes)) == raw);
   }
 }
 
@@ -74,7 +75,7 @@ static void check_bmp280_signed_trim_words() {
     for (unsigned i = 0; i < 10; ++i)
       words[offsets[i]] = words[offsets[i] + 1] = (mask & (1U << i)) ? 255U : 0U;
     Bmp280Trim decoded{};
-    CHECK(desk_robot::bmp280_trim(words, decoded));
+    CHECK(desk_robot::bmp280_trim(words, sizeof(words), decoded));
     CHECK(decoded.t1 == 27504 && decoded.p1 == 36477);
     for (unsigned i = 0; i < 10; ++i)
       CHECK(decoded.*fields[i] == ((mask & (1U << i)) ? -1 : 0));
@@ -86,7 +87,7 @@ static void check_bmp280_invalid_blocks() {
   std::uint8_t words[24]{};
   words[1] = 64; words[6] = 106; words[7] = 24;
   Bmp280Trim decoded{};
-  CHECK(desk_robot::bmp280_trim(words, decoded));
+  CHECK(desk_robot::bmp280_trim(words, sizeof(words), decoded));
   int t = 1234; unsigned p = 56789;
   CHECK(desk_robot::bmp280_compensate(decoded, 262144, 948576, t, p));
   CHECK(t == 0 && p == 100000);
@@ -96,16 +97,32 @@ static void check_bmp280_invalid_blocks() {
     CHECK(decoded.p4 == 0 && decoded.p5 == 0 && decoded.p6 == 0 && decoded.p7 == 0);
     CHECK(decoded.p8 == 0 && decoded.p9 == 0);
   };
-  CHECK(!desk_robot::bmp280_trim(nullptr, decoded)); preserved();
+  CHECK(!desk_robot::bmp280_trim(nullptr, 24, decoded)); preserved();
+  // Exact-sized heap allocations expose any read beyond the reported length.
+  for (std::size_t n = 0; n < sizeof(words); ++n) {
+    std::unique_ptr<std::uint8_t[]> short_block(new std::uint8_t[n]);
+    for (std::size_t i = 0; i < n; ++i) short_block[i] = words[i];
+    CHECK(!desk_robot::bmp280_trim(short_block.get(), n, decoded)); preserved();
+  }
+  CHECK(desk_robot::bmp280_raw20(nullptr, 3) == 0x80000U);
+  for (std::size_t n = 0; n < 3; ++n) {
+    std::unique_ptr<std::uint8_t[]> short_word(new std::uint8_t[n]());
+    const auto raw = desk_robot::bmp280_raw20(short_word.get(), n);
+    CHECK(raw == 0x80000U);
+    t = 1234; p = 56789;
+    CHECK(!desk_robot::bmp280_compensate(decoded, raw, 948576, t, p));
+    CHECK(!desk_robot::bmp280_compensate(decoded, 262144, raw, t, p));
+    CHECK(t == 1234 && p == 56789);
+  }
   words[1] = 0;
-  CHECK(!desk_robot::bmp280_trim(words, decoded)); preserved();
+  CHECK(!desk_robot::bmp280_trim(words, sizeof(words), decoded)); preserved();
   words[1] = 64; words[6] = words[7] = 0;
-  CHECK(!desk_robot::bmp280_trim(words, decoded)); preserved();
+  CHECK(!desk_robot::bmp280_trim(words, sizeof(words), decoded)); preserved();
   for (auto& byte : words) byte = 0;
-  CHECK(!desk_robot::bmp280_trim(words, decoded)); preserved();
+  CHECK(!desk_robot::bmp280_trim(words, sizeof(words), decoded)); preserved();
   for (auto& byte : words) byte = 255;
-  CHECK(!desk_robot::bmp280_trim(words, decoded)); preserved();
+  CHECK(!desk_robot::bmp280_trim(words, sizeof(words), decoded)); preserved();
   words[2] = 0;
-  CHECK(desk_robot::bmp280_trim(words, decoded));
+  CHECK(desk_robot::bmp280_trim(words, sizeof(words), decoded));
   CHECK(decoded.t1 == 65535U && decoded.p1 == 65535U && decoded.t2 == -256);
 }

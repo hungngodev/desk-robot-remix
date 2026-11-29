@@ -226,7 +226,7 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
       if (read(addr, 0xD0, &chip, 1) && chip == 0x58 &&
           read(addr, 0x88, coeff, 12) &&
           read(addr, 0x94, coeff + 12, 12) &&
-          bmp280_trim(coeff, bmp_trim_) &&
+          bmp280_trim(coeff, sizeof(coeff), bmp_trim_) &&
           write8(addr, 0xF5, 0xA0) && // 1-second standby, no IIR
           write8(addr, 0xF4, 0x27)) { // pressure/temp x1, normal
         data_.barometer.present = true;
@@ -510,8 +510,8 @@ void AccessorySensors::barometer(std::uint32_t now_ms) {
   // old pressure conversion if I2C fails or the NVM trim is implausible.
   std::uint8_t frame[6]{};
   if (!read(b.address, 0xF7, frame, 6)) { b.valid = false; return; }
-  const auto press_adc = bmp280_raw20(frame);
-  const auto temp_adc = bmp280_raw20(frame + 3);
+  const auto press_adc = bmp280_raw20(frame, sizeof(frame));
+  const auto temp_adc = bmp280_raw20(frame + 3, sizeof(frame) - 3U);
   b.valid = bmp280_compensate(bmp_trim_, temp_adc, press_adc,
                               b.temp_centi, b.pressure_pa);
   if (b.valid) {

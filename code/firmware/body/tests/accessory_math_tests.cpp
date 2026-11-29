@@ -492,11 +492,11 @@ static void check_bmp280_zero_divisor() {
   std::uint8_t words[24]{};
   desk_robot::Bmp280Trim decoded{};
   words[6] = 1;
-  CHECK(!desk_robot::bmp280_trim(words, decoded));
+  CHECK(!desk_robot::bmp280_trim(words, sizeof(words), decoded));
   words[0] = 1; words[6] = 0;
-  CHECK(!desk_robot::bmp280_trim(words, decoded));
+  CHECK(!desk_robot::bmp280_trim(words, sizeof(words), decoded));
   words[6] = 1;
-  CHECK(desk_robot::bmp280_trim(words, decoded));
+  CHECK(desk_robot::bmp280_trim(words, sizeof(words), decoded));
   CHECK(decoded.t1 == 1 && decoded.p1 == 1 && decoded.t2 == 0);
   // Nonzero P1 is insufficient: these coefficients produce fine=-920576,
   // a=-524288, then a pressure divisor of exactly zero.
@@ -516,7 +516,7 @@ static void check_bmp280_trim_registers() {
     words[2 * i + 1] = static_cast<std::uint8_t>(values[i] >> 8);
   }
   desk_robot::Bmp280Trim decoded{};
-  CHECK(desk_robot::bmp280_trim(words, decoded));
+  CHECK(desk_robot::bmp280_trim(words, sizeof(words), decoded));
   const auto check_preserved = [&decoded]() {
     CHECK(decoded.t1 == 27504 && decoded.t2 == 26435 && decoded.t3 == -1000);
     CHECK(decoded.p1 == 36477 && decoded.p2 == -10685 && decoded.p3 == 3024);
@@ -528,16 +528,16 @@ static void check_bmp280_trim_registers() {
     CHECK(t == 2508 && p >= 100652 && p <= 100654);
   };
   check_preserved();
-  CHECK(!desk_robot::bmp280_trim(nullptr, decoded));
+  CHECK(!desk_robot::bmp280_trim(nullptr, 24, decoded));
   check_preserved();
   for (const auto i : {0U, 3U}) {
     words[2 * i] = words[2 * i + 1] = 0;
-    CHECK(!desk_robot::bmp280_trim(words, decoded));
+    CHECK(!desk_robot::bmp280_trim(words, sizeof(words), decoded));
     check_preserved();
     words[2 * i] = static_cast<std::uint8_t>(values[i]);
     words[2 * i + 1] = static_cast<std::uint8_t>(values[i] >> 8);
   }
-  CHECK(desk_robot::bmp280_trim(words, decoded));
+  CHECK(desk_robot::bmp280_trim(words, sizeof(words), decoded));
   check_preserved();
 }
 
