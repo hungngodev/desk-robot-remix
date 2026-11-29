@@ -78,6 +78,51 @@ void reset_fixture() {
   now = receive_cost = 0;
   failed_start = -1;
 }
+// A regressed end clock can otherwise appear to be within the previous
+// poll's receipt window. Reject both candidates and require a clean drain.
+void check_regressed_drain_clock() {
+  reset_fixture();
+  desk_robot::TerminalIr ir;
+  CHECK(ir.begin(36, 39));
+  poll(ir, 100);
+  pair(); poll(ir, 125); check_matched(ir, 25);
+  const auto prior = ir.evidence(now);
+  receive_cost = std::numeric_limits<std::uint32_t>::max() - 4U;
+  pair(); poll(ir, 150);
+  CHECK(now == 130U); // four receives, each regressing the clock by 5 ms
+  check_unmatched(ir);
+  CHECK(ir.evidence(now).left_seq == prior.left_seq);
+  CHECK(ir.evidence(now).right_seq == prior.right_seq);
+  receive_cost = 0;
+  pair(); poll(ir, 175); check_unmatched(ir);
+  pair(); poll(ir, 200); check_matched(ir, 25);
+  CHECK(ir.evidence(now).left_seq == prior.left_seq + 1U);
+  CHECK(ir.evidence(now).right_seq == prior.right_seq + 1U);
+  CHECK(!ir.begin(36, 36));
+}
+// The hardware-width clock may wrap during the drain itself, not just
+// between poll starts. Exercise the inclusive window and its first rejection.
+void check_wrapping_drain_window(unsigned start_gap) {
+  reset_fixture();
+  desk_robot::TerminalIr ir;
+  CHECK(ir.begin(36, 39));
+  constexpr std::uint32_t first = 0xffffffb0U;
+  poll(ir, first);
+  receive_cost = 10;
+  pair(); poll(ir, first + start_gap);
+  CHECK(now == first + start_gap + 40U);
+  if (start_gap == 60U) {
+    check_matched(ir, 100);
+  } else {
+    check_unmatched(ir);
+    CHECK(ir.evidence(now).left_seq == 0U);
+    CHECK(ir.evidence(now).right_seq == 0U);
+    receive_cost = 0;
+    pair(); poll(ir, now + 1U); check_unmatched(ir);
+    pair(); poll(ir, now + 25U); check_matched(ir, 25);
+  }
+  CHECK(!ir.begin(36, 36));
+}
 // Simulate a producer adding alternating NEC and noise packets while the
 // consumer returns each borrowed item. No OS thread or scheduling luck.
 void check_mixed_arrivals(unsigned side, unsigned total, bool noise_first) {
@@ -239,7 +284,7 @@ void emit_mac_receipts(std::uint32_t code, unsigned side) {
 }
 } // namespace
 
-std::uint32_t millis() { return now; }
+unsigned long millis() { return now; }
 esp_err_t rmt_config(const rmt_config_t*) { return ESP_OK; }
 esp_err_t rmt_driver_install(rmt_channel_t channel, std::size_t, int) {
   queues[channel].installed = true;
@@ -431,6 +476,9 @@ int main(int argc, char** argv) {
         check_mixed_arrivals(side, total, true);
       }
     }
+    check_regressed_drain_clock();
+    check_wrapping_drain_window(60);
+    check_wrapping_drain_window(61);
     // Late-start poll (>100 ms gap): if a frame arrives in side 0 after side 0
     // was observed empty while side 1 is still draining, quarantine must hold
     // through another complete drain before an independent pair refreshes.

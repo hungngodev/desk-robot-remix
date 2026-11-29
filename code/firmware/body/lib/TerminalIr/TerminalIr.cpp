@@ -105,12 +105,17 @@ void TerminalIr::poll(std::uint32_t now_ms) {
   // A received packet may have completed during this poll, so include
   // the entire drain through the current clock in its uncertainty.
   const auto earliest_ms = queue_.earliest_receipt_ms();
-  const std::uint32_t receipt_window_ms = millis() - earliest_ms;
-  if (!window_ok || receipt_window_ms > 100U) {
+  const std::uint32_t finished_ms = static_cast<std::uint32_t>(millis());
+  const std::uint32_t receipt_window_ms = finished_ms - earliest_ms;
+  // Check both intervals: a regressed end clock can otherwise look timely
+  // relative to the previous poll. Keep all arithmetic in the MCU clock width.
+  const bool clock_window_ok = finished_ms - now_ms <= 100U &&
+                               receipt_window_ms <= 100U;
+  if (!window_ok || !clock_window_ok) {
     // Also discard a candidate from the opposite receiver on any stall.
     // Quarantine lasts through a complete queue drain on both receivers,
     // including late-start polls where receipt_window_ms already exceeds 100 ms.
-    if (receipt_window_ms > 100U) queue_.quarantine();
+    if (!clock_window_ok) queue_.quarantine();
     readings_.invalidate();
     return;
   }
