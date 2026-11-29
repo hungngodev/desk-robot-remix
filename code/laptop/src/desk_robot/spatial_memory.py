@@ -116,7 +116,9 @@ class SpatialMemory:
                      AND p.mac_received_at <= p.interpreted_at
                      AND p.interpreted_at < 1e12
                    LEFT JOIN episode_mutations AS e ON e.event_id=m.event_id
-                   WHERE m.event_id=? AND m.kind NOT IN (?,?)""",
+                   WHERE m.event_id=? AND m.kind NOT IN (?,?)
+                   AND typeof(m.observed_at) IN ('integer','real')
+                   AND m.observed_at >= 0 AND m.observed_at < 1e12""",
                 (event_id, *FICTIONAL_MEMORY_KINDS),
             ).fetchone()
             if episode is None:
@@ -211,6 +213,8 @@ class SpatialMemory:
                    LEFT JOIN episode_mutations AS e ON e.event_id=m.event_id
                    WHERE s.object_key=? AND m.source_robot=? AND m.witnessed=1
                    AND m.kind NOT IN (?,?)
+                   AND typeof(m.observed_at) IN ('integer','real')
+                   AND m.observed_at >= 0 AND m.observed_at < 1e12
                    AND COALESCE(e.generation,0)=0
                    AND s.frame='odom' AND s.anchor_id IS NULL
                    AND p.device_boot=s.camera_boot AND p.device_frame=s.camera_seq

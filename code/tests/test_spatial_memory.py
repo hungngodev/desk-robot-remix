@@ -542,3 +542,27 @@ def test_object_age_is_independent_of_newer_sightings_after_restart(tmp_path):
     assert recent_mug.event_id == "mug-seen"
     assert recent_mug.age_s == 1
     assert recent_mug.episode_confidence == 0.72
+
+
+@pytest.mark.parametrize("bad_clock", ["bad", b"bad", -0.001, float("inf")])
+@pytest.mark.parametrize("already_attached", [False, True])
+def test_corrupt_episode_clock_cannot_authorize_spatial_evidence(
+        tmp_path, bad_clock, already_attached):
+    robots = ["robot-01", "robot-02"]
+    db = MemoryStore(tmp_path / "private", robots)
+    spatial = SpatialMemory(db)
+    # Zero is a valid imported timestamp. SQLite ABS coerces malformed text
+    # and blobs to zero, and the receipt tolerance must not admit negatives.
+    when = 0.0
+    for robot in robots:
+        assert remember(db, robot, "same-event", when)
+    assert spatial.attach(robots[1], "same-event", evidence(when))
+    if already_attached:
+        assert spatial.attach(robots[0], "same-event", evidence(when))
+    with db._connect(robots[0]) as conn:
+        conn.execute("UPDATE memories SET observed_at=? WHERE event_id=?",
+                     (bad_clock, "same-event"))
+    assert spatial.last_seen(robots[0], "flat_key", now=1.0) is None
+    assert not spatial.attach(robots[0], "same-event", evidence(when))
+    peer = spatial.last_seen(robots[1], "flat_key", now=1.0)
+    assert peer is not None and peer.evidence == evidence(when)
