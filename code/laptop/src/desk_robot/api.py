@@ -128,8 +128,10 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
     async def lifespan(app):
         # Separate operator and model credentials: models cannot mint motion permits.
         app.state.operator_token, app.state.tool_token = api_credentials(settings)
-        app.state.runtime = runtime if runtime is not None else await Runtime.create(settings)
-        async with runtime_lifespan(app.state):
+        async def create_runtime() -> Runtime:
+            return runtime if runtime is not None else await Runtime.create(settings)
+
+        async with runtime_lifespan(app.state, create_runtime=create_runtime):
             yield
 
     app = FastAPI(title="Desk robot controls", version="0.1.0", lifespan=lifespan)
