@@ -56,8 +56,9 @@ std::uint8_t StepperDrive::update(std::uint32_t now_us, int requested_percent,
 
   const std::uint32_t magnitude = static_cast<std::uint32_t>(
       rate_micro_ < 0 ? -rate_micro_ : rate_micro_);
-  const std::uint32_t period_us = static_cast<std::uint32_t>(
-      (kPeriodScale + magnitude - 1) / magnitude);
+  // Keep the rounded period wide: a future slower ramp can produce a
+  // deadline beyond one micros() cycle. Narrowing would permit an early step.
+  const std::uint64_t period_us = (kPeriodScale + magnitude - 1) / magnitude;
   if (now_us - last_phase_us_ >= period_us) {
     phase_ = static_cast<std::uint8_t>((phase_ + (rate_micro_ > 0 ? 1 : 7)) % 8);
     mask_ = kHalfSteps[phase_];
