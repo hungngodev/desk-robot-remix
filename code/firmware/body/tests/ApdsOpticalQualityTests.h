@@ -87,3 +87,24 @@ static_assert(apds_test::exposure_matrix(0), "All exposure/channel saturation bo
 static_assert(apds_test::proximity_status_matrix(0),
               "Only PVALID establishes proximity conversion readiness");
 static_assert(apds_test::proximity_matrix(0), "Only the proximity byte rail is digitally saturated");
+
+// Cross status flags with each exposure boundary, rather than testing them
+// independently. Keep the recursion shallow enough for C++11 constexpr limits.
+namespace apds_test {
+constexpr bool combined_status_exposure(unsigned atime, unsigned end) {
+  return atime == end ||
+      (expect_quality(0x7f, static_cast<std::uint8_t>(atime), static_cast<std::uint16_t>(ceiling(atime) - 1U),
+                      0, 0, 0, true, false) &&
+       expect_quality(0x7e, static_cast<std::uint8_t>(atime), 0,
+                      static_cast<std::uint16_t>(ceiling(atime) - 1U), 0, 0, false, false) &&
+       expect_quality(0xff, static_cast<std::uint8_t>(atime), 0, 0,
+                      static_cast<std::uint16_t>(ceiling(atime) - 1U), 0, false, true) &&
+       expect_quality(0x7f, static_cast<std::uint8_t>(atime), 0, 0, 0,
+                      ceiling(atime), false, true) &&
+       combined_status_exposure(atime + 1U, end));
+}
+} // namespace apds_test
+static_assert(apds_test::combined_status_exposure(0, 128),
+              "Combined flags and long integration boundaries must hold");
+static_assert(apds_test::combined_status_exposure(128, 256),
+              "Combined flags and short integration boundaries must hold");
