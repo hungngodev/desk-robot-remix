@@ -170,7 +170,7 @@ def _response_object(response: httpx.Response) -> dict:
     """Never treat malformed authenticated JSON as an unexpected server fault."""
     try:
         data = response.json(object_pairs_hook=_unique_json_object)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise HeadError("Malformed authenticated head JSON response") from exc
     if not isinstance(data, dict):
         raise HeadError("Malformed authenticated head JSON object")

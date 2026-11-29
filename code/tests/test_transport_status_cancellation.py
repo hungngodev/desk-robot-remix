@@ -71,3 +71,42 @@ async def test_cancelled_status_discards_late_response_and_fences_queue(monkeypa
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_status_decoder_recursion_fences_motion(monkeypatch):
+    reads = 0
+    original_json = httpx.Response.json
+
+    def decode(response, **kwargs):
+        if response.content == b"nested":
+            raise RecursionError("decoder recursion limit")
+        return original_json(response, **kwargs)
+
+    async def handler(request):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            return httpx.Response(200, content=b"nested")
+        return httpx.Response(200, json={
+            "robot_id": "robot-01", "protocol": BODY_STATUS_PROTOCOL,
+        })
+
+    monkeypatch.setattr(httpx.Response, "json", decode)
+    monkeypatch.setenv("HEAD_TOKEN", "fixture-token-0123456789abcdef0123456789")
+    config = SimpleNamespace(
+        id="robot-01", head_url="http://robot.invalid", token_env="HEAD_TOKEN",
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        head = HttpHead(config, client, require_body_protocol=True)
+        await head.status()
+        generation = head._command_generation
+        with pytest.raises(HeadError, match="Malformed authenticated head JSON response"):
+            await head.status()
+        assert not head._body_protocol_verified
+        assert head._command_uncertain
+        assert head._command_generation == generation + 1
+        assert not head.lock.locked()
+        await head.status()
+        with pytest.raises(HeadError, match="require acknowledged HALT"):
+            head._check_command_recovery("keepalive")
