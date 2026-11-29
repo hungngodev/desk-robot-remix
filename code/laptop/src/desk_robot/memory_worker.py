@@ -33,13 +33,26 @@ class OptionalMemoryWriter:
             raise MemoryWriteBackpressure("Optional memory workers are busy")
         try:
             with self._pending_lock:
-                future = self._executor.submit(copy_context().run, write)
+                future = self._executor.submit(copy_context().run, self._execute, write)
                 self._pending.add(future)
         except BaseException:
             self._slots.release()
             raise
         future.add_done_callback(self._retire)
         await asyncio.shield(self._observe(future))
+
+    @staticmethod
+    def _execute(write: Callable[[], None]) -> None:
+        try:
+            write()
+        except StopIteration:
+            # Older asyncio futures reject StopIteration; newer ones wrap it
+            # in RuntimeError. Neither is a safe optional-write failure contract.
+            pass
+        else:
+            return
+        # Raise outside the handler so private iterator data is not chained.
+        raise ValueError("Optional memory write ended unexpectedly")
 
     def _retire(self, future: Future[None]) -> None:
         with self._pending_lock:
