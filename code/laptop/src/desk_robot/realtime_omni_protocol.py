@@ -201,6 +201,7 @@ class OmniDuplexWire:
         self.response_id: str | None = None
         self.generated_bytes = 0
         self.played_ms = 0
+        self._playback_truncated = False
         self.accept_output = True
         self.frames_sent = 0
         # Real Mac reception identity, not the position in an audio byte
@@ -433,10 +434,12 @@ class OmniDuplexWire:
             self.response_id = response_id
             self.generated_bytes = 0
             self.played_ms = 0
+            self._playback_truncated = False
             self.accept_output = True
             return None
         if kind == "response.output_audio.delta":
-            if not self.accept_output or self.response_id is None:
+            if (not self.accept_output or self._playback_truncated
+                    or self.response_id is None):
                 return None
             if event.get("response_id") != self.response_id:
                 return None  # Old backend response after a new human turn.
@@ -503,10 +506,12 @@ class OmniDuplexWire:
 
         This function intentionally cannot guess progress or mark generated
         audio as heard without a caller-provided physical playback measurement.
+        A hard truncate also requires playback to have actually stopped.
         """
         if (not isinstance(response_id, str) or not response_id
                 or self.response_id is None
                 or self._interrupted
+                or self._playback_truncated
                 or self.generated_bytes <= 0
                 or type(actually_played_ms) is not int
                 or type(truncate) is not bool
@@ -519,6 +524,11 @@ class OmniDuplexWire:
                    // (self.OUTPUT_RATE * 2)):
             raise ValueError("No actual monotonic playback evidence")
         self.played_ms = actually_played_ms
+        if truncate:
+            # A hard stop permanently closes this response, unlike normal
+            # generation completion, which can still have audio draining.
+            self._playback_truncated = True
+            self.accept_output = False
         return {
             "type": "playback.ack",
             "response_id": response_id,
