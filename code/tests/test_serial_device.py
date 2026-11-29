@@ -1,6 +1,7 @@
 """Reject non-device and indirect serial paths before hardware admission."""
 
 import stat
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -15,9 +16,10 @@ def test_direct_serial_names(port):
 
 
 @pytest.mark.parametrize("port", [
-    None, 1, "", "ttyUSB0", "/dev/null", "/dev/pts/0", "/dev/../tmp/ttyUSB0",
+    None, 1, -1, True, float("nan"), float("inf"), float("-inf"), b"/dev/ttyUSB0",
+    "", "ttyUSB0", "/dev/null", "/dev/pts/0", "/dev/../tmp/ttyUSB0",
     "/dev//ttyUSB0", "/dev/serial/by-id/usb-device", "/dev/cu.test\n", "/dev/cu.",
-    "/dev/cu." + "x" * 256,
+    "/dev/cu." + "x" * 256, "/dev/cu.test\x00",
 ])
 def test_invalid_serial_names_never_stat(monkeypatch, port):
     monkeypatch.setattr(serial_device, "os", SimpleNamespace(lstat=lambda _: pytest.fail("stat")))
@@ -45,7 +47,9 @@ def test_stat_failure_fails_closed(monkeypatch, error_type):
     monkeypatch.setattr(serial_device, "os", SimpleNamespace(lstat=missing))
     with pytest.raises(ValueError, match="^Local USB serial device unavailable$") as caught:
         serial_device.require_local_serial_device("/dev/cu.test")
-    assert caught.value.__cause__ is error
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+    assert "sensitive device detail" not in "".join(traceback.format_exception(caught.value))
 
 
 def test_character_node_passes_preflight(monkeypatch):
