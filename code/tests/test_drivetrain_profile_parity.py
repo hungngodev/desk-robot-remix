@@ -191,3 +191,30 @@ def test_raw_paw_collection_rejects_invalid_flags(section, value, diagnostic):
     )
     assert result.returncode != 0
     assert diagnostic in result.stderr
+
+
+@pytest.mark.parametrize("standard", ["c++11", "c++17"])
+@pytest.mark.parametrize(
+    ("section", "backend", "diagnostic"),
+    [
+        ("env:esp32_full", "DC", "DC cutoff qualification requires the guarded DC profile"),
+        (
+            "env:esp32_dc_full", "STEPPER",
+            "Stepper cutoff qualification requires the stepper profile",
+        ),
+        ("env:esp32dev", "DC", "DC cutoff qualification requires the guarded DC profile"),
+        ("env:esp32dev", "STEPPER", "Stepper cutoff qualification requires the stepper profile"),
+        ("env:esp32_full", "STEPPER", None),
+        ("env:esp32_dc_full", "DC", None),
+    ],
+)
+def test_cutoff_qualification_is_profile_specific(section, backend, diagnostic, standard):
+    flag = f"DESK_ROBOT_{backend}_HARDWARE_CUTOFF_QUALIFIED"
+    result = _preprocess_body(_config(), section, standard, (f"-U{flag}", f"-D{flag}=1"))
+    if diagnostic is not None:
+        assert result.returncode != 0
+        assert diagnostic in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert ("left_stepper.update(" in result.stdout) == (backend == "STEPPER")
+        assert ("left_duty_ramp.update(" in result.stdout) == (backend == "DC")

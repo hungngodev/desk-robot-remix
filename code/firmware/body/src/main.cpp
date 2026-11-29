@@ -47,6 +47,15 @@
      DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED != 1)
 #error Motor cutoff qualification flags must be 0 or 1
 #endif
+// Cutoff qualification belongs to exactly the selected guarded drivetrain.
+// Reject stale or copied qualification flags rather than silently ignoring them.
+#if DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED && !DESK_ROBOT_STEPPER
+#error Stepper cutoff qualification requires the stepper profile
+#endif
+#if DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED && \
+    (DESK_ROBOT_STEPPER || !DESK_ROBOT_FULL_SENSORS)
+#error DC cutoff qualification requires the guarded DC profile
+#endif
 // A guarded DC image must not silently omit its CPU-stall motor cutoff.
 // The historical unguarded DC bench remains separate from full-sensor motion.
 #if !DESK_ROBOT_STEPPER && DESK_ROBOT_FULL_SENSORS && \
