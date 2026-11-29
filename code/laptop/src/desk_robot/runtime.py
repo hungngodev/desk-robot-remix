@@ -995,6 +995,7 @@ class Runtime:
 
     def _retire_shutdown_step(self, label: str, task: asyncio.Task) -> None:
         """Keep ownership until the task, not just its waiter, is terminal."""
+        error = None
         if not task.cancelled():
             error = task.exception()
             if task.cancelling() and error is not None:
@@ -1002,6 +1003,9 @@ class Runtime:
                     "Late %s shutdown failure", label, exc_info=error,
                 )
         if self._shutdown_step_tasks.get(label) is task:
+            # A successful owner may finish after its waiter's deadline.
+            if not task.cancelled() and error is None:
+                self._closed_owners.add(label)
             self._shutdown_step_tasks.pop(label)
 
     async def _close_owners(self):
@@ -1023,7 +1027,7 @@ class Runtime:
             try:
                 # The previous close may have timed out without terminating
                 # this owner. Join it again rather than launching a duplicate.
-                if task is None or task.done():
+                if task is None:
                     task = asyncio.create_task(operation())
                     pending[label] = task
                     task.add_done_callback(

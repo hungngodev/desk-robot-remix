@@ -377,6 +377,11 @@ def test_repeated_shutdown_retains_cancellation_resistant_owner(monkeypatch, own
             assert not task.cancelled()
             if owner == "pet":
                 assert "Pet observer" not in runtime._shutdown_step_tasks
+            # A late successful cleanup is still a completion receipt.
+            await runtime.close()
+            assert tasks == [task]
+            runtime.pet.close.assert_awaited_once()
+            assert runtime.process_shutdown_confirmed is True
         finally:
             release.set()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -747,5 +752,34 @@ def test_room_context_consumer_throttles_logs_and_sanitizes_payload(caplog):
         assert "SECRET_ROOM_CO2_PAYLOAD" not in caplog.text
         assert "Room context consumer failed (1 total): RuntimeError" in caplog.text
         assert caplog.text.count("Room context consumer failed") == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancelled"])
+@pytest.mark.parametrize("current", [True, False])
+def test_shutdown_step_retirement_confirms_only_current_success(outcome, current):
+    async def scenario():
+        async def cleanup():
+            if outcome == "failure":
+                raise RuntimeError("owner failed")
+
+        task = asyncio.create_task(cleanup())
+        if outcome == "cancelled":
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        runtime = Runtime.__new__(Runtime)
+        replacement = asyncio.get_running_loop().create_future()
+        owned = task if current else replacement
+        runtime._shutdown_step_tasks = {"Pet observer": owned}
+        runtime._closed_owners = set()
+        runtime._retire_shutdown_step("Pet observer", task)
+        assert runtime._closed_owners == (
+            {"Pet observer"} if current and outcome == "success" else set()
+        )
+        assert runtime._shutdown_step_tasks == (
+            {} if current else {"Pet observer": replacement}
+        )
+        replacement.cancel()
 
     asyncio.run(scenario())
