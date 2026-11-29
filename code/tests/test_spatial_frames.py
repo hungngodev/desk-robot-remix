@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 import pytest
 from desk_robot.spatial_frames import (
@@ -7,7 +8,7 @@ from desk_robot.spatial_frames import (
     map_odom_transform,
     odom_base_transform,
 )
-from desk_robot.spatial_pose import decode_pose
+from desk_robot.spatial_pose import PoseReceipt, decode_pose
 
 
 def test_positive_rotation_and_inverse():
@@ -102,3 +103,30 @@ def test_reanchor_with_turned_odometry(odom_yaw, map_yaw, expected_yaw, origin_x
                                 70 + 10 * math.sin(odom_yaw), odom_yaw)
     next_map = correction.compose(next_odom)
     assert (next_map.x_mm, next_map.y_mm) == pytest.approx(forward_xy)
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("body_boot", 0), ("body_boot", -1), ("body_boot", True),
+    ("body_boot", 1 << 32), ("origin", 1 << 32), ("origin", 10**400),
+    ("origin", 0), ("origin", -1), ("origin", True),
+])
+def test_direct_receipt_rejects_invalid_frame_identity(field, bad):
+    receipt = PoseReceipt("robot-01", 9, 3, 1, 100, 25, -30, 0, "valid", 100.0, 12)
+    with pytest.raises(FrameError, match="Valid identified odometry receipt required"):
+        odom_base_transform(replace(receipt, **{field: bad}))
+
+
+def test_direct_receipt_rejects_non_string_quality_without_comparison():
+    class UnexpectedQuality:
+        def __ne__(self, other):
+            raise AssertionError("invalid quality must not be compared")
+
+    receipt = PoseReceipt("robot-01", 9, 3, 1, 100, 25, -30, 0, "valid", 100.0, 12)
+    with pytest.raises(FrameError, match="Valid identified odometry receipt required"):
+        odom_base_transform(replace(receipt, quality=UnexpectedQuality()))
+
+
+@pytest.mark.parametrize("boot,origin,head", [(1, 1, 0), (0xffffffff,) * 3])
+def test_direct_receipt_accepts_frame_identity_limits(boot, origin, head):
+    receipt = PoseReceipt("robot-01", boot, origin, 1, 100, 25, -30, 0, "valid", 100.0, head)
+    assert odom_base_transform(receipt) == PlanarTransform("odom", "base_link", 25, -30, 0)

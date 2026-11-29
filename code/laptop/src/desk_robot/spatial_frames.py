@@ -91,8 +91,11 @@ class PlanarTransform:
 
 def odom_base_transform(receipt: PoseReceipt) -> PlanarTransform:
     """Convert a typed receipt for geometry, not as proof of freshness."""
-    if (type(receipt) is not PoseReceipt or receipt.quality != "valid"
-            or type(receipt.origin) is not int or receipt.origin <= 0
+    if (type(receipt) is not PoseReceipt or type(receipt.quality) is not str
+            or receipt.quality != "valid"
+            or type(receipt.body_boot) is not int
+            or not 1 <= receipt.body_boot <= 0xffffffff
+            or type(receipt.origin) is not int or not 1 <= receipt.origin <= 0xffffffff
             or type(receipt.head_boot) is not int
             or not 0 <= receipt.head_boot <= 0xffffffff
             or type(receipt.x_mm) is not int or type(receipt.y_mm) is not int
