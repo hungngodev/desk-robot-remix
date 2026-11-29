@@ -570,11 +570,14 @@ static void check_cap_clock_rollover() {
       wire.cap_uses_0x29 = preferred;
       desk_robot::ExpansionTouch touch;
       std::uint8_t zones = 0x5A;
+      CHECK(!touch.present() && !touch.verified());
+      touch.invalidate_bus();
       CHECK(!touch.poll(base, zones) && zones == 0x5A);
       CHECK(wire.transactions == 0U);
       CHECK(touch.begin(wire));
       CHECK(touch.poll(base, zones) && zones == 0xA5);
       auto transfers = wire.transactions;
+      CHECK(!touch.poll(base, zones) && zones == 0xA5);
       CHECK(!touch.poll(base + 79U, zones) && zones == 0xA5);
       CHECK(wire.transactions == transfers);
       wire.cap_touch_bits = 0xFF;
@@ -601,6 +604,9 @@ static void check_cap_clock_rollover() {
       CHECK(touch.poll(last + 80U, zones) && zones == 0U);
       CHECK(wire.cap_interrupt_clears == clears + 1U);
       CHECK(wire.ranges == 0 && wire.extras == 0 && !wire.unsafe_parallel_mux);
+      CHECK(touch.begin(wire));
+      wire.cap_touch_bits = 0xA5;
+      CHECK(touch.poll(last + 80U, zones) && zones == 0xA5);
     }
   }
 }
