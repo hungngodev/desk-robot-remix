@@ -1,4 +1,5 @@
 #include "BerryImu.h"
+#include <cstddef>
 
 namespace desk_robot {
 
@@ -166,7 +167,8 @@ bool BerryImu::begin(TwoWire& wire, BerryModel model,
 
 // A successful I2C transaction may still contain only stuck-bus fill bytes.
 // Reject the entire degenerate frame, not legitimate zero-valued axes.
-static bool ghost_mpu_frame(const std::uint8_t (&frame)[14]) {
+template <std::size_t N>
+static bool ghost_frame(const std::uint8_t (&frame)[N]) {
   if (frame[0] != 0x00 && frame[0] != 0xff) return false;
   for (const auto byte : frame) {
     if (byte != frame[0]) return false;
@@ -180,7 +182,7 @@ void BerryImu::poll(std::uint32_t now_ms) {
   ever_polled_ = true;
   if (reading_.model == BerryModel::Mpu6050) {
     std::uint8_t frame[14]{};
-    if (!read_bytes(gyro_address_, 0x3b, frame, 14) || ghost_mpu_frame(frame)) {
+    if (!read_bytes(gyro_address_, 0x3b, frame, 14) || ghost_frame(frame)) {
       // An unreadable conversion cannot carry a previous IRQ/status forward
       // as evidence for this failed sample. Keep the historical event count
       // and edge state, so an interrupted read cannot duplicate an old IRQ.
@@ -217,8 +219,10 @@ void BerryImu::poll(std::uint32_t now_ms) {
   if (!read_bytes(gyro_address_, gyro_reg | reg_flag, gyro, 6) ||
       !read_bytes(reading_.model == BerryModel::V1Lsm9ds0 ?
                       extra_address_ : gyro_address_,
-                  accel_reg | reg_flag, accel, 6)) {
-    reading_.valid = false;
+                  accel_reg | reg_flag, accel, 6) ||
+      // Only reject identical fill across both blocks, not a stationary gyro.
+      (ghost_frame(gyro) && ghost_frame(accel) && gyro[0] == accel[0])) {
+    invalidate_bus();
     return;
   }
   for (int i = 0; i < 3; ++i) {

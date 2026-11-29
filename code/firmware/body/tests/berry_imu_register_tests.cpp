@@ -21,6 +21,9 @@ static TwoWire berry_fixture(desk_robot::BerryModel model,
   wire.registers[0x0f] = model == BerryModel::V1Lsm9ds0 ? 0xd4 :
                         model == BerryModel::V2Lsm9ds1 ? 0x68 : 0x6a;
   wire.extra_registers[0x0f] = model == BerryModel::V1Lsm9ds0 ? 0x49 : 0x3d;
+  // A stationary sensor has a nonzero gravity axis; leave gyro at zero.
+  auto& accel = model == BerryModel::V1Lsm9ds0 ? wire.extra_registers : wire.registers;
+  accel[model == BerryModel::V3Lsm6dsl ? 0x2d : 0xad] = 0x40;
   return wire;
 }
 
@@ -115,6 +118,48 @@ static void check_mpu_ghost_reads() {
     imu.poll(350);
     CHECK(imu.fresh(350) && !imu.reading().low_g_irq);
     CHECK(imu.reading().gyro[0] == 0 && imu.reading().accel[2] == 16384);
+  }
+}
+
+static void check_st_ghost_reads() {
+  using desk_robot::BerryImu;
+  using desk_robot::BerryModel;
+  for (const auto model : {BerryModel::V1Lsm9ds0, BerryModel::V2Lsm9ds1,
+                           BerryModel::V3Lsm6dsl}) {
+    const bool v1 = model == BerryModel::V1Lsm9ds0;
+    const bool v3 = model == BerryModel::V3Lsm6dsl;
+    const unsigned gyro_reg = v1 ? 0xa8U : (v3 ? 0x22U : 0x98U);
+    const unsigned accel_reg = v3 ? 0x28U : 0xa8U;
+    auto wire = berry_fixture(model);
+    auto& accel = v1 ? wire.extra_registers : wire.registers;
+    BerryImu imu;
+    CHECK(imu.begin(wire, model, 0x6b, 0x1d));
+    imu.poll(0xffffffd0U);
+    CHECK(imu.fresh(0xffffffd0U));
+    CHECK(imu.reading().accel[2] == 16384 && imu.reading().gyro[0] == 0);
+    CHECK(imu.fresh(152U) && !imu.fresh(153U));
+    for (unsigned i = 0; i < 6; ++i) {
+      wire.registers[gyro_reg + i] = 0;
+      accel[accel_reg + i] = 0;
+    }
+    imu.poll(1U); // 49 ms: no acquisition yet
+    CHECK(imu.fresh(1U) && imu.reading().at_ms == 0xffffffd0U);
+    imu.poll(2U); // 50 ms: reject uniform zero across both blocks
+    CHECK(!imu.fresh(2U) && !imu.reading().valid);
+    CHECK(imu.reading().at_ms == 0xffffffd0U && imu.reading().accel[2] == 16384);
+    for (unsigned i = 0; i < 6; ++i) {
+      wire.registers[gyro_reg + i] = 0xff;
+      accel[accel_reg + i] = 0xff;
+    }
+    imu.poll(52U);
+    CHECK(!imu.fresh(52U) && imu.reading().at_ms == 0xffffffd0U);
+    // A uniform gyro block alone is not a bad six-axis sample.
+    accel[accel_reg + 5] = 0x7f;
+    imu.poll(102U);
+    CHECK(imu.fresh(102U) && imu.reading().at_ms == 102U);
+    CHECK(imu.reading().gyro[0] == -1 && imu.reading().accel[2] == 32767);
+    CHECK(!imu.reading().low_g_status_valid && !imu.reading().low_g_irq);
+    CHECK(imu.reading().low_g_event_seq == 0U);
   }
 }
 
@@ -244,6 +289,7 @@ int main() {
     check_identity_reinitialization();
     check_wire_disconnect();
     check_mpu_ghost_reads();
+    check_st_ghost_reads();
     check_lsm9ds0_bdu_reinitialization();
     using desk_robot::BerryImu;
     using desk_robot::BerryModel;
