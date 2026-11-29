@@ -132,7 +132,79 @@ static void test_extreme_pulse_requests() {
   }
 }
 
+static void test_adversarial_gate_boundaries() {
+  using Channel = Gate::Channel;
+  using Result = Gate::InputResult;
+  CHECK(Gate::serial_budget(std::numeric_limits<std::size_t>::max()) == 32U);
+  const char command[] = "CENTER LIFT";
+  // Every non-printable octet except framing, at every insertion point.
+  // A poisoned line must not consume the one-shot channel or leak into
+  // the next valid CRLF command.
+  for (int byte = 0; byte <= 255; ++byte) {
+    if (byte == '\r' || byte == '\n' || (byte >= 32 && byte <= 126)) continue;
+    for (std::size_t pos = 0; pos < sizeof(command); ++pos) {
+      Gate bench;
+      for (std::size_t i = 0; i < sizeof(command) - 1; ++i) {
+        if (i == pos) CHECK(bench.feed(byte, 0, true) == Result::Incomplete);
+        CHECK(bench.feed(command[i], 0, true) == Result::Incomplete);
+      }
+      if (pos == sizeof(command) - 1)
+        CHECK(bench.feed(byte, 0, true) == Result::Incomplete);
+      CHECK(bench.feed('\n', 0, true) == Result::Rejected);
+      CHECK(bench.active() == Channel::None);
+      CHECK(!bench.already_used(Channel::Lift));
+      CHECK(!bench.already_used(Channel::Grip));
+      CHECK(feed_line(bench, "CENTER LIFT\r", 0, true) == Result::Started);
+    }
+  }
+  const int extreme_bytes[] = {std::numeric_limits<int>::min(), -1,
+                               256, std::numeric_limits<int>::max()};
+  for (int byte : extreme_bytes) {
+    Gate bench;
+    for (const char* p = command; *p; ++p)
+      CHECK(bench.feed(*p, 0, true) == Result::Incomplete);
+    CHECK(bench.feed(byte, 0, true) == Result::Incomplete);
+    CHECK(bench.feed('\n', 0, true) == Result::Rejected);
+    CHECK(feed_line(bench, command, 0, true) == Result::Started);
+  }
+  // Exercise the terminator slot, first overflowing byte and a long stream.
+  const std::size_t lengths[] = {22U, 23U, 24U, 25U, 4096U};
+  for (std::size_t length : lengths) {
+    Gate bench;
+    for (std::size_t i = 0; i < length; ++i)
+      CHECK(bench.feed('X', 0, true) == Result::Incomplete);
+    CHECK(bench.feed('\n', 0, true) == Result::Rejected);
+    CHECK(!bench.already_used(Channel::Lift));
+    for (std::size_t i = 0; i < length; ++i)
+      CHECK(bench.feed('X', 0, true) == Result::Incomplete);
+    CHECK(feed_line(bench, command, 0, true) == Result::Rejected);
+    CHECK(!bench.already_used(Channel::Lift));
+    CHECK(feed_line(bench, command, 0, true) == Result::Started);
+  }
+  // Sweep every start timestamp within one pulse of uint32 rollover.
+  const auto max_time = std::numeric_limits<std::uint32_t>::max();
+  for (std::uint32_t offset = 0; offset <= Gate::kCenterWindowMs; ++offset) {
+    Gate bench;
+    const std::uint32_t start = max_time - offset;
+    CHECK(feed_line(bench, command, start, true) == Result::Started);
+    const std::uint32_t before = start + Gate::kCenterWindowMs - 1U;
+    const std::uint32_t deadline = start + Gate::kCenterWindowMs;
+    CHECK(!bench.complete(before));
+    CHECK(feed_line(bench, "CENTER GRIP", before, true) == Result::Rejected);
+    CHECK(!bench.already_used(Channel::Grip));
+    CHECK(bench.should_detach(deadline));
+    CHECK(bench.complete(deadline));
+    CHECK(!bench.complete(deadline));
+    CHECK(!bench.should_detach(deadline));
+    CHECK(bench.already_used(Channel::Lift));
+    CHECK(feed_line(bench, command, deadline, true) == Result::Rejected);
+    CHECK(feed_line(bench, "CENTER GRIP", deadline, true) == Result::Started);
+    CHECK(bench.complete(deadline + Gate::kCenterWindowMs + 1U));
+  }
+}
+
 int main() {
+  test_adversarial_gate_boundaries();
   test_extreme_pulse_requests();
   // Production and hornless bench share the nominal 50 Hz duty mapping.
   // These are commanded values, never fitted horn travel evidence.
