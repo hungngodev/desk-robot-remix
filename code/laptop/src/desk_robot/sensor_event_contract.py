@@ -50,20 +50,31 @@ def is_uint(value: object, upper: int) -> TypeGuard[int]:
     return is_int_in_range(value, 0, upper)
 
 
-def has_upright_floor_loss(ranges: object, imu: object) -> bool:
-    """Classify optional fault context only from explicit wire fields."""
-    if not isinstance(ranges, dict) or not isinstance(imu, dict):
+def has_upright_floor_loss(
+    ranges: object, imu: object, *, request_elapsed_ms: object = 0,
+) -> bool:
+    """Classify optional lift context from fresh, valid downward measurements."""
+    if (not isinstance(ranges, dict) or not isinstance(imu, dict)
+            or type(request_elapsed_ms) not in (int, float)
+            or not 0 <= request_elapsed_ms <= 200):
         return False
-    mm, mask = ranges.get("mm"), ranges.get("valid_mask")
-    acc = imu.get("acc")
+    mm, mask, ages = ranges.get("mm"), ranges.get("valid_mask"), ranges.get("age_ms")
+    acc, imu_age = imu.get("acc"), imu.get("age_ms")
     if (not is_uint(mask, 31) or not isinstance(mm, list) or len(mm) != 5
             or not all(is_uint(value, 65535) for value in mm)
+            or not isinstance(ages, list) or len(ages) != 5
+            or not all(is_uint(age, 0xffffffff) for age in ages)
+            or not is_uint(imu_age, 200) or imu_age + request_elapsed_ms > 200
             or imu.get("valid") is not True or not isinstance(acc, list) or len(acc) != 3
             or not all(is_int_in_range(value, -32768, 32767) for value in acc)):
         return False
-    lost = sum(not (mask & (1 << ch)) or mm[ch] > 120 for ch in range(4))
+    # Match the existing host preflight ToF and IMU freshness limits. A
+    # missing channel is unknown, not affirmative evidence of empty space.
+    lost = sum(
+        bool(mask & (1 << ch)) and ages[ch] + request_elapsed_ms < 200 and mm[ch] > 120
+        for ch in range(4)
+    )
     return lost >= 2 and abs(acc[2]) >= 12000
-
 
 # Match the WROOM MAX17048 acquisition lifetime, not the motor watchdog.
 FUEL_SAMPLE_MAX_AGE_MS = 500

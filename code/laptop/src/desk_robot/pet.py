@@ -2116,6 +2116,7 @@ class PetController:
     async def _observe_body_safety(
         self, robot_id: str, generation: int, body: dict, *,
         received_at: float | None = None,
+        request_elapsed_ms: float = 0.0,
     ) -> None:
         """Record actual local WROOM fault transitions, never inferred movement.
 
@@ -2202,7 +2203,10 @@ class PetController:
         if fault == "floor_out_of_range" and state.handling_gate.reference is not None:
             if (state.handling_gate.tilt_hits == 0
                     and state.handling_gate.shake_hits == 0
-                    and has_upright_floor_loss(body.get("ranges"), body.get("imu"))):
+                    and has_upright_floor_loss(
+                        body.get("ranges"), body.get("imu"),
+                        request_elapsed_ms=request_elapsed_ms,
+                    )):
                 detail = "floor_out_of_range_upright_lift"
                 state.last_safety_was_possible_lift = True
         detail = detail[:64]
@@ -2478,6 +2482,10 @@ class PetController:
         if isinstance(body, dict):
             await self._observe_body_safety(
                 robot_id, generation, body, received_at=received_at,
+                request_elapsed_ms=(
+                    (received_at - request_started_at) * 1000.0
+                    if self.settings.mode == "hardware" else 0.0
+                ),
             )
             # WROOM's sample age stops at serialization. Include transport
             # and any awaited fault processing before classifying handling.

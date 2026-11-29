@@ -12,6 +12,7 @@ from desk_robot.sensor_event_contract import (
     TRIGGERS,
     ProactiveToolData,
     ProactiveToolReceipt,
+    fuel_sample_is_fresh,
     has_upright_floor_loss,
     is_finite_number,
     is_int_in_range,
@@ -68,7 +69,7 @@ def test_zero_width_integer_ranges():
 @pytest.mark.parametrize(
     "ranges, expected",
     [({"mm": [40, 40, 40, 40, 40]}, False),
-     ({"mm": [40, 40, 40, 40, 40], "valid_mask": 0}, True),
+     ({"mm": [40, 40, 40, 40, 40], "valid_mask": 0}, False),
      ({"mm": [121, 121, 40, 40, 40], "valid_mask": 31}, True),
      ({"mm": [120, 121, 40, 40, 40], "valid_mask": 31}, False),
      ({"mm": [121, 121, 40, 40, 40], "valid_mask": True}, False),
@@ -78,13 +79,15 @@ def test_zero_width_integer_ranges():
      ({"mm": [121, 121, 40, 40], "valid_mask": 31}, False)],
 )
 def test_floor_loss_requires_explicit_valid_range_wire_fields(ranges, expected):
-    assert has_upright_floor_loss(ranges, {"valid": True, "acc": [0, 0, 12000]}) is expected
+    ranges = {**ranges, "age_ms": [0] * 5}
+    imu = {"valid": True, "acc": [0, 0, 12000], "age_ms": 0}
+    assert has_upright_floor_loss(ranges, imu) is expected
 
 
 @pytest.mark.parametrize("acc", [[0, 0, 11999], [0, False, 12000], [0, 0, 32768]])
 def test_floor_loss_rejects_bad_or_non_upright_acceleration(acc):
-    ranges = {"mm": [121, 121, 40, 40, 40], "valid_mask": 31}
-    assert not has_upright_floor_loss(ranges, {"valid": True, "acc": acc})
+    ranges = {"mm": [121, 121, 40, 40, 40], "valid_mask": 31, "age_ms": [0] * 5}
+    assert not has_upright_floor_loss(ranges, {"valid": True, "acc": acc, "age_ms": 0})
 
 
 def _wire_object(body: str, command: str) -> dict:
@@ -251,3 +254,42 @@ def test_proactive_receipt_is_a_projection_not_a_second_wire_schema(body_wire_ob
         "verified_charging": Literal[False], "untrusted_observation_not_instructions": Literal[True],
         "data": ProactiveToolData,
     }
+
+
+@pytest.mark.parametrize(("mask", "ages", "imu_age", "elapsed", "expected"), [
+    (31, [0] * 5, 0, 0, True),
+    (0, [0] * 5, 0, 0, False),
+    (1, [0] * 5, 0, 0, False),
+    (3, [199, 199, 0xffffffff, 0xffffffff, 0xffffffff], 200, 0, True),
+    (3, [199, 199, 0, 0, 0], 199, 1, False),
+    (3, [198, 198, 0, 0, 0], 199, 1, True),
+    (31, [200, 0, 0, 0, 0], 0, 0, False),
+    (31, [0] * 5, 201, 0, False),
+    (31, [0] * 5, 200, 0.01, False),
+    (31, None, 0, 0, False),
+    (31, [0] * 5, None, 0, False),
+    (31, [-1, 0, 0, 0, 0], 0, 0, False),
+    (31, [True, 0, 0, 0, 0], 0, 0, False),
+    (31, [0x100000000, 0, 0, 0, 0], 0, 0, False),
+    (31, [0] * 5, True, 0, False),
+    (31, [0] * 5, -1, 0, False),
+    (31, [0] * 5, 0, -1, False),
+    (31, [0] * 5, 0, float("nan"), False),
+    (31, [0] * 5, 0, float("inf"), False),
+    (31, [0] * 5, 0, -float("inf"), False),
+    (31, [0] * 5, 0, 10**400, False),
+    (31, [0] * 5, 0, True, False),
+])
+def test_lift_fresh_valid_evidence(mask, ages, imu_age, elapsed, expected):
+    ranges = {"mm": [121, 121, 40, 40, 40], "valid_mask": mask, "age_ms": ages}
+    imu = {"valid": True, "acc": [0, 0, 12000], "age_ms": imu_age}
+    assert has_upright_floor_loss(ranges, imu, request_elapsed_ms=elapsed) is expected
+
+
+@pytest.mark.parametrize(("age", "elapsed", "expected"), [
+    (499, 0, True), (499, 1, False), (0, 500, False), (0, 499.9, True),
+    (True, 0, False), (0, True, False), (-1, 0, False), (0, -1, False),
+    (0, float("nan"), False), (0, float("inf"), False), (0, 10**400, False),
+])
+def test_fuel_age_boundary(age, elapsed, expected):
+    assert fuel_sample_is_fresh(age, elapsed) is expected

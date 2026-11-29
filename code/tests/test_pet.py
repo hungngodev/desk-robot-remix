@@ -11293,3 +11293,59 @@ async def test_observe_aux_rejects_explicit_null_force_metadata(fleet, tmp_path)
         assert pet.states["robot-01"].aux_reads == 0
     finally:
         await pet.close()
+
+@pytest.mark.parametrize(("mask", "range_age", "imu_age", "elapsed", "lift"), [
+    (31, 198, 199, 1.0, True),
+    (0, 0, 0, 0.0, False),
+    (1, 0, 0, 0.0, False),
+    (31, 199, 199, 1.0, False),
+    (31, 0, 200, 0.1, False),
+    (31, None, 0, 0.0, False),
+    (31, 0, None, 0.0, False),
+])
+async def test_lift_context_requires_fresh_range_and_imu_evidence(
+    fleet, tmp_path, monkeypatch, mask, range_age, imu_age, elapsed, lift,
+):
+    stopped, events = [], []
+
+    async def cancel_job(robot_id):
+        stopped.append(robot_id)
+
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), on_local_fault=cancel_job,
+    )
+    robot_id = "robot-01"
+    state = pet.states[robot_id]
+    state.enabled, state.generation = True, 4
+    state.handling_gate.reference = (0.0, 0.0, 1.0)
+
+    def notify(rid, kind, *, received_at=None, detail=None):
+        events.append((rid, kind, detail))
+
+    monkeypatch.setattr(pet, "_notify_sensor", notify)
+    clear = {"safety": {"required": True, "ready": True, "fault": "none"}}
+    body = {
+        "safety": {"required": True, "ready": False, "fault": "floor_out_of_range", "sensor": 0},
+        "ranges": {"mm": [121, 121, 40, 40, 40], "valid_mask": mask},
+        "imu": {"valid": True, "acc": [0, 0, 12000]},
+    }
+    if range_age is not None:
+        body["ranges"]["age_ms"] = [range_age] * 5
+    if imu_age is not None:
+        body["imu"]["age_ms"] = imu_age
+    try:
+        await pet._observe_body_safety(robot_id, 4, clear, received_at=1.0)
+        await pet._observe_body_safety(
+            robot_id, 4, body, received_at=2.0, request_elapsed_ms=elapsed,
+        )
+        assert stopped == [robot_id]
+        assert state.last_safety_was_possible_lift is lift
+        detail = "floor_out_of_range_upright_lift" if lift else "floor_out_of_range_ch0"
+        assert events == [(robot_id, "safety_fault", detail)]
+        await pet._observe_body_safety(robot_id, 4, clear, received_at=3.0)
+        assert events[1:] == ([(robot_id, "stable_putdown", None)] if lift else [])
+    finally:
+        state.enabled = False
+        await pet.close()
