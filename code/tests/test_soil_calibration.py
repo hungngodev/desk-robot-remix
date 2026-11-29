@@ -48,3 +48,29 @@ def test_full_adc_domain_matches_exact_clamped_ratio(dry, wet):
     for raw in range(1, 4095):
         exact = Fraction(100 * (raw - dry), wet - dry)
         assert calibration.percentage(raw) == round(max(0, min(100, exact)))
+
+
+class _UntrustedADC(int):
+    def __repr__(self):
+        raise AssertionError("invalid ADC must not be formatted")
+
+    def __int__(self):
+        raise AssertionError("invalid ADC must not be coerced")
+
+    def __ge__(self, other):
+        raise AssertionError("invalid ADC must not be compared")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf"), -1, 10**100, None, _UntrustedADC(2000)],
+    ids=["nan", "positive_inf", "negative_inf", "negative", "huge", "none", "int_subclass"],
+)
+def test_invalid_adc_rejected_before_arithmetic_or_formatting(value):
+    endpoint_error = "^Soil calibration requires 12-bit measured ADC integers$"
+    with pytest.raises(ValueError, match=endpoint_error):
+        SoilCalibration(value, 1300)
+    with pytest.raises(ValueError, match=endpoint_error):
+        SoilCalibration(3200, value)
+    with pytest.raises(ValueError, match="^Cannot calibrate an invalid soil ADC reading$"):
+        SoilCalibration(3200, 1300).percentage(value)
