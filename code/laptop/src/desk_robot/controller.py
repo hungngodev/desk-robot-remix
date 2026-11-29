@@ -904,6 +904,13 @@ class Coordinator:
                     )
                 try:
                     job = req.submit_fn()
+                except asyncio.CancelledError:
+                    self.permits.pop(req.robot_id, None)
+                    if hasattr(self, "_permit_continuous_deadlines"):
+                        self._permit_continuous_deadlines.pop(req.robot_id, None)
+                    req.state = "discarded"
+                    req.error = "Deferred motion submission cancelled; fresh consent required"
+                    raise
                 except Exception as exc:
                     self.permits.pop(req.robot_id, None)
                     if hasattr(self, "_permit_continuous_deadlines"):

@@ -111,3 +111,43 @@ async def test_deferred_consent_failure_retires_request(failure_at, error_type):
     assert request.job_id is None
     assert await Coordinator.dispatch_next_deferred(coordinator) is None
     assert checks == failure_at
+
+
+@pytest.mark.asyncio
+async def test_cancelled_deferred_submission_retires_permit():
+    async def preflight(robot_id):
+        pass
+
+    def submit():
+        assert "pet" in coordinator.permits
+        assert "pet" in coordinator._permit_continuous_deadlines
+        raise asyncio.CancelledError("private submit diagnostic")
+
+    request = DeferredMotionRequest("request", "pet", "manual", float("inf"), 0, submit)
+    coordinator = SimpleNamespace(
+        _ensure_voice_gate=lambda: None,
+        _deferred_dispatch_lock=asyncio.Lock(),
+        _deferred_voice_queue=deque([request]),
+        _deferred_voice_generation=0,
+        _deferred_robot_generation={},
+        _fleet_motion_owner=None,
+        _permit_epoch={"pet": 0},
+        _stop_confirmations=SimpleNamespace(blocked=lambda robot_id: False),
+        voice_blocks_motion=lambda: None,
+        robot=lambda robot_id: SimpleNamespace(motion_enabled=True),
+        dock_inhibited=lambda robot_id: False,
+        _hardware_preflight=preflight,
+        permits={},
+        _permit_continuous_deadlines={},
+        closed=False,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await Coordinator.dispatch_next_deferred(coordinator)
+    assert not coordinator.permits
+    assert not coordinator._permit_continuous_deadlines
+    assert request.state == "discarded"
+    assert request.error == "Deferred motion submission cancelled; fresh consent required"
+    assert request.job_id is None
+    assert not coordinator._deferred_voice_queue
+    assert not coordinator._deferred_dispatch_lock.locked()
+    assert await Coordinator.dispatch_next_deferred(coordinator) is None
