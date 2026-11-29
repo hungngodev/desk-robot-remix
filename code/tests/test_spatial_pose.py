@@ -398,3 +398,18 @@ def test_malformed_or_missing_coordinate_clears_pose_and_requires_reanchor(
     assert gate.current(100.2) is None
     assert not gate.owns_continuous_receipt(fresh)
     assert gate.needs_reanchor is True
+
+
+@pytest.mark.parametrize("now", [99.9, 100.26], ids=["clock-rollback", "expired"])
+def test_invalid_baseline_freshness_requires_two_new_receipts(now):
+    gate = PoseFence("robot-01")
+    first = gate.observe(pose(), 100.0)
+    assert gate.current(now) is None
+    assert gate.blocked_reason == "stale_receipt"
+    second = gate.observe(pose(seq=2, sample_us=1_400_000), 100.4)
+    assert gate.current(100.4) is None
+    fresh = gate.observe(pose(seq=3, sample_us=1_500_000), 100.5)
+    assert gate.current(100.5) is fresh
+    assert not gate.owns_continuous_receipt(first)
+    assert gate.owns_continuous_receipt(second)
+    assert gate.needs_reanchor
