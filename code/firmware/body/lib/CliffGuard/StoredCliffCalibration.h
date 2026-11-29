@@ -14,6 +14,9 @@ namespace desk_robot {
 using StoredCliffCalibration = std::array<std::uint8_t, 40>;
 constexpr std::uint32_t kCalibrationMagic = 0x434C4635U;
 constexpr std::uint32_t kCalibrationVersion = 1U;
+// The v1 front fields start immediately after four floor intervals.
+// A different floor count needs an explicit storage format migration.
+static_assert(kFloorSensorCount == 4U, "v1 cliff calibration requires four floor intervals");
 
 template <std::size_t N>
 inline std::uint32_t read_calibration_le(const std::array<std::uint8_t, N>& bytes,

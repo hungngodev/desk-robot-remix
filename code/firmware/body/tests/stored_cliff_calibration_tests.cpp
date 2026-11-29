@@ -38,6 +38,30 @@ void check_byte_helper_boundaries() {
   write_calibration_le(empty, 0, 1, 0xffU);
 }
 
+
+void check_all_byte_helper_spans() {
+  const std::array<std::uint8_t, 5> original{{0x11, 0x22, 0x33, 0x44, 0x55}};
+  constexpr std::uint32_t value = 0xfedcba98U;
+  for (std::size_t offset = 0; offset <= original.size() + 1; ++offset) {
+    for (unsigned width = 0; width <= 5; ++width) {
+      auto bytes = original;
+      write_calibration_le(bytes, offset, width, value);
+      const bool valid = width <= 4U && offset <= original.size() &&
+                         width <= original.size() - offset;
+      std::uint32_t expected = 0;
+      for (std::size_t i = 0; i < bytes.size(); ++i) {
+        if (valid && i >= offset && i - offset < width) {
+          const auto byte = static_cast<std::uint8_t>(value >> (8U * (i - offset)));
+          CHECK(bytes[i] == byte);
+          expected |= static_cast<std::uint32_t>(byte) << (8U * (i - offset));
+        } else {
+          CHECK(bytes[i] == original[i]);
+        }
+      }
+      CHECK(read_calibration_le(bytes, offset, width) == expected);
+    }
+  }
+}
 CliffConfig measured_config() {
   CliffConfig config{};
   config.calibrated = true;
@@ -248,6 +272,7 @@ void restored_freshness_expires_across_uint32_rollover() {
 int main() {
   try {
     check_byte_helper_boundaries();
+    check_all_byte_helper_spans();
     corrupt_header_and_checksum();
     corrupt_thresholds_with_valid_checksum();
     valid_legacy_record_still_requires_rearm();
