@@ -271,6 +271,45 @@ static void check_ads_start_provenance() {
 }
 // Exercise the actual optional driver entry points after a previously valid
 // sample. A short count is not an ACK for a complete physical observation.
+static void check_pulse_reinitialization_and_clock_edges() {
+  TwoWire wire;
+  desk_robot::PulsePad pulse;
+  fake_arduino_millis() = 0xffffffc0U;
+  CHECK(pulse.begin(wire) && pulse.mux_present());
+  CHECK(pulse.poll(0xffffffc0U));
+  const auto before = pulse.sample();
+  wire.pulse_fifo_write_pointer = 5U;
+  const auto transactions = wire.transactions;
+  CHECK(!pulse.poll(0xfffffffbU)); // 59 ms
+  CHECK(wire.transactions == transactions);
+  CHECK(pulse.poll(0xfffffffcU)); // 60 ms
+  CHECK(pulse.sample().sample_seq == before.sample_seq + 1U);
+  wire.pulse_fifo_write_pointer = 6U;
+  CHECK(pulse.poll(0xf6U)); // 250 ms across uint32 rollover
+  const auto fresh = pulse.sample();
+  wire.pulse_fifo_write_pointer = 7U;
+  CHECK(!pulse.poll(0x1f1U)); // 251 ms: discard old FIFO
+  CHECK(!pulse.sample().valid && pulse.sample().at_ms == fresh.at_ms);
+  CHECK(pulse.sample().sample_seq == fresh.sample_seq);
+  CHECK(wire.pulse_fifo_read_pointer == 7U);
+  wire.optional_mux_installed = false;
+  CHECK(!pulse.begin(wire) && !pulse.mux_present());
+  CHECK(!pulse.sample().present && !pulse.sample().valid);
+  CHECK(pulse.sample().sample_seq == 0U && pulse.sample().at_ms == 0U);
+  CHECK(pulse.sample().part_id == 0U && pulse.sample().red == 0U &&
+        pulse.sample().ir == 0U);
+  const auto absent_transactions = wire.transactions;
+  CHECK(!pulse.poll(0x250U) && wire.transactions == absent_transactions);
+  wire.optional_mux_installed = true;
+  wire.accessory_devices_connected = false;
+  CHECK(!pulse.begin(wire) && pulse.mux_present());
+  wire.accessory_devices_connected = true;
+  fake_arduino_millis() = 0U;
+  CHECK(pulse.begin(wire) && pulse.mux_present());
+  wire.pulse_fifo_write_pointer = 1U;
+  CHECK(pulse.poll(0U) && pulse.sample().sample_seq == 1U);
+}
+
 static void check_pulse_pointer_budget() {
   for (std::size_t count = 0; count < 3; ++count) {
     TwoWire wire;
@@ -725,6 +764,7 @@ int main() {
     check_belly_adc_rail_isolation();
     check_ads_start_provenance();
     check_belly_adc_timeout_retires_jaw_evidence();
+    check_pulse_reinitialization_and_clock_edges();
     check_pulse_pointer_budget();
     check_short_pulse_fifo_reads();
     check_short_cap_status_reads();

@@ -92,6 +92,7 @@ void PulsePad::recover_configuration() {
 bool PulsePad::begin(TwoWire& wire) {
   wire_ = &wire; // already set to 400kHz, 15ms Wire bound by TofBus
   sample_ = OpticalRaw{};
+  mux_present_ = false; // require a fresh 0x71 ACK for this initialization
   polled_ = false;
   // Bound the first FIFO observation too: setup can spend hundreds of ms
   // initializing other I2C devices before the main loop starts.
