@@ -573,3 +573,26 @@ async def test_critical_lane_age_controls_operator_permit(lane, age):
         with pytest.raises(OperationError, match="stale or malformed ranging telemetry"):
             await coordinator.operator_arm(robot.id)
         assert robot.id not in coordinator.permits
+
+
+@pytest.mark.parametrize("start", [100, 0xffffff50])
+def test_hardware_host_gap_expires_pending_votes_without_losing_replay_fence(start):
+    tracker = SideRangeEvents()
+
+    def observe(distance, offset, now):
+        stamp = (start + offset) & 0xffffffff
+        data = body(mm=(distance, 600, 600), sample_ms=(stamp,) * 3,
+                    boot_id=901)
+        return tracker.observe(data, now=now, near_mm=170,
+                               require_hardware_identity=True)
+
+    assert observe(600, 0, 10.0) == []
+    assert observe(100, 100, 10.1) == []
+    # Cached replies cannot extend the lifetime of an accepted vote.
+    assert observe(100, 100, 11.5) == []
+    assert observe(95, 200, 12.3) == []
+    assert observe(600, 100, 12.4) == []
+    assert observe(600, 300, 12.5) == []
+    assert observe(600, 400, 12.6) == []
+    assert observe(100, 500, 12.7) == []
+    assert observe(95, 600, 12.8) == [("left", 95)]

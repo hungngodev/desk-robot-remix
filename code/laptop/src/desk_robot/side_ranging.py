@@ -154,7 +154,10 @@ class SideRangeEvents:
                     # new near/far vote when Mac/network timing fluctuates.
                     if delta == 0 or delta >= 0x80000000 or delta < 60:
                         continue
-                    if delta > 2000:
+                    # A short device delta does not prove continuous Mac observation.
+                    # Cached replies never refresh previous_sample_at.
+                    if (delta > 2000 or (track.previous_sample_at is not None
+                                         and sample_at - track.previous_sample_at > 2.0)):
                         self.directions[i] = track = Direction()
                 track.previous_sample_ms = stamp
             elif track.previous_sample_at is not None:
