@@ -16,7 +16,11 @@
     "downstream_pullup_target_v": 3.3,
     "exact_vendor_pcb_verified": false,
     "physical_release": "HOLD for actual GY-530 board revision, pin order, soldered pullup rail, 3.3V sourcing and powered edge trials",
-    "references": ["https://www.st.com/resource/en/datasheet/vl53l0x.pdf", "https://www.ti.com/product/TCA9548A", "https://www.espboards.dev/sensors/gy530/"]
+    "references": [
+      "https://www.st.com/resource/en/datasheet/vl53l0x.pdf",
+      "https://www.ti.com/product/TCA9548A",
+      "https://www.espboards.dev/sensors/gy530/"
+    ]
   },
   "audio_output_power_contract": {
     "amplifier_ic": "MAX98357A",
@@ -100,7 +104,14 @@
       "reported_owned_total": 5,
       "notes": "5 reported owned; do not order missing five until loaded drivetrain selection",
       "group": "pet",
-      "shopping_decision": "hold_until_drivetrain_selected_and_physically_tested"
+      "shopping_decision": "hold_until_drivetrain_selected_and_physically_tested",
+      "order_review": {
+        "selection_summary": "Reuse two of five reported-owned 5V 28BYJ48 motors and matching ULN2003 drivers; user-selected stepper architecture.",
+        "disposition": "reuse_reported",
+        "post_delivery_checks": [
+          "Verify actual 5V motor/driver variant, loaded current, wheel fit, independent motor cutoff and loaded stopping."
+        ]
+      }
     },
     {
       "id": "uln2003",
@@ -109,7 +120,14 @@
       "reported_owned_total": 5,
       "notes": "5 reported owned; do not order missing five until loaded drivetrain selection",
       "group": "pet",
-      "shopping_decision": "hold_until_drivetrain_selected_and_physically_tested"
+      "shopping_decision": "hold_until_drivetrain_selected_and_physically_tested",
+      "order_review": {
+        "selection_summary": "Reuse two of five reported-owned 5V 28BYJ48 motors and matching ULN2003 drivers; user-selected stepper architecture.",
+        "disposition": "reuse_reported",
+        "post_delivery_checks": [
+          "Verify actual 5V motor/driver variant, loaded current, wheel fit, independent motor cutoff and loaded stopping."
+        ]
+      }
     },
     {
       "id": "mg90s",
@@ -263,7 +281,14 @@
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "Connect to matched protected 1S battery rail",
-      "group": "pet"
+      "group": "pet",
+      "order_review": {
+        "selection_summary": "Exactly one MAX17048 gauge; no second charger-integrated BQ27441/MAX17048 gauge.",
+        "disposition": "exact_carrier_required",
+        "sourcing_blockers": [
+          "Select a non-Adafruit exact MAX17048 carrier with schematic, PCB identity, pullups, stock and delivered quote; a chip name is not an orderable breakout."
+        ]
+      }
     },
     {
       "id": "cap_power",
@@ -271,7 +296,14 @@
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "Regulated 5V distribution, fused wiring and properly rated continuous boost; exact module after measured load",
-      "group": "pet"
+      "group": "pet",
+      "order_review": {
+        "selection_summary": "Protected 1S pack with real 10k NTC to BQ24075 TS, Pololu #4082 fixed 5V and one MAX17048; separate components.",
+        "disposition": "subassembly",
+        "sourcing_blockers": [
+          "Exact protected pack, compatible BQ24075 carrier, polarized connector, harness and protection remain unresolved; see linked decisions."
+        ]
+      }
     },
     {
       "id": "sensor_3v3",
@@ -286,7 +318,7 @@
       "name": "Rated switch, fuse, power leads, JST style keyed connectors, decoupling",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot\u0027s two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients.",
+      "notes": "One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients.",
       "group": "pet"
     },
     {
@@ -375,7 +407,28 @@
       "per_robot": 1,
       "reported_owned_total": 0,
       "notes": "One per dock, not a second robot MCU. Source reuse candidate: Arduino-IRremote MIT sendNEC on supported AVR, or design adaptation of Apache-2.0 OOMWOO CH32V003 dock PCB. OOMWOO's 20V 4S power and contact switching CANNOT be reused for this robot's 1S/5V charger. Source-reused Arduino Nano ATmega328P BENCH emitter now exists at code/firmware/dock (Arduino-IRremote 4.7.1). Exact final compact controller, flashing/debug provision, physical carrier and optical/thermal behavior remain unqualified; no production SKU.",
-      "group": "pet"
+      "group": "pet",
+      "order_review": {
+        "selection_summary": "Selected classic Arduino Nano ATmega328P 5V; exact reference SKU A000005 for one dock.",
+        "disposition": "selected",
+        "vendor": "Arduino",
+        "sku": "A000005",
+        "product_url": "https://store-usa.arduino.cc/products/arduino-nano",
+        "spec_sources": [
+          "https://store-usa.arduino.cc/products/arduino-nano"
+        ],
+        "published_compatibility": "Official classic Nano is 5V AVR/ATmega328, 16MHz, Mini-B USB; matches existing classic Nano dock firmware target.",
+        "quote": {
+          "unit_price_usd": "17.99",
+          "observed_on": "2026-11-30",
+          "availability": "Add to cart displayed; 30% sale from $25.70. Stock quantity and checkout unverified.",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        },
+        "post_delivery_checks": [
+          "Inspect classic ATmega328P board, upload pinned dock firmware and measure 38kHz timing and duty."
+        ]
+      }
     },
     {
       "id": "dock_ir_emitter_channels",
@@ -383,7 +436,25 @@
       "per_robot": 2,
       "reported_owned_total": 0,
       "notes": "Two aimed LED channels per dock driven simultaneously with the SAME classic NEC frame, because current WROOM DualIrEvidence requires equal code at both receivers. Based on OOMWOO IR BEACON KiCad Apache-2.0 design, but OOMWOO separate left/right codes are NOT compatible unchanged; number of LEDs per channel, driver, resistor and final 5V supply must be dimensioned, no naked LED wired to MCU pin. Protocol and baffle must be measured against WROOM dual receiver RMT NEC decoder, never authorize charging by light.",
-      "group": "pet"
+      "group": "pet",
+      "order_review": {
+        "selection_summary": "Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter.",
+        "disposition": "selected",
+        "vendor": "Vishay",
+        "sku": "TSAL6200",
+        "product_url": "https://www.vishay.com/en/product/81010/",
+        "spec_sources": [
+          "https://www.vishay.com/en/product/81010/"
+        ],
+        "published_compatibility": "Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select the complete resistor/transistor carrier.",
+        "sourcing_blockers": [
+          "Obtain current seller quote/stock for two genuine emitters; pilot price is historical.",
+          "Finalize current-limiting, gate resistor, pulldown and carrier/connector BOM."
+        ],
+        "post_delivery_checks": [
+          "Measure optical coverage, sunlight immunity, LED current, duty, temperature and baffle alignment."
+        ]
+      }
     },
     {
       "id": "dock_contacts",
@@ -760,46 +831,67 @@
         "id": "scd40",
         "name": "SCD40 real CO2",
         "quantity_per_room": 1,
-        "location": "ventilated stationary desk"
+        "location": "ventilated stationary desk",
+        "order_review": {
+          "selected_linked_decision": "room_scd40"
+        }
       },
       {
         "id": "bme688",
         "name": "BME688 VOC gas and ambient",
         "quantity_per_room": 1,
-        "location": "ventilated stationary desk"
+        "location": "ventilated stationary desk",
+        "order_review": {
+          "selected_linked_decision": "room_bme688"
+        }
       },
       {
         "id": "ld2410c",
         "name": "LD2410C mmWave presence module",
         "quantity_per_room": 1,
-        "location": "fixed room pod UART"
+        "location": "fixed room pod UART",
+        "order_review": {
+          "selected_linked_decision": "room_ld2410c"
+        }
       },
       {
         "id": "soil_probe",
         "name": "Capacitive soil probe",
         "quantity_per_room": 1,
-        "location": "external plant accessory"
+        "location": "external plant accessory",
+        "order_review": {
+          "selected_linked_decision": "room_soil_probe"
+        }
       },
       {
         "id": "nfc_game_props",
         "name": "NFC game tags and magnets",
         "quantity_per_room": 10,
         "purchase_status": "conditional_optional",
-        "location": "conditional optional shared game props; preserve the game feature but do not add loose tags to the default checkout"
+        "location": "conditional optional shared game props; preserve the game feature but do not add loose tags to the default checkout",
+        "order_review": {
+          "selected_linked_decision": "room_nfc_game_tokens"
+        }
       },
       {
         "id": "amg8833",
         "name": "AMG8833 thermal array",
         "quantity_per_room": 1,
         "purchase_status": "conditional_optional",
-        "location": "conditional optional separate thermal station; not selected for the core first robot or default fleet checkout"
+        "location": "conditional optional separate thermal station; not selected for the core first robot or default fleet checkout",
+        "order_review": {
+          "selected_linked_decision": "room_amg8833"
+        }
       },
       {
         "id": "room_controller",
         "name": "Station controller with timestamped USB serial protocol, reuse owned Feather nRF52840 if feasible",
         "quantity_per_room": 1,
         "location": "ventilated stationary USB enclosure; no motor or charge authority; reported-owned Feather nRF52840 is a candidate, not yet an approved controller",
-        "reported_owned_total": 1
+        "reported_owned_total": 1,
+        "order_review": {
+          "selected_linked_decision": "shared_room_controller"
+        }
       }
     ],
     "transport": "Room pod presents timestamped named readings to Mac over USB; no safety or motor control and no assumption that a missing pod means a person is present.",
@@ -807,20 +899,319 @@
   },
   "linked_subassemblies_note": "These 14 entries are motor, battery, charging, dock and station details or alternatives linked to the counted 49 visible roles, not 14 extra automatic purchases. Selected physical subparts require an explicit qualified decision and vendor, fit and electrical receipts. room_amg8833 and room_nfc_game_tokens remain visible as currently deferred conditional options and are not default checkout items.",
   "linked_subassemblies": [
-    {"id": "n20_motor_candidate", "parent_role": "stepper", "fleet_quantity": 10, "name": "N20 100:1 MP 6V motor alternative", "disposition": "unresolved"},
-    {"id": "drv8833_driver_candidate", "parent_role": "uln2003", "fleet_quantity": 5, "name": "DRV8833 dual H bridge alternative", "disposition": "unresolved"},
-    {"id": "bq24075_charger_candidate", "parent_role": "cap_power", "fleet_quantity": 5, "name": "BQ24075 power path plus BQ27441 gauge alternative", "disposition": "unresolved"},
-    {"id": "boost_5v_candidate", "parent_role": "cap_power", "fleet_quantity": 5, "name": "5V switching regulator", "disposition": "unresolved"},
-    {"id": "protected_ntc_pack", "parent_role": "cap_power", "fleet_quantity": 5, "name": "Protected 1S pack with connected NTC", "disposition": "unresolved"},
-    {"id": "dock_5v_adapter", "parent_role": "dock_fixture", "fleet_quantity": 5, "name": "Independent rated 5V dock adapter", "disposition": "unresolved"},
-    {"id": "dock_ir_transistor_channels", "parent_role": "dock_ir_emitter_channels", "fleet_quantity": 10, "name": "Dock IR transmitter transistor and resistor channels", "disposition": "unresolved"},
-    {"id": "shared_room_controller", "parent_role": "room_controller", "fleet_quantity": 1, "name": "Shared room controller actual board", "disposition": "unresolved"},
-    {"id": "room_scd40", "parent_role": "scd40", "fleet_quantity": 1, "name": "Shared station SCD40", "disposition": "unresolved"},
-    {"id": "room_bme688", "parent_role": "bme688", "fleet_quantity": 1, "name": "Shared station BME688", "disposition": "unresolved"},
-    {"id": "room_ld2410c", "parent_role": "ld2410c", "fleet_quantity": 1, "name": "Shared station LD2410C", "disposition": "unresolved"},
-    {"id": "room_amg8833", "parent_role": "amg8833", "fleet_quantity": 1, "name": "Shared station AMG8833", "disposition": "deferred_optional"},
-    {"id": "room_soil_probe", "parent_role": "soil_probe", "fleet_quantity": 1, "name": "Shared station soil probe", "disposition": "unresolved"},
-    {"id": "room_nfc_game_tokens", "parent_role": "nfc_game_props", "fleet_quantity": 10, "name": "Shared NFC toy tokens", "disposition": "deferred_optional"}
+    {
+      "id": "n20_motor_candidate",
+      "parent_role": "stepper",
+      "fleet_quantity": 10,
+      "name": "N20 100:1 MP 6V motor alternative",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Not selected: reuse the user-approved owned 5V 28BYJ48 + ULN2003 pair.",
+        "disposition": "rejected_alternative",
+        "cost_binding": "none"
+      }
+    },
+    {
+      "id": "drv8833_driver_candidate",
+      "parent_role": "uln2003",
+      "fleet_quantity": 5,
+      "name": "DRV8833 dual H bridge alternative",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Not selected: reuse the user-approved owned 5V 28BYJ48 + ULN2003 pair.",
+        "disposition": "rejected_alternative",
+        "cost_binding": "none"
+      }
+    },
+    {
+      "id": "bq24075_charger_candidate",
+      "parent_role": "cap_power",
+      "fleet_quantity": 5,
+      "name": "BQ24075 power path plus BQ27441 gauge alternative",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "BQ24075 power-path selected at IC level with real pack 10k NTC to TS and no second fuel gauge; exact carrier unresolved.",
+        "disposition": "exact_carrier_required",
+        "cost_binding": "additional_component",
+        "published_compatibility": "TI BQ24075 supports 1S Li-ion power path and external NTC. Carrier must expose usable TS, CHG, PGOOD and controls with rated BAT-to-OUT path; fixed TS resistor is not a pack thermistor.",
+        "sourcing_blockers": [
+          "No exact purchasable non-Adafruit carrier with verified schematic, TS wiring, PCB revision and compatible current/thermal behavior established.",
+          "SparkFun PRT-13777 includes BQ27441 and duplicates the selected MAX17048; do not substitute."
+        ],
+        "post_delivery_checks": [
+          "Verify pack NTC-to-TS continuity, hot/cold open/short inhibition, CHG/PGOOD, input limiting and load-sharing faults."
+        ],
+        "spec_sources": [
+          "https://www.ti.com/lit/ds/symlink/bq24075.pdf"
+        ]
+      }
+    },
+    {
+      "id": "boost_5v_candidate",
+      "parent_role": "cap_power",
+      "fleet_quantity": 5,
+      "name": "5V switching regulator",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Selected Pololu S13V30F5 #4082 fixed 5V buck-boost, one for the first robot.",
+        "disposition": "selected",
+        "cost_binding": "additional_component",
+        "vendor": "Pololu",
+        "sku": "4082",
+        "product_url": "https://www.pololu.com/product/4082",
+        "spec_sources": [
+          "https://www.pololu.com/product/4082"
+        ],
+        "published_compatibility": "Published input 2.8-22V spans intended BQ24075 OUT voltage range. Continuous output depends on VIN, temperature and load; 3A headline is not a 1S loaded-robot guarantee.",
+        "sourcing_blockers": [
+          "Confirm ship date/available quantity; backorders allowed does not mean in stock."
+        ],
+        "post_delivery_checks": [
+          "Measure depleted-cell input current, BQ24075 BAT/OUT drop, boost transients and temperature with steppers, servos, audio and sensors."
+        ],
+        "quote": {
+          "unit_price_usd": "17.95",
+          "observed_on": "2026-11-30",
+          "availability": "Rationed (Active and Preferred); backorders allowed. Immediate quantity not guaranteed.",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        }
+      }
+    },
+    {
+      "id": "protected_ntc_pack",
+      "parent_role": "cap_power",
+      "fleet_quantity": 5,
+      "name": "Protected 1S pack with connected NTC",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Protected 1S pack with real 10k NTC and rated complete connector/lead harness; exact pack not selected.",
+        "disposition": "exact_carrier_required",
+        "cost_binding": "additional_component",
+        "sourcing_blockers": [
+          "Existing manufacturer variants do not establish assembled envelope, continuous plus transient current, connector ampacity, NTC characteristic and polarity together.",
+          "Resolve canonical protected-pack/harness audit and obtain exact protected assembled pack quote; do not assume any third wire is a compatible NTC."
+        ],
+        "post_delivery_checks": [
+          "Inspect actual dimensions, protection, lead/connector identity and NTC characteristic; qualify current, thermal limits and clearance."
+        ],
+        "spec_sources": [
+          "https://www.batteryspace.com/custom-polymer-li-ion-battery-3-7v-2000mah-7-4-wh-4a-rate-with-10k-thermistor.aspx"
+        ]
+      }
+    },
+    {
+      "id": "dock_5v_adapter",
+      "parent_role": "dock_fixture",
+      "fleet_quantity": 5,
+      "name": "Independent rated 5V dock adapter",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Selected MEAN WELL GST18A05-P1J; grounded C13 mains lead and matching center-positive DC harness also required.",
+        "disposition": "selected",
+        "cost_binding": "additional_component",
+        "vendor": "MEAN WELL",
+        "sku": "GST18A05-P1J",
+        "product_url": "https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF",
+        "spec_sources": [
+          "https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF"
+        ],
+        "published_compatibility": "Manufacturer identifies 5V variant as 3A/15W and Class I C14 input. Source the appropriate grounded mains lead; this is dock supply, not direct battery wiring.",
+        "sourcing_blockers": [
+          "Select seller SKU/stock, US-compatible grounded C13 cord and matching DC jack/harness; shipping and tax unknown."
+        ],
+        "post_delivery_checks": [
+          "Verify received polarity/marking, dock input protection and loaded voltage/current before energizing contacts."
+        ]
+      }
+    },
+    {
+      "id": "dock_ir_transistor_channels",
+      "parent_role": "dock_ir_emitter_channels",
+      "fleet_quantity": 10,
+      "name": "Dock IR transmitter transistor and resistor channels",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.",
+        "disposition": "selected",
+        "cost_binding": "additional_component",
+        "vendor": "Alpha & Omega Semiconductor",
+        "sku": "AO3400A",
+        "product_url": "https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400a",
+        "spec_sources": [
+          "https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400a"
+        ],
+        "published_compatibility": "Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within gate ratings. Package pinout and current-limiting design still need final carrier.",
+        "sourcing_blockers": [
+          "Exact carrier or assembly BOM, current/gate resistors, pulldowns and seller quote for two complete channels required."
+        ],
+        "post_delivery_checks": [
+          "Verify MOSFET pinout, fail-low gate bias, LED current and thermal behavior at actual 38kHz duty."
+        ]
+      }
+    },
+    {
+      "id": "shared_room_controller",
+      "parent_role": "room_controller",
+      "fleet_quantity": 1,
+      "name": "Shared room controller actual board",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Reuse reported-owned Adafruit Feather nRF52840 Express #4062; no new Adafruit purchase.",
+        "disposition": "reuse_reported",
+        "cost_binding": "parent",
+        "vendor": "Adafruit",
+        "sku": "4062",
+        "product_url": "https://www.adafruit.com/product/4062",
+        "spec_sources": [
+          "https://www.adafruit.com/product/4062"
+        ],
+        "published_compatibility": "3.3V logic controller; supply/USB budgets must include simultaneous sensor peaks. LD2410C needs a qualified 5V supply branch.",
+        "post_delivery_checks": [
+          "Inspect owned board and USB cable; measure simultaneous pod rail/USB peaks, resets, warmup and serial continuity."
+        ]
+      }
+    },
+    {
+      "id": "room_scd40",
+      "parent_role": "scd40",
+      "fleet_quantity": 1,
+      "name": "Shared station SCD40",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Selected 7Semi SCD40 breakout mini ES-12129-v1 for shared station.",
+        "disposition": "selected",
+        "cost_binding": "parent",
+        "vendor": "7Semi",
+        "sku": "ES-12129-v1",
+        "product_url": "https://7semi.com/7semi-scd40-co2-temperature-and-humidity-sensor-breakout-mini/",
+        "spec_sources": [
+          "https://7semi.com/7semi-scd40-co2-temperature-and-humidity-sensor-breakout-mini/"
+        ],
+        "published_compatibility": "Manufacturer lists 2.4-5.5V supply and I2C; use 3.3V pod logic and ventilated enclosure, confirm actual carrier pullups/current.",
+        "post_delivery_checks": [
+          "Inspect exact carrier/pullups and current; apply warmup, altitude/pressure and ambient exposure calibration after assembly."
+        ],
+        "quote": {
+          "unit_price_usd": "33.00",
+          "observed_on": "2026-11-30",
+          "availability": "Listing says 8 left, ships in 24 hours from Mumbai. No checkout reservation or US delivery guarantee.",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        }
+      }
+    },
+    {
+      "id": "room_bme688",
+      "parent_role": "bme688",
+      "fleet_quantity": 1,
+      "name": "Shared station BME688",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680.",
+        "disposition": "selected",
+        "cost_binding": "parent",
+        "vendor": "Waveshare",
+        "sku": "24244",
+        "product_url": "https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244",
+        "spec_sources": [
+          "https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244"
+        ],
+        "published_compatibility": "Manufacturer listing specifies 3.3V/5V power, onboard logic translation and default I2C. Account for gas heater peaks.",
+        "sourcing_blockers": [
+          "Search index reports a three-month-old crawl; reconfirm price, stock and exact BME688 option directly."
+        ],
+        "post_delivery_checks": [
+          "Confirm SKU/PCB, address/pullups and heater peaks; calibrate ambient offsets, report VOC resistance without claiming calibrated gas identification."
+        ],
+        "quote": {
+          "unit_price_usd": "21.99",
+          "observed_on": "2026-11-30",
+          "availability": "Indexed listing displays Add to Cart; direct live fetch returned 403. Stock unverified.",
+          "evidence_kind": "indexed_manufacturer_listing",
+          "checkout_verified": false
+        }
+      }
+    },
+    {
+      "id": "room_ld2410c",
+      "parent_role": "ld2410c",
+      "fleet_quantity": 1,
+      "name": "Shared station LD2410C",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Selected genuine Hi-Link HLK-LD2410C, not LD2410B or an unidentified clone.",
+        "disposition": "selected",
+        "cost_binding": "parent",
+        "vendor": "Hi-Link",
+        "sku": "HLK-LD2410C",
+        "product_url": "https://www.hlktech.net/index.php?id=1095",
+        "spec_sources": [
+          "https://www.hlktech.net/index.php?id=1095",
+          "https://r0.hlktech.com/download/HLK-LD2410C-24G/1/HLK%20LD2410C%E7%94%9F%E5%91%BD%E5%AD%98%E5%9C%A8%E6%84%9F%E5%BA%94%E6%A8%A1%E7%BB%84%E8%AF%B4%E6%98%8E%E4%B9%A6%20V1.09.pdf"
+        ],
+        "published_compatibility": "Manufacturer manual specifies 5V supply with capacity above 200mA, 3.3V IO and default UART 256000 8N1; do not power from Feather 3.3V.",
+        "sourcing_blockers": [
+          "Obtain exact genuine manufacturer/authorized-seller price, stock and delivered quote."
+        ],
+        "post_delivery_checks": [
+          "Inspect genuine module, verify 5V peaks, 3.3V UART, pod transport and presence zones/delays after placement."
+        ]
+      }
+    },
+    {
+      "id": "room_amg8833",
+      "parent_role": "amg8833",
+      "fleet_quantity": 1,
+      "name": "Shared station AMG8833",
+      "disposition": "deferred_optional",
+      "order_review": {
+        "selection_summary": "New purchase deferred by user; retain role visibility without first-robot checkout.",
+        "disposition": "deferred_optional",
+        "cost_binding": "none"
+      }
+    },
+    {
+      "id": "room_soil_probe",
+      "parent_role": "soil_probe",
+      "fleet_quantity": 1,
+      "name": "Shared station soil probe",
+      "disposition": "unresolved",
+      "order_review": {
+        "selection_summary": "Selected DFRobot Gravity capacitive soil probe SEN0193, one shared external plant accessory.",
+        "disposition": "selected",
+        "cost_binding": "parent",
+        "vendor": "DFRobot",
+        "sku": "SEN0193",
+        "product_url": "https://www.dfrobot.com/product-1385.html",
+        "spec_sources": [
+          "https://www.dfrobot.com/product-1385.html"
+        ],
+        "published_compatibility": "Manufacturer lists 3.3-5.5V supply, analog 1.2-2.5V output and included PH2.0 3-pin cable; use pod analog input at 3.3V.",
+        "post_delivery_checks": [
+          "Measure output against Feather ADC limits; calibrate dry/wet substrate and keep electronics above soil/water line."
+        ],
+        "quote": {
+          "unit_price_usd": "5.90",
+          "observed_on": "2026-11-30",
+          "availability": "Manufacturer catalog reports In Stock; quantity and checkout delivery unverified.",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        }
+      }
+    },
+    {
+      "id": "room_nfc_game_tokens",
+      "parent_role": "nfc_game_props",
+      "fleet_quantity": 10,
+      "name": "Shared NFC toy tokens",
+      "disposition": "deferred_optional",
+      "order_review": {
+        "selection_summary": "New purchase deferred by user; retain role visibility without first-robot checkout.",
+        "disposition": "deferred_optional",
+        "cost_binding": "none"
+      }
+    }
   ],
   "owned_not_to_rebuy": [
     "BerryIMU spare",
@@ -855,5 +1246,18 @@
     "https://look.ams-osram.com/m/3ac60b27c91075b5/original/AS5600-FS000133-2-00.pdf",
     "https://www.nxp.com/docs/en/user-guide/141520.pdf",
     "https://www.analog.com/en/products/max30102.html"
-  ]
+  ],
+  "order_review": {
+    "reviewed_on": "2026-11-30",
+    "scope": "one_robot_one_dock_one_shared_station",
+    "selected_motor_variant": "stepper",
+    "fuel_gauge_count": 1,
+    "budget_change_approved": false,
+    "purpose": "User-selected ordering design. Published specifications and listing quotes support order review before delivery/calibration; metadata is not a physical receipt, inspected stock, checkout, payment or budget approval.",
+    "post_delivery_checks": [
+      "Inspect actual received quantity, PCB revision, polarity and connector pinout before applying power.",
+      "Complete existing isolated rail, thermal, charging, stall-cutoff and loaded motion acceptance before their applicable physical release.",
+      "Calibrate range/cliff surfaces, encoders, grip, touch, soil dry/wet points, room sensor offsets and dock optics after delivery."
+    ]
+  }
 }

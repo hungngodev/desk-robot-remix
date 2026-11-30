@@ -882,6 +882,255 @@ def _documented_prior_spend_baseline(reference: dict | None = None) -> dict:
     }
 
 
+def _order_review_source(selection: dict) -> dict:
+    """Normalize published ordering evidence without manufacturing receipts."""
+    source = copy.deepcopy(selection)
+    source["sourcing_blockers"] = list(source.get("sourcing_blockers", []))
+    source["post_delivery_checks"] = list(source.get("post_delivery_checks", []))
+    source["listed_unit_price_usd"] = None
+    exact = all(isinstance(source.get(key), str) and source[key].strip()
+                for key in ("vendor", "sku")) and _evidence_https_url(
+                    source.get("product_url"))
+    sources = source.get("spec_sources")
+    reviewed = (isinstance(sources, list) and bool(sources)
+                and all(_evidence_https_url(url) for url in sources)
+                and isinstance(source.get("published_compatibility"), str)
+                and bool(source["published_compatibility"].strip()))
+    quote = source.get("quote")
+    quoted = False
+    if quote is not None:
+        if not isinstance(quote, dict):
+            raise ValueError("Ordering quote must be an object")
+        value = cents(quote.get("unit_price_usd"), "ordering listing quote")
+        try:
+            observed = date.fromisoformat(quote.get("observed_on", ""))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Ordering quote requires an ISO observation date") from exc
+        if observed > date.today():
+            raise ValueError("Ordering quote observation cannot be in the future")
+        quoted = (isinstance(quote.get("availability"), str)
+                  and bool(quote["availability"].strip())
+                  and quote.get("evidence_kind") in {
+                      "manufacturer_listing", "indexed_manufacturer_listing", "seller_listing"})
+        source["listed_unit_price_usd"] = f"{value / 100:.2f}"
+    disposition = source.get("disposition")
+    if disposition == "deferred_optional":
+        status = "DEFERRED_OPTIONAL"
+    elif disposition == "rejected_alternative":
+        status = "REJECTED_ALTERNATIVE"
+    elif disposition == "subassembly":
+        status = "SUBASSEMBLY_COMPONENTS_REQUIRED"
+    elif disposition == "exact_carrier_required" or not exact:
+        status = "EXACT_CARRIER_REQUIRED"
+        source["sourcing_blockers"].append(
+            "Exact purchasable vendor/SKU/carrier and its current quote required.")
+    elif not reviewed:
+        status = "PUBLISHED_COMPATIBILITY_REVIEW_REQUIRED"
+        source["sourcing_blockers"].append(
+            "Published exact-carrier compatibility evidence required.")
+    elif not quoted:
+        status = "CURRENT_QUOTE_REQUIRED"
+        source["sourcing_blockers"].append(
+            "Current seller price, availability and delivered quote required.")
+    elif quote["evidence_kind"] == "indexed_manufacturer_listing":
+        status = "INDEXED_QUOTE_RECONFIRM"
+    else:
+        status = "SOURCE_REVIEWED_CONFIRM_CHECKOUT"
+    source.update(order_review_status=status,
+                  availability_is_listing_claim_only=True,
+                  owned_stock_verified=False, checkout_verified=False)
+    return source
+
+
+def first_robot_order_review(plan: dict, report: dict) -> dict:
+    """Review orders before delivery, independently of strict physical release.
+
+    The existing plan owns selections. Linked station decisions describe their
+    parent purchase; power/adapter/transistor children add only their component.
+    Listing prices never enter the signed cost ledger.
+    """
+    contract = plan.get("order_review", {})
+    if (contract.get("scope") != "one_robot_one_dock_one_shared_station"
+            or contract.get("selected_motor_variant") != "stepper"
+            or contract.get("fuel_gauge_count") != 1
+            or contract.get("budget_change_approved") is not False):
+        raise ValueError("Missing approved first-unit ordering design")
+    if report.get("fleet_robots") != 5 or report.get("room_stations") != 1:
+        raise ValueError("Ordering review requires the canonical five-pet plan")
+    linked_plan = {row["id"]: row for row in plan["linked_subassemblies"]}
+    if set(linked_plan) != set(SUPPLEMENTAL_DECISIONS) or len(
+            plan["linked_subassemblies"]) != 14:
+        raise ValueError("Ordering review must retain all 14 linked decisions")
+    roles = []
+    for scope, entries in (("robot", plan["parts"]),
+                           ("station", plan["room_pod"]["modules"])):
+        for part in entries:
+            ident = part["id"]
+            target = _count(part["per_robot"] if scope == "robot"
+                            else part["quantity_per_room"], ident)
+            optional = (scope == "station" and ident in CONDITIONAL_ROOM_PER_STATION
+                        and part.get("purchase_status") == "conditional_optional")
+            if optional:
+                target = 0
+            metadata = part.get("order_review", {})
+            binding = metadata.get("selected_linked_decision")
+            if binding is not None:
+                linked = linked_plan.get(binding, {})
+                metadata = linked.get("order_review", {})
+                if (linked.get("parent_role") != ident
+                        or metadata.get("cost_binding") != "parent"):
+                    if not (optional and metadata.get("cost_binding") == "none"):
+                        raise ValueError("Invalid linked parent order binding: " + ident)
+            source = _order_review_source(metadata)
+            available = target
+            allocations = {}
+            for field in ("reported_owned_total", "estimated_owned_total",
+                          "ordered_unreceived_total"):
+                allocations[field] = min(available, _count(part.get(field, 0), field))
+                available -= allocations[field]
+            if target and not available:
+                if allocations["estimated_owned_total"]:
+                    source["order_review_status"] = "ESTIMATED_STOCK_RECOUNT_PENDING"
+                elif allocations["ordered_unreceived_total"]:
+                    source["order_review_status"] = "PAID_OR_ORDERED_RECONCILIATION_PENDING"
+                else:
+                    source["order_review_status"] = "REPORTED_STOCK_INSPECTION_PENDING"
+                source["sourcing_blockers"] = []
+            if optional:
+                source["order_review_status"] = "DEFERRED_OPTIONAL"
+            if not source.get("selection_summary"):
+                source["selection_summary"] = part.get("notes", part.get("location", ""))
+            candidate = PILOT_SAMPLE_PRODUCTS.get(ident)
+            if candidate and not source.get("sku"):
+                source["historical_pilot_reference_only"] = {
+                    "vendor": candidate[1], "sku": candidate[2],
+                    "product_url": candidate[3], "unit_quote_usd": candidate[5],
+                    "current_price_or_selected_carrier_verified": False}
+            roles.append({**source, **allocations,
+                          "role_key": scope + ":" + ident, "id": ident,
+                          "name": part["name"], "required_first_unit_quantity": target,
+                          "new_purchase_quantity_if_reported_stock_works": available,
+                          "cost_role_key": scope + ":" + ident})
+    if len(roles) != 49 or len({row["role_key"] for row in roles}) != 49:
+        raise ValueError("Ordering review must retain all 49 parent roles")
+    by_id = {row["id"]: row for row in roles}
+    decisions = []
+    for ident, (parent, fleet_units) in SUPPLEMENTAL_DECISIONS.items():
+        detail = linked_plan[ident]
+        source = _order_review_source(detail.get("order_review", {}))
+        binding = source.get("cost_binding")
+        if binding not in {"parent", "additional_component", "none"}:
+            raise ValueError("Unresolved linked ordering cost binding: " + ident)
+        quantity = (fleet_units // (5 if parent in REQUIRED_PET_PER_ROBOT else 1)
+                    if binding == "additional_component" else 0)
+        if binding == "parent":
+            source["order_review_status"] = "INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE"
+        decisions.append({**source, "id": ident, "name": detail["name"],
+                          "parent_role": parent,
+                          "parent_cost_role_key": by_id[parent]["cost_role_key"],
+                          "additional_purchase_quantity": quantity,
+                          "cost_role_key": by_id[parent]["cost_role_key"] + ":" + ident})
+    lines = []
+    for row in [*roles, *decisions]:
+        quantity = row.get("additional_purchase_quantity", row.get(
+            "new_purchase_quantity_if_reported_stock_works", 0))
+        if quantity and row.get("listed_unit_price_usd") is not None:
+            unit_cents = cents(row["listed_unit_price_usd"], "order listing")
+            lines.append({
+                "id": row["id"], "cost_role_key": row["cost_role_key"],
+                "vendor": row.get("vendor"), "sku": row.get("sku"),
+                "quantity": quantity, "unit_price_usd": row["listed_unit_price_usd"],
+                "line_price_cents": quantity * unit_cents,
+                "product_url": row.get("product_url"),
+                "evidence_kind": row["quote"]["evidence_kind"],
+                "observed_on": row["quote"]["observed_on"]})
+    subtotal = sum(line["line_price_cents"] for line in lines)
+    prior = _documented_prior_spend_baseline()
+    return {
+        "source": "full-feature-plan.json order_review metadata; existing pilot references only",
+        "reviewed_on": contract["reviewed_on"],
+        "selected_motor_variant_for_order_review": "stepper", "fuel_gauge_count": 1,
+        "prototype_cap_usd": f"{PROTOTYPE_CAP_CENTS / 100:.2f}",
+        "budget_change_approved": False, "complete_robot_purchase_approved": False,
+        "strict_physical_release_approved": False, "landed_total_verified": False,
+        "exact_overage_for_user_approval_usd": None,
+        "listed_priced_partial_subtotal_usd": f"{subtotal / 100:.2f}",
+        "quoted_subset_excess_over_cap_usd":
+            f"{max(0, subtotal - PROTOTYPE_CAP_CENTS) / 100:.2f}",
+        "known_prior_paid_usd": f"{prior['known_paid_cents'] / 100:.2f}",
+        "all_prior_spending_reconciled": prior["all_prior_spending_reconciled"],
+        "checkout_blockers": [
+            "Unpriced required carriers, harnesses, protection and assembly items remain.",
+            "Listing stock is not reserved stock; confirm variants, quantities and ship dates.",
+            "Shipping, tax, duties and discounts require seller/destination checkout quotes.",
+            "Reconcile all prior spending; known Sense payment is not the entire history.",
+            "Keep the $50 cap until a complete exact landed total and overage are approved."],
+        "post_delivery_checks": copy.deepcopy(contract["post_delivery_checks"]),
+        "priced_purchase_lines": lines, "roles": roles, "linked_decisions": decisions}
+
+
+def render_first_robot_order_review(review: dict) -> str:
+    """Render every canonical role, preserving unknown prices and fit gates."""
+    def cell(value: object) -> str:
+        return str(value).replace("|", "\\|").replace("\n", " ")
+
+    lines = [
+        "# First robot, dock and shared station: ordering review", "",
+        "Generated from `full-feature-plan.json` with "
+        "`python code/scripts/procurement_release.py --format order-review-markdown`.", "",
+        f"Source review date: {review['reviewed_on']}. Selected drivetrain: guarded stepper. "
+        "One fuel gauge. Optional thermal and NFC extras stay deferred.", "",
+        "This is the complete role inventory for choosing orders before delivery. "
+        "Listing prices and reported stock do not prove received stock, delivered cost, "
+        "physical qualification, or purchase approval.", "",
+        f"**Priced subset only: ${review['listed_priced_partial_subtotal_usd']}.** "
+        f"Known prior paid floor: ${review['known_prior_paid_usd']}; prior spend remains "
+        "unreconciled. Shipping, tax and the unpriced roles are excluded. "
+        f"The unchanged cap is ${review['prototype_cap_usd']}. "
+        "The exact full-cart total and overage are still unknown.", "",
+        "## Required checkout work", "",
+        *["- " + text for text in review["checkout_blockers"]], "",
+        "## All 49 parent roles", "",
+        "| Role | First unit qty | New qty if reported stock works | Selection | State |",
+        "| --- | ---: | ---: | --- | --- |",
+    ]
+    for row in review["roles"]:
+        lines.append("| " + " | ".join(cell(value) for value in (
+            row["role_key"], row["required_first_unit_quantity"],
+            row["new_purchase_quantity_if_reported_stock_works"],
+            row.get("selection_summary", row["name"]), row["order_review_status"],
+        )) + " |")
+    lines += ["", "## Fourteen linked component decisions", ""]
+    for row in review["linked_decisions"]:
+        lines += [f"- **{row['id']}**: {row.get('selection_summary', row['name'])}. "
+                  f"Additional quantity {row['additional_purchase_quantity']}; "
+                  f"{row['order_review_status']}. Parent: `{row['parent_cost_role_key']}`."]
+    lines += ["", "## Source, compatibility and remaining checks by role", ""]
+    for row in [*review["roles"], *review["linked_decisions"]]:
+        lines += [f"### {row.get('role_key', row['id'])}", "",
+                  row.get("selection_summary", row["name"]), "",
+                  f"State: **{row['order_review_status']}**. "
+                  f"Vendor/SKU: {row.get('vendor') or 'unselected'} / "
+                  f"{row.get('sku') or 'unselected'}.", ""]
+        if row.get("product_url"):
+            lines += [f"[Selected product]({row['product_url']})", ""]
+        if row.get("listed_unit_price_usd") is not None:
+            quote = row["quote"]
+            lines += [f"Listed unit price ${row['listed_unit_price_usd']} observed "
+                      f"{quote['observed_on']}: {quote['availability']}. "
+                      "Reconfirm the actual variant, quantity and checkout total.", ""]
+        if row.get("published_compatibility"):
+            lines += [row["published_compatibility"], ""]
+        lines += [f"- [Compatibility source {index}]({url})"
+                  for index, url in enumerate(row.get("spec_sources", []), 1)]
+        lines += ["- Sourcing: " + text for text in row["sourcing_blockers"]]
+        lines += ["- After delivery: " + text for text in row["post_delivery_checks"]]
+        lines.append("")
+    lines += ["## Assembly qualification after delivery", "",
+              *["- " + text for text in review["post_delivery_checks"]], ""]
+    return "\n".join(lines)
+
+
 def first_robot_projection(report: dict) -> dict:
     """One COMPLETE robot, its dock and shared station, with independent gates.
 
@@ -2950,6 +3199,7 @@ def main() -> int:
                           help="Verify first robot release; requires a first-robot format")
     parser.add_argument("--format", choices=(
         "json", "csv", "markdown", "first-robot-json", "first-robot-markdown",
+        "order-review-json", "order-review-markdown",
         "pilot-samples-json", "pilot-samples-markdown",
         "pilot-cart-json", "pilot-cart-markdown",
         "pilot-landed-cost-json", "pilot-landed-cost-markdown",
@@ -3154,6 +3404,10 @@ def main() -> int:
         print(render_csv(report), end="")
     elif args.format == "markdown":
         print(render_markdown(report), end="")
+    elif args.format == "order-review-json":
+        print(json.dumps(first_robot_order_review(plan, report), indent=2))
+    elif args.format == "order-review-markdown":
+        print(render_first_robot_order_review(first_robot_order_review(plan, report)), end="")
     elif args.format == "first-robot-json":
         print(json.dumps(first_robot_projection(report), indent=2))
     elif args.format == "first-robot-markdown":

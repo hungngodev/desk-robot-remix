@@ -1,0 +1,136 @@
+"""Ordering review is useful before delivery, without becoming a safety release."""
+
+import copy
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/procurement_release.py"
+sys.path.insert(0, str(SCRIPT.parent))
+spec = importlib.util.spec_from_file_location("order_review", SCRIPT)
+assert spec and spec.loader
+release = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(release)
+
+
+def plan():
+    return json.loads(release.PLAN.read_text(encoding="utf-8"))
+
+
+def review(source=None):
+    source = plan() if source is None else source
+    return release.first_robot_order_review(source, release.generate(source))
+
+
+def test_review_enumerates_every_role_and_linked_decision_once():
+    result = review()
+    assert len(result["roles"]) == 49
+    assert len(result["linked_decisions"]) == 14
+    assert len({row["role_key"] for row in result["roles"]}) == 49
+    assert {row["id"] for row in result["linked_decisions"]} == set(
+        release.SUPPLEMENTAL_DECISIONS
+    )
+    assert all(row["order_review_status"] for row in result["roles"])
+    assert all(row["order_review_status"] for row in result["linked_decisions"])
+
+
+def test_approved_owned_stepper_choice_does_not_order_second_drivetrain():
+    result = review()
+    roles = {row["id"]: row for row in result["roles"]}
+    for ident in ("stepper", "uln2003"):
+        assert roles[ident]["required_first_unit_quantity"] == 2
+        assert roles[ident]["new_purchase_quantity_if_reported_stock_works"] == 0
+        assert roles[ident]["order_review_status"] == "REPORTED_STOCK_INSPECTION_PENDING"
+    linked = {row["id"]: row for row in result["linked_decisions"]}
+    for ident in ("n20_motor_candidate", "drv8833_driver_candidate"):
+        assert linked[ident]["order_review_status"] == "REJECTED_ALTERNATIVE"
+        assert linked[ident]["additional_purchase_quantity"] == 0
+    assert result["selected_motor_variant_for_order_review"] == "stepper"
+    assert result["strict_physical_release_approved"] is False
+
+
+def test_published_spec_and_listing_quote_can_be_reviewed_before_calibration():
+    result = review()
+    roles = {row["id"]: row for row in result["roles"]}
+    scd = roles["scd40"]
+    assert scd["sku"] == "ES-12129-v1"
+    assert scd["order_review_status"] == "SOURCE_REVIEWED_CONFIRM_CHECKOUT"
+    assert scd["listed_unit_price_usd"] == "33.00"
+    assert scd["availability_is_listing_claim_only"] is True
+    assert scd["owned_stock_verified"] is False
+    assert scd["post_delivery_checks"]
+    assert result["complete_robot_purchase_approved"] is False
+    assert result["landed_total_verified"] is False
+
+
+def test_linked_station_prices_and_power_children_are_not_double_counted():
+    result = review()
+    lines = result["priced_purchase_lines"]
+    assert len({line["cost_role_key"] for line in lines}) == len(lines)
+    assert sum(line["line_price_cents"] for line in lines) == 9683
+    assert result["listed_priced_partial_subtotal_usd"] == "96.83"
+    assert result["quoted_subset_excess_over_cap_usd"] == "46.83"
+    assert result["exact_overage_for_user_approval_usd"] is None
+    assert result["prototype_cap_usd"] == "50.00"
+    assert result["budget_change_approved"] is False
+    assert sum(line["sku"] == "ES-12129-v1" for line in lines) == 1
+    assert sum(line["sku"] == "4082" for line in lines) == 1
+    assert not any(line["id"] in ("room_controller", "amg8833", "nfc_game_props")
+                   for line in lines)
+
+
+def test_unknown_pack_charger_and_gauge_carrier_are_genuine_sourcing_blockers():
+    result = review()
+    by_id = {row["id"]: row for row in
+             result["roles"] + result["linked_decisions"]}
+    for ident in ("protected_ntc_pack", "bq24075_charger_candidate", "max17048"):
+        assert by_id[ident]["order_review_status"] == "EXACT_CARRIER_REQUIRED"
+        assert by_id[ident]["listed_unit_price_usd"] is None
+        assert by_id[ident]["sourcing_blockers"]
+    assert by_id["room_controller"]["new_purchase_quantity_if_reported_stock_works"] == 0
+    assert "Feather nRF52840 Express" in by_id["room_controller"]["selection_summary"]
+    assert by_id["amg8833"]["required_first_unit_quantity"] == 0
+    assert by_id["room_amg8833"]["additional_purchase_quantity"] == 0
+
+
+def test_removing_published_evidence_downgrades_review_instead_of_inventing_proof():
+    source = plan()
+    selected = next(row for row in source["linked_subassemblies"]
+                    if row["id"] == "room_scd40")["order_review"]
+    selected["spec_sources"] = []
+    result = review(source)
+    row = next(row for row in result["roles"] if row["id"] == "scd40")
+    assert row["order_review_status"] == "PUBLISHED_COMPATIBILITY_REVIEW_REQUIRED"
+    assert row["sourcing_blockers"]
+
+
+def test_review_never_mutates_existing_strict_report_or_source_maps():
+    source = plan()
+    report = release.generate(source)
+    original = copy.deepcopy(report)
+    references = copy.deepcopy(release.SOURCE_REFERENCES)
+    release.first_robot_order_review(source, report)
+    assert report == original
+    assert release.SOURCE_REFERENCES == references
+    assert release.first_robot_projection(report)["purchase_approved"] is False
+
+
+@pytest.mark.parametrize("flag", ["--require-first-robot", "--require-release"])
+def test_order_review_cannot_be_used_as_strict_release_format(flag):
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--format", "order-review-json", flag],
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 2
+    assert "only print" in result.stderr
+    assert not result.stdout
+
+
+def test_generated_order_review_document_is_current():
+    expected = release.render_first_robot_order_review(review())
+    saved = release.PLAN.parent / "first-robot-order-review.md"
+    assert saved.read_text(encoding="utf-8") == expected
