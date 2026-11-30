@@ -2,6 +2,123 @@
 
 Closeout completed November 30, 2026 (America/New_York).
 
+## November 30 implementation and review follow-through
+
+Local recovery closeout above does not mean PR review, the complete cart, or
+physical commissioning is complete. The implementation branch now includes
+these additional, separately reviewable changes:
+
+| Commit | Result |
+| --- | --- |
+| `2b8115e9` | Authenticated bodyless urgent STOP has a reserved HTTP worker, independent of the four ordinary command slots. A failed/incorrect halt receipt remains uncertain. |
+| `008d6316`, `7c7d3011` | Tool receipts reject contradictory failure flags; blank visual answers fail; enabled service URLs validate early; private filesystem errors are normalized; vulnerable existing WAL databases are rejected before opening. |
+| `a50845b6` | Simulator watchdog timeout latches until local recovery; motion integrates elapsed wheel command only through the first permit/watchdog boundary. |
+| `b1462486` | Body pins validate before GPIO/Wire access; fake register pointers are isolated per responder and mux lane. |
+| `068034e4` | Actual pinned station Wire and BME code receives target-local adaptations with executable fault injection. Wire transactions share a 10 ms budget; BME conversion flags and SCD40 40,000 ppm bound are checked. Soil raw ADC is separate from unqualified probe continuity. |
+| `72b87e9f`, `0a513d33` | All 49 parent purchasing roles and 14 linked choices remain visible in the generated order review, including owned items and unresolved carriers. Strict release gates are unchanged. |
+| `97b4d590`, `edb22612` | Regression fixtures follow the real STOP, route capacity, missing database, soil validity and sensor bounds contracts. |
+| `eeb58a34`, `4690d361` | Camera acquisition boots disabled and requires a 3-second device-owned boot/generation-bound lease. Actual Capture/Explain/snapshot/MJPEG paths, Mac consent retirement, and bench/checkerboard cleanup share that boundary. BOOT remains microphone-only. |
+| `64d51911` | After APDS saturation, successful PICLEAR must be followed by a successful PDATA drain. A conversion acquired before clear cannot become fresh evidence on the next poll; a failed drain keeps recovery pending. |
+
+### Verification tied to its source
+
+- Published `4690d361de967a6aac5a37a4d643c7572bb14423` passed all five jobs in
+  [run 46504764876](https://github.com/hungngodev/desk-robot-remix/actions/runs/46504764876):
+  Python/head host, Mac conversation/memory, body sanitizers, WROOM firmware,
+  and pinned Sense ESP-IDF 6.1 firmware.
+- The clean committed-source local run on that same SHA passed **16,122 tests,
+  51 subtests**, with **119 documented skips** and three warnings. Most skips
+  require the unavailable OpenSCAD CLI; the remaining archived/legacy cases
+  are identified in pytest output. This is software evidence, not physical fit.
+- For `64d51911`, the added APDS stale-after-clear assertion first failed
+  against the preceding production implementation. The fix passed all **63**
+  body tests with address/undefined-behavior sanitizers and compiled
+  `esp32_full`, `esp32_dc_full`, `esp32_full_haptic_lab`, and
+  `esp32_dc_integrated_lab`. The isolated source commit `912d6095` and integrated
+  `64d51911` have identical changed-file blobs. Later remote checks must be
+  inspected for their own exact SHA; this record does not forecast their result.
+- Detailed local command logs and recovery artifacts remain private in the
+  existing recovery directory. Test-generated private memory databases were
+  preserved there and excluded from commits. The original source checkouts
+  remain separate recovery sources.
+
+The APDS recovery follows the manufacturer's register behavior: PICLEAR clears
+the saturation latch, while reading PDATA retires PVALID. Reading PDATA after
+the successful clear also closes the acquisition-before-clear race. See the
+[Adafruit upstream APDS9960 register descriptions](https://github.com/adafruit/Adafruit_APDS9960/blob/master/Adafruit_APDS9960.h)
+and [Broadcom APDS-9960 product documentation](https://www.broadcom.com/products/optical-sensors/integrated-ambient-light-and-proximity-sensors/apds-9960).
+
+### GitHub findings were acted on
+
+**31 specific PR review threads** have evidence replies and were resolved in
+this follow-through. This includes the newly implemented camera gate, host,
+simulator and station fixes, and recovered calibration, touch, slip-detection,
+receipt-ordering and motion-generation changes whose production paths and
+regressions now close their original findings. A closure is not a claim that
+all 31 fixes were newly invented here, nor that every other thread is closed.
+The following links are the posted evidence, rather than a private read-only
+review count:
+
+<details>
+<summary>31 posted review resolutions</summary>
+
+- [Finding 4703539036](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744781041)
+- [Finding 4706448436](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744781800)
+- [Finding 4719294983](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744782333)
+- [Finding 4725747376](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747040966)
+- [Finding 4725796147](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747041481)
+- [Finding 4725928192](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747041791)
+- [Finding 4726008183](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747042218)
+- [Finding 4726144728](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747042558)
+- [Finding 4726216286](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747042975)
+- [Finding 4726261756](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747043493)
+- [Finding 4726274775](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747043792)
+- [Finding 4726489489](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747044154)
+- [Finding 4726496769](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747044475)
+- [Finding 4726496828](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747044811)
+- [Finding 4726661018](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747045042)
+- [Finding 4726837077](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747045368)
+- [Finding 4727457173](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747045769)
+- [Finding 4730293371](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744783118)
+- [Finding 4730393064](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747018746)
+- [Finding 4730454182](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744783798)
+- [Finding 4730498881](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744784539)
+- [Finding 4730543852](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744785151)
+- [Finding 4730735085](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744785843)
+- [Finding 4730735137](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744786540)
+- [Finding 4730750038](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744787502)
+- [Finding 4731005647](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744788164)
+- [Finding 4731043186](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744788981)
+- [Finding 4731043265](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744789857)
+- [Finding 4731067205](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744790658)
+- [Finding 4731067245](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744791522)
+- [Finding 4731271434](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744792216)
+
+</details>
+
+Station held-bus timing and recovery measurements were handed to the existing
+[station acceptance issue #200](https://github.com/hungngodev/desk-robot-remix/issues/200#issuecomment-7290349264).
+It remains open. Uncertain haptic timing, actual ground-truth XY production,
+physical grasp/dock/acoustic trials, and other unresolved implementation or
+review findings are not closed by the passing test count.
+
+### Complete shopping decision still requires exact inputs
+
+Use the generated [first-robot order review](../hardware/first-robot-order-review.md),
+not a new hand-maintained cart. It retains all 49 parent roles and 14 linked
+choices. The selected currently priced subset totals **$96.83 item-only**;
+that is neither the complete cart nor a delivered quote. The known prior Sense
+payment floor is separate and unreconciled. Exact pack/charger carriers, several
+other variants and harness/assembly lines, seller-level shipping/tax, prior
+spend, and the resulting complete delivered total still need evidence. The
+existing $50 landed cap has not been silently raised. No purchase was made.
+
+The shipping destination supplied by the user is stored privately for estimates
+and is deliberately absent from public source. Physical qualification remains
+separate from selecting and pricing a suitable part; a missing exact carrier
+or connector rating is a sourcing/design gap, not merely a request to test an
+unspecified purchase.
+
 ## Candidate and recovery
 
 Integration starts from PR #17 at `17e2fc257aa7488fe6d68008b5be5ba6747e3dc5`.
