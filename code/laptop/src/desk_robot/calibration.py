@@ -177,7 +177,6 @@ class Calibration(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     measured: bool = Field(default=False, strict=True)
     # Bind physical measurements to the configured robot, not the file path.
-    robot_id: str | None = Field(default=None, strict=True)
     # Explicit operator expiry; legacy files have no known expiry.
     expires_at: AwareDatetime | None = None
     _expiry_deadline: float | None = PrivateAttr(default=None)
