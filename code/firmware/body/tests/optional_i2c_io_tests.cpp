@@ -1508,7 +1508,7 @@ int main() {
       optical_wire.fail_apds_piclear_write = true;
       poll_cycle();
       CHECK(!prox.valid && prox.saturated() && prox.at_ms == clean_at);
-      optical_wire.apds_status = 0x02;
+      optical_wire.apds_status = 0x42; // conversion while PGSAT remains latched
       optical_wire.apds_pdata = 65;
       poll_cycle();
       CHECK(!prox.valid && prox.saturated() && prox.at_ms == clean_at);
@@ -1516,11 +1516,38 @@ int main() {
       poll_cycle(); // retries and succeeds PICLEAR before trusting PDATA
       CHECK(!prox.valid && prox.at_ms == clean_at);
       CHECK(optical_wire.apds_piclear_writes == before_piclear + 2U);
+      // PICLEAR alone does not clear PVALID. The conversion completed before
+      // recovery and must be drained, not relabeled as fresh on the next poll.
+      poll_cycle();
+      CHECK(!prox.valid && prox.at_ms == clean_at);
       optical_wire.apds_status = 0x02;
       optical_wire.apds_pdata = 65;
       poll_cycle();
       CHECK(prox.valid && !prox.saturated() && prox.raw == 65U &&
             prox.at_ms > clean_at);
+      const auto drained_at = prox.at_ms;
+
+      // A successful PICLEAR with a failed PDATA drain is still recovery.
+      // Repeated retries may not refresh proximity or revive gesture evidence.
+      optical_wire.apds_status = 0x42;
+      optical_wire.apds_pdata = 73;
+      optical_wire.fail_apds_read_register = 0x9C;
+      poll_cycle();
+      CHECK((optical_wire.apds_status & 0x40U) == 0U);
+      CHECK(!prox.valid && prox.saturated() && prox.at_ms == drained_at);
+      poll_cycle();
+      CHECK(!prox.valid && prox.saturated() && prox.at_ms == drained_at);
+      optical_wire.fail_apds_read_register = -1;
+      poll_cycle(); // successful retry drains the pre-clear conversion
+      CHECK(!prox.valid && prox.at_ms == drained_at);
+      CHECK((optical_wire.apds_status & 0x02U) == 0U);
+      poll_cycle(); // no distinct conversion yet
+      CHECK(!prox.valid && prox.at_ms == drained_at);
+      optical_wire.apds_status = 0x02;
+      optical_wire.apds_pdata = 74;
+      poll_cycle();
+      CHECK(prox.valid && !prox.saturated() && prox.raw == 74U &&
+            prox.at_ms > drained_at);
       CHECK(!optical_wire.unsafe_parallel_mux);
     }
     CHECK(read.climate.present && read.climate.valid);

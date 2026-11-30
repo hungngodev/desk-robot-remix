@@ -365,19 +365,25 @@ void AccessorySensors::gesture_proximity(std::uint32_t now_ms) {
     p.valid = false;
     // APDS9960 STATUS.PVALID is cleared by reading PDATA. STATUS.PGSAT latches
     // analog saturation across proximity/gesture cycles until PICLEAR (0xE5).
+    const auto clear_and_retire = [&]() {
+      if (!write_command(0x39, 0xE5)) return false;
+      // PICLEAR does not clear PVALID. Drain AFTER clearing so a conversion
+      // acquired during recovery cannot appear fresh on the following poll.
+      // A failed drain leaves recovery pending, even if PICLEAR succeeded.
+      if (!read(0x39, 0x9C, &raw, 1)) return false;
+      p.raw = raw; // diagnostic only; this cycle never publishes valid evidence
+      return true;
+    };
     if (apds_pgsat_pending_clear_) {
       p.analog_saturated = true;
       gesture_.invalidate();
-      apds_pgsat_pending_clear_ = !write_command(0x39, 0xE5);
+      apds_pgsat_pending_clear_ = !clear_and_retire();
     } else if (!read(0x39, 0x93, &status, 1)) {
       gesture_.invalidate();
     } else if (apds_proximity_analog_saturated(status)) {
       p.analog_saturated = true;
       gesture_.invalidate();
-      if (apds_proximity_ready(status)) {
-        if (read(0x39, 0x9C, &raw, 1)) p.raw = raw;
-      }
-      apds_pgsat_pending_clear_ = !write_command(0x39, 0xE5);
+      apds_pgsat_pending_clear_ = !clear_and_retire();
     } else {
       p.analog_saturated = false;
       if (apds_proximity_ready(status)) {
