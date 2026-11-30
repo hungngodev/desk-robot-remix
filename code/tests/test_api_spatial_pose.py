@@ -56,7 +56,8 @@ def test_readonly_pose_operator_route_preserves_source_and_never_arms(settings, 
         calls.append(request.url.path)
         seq = len(calls)
         return httpx.Response(200, json={
-            "robot_id": robot.id, "v": 1, "body_boot": 41,
+            "robot_id": robot.id, "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "body_boot": 41,
             "origin": 3, "seq": seq, "sample_us": seq * 100_000,
             "x_mm": 25, "y_mm": -10, "yaw_mrad": 300,
             "quality": "valid", "head_boot": 99,
@@ -92,7 +93,7 @@ def test_readonly_pose_operator_route_preserves_source_and_never_arms(settings, 
 @pytest.mark.parametrize(
     ("fault", "status_code"),
     [
-        ("http404", 501), ("http501", 501), ("v0", 501), ("v2", 501),
+        ("http404", 501), ("http501", 501), ("v0", 501), ("v3", 501),
         ("missing_version", 503), ("bool_version", 503), ("foreign_version", 503),
     ],
 )
@@ -111,7 +112,7 @@ def test_readonly_pose_old_firmware_returns_501_without_breaking_status(
             if fault == "foreign_version":
                 packet.update(robot_id="foreign-robot", v=0)
             elif fault != "missing_version":
-                packet["v"] = {"v0": 0, "v2": 2, "bool_version": True}[fault]
+                packet["v"] = {"v0": 0, "v3": 3, "bool_version": True}[fault]
             return httpx.Response(200, json=packet)
         assert request.url.path == "/api/status"
         return httpx.Response(200, json={"robot_id": robot.id, "armed": False})
@@ -135,7 +136,8 @@ def test_readonly_pose_old_firmware_returns_501_without_breaking_status(
 def test_readonly_pose_replay_and_foreign_robot_fail_closed(settings, tokens):
     robot = settings.robots[0]
     packet = {
-        "robot_id": robot.id, "v": 1, "body_boot": 3, "origin": 2,
+        "robot_id": robot.id, "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "body_boot": 3, "origin": 2,
         "seq": 1, "sample_us": 100_000, "x_mm": 0, "y_mm": 0,
         "yaw_mrad": 0, "quality": "valid",
     }
@@ -167,7 +169,8 @@ def test_readonly_pose_unqualified_source_never_looks_map_anchored(settings, tok
         nonlocal seq
         seq += 1
         return httpx.Response(200, json={
-            "robot_id": robot.id, "v": 1, "body_boot": 9,
+            "robot_id": robot.id, "v": 2,
+            "heading_quality": "unavailable", "xy_quality": "unavailable", "body_boot": 9,
             "origin": 0, "seq": seq, "sample_us": seq * 100_000,
             "x_mm": 0, "y_mm": 0, "yaw_mrad": 0,
             "quality": "unavailable",
@@ -193,7 +196,8 @@ def test_pose_route_registration_is_unique_and_operator_only(settings, tokens):
         calls.append((request.method, request.url.path))
         assert request.headers["Authorization"] == "Bearer " + tokens[robot.token_env]
         return httpx.Response(200, json={
-            "robot_id": robot.id, "v": 1, "body_boot": 41,
+            "robot_id": robot.id, "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "body_boot": 41,
             "origin": 3, "seq": 1, "sample_us": 100_000,
             "x_mm": 25, "y_mm": -10, "yaw_mrad": 300,
             "quality": "valid", "head_boot": 99,

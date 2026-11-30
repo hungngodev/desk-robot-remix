@@ -49,7 +49,8 @@ def test_reanchor_replay_preserves_continuous_body_pose(trial):
 
 def test_typed_receipt_units_and_wrapped_yaw():
     packet = {
-        "robot_id": "robot-01", "v": 1, "body_boot": 9, "origin": 3,
+        "robot_id": "robot-01", "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "body_boot": 9, "origin": 3,
         "seq": 1, "sample_us": 100, "x_mm": 25, "y_mm": -30,
         "yaw_mrad": 3142, "quality": "valid", "head_boot": 12,
     }
@@ -111,7 +112,8 @@ def test_reanchor_with_turned_odometry(odom_yaw, map_yaw, expected_yaw, origin_x
     ("origin", 0), ("origin", -1), ("origin", True),
 ])
 def test_direct_receipt_rejects_invalid_frame_identity(field, bad):
-    receipt = PoseReceipt("robot-01", 9, 3, 1, 100, 25, -30, 0, "valid", 100.0, 12)
+    receipt = PoseReceipt("robot-01", 9, 3, 1, 100, 25, -30, 0, "valid", 100.0, 12,
+        v=2, heading_quality="valid", xy_quality="valid")
     with pytest.raises(FrameError, match="Valid identified odometry receipt required"):
         odom_base_transform(replace(receipt, **{field: bad}))
 
@@ -121,12 +123,14 @@ def test_direct_receipt_rejects_non_string_quality_without_comparison():
         def __ne__(self, other):
             raise AssertionError("invalid quality must not be compared")
 
-    receipt = PoseReceipt("robot-01", 9, 3, 1, 100, 25, -30, 0, "valid", 100.0, 12)
+    receipt = PoseReceipt("robot-01", 9, 3, 1, 100, 25, -30, 0, "valid", 100.0, 12,
+        v=2, heading_quality="valid", xy_quality="valid")
     with pytest.raises(FrameError, match="Valid identified odometry receipt required"):
         odom_base_transform(replace(receipt, quality=UnexpectedQuality()))
 
 
 @pytest.mark.parametrize("boot,origin,head", [(1, 1, 0), (0xffffffff,) * 3])
 def test_direct_receipt_accepts_frame_identity_limits(boot, origin, head):
-    receipt = PoseReceipt("robot-01", boot, origin, 1, 100, 25, -30, 0, "valid", 100.0, head)
+    receipt = PoseReceipt("robot-01", boot, origin, 1, 100, 25, -30, 0, "valid", 100.0, head,
+        v=2, heading_quality="valid", xy_quality="valid")
     assert odom_base_transform(receipt) == PlanarTransform("odom", "base_link", 25, -30, 0)

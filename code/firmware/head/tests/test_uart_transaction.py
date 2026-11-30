@@ -252,7 +252,24 @@ void check_json_telemetry() {
         const auto rejected = transact("pose", bad);
         assert(!rejected.ok && rejected.status == 503 && rejected.text != bad);
     }
-    const auto version = transact("pose", replace(pose, R"("v":1)", R"("v":2)"));
+    const auto pose_v2 = replace(
+        replace(pose, R"("v":1)", R"("v":2)"),
+        R"("quality":"valid")",
+        R"("quality":"valid","heading_quality":"valid","xy_quality":"valid")");
+    const auto current = transact("pose", pose_v2);
+    assert(current.ok && current.status == 200 && current.text == pose_v2);
+    const auto heading_only = replace(
+        replace(pose_v2, R"("quality":"valid")", R"("quality":"unavailable")"),
+        R"("xy_quality":"valid")", R"("xy_quality":"unavailable")");
+    assert(transact("pose", heading_only).ok);
+    for (const auto& bad : {
+            replace(pose_v2, R"(,"xy_quality":"valid")", ""),
+            replace(pose_v2, R"("xy_quality":"valid")", R"("xy_quality":"unknown")"),
+            replace(pose_v2, R"("xy_quality":"valid")", R"("xy_quality":"unavailable")")}) {
+        const auto rejected = transact("pose", bad);
+        assert(!rejected.ok && rejected.status == 503);
+    }
+    const auto version = transact("pose", replace(pose, R"("v":1)", R"("v":3)"));
     assert(!version.ok && version.status == 501);
 }
 

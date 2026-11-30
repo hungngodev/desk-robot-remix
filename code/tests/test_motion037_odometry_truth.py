@@ -7,7 +7,7 @@ from desk_robot.spatial_pose import PoseError, PoseFence
 def receipt(seq, *, origin=3, quality="valid", x_mm=25, y_mm=-30, **extra):
     return {
         "robot_id": "robot-01",
-        "v": 1,
+        "v": 2, "heading_quality": "valid", "xy_quality": "valid",
         "body_boot": 9,
         "head_boot": 12,
         "origin": origin,
@@ -61,7 +61,10 @@ def test_stalled_wheels_and_absent_wheels_are_distinct_pose_evidence():
     # Missing encoders produce the canonical unavailable, zero-origin body
     # diagnostic. Those zeros are not a measured return to the origin.
     for seq in range(4, 7):
-        packet = receipt(seq, origin=0, quality="unavailable", x_mm=0, y_mm=0)
+        packet = receipt(
+            seq, origin=0, quality="unavailable", heading_quality="unavailable",
+            xy_quality="unavailable", x_mm=0, y_mm=0,
+        )
         if seq == 4:
             with pytest.raises(PoseError, match="re-anchor required"):
                 fence.observe(packet, 100 + seq / 10)

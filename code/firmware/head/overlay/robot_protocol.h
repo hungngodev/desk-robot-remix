@@ -15,7 +15,7 @@ namespace desk_robot {
 // Capability detection is diagnostic only; unknown versions never supply pose.
 inline bool UnsupportedPoseWireVersion(double version) {
     return std::isfinite(version) && std::floor(version) == version &&
-           version >= 0 && version <= 4294967295.0 && version != 1;
+           version >= 0 && version <= 4294967295.0 && version != 1 && version != 2;
 }
 
 inline bool ContentLengthMatches(std::string_view field, std::size_t parsed) {

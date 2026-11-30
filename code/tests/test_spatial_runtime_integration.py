@@ -84,7 +84,7 @@ class SpatialHead:
             )
         return {
             "robot_id": self.robot_id,
-            "v": 1,
+            "v": 2, "heading_quality": "valid", "xy_quality": "valid",
             "quality": "valid",
             "body_boot": self.body_boot,
             "origin": self.origin,
@@ -1096,7 +1096,8 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     t0 = 1000.0
     before = fence.observe(
         {
-            "robot_id": "robot-01", "v": 1, "body_boot": 7, "origin": 11,
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "body_boot": 7, "origin": 11,
             "head_boot": 21, "seq": 1, "sample_us": 100_000,
             "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
         },
@@ -1105,7 +1106,8 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     )
     after = fence.observe(
         {
-            "robot_id": "robot-01", "v": 1, "body_boot": 7, "origin": 11,
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "body_boot": 7, "origin": 11,
             "head_boot": 21, "seq": 2, "sample_us": 380_000,
             "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
         },
@@ -1143,7 +1145,9 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     with pytest.raises(Exception, match="re-anchor required"):
         fence.observe(
             {
-                "robot_id": "robot-01", "v": 1, "body_boot": 7, "origin": 12,
+                "robot_id": "robot-01", "v": 2,
+                "heading_quality": "valid",
+                "xy_quality": "valid", "body_boot": 7, "origin": 12,
                 "head_boot": 21, "seq": 3, "sample_us": 820_000,
                 "x_mm": 10, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
             },
@@ -1152,7 +1156,8 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
         )
     b2 = fence.observe(
         {
-            "robot_id": "robot-01", "v": 1, "body_boot": 7, "origin": 12,
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "body_boot": 7, "origin": 12,
             "head_boot": 21, "seq": 4, "sample_us": 1_100_000,
             "x_mm": 10, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
         },
@@ -1161,7 +1166,8 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     )
     a2 = fence.observe(
         {
-            "robot_id": "robot-01", "v": 1, "body_boot": 7, "origin": 12,
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "body_boot": 7, "origin": 12,
             "head_boot": 21, "seq": 5, "sample_us": 1_380_000,
             "x_mm": 10, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
         },
@@ -1540,7 +1546,11 @@ async def test_navigation_rechecks_qualification_after_pose_io(settings, tmp_pat
         job = rt.coordinator.navigate("robot-01", start=(2, 2), goal=(3, 2))
         await asyncio.wait_for(rt.coordinator.tasks[job.id], timeout=5)
         assert job.state == "failed"
-        assert "Spatial navigation requires" in (job.error or "")
+        expected = (
+            "motion_enabled=false" if flag == "motion_enabled"
+            else "Spatial navigation requires"
+        )
+        assert expected in (job.error or "")
         assert not any(cmd.startswith("drive ") for cmd in head.commands)
         assert "halt" in head.commands
     finally:

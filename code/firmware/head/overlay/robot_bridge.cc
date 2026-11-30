@@ -227,7 +227,7 @@ bool PoseVersionUnsupported(cJSON* json) {
 bool PoseValid(cJSON* json) {
     // Guide 20 version 1: validate a complete, exact body-origin sample.
     // The body owns quality and sample_us; the head must not invent either.
-    if (!cJSON_IsObject(json) || cJSON_GetArraySize(json) != 9) return false;
+    if (!cJSON_IsObject(json)) return false;
     const auto get = [json](const char* key) {
         return cJSON_GetObjectItemCaseSensitive(json, key);
     };
@@ -242,7 +242,7 @@ bool PoseValid(cJSON* json) {
     const auto seq = get("seq");
     const auto sample_us = get("sample_us");
     const auto quality = get("quality");
-    if (!integer(version, 1, 1) ||
+    if (!integer(version, 1, 2) ||
         !integer(body_boot, 1, 4294967295.0) ||
         !integer(origin, 0, 4294967295.0) ||
         !integer(seq, 1, 4294967295.0) ||
@@ -255,6 +255,23 @@ bool PoseValid(cJSON* json) {
     const bool degraded = std::strcmp(quality->valuestring, "degraded") == 0;
     const bool unavailable = std::strcmp(quality->valuestring, "unavailable") == 0;
     if (!usable && !degraded && !unavailable) return false;
+    const bool v2 = version->valuedouble == 2;
+    if (cJSON_GetArraySize(json) != (v2 ? 11 : 9)) return false;
+    if (v2) {
+        const auto valid_quality = [](cJSON* value) {
+            return cJSON_IsString(value) && value->valuestring &&
+                (std::strcmp(value->valuestring, "valid") == 0 ||
+                 std::strcmp(value->valuestring, "degraded") == 0 ||
+                 std::strcmp(value->valuestring, "unavailable") == 0);
+        };
+        const auto heading = get("heading_quality"), xy = get("xy_quality");
+        if (!valid_quality(heading) || !valid_quality(xy)) return false;
+        if (usable && (std::strcmp(heading->valuestring, "valid") != 0 ||
+                       std::strcmp(xy->valuestring, "valid") != 0)) return false;
+        if (origin->valuedouble == 0 &&
+            (std::strcmp(heading->valuestring, "unavailable") != 0 ||
+             std::strcmp(xy->valuestring, "unavailable") != 0)) return false;
+    }
     // Body read stays source-timed even when localization is unavailable;
     // only a valid/degraded pose requires a nonzero continuity origin.
     if ((usable || degraded) && origin->valuedouble == 0) return false;

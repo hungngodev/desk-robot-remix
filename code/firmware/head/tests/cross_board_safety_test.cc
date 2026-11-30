@@ -45,10 +45,10 @@ void observe(BodyControl& body, LineReceiver& head, std::uint32_t now,
         if (std::string(verb) == "pose") {
             // Polling must produce a fresh unavailable pose, not an error,
             // stale receipt or navigation authority.
-            assert(reply == "{\"v\":1,\"body_boot\":42,\"origin\":0,\"seq\":" +
+            assert(reply == "{\"v\":2,\"body_boot\":42,\"origin\":0,\"seq\":" +
                    std::to_string(pose_seq) + ",\"sample_us\":" +
                    std::to_string(sample_us) + ",\"x_mm\":0,\"y_mm\":0,"
-                   "\"yaw_mrad\":0,\"quality\":\"unavailable\"}");
+                   "\"yaw_mrad\":0,\"quality\":\"unavailable\",\"heading_quality\":\"unavailable\",\"xy_quality\":\"unavailable\"}");
         }
     }
 }

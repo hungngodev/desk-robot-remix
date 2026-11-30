@@ -14,7 +14,8 @@ from desk_robot.spatial_pose import PoseFence
 @pytest.mark.parametrize("x_sign,y_sign", [(1, 1), (-1, 1), (-1, -1), (1, -1)])
 def test_signed_receipt_and_reanchor_round_trip(yaw_mrad, x_sign, y_sign):
     packet = {
-        "robot_id": "robot-01", "v": 1, "body_boot": 9, "origin": 3,
+        "robot_id": "robot-01", "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "body_boot": 9, "origin": 3,
         "seq": 1, "sample_us": 1_000_000, "x_mm": x_sign * 137,
         "y_mm": y_sign * 83, "yaw_mrad": yaw_mrad, "quality": "valid", "head_boot": 12,
     }

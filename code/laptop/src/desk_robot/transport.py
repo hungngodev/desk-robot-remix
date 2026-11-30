@@ -374,7 +374,7 @@ class HttpHead:
                 # legitimate capability negotiation.
                 if (data.get("robot_id") == self.config.id
                         and type(version) is int and 0 <= version <= 0xffffffff
-                        and version != 1):
+                        and version not in (1, 2)):
                     raise PoseUnsupported("Pose unsupported wire version")
                 return self.pose_fence.observe(
                     data, time.monotonic(), request_started_at=request_started_at,

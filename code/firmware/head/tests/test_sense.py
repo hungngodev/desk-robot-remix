@@ -462,8 +462,8 @@ int main() {
                 "eye_animator_.Seed(pet_seed);",
             ):
                 self.assertLess(startup.index(prerequisite), startup.index(task))
-        self.assertIn("bool fault = true;", source)
-        self.assertIn("uint64_t at_ms = 0;", source)
+        self.assertIn("bool has_fault = true,", source)
+        self.assertIn("uint64_t timestamp_ms = 0)", source)
 
     def test_latched_body_fault_remains_visible_during_continuous_listening(self):
         """Xiaozhi may overwrite OLED status without an idle transition."""
@@ -1554,7 +1554,7 @@ class SenseSelectionTests(unittest.TestCase):
             python = root / '.tools/sdk-bootstrap/bin/python'
             python.parent.mkdir(parents=True)
             python.write_text(
-                f'#!{sys.executable}\nimport json,os,sys\n'
+                f'#!{Path(sys.executable).resolve()}\nimport json,os,sys\n'
                 'if sys.argv[1:2]==["-c"]:\n exec(sys.argv[2])\nelse:\n'
                 ' open(os.environ["TRACE_PATH"],"w").write(json.dumps(sys.argv[1:]))\n'
             )
@@ -2610,7 +2610,7 @@ def test_authenticated_pose_bridge_is_read_only_bounded_and_versioned():
     assert 'strcmp(req->uri, "/api/pose") == 0' in bridge
     assert 'pose ? "pose" : optics ? "optics"' in bridge
     assert 'bool PoseValid(cJSON* json)' in bridge
-    assert 'cJSON_GetArraySize(json) != 9' in bridge
+    assert 'cJSON_GetArraySize(json) != (v2 ? 11 : 9)' in bridge
     for field in ('"v"', '"body_boot"', '"origin"', '"seq"', '"sample_us"',
                   '"x_mm"', '"y_mm"', '"yaw_mrad"', '"quality"'):
         assert field in bridge.split("bool PoseValid(cJSON* json)", 1)[1].split("bool IrValid(", 1)[0]

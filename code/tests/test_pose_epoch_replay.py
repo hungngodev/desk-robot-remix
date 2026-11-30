@@ -3,7 +3,8 @@ from desk_robot.spatial_pose import PoseError, PoseFence
 
 
 def packet(seq, *, body=9, origin=3, head=12):
-    return dict(robot_id="robot-01", v=1, body_boot=body, origin=origin,
+    return dict(robot_id="robot-01", v=2, heading_quality="valid" if origin else "unavailable",
+                xy_quality="valid" if origin else "unavailable", body_boot=body, origin=origin,
                 seq=seq, sample_us=seq * 100_000, x_mm=0, y_mm=0,
                 yaw_mrad=0, quality="valid" if origin else "unavailable",
                 head_boot=head)

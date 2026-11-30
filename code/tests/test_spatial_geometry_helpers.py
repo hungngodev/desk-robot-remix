@@ -37,7 +37,8 @@ def test_transform_round_trip(angle: float) -> None:
 
 @pytest.mark.parametrize("yaw_mrad", [-3142, 3142])
 def test_raw_receipt_yaw_preserved_until_frame_conversion(yaw_mrad: int) -> None:
-    receipt = PoseReceipt("robot-01", 9, 3, 1, 100, 25, -30, yaw_mrad, "valid", 1.0, 12)
+    receipt = PoseReceipt("robot-01", 9, 3, 1, 100, 25, -30, yaw_mrad, "valid", 1.0, 12,
+        v=2, heading_quality="valid", xy_quality="valid")
     assert receipt.yaw_rad == yaw_mrad / 1000.0
     transform = odom_base_transform(receipt)
     expected = yaw_mrad / 1000.0 - math.copysign(math.tau, yaw_mrad)

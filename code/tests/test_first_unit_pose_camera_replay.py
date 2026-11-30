@@ -31,7 +31,8 @@ async def test_fresh_camera_frame_never_rescues_invalid_body_origin(
 ):
     robot = settings.robots[0]
     packet = {
-        "robot_id": robot.id, "v": 1, "head_boot": 77,
+        "robot_id": robot.id, "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "head_boot": 77,
         "body_boot": 8, "origin": 3,
         "sample_us": 1_000_000, "x_mm": 0, "y_mm": 0,
         "yaw_mrad": 0, "quality": "valid",
@@ -154,7 +155,8 @@ async def test_stationary_camera_pose_bracket_recovers_with_new_receipts(
             now = at - 0.01
             response_at = at
             packet = {
-                "robot_id": robot.id, "v": 1, "head_boot": 77,
+                "robot_id": robot.id, "v": 2,
+                "heading_quality": "valid", "xy_quality": "valid", "head_boot": 77,
                 "body_boot": 8, "origin": 3, "seq": seq,
                 "sample_us": round(1_000_000 + (at - 100) * 1_000_000),
                 "x_mm": 25, "y_mm": -30, "yaw_mrad": 1000, "quality": "valid",
@@ -327,7 +329,8 @@ async def test_seeded_pose_and_camera_replay_permutations_stay_order_safe(
 
     robot = settings.robots[0]
     base_packet = {
-        "robot_id": robot.id, "v": 1, "head_boot": 77, "body_boot": 8,
+        "robot_id": robot.id, "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "head_boot": 77, "body_boot": 8,
         "origin": 3, "x_mm": 10, "y_mm": 20, "yaw_mrad": 100, "quality": "valid",
     }
     base_now = time.monotonic()

@@ -119,11 +119,11 @@ bool cJSON_IsNumber(const cJSON* p) { return p && p->type == 2; }
 int main() {
     cJSON version{2, "v", 0};
     cJSON object{1, nullptr, 0, &version};
-    for (double value : {0.0, 2.0, 4294967295.0}) {
+    for (double value : {0.0, 3.0, 4294967295.0}) {
         version.valuedouble = value;
         assert(PoseVersionUnsupported(&object));
     }
-    for (double value : {1.0, -1.0, 0.5, 4294967296.0,
+    for (double value : {1.0, 2.0, -1.0, 0.5, 4294967296.0,
                          std::numeric_limits<double>::infinity(),
                          std::numeric_limits<double>::quiet_NaN()}) {
         version.valuedouble = value;

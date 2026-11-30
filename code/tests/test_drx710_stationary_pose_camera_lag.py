@@ -19,7 +19,8 @@ from desk_robot.spatial_pose import PoseFence
 def test_stationary_bracket_rejects_unqualified_pair(fault, reason):
     fence = PoseFence("robot-01")
     packet = {
-        "robot_id": "robot-01", "v": 1, "head_boot": 77,
+        "robot_id": "robot-01", "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "head_boot": 77,
         "body_boot": 8, "origin": 3, "x_mm": 25, "y_mm": -30,
         "yaw_mrad": 1000, "quality": "valid",
     }

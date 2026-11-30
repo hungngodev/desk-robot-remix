@@ -7,7 +7,7 @@ from desk_robot.spatial_pose import PoseError, PoseFence
 def receipt(seq):
     return {
         "robot_id": "robot-01",
-        "v": 1,
+        "v": 2, "heading_quality": "valid", "xy_quality": "valid",
         "body_boot": 9,
         "head_boot": 12,
         "origin": 3,

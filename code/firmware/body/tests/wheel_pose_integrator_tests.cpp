@@ -69,13 +69,39 @@ static void refuse_unqualified_and_reanchor() {
   check(pose.start_origin(310));
   check(!pose.stationary_origin_ready_for_imu(305));
   check(pose.state().origin == 1 &&
-        pose.state().quality == WheelPoseIntegrator::Quality::Valid);
+        pose.state().quality == WheelPoseIntegrator::Quality::Valid &&
+        pose.state().heading_quality == WheelPoseIntegrator::Quality::Valid &&
+        pose.state().xy_quality == WheelPoseIntegrator::Quality::Unavailable);
   check(!pose.start_origin(311));
   check(pose.observe(observed(4, 400, 10, -10), 410));
-  check(pose.state().quality == WheelPoseIntegrator::Quality::Valid);
+  // Equal-wheel or unverified translation keeps XY unqualified and degrades overall pose,
+  // while preserving valid separate heading evidence.
+  check(pose.state().quality == WheelPoseIntegrator::Quality::Degraded &&
+        pose.state().heading_quality == WheelPoseIntegrator::Quality::Valid &&
+        pose.state().xy_quality == WheelPoseIntegrator::Quality::Unavailable);
   check(pose.state().x_mm == 1 && pose.state().y_mm == 0 &&
         pose.state().yaw_mrad == 0 && pose.state().sample_seq == 4);
   check(pose.state().xy_error_mm > 0);
+  {
+    // Traction-verified origin promotes XY and composite quality until unverified travel occurs.
+    WheelPoseIntegrator traction_pose;
+    check(traction_pose.configure(calibration()));
+    for (std::uint32_t i = 1; i <= 3; ++i)
+      check(traction_pose.observe(observed(i, i * 100), i * 100 + 10));
+    check(traction_pose.start_origin(310));
+    auto grounded = observed(4, 400, 10, -10);
+    grounded.ground_traction_verified = true;
+    check(traction_pose.observe(grounded, 410));
+    check(traction_pose.state().quality == WheelPoseIntegrator::Quality::Valid &&
+          traction_pose.state().heading_quality == WheelPoseIntegrator::Quality::Valid &&
+          traction_pose.state().xy_quality == WheelPoseIntegrator::Quality::Valid);
+    // Lifted spin: equal wheels advance with zero differential yaw and zero traction evidence.
+    auto lifted_spin = observed(5, 500, 10, -10, 0);
+    check(traction_pose.observe(lifted_spin, 510));
+    check(traction_pose.state().quality == WheelPoseIntegrator::Quality::Degraded &&
+          traction_pose.state().heading_quality == WheelPoseIntegrator::Quality::Valid &&
+          traction_pose.state().xy_quality == WheelPoseIntegrator::Quality::Unavailable);
+  }
   check(pose.observe(observed(5, 500, -10, 10), 510));
   check(pose.state().x_mm == 0 && pose.state().y_mm == 0);
   check(pose.observe(observed(6, 600, 0, -10, 10000), 610));
@@ -568,7 +594,10 @@ static void asymmetric_motion_requires_gyro_agreement() {
     check(pose.state().quality == Quality::Unavailable);
     sample.imu_yaw_urad = left_moves ? -60000 : 60000;
     check(turn.observe(sample, 410));
-    check(turn.state().quality == Quality::Valid && turn.state().origin == 1);
+    check(turn.state().heading_quality == Quality::Valid &&
+          turn.state().xy_quality == Quality::Unavailable &&
+          turn.state().quality == Quality::Degraded &&
+          turn.state().origin == 1);
     check(turn.state().yaw_mrad == sample.imu_yaw_urad / 1000);
   }
 }
@@ -595,8 +624,10 @@ static void signed_residual_boundaries_retire_pose() {
         const bool accepted = pose.observe(e, 510);
         check(accepted == (residual <= 50000));
         if (accepted) {
-          check(pose.state().quality == (residual > 25000
+          check(pose.state().heading_quality == (residual > 25000
                     ? Quality::Degraded : Quality::Valid));
+          check(pose.state().xy_quality == Quality::Unavailable);
+          check(pose.state().quality == Quality::Degraded);
           check(pose.state().origin == 1 && pose.state().sample_seq == 5);
         } else {
           check(pose.state().quality == Quality::Unavailable);

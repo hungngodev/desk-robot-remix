@@ -1219,13 +1219,33 @@ void BodyControl::execute(const char* line, std::size_t length,
     // A reply that cannot be framed must not consume a source sequence
     // or timestamp: the next complete read can still observe that sample.
     const std::uint32_t next_seq = pose_seq_ + 1U;
+    const auto& observed = wheel_pose_.state();
+    const auto quality_name = [](WheelPoseIntegrator::Quality value) {
+      switch (value) {
+        case WheelPoseIntegrator::Quality::Valid: return "valid";
+        case WheelPoseIntegrator::Quality::Degraded: return "degraded";
+        default: return "unavailable";
+      }
+    };
+    const bool have_heading = wheel_pose_configured_ && observed.origin != 0 &&
+        observed.heading_quality != WheelPoseIntegrator::Quality::Unavailable;
+    const bool have_xy = have_heading &&
+        observed.xy_quality != WheelPoseIntegrator::Quality::Unavailable;
     const bool complete = format_reply(reply, capacity,
-        "{\"v\":1,\"body_boot\":%lu,\"origin\":0,\"seq\":%lu,"
-        "\"sample_us\":%llu,\"x_mm\":0,\"y_mm\":0,"
-        "\"yaw_mrad\":0,\"quality\":\"unavailable\"}",
+        "{\"v\":2,\"body_boot\":%lu,\"origin\":%lu,\"seq\":%lu,"
+        "\"sample_us\":%llu,\"x_mm\":%ld,\"y_mm\":%ld,"
+        "\"yaw_mrad\":%ld,\"quality\":\"%s\","
+        "\"heading_quality\":\"%s\",\"xy_quality\":\"%s\"}",
         static_cast<unsigned long>(boot_epoch_),
+        static_cast<unsigned long>(have_heading ? observed.origin : 0),
         static_cast<unsigned long>(next_seq),
-        static_cast<unsigned long long>(sample_us));
+        static_cast<unsigned long long>(sample_us),
+        static_cast<long>(have_xy ? observed.x_mm : 0),
+        static_cast<long>(have_xy ? observed.y_mm : 0),
+        static_cast<long>(have_heading ? observed.yaw_mrad : 0),
+        have_xy ? quality_name(observed.quality) : "unavailable",
+        have_heading ? quality_name(observed.heading_quality) : "unavailable",
+        have_xy ? quality_name(observed.xy_quality) : "unavailable");
     if (!complete) {
       format_reply(reply, capacity, "ERR pose reply_capacity");
       return;

@@ -214,7 +214,7 @@ class SpatialRuntime:
         if state.grid is not None and state.grid.anchored and (
             str(receipt.origin) != state.origin_id
             or receipt.head_boot != state.camera_boot
-            or receipt.quality != "valid"
+            or not receipt.qualified_xy
         ):
             self.invalidate_robot(robot_id, reason="pose_anchor_identity_changed")
             raise PoseError("Pose origin, head boot or quality differs from anchored map")
@@ -239,7 +239,7 @@ class SpatialRuntime:
                 or state.map_to_odom is None
                 or type(receipt) is not PoseReceipt
                 or receipt.robot_id != robot_id
-                or receipt.quality != "valid"
+                or not receipt.qualified_xy
                 or (state.body_boot > 0 and receipt.body_boot != state.body_boot)
                 or str(receipt.origin) != state.origin_id
                 or receipt.head_boot != state.camera_boot):

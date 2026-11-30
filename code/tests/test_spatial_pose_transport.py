@@ -19,7 +19,8 @@ async def test_authenticated_pose_reader_tracks_identity_and_replay(settings, to
         calls += 1
         seq = min(calls, 2)
         return httpx.Response(200, json={
-            "robot_id": robot.id, "v": 1, "body_boot": 7, "origin": 1,
+            "robot_id": robot.id, "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "body_boot": 7, "origin": 1,
             "seq": seq, "sample_us": 1_000_000 + 100_000 * seq,
             "x_mm": 30, "y_mm": 0, "yaw_mrad": 1000, "quality": "valid",
         })
@@ -68,7 +69,8 @@ async def test_slow_pose_http_receipts_cannot_establish_freshness(settings, toke
         sequence += 1
         assert request.method == "GET" and request.url.path == "/api/pose"
         packet = {
-            "robot_id": robot.id, "v": 1, "head_boot": 12, "body_boot": 9,
+            "robot_id": robot.id, "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "head_boot": 12, "body_boot": 9,
             "origin": 3, "seq": sequence, "sample_us": round(now * 1_000_000),
             "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
         }
@@ -102,7 +104,8 @@ async def test_pose_http_age_excludes_wait_for_transport_lock(settings, tokens, 
         assert request.url.path == "/api/pose"
         now += 0.01
         return httpx.Response(200, json={
-            "robot_id": robot.id, "v": 1, "head_boot": 12, "body_boot": 9,
+            "robot_id": robot.id, "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "head_boot": 12, "body_boot": 9,
             "origin": 3, "seq": 1, "sample_us": 100_000,
             "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
         })
@@ -144,7 +147,8 @@ async def test_failed_pose_read_retires_continuity_and_rejects_replay(
             return httpx.Response(501)
         seq = min(count, 2)
         return httpx.Response(200, json={
-            "robot_id": robot.id, "v": 1, "body_boot": 4, "origin": 1,
+            "robot_id": robot.id, "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid", "body_boot": 4, "origin": 1,
             "seq": seq, "sample_us": seq * 100_000, "x_mm": 10, "y_mm": -20,
             "yaw_mrad": 10, "quality": "valid", "head_boot": 8,
         })

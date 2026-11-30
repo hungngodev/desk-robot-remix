@@ -34,12 +34,12 @@ void verify() {
         "ERR pose clock_or_sequence_unavailable");
   body.set_boot_epoch(42);
   const std::string expected =
-      "{\"v\":1,\"body_boot\":42,\"origin\":0,\"seq\":1,"
+      "{\"v\":2,\"body_boot\":42,\"origin\":0,\"seq\":1,"
       "\"sample_us\":100001,\"x_mm\":0,\"y_mm\":0,"
-      "\"yaw_mrad\":0,\"quality\":\"unavailable\"}";
+      "\"yaw_mrad\":0,\"quality\":\"unavailable\",\"heading_quality\":\"unavailable\",\"xy_quality\":\"unavailable\"}";
   const auto first = request(body, head, "pose\r\n", 10, 100001);
   check(first == expected);
-  check(first.size() < 180);
+  check(first.size() < desk_robot::kReplyCapacity);
   check(!body.state().armed && body.state().left == 0 && body.state().right == 0);
   check(request(body, head, "pose\r\n", 10, 100001) ==
         "ERR pose clock_or_sequence_unavailable");
@@ -466,15 +466,18 @@ void verify_qualified_pose_is_never_implicit_navigation() {
   angles.angle[2].sample_seq = 7;
   body.set_accessories(angles, 510);
   check(body.wheel_pose_state().x_mm == 1);
-  check(body.wheel_pose_state().quality == desk_robot::WheelPoseIntegrator::Quality::Valid);
+  check(body.wheel_pose_state().quality == desk_robot::WheelPoseIntegrator::Quality::Degraded);
+  check(body.wheel_pose_state().heading_quality == desk_robot::WheelPoseIntegrator::Quality::Valid);
+  check(body.wheel_pose_state().xy_quality == desk_robot::WheelPoseIntegrator::Quality::Unavailable);
   const auto pair_seq = body.wheel_pose_state().sample_seq;
   body.set_accessories(angles, 511); // cached angle and gyro cannot advance pose
   check(body.wheel_pose_state().sample_seq == pair_seq);
-  // UART has no calibrated sample-start clock and no hardware receipt:
-  // even host-calibrated synthetic math cannot create a valid body reply.
+  // The v2 diagnostic exposes heading separately. Synthetic integration
+  // cannot attest traction or supply navigation-authorized XY.
   const auto wire = request(body, receiver, "pose\r\n", 512, 512000);
   check(wire.find("\"quality\":\"unavailable\"") != std::string::npos);
-  check(wire.find("\"origin\":0") != std::string::npos);
+  check(wire.find("\"heading_quality\":\"valid\"") != std::string::npos);
+  check(wire.find("\"xy_quality\":\"unavailable\"") != std::string::npos);
   check(body.wheel_pair_receipt().valid);
   body.motor_watchdog_trip();
   check(body.wheel_pose_state().origin == 0 &&
@@ -618,7 +621,9 @@ void verify_commanded_motion_requires_measured_travel(bool lose_encoder) {
   check(body.wheel_pose_state().sample_seq == stationary_pair + 1);
   check(body.wheel_pose_state().x_mm == -1 && body.wheel_pose_state().y_mm == 0 &&
         body.wheel_pose_state().yaw_mrad == 0);
-  check(body.wheel_pose_state().quality == desk_robot::WheelPoseIntegrator::Quality::Valid);
+  check(body.wheel_pose_state().quality == desk_robot::WheelPoseIntegrator::Quality::Degraded);
+  check(body.wheel_pose_state().heading_quality == desk_robot::WheelPoseIntegrator::Quality::Valid);
+  check(body.wheel_pose_state().xy_quality == desk_robot::WheelPoseIntegrator::Quality::Unavailable);
 
   verify_active_telemetry(body, receiver);
 
@@ -635,9 +640,9 @@ void verify_commanded_motion_requires_measured_travel(bool lose_encoder) {
           !body.wheel_angle_capture(true).continuous());
     const auto wire = request(body, receiver, "pose\r\n", 478, 478000);
     check(wire ==
-          "{\"v\":1,\"body_boot\":602,\"origin\":0,\"seq\":2,"
+          "{\"v\":2,\"body_boot\":602,\"origin\":0,\"seq\":2,"
           "\"sample_us\":478000,\"x_mm\":0,\"y_mm\":0,"
-          "\"yaw_mrad\":0,\"quality\":\"unavailable\"}");
+          "\"yaw_mrad\":0,\"quality\":\"unavailable\",\"heading_quality\":\"unavailable\",\"xy_quality\":\"unavailable\"}");
     // Restoring validity on the same cached conversion cannot restore pose.
     angles.angle[1].valid = true;
     body.set_accessories(angles, 479);
@@ -867,7 +872,9 @@ void verify_slow_external_encoder_motion() {
   StationaryEncoderFixture fixture;
   for (int i = 0; i < 20; ++i) check(fixture.observe(1, -1));
   check(fixture.pose.state().x_mm == 2 &&
-        fixture.pose.state().quality == desk_robot::WheelPoseIntegrator::Quality::Valid);
+        fixture.pose.state().quality == desk_robot::WheelPoseIntegrator::Quality::Degraded &&
+        fixture.pose.state().heading_quality == desk_robot::WheelPoseIntegrator::Quality::Valid &&
+        fixture.pose.state().xy_quality == desk_robot::WheelPoseIntegrator::Quality::Unavailable);
 }
 }  // namespace
 

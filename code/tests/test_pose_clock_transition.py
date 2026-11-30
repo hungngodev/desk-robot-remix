@@ -3,7 +3,8 @@ from desk_robot.spatial_pose import PoseError, PoseFence
 
 
 def packet(seq, sample_us, **changes):
-    data = dict(robot_id="robot-01", v=1, body_boot=9, origin=3, head_boot=12,
+    data = dict(robot_id="robot-01", v=2, heading_quality="valid", xy_quality="valid",
+                body_boot=9, origin=3, head_boot=12,
                 seq=seq, sample_us=sample_us, x_mm=0, y_mm=0, yaw_mrad=0,
                 quality="valid")
     data.update(changes)

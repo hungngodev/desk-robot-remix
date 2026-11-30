@@ -8,7 +8,8 @@ from desk_robot.spatial_pose import PoseFence
 def fixture():
     fence = PoseFence("robot-01")
     packet = {
-        "robot_id": "robot-01", "v": 1, "body_boot": 9, "origin": 3,
+        "robot_id": "robot-01", "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "body_boot": 9, "origin": 3,
         "seq": 1, "sample_us": 1_000_000, "x_mm": 25, "y_mm": -30,
         "yaw_mrad": 1000, "quality": "valid", "head_boot": 12,
     }
@@ -96,7 +97,8 @@ def test_bracket_rejects_before_receipt_from_prior_continuity_after_recovery():
     fence = kwargs["fence"]
     fence.invalidate("http_unavailable")
     packet = {
-        "robot_id": "robot-01", "v": 1, "body_boot": 9, "origin": 3,
+        "robot_id": "robot-01", "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "body_boot": 9, "origin": 3,
         "x_mm": 25, "y_mm": -30, "yaw_mrad": 1000,
         "quality": "valid", "head_boot": 12,
     }

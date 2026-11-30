@@ -6,11 +6,17 @@ from desk_robot.spatial_pose import PoseError, PoseFence, decode_pose
 
 def pose(**changes):
     sample = {
-        "robot_id": "robot-01", "v": 1, "body_boot": 9, "origin": 3,
+        "robot_id": "robot-01", "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "body_boot": 9, "origin": 3,
         "seq": 1, "sample_us": 1_000_000, "x_mm": 25, "y_mm": -30,
         "yaw_mrad": 1571, "quality": "valid", "head_boot": 12,
     }
     sample.update(changes)
+    if sample["v"] == 1:
+        sample.pop("heading_quality", None)
+        sample.pop("xy_quality", None)
+    elif sample["quality"] != "valid":
+        sample["heading_quality"] = sample["xy_quality"] = sample["quality"]
     return sample
 
 
@@ -28,8 +34,37 @@ def test_typed_mm_and_positive_rotation_and_first_sample_cannot_plan():
     assert gate.blocked_reason == "unanchored"
 
 
+def test_legacy_pose_is_readable_without_authorizing_xy():
+    fence = PoseFence("robot-01")
+    first = fence.observe(pose(v=1), 100.0)
+    assert first.quality == "valid" and not first.qualified_xy
+    fence.observe(pose(v=1, seq=2, sample_us=1_100_000), 100.1)
+    assert fence.current(100.1) is None
+
+
+def test_heading_only_v2_diagnostics_do_not_qualify_translation():
+    packet = pose()
+    packet.update(quality="unavailable", xy_quality="unavailable")
+    fence = PoseFence("robot-01")
+    reading = fence.observe(packet, 100.0)
+    assert reading.heading_quality == "valid"
+    assert not reading.qualified_xy and fence.current(100.0) is None
+    packet["quality"] = "valid"
+    with pytest.raises(PoseError, match="heading and XY"):
+        decode_pose(packet, "robot-01", 100.1)
+
+
+def test_format_transition_restarts_continuity_with_fresh_samples():
+    fence = PoseFence("robot-01")
+    fence.observe(pose(v=1), 100.0)
+    fence.observe(pose(seq=2, sample_us=1_100_000), 100.1)
+    assert fence.current(100.1) is None
+    third = fence.observe(pose(seq=3, sample_us=1_200_000), 100.2)
+    assert fence.current(100.2) is third
+
+
 @pytest.mark.parametrize("updates", [
-    {"robot_id": "robot-02"}, {"robot_id": None}, {"v": 2},
+    {"robot_id": "robot-02"}, {"robot_id": None}, {"v": 3},
     {"v": True}, {"seq": 0}, {"seq": True}, {"sample_us": -1},
     {"sample_us": (1 << 53)}, {"body_boot": -1}, {"body_boot": 0},
     {"origin": -1}, {"origin": 0}, {"origin": 0, "quality": "degraded"},

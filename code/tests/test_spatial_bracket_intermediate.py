@@ -6,7 +6,8 @@ from desk_robot.spatial_pose import PoseFence
 @pytest.mark.parametrize('delta', [0, 1, -1])
 def test_intermediate_motion(delta):
     fence = PoseFence('robot-01')
-    packet = dict(robot_id='robot-01', v=1, body_boot=9, origin=3, seq=1,
+    packet = dict(robot_id='robot-01', v=2, heading_quality="valid", xy_quality="valid",
+                body_boot=9, origin=3, seq=1,
                   sample_us=1_000_000, x_mm=25, y_mm=-30, yaw_mrad=1000,
                   quality='valid', head_boot=12)
     fence.observe(packet, 100.0, request_started_at=99.99)
@@ -31,7 +32,8 @@ def test_intermediate_motion(delta):
 
 def test_after_source_lag_must_fit_measured_bracket_budget():
     fence = PoseFence('robot-01')
-    packet = dict(robot_id='robot-01', v=1, body_boot=9, origin=3, seq=1,
+    packet = dict(robot_id='robot-01', v=2, heading_quality="valid", xy_quality="valid",
+                body_boot=9, origin=3, seq=1,
                   sample_us=1_000_000, x_mm=25, y_mm=-30, yaw_mrad=1000,
                   quality='valid', head_boot=12)
     fence.observe(packet, 100.0, request_started_at=99.99)

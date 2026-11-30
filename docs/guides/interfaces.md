@@ -64,7 +64,7 @@ access; reject oversized bodies and commands. Never auto-arm from an MCP tool.
   Body ERR => HTTP400; UART failure/timeout => 503/504, never pretend success.
 - `GET /api/aux`: raw body sensor data with independent dock seat GPIOA, no net battery charging assertion.
 - `GET /api/ir`: WROOM two-channel read-only RMT NEC evidence; 34-symbol classic NEC, code checksum and fresh per-side sequences. A matched code never authorizes movement or charging.
-- `GET /api/pose`: authenticated, bounded read-only WROOM pose v1. Old body firmware returns HTTP 501, not guessed coordinates.
+- `GET /api/pose`: authenticated, bounded read-only WROOM pose v2, with v1 diagnostic compatibility. Old body firmware returns HTTP 501 when pose is unsupported.
 - `GET /api/camera.jpg`: standalone fresh JPEG using the existing camera implementation and
   image-to-JPEG helpers. Return failure if capture fails or the camera is busy.
 - `GET /api/camera.mjpg`: persistent authenticated multipart JPEG stream; the Mac
@@ -279,7 +279,24 @@ actual capture lag and camera/audio coexistence still require hardware tests.
 Only current frames reach proactive comparison and the pickup controller.
 
 
-### Read-only pose v1
+### Read-only pose v1 and v2
+
+The current body emits v2. It adds `heading_quality` and `xy_quality`, each
+`valid`, `degraded`, or `unavailable`, to the nine v1 fields described below.
+The head validates exactly eleven body fields for v2 and nine for v1 before
+adding transport identity. An aggregate `valid` v2 pose requires both heading
+and XY to be valid. Origin zero requires both component qualities unavailable.
+
+V1 remains readable diagnostics. The Mac requires explicit valid v2 XY,
+identity, continuity, freshness, and anchoring before using pose for translation.
+A heading-only v2 sample can be displayed while map and route consumers remain
+blocked. A version transition resets continuity and requires fresh qualifying
+receipts. Update Sense and Mac readers before a v2 body image.
+
+The body integration has no qualified independent traction producer. Current
+real replies therefore cannot establish valid XY. Wheel/gyro agreement and
+commanded motor movement do not measure slip. Synthetic v2 fixtures exercise
+the positive path without claiming a physical observation.
 
 This is the source-implemented guide 20 to guide 30 UART interface, with
 real wheel/IMU displacement and mounted geometry still uncalibrated. A caller must not
@@ -322,7 +339,7 @@ promote a degraded/unavailable or uncalibrated pose to safe navigation.
 
 For a legacy WROOM reply `ERR input unknown_command`, the head sends
 HTTP 501 and `{"ok":false,"reply":"pose unsupported by body firmware","robot_id":"robot-01"}`.
-An explicit, unique numeric wire version outside v1 (within uint32) also
+An explicit, unique numeric wire version outside v1 and v2 (within uint32) also
 returns HTTP 501; no fields from that unknown version are interpreted.
 Missing or ambiguous versions, malformed pose JSON, or other body-side pose
 errors return HTTP 503; an uncertain

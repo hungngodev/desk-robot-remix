@@ -36,9 +36,14 @@ class WheelPoseIntegrator {
     std::uint32_t imu_segment = 0, imu_at_ms = 0;
     std::int64_t imu_yaw_urad = 0, imu_step_urad = 0;
     std::uint32_t imu_error_urad = 0;
+    // Wheel-gyro agreement cannot detect equal-wheel slip or lifted spin.
+    // XY translation stays unqualified unless an independent check attests traction.
+    bool ground_traction_verified = false;
   };
   struct State {
     Quality quality = Quality::Unavailable;
+    Quality heading_quality = Quality::Unavailable;
+    Quality xy_quality = Quality::Unavailable;
     std::uint32_t origin = 0, sample_seq = 0, sample_ms = 0;
     std::int32_t x_mm = 0, y_mm = 0, yaw_mrad = 0;
     std::uint32_t xy_error_mm = 0, yaw_error_mrad = 0;
@@ -224,11 +229,31 @@ class WheelPoseIntegrator {
       state_.xy_error_mm =
           static_cast<std::uint32_t>((xy_error_nm_ + 999999ULL) / 1000000ULL);
       state_.yaw_error_mrad = (heading_error_urad + 999U) / 1000U;
-      const bool degraded =
-          xy_error_nm_ > max_xy_error_nm / 2ULL ||
+      const bool heading_degraded =
           heading_error_urad > limits_.max_yaw_error_urad / 2U ||
           residual > limits_.max_wheel_gyro_residual_urad / 2U;
-      state_.quality = degraded ? Quality::Degraded : Quality::Valid;
+      const bool xy_degraded =
+          xy_error_nm_ > max_xy_error_nm / 2ULL || heading_degraded;
+      if (traveled_nm != 0) {
+        if (e.ground_traction_verified) {
+          xy_traction_verified_ = true;
+        } else {
+          unverified_translation_ = true;
+        }
+      }
+      state_.heading_quality =
+          heading_degraded ? Quality::Degraded : Quality::Valid;
+      if (unverified_translation_) {
+        state_.xy_quality = Quality::Unavailable;
+        state_.quality = Quality::Degraded;
+      } else if (xy_traction_verified_) {
+        state_.xy_quality = xy_degraded ? Quality::Degraded : Quality::Valid;
+        state_.quality =
+            (heading_degraded || xy_degraded) ? Quality::Degraded : Quality::Valid;
+      } else {
+        state_.xy_quality = Quality::Unavailable;
+        state_.quality = state_.heading_quality;
+      }
       state_.sample_seq = w.pair_seq;
       state_.sample_ms = earlier;
     }
@@ -270,10 +295,15 @@ class WheelPoseIntegrator {
     if (heading_error_urad > limits_.max_yaw_error_urad) return false;
     state_ = State{};
     state_.origin = next_origin_++;
+    xy_traction_verified_ = false;
+    unverified_translation_ = false;
     // The initial origin must obey the same heading uncertainty threshold
     // as every subsequent pose update, even before any wheel movement.
-    state_.quality = heading_error_urad > limits_.max_yaw_error_urad / 2U
-                         ? Quality::Degraded : Quality::Valid;
+    state_.heading_quality =
+        heading_error_urad > limits_.max_yaw_error_urad / 2U
+            ? Quality::Degraded : Quality::Valid;
+    state_.xy_quality = Quality::Unavailable;
+    state_.quality = state_.heading_quality;
     state_.sample_seq = last_pair_seq_;
     state_.sample_ms = last_sample_ms_;
     state_.yaw_error_mrad =
@@ -292,6 +322,8 @@ class WheelPoseIntegrator {
   void invalidate() {
     state_ = State{};
     have_source_ = false;
+    xy_traction_verified_ = false;
+    unverified_translation_ = false;
     stationary_streak_ = 0;
     x_nm_ = y_nm_ = heading_urad_ = 0;
     xy_error_nm_ = 0;
@@ -328,6 +360,7 @@ class WheelPoseIntegrator {
   Calibration limits_{};
   State state_{};
   bool configured_ = false, have_source_ = false, imu_seen_ = false;
+  bool xy_traction_verified_ = false, unverified_translation_ = false;
   std::uint8_t stationary_streak_ = 0;
   std::uint32_t next_origin_ = 1, last_pair_seq_ = 0;
   std::uint32_t last_sample_ms_ = 0, last_imu_ms_ = 0;

@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 
 def _packet(seq, **changes):
     return {
-        "robot_id": "robot-01", "v": 1, "body_boot": 9, "origin": 3,
+        "robot_id": "robot-01", "v": 2,
+        "heading_quality": "valid", "xy_quality": "valid", "body_boot": 9, "origin": 3,
         "seq": seq, "sample_us": seq * 100_000, "x_mm": 25,
         "y_mm": -10, "yaw_mrad": 300, "quality": "valid", "head_boot": 12,
         **changes,
@@ -69,7 +70,10 @@ def test_stale_pose_diagnostic_does_not_renew_continuity(monkeypatch):
 
 def test_unavailable_legacy_pose_keeps_unknown_metadata(monkeypatch):
     fence = PoseFence("robot-01")
-    receipt = fence.observe(_packet(1, origin=0, quality="unavailable", head_boot=None), 100)
+    receipt = fence.observe(_packet(
+        1, origin=0, quality="unavailable", head_boot=None,
+        heading_quality="unavailable", xy_quality="unavailable",
+    ), 100)
     data = _read(monkeypatch, fence, receipt, 100.05)
     assert data["available"] is True  # A diagnostic reply, not usable odometry.
     assert data["pose"]["quality"] == "unavailable"

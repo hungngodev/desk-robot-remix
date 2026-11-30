@@ -1291,7 +1291,7 @@ def test_pickup_calibration_load_refuses_ambiguous_json_fields(
 @pytest.mark.parametrize(
     ("fault", "unsupported"),
     [
-        ("http404", True), ("http501", True), ("v0", True), ("v2", True),
+        ("http404", True), ("http501", True), ("v0", True), ("v3", True),
         ("missing_version", False), ("bool_version", False), ("string_version", False),
         ("float_version", False), ("negative_version", False), ("huge_version", False),
         ("missing_seq", False), ("foreign", False), ("duplicate", False),
@@ -1330,7 +1330,8 @@ async def test_pose_version_skew_isolated_from_legacy_head_operations(
         pose_reads += 1
         last_sample_us = max(last_sample_us + 1, int(time.monotonic() * 1_000_000))
         packet = {
-            "robot_id": robot.id, "v": 1, "body_boot": 4, "origin": 1,
+            "robot_id": robot.id, "v": 2, "heading_quality": "valid", "xy_quality": "valid",
+            "body_boot": 4, "origin": 1,
             "seq": pose_reads, "sample_us": last_sample_us,
             "x_mm": 10, "y_mm": -20, "yaw_mrad": 10, "quality": "valid", "head_boot": 8,
         }
@@ -1347,7 +1348,7 @@ async def test_pose_version_skew_isolated_from_legacy_head_operations(
                 return httpx.Response(200, content=b'{"v":0,"v":1}')
             else:
                 packet["v"] = {
-                    "v0": 0, "v2": 2, "bool_version": True, "string_version": "1",
+                    "v0": 0, "v3": 3, "bool_version": True, "string_version": "1",
                     "float_version": 1.0, "negative_version": -1, "huge_version": 2**32,
                 }[fault]
         elif pose_reads == 4:
