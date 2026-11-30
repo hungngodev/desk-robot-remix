@@ -152,4 +152,5 @@ int main(int argc, char**) {
             "valid": True, "sample_ms": now, "presence": True, "stationary": False,
             "moving": True, "stationary_cm": 0, "moving_cm": 50 + i,
         }
-        assert readings["soil"] == readings["amg8833"] == {"valid": False}
+        assert readings["soil"] == {"valid": False, "moisture_valid": False}
+        assert readings["amg8833"] == {"valid": False}

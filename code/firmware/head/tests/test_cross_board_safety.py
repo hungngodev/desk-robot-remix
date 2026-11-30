@@ -48,7 +48,7 @@ def test_telemetry_and_reconnect_never_issue_control() -> None:
     assert status.count("Transact(") == 1
     assert 'Transact("status", false)' in status
     reads = bridge.split("void Bridge::BodyReadTask", 1)[1].split(
-        "void Bridge::CameraTask", 1
+        "void Bridge::StopTask", 1
     )[0]
     assert reads.count("Transact(") == 1
     assert 'pose ? "pose" : optics ? "optics" : ir ? "ir" : aux ? "aux" : "status", false' in reads

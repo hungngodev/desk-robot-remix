@@ -1412,14 +1412,16 @@ class SenseSelectionTests(unittest.TestCase):
         assert bridge.count("camera_->SnapshotJpeg()") == 2
         # Both HTTP routes must reject invalid JPEG framing before publication.
         assert "else if (!CompleteJpeg(jpeg->data(), jpeg->size()))" in bridge
-        assert "if (!jpeg || !CompleteJpeg(jpeg->data(), jpeg->size()))" in bridge
+        assert "if (!jpeg || !CompleteJpeg(jpeg->data(), jpeg->size())" in bridge
         assert "camera_busy_.exchange(true)" in bridge
         assert "camera_busy_.store(false)" in bridge
         assert "vTaskDelay(pdMS_TO_TICKS(250))" in bridge
         assert "httpd_resp_send_chunk(req" in bridge
         assert "X-Desk-Camera-Sequence: %u" in bridge
         assert "X-Desk-Camera-Complete-Us: %lld" in bridge
-        assert 'config.max_uri_handlers = 15;' in bridge
+        assert int(re.search(r'config.max_uri_handlers = (\d+);', bridge).group(1)) >= len(
+            re.findall(r'\{"/api/[^\"]+", HTTP_(?:GET|POST)\}', bridge)
+        )
         assert '{"/api/pose", HTTP_GET}' in bridge
         assert '"/api/camera.identity", HTTP_GET' in bridge
 
@@ -1648,7 +1650,9 @@ def test_authenticated_mac_person_face_cue_is_cosmetic_only():
     header = (HEAD / "overlay/robot_bridge.h").read_text()
     board = (HEAD / "sense/desk_robot_sense.cc").read_text()
     assert '{"/api/face", HTTP_POST}' in bridge
-    assert 'config.max_uri_handlers = 15;' in bridge
+    assert int(re.search(r'config.max_uri_handlers = (\d+);', bridge).group(1)) >= len(
+        re.findall(r'\{"/api/[^\"]+", HTTP_(?:GET|POST)\}', bridge)
+    )
     assert '{"/api/pose", HTTP_GET}' in bridge
     assert '{"/api/audio.reference", HTTP_GET}' in bridge
     assert '{"/api/audio.capture.abort", HTTP_POST}' in bridge

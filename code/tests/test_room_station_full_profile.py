@@ -898,7 +898,7 @@ void run_boundaries(uint32_t start) {
     assert(!scd_started && !scd_valid && last_scd_ms == sample);
     check_report(clock_ms, false);
   }
-  for (uint16_t ppm : {1U, 50000U}) {
+  for (uint16_t ppm : {1U, 40000U}) {
     reset();
     scd.ppm = ppm;
     scd_step(clock_ms);
