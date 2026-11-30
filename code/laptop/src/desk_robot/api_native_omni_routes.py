@@ -530,7 +530,9 @@ def register_native_omni_routes(
             evidence.received_at, getattr(evidence, "motion_fraction", 0.0), time.monotonic(),
         )
         if metadata is None:
-            raise OperationError("Stale or invalid video frame cannot be streamed to an audio model")
+            raise OperationError(
+                "Stale or invalid video frame cannot be streamed to an audio model"
+            )
         age_ms, receipt_us, motion_ppm = metadata
         return Response(
             content=evidence.jpeg,

@@ -10176,7 +10176,7 @@ async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
         assert len(speaker.spoken) == 1
 
         # 2. Expiry past max_observation_age before floor frees drops candidate cleanly.
-        pet._group_last_spoken = -1000.0
+        pet._group_last_spoken = -math.inf
         pet._admitted_event_kinds.clear()
         conversation.active = asyncio.create_task(asyncio.sleep(0.5))
         stale_t = time.monotonic() - 0.30
@@ -10188,12 +10188,14 @@ async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
         await asyncio.gather(conversation.active, return_exceptions=True)
         conversation.active = None
 
-        # 3. Quiet toggle cancels deferred candidate with zero audio.
+        # 3. Quiet cancellation starts a separate admission window after case 1.
+        pet._group_last_spoken = -math.inf
+        pet._admitted_event_kinds.clear()
         conversation.active = asyncio.create_task(asyncio.sleep(0.5))
         await pet._remember_touch(
             "robot-01", 1, "touch_tap", "Quiet vetoed tap", received_at=time.monotonic(),
         )
-        assert state.deferred_speech_candidate is not None
+        assert state.deferred_speech_candidate is not None, state.last_initiative_gate_reason
         await pet.set_quiet("robot-01", True)
         assert state.deferred_speech_candidate is None
         conversation.active.cancel()
