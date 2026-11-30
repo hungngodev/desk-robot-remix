@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from collections.abc import Callable
 from typing import Protocol
 
 import httpx
@@ -186,10 +187,16 @@ class HttpHead:
     def __init__(
         self, config: RobotConfig, client: httpx.AsyncClient,
         *, strict_capture: bool = False, require_body_protocol: bool = False,
+        camera_grant: Callable[[], tuple[int, bool]] | None = None,
     ):
         self.config = config
         self.pose_fence = PoseFence(config.id)
         self.client = client
+        self._camera_grant = camera_grant
+        self._camera_permission_lock = asyncio.Lock()
+        self._camera_device_grant: tuple[int, int, int] | None = None
+        self._camera_renew_at = 0.0
+        self._camera_permission_maybe_active = False
         self.lock = asyncio.Lock()
         self.command_lock = asyncio.Lock()
         self._command_generation = 0
@@ -214,13 +221,115 @@ class HttpHead:
         """Visual mode is continuous, never silently demoted to JPEG polling."""
         self._stream_required = True
 
-    async def _request(self, method: str, path: str, **kwargs) -> httpx.Response:
+    def _camera_grant_state(self) -> tuple[int, bool] | None:
+        if self._camera_grant is None:
+            return None  # Diagnostic clients cannot automatically enable capture.
+        grant = self._camera_grant()
+        if (type(grant) is not tuple or len(grant) != 2 or type(grant[0]) is not int
+                or grant[0] < 0 or type(grant[1]) is not bool):
+            raise HeadError("Invalid local camera permission state")
+        return grant
+
+    def _camera_permission_receipt(self, response: httpx.Response) -> tuple[int, int, bool]:
+        try:
+            data = response.json()
+            if (type(data) is not dict or set(data) != {
+                    "robot_id", "head_boot", "generation", "enabled", "lease_limit_ms"}
+                    or data["robot_id"] != self.config.id
+                    or any(type(data[key]) is not int or not 0 <= data[key] <= 0xFFFFFFFF
+                           for key in ("head_boot", "generation"))
+                    or type(data["enabled"]) is not bool
+                    or type(data["lease_limit_ms"]) is not int or data["lease_limit_ms"] != 3000
+                    or data["head_boot"] in self._retired_camera_boots):
+                raise ValueError
+            return data["head_boot"], data["generation"], data["enabled"]
+        except (ValueError, KeyError, TypeError) as error:
+            raise HeadError("Invalid device camera permission receipt") from error
+
+    async def _ensure_camera_permission(self, *, fresh=False, expected_epoch=None) -> None:
+        grant = self._camera_grant_state()
+        if grant is None:
+            return
+        if not grant[1] or expected_epoch is not None and grant != expected_epoch:
+            raise HeadError("Camera permission revoked or superseded")
+        async with self._camera_permission_lock:
+            if self._camera_grant_state() != grant:
+                raise HeadError("Camera permission changed while waiting for device owner")
+            current = self._camera_device_grant
+            if (not fresh and current is not None and current[0] == grant[0]
+                    and time.monotonic() < self._camera_renew_at):
+                return
+            if fresh or current is None or current[0] != grant[0]:
+                boot, generation, _enabled = self._camera_permission_receipt(
+                    await self._request("GET", "/api/camera.permission"))
+                action = "grant"
+            else:
+                _local_epoch, boot, generation = current
+                action = "renew"
+            if self._camera_grant_state() != grant:
+                raise HeadError("Camera permission changed before device request")
+            # A lost acknowledgement can still have enabled device capture.
+            self._camera_permission_maybe_active = True
+            requested_at = time.monotonic()
+            response = await self._request("POST", "/api/camera.permission", extra_headers={
+                "X-Desk-Camera-Boot": str(boot),
+                "X-Desk-Camera-Generation": str(generation),
+                "X-Desk-Camera-Action": action,
+            })
+            observed_boot, observed_generation, enabled = self._camera_permission_receipt(response)
+            if (not enabled or observed_boot != boot
+                    or observed_generation != generation + (action == "grant")
+                    or time.monotonic() - requested_at >= 2.5
+                    or self._camera_grant_state() != grant):
+                raise HeadError("Camera permission acknowledgement retired or inconsistent")
+            self._camera_device_grant = (grant[0], boot, observed_generation)
+            self._camera_renew_at = requested_at + .75
+
+    def retire_camera_permission(self) -> None:
+        """Fence buffered/in-flight images synchronously, before a revoke RPC."""
+        self._camera_device_grant = None
+        self._camera_renew_at = 0
+        self._stream_generation += 1
+        self._stream_connected = False
+        self._stream_latest = None
+
+    @property
+    def camera_permission_needs_revoke(self) -> bool:
+        return self._camera_permission_maybe_active
+
+    async def revoke_camera_permission(self, *, force=False) -> None:
+        async with self._stream_condition:
+            self._stream_condition.notify_all()
+        grant = self._camera_grant_state()
+        if grant is None or not force and grant[1]:
+            return  # An old revoke must not disable a newer explicit grant.
+        self.retire_camera_permission()
+        async with self._camera_permission_lock:
+            boot, generation, enabled = self._camera_permission_receipt(
+                await self._request("GET", "/api/camera.permission"))
+            self._camera_permission_maybe_active |= enabled
+            if self._camera_grant_state() != grant:
+                return
+            response = await self._request("POST", "/api/camera.permission", extra_headers={
+                "X-Desk-Camera-Boot": str(boot),
+                "X-Desk-Camera-Generation": str(generation),
+                "X-Desk-Camera-Action": "revoke",
+            })
+            seen_boot, seen_generation, enabled = self._camera_permission_receipt(response)
+            if enabled or seen_boot != boot or seen_generation != generation + 1:
+                raise HeadError("Device camera revoke unconfirmed; lease expiry still applies")
+            self._camera_permission_maybe_active = False
+
+    async def _request(
+        self, method: str, path: str, *, extra_headers: dict[str, str] | None = None, **kwargs,
+    ) -> httpx.Response:
         try:
             async with asyncio.timeout(_REQUEST_DEADLINE_SECONDS) as deadline:
                 response = await self.client.request(
                     method,
                     self.config.head_url.rstrip("/") + path,
-                    headers={"Authorization": f"Bearer {secret(self.config.token_env)}"},
+                    headers={**(extra_headers or {}),
+                             "Authorization": f"Bearer {secret(self.config.token_env)}"},
                     timeout=httpx.Timeout(3, connect=1),
                     # Never inherit shared-client redirect behavior for a
                     # device bearer or a physical command recipient.
@@ -573,6 +682,8 @@ class HttpHead:
         reuse distinct fresh stream frames rather than opening another
         physical camera capture.
         """
+        camera_epoch = self._camera_grant_state()
+        await self._ensure_camera_permission(fresh=True, expected_epoch=camera_epoch)
         self.require_stream()
         url = self.config.head_url.rstrip("/") + "/api/camera.mjpg"
         headers = {"Authorization": f"Bearer {secret(self.config.token_env)}"}
@@ -615,6 +726,9 @@ class HttpHead:
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + _MJPEG_FRAME_TIMEOUT_SECONDS
                 while True:
+                    if generation != self._stream_generation:
+                        raise HeadError("Superseded camera permission stream")
+                    await self._ensure_camera_permission(expected_epoch=camera_epoch)
                     # HTTPX read timeouts restart for each received chunk.
                     # Partial headers or JPEG bytes must not renew this lease.
                     try:
@@ -629,6 +743,8 @@ class HttpHead:
                     # Record receipt at the network boundary, not later as a
                     # slow consumer iterates several older frames in a batch.
                     received = time.monotonic()
+                    if self._camera_grant_state() != camera_epoch:
+                        raise HeadError("Camera permission changed during stream read")
                     # Validate every source identity, but only surface the
                     # newest image in a coalesced network read. This prevents
                     # slow vision consumers from working through stale scenes.
@@ -760,13 +876,15 @@ class HttpHead:
             if self._stream_required or require_live_stream:
                 raise HeadError("Continuous XIAO camera stream is not connected")
             generation = self._stream_generation
+            camera_epoch = self._camera_grant_state()
+            await self._ensure_camera_permission(fresh=True, expected_epoch=camera_epoch)
             response = await self._request("GET", "/api/camera.jpg")
             received = time.monotonic()
             identity = None
             # The still request may have started before streaming was
             # enabled. Never relabel a new stream's cached JPEG with its
             # standalone completion metadata, even after a failed reconnect.
-            if (generation != self._stream_generation
+            if (self._camera_grant_state() != camera_epoch or generation != self._stream_generation
                     or self._stream_connected or self._stream_required):
                 raise HeadError("Standalone camera capture superseded by live stream")
             # Both the Sense snapshot producer and MJPEG parser cap JPEG

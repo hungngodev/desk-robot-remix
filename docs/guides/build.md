@@ -367,6 +367,12 @@ bash scripts/build_head.sh --board sense --private
 Add `--continuous-audio` only with explicit operator consent; camera streaming
 requires separate Mac operator consent. Keep private settings, firmware and
 serial logs private. Do not reuse a generic image or another robot's token.
+The Sense camera starts with acquisition disabled. The Mac's
+`voice_vision_tools_enabled` setting grants and renews the bounded device
+lease; switching it off retires buffered and in-flight images and requests
+revocation. BOOT controls the microphone independently. See the
+[camera permission protocol](interfaces.md#head-http-api-port-8081) for expiry,
+mixed-firmware behavior and the exact acquisition boundary.
 
 After a successful private Sense build, identify the actual Sense USB device.
 Keep the WROOM UART and all actuator and charging power disconnected. From

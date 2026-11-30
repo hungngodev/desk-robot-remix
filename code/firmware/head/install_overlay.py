@@ -301,7 +301,7 @@ endmenu
     text = replace_once(
         text,
         "#include <expected>",
-        '#include <expected>\n#include "sdkconfig.h"\n#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_CORE_S3\n#include <mutex>\n#include <vector>\n#endif',
+        '#include <expected>\n#include "sdkconfig.h"\n#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_CORE_S3\n#include <mutex>\n#include <vector>\n#endif\n#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3\n#include "desk_robot_camera_permission.hpp"\n#endif',
     )
     text = replace_once(
         text,
@@ -310,11 +310,17 @@ endmenu
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_CORE_S3
     // Capture+Explain must hold the same lock as HTTP snapshots across both calls.
     std::recursive_mutex& AccessMutex() { return access_mutex_; }
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    desk_robot::CameraPermission& CapturePermission() { return capture_permission_; }
+#endif
     virtual std::expected<std::vector<uint8_t>, std::string> SnapshotJpeg() {
         return std::unexpected("Snapshot not supported by this camera");
     }
 private:
     std::recursive_mutex access_mutex_;
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    desk_robot::CameraPermission capture_permission_;
+#endif
 public:
 #endif""",
     )
@@ -616,6 +622,9 @@ def _patch_modular_camera(target: Path, files: dict[str, bytes]) -> None:
     files["main/boards/common/esp32_camera.h"] = header.encode()
     bounds_header = "main/boards/common/desk_robot_camera_frame_bounds.hpp"
     files[bounds_header] = (HERE / "overlay/camera_frame_bounds.hpp").read_bytes()
+    files["main/boards/common/desk_robot_camera_permission.hpp"] = (
+        HERE / "overlay/camera_permission.hpp"
+    ).read_bytes()
     source = replace_once(
         source,
         '#include "esp32_camera.h"',
@@ -640,8 +649,59 @@ def _patch_modular_camera(target: Path, files: dict[str, bytes]) -> None:
         source, "jpeg_src_len = encode_buf_size_;", "jpeg_src_len = current_fb_->len;"
     )
     source = _lock_modular_camera(source, guard)
+    source = _gate_sense_camera(header, source, files)
     source += "\n" + guard + "\n" + (HERE / "modular_snapshot.inc").read_text() + "\n#endif\n"
     files[path] = source.encode()
+
+
+def _gate_sense_camera(header: str, source: str, files: dict[str, bytes]) -> str:
+    """Gate the real pinned capture/Explain owner, not only HTTP admission."""
+    gate = "#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3\n"
+    header = replace_once(
+        header, "    virtual bool Capture() override;",
+        "    virtual bool Capture() override;\n" + gate +
+        "private:\n    std::uint32_t camera_frame_grant_ = 0;\npublic:\n#endif",
+    )
+    files["main/boards/common/esp32_camera.h"] = header.encode()
+    capture_start = source.index("bool Esp32Camera::Capture() {")
+    capture_end = source.index("\nbool Esp32Camera::SetHMirror", capture_start)
+    capture = source[capture_start:capture_end]
+    # The selected Sense config has two driver buffers. Discard both old
+    # queued frames before returning a frame acquired under the new grant.
+    capture = replace_once(
+        capture, "for (int i = 0; i < 2; i++) {",
+        "for (int i = 0; i <\n" + gate + "        3\n#else\n        2\n#endif\n        ; i++) {",
+    )
+    capture = replace_once(
+        capture, "    if (encoder_thread_.joinable()) {",
+        gate + "    const auto camera_grant = CapturePermission().Read(esp_timer_get_time());\n"
+        "    if (!camera_grant.enabled) return false;\n#endif\n"
+        "    if (encoder_thread_.joinable()) {",
+    )
+    capture = replace_once(
+        capture, "    return true;",
+        gate +
+        "    if (!CapturePermission().Allowed(camera_grant.generation, esp_timer_get_time())) {\n"
+        "        esp_camera_fb_return(current_fb_);\n        current_fb_ = nullptr;\n"
+        "        return false;\n    }\n"
+        "    camera_frame_grant_ = camera_grant.generation;\n#endif\n    return true;",
+    )
+    source = source[:capture_start] + capture + source[capture_end:]
+    anchor = "std::expected<std::string, std::string> Esp32Camera::Explain(const std::string& question) {"
+    locked_anchor = (anchor + "\n#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_MODULAR_S3\n"
+                     "    std::lock_guard<std::recursive_mutex> camera_lock(AccessMutex());\n#endif")
+    source = replace_once(
+        source, locked_anchor, locked_anchor + "\n" + gate +
+        "    if (!CapturePermission().Allowed(camera_frame_grant_, esp_timer_get_time()))\n"
+        "        return std::unexpected(\"Camera permission unavailable\");\n#endif",
+    )
+    return replace_once(
+        source, "auto write_or_fail = [&http](const char* data, size_t size) -> bool {",
+        "auto write_or_fail = [\n" + gate + "this,\n#endif\n"
+        "&http](const char* data, size_t size) -> bool {\n" + gate +
+        "        if (!CapturePermission().Allowed(camera_frame_grant_, esp_timer_get_time()))\n"
+        "            return true;\n#endif",
+    )
 
 
 def planned_files(target: Path, board: str = "cores3") -> dict[str, bytes]:

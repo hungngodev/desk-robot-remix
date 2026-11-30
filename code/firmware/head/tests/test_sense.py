@@ -1396,7 +1396,8 @@ class SenseSelectionTests(unittest.TestCase):
         self.assertIn("current_fb_->format == PIXFORMAT_JPEG", snapshot)
         self.assertIn("desk_robot::ValidJpegFrame(buf, len)", snapshot)
         self.assertIn("desk_robot::ValidJpegFrame(jpeg, len)", snapshot)
-        self.assertIn("return std::vector<uint8_t>(buf, buf + len);", snapshot)
+        self.assertIn("std::vector<uint8_t> result(buf, buf + len);", snapshot)
+        self.assertIn("Camera permission retired during snapshot", snapshot)
         # Overlay is generated into an isolated pinned Xiaozhi copy.
         self.assertIn('(HERE / "modular_snapshot.inc").read_text()', installer)
 
@@ -2691,8 +2692,8 @@ def test_camera_stream_never_spends_sequence_on_invalid_provenance_headers():
     reject = stream.index("status = ESP_FAIL;", invalid)
     valid = stream.index("} else {", reject)
     advance = stream.index("++bridge->camera_sequence_;")
-    send = stream.index("status = httpd_resp_send_chunk(", valid)
-    final_chunk = stream.index('status = httpd_resp_send_chunk(req, "\\r\\n", 2);', send)
+    send = stream.index("status = send_piece(", valid)
+    final_chunk = stream.index('status = send_piece("\\r\\n", 2);', send)
     send_ok = stream.index("if (status == ESP_OK) {", final_chunk)
     assert reserve < format_headers < invalid < reject < valid < send < final_chunk
     assert final_chunk < send_ok < advance

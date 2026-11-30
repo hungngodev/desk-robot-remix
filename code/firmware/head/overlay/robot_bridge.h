@@ -82,6 +82,9 @@ private:
     bool Authorize(httpd_req_t* req);
     esp_err_t Handle(httpd_req_t* req);
     esp_err_t HandleCommandBody(httpd_req_t* req);
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    esp_err_t HandleCameraPermission(httpd_req_t* req);
+#endif
     esp_err_t Json(httpd_req_t* req, int status, const std::string& body);
     static esp_err_t Dispatch(httpd_req_t* req);
     void AddTools();

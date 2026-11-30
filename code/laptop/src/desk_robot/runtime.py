@@ -60,13 +60,20 @@ class Runtime:
         # This shared client carries head, voice and model credentials.
         # Ambient system proxies must not intercept private Mac/LAN traffic.
         self.client = httpx.AsyncClient(trust_env=False)
+        self._camera_permission_tasks: set[asyncio.Task] = set()
+        self._camera_revoke_unconfirmed: set[str] = set()
         if settings.mode == "simulation":
             heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
             vision, chat, speaker = SimulationVision(), SimulatedChat(), SimulatedSpeaker()
             scene = SimulatedScene()
         else:
             heads = {
-                r.id: HttpHead(r, self.client, strict_capture=True, require_body_protocol=True)
+                r.id: HttpHead(
+                    r, self.client, strict_capture=True, require_body_protocol=True,
+                    camera_grant=lambda: (
+                        settings.camera_consent_generation, settings.voice_vision_tools_enabled,
+                    ),
+                )
                 for r in settings.robots
             }
             vision = YoloWorldVision(
@@ -83,9 +90,10 @@ class Runtime:
         self.attention = AttentionLedger([r.id for r in settings.robots])
         self.coordinator = Coordinator(settings, heads, vision)
         if callable(getattr(settings, "register_camera_revocation", None)):
-            settings.register_camera_revocation(
-                lambda _settings: self.pet.cancel_active_vision()
-            )
+            # Settings keeps only a weak reference. Retain the actual callback
+            # object for this runtime's lifetime, including rapid OFF/ON edges.
+            self._camera_revocation_callback = self._camera_permission_revoked
+            settings.register_camera_revocation(self._camera_revocation_callback)
         self.conversation = Conversation(settings, chat, speaker, memory=self.memory)
         self.conversation.coordinator_jobs = self.coordinator.jobs
         self.conversation.host_stop_state = self.coordinator.host_stop_state
@@ -301,6 +309,48 @@ class Runtime:
         setter = getattr(getattr(self, "coordinator", None), "set_dock_charge_inhibition", None)
         if callable(setter):
             setter(robot_id, inhibited)
+
+    def _camera_permission_revoked(self, _settings) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self.pet.cancel_active_vision()
+        for robot_id, head in self.coordinator.heads.items():
+            retire = getattr(head, "retire_camera_permission", None)
+            if not callable(retire):
+                continue
+            retire()  # Never wait for network before discarding local frames.
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._camera_revoke_unconfirmed.add(robot_id)
+                continue  # The device lease still expires without a renewer.
+            task = loop.create_task(head.revoke_camera_permission())
+            self._camera_permission_tasks.add(task)
+
+            def completed(done, robot_id=robot_id):
+                self._camera_permission_tasks.discard(done)
+                if done.cancelled() or done.exception() is not None:
+                    self._camera_revoke_unconfirmed.add(robot_id)
+                    logging.getLogger(__name__).warning(
+                        "Device camera revoke unconfirmed; bounded lease expiry applies"
+                    )
+                else:
+                    self._camera_revoke_unconfirmed.discard(robot_id)
+            task.add_done_callback(completed)
+
+    async def _close_device_camera_permissions(self) -> None:
+        pending = tuple(getattr(self, "_camera_permission_tasks", ()))
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        calls = []
+        for head in getattr(self.coordinator, "heads", {}).values():
+            retire = getattr(head, "retire_camera_permission", None)
+            if callable(retire):
+                retire()
+                if getattr(head, "camera_permission_needs_revoke", False):
+                    calls.append(head.revoke_camera_permission(force=True))
+        if calls:
+            await asyncio.gather(*calls)
 
     async def _on_low_battery_dock(self, robot_id: str, initial_low: bool) -> None:
         if getattr(self, "_closed", False):
@@ -1198,6 +1248,7 @@ class Runtime:
         camera = getattr(self, "multimodal", None)
         if camera is not None:
             await step("Camera orchestration", camera.close, 3.0)
+        await step("Device camera permission", self._close_device_camera_permissions, 3.0)
         await step("Conversation", self.conversation.stop, 3.0)
         await step("Mac HTTP client", self.client.aclose, 3.0)
         # Audio STOP must never wait on SQLite. Drain only at runtime

@@ -23,7 +23,12 @@ std::expected<std::vector<uint8_t>, std::string> Esp32Camera::SnapshotJpeg() {
         const uint8_t* buf = current_fb_->buf;
         if (!desk_robot::ValidJpegFrame(buf, len))
             return std::unexpected("Invalid camera JPEG frame");
-        return std::vector<uint8_t>(buf, buf + len);
+        std::vector<uint8_t> result(buf, buf + len);
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+        if (!CapturePermission().Allowed(camera_frame_grant_, esp_timer_get_time()))
+            return std::unexpected("Camera permission retired during snapshot");
+#endif
+        return result;
     }
     // The board uses RGB565. Capture prepares the same byte-swapped buffer
     // used by the upstream Explain encoder, preserving camera color handling.
@@ -42,5 +47,9 @@ std::expected<std::vector<uint8_t>, std::string> Esp32Camera::SnapshotJpeg() {
     }
     std::vector<uint8_t> result(jpeg, jpeg + len);
     free(jpeg);
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    if (!CapturePermission().Allowed(camera_frame_grant_, esp_timer_get_time()))
+        return std::unexpected("Camera permission retired during snapshot");
+#endif
     return result;
 }

@@ -14,6 +14,8 @@ that all components have been integrated. The product requirements remain in
 
 ## Implementation source inventory
 
+Sense acquisition grant owner: [camera_permission.hpp](../code/firmware/head/overlay/camera_permission.hpp).
+
 Source ownership index, checked against PR #17 on 2026-11-26. This inventory
 describes files, not completed functionality or passing CI. Update it alongside
 module additions, removals and extractions; the coverage test checks the listed

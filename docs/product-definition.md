@@ -380,4 +380,11 @@ The HTML's looser 18/20 at 50cm and 700ms median is **not** an acceptable replac
 
 ## Safety and privacy rules for extra ideas
 
+Sense BOOT mutes the microphone. Camera acquisition uses separate Mac operator
+consent and a device-owned grant, disabled on head boot. Revocation retires old
+frames and workers; a missing renewer expires the grant within three seconds.
+Re-enable requires a fresh grant. The
+[interface contract](guides/interfaces.md#head-http-api-port-8081) defines this
+boundary and the powered sensor's behavior.
+
 Never use a deliberately unsafe mains antenna as a casual sensor, direct mains probe, unqualified Geiger/radiation module, unspecified 433MHz interception, thermal camera for sensitive inference, raw Bluetooth identity tracking or unconsented audio/video archiving as implicit baseline. A heartbeat sensor is an *opt-in illustrative interaction* requiring consent and medical caution; no health diagnosis. Eavesdropping, sensitive ambient sensing and home connectivity are opt-in and isolated. Games and pet feelings are simulation or fiction unless a calibrated physical source exists.

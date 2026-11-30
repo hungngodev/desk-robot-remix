@@ -79,6 +79,29 @@ access; reject oversized bodies and commands. Never auto-arm from an MCP tool.
   operator consent; a disconnected stream is not live perception.
 - `GET /api/camera.identity`: read-only initialized sensor PID and head boot nonce;
   Mac docking calibration checks these against the accepted frame identity.
+- Sense `GET /api/camera.permission`: authenticated device-owned
+  `{robot_id, head_boot, generation, enabled, lease_limit_ms: 3000}`.
+  A new head boot starts disabled. The uint32 generation changes on a fresh
+  grant or revoke; renewal preserves it.
+- Sense `POST /api/camera.permission`, **no body**: send the current decimal
+  `X-Desk-Camera-Boot` and `X-Desk-Camera-Generation`, with
+  `X-Desk-Camera-Action: grant`, `renew` or `revoke`. Mismatched boot or
+  generation returns 409. Renewal cannot revive an expired grant.
+  The Mac uses the existing `voice_vision_tools_enabled` operator setting and
+  its consent generation. It grants before acquisition and renews while the
+  one stream is consumed. Older firmware without this endpoint is unavailable
+  for this path; it receives no fallback capture.
+
+Sense BOOT remains the microphone privacy control. Camera permission is
+separate. Opt-out immediately fences Mac buffers and pending captures, then
+requests device revocation. An unreachable Mac or failed revoke cannot keep
+the device grant alive beyond its three-second lease. The acquisition owner,
+Xiaozhi Explain writer, JPEG snapshot and multipart publisher check the current
+grant. A new grant retires old workers; acquisition discards both queued
+driver frames before selecting a new image. The existing adapter owns buffer
+return. The sensor remains powered while acquisition is disabled. Bytes
+already accepted by a network peer cannot be withdrawn; late results remain
+subject to the Mac's independent consent fence.
 
 The active modular implementation uses `desk-robot-modular-s3` and the existing
 `Esp32Camera` capture adapter for both snapshot and continuous MJPEG routes;

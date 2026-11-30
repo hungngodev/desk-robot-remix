@@ -445,7 +445,7 @@ void Bridge::Start() {
     config.server_port = 8081;
     config.ctrl_port = 32771;
     config.stack_size = 12288;
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 18;
     config.recv_wait_timeout = 2;
     config.send_wait_timeout = 2;
     // ESP-IDF excludes active asynchronous requests from LRU eviction.
@@ -464,6 +464,9 @@ void Bridge::Start() {
              {"/api/camera.jpg", HTTP_GET},
              {"/api/camera.mjpg", HTTP_GET},
              {"/api/camera.identity", HTTP_GET},
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+             {"/api/camera.permission", HTTP_GET}, {"/api/camera.permission", HTTP_POST},
+#endif
              {"/api/audio.reference", HTTP_GET}
 #if defined(CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3) && defined(CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED)
              ,{"/api/audio.capture.start", HTTP_POST},
@@ -693,6 +696,7 @@ esp_err_t Bridge::Json(httpd_req_t* req, int status, const std::string& body) {
         case 400: status_text = "400 Bad Request"; break;
         case 409: status_text = "409 Conflict"; break;
         case 401: status_text = "401 Unauthorized"; break;
+        case 403: status_text = "403 Forbidden"; break;
         case 413: status_text = "413 Content Too Large"; break;
         case 415: status_text = "415 Unsupported Media Type"; break;
         case 501: status_text = "501 Not Implemented"; break;
@@ -769,14 +773,59 @@ void Bridge::CommandTask(void* context) {
 }
 
 
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+esp_err_t Bridge::HandleCameraPermission(httpd_req_t* req) {
+    if (!camera_) return Json(req, 503, Envelope(false, "camera unavailable"));
+    auto& permission = camera_->CapturePermission();
+    auto ticket = permission.Read(esp_timer_get_time());
+    if (req->method == HTTP_POST) {
+        char boot[16] = {}, generation[16] = {}, action[16] = {};
+        const auto expected_boot = std::to_string(boot_nonce_);
+        const auto expected_generation = std::to_string(ticket.generation);
+        if (httpd_req_get_hdr_value_str(req, "X-Desk-Camera-Boot", boot, sizeof(boot)) != ESP_OK ||
+            httpd_req_get_hdr_value_str(req, "X-Desk-Camera-Generation", generation,
+                                       sizeof(generation)) != ESP_OK ||
+            strcmp(boot, expected_boot.c_str()) != 0 ||
+            strcmp(generation, expected_generation.c_str()) != 0)
+            return Json(req, 409, Envelope(false, "camera permission boot or generation changed"));
+        if (httpd_req_get_hdr_value_str(req, "X-Desk-Camera-Action", action,
+                                       sizeof(action)) != ESP_OK)
+            return Json(req, 400, Envelope(false, "camera permission action required"));
+        CameraPermission::Action selected;
+        if (strcmp(action, "grant") == 0) selected = CameraPermission::Action::Grant;
+        else if (strcmp(action, "renew") == 0) selected = CameraPermission::Action::Renew;
+        else if (strcmp(action, "revoke") == 0) selected = CameraPermission::Action::Revoke;
+        else return Json(req, 400, Envelope(false, "invalid camera permission action"));
+        if (!permission.Update(ticket.generation, selected, esp_timer_get_time()))
+            return Json(req, 409, Envelope(false, "camera grant expired or retired"));
+        ticket = permission.Read(esp_timer_get_time());
+    }
+    JsonPtr data(cJSON_CreateObject(), cJSON_Delete);
+    cJSON_AddStringToObject(data.get(), "robot_id", CONFIG_DESK_ROBOT_ID);
+    cJSON_AddNumberToObject(data.get(), "head_boot", boot_nonce_);
+    cJSON_AddNumberToObject(data.get(), "generation", ticket.generation);
+    cJSON_AddBoolToObject(data.get(), "enabled", ticket.enabled);
+    cJSON_AddNumberToObject(data.get(), "lease_limit_ms", CameraPermission::kLeaseUs / 1000);
+    return Json(req, 200, Encode(data.get()));
+}
+#endif
+
 void Bridge::CameraTask(void* context) {
     auto* req = static_cast<httpd_req_t*>(context);
     auto* bridge = static_cast<Bridge*>(req->user_ctx);
     {
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+        const auto grant = bridge->camera_->CapturePermission().Read(esp_timer_get_time());
+#endif
         auto jpeg = bridge->camera_->SnapshotJpeg();
         const auto completed = esp_timer_get_time();
         if (!jpeg) {
             bridge->Json(req, 503, Envelope(false, jpeg.error()));
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+        } else if (!grant.enabled || !bridge->camera_->CapturePermission().Allowed(
+                       grant.generation, esp_timer_get_time())) {
+            bridge->Json(req, 403, Envelope(false, "camera permission retired"));
+#endif
         } else if (!CompleteJpeg(jpeg->data(), jpeg->size())) {
             bridge->Json(req, 503, Envelope(false, "incomplete JPEG capture"));
         } else if (bridge->camera_sequence_ == std::numeric_limits<std::uint32_t>::max() ||
@@ -802,6 +851,10 @@ void Bridge::CameraTask(void* context) {
                 header_status = httpd_resp_set_hdr(req, "X-Desk-Camera-Sequence", sequence.c_str());
             if (header_status == ESP_OK)
                 header_status = httpd_resp_set_hdr(req, "X-Desk-Camera-Complete-Us", completed_us.c_str());
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+            if (!bridge->camera_->CapturePermission().Allowed(
+                    grant.generation, esp_timer_get_time())) header_status = ESP_FAIL;
+#endif
             if (header_status != ESP_OK) {
                 bridge->Json(req, 503, Envelope(false, "camera provenance headers unavailable"));
             } else {
@@ -828,17 +881,37 @@ void Bridge::CameraStreamTask(void* context) {
     auto* req = static_cast<httpd_req_t*>(context);
     auto* bridge = static_cast<Bridge*>(req->user_ctx);
     constexpr char kBoundary[] = "--deskrobotframe\r\n";
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    const auto grant = bridge->camera_->CapturePermission().Read(esp_timer_get_time());
+    const auto permitted = [&]() {
+        return grant.enabled && bridge->camera_->CapturePermission().Allowed(
+            grant.generation, esp_timer_get_time());
+    };
+#endif
     esp_err_t status = httpd_resp_set_type(
         req, "multipart/x-mixed-replace; boundary=deskrobotframe");
     if (status == ESP_OK)
         status = httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     if (status == ESP_OK)
         status = httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    const auto send_piece = [&](const char* data, std::size_t size) {
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+        if (!permitted()) return ESP_FAIL;
+#endif
+        return httpd_resp_send_chunk(req, data, size);
+    };
     while (status == ESP_OK) {
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+        if (!permitted()) break;
+#endif
         {
             auto jpeg = bridge->camera_->SnapshotJpeg();
             const auto completed = esp_timer_get_time();
-            if (!jpeg || !CompleteJpeg(jpeg->data(), jpeg->size())) {
+            if (!jpeg || !CompleteJpeg(jpeg->data(), jpeg->size())
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+                || !permitted()
+#endif
+                ) {
                 status = ESP_FAIL; // Never stream a partial camera frame.
             } else if (bridge->camera_sequence_ == std::numeric_limits<std::uint32_t>::max() ||
                        completed <= bridge->camera_completed_us_) {
@@ -864,15 +937,14 @@ void Bridge::CameraStreamTask(void* context) {
                     status = ESP_FAIL;
                 } else {
                     // Only a complete, successfully written part spends a source identity.
-                    status = httpd_resp_send_chunk(
-                        req, kBoundary, sizeof(kBoundary) - 1);
+                    status = send_piece(kBoundary, sizeof(kBoundary) - 1);
                     if (status == ESP_OK)
-                        status = httpd_resp_send_chunk(req, headers, n);
+                        status = send_piece(headers, n);
                     if (status == ESP_OK)
-                        status = httpd_resp_send_chunk(
-                            req, reinterpret_cast<const char*>(jpeg->data()), jpeg->size());
+                        status = send_piece(
+                            reinterpret_cast<const char*>(jpeg->data()), jpeg->size());
                     if (status == ESP_OK)
-                        status = httpd_resp_send_chunk(req, "\r\n", 2);
+                        status = send_piece("\r\n", 2);
                     if (status == ESP_OK) {
                         ++bridge->camera_sequence_;
                         bridge->camera_completed_us_ = completed;
@@ -988,6 +1060,14 @@ esp_err_t Bridge::Handle(httpd_req_t* req) {
     const auto framing = InspectHttpFraming(req);
     if (framing.error) return reject(framing.status, framing.error);
     const bool json_route = framing.json_route;
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    if (strcmp(req->uri, "/api/camera.permission") == 0)
+        return HandleCameraPermission(req);
+    if ((strcmp(req->uri, "/api/camera.jpg") == 0 ||
+         strcmp(req->uri, "/api/camera.mjpg") == 0) &&
+        (!camera_ || !camera_->CapturePermission().Read(esp_timer_get_time()).enabled))
+        return Json(req, 403, Envelope(false, "camera permission disabled or expired"));
+#endif
 
     if (req->method == HTTP_POST && strcmp(req->uri, "/api/stop") == 0) {
         if (stop_worker_busy_.exchange(true, std::memory_order_acq_rel))

@@ -46,7 +46,8 @@ def test_async_command_rejection_sets_connection_close_before_httpd_send(tmp_pat
         + _slice(bridge, "std::string Envelope(", "bool ValidConfiguration()")
     )
     json_fn = _slice(bridge, "esp_err_t Bridge::Json(", "esp_err_t Bridge::Dispatch(")
-    command_task_fn = _slice(bridge, "void Bridge::CommandTask(", "void Bridge::CameraTask(")
+    command_start = bridge.index("void Bridge::CommandTask(")
+    command_task_fn = bridge[command_start:bridge.index("\n}", command_start) + 2]
     handle_command_body_fn = _slice(
         bridge, "esp_err_t Bridge::HandleCommandBody(", "void Bridge::AddTools()"
     )

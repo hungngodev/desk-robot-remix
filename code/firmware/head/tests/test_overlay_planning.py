@@ -121,12 +121,16 @@ def test_modular_camera_patch_keeps_bounds_and_lock_order(board_sources):
         '        size_t pixel_count = current_fb_->width * current_fb_->height;\n'
         'jpeg_src_len = encode_buf_size_;\n'
         'bool Esp32Camera::Capture() {\n'
+        '    if (encoder_thread_.joinable()) {\n    }\n'
+        '    for (int i = 0; i < 2; i++) {\n    }\n    return true;\n}\n'
+        '\nbool Esp32Camera::SetHMirror(bool enabled) {\n}\n'
+        'bool Esp32Camera::SetVFlip(bool enabled) {\n}\n'
+        'bool Esp32Camera::SetSwapBytes(bool enabled) {\n}\n'
         'std::expected<std::string, std::string> Esp32Camera::Explain(const std::string& question) {\n'
-        'bool Esp32Camera::SetHMirror(bool enabled) {\n'
-        'bool Esp32Camera::SetVFlip(bool enabled) {\n'
-        'bool Esp32Camera::SetSwapBytes(bool enabled) {\n'
+        'auto write_or_fail = [&http](const char* data, size_t size) -> bool {\n};\n}\n'
     )
     (board_sources / "overlay/camera_frame_bounds.hpp").write_bytes(b"bounds")
+    (board_sources / "overlay/camera_permission.hpp").write_bytes(b"permission")
     (board_sources / "modular_snapshot.inc").write_text("snapshot")
     original = (header.read_bytes(), source.read_bytes())
     plan = {}
