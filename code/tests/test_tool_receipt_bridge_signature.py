@@ -77,8 +77,12 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
     class Response:
         status_code = 200
 
-        @staticmethod
-        def json():
+        def __init__(self, *, stopped=False):
+            self.stopped = stopped
+
+        def json(self):
+            if self.stopped:
+                return {"robot_id": "robot-01", "ok": True, "reply": "OK halt"}
             return {
                 "robot_id": "robot-01",
                 "motor_authorized": False,
@@ -104,7 +108,7 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
 
         async def post(self, path, *, headers, **_kwargs):
             captured.append(("POST", path, {**self.base_headers, **headers}))
-            return Response()
+            return Response(stopped=True)
 
     monkeypatch.setattr(module.httpx, "AsyncClient", Client)
 

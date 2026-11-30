@@ -461,13 +461,18 @@ def test_voice_acceptance_research_no_longer_prescribes_90ms_capture():
 
 
 def test_audio_capture_abort_is_guarded_and_generation_scoped_in_sense_firmware():
+    import re
+
     bridge = (SOURCE.parents[1] / "firmware/head/overlay/robot_bridge.cc").read_text()
     assert '"/api/audio.capture.abort", HTTP_POST' in bridge
     assert 'strcmp(req->uri, "/api/audio.capture.abort") == 0' in bridge
     assert '"X-Desk-Audio-Generation", supplied' in bridge
     assert 'strcmp(expected, supplied) != 0' in bridge
     assert 'codec->AbortBenchPcmCapture();' in bridge
-    assert 'config.max_uri_handlers = 15;' in bridge
+    capacity = re.search(r"config.max_uri_handlers = (\d+);", bridge)
+    assert capacity is not None
+    registrations = re.findall(r'\{"/api/[^\"]+", HTTP_(?:GET|POST)\}', bridge)
+    assert int(capacity.group(1)) >= len(registrations)
     assert '{"/api/pose", HTTP_GET}' in bridge
 
 

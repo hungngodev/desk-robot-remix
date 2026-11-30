@@ -651,14 +651,18 @@ class MemoryStore:
             validate_private_sqlite_files(path)
             # Detect a persisted WAL database before SQLite can open or
             # recover it. Reuse the pinned private root and reject symlinks.
+            header_fd = None
             try:
                 header_fd = os.open(
                     db_filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd,
                 )
             except FileNotFoundError:
-                if not initializing:
-                    raise
-            else:
+                pass
+            if header_fd is None and not initializing:
+                # Retain the established SQLite-facing missing-file contract,
+                # without chaining an OS exception containing a private path.
+                raise sqlite3.OperationalError("Private memory database unavailable")
+            if header_fd is not None:
                 try:
                     header = os.pread(header_fd, 20, 0)
                     if header.startswith(b"SQLite format 3\x00") and 2 in header[18:20]:
