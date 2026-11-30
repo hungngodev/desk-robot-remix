@@ -19,6 +19,8 @@ from .vision import Detection, SceneChange
 # so rounding cannot extend a control lease at an exact expiration boundary.
 BODY_IDLE_WATCHDOG_MS = 500
 BODY_ACTIVE_WHEEL_WATCHDOG_MS = 200
+# Synthetic image-space motion, not measured distance or localization evidence.
+SIMULATED_PIXELS_PER_PWM_MS = 0.005
 DEFAULT_MAX_SIMULATOR_HISTORY = 1000
 
 
@@ -43,6 +45,8 @@ class SimulatedHead:
         self._last_control_ms = 0
         self._motor = (0, 0)
         self._drive_deadline_ms = 0
+        self._last_motion_ms = round(time.monotonic() * 1000)
+        self._command_timeout_latched = False
         self.position = [130.0, 120.0]
         self.gripped = False
         self.lifted = False
@@ -61,6 +65,7 @@ class SimulatedHead:
             raise ValueError("Expected a floor lane 0..3 and boolean safety classification")
         self._floor_safe[lane] = safe
         if not safe:
+            self._watchdog(round(time.monotonic() * 1000))
             if self._cliff_fault_sensor is None:
                 self._cliff_fault_sensor = lane
             self.armed = False
@@ -68,11 +73,13 @@ class SimulatedHead:
 
     def local_rearm(self) -> None:
         """Model explicit local recovery; never grant or restore a drive permit."""
+        self._watchdog(round(time.monotonic() * 1000))
         self.armed = False
         self._stop_motion()
         if self._body_replay is not None or not all(self._floor_safe):
             raise HeadError("Simulated local safety interlock")
         self._cliff_fault_sensor = None
+        self._command_timeout_latched = False
 
     def replay_body_status(self, sample: dict) -> None:
         """Install one raw synthetic receipt; replay grants no motor authority.
@@ -91,7 +98,20 @@ class SimulatedHead:
         self._motor = (0, 0)
         self._drive_deadline_ms = 0
 
+    def _advance_motion(self, now: int) -> None:
+        if self.armed and any(self._motor):
+            end = min(now, self._drive_deadline_ms,
+                      self._last_control_ms + BODY_ACTIVE_WHEEL_WATCHDOG_MS,
+                      self._last_control_ms + BODY_IDLE_WATCHDOG_MS)
+            elapsed = max(0, end - self._last_motion_ms)
+            left, right = self._motor
+            scale = elapsed * SIMULATED_PIXELS_PER_PWM_MS / 2
+            self.position[0] -= (left - right) * scale
+            self.position[1] -= (left + right) * scale
+        self._last_motion_ms = max(self._last_motion_ms, now)
+
     def _watchdog(self, now: int) -> int:
+        self._advance_motion(now)
         if not self.armed:
             self._stop_motion()
             return 0
@@ -105,6 +125,7 @@ class SimulatedHead:
             and now >= active_deadline
         )
         if active_expired or now >= idle_deadline:
+            self._command_timeout_latched = True
             self.armed = False
             self._stop_motion()
             return 0
@@ -129,8 +150,9 @@ class SimulatedHead:
             "watchdog_ms": watchdog_ms,
             "safety": {
                 "required": True,
-                "ready": self._cliff_fault_sensor is None,
-                "fault": "none" if self._cliff_fault_sensor is None else "floor_out_of_range",
+                "ready": self._cliff_fault_sensor is None and not self._command_timeout_latched,
+                "fault": ("floor_out_of_range" if self._cliff_fault_sensor is not None
+                          else "command_timeout" if self._command_timeout_latched else "none"),
                 "sensor": 255 if self._cliff_fault_sensor is None else self._cliff_fault_sensor,
             },
         }
@@ -145,9 +167,12 @@ class SimulatedHead:
         if self._body_replay is not None and op in {"arm", "drive", "lift", "grip", "keepalive"}:
             raise HeadError("Simulated body replay has no motion authority")
         if op == "arm":
+            if self._command_timeout_latched:
+                raise HeadError("Simulated command timeout latched; local rearm required")
             if self._cliff_fault_sensor is not None:
                 raise HeadError("Simulated cliff safety interlock latched")
             self._stop_motion()
+            self._last_motion_ms = now
             self.armed = True
         elif op in {"disarm", "halt"}:
             self._stop_motion()
@@ -164,11 +189,6 @@ class SimulatedHead:
             left, right, duration = drive_arguments(command)
             self._motor = (left, right)
             self._drive_deadline_ms = now + duration
-            if left or right:
-                if left == -right:
-                    self.position[0] -= 10 if left > 0 else -10
-                else:
-                    self.position[1] -= 10 if left > 0 else -10
         elif op == "grip":
             self.gripped = int(command.split()[1]) > 90
         elif op == "lift":
@@ -176,6 +196,7 @@ class SimulatedHead:
         return {"ok": True, "reply": expected_ack(command), "robot_id": self.id}
 
     async def snapshot(self):
+        self._watchdog(round(time.monotonic() * 1000))
         if self.fail_snapshot:
             raise HeadError("Simulated camera failure")
         with Image.new("RGB", (200, 200), "white") as image, BytesIO() as out:

@@ -233,6 +233,7 @@ async def test_simulated_control_lease_random_transitions(monkeypatch, seed):
     head = simulator.SimulatedHead("robot-01")
     rng = random.Random(seed)
     armed = False
+    timeout_latched = False
     motor = (0, 0)
     last = deadline = 0
     for step in range(512):
@@ -242,13 +243,17 @@ async def test_simulated_control_lease_random_transitions(monkeypatch, seed):
         now = clock[0]
         if armed:
             if (any(motor) and deadline >= last + 200 and now >= last + 200) or now >= last + 500:
+                timeout_latched = True
                 armed = False
                 motor = (0, 0)
                 deadline = 0
             elif now >= deadline:
                 motor = (0, 0)
                 deadline = 0
-        op = rng.choice(["arm", "halt", "stop", "keepalive", "ping", "drive", "grip", "lift", "status"])
+        op = rng.choice([
+            "arm", "halt", "stop", "keepalive", "ping", "drive", "grip", "lift", "status",
+            "local_rearm",
+        ])
         command = op
         if op == "drive":
             left, right = rng.choice([(20, 20), (20, -20), (0, 0), (-40, 40)])
@@ -257,7 +262,12 @@ async def test_simulated_control_lease_random_transitions(monkeypatch, seed):
         elif op in ("grip", "lift"):
             command += f" {rng.choice([60, 90, 120])}"
         rejected = op in ("drive", "grip", "lift", "keepalive") and not armed
-        if op == "arm":
+        rejected = rejected or op == "arm" and timeout_latched
+        if op == "local_rearm":
+            armed = timeout_latched = False
+            motor = (0, 0)
+            deadline = 0
+        elif op == "arm" and not rejected:
             armed = True
             motor = (0, 0)
             deadline = 0
@@ -277,11 +287,15 @@ async def test_simulated_control_lease_random_transitions(monkeypatch, seed):
                 motor = (left, right)
                 deadline = now + duration
         if rejected:
-            with pytest.raises(HeadError, match="disarmed"):
+            with pytest.raises(HeadError, match="local rearm" if op == "arm" else "disarmed"):
                 await head.command(command)
+        elif op == "local_rearm":
+            head.local_rearm()
         elif op != "status":
             assert (await head.command(command))["ok"] is True
         status = await head.status()
+        assert status["safety"]["ready"] is not timeout_latched
+        assert status["safety"]["fault"] == ("command_timeout" if timeout_latched else "none")
         expected_watchdog = (200 if any(motor) else 500) - (now - last) if armed else 0
         assert (
             status["armed"],
