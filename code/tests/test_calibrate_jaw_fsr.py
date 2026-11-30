@@ -42,6 +42,71 @@ def test_jaw_calibration_rejects_duplicate_zero_or_replayed_conversion(replaceme
         jaw.propose_force_limits(measured_phases(sequences))
 
 
+@pytest.fixture(params=[
+    pytest.param(((100, 100, 100), None), id="constant-curve"),
+    pytest.param(((100, 600, 400), None), id="trend-reverses-after-contact"),
+    pytest.param(((100, 180, 1300), None), id="insufficient-contact-separation"),
+    pytest.param(((100, 600, 650), None), id="insufficient-upper-separation"),
+    *[
+        pytest.param((None, value), id=f"invalid-adc-{label}")
+        for label, value in (
+            ("nan", float("nan")), ("inf", float("inf")),
+            ("negative-inf", -float("inf")), ("bool", True),
+            ("float", 100.0), ("string", "100"), ("none", None),
+            ("zero", 0), ("negative", -1),
+            ("saturation", 32767), ("above-range", 32768),
+        )
+    ],
+])
+def rejected_jaw_phases(request):
+    curve, invalid_adc = request.param
+    phases = measured_phases(list(range(1, 16)))
+    if curve is not None:
+        for name, value in zip(("free", "contact", "upper"), curve, strict=True):
+            phases[name] = [(value, seq) for _, seq in phases[name]]
+    else:
+        phases["free"][0] = (invalid_adc, 1)
+    return phases
+
+
+def test_jaw_calibration_rejects_unqualified_phase_curve(rejected_jaw_phases):
+    with pytest.raises(ValueError, match="Untrusted|Unstable"):
+        jaw.propose_force_limits(rejected_jaw_phases)
+
+
+def test_jaw_calibration_preserves_reversed_sensor_polarity():
+    phases = measured_phases(list(range(1, 16)))
+    for name, value in (("free", 1300), ("contact", 800), ("upper", 100)):
+        phases[name] = [(value, seq) for _, seq in phases[name]]
+    result = jaw.propose_force_limits(phases)
+    assert result["grip_force_sign"] == -1
+    assert 0 < result["grip_force_delta_raw"] < result["grip_force_limit_raw"]
+
+
+async def test_jaw_cli_rejected_phase_curve_never_writes_candidate(
+    tmp_path, monkeypatch, rejected_jaw_phases,
+):
+    source = tmp_path / "geometry.json"
+    original = (SCRIPT.parents[1] / "config/calibration.example.json").read_bytes()
+    source.write_bytes(original)
+    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["calibrate_jaw_fsr.py", "--calibration", str(source), "--samples", "5"],
+    )
+    steps = iter(rejected_jaw_phases[name] for name in ("free", "contact", "upper"))
+
+    async def fake_capture(*_args, **_kwargs):
+        return next(steps)
+
+    monkeypatch.setattr("builtins.input", lambda *_args: "")
+    monkeypatch.setattr(jaw, "capture", fake_capture)
+    with pytest.raises(ValueError, match="Untrusted|Unstable"):
+        await jaw.main()
+    assert not (tmp_path / "geometry.jaw_candidate.json").exists()
+    assert source.read_bytes() == original
+
+
 async def test_jaw_capture_skips_duplicate_and_accepts_wrapped_hardware_sample():
     observations = iter([
         0xfffffffd, 0xfffffffe, 0xffffffff, 0xffffffff, 1, 2,
