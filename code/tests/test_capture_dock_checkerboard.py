@@ -365,6 +365,7 @@ async def test_operator_cli_disables_ambient_proxy_for_device_bearer(
     class Settings:
         mode = "hardware"
         voice_vision_tools_enabled = True
+        camera_consent_generation = 0
 
         def robot(self, robot_id):
             assert robot_id == "robot-01"
@@ -385,11 +386,16 @@ async def test_operator_cli_disables_ambient_proxy_for_device_bearer(
 
     monkeypatch.setattr(httpx, "AsyncClient", Client)
 
-    def head_factory(robot, client, *, strict_capture):
+    def head_factory(robot, client, *, strict_capture, camera_grant):
+        from types import SimpleNamespace
+
         assert robot == "robot-01"
         assert isinstance(client, Client)
         assert strict_capture is True
-        return object()
+        assert camera_grant() == (0, True)
+        return SimpleNamespace(
+            retire_camera_permission=lambda: None, camera_permission_needs_revoke=False,
+        )
 
     monkeypatch.setattr(transport, "HttpHead", head_factory)
     calls = []

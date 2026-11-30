@@ -103,12 +103,12 @@ return. The sensor remains powered while acquisition is disabled. Bytes
 already accepted by a network peer cannot be withdrawn; late results remain
 subject to the Mac's independent consent fence.
 
-The active modular implementation uses `desk-robot-modular-s3` and the existing
-`Esp32Camera` capture adapter for both snapshot and continuous MJPEG routes;
+The active `desk-robot-sense-s3` board and the preserved `desk-robot-modular-s3`
+reference reuse `Esp32Camera` for snapshot and continuous MJPEG routes;
 see [head bridge](../../code/firmware/head/overlay/robot_bridge.cc) and
 [Mac transport](../../code/laptop/src/desk_robot/transport.py).
 The previous `desk-robot-core-s3` reference remains
-separate. The modular board uses its own audio/display pins and camera I²C0 versus
+separate. The modular reference uses its own audio/display pins and camera I²C0 versus
 OLED I²C1, with a camera-driver Kconfig guard. Token/robot ID go in private build
 configuration. Both variants retain the same API and shared camera lock. Existing
 Xiaozhi camera capture and HTTP capture must not race. Common-camera changes,

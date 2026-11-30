@@ -373,6 +373,8 @@ lease; switching it off retires buffered and in-flight images and requests
 revocation. BOOT controls the microphone independently. See the
 [camera permission protocol](interfaces.md#head-http-api-port-8081) for expiry,
 mixed-firmware behavior and the exact acquisition boundary.
+The camera bench and private checkerboard capture use the same device grant
+and revoke it on exit. A failed bench revoke remains a failed camera report.
 
 After a successful private Sense build, identify the actual Sense USB device.
 Keep the WROOM UART and all actuator and charging power disconnected. From

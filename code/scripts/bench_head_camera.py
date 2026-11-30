@@ -18,7 +18,7 @@ from pathlib import Path
 import httpx
 from desk_robot.config import load_settings
 from desk_robot.multimodal import _prepare, change_fraction
-from desk_robot.transport import HttpHead
+from desk_robot.transport import HeadError, HttpHead
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -581,18 +581,39 @@ async def main() -> int:
     settings = load_settings(args.config)
     if settings.mode != "hardware":
         parser.error("Use real hardware configuration, not simulation")
+    if not settings.voice_vision_tools_enabled:
+        parser.error("Explicit Mac camera consent required in hardware configuration")
     robot = settings.robot(args.robot)
     if not robot.device_id:
         parser.error("Robot requires a uniquely configured Xiaozhi head identity")
     preflight_private_report(args.report)
     async with httpx.AsyncClient(trust_env=False) as client:
-        head = HttpHead(robot, client, strict_capture=True)
-        result = await measure(
-            head, robot.id, seconds=args.seconds,
-            camera_period_s=args.camera_period,
-            status_period_s=args.status_period,
-            stream=args.stream, score_motion=args.score_motion,
+        head = HttpHead(
+            robot, client, strict_capture=True, camera_grant=lambda: (
+                settings.camera_consent_generation, settings.voice_vision_tools_enabled,
+            ),
         )
+        result = None
+        try:
+            result = await measure(
+                head, robot.id, seconds=args.seconds,
+                camera_period_s=args.camera_period,
+                status_period_s=args.status_period,
+                stream=args.stream, score_motion=args.score_motion,
+            )
+        finally:
+            head.retire_camera_permission()
+            if head.camera_permission_needs_revoke:
+                try:
+                    await head.revoke_camera_permission(force=True)
+                except HeadError:
+                    if result is None:
+                        raise
+                    result["camera_error_count"] += 1
+                    result["camera_errors"] = [
+                        "Device camera revoke unconfirmed; bounded lease expiry applies",
+                        *result["camera_errors"],
+                    ][:20]
     result["concurrent_audio_required_by_operator"] = args.require_audio_activity
     save_private_report(args.report, result)
     print(json.dumps(result, indent=2))

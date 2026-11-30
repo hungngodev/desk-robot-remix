@@ -210,10 +210,19 @@ async def main() -> None:
 
     # Device bearer traffic must bypass ambient HTTP(S)/ALL_PROXY settings.
     async with httpx.AsyncClient(trust_env=False) as client:
-        result = await capture_checkerboards(
-            HttpHead(robot, client, strict_capture=True), args.images,
-            count=args.count, prompt=wait_for_board,
+        head = HttpHead(
+            robot, client, strict_capture=True, camera_grant=lambda: (
+                settings.camera_consent_generation, settings.voice_vision_tools_enabled,
+            ),
         )
+        try:
+            result = await capture_checkerboards(
+                head, args.images, count=args.count, prompt=wait_for_board,
+            )
+        finally:
+            head.retire_camera_permission()
+            if head.camera_permission_needs_revoke:
+                await head.revoke_camera_permission(force=True)
     print(json.dumps(result, indent=2))
 
 

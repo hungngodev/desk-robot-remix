@@ -594,8 +594,9 @@ async def test_stalled_continuous_mjpeg_is_reported_not_mistaken_for_live():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_error", [False, True])
 async def test_cli_ignores_ambient_proxy_for_authenticated_live_camera_bench(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, cleanup_error,
 ):
     """The live MJPEG and status bearer cannot inherit a system HTTP proxy."""
     import sys
@@ -613,6 +614,8 @@ async def test_cli_ignores_ambient_proxy_for_authenticated_live_camera_bench(
 
     class Settings:
         mode = "hardware"
+        voice_vision_tools_enabled = True
+        camera_consent_generation = 0
 
         def robot(self, name):
             assert name == "robot-01"
@@ -632,12 +635,24 @@ async def test_cli_ignores_ambient_proxy_for_authenticated_live_camera_bench(
             return False
 
     monkeypatch.setattr(bench.httpx, "AsyncClient", Client)
+    cleanups = []
 
-    def head_factory(robot, client, *, strict_capture):
+    async def revoke(*, force):
+        cleanups.append(force)
+        if cleanup_error:
+            raise bench.HeadError("Synthetic revoke failure")
+
+    def head_factory(robot, client, *, strict_capture, camera_grant):
+        from types import SimpleNamespace
+
         assert robot.id == "robot-01"
         assert isinstance(client, Client)
         assert strict_capture is True
-        return object()
+        assert camera_grant() == (0, True)
+        return SimpleNamespace(
+            retire_camera_permission=lambda: None, camera_permission_needs_revoke=True,
+            revoke_camera_permission=revoke,
+        )
 
     monkeypatch.setattr(bench, "HttpHead", head_factory)
 
@@ -652,15 +667,41 @@ async def test_cli_ignores_ambient_proxy_for_authenticated_live_camera_bench(
         assert status_period_s > 0
         assert stream is True
         assert score_motion is False
-        return {"camera_frames_received": 0, "speaker_silence_verified": False}
+        return {"camera_frames_received": 0, "speaker_silence_verified": False,
+                "camera_error_count": 0, "camera_errors": []}
 
     monkeypatch.setattr(bench, "measure", fake_measure)
     monkeypatch.setattr(bench, "bench_passed", lambda _r, *, require_audio: False)
     assert await bench.main() == 1
     assert client_options == [{"trust_env": False}]
-    report = json.loads((tmp_path / "camera.json").read_text())
-    assert report["speaker_silence_verified"] is False
-    assert report["concurrent_audio_required_by_operator"] is False
+    assert cleanups == [True]
+    saved = json.loads((tmp_path / "camera.json").read_text())
+    assert saved["camera_error_count"] == int(cleanup_error)
+    assert bool(saved["camera_errors"]) is cleanup_error
+    assert saved["speaker_silence_verified"] is False
+    assert saved["concurrent_audio_required_by_operator"] is False
+
+
+async def test_camera_bench_requires_operator_consent_before_creating_client(tmp_path, monkeypatch):
+    import sys
+
+    report = tmp_path / "must-not-exist.json"
+    monkeypatch.setattr(sys, "argv", [
+        "bench_head_camera.py", "--robot", "robot-01", "--stream", "--seconds", "5",
+        "--report", str(report),
+    ])
+    monkeypatch.setattr(bench, "load_settings", lambda _: SimpleNamespace(
+        mode="hardware", voice_vision_tools_enabled=False,
+    ))
+
+    def unexpected_client(**_kwargs):
+        raise AssertionError("Camera opt-out must fail before client construction")
+
+    monkeypatch.setattr(bench.httpx, "AsyncClient", unexpected_client)
+    with pytest.raises(SystemExit) as caught:
+        await bench.main()
+    assert caught.value.code == 2
+    assert not report.exists()
 
 
 @pytest.mark.parametrize("identity", [
