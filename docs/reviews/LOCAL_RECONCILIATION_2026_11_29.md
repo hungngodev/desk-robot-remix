@@ -136,6 +136,29 @@ These cases close specific evidence gaps after the published candidate passes
 its own remote checks; they do not create physical playback, force, charging,
 or stopping measurements.
 
+### Published-run failure and timing-fixture correction
+
+[Run 46538264323](https://github.com/hungngodev/desk-robot-remix/actions/runs/46538264323)
+on published `d737b629` passed Mac, body sanitizers, WROOM and Sense jobs, but
+failed the broad Python job: 16,238 tests passed and the deferred-touch B026
+fixture failed. It used a 0.5-second sleeping floor owner while assuming two
+threaded database writes would complete inside a 0.25-second admission TTL.
+A private reproduction delaying the second write by 0.35 seconds produced the
+same missing-candidate failure against the prior test.
+
+`f68f7828` replaces the timed floor with explicit ownership and patches only
+the pet owner's admission clock, leaving asyncio's clock live. The revised
+case passes under the same delayed write, explicitly advances time to prove
+both stale-at-entry and queued-then-expired rejection, and verifies quiet
+cancellation without an arbitrary settling sleep. No production TTL is relaxed.
+A neighboring group-deadline fixture also assumed context preparation would
+finish within half a second. It now records the requested absolute deadline
+and forces expiry at the lock boundary, separating deadline-anchoring evidence
+from the existing real elapsed-time timeout test. The affected pet, battery,
+and fleet suites passed **574 tests** in 34.33 seconds, with one dependency
+warning. The failed published run remains visible; the new head requires its
+own complete remote run before the pending review resolutions are advanced.
+
 ### Complete shopping decision still requires exact inputs
 
 Use the generated [first-robot order review](../hardware/first-robot-order-review.md),
