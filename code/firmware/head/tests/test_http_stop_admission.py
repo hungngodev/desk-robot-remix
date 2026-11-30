@@ -45,6 +45,7 @@ def test_http_command_offloads_recv_and_admits_second_connection_stop(tmp_path):
                 "bool BodyWireByteValid(",
                 "bool BodyWireValid(",
                 "void Bridge::CommandTask(",
+                "void Bridge::StopTask(",
                 "Reply Bridge::Transact(",
                 "Reply Bridge::ReadBodyReply(",
                 "esp_err_t Bridge::Handle(",
@@ -253,6 +254,7 @@ struct Bridge {
     UrgentStopGate urgent_stop_gate_{};
     std::atomic<bool> body_read_busy_{false};
     std::atomic<int> command_workers_{0};
+    std::atomic<bool> stop_worker_busy_{false};
     static constexpr int kMaxCommandWorkers = 4;
     std::atomic<bool> camera_busy_{false};
     bool Authorize(httpd_req_t*) { return true; }
@@ -260,6 +262,7 @@ struct Bridge {
     static void CameraTask(void*) {}
     static void CameraStreamTask(void*) {}
     static void CommandTask(void* context);
+    static void StopTask(void* context);
     Reply Transact(const std::string& command, bool operator_control);
     static Reply ReadBodyReply(const Command& command, std::uint32_t expected_tx_id,
                                const UrgentStopGate::Request& urgency);
@@ -325,6 +328,19 @@ int main() {
     wait_until([&] { return req_slow_uart.done.load(std::memory_order_acquire); });
     assert(req_slow_uart.response.find("superseded by urgent stop") != std::string::npos);
     assert(stop_req2.response.find(R"("ok":true)") != std::string::npos);
+    // Ordinary command slots cannot consume the reserved HALT worker.
+    stop_reached_wroom.store(false);
+    bridge.command_workers_.store(Bridge::kMaxCommandWorkers);
+    httpd_req_t dedicated_stop;
+    dedicated_stop.user_ctx = &bridge;
+    dedicated_stop.uri = "/api/stop";
+    dedicated_stop.content_len = 0;
+    assert(bridge.Handle(&dedicated_stop) == ESP_OK);
+    wait_until([&] { return dedicated_stop.done.load(std::memory_order_acquire); });
+    wait_until([&] { return !bridge.stop_worker_busy_.load(); });
+    assert(stop_reached_wroom.load(std::memory_order_acquire));
+    assert(dedicated_stop.response.find(R"("ok":true)") != std::string::npos);
+    assert(bridge.command_workers_.load() == Bridge::kMaxCommandWorkers);
     return 0;
 }
 ''',

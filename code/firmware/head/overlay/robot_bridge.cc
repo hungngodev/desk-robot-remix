@@ -445,7 +445,7 @@ void Bridge::Start() {
     config.server_port = 8081;
     config.ctrl_port = 32771;
     config.stack_size = 12288;
-    config.max_uri_handlers = 15;
+    config.max_uri_handlers = 16;
     config.recv_wait_timeout = 2;
     config.send_wait_timeout = 2;
     // ESP-IDF excludes active asynchronous requests from LRU eviction.
@@ -460,6 +460,7 @@ void Bridge::Start() {
              {"/api/ir", HTTP_GET}, {"/api/optics", HTTP_GET},
              {"/api/pose", HTTP_GET},
              {"/api/command", HTTP_POST}, {"/api/face", HTTP_POST},
+             {"/api/stop", HTTP_POST},
              {"/api/camera.jpg", HTTP_GET},
              {"/api/camera.mjpg", HTTP_GET},
              {"/api/camera.identity", HTTP_GET},
@@ -684,6 +685,7 @@ bool Bridge::Authorize(httpd_req_t* req) {
 }
 
 esp_err_t Bridge::Json(httpd_req_t* req, int status, const std::string& body) {
+    httpd_resp_set_hdr(req, "X-Desk-Urgent-Stop", "1");
     const char* status_text = "500 Internal Server Error";
     switch (status) {
         case 200: status_text = "200 OK"; break;
@@ -744,6 +746,17 @@ void Bridge::BodyReadTask(void* context) {
     vTaskDelete(nullptr);
 }
 
+void Bridge::StopTask(void* context) {
+    auto* req = static_cast<httpd_req_t*>(context);
+    auto* bridge = static_cast<Bridge*>(req->user_ctx);
+    const auto reply = bridge->Transact("halt", true);
+    bridge->Json(req, reply.status, Envelope(reply.ok, reply.text));
+    httpd_req_async_handler_complete(req);
+    bridge->stop_worker_busy_.store(false, std::memory_order_release);
+    vTaskDelete(nullptr);
+}
+
+
 void Bridge::CommandTask(void* context) {
     // Dispatch /api/command and /api/face bodies off the HTTPD server thread so
     // a slow POST recv or ordinary UART read never delays urgent STOP ingress.
@@ -754,6 +767,7 @@ void Bridge::CommandTask(void* context) {
     httpd_req_async_handler_complete(req);
     vTaskDelete(nullptr);
 }
+
 
 void Bridge::CameraTask(void* context) {
     auto* req = static_cast<httpd_req_t*>(context);
@@ -974,6 +988,22 @@ esp_err_t Bridge::Handle(httpd_req_t* req) {
     const auto framing = InspectHttpFraming(req);
     if (framing.error) return reject(framing.status, framing.error);
     const bool json_route = framing.json_route;
+
+    if (req->method == HTTP_POST && strcmp(req->uri, "/api/stop") == 0) {
+        if (stop_worker_busy_.exchange(true, std::memory_order_acq_rel))
+            return Json(req, 503, Envelope(false, "halt already pending"));
+        httpd_req_t* async_req = nullptr;
+        if (httpd_req_async_handler_begin(req, &async_req) != ESP_OK) {
+            stop_worker_busy_.store(false, std::memory_order_release);
+            return Json(req, 503, Envelope(false, "halt worker unavailable"));
+        }
+        if (xTaskCreate(StopTask, "robot_halt", 8192, async_req, 4, nullptr) != pdPASS) {
+            Json(async_req, 503, Envelope(false, "halt task unavailable"));
+            httpd_req_async_handler_complete(async_req);
+            stop_worker_busy_.store(false, std::memory_order_release);
+        }
+        return ESP_OK;
+    }
 
 #if defined(CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3) && defined(CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED)
     // A capture generation is only unique within a head boot. Check both

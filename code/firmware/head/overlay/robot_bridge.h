@@ -53,6 +53,7 @@ private:
     std::uint32_t next_tx_id_ = 1U;
     std::atomic<bool> body_read_busy_{false};
     std::atomic<int> command_workers_{0};
+    std::atomic<bool> stop_worker_busy_{false};
     static constexpr int kMaxCommandWorkers = 4;
     bool uart_ready_ = false;
     bool enabled_ = false;
@@ -68,6 +69,7 @@ private:
     RealTouchEdges body_cap_edges_{};
     static void BodyReadTask(void* context);
     static void CommandTask(void* context);
+    static void StopTask(void* context);
     static void CameraTask(void* context);
     static void CameraStreamTask(void* context);
 #if defined(CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3) && defined(CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED)

@@ -194,6 +194,7 @@ class HttpHead:
         self.command_lock = asyncio.Lock()
         self._command_generation = 0
         self._command_uncertain = False
+        self._urgent_stop_supported = False
         self.capture_lock = asyncio.Lock()
         self.strict_capture = strict_capture
         self.require_body_protocol = require_body_protocol
@@ -234,6 +235,8 @@ class HttpHead:
             if deadline.expired():
                 raise TimeoutError("Head request deadline expired")
             response.raise_for_status()
+            if response.headers.get("X-Desk-Urgent-Stop") == "1":
+                self._urgent_stop_supported = True
             return response
         except (httpx.HTTPError, ValueError, OSError) as exc:
             task = asyncio.current_task()
@@ -253,9 +256,22 @@ class HttpHead:
             if dispatch_check is not None:
                 dispatch_check()
             try:
-                response = await self._request(
-                    "POST", "/api/command", json={"command": command}
-                )
+                if command == "halt" and self._urgent_stop_supported:
+                    try:
+                        response = await self._request("POST", "/api/stop")
+                    except HeadError as exc:
+                        cause = exc.__cause__
+                        if (not isinstance(cause, httpx.HTTPStatusError)
+                                or cause.response.status_code not in (404, 405)):
+                            raise
+                        self._urgent_stop_supported = False
+                        response = await self._request(
+                            "POST", "/api/command", json={"command": command},
+                        )
+                else:
+                    response = await self._request(
+                        "POST", "/api/command", json={"command": command},
+                    )
                 # A cancellation-resistant adapter may return a late ACK.
                 # It cannot restore motion authority for a revoked request.
                 task = asyncio.current_task()
