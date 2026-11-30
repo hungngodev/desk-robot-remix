@@ -140,6 +140,10 @@ def test_inflated_footprint_near_off_map_unknown_and_unsafe_goal():
 
 def test_unqualified_geometry_and_insufficient_swept_radius_fail_closed():
     _, _, e = fixtures()
+    zero_footprint = route(envelope=replace(e, footprint_radius_mm=0))
+    assert zero_footprint.reason == "unqualified_clearance"
+    assert zero_footprint.status == "rejected"
+    assert zero_footprint.cells == () and zero_footprint.may_execute is False
     assert route(envelope=replace(e, geometry_qualified=False)).reason == "unqualified_clearance"
     assert route(envelope=replace(e, swept_turn_radius_mm=2)).reason == "unqualified_clearance"
     assert route(envelope=replace(e, stopping_margin_mm=True)).reason == "unqualified_clearance"

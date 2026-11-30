@@ -2,7 +2,12 @@
 from itertools import product
 
 import pytest
-from desk_robot.scene_motion import change_fraction, consistent_change_mask, scene_change_mask
+from desk_robot.scene_motion import (
+    change_fraction,
+    consistent_change_mask,
+    registered_scene_change_mask,
+    scene_change_mask,
+)
 
 
 def test_signed_overlap_exhaustive():
@@ -33,13 +38,15 @@ def test_uniform_exposure_and_localized_signed_delta(threshold, offset):
 
 
 @pytest.mark.parametrize("threshold", [float("nan"), float("inf"), -float("inf"), 0, -1, 256,
-                                      True, 16.0])
+                                      True, False, 16.0, None, "16"])
 def test_invalid_threshold_rejected(threshold):
     baseline = bytes([100]) * (64 * 48)
     with pytest.raises(ValueError, match="threshold"):
         scene_change_mask(baseline, baseline, threshold=threshold)
     with pytest.raises(ValueError, match="threshold"):
         change_fraction(baseline, baseline, threshold=threshold)
+    with pytest.raises(ValueError, match="threshold"):
+        registered_scene_change_mask(baseline, baseline, threshold=threshold)
 
 
 @pytest.mark.parametrize("threshold", [1, 255])

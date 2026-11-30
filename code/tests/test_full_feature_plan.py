@@ -264,6 +264,23 @@ def test_superseded_procurement_banner_cannot_recommend_premium_rangers():
     assert "40 VL53L4CD" not in banner
     assert "subject to verifying" in banner
 
+def test_wiring_guide_timeout_matches_shared_wire_limit():
+    """The builder's bus timing note must use the installed firmware limit."""
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    limits = (root / "code/firmware/body/include/TofWireLimits.h").read_text()
+    driver = (root / "code/firmware/body/lib/TofBus/TofBus.cpp").read_text()
+    guide = (root / "docs/hardware/full-feature-wiring-and-shopping.md").read_text()
+    match = re.search(r"kTofWireTimeoutMs\s*=\s*(\d+)U", limits)
+    assert match is not None
+    timeout_ms = int(match.group(1))
+    assert "wire_.setTimeOut(kTofWireTimeoutMs)" in driver
+    documented = re.findall(r"wire_\.setTimeOut\((\d+)\)", guide)
+    assert documented and {int(value) for value in documented} == {timeout_ms}
+    assert f"configured {timeout_ms} ms" in guide
+
+
 def test_usb_calibration_and_cliff_guard_match_real_tof_source_valid_range():
     """Reject 1mm/15mm calibrations for a driver that discards <30mm."""
     import re
