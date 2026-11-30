@@ -334,7 +334,7 @@ async def test_activity_reconsideration_round_robins_enabled_pets_with_one_speak
 
 @pytest.mark.parametrize(("count", "blocked_ticks"), [(2, 1), (3, 2), (4, 3), (5, 3)])
 async def test_activity_cooldown_does_not_consume_fleet_rotation(
-    fleet, tmp_path, count, blocked_ticks,
+    fleet, tmp_path, monkeypatch, count, blocked_ticks,
 ):
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     pet = PetController(
@@ -345,16 +345,20 @@ async def test_activity_cooldown_does_not_consume_fleet_rotation(
     for robot_id in robot_ids:
         pet.states[robot_id].enabled = True
     offers = []
+    now = 0.0
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now))
+    pet._group_last_spoken = now
 
     async def record_offer(robot_id, change, generation, **kwargs):
         offers.append(robot_id)
-        pet._group_last_spoken = time.monotonic()
+        pet._group_last_spoken = now
 
     pet._speak = record_offer
     try:
         for _ in robot_ids:
-            pet._group_last_spoken = time.monotonic() - 121
+            now += 121
             pet._reconsider_activity()
+            assert pet._speech_task is not None
             await pet._speech_task
             previous = pet._speech_task
             for _ in range(blocked_ticks):
@@ -405,7 +409,9 @@ async def test_activity_skips_quiet_docked_peers_without_consuming_human_priorit
         await pet.close()
 
 
-async def test_activity_skips_extra_personality_wait_without_blocking_peers(fleet, tmp_path):
+async def test_activity_skips_extra_personality_wait_without_blocking_peers(
+    fleet, tmp_path, monkeypatch,
+):
     fleet.robots[0] = fleet.robots[0].model_copy(update={"personality_profile": "calm"})
     fleet.robots[1] = fleet.robots[1].model_copy(update={"personality_profile": "curious"})
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -416,20 +422,23 @@ async def test_activity_skips_extra_personality_wait_without_blocking_peers(flee
     for robot in fleet.robots[:2]:
         pet.states[robot.id].enabled = True
     offers = []
+    now = 130.0
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now))
+    pet._group_last_spoken = 0.0
 
     async def record_offer(robot_id, change, generation, **kwargs):
         offers.append(robot_id)
 
     pet._speak = record_offer
     try:
-        pet._group_last_spoken = time.monotonic() - 130
         pet._reconsider_activity()
         assert pet._speech_task is not None
         await pet._speech_task
         assert offers == ["robot-02"]
         assert pet.states["robot-01"].last_activity_decision == "defer"
-        pet._group_last_spoken = time.monotonic() - 190
+        now = 190.0
         pet._reconsider_activity()
+        assert pet._speech_task is not None
         await pet._speech_task
         assert offers == ["robot-02", "robot-01"]
     finally:

@@ -1,6 +1,7 @@
 """Three low-cost VL53L0X side/rear directions emit read-only pet events."""
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from desk_robot.config import load_settings
@@ -550,7 +551,7 @@ def test_deadband_never_establishes_far_baseline(hardware, reset):
 
 @pytest.mark.parametrize("lane", range(5))
 @pytest.mark.parametrize("age", [-1, 199, 200, 201, True])
-async def test_critical_lane_age_controls_operator_permit(lane, age):
+async def test_critical_lane_age_controls_operator_permit(lane, age, monkeypatch):
     from pathlib import Path
 
     from desk_robot.config import load_settings
@@ -565,6 +566,8 @@ async def test_critical_lane_age_controls_operator_permit(lane, age):
     robot.motion_enabled = True
     ages = [30] * 5
     ages[lane] = age
+    # Hold transport time at zero to test the sensor age boundary in isolation.
+    monkeypatch.setattr("desk_robot.controller.time", SimpleNamespace(monotonic=lambda: 100.0))
 
     class Head:
         async def status(self):
