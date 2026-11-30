@@ -7,6 +7,7 @@ import json
 import stat
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -458,18 +459,25 @@ async def test_foreign_or_fabricated_audio_receipt_cannot_join_camera_bench(
     "privacy_regrant", "reference_overwrite", "discarded_write",
     "short_output", "other_boot", "missing_privacy_epoch",
 ])
-async def test_camera_aec_concurrency_cannot_hide_consent_or_codec_fault(failure):
+async def test_camera_aec_concurrency_cannot_hide_consent_or_codec_fault(failure, monkeypatch):
     """Changing mic permission or losing playback integrity voids A/V evidence."""
+    clock = [100.0]
+    audio_fault_observed = asyncio.Event()
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
     class Head:
         def __init__(self):
             self._last_camera = None
             self.audio_reads = 0
 
         async def stream_frames(self):
-            for seq in range(12):
-                await asyncio.sleep(.02)
+            for seq in range(3):
+                clock[0] += .02
                 self._last_camera = (73, seq + 1, (seq + 1) * 20_000)
-                yield JPEG, time.monotonic()
+                yield JPEG, clock[0]
+            # Exercise fault admission independently of runner scheduling.
+            await asyncio.wait_for(audio_fault_observed.wait(), timeout=2)
+            clock[0] = 100.17
 
         async def status(self):
             return {"robot_id": "robot-01"}
@@ -502,6 +510,8 @@ async def test_camera_aec_concurrency_cannot_hide_consent_or_codec_fault(failure
                 sample["boot"] = 74
             elif failure == "missing_privacy_epoch":
                 del sample["microphone_privacy_epoch"]
+            if self.audio_reads >= 2:
+                audio_fault_observed.set()
             return sample
 
     head = Head()
