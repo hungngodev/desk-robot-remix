@@ -197,7 +197,10 @@ async def test_group_budget_includes_context_preparation(fleet, monkeypatch, tmp
 async def test_group_budget_is_not_renewed_after_context_setup(fleet, monkeypatch, tmp_path):
     from desk_robot import conversation as conversation_module
 
-    budget = 0.5
+    # Inspect the requested absolute budget, then expire at the lock boundary.
+    # Real context setup/OS scheduling must not expire it before that inspection;
+    # the neighboring timeout test separately exercises elapsed-time expiry.
+    budget = 60.0
     monkeypatch.setattr(conversation_module, "_GROUP_ACTIVITY_TIMEOUT_S", budget)
     loop = asyncio.get_running_loop()
     original_timeout_at = asyncio.timeout_at
@@ -206,11 +209,11 @@ async def test_group_budget_is_not_renewed_after_context_setup(fleet, monkeypatc
 
     def capture_timeout_at(deadline):
         deadlines.append(deadline)
-        return original_timeout_at(deadline)
+        return original_timeout_at(loop.time())
 
     async def delayed_read(func, *args, **kwargs):
         prep_starts.append(loop.time())
-        await asyncio.sleep(0.03)
+        await asyncio.sleep(0)
         return func(*args, **kwargs)
 
     monkeypatch.setattr(asyncio, "timeout_at", capture_timeout_at)

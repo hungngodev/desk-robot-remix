@@ -10156,9 +10156,15 @@ def test_pet_timing_parameters_preserve_valid_numeric_boundaries(fleet, tmp_path
 
 
 async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
-    fleet, tmp_path,
+    fleet, tmp_path, monkeypatch,
 ):
     """B026: temporary busy floor defers and re-evaluates once, subject to TTL/vetoes."""
+    now = [time.monotonic()]
+    # Patch this owner's clock only, never asyncio's global monotonic clock.
+    # Disk/thread scheduling must not spend the scenario's synthetic receipt TTL.
+    monkeypatch.setattr(
+        "desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now[0], time=time.time),
+    )
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
     conversation = Conversation(fleet, GroundedChat(), speaker, memory=memory)
@@ -10170,20 +10176,30 @@ async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 1
 
+    def occupy_floor():
+        task = asyncio.create_task(asyncio.Event().wait())
+        conversation.active = task
+        return task
+
+    async def release_floor(task):
+        conversation.active = None
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
     try:
         # 1. Busy group floor defers touch_tap and re-evaluates once after floor frees inside TTL.
-        floor_task = asyncio.create_task(asyncio.sleep(0.5))
-        conversation.active = floor_task
+        floor_task = occupy_floor()
         await pet._remember_touch(
-            "robot-01", 1, "touch_tap", "First gentle tap", received_at=time.monotonic(),
+            "robot-01", 1, "touch_tap", "First gentle tap", received_at=now[0],
         )
         assert state.last_initiative_suppression == "deferred_floor_busy"
         assert state.last_initiative_gate_reason == "deferred_floor_busy"
         assert state.deferred_speech_candidate is not None
         assert speaker.spoken == []
         # Repeated taps coalesce to a single candidate without replay.
+        now[0] += 0.01
         await pet._remember_touch(
-            "robot-01", 1, "touch_tap", "Coalesced second tap", received_at=time.monotonic(),
+            "robot-01", 1, "touch_tap", "Coalesced second tap", received_at=now[0],
         )
         assert state.deferred_speech_candidate[0].description == "Coalesced second tap"
         pending = state.deferred_speech_candidate
@@ -10195,39 +10211,49 @@ async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
         )
         assert state.last_initiative_suppression == "deferred_floor_busy"
         assert state.deferred_speech_candidate is pending
-        floor_task.cancel()
-        await asyncio.gather(floor_task, return_exceptions=True)
-        conversation.active = None
+        await release_floor(floor_task)
         await wait_for(lambda: state.spoken == 1)
         assert len(speaker.spoken) == 1
 
-        # 2. Expiry past max_observation_age before floor frees drops candidate cleanly.
+        # 2. An already-expired receipt cannot queue, even while the floor is busy.
         pet._group_last_spoken = -math.inf
         pet._admitted_event_kinds.clear()
-        conversation.active = asyncio.create_task(asyncio.sleep(0.5))
-        stale_t = time.monotonic() - 0.30
+        floor_task = occupy_floor()
+        stale_t = now[0] - 0.30
         await pet._remember_touch(
             "robot-01", 1, "touch_double", "Stale tap", received_at=stale_t,
         )
         assert state.deferred_speech_candidate is None
-        conversation.active.cancel()
-        await asyncio.gather(conversation.active, return_exceptions=True)
-        conversation.active = None
+        assert state.last_initiative_suppression == "event_expired_before_admission"
+        await release_floor(floor_task)
+
+        # A fresh queued receipt must also expire before a delayed floor release.
+        floor_task = occupy_floor()
+        await pet._remember_touch(
+            "robot-01", 1, "touch_double", "Expires in queue", received_at=now[0],
+        )
+        assert state.deferred_speech_candidate is not None
+        deferred = state.deferred_speech_task
+        now[0] += 0.251
+        await release_floor(floor_task)
+        await asyncio.wait_for(deferred, timeout=1)
+        assert state.deferred_speech_candidate is None
+        assert state.last_initiative_suppression == "event_expired_before_admission"
+        assert len(speaker.spoken) == 1
 
         # 3. Quiet cancellation starts a separate admission window after case 1.
         pet._group_last_spoken = -math.inf
         pet._admitted_event_kinds.clear()
-        conversation.active = asyncio.create_task(asyncio.sleep(0.5))
+        floor_task = occupy_floor()
         await pet._remember_touch(
-            "robot-01", 1, "touch_tap", "Quiet vetoed tap", received_at=time.monotonic(),
+            "robot-01", 1, "touch_tap", "Quiet vetoed tap", received_at=now[0],
         )
         assert state.deferred_speech_candidate is not None
+        deferred = state.deferred_speech_task
         await pet.set_quiet("robot-01", True)
         assert state.deferred_speech_candidate is None
-        conversation.active.cancel()
-        await asyncio.gather(conversation.active, return_exceptions=True)
-        conversation.active = None
-        await asyncio.sleep(0.05)
+        await release_floor(floor_task)
+        await asyncio.gather(deferred, return_exceptions=True)
         assert len(speaker.spoken) == 1
     finally:
         if conversation.active is not None:
