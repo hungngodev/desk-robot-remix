@@ -37,7 +37,17 @@ select candidate source or use the candidate's own environment.
   fixture used `-1000.0` for prior speech, which the current policy deliberately
   rejects as an invalid monotonic timestamp. The unset value is `-math.inf`.
   Reset the independent quiet-cancellation case to that sentinel and retain a
-  diagnostic assertion before quiet is toggled. Verification is in progress.
+  diagnostic assertion before quiet is toggled. Ruff and 32 focused tests pass.
+- Recovered APDS analog saturation clear/retry logic, body haptic movement
+  inhibition, and the production NVS calibration decoder with the local upgrade
+  regression. Kept GitHub's stronger IMU continuity and stored checksum tests.
+- Fixed a recovered haptic defect: an attempted HIGH with failed readback can
+  still fire the monostable. Retain the possible edge tail until both timing
+  windows and verified LOW permit recovery. A C++11 regression exits 1 with the
+  old completion branch and 0 after the fix. Rollover cases also pass.
+- Configured the body build with sanitizers and the installed macOS SDK C++
+  headers (the default toolchain lookup lacked `cstddef`). All 63 CTest cases
+  passed in 17.23 seconds. Logs are in private recovery storage.
 
 ## Remaining execution
 

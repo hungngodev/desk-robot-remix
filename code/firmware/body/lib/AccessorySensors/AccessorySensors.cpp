@@ -86,6 +86,7 @@ void AccessorySensors::invalidate_cached() {
 #if DESK_ROBOT_ENABLE_HAPTIC
   haptic_.fault();
   haptic_needs_low_ = true;  // retry deassertion after a bus/mux fault
+  data_.haptic_busy = haptic_.motion_inhibited(last_ms_, haptic_needs_low_);
 #endif
   for (auto& sample : data_.angle) sample.valid = false;
 }
@@ -175,7 +176,7 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
 #endif
   next_lane_ = 1;
   started_ = false;
-  sht_pending_ = ads_pending_ = false;
+  sht_pending_ = ads_pending_ = apds_pgsat_pending_clear_ = false;
   gesture_.restart();
   nfc_collection_enabled_ = false;
   nfc_pending_probe_ = false;
@@ -362,21 +363,35 @@ void AccessorySensors::gesture_proximity(std::uint32_t now_ms) {
   if (p.present) {
     std::uint8_t status = 0, raw = 0;
     p.valid = false;
-    // APDS9960 STATUS.PVALID is cleared by reading PDATA. An ACK alone
-    // does not establish a new proximity conversion (AV02-4191EN).
-    if (!read(0x39, 0x93, &status, 1)) {
+    // APDS9960 STATUS.PVALID is cleared by reading PDATA. STATUS.PGSAT latches
+    // analog saturation across proximity/gesture cycles until PICLEAR (0xE5).
+    if (apds_pgsat_pending_clear_) {
+      p.analog_saturated = true;
       gesture_.invalidate();
-    } else if (apds_proximity_ready(status)) {
-      if (!read(0x39, 0x9C, &raw, 1)) {
-        gesture_.invalidate();
-      } else {
-        p.raw = raw;
-        // Full-scale proximity cannot resolve distance or establish a new event.
-        if (p.saturated()) {
+      apds_pgsat_pending_clear_ = !write_command(0x39, 0xE5);
+    } else if (!read(0x39, 0x93, &status, 1)) {
+      gesture_.invalidate();
+    } else if (apds_proximity_analog_saturated(status)) {
+      p.analog_saturated = true;
+      gesture_.invalidate();
+      if (apds_proximity_ready(status)) {
+        if (read(0x39, 0x9C, &raw, 1)) p.raw = raw;
+      }
+      apds_pgsat_pending_clear_ = !write_command(0x39, 0xE5);
+    } else {
+      p.analog_saturated = false;
+      if (apds_proximity_ready(status)) {
+        if (!read(0x39, 0x9C, &raw, 1)) {
           gesture_.invalidate();
         } else {
-          p.valid = true;
-          p.at_ms = now_ms;
+          p.raw = raw;
+          // Full-scale proximity cannot resolve distance or establish a new event.
+          if (p.saturated()) {
+            gesture_.invalidate();
+          } else {
+            p.valid = true;
+            p.at_ms = now_ms;
+          }
         }
       }
     }
@@ -654,6 +669,8 @@ void AccessorySensors::haptic_step(std::uint32_t now_ms) {
     haptic_needs_low_ = true;
     invalidate_cached(); // do not preserve old dock evidence on bus failure
   }
+  haptic_.settle_motion_window(now_ms, haptic_needs_low_);
+  data_.haptic_busy = haptic_.motion_inhibited(now_ms, haptic_needs_low_);
 }
 #endif
 
@@ -858,6 +875,10 @@ bool AccessorySensors::poll(std::uint32_t now_ms,
     invalidate_cached();
     return false;
   }
+#if DESK_ROBOT_ENABLE_HAPTIC
+  haptic_.settle_motion_window(now_ms, haptic_needs_low_);
+  data_.haptic_busy = haptic_.motion_inhibited(now_ms, haptic_needs_low_);
+#endif
   return true;
 }
 } // namespace desk_robot

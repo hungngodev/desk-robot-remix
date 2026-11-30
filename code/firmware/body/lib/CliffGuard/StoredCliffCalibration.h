@@ -128,4 +128,16 @@ inline bool decode_bound_calibration(const BoundStoredCliffCalibration& bytes,
   return decode_stored_calibration(payload, config);
 }
 
+// Production NVS requires exact 50-byte owner-bound length; legacy 40-byte v1
+// records fail closed and require a one-time local physical recalibration.
+inline bool decode_nvs_bound_calibration(const std::uint8_t* bytes,
+                                         std::size_t length,
+                                         const CliffCalibrationOwner& owner,
+                                         CliffConfig& config) noexcept {
+  BoundStoredCliffCalibration bound{};
+  if (!bytes || length != bound.size()) return false;
+  std::copy_n(bytes, bound.size(), bound.begin());
+  return decode_bound_calibration(bound, owner, config);
+}
+
 }  // namespace desk_robot

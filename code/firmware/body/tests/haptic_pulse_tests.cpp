@@ -191,6 +191,18 @@ static void check_unknown_completion(std::uint32_t start) {
 }
 
 int main() try {
+ for (std::uint32_t start : {100U, 0xffffff80U}) {
+   HapticPulse uncertain;
+   uncertain.configure(true);
+   CHECK(uncertain.request(start));
+   uncertain.completed(HapticPulse::Action::TurnOn, false, start);
+   CHECK(uncertain.motion_inhibited(start));
+   uncertain.completed(HapticPulse::Action::TurnOff, true, start + 20U);
+   CHECK(uncertain.motion_inhibited(start + 70U));
+   CHECK(uncertain.motion_inhibited(start + 249U));
+   CHECK(!uncertain.motion_inhibited(start + 250U));
+   CHECK(!uncertain.ready());
+ }
  check_unknown_completion(100U);
  check_unknown_completion(0xfffffffeU);
  check_request_storm(100U);
@@ -207,6 +219,7 @@ int main() try {
  HapticPulse h;
  CHECK(!h.request(10));
  h.configure(true);
+ CHECK(!h.motion_inhibited(100));
  CHECK(h.request(100));
  CHECK(!h.request(101));
  CHECK(h.next(120,false)==HapticPulse::Action::None);
@@ -215,10 +228,16 @@ int main() try {
  CHECK(h.next(180,true)==HapticPulse::Action::TurnOn);
  h.completed(HapticPulse::Action::TurnOn,true,180);
  CHECK(h.active());
+ CHECK(h.motion_inhibited(180) && h.motion_inhibited(269));
  CHECK(!h.request(181));
  CHECK(h.next(270,false)==HapticPulse::Action::TurnOff);
  h.completed(HapticPulse::Action::TurnOff,true,270);
  CHECK(!h.active());
+ // Remains inhibited throughout the 250 ms one-shot window from TurnOn (180..429).
+ CHECK(h.motion_inhibited(270) && h.motion_inhibited(429));
+ CHECK(!h.motion_inhibited(430));
+ h.settle_motion_window(430);
+ CHECK(!h.motion_inhibited(430));
  CHECK(!h.request(500));
  CHECK(h.request(1680));
  CHECK(h.next(1931,true)==HapticPulse::Action::None);

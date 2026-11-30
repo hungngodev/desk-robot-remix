@@ -267,6 +267,38 @@ void restored_freshness_expires_across_uint32_rollover() {
     CHECK(guard.evaluate(next));
   }
 }
+void nvs_upgrade_rejects_legacy_40_byte_blob_and_recalibrates() {
+  constexpr CliffCalibrationOwner unit_a{0x24, 1, 2, 3, 4, 5};
+  constexpr CliffCalibrationOwner unit_b{0x24, 1, 2, 3, 4, 6};
+  const auto legacy_v1 = encode_stored_calibration(measured_config());
+  static_assert(legacy_v1.size() == 40U, "v1 NVS record must stay 40 bytes");
+  static_assert(BoundStoredCliffCalibration{}.size() == 50U,
+                "owner-bound NVS record must be 50 bytes");
+
+  CliffConfig decoded{};
+  CHECK(!decode_nvs_bound_calibration(legacy_v1.data(), legacy_v1.size(), unit_a, decoded));
+  CHECK(!decoded.calibrated);
+  const auto bound = encode_bound_calibration(measured_config(), unit_a);
+  CHECK(!decode_nvs_bound_calibration(nullptr, bound.size(), unit_a, decoded));
+  CHECK(!decode_nvs_bound_calibration(bound.data(), bound.size() - 1U, unit_a, decoded));
+  CHECK(!decode_nvs_bound_calibration(bound.data(), bound.size(), unit_b, decoded));
+
+  // Simulated upgrade: 40-byte v1 NVS boots Unconfigured until fresh calibration writes 50B.
+  CliffGuard upgraded_guard;
+  CHECK(!decode_nvs_bound_calibration(legacy_v1.data(), legacy_v1.size(), unit_a, decoded));
+  for (std::uint8_t lane = 0; lane < kCliffSensorCount; ++lane)
+    upgraded_guard.sample(lane, lane == 4 ? 300 : 45, true, 10U);
+  CHECK(!upgraded_guard.evaluate(10U));
+  CHECK(upgraded_guard.fault() == CliffFault::Unconfigured);
+
+  CHECK(decode_nvs_bound_calibration(bound.data(), bound.size(), unit_a, decoded));
+  CHECK(upgraded_guard.configure(decoded));
+  CHECK(!upgraded_guard.try_rearm(11U));
+  for (std::uint8_t lane = 0; lane < kCliffSensorCount; ++lane)
+    upgraded_guard.sample(lane, lane == 4 ? 300 : 45, true, 12U);
+  CHECK(upgraded_guard.try_rearm(12U));
+  CHECK(upgraded_guard.evaluate(12U));
+}
 }  // namespace
 
 int main() {
@@ -277,6 +309,7 @@ int main() {
     corrupt_thresholds_with_valid_checksum();
     valid_legacy_record_still_requires_rearm();
     bound_record_refuses_other_wroom_and_corruption();
+    nvs_upgrade_rejects_legacy_40_byte_blob_and_recalibrates();
     bound_record_checks_both_checksums_and_semantic_bounds();
     restored_freshness_expires_across_uint32_rollover();
   } catch (const std::exception& error) {

@@ -73,7 +73,13 @@ constexpr bool exposure_matrix(unsigned atime) {
 constexpr bool proximity_status_matrix(unsigned status) {
   return status == 256U ||
       (desk_robot::apds_proximity_ready(static_cast<std::uint8_t>(status)) ==
-          ((status & 2U) != 0U) && proximity_status_matrix(status + 1U));
+          ((status & 2U) != 0U) &&
+       desk_robot::apds_proximity_analog_saturated(
+           static_cast<std::uint8_t>(status)) == ((status & 0x40U) != 0U) &&
+       desk_robot::apds_proximity_valid(static_cast<std::uint8_t>(status), 42U) ==
+           ((status & 0x42U) == 0x02U) &&
+       !desk_robot::apds_proximity_valid(static_cast<std::uint8_t>(status), 255U) &&
+       proximity_status_matrix(status + 1U));
 }
 constexpr bool proximity_matrix(unsigned raw) {
   return raw == 256U ||
@@ -85,7 +91,7 @@ constexpr bool proximity_matrix(unsigned raw) {
 static_assert(apds_test::status_matrix(0), "ALS flags must remain independent of other status bits");
 static_assert(apds_test::exposure_matrix(0), "All exposure/channel saturation boundaries must hold");
 static_assert(apds_test::proximity_status_matrix(0),
-              "Only PVALID establishes proximity conversion readiness");
+              "PVALID and clear PGSAT establish proximity conversion readiness");
 static_assert(apds_test::proximity_matrix(0), "Only the proximity byte rail is digitally saturated");
 
 // Cross status flags with each exposure boundary, rather than testing them

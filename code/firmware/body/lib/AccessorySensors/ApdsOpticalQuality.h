@@ -38,10 +38,20 @@ constexpr ApdsRgbcQuality apds_rgbc_quality(
                                         clear, red, green, blue);
 }
 // STATUS bit 1 signals an unread completed proximity conversion.
+// STATUS bit 6 (PGSAT) latches on analog photodiode/TIA saturation across
+// proximity or gesture cycles until cleared via PICLEAR (0xE5).
 constexpr bool apds_proximity_ready(std::uint8_t status) {
   return (status & 0x02U) != 0U;
 }
+constexpr bool apds_proximity_analog_saturated(std::uint8_t status) {
+  return (status & 0x40U) != 0U;
+}
 constexpr bool apds_proximity_saturated(std::uint8_t raw) {
   return raw == 0xffU;
+}
+constexpr bool apds_proximity_valid(std::uint8_t status, std::uint8_t raw) {
+  return apds_proximity_ready(status) &&
+         !apds_proximity_analog_saturated(status) &&
+         !apds_proximity_saturated(raw);
 }
 } // namespace desk_robot

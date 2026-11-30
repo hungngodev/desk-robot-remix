@@ -456,10 +456,69 @@ int main() {
         }
       }
       CHECK(trace.callbacks == 1U);
+      std::uint32_t recovery_ms = 0;
       for (std::uint32_t ms = 3460; ms < 3550; ms += 12) {
         s.poll(ms, trace_cb, &trace);
+        if (l5.mcp_olatb == 0x00U && recovery_ms == 0) {
+          recovery_ms = ms;
+          break;
+        }
       }
-      CHECK(l5.mcp_olatb == 0x00U); // LOW retry still completed after recovery
+      CHECK(recovery_ms != 0 && l5.mcp_olatb == 0x00U); // LOW retry still completed
+      // Wait for both 250 ms monostable (from <=3248) and 50 ms post-TurnOff (>=3460).
+      CHECK(s.haptic_busy(recovery_ms));
+      CHECK(s.haptic_busy(recovery_ms + 49U));
+      CHECK(!s.haptic_busy(recovery_ms + 50U));
+      s.poll(recovery_ms + 50U);
+      CHECK(!s.readings().haptic_busy);
+    }
+
+    {
+      // Immediate busy state on TurnOn, through TurnOff + monostable tail recovery,
+      // plus 50 ms post-TurnOff hold when LOW recovery completes after 250 ms.
+      TwoWire w;
+      w.dock_gpioA = 0x0C;
+      w.optional_gpioB = 0x09;
+      desk_robot::AccessorySensors s;
+      CHECK(s.begin(w));
+      CHECK(!s.haptic_busy(0) && !s.readings().haptic_busy);
+      CHECK(s.request_haptic(1));
+      scan(s, 0, 48); // TurnOn fires at 48 ms
+      CHECK(w.mcp_olatb == 0x04U);
+      CHECK(s.haptic_busy(48) && s.readings().haptic_busy);
+      scan(s, 60, 132); // TurnOff clears OLATB at 132 ms (7 slots later)
+      CHECK(w.mcp_olatb == 0x00U);
+      CHECK(s.haptic_busy(132) && s.haptic_busy(297)); // inside 250ms tail from 48ms
+      CHECK(!s.haptic_busy(298)); // 48 + 250 = 298ms and 132 + 50 = 182ms
+      s.poll(300);
+      CHECK(!s.readings().haptic_busy);
+
+      // Late TurnOff recovery after 250 ms enforces the 50 ms post-TurnOff tail.
+      TwoWire w2;
+      w2.dock_gpioA = 0x0C;
+      w2.optional_gpioB = 0x09;
+      desk_robot::AccessorySensors s2;
+      CHECK(s2.begin(w2));
+      CHECK(s2.request_haptic(1));
+      scan(s2, 0, 48); // TurnOn at 48 ms
+      CHECK(w2.mcp_olatb == 0x04U);
+      w2.fail_mcp_register_write = true;
+      scan(s2, 60, 324); // TurnOff fails; owed LOW stays pending past 250 ms
+      CHECK(w2.mcp_olatb == 0x04U && s2.haptic_busy(324));
+      w2.fail_mcp_register_write = false;
+      std::uint32_t late_off_ms = 0;
+      for (std::uint32_t ms = 336; ms <= 408; ms += 12) {
+        s2.poll(ms);
+        if (w2.mcp_olatb == 0x00U && late_off_ms == 0) {
+          late_off_ms = ms;
+          break;
+        }
+      }
+      CHECK(late_off_ms >= 336U && w2.mcp_olatb == 0x00U);
+      CHECK(s2.haptic_busy(late_off_ms) && s2.haptic_busy(late_off_ms + 49U));
+      CHECK(!s2.haptic_busy(late_off_ms + 50U));
+      s2.poll(late_off_ms + 50U);
+      CHECK(!s2.readings().haptic_busy);
     }
 
     std::cout << "PASS guarded haptic register IO, dock-first, fault and mux\n";

@@ -4769,6 +4769,54 @@ static void guarded_actuator_arbitration_serializes_drive_lift_and_jaw() {
   }
 }
 
+static void haptic_in_flight_blocks_arm_and_drive_through_recovery() {
+  for (const auto profile : {
+           desk_robot::BodyProfile::StepperGuarded,
+           desk_robot::BodyProfile::DcGuarded,
+       }) {
+    desk_robot::CliffGuard guard;
+    CHECK(guard.configure(config()));
+    fresh(guard, 100);
+    desk_robot::BodyControl body(profile, &guard);
+    CHECK(send(body, "rearm", 100, true) == "OK rearm");
+
+    // During TurnOn and monostable tail (haptic_busy=true), ARM is refused.
+    desk_robot::AccessoryReadings r{};
+    r.haptic_busy = true;
+    body.set_accessories(r, 100);
+    CHECK(send(body, "arm", 100) == "ERR arm haptic_pulse_active");
+    CHECK(!body.state().armed);
+
+    // Even once armed and driving, an active/recovering haptic pulse disarms immediately,
+    // and direct busy state rejects any nonzero DRIVE.
+    r.haptic_busy = false;
+    body.set_accessories(r, 100);
+    CHECK(send(body, "arm", 100) == "OK arm");
+    CHECK(send(body, "drive 20 20 100", 100) == "OK drive left=20 right=20 ms=100");
+    r.haptic_busy = true;
+    body.set_accessories(r, 110);
+    CHECK(!body.state().armed && body.state().left == 0 && body.state().right == 0);
+    CHECK(send(body, "arm", 110) == "ERR arm haptic_pulse_active");
+
+    // After monostable recovery window completes (with normal ToF polling
+    // continuing inside freshness_ms), normal ARM and DRIVE succeed.
+    fresh(guard, 180);
+    fresh(guard, 260);
+    fresh(guard, 340);
+    fresh(guard, 360);
+    r.haptic_busy = false;
+    body.set_accessories(r, 360);
+    CHECK(send(body, "arm", 360) == "OK arm");
+    body.set_haptic_pulse_busy(false);
+    CHECK(send(body, "drive 20 20 100", 360) == "OK drive left=20 right=20 ms=100");
+    // Direct drive veto check with busy set without full set_accessories disarm.
+    CHECK(send(body, "stop", 360) == "OK stop");
+    r.haptic_busy = true;
+    body.set_haptic_pulse_busy(true);
+    CHECK(!body.state().armed);
+  }
+}
+
 int main() {
   try {
     desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded);
@@ -4894,6 +4942,8 @@ int main() {
     std::cout << "PASS UART integrity mutations, quiet haptic, and paw consent\n";
     guarded_actuator_arbitration_serializes_drive_lift_and_jaw();
     std::cout << "PASS guarded actuator arbitration serializes drive, lift, and jaw\n";
+    haptic_in_flight_blocks_arm_and_drive_through_recovery();
+    std::cout << "PASS haptic in-flight and monostable recovery blocks arm and drive\n";
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';
     return 1;

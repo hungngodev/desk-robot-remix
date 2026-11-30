@@ -1470,6 +1470,57 @@ int main() {
       optical_wire.apds_pdata = 255;
       poll_cycle();
       CHECK(!prox.valid && prox.saturated() && prox.at_ms == recovered_at);
+
+      // PGSAT (bit 6) latches analog saturation even with non-0xFF PDATA until PICLEAR (0xE5).
+      optical_wire.apds_status = 0x42; // PGSAT | PVALID
+      optical_wire.apds_pdata = 120;
+      const auto before_pgsat_reads = optical_wire.apds_pdata_reads;
+      const auto before_piclear = optical_wire.apds_piclear_writes;
+      poll_cycle();
+      CHECK(!prox.valid && prox.saturated() && prox.analog_saturated);
+      CHECK(prox.raw == 120U && prox.at_ms == recovered_at);
+      CHECK(optical_wire.apds_pdata_reads == before_pgsat_reads + 1U);
+      CHECK(optical_wire.apds_piclear_writes == before_piclear + 1U);
+      CHECK((optical_wire.apds_status & 0x40U) == 0U);
+
+      // After PICLEAR clears PGSAT, independent gesture FIFO processing still works
+      // without waiting for PVALID, and later clean PDATA recovers normally.
+      optical_wire.apds_status = 0x00;
+      optical_wire.apds_gesture_status = 1;
+      optical_wire.apds_gesture_fifo = {80, 20, 50, 50, 50, 50, 50, 50,
+                                        20, 80, 50, 50};
+      poll_cycle();
+      optical_wire.apds_gesture_status = 0;
+      poll_cycle();
+      CHECK(!prox.valid && !prox.analog_saturated);
+      CHECK(prox.gesture_events == 2U && prox.gesture_direction == 1U);
+
+      optical_wire.apds_status = 0x02;
+      optical_wire.apds_pdata = 88;
+      poll_cycle();
+      CHECK(prox.valid && !prox.saturated() && prox.raw == 88U &&
+            prox.at_ms > recovered_at);
+      const auto clean_at = prox.at_ms;
+
+      // Failed PICLEAR write must hold recovery closed across subsequent cycles until cleared.
+      optical_wire.apds_status = 0x42;
+      optical_wire.apds_pdata = 99;
+      optical_wire.fail_apds_piclear_write = true;
+      poll_cycle();
+      CHECK(!prox.valid && prox.saturated() && prox.at_ms == clean_at);
+      optical_wire.apds_status = 0x02;
+      optical_wire.apds_pdata = 65;
+      poll_cycle();
+      CHECK(!prox.valid && prox.saturated() && prox.at_ms == clean_at);
+      optical_wire.fail_apds_piclear_write = false;
+      poll_cycle(); // retries and succeeds PICLEAR before trusting PDATA
+      CHECK(!prox.valid && prox.at_ms == clean_at);
+      CHECK(optical_wire.apds_piclear_writes == before_piclear + 2U);
+      optical_wire.apds_status = 0x02;
+      optical_wire.apds_pdata = 65;
+      poll_cycle();
+      CHECK(prox.valid && !prox.saturated() && prox.raw == 65U &&
+            prox.at_ms > clean_at);
       CHECK(!optical_wire.unsafe_parallel_mux);
     }
     CHECK(read.climate.present && read.climate.valid);

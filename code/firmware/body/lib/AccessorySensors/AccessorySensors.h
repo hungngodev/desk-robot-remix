@@ -61,6 +61,14 @@ class AccessorySensors {
     return false;
 #endif
   }
+  bool haptic_busy(std::uint32_t now_ms) const {
+#if DESK_ROBOT_ENABLE_HAPTIC
+    return haptic_.motion_inhibited(now_ms, haptic_needs_low_);
+#else
+    (void)now_ms;
+    return false;
+#endif
+  }
   // Optional PN532 toy tag acquisition defaults OFF and requires explicit
   // runtime opt-in. Revoking consent retires any active scan immediately.
   void set_nfc_collection_enabled(bool enabled, std::uint32_t now_ms);
@@ -84,6 +92,7 @@ class AccessorySensors {
 #endif
   bool sht_pending_ = false;
   std::uint32_t sht_started_ = 0;
+  bool apds_pgsat_pending_clear_ = false;
   bool ads_pending_ = false;
   std::uint8_t ads_channel_ = 0;
   std::uint32_t ads_started_ = 0;

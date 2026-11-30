@@ -573,6 +573,7 @@ void BodyControl::set_accessories(const AccessoryReadings& readings,
   const bool was_armed = state_.armed;
   latch_expired_control_lease(now_ms);
   state_.accessories = readings;
+  set_haptic_pulse_busy(readings.haptic_busy);
   if (wheel_capture_configured_) {
     // Capture only real per-conversion AS5600 provenance from the 0x71 bus.
     // Independent channels may be sampled at different times, so these
@@ -1943,6 +1944,10 @@ void BodyControl::execute(const char* line, std::size_t length,
                     "ERR arm touch_active" : "ERR arm touch_baseline_pending");
       return;
     }
+    if (haptic_pulse_busy_) {
+      format_reply(reply, capacity, "ERR arm haptic_pulse_active");
+      return;
+    }
     if (guarded_motion_profile() &&
         (guard_ == nullptr || !guard_->evaluate(now_ms))) {
       format_reply(reply, capacity, "ERR arm safety_interlock");
@@ -2012,6 +2017,11 @@ void BodyControl::execute(const char* line, std::size_t length,
       if (guarded_motion_profile() && (first != 0 || second != 0) &&
           (lift_moving || grip_moving)) {
         format_reply(reply, capacity, "ERR drive actuator_busy");
+        return;
+      }
+      if ((first != 0 || second != 0) && haptic_pulse_busy_) {
+        stop_motion();
+        format_reply(reply, capacity, "ERR drive haptic_pulse_active");
         return;
       }
       state_.left = limited_speed(first);

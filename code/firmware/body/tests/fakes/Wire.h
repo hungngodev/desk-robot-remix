@@ -41,7 +41,9 @@ class TwoWire {
   bool apds_auto_ready = true;
   std::uint8_t apds_status = 0x02, apds_pdata = 42, apds_gesture_status = 0;
   int fail_apds_read_register = -1;
+  bool fail_apds_piclear_write = false;
   unsigned apds_pdata_reads = 0;
+  unsigned apds_piclear_writes = 0;
   std::vector<std::uint8_t> apds_gesture_fifo;
   bool fail_optional_gpio = false;
   bool fail_mcp_register_write = false;
@@ -399,6 +401,12 @@ class TwoWire {
           pulse_fifo_read_pointer = outbound[1] & 31U;
         if (register_address == 0x05)
           pulse_fifo_overflow = outbound[1] & 31U;
+      }
+      if (current_address == 0x39 && outbound.size() == 1 &&
+          outbound[0] == 0xE5) {
+        if (fail_apds_piclear_write) return 2;
+        ++apds_piclear_writes;
+        apds_status &= static_cast<std::uint8_t>(~0x40U);
       }
       if (current_address == 0x44 && outbound[0] == 0xFD)
         pending_sht = true;

@@ -129,7 +129,15 @@ class BodyControl {
            !fuel_monitor_fault_latched_ && !motor_watchdog_latched_ &&
            !command_timeout_latched_ && !imu_low_g_latched_ &&
            !imu_attitude_latched_ && !imu_sensor_fault_latched_ &&
-           !haptic_quiet_inhibited_;
+           !haptic_pulse_busy_ && !haptic_quiet_inhibited_;
+  }
+  bool haptic_pulse_busy() const { return haptic_pulse_busy_; }
+  void set_haptic_pulse_busy(bool busy) {
+    haptic_pulse_busy_ = busy;
+    if (state_.armed && haptic_pulse_busy_) {
+      stop_motion();
+      state_.armed = false;
+    }
   }
   void set_haptic_quiet_inhibited(bool inhibited) {
     haptic_quiet_inhibited_ = inhibited;
@@ -258,6 +266,7 @@ class BodyControl {
       imu_yaw_configured_ = false;
       wheel_pair_configured_ = false;
       wheel_capture_configured_ = false;
+      haptic_pulse_busy_ = false;
     }
   }
   // Physical WROOM assembly requires a fresh identified 6-axis sample, even
@@ -431,6 +440,7 @@ class BodyControl {
   bool bumper_fault_latched_ = false; // collision requires local USB recovery
   bool battery_fault_latched_ = false; // guarded motion needs USB recovery
   bool fuel_monitor_fault_latched_ = false; // required physical gauge missing/stale
+  bool haptic_pulse_busy_ = false;
   bool haptic_quiet_inhibited_ = false;
   bool paw_raw_consent_ = false;
   std::uint32_t fuel_monitor_fault_seq_ = 0, fuel_monitor_fault_at_ms_ = 0;

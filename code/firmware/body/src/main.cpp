@@ -217,8 +217,8 @@ bool load_calibration() {
       ? preferences.getBytes("calibration", saved.data(), saved.size()) : 0;
   preferences.end();
   desk_robot::CliffConfig decoded{};
-  return read == saved.size() &&
-         desk_robot::decode_bound_calibration(saved, owner, decoded) &&
+  return desk_robot::decode_nvs_bound_calibration(
+             saved.data(), read, owner, decoded) &&
          cliff_guard.configure(decoded);
 }
 
@@ -856,6 +856,9 @@ void loop() {
   control.set_terminal_ir(terminal_ir.evidence(ir_assessed_at_ms), ir_assessed_at_ms);
 #endif
   service_safety_checkpoint();
+#endif
+#if DESK_ROBOT_ENABLE_HAPTIC
+  control.set_haptic_pulse_busy(accessories.haptic_busy(millis()));
 #endif
   apply_outputs();
   process_input(head_uart, head_receiver, head_replies, false);

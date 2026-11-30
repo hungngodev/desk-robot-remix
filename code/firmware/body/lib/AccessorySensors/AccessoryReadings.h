@@ -177,8 +177,11 @@ struct GaugeRaw {
 };
 struct ProximityRaw {
   bool present = false, valid = false;
+  bool analog_saturated = false;
   std::uint8_t raw = 0;
-  bool saturated() const { return apds_proximity_saturated(raw); }
+  bool saturated() const {
+    return analog_saturated || apds_proximity_saturated(raw);
+  }
   std::uint32_t at_ms = 0;
   std::uint8_t gesture_direction = 0; // decoded candidate; not physically qualified
   std::uint32_t gesture_events = 0;
@@ -266,6 +269,7 @@ struct AccessoryReadings {
   DockPinRaw dock{};
   McpOptionalRaw optional_inputs{}; // read-only expander, not a dock safety input
   NfcRaw nfc{}; // optional toy tag reading, never arm/dock authority
+  bool haptic_busy = false; // active GPB2 edge, owed LOW retry, or HC123 recovery window
   ProximityRaw proximity{};
 };
 } // namespace desk_robot
