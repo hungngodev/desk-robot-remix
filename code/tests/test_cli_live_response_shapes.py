@@ -32,7 +32,7 @@ async def test_live_probe_rejects_non_object_json(packet, probe, method, path, d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answer", [None, 42, [], {}, True, "x" * 301])
+@pytest.mark.parametrize("answer", [None, 42, [], {}, True, "", " \t\n", "x" * 301])
 async def test_live_look_requires_text_and_bounds_output(answer):
     packet = {
         "robot_id": "pet",
@@ -44,7 +44,7 @@ async def test_live_look_requires_text_and_bounds_output(answer):
     }
     transport = httpx.MockTransport(lambda _: httpx.Response(200, json=packet))
     async with httpx.AsyncClient(base_url="http://127.0.0.1:8765", transport=transport) as client:
-        if isinstance(answer, str):
+        if isinstance(answer, str) and answer.strip():
             assert await _inspect_look(client, "pet") == {
                 "live_tool_tested": True, "visual_answer": answer[:300],
             }

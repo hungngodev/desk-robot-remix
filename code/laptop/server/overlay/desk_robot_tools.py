@@ -236,6 +236,43 @@ def _valid_optional_str(result: dict, *keys: str) -> bool:
     return all(key not in result or isinstance(result[key], str) for key in keys)
 
 
+def _valid_pickup_job(result: dict) -> bool:
+    """Match the coordinator Job wire contract without inventing completion."""
+    if set(result) - {
+        "id", "robot_id", "kind", "state", "result", "error", "events", "available",
+        "accepted", "queued", "running", "completed", "job_id", "status", "target",
+        "physical_grasp_verified", "measured_physical_grasp",
+    }:
+        return False
+    if (not _valid_tool_text(result.get("id"), 1, 128)
+            or result.get("kind") != "pickup"
+            or type(result.get("state")) is not str
+            or result["state"] not in {"queued", "running", "succeeded", "failed", "cancelled"}):
+        return False
+    if result.get("result") is not None and not isinstance(result["result"], dict):
+        return False
+    if result.get("error") is not None and not isinstance(result["error"], str):
+        return False
+    if "events" in result and (
+        not isinstance(result["events"], list)
+        or any(not isinstance(event, str) for event in result["events"])
+    ):
+        return False
+    if result["state"] in {"queued", "running"} and result.get("result") is not None:
+        return False
+    # These are optional compatibility fields, never alternate job owners.
+    for key, expected in (("queued", result["state"] == "queued"),
+                          ("running", result["state"] == "running"),
+                          ("completed", result["state"] == "succeeded")):
+        if key in result and result[key] is not expected:
+            return False
+    if "job_id" in result and result["job_id"] != result["id"]:
+        return False
+    if "status" in result and result["status"] != result["state"]:
+        return False
+    return _valid_optional_bool(result, "accepted", "available")
+
+
 def _valid_route_receipt(route: str, result: dict) -> bool:
     if route == "plan-readonly":
         return _valid_plan_receipt(result)
@@ -246,22 +283,27 @@ def _valid_route_receipt(route: str, result: dict) -> bool:
         if (result.get("physical_stop_verified") is True
                 or result.get("measured_physical_stop") is True):
             return False
-        return _valid_optional_bool(
+        return (result.get("ok") is True and result.get("reply") == "OK halt"
+                and _valid_optional_bool(
             result, "stopped", "acknowledged", "physical_stop_verified", "measured_physical_stop",
-        ) and _valid_optional_str(result, "message", "status")
+        ) and _valid_optional_str(result, "message", "status"))
     if route in {"pickup", "latest-pickup"}:
         if (result.get("physical_grasp_verified") is True
                 or result.get("measured_physical_grasp") is True):
             return False
-        if "target" in result and result["target"] not in {"key", "candy"}:
+        if "target" in result and (
+            type(result["target"]) is not str or result["target"] not in {"key", "candy"}
+        ):
             return False
-        if "job_id" in result and (not isinstance(result["job_id"], str) or not result["job_id"]):
-            return False
-        if "job" in result and result["job"] is not None and not isinstance(result["job"], dict):
-            return False
-        return _valid_optional_bool(
+        if not _valid_optional_bool(
             result, "accepted", "queued", "running", "physical_grasp_verified",
-        ) and _valid_optional_str(result, "status", "state")
+            "measured_physical_grasp", "available", "completed",
+        ):
+            return False
+        if route == "latest-pickup" and result.get("available") is False:
+            return (set(result) == {"robot_id", "available", "physical_grasp_verified"}
+                    and result.get("physical_grasp_verified") is False)
+        return _valid_pickup_job(result)
     if route == "status":
         return (
             _valid_optional_bool(result, "armed", "stopped", "connected")

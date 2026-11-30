@@ -851,7 +851,7 @@ async def test_voice_cancel_does_not_abort_required_robot_stop_request(
         assert request.url.path == "/v1/robots/robot-01/stop"
         entered.set()
         await release.wait()
-        return httpx.Response(200, json={"robot_id": "robot-01", "stopped": True})
+        return httpx.Response(200, json={"robot_id": "robot-01", "ok": True, "reply": "OK halt"})
 
     def client_factory(*args, **kwargs):
         return original(*args, transport=httpx.MockTransport(handler), **kwargs)
@@ -866,7 +866,7 @@ async def test_voice_cancel_does_not_abort_required_robot_stop_request(
     assert not task.done()
     release.set()
     assert await asyncio.wait_for(task, timeout=1) == {
-        "robot_id": "robot-01", "stopped": True,
+        "robot_id": "robot-01", "ok": True, "reply": "OK halt",
     }
 
 
@@ -1023,7 +1023,7 @@ async def test_pickup_accepted_after_new_speech_remains_queryable_after_reconnec
         assert request.url.path == "/v1/robots/robot-01/jobs/latest-pickup"
         return httpx.Response(200, json={
             "robot_id": "robot-01",
-            "id": "physical-job-83", "state": "running",
+            "id": "physical-job-83", "kind": "pickup", "state": "running",
             "physical_grasp_verified": False,
         })
 
@@ -1682,6 +1682,13 @@ async def test_dispatch_route_contract(
     elif route == "plan-readonly":
         expected.update(source="existing_mac_ollama_readonly_route_selection",
                         model_can_arm_motors=False, untrusted_model_selection=True, tools=[])
+    elif route == "stop":
+        expected = {"robot_id": "robot-01", "ok": True, "reply": "OK halt"}
+    elif route in {"pickup", "latest-pickup"}:
+        expected = {"robot_id": "robot-01", "id": "job-01", "kind": "pickup",
+                    "state": "queued", "result": None, "error": None, "events": []}
+        if route == "latest-pickup":
+            expected["available"] = True
 
     def handler(request):
         calls.append(request)
@@ -1701,3 +1708,32 @@ async def test_dispatch_route_contract(
     assert await bridge_tools.call(bridge_tools.registered_head, route, payload) == expected
     assert len(calls) == 1
     assert observed == (["mac-head-01"] if readonly else [])
+
+
+@pytest.mark.parametrize("route,packet", [
+    ("stop", {}), ("stop", {"ok": True}),
+    ("stop", {"ok": True, "reply": "OK arm"}),
+    ("stop", {"ok": False, "reply": "OK halt"}),
+    ("stop", {"ok": True, "reply": "OK halt", "physical_stop_verified": True}),
+    ("pickup", {}), ("pickup", {"id": "job", "state": "queued"}),
+    ("pickup", {"id": "job", "kind": "pickup", "state": "queued", "result": {"ok": True}}),
+    ("latest-pickup", {"available": False}),
+])
+async def test_action_routes_reject_partial_or_contradictory_success_receipts(
+    bridge_tools, monkeypatch, route, packet,
+):
+    original = httpx.AsyncClient
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(200, json={"robot_id": "robot-01", **packet})
+
+    monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", lambda *args, **kwargs:
+                        original(*args, transport=httpx.MockTransport(handler), **kwargs))
+    result = await bridge_tools.call(
+        bridge_tools.registered_head, route, {"target": "key"} if route == "pickup" else None,
+    )
+    assert isinstance(result.get("error"), str)
+    assert result["retried"] is False
+    assert len(calls) == 1

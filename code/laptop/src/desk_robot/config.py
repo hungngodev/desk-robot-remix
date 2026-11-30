@@ -56,6 +56,24 @@ def _head_host(url: str) -> str:
     return str(getattr(address, "ipv4_mapped", None) or address)
 
 
+def _require_service_url(value: str, name: str) -> None:
+    """Parse enabled service endpoints before any client can use credentials."""
+    try:
+        endpoint = urlparse(value)
+        port = endpoint.port
+        valid = (
+            endpoint.scheme in {"http", "https"} and bool(endpoint.hostname)
+            and endpoint.username is None and endpoint.password is None
+            and not endpoint.query and not endpoint.fragment
+            and not any(char.isspace() or ord(char) < 32 for char in value)
+            and port != 0 and not endpoint.netloc.endswith(":")
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(f"{name} must have a valid http(s) hostname and port")
+
+
 def _require_boolean_assignment(model: BaseModel, name: str, value: object) -> None:
     field = type(model).model_fields.get(name)
     if field is not None and field.annotation is bool and type(value) is not bool:
@@ -239,6 +257,11 @@ class Settings(BaseModel):
 
     @model_validator(mode="after")
     def unique_ids(self):
+        _require_service_url(self.ollama_url, "ollama_url")
+        if self.mode == "hardware":
+            _require_service_url(self.kokoro_url, "kokoro_url")
+        if any(robot.device_id for robot in self.robots):
+            _require_service_url(self.speech_bridge_url, "speech_bridge_url")
         if (self.pet_quiet_hours is not None
                 and self.pet_quiet_hours[0] == self.pet_quiet_hours[1]):
             raise ValueError("Quiet hours need distinct start and end times")

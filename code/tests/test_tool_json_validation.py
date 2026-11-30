@@ -45,7 +45,14 @@ async def test_tool_receipt_requires_finite_json(tools, monkeypatch, route, payl
     module, head = tools
     original = httpx.AsyncClient
     calls = []
-    body = '{"robot_id":"robot-01","observations":[{"value":' + number + '}]}'
+    receipt = {"robot_id": "robot-01"}
+    if route == "stop":
+        receipt.update(ok=True, reply="OK halt")
+    elif route == "pickup":
+        receipt.update(id="job-01", kind="pickup", state="succeeded")
+    # A nested number must remain finite even inside a real route receipt.
+    receipt["result" if route == "pickup" else "observations"] = {"value": "NUMBER"}
+    body = json.dumps(receipt).replace('"NUMBER"', number)
 
     def handler(request):
         calls.append(request)
@@ -133,7 +140,9 @@ async def test_tool_receipt_is_bound_to_current_robot(
 ):
     module, head = tools
     original = httpx.AsyncClient
-    receipt = {"id": "private-job", "state": "queued"}
+    receipt = {"id": "private-job", "kind": "pickup", "state": "queued"}
+    if route == "stop":
+        receipt = {"ok": True, "reply": "OK halt"}
     if identity is not None:
         receipt["robot_id"] = identity
     calls = []

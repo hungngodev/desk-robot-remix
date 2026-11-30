@@ -162,7 +162,8 @@ async def _inspect_look(http: httpx.AsyncClient, robot_id: str) -> dict[str, obj
             or seen["frames_used"] < 1
             or seen.get("motor_authorized") is not False
             or seen.get("charging_authorized") is not False
-            or not isinstance(seen.get("answer"), str)):
+            or not isinstance(seen.get("answer"), str)
+            or not seen["answer"].strip()):
         raise ValueError("Local VLM evidence or actuator boundary invalid")
     return {"live_tool_tested": True, "visual_answer": seen["answer"][:300]}
 
@@ -472,6 +473,7 @@ def _run_uvicorn_server(app: object, *, host: str, port: int) -> None:
 def main() -> None:
     p = _build_parser()
     args = p.parse_args()
+    filesystem_diagnostic = None
     try:
         settings = load_settings(args.config)
         if args.secrets is None:
@@ -521,8 +523,27 @@ def main() -> None:
     except sqlite3.Error:
         p.exit(1, "Private memory database unavailable. Check memory_dir permissions, "
                "free space and database integrity; preserve existing memory files.\n")
-    except (ValueError, OSError) as exc:
+    except OSError as exc:
+        if isinstance(exc, PermissionError):
+            filesystem_diagnostic = (
+                "Local file permission denied. Check the configured private files."
+            )
+        elif isinstance(exc, FileNotFoundError):
+            filesystem_diagnostic = "Required local file unavailable. Check the configured files."
+        elif isinstance(exc, (IsADirectoryError, NotADirectoryError)):
+            filesystem_diagnostic = (
+                "Local file type invalid. Check the configured files and directories."
+            )
+        else:
+            filesystem_diagnostic = (
+                "Local file operation failed. Check permissions and available space."
+            )
+    except ValueError as exc:
         p.exit(1, f"{exc}\n")
+    if filesystem_diagnostic is not None:
+        # Exit outside the handler so traceback formatting cannot reveal the
+        # original path-bearing filesystem exception through __context__.
+        p.exit(1, filesystem_diagnostic + "\n")
 
 
 if __name__ == "__main__":

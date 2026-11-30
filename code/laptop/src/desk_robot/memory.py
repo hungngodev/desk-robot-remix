@@ -20,6 +20,7 @@ import time
 import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 
 from .fleet_identity import valid_unique_robot_ids
@@ -156,6 +157,71 @@ def _validate_memory_text(
 _SearchRow = tuple[object, ...]
 
 
+def _require_patched_wal_runtime() -> None:
+    # SQLite's WAL-reset fix and published backports:
+    # https://sqlite.org/wal.html#walreset
+    version = sqlite3.sqlite_version_info
+    if (version >= (3, 51, 3)
+            or (3, 50, 7) <= version < (3, 51, 0)
+            or (3, 44, 6) <= version < (3, 45, 0)):
+        return
+    raise RuntimeError(
+        "Existing WAL robot memory requires SQLite 3.51.3 or newer, "
+        "or the 3.44.6/3.50.7 patched release branch. "
+        "Upgrade the SQLite runtime before reopening; preserve the database and sidecars."
+    )
+
+
+_PRIVATE_PERMISSION_DIAGNOSTICS = frozenset({
+    "Robot memory root must be owner-owned",
+    "Cannot protect private robot memory root",
+    "Robot memory root is accessible to other users",
+    "Robot memory root must remain an owner-only directory",
+    "Robot memory root changed during pre-open check",
+    "Robot memory root changed during SQLite open",
+    "Cannot protect private robot memory database",
+    "Robot memory database is accessible to other users",
+    "Private memory root ancestry must not contain non-sticky world-writable directories",
+    "Robot memory database and sidecars must be owner-owned",
+    "Robot memory sidecar must be owner-only",
+    "Private robot memory filesystem permission denied",
+})
+
+
+def _private_filesystem_error(error: OSError) -> OSError:
+    """Keep fixed policy diagnostics while dropping OS paths and exception chains."""
+    if isinstance(error, PermissionError):
+        category = PermissionError
+        message = str(error)
+        if message not in _PRIVATE_PERMISSION_DIAGNOSTICS:
+            message = "Private robot memory filesystem permission denied"
+    elif isinstance(error, FileNotFoundError):
+        category = FileNotFoundError
+        message = "Private robot memory filesystem entry unavailable"
+    elif isinstance(error, (IsADirectoryError, NotADirectoryError)):
+        category = IsADirectoryError if isinstance(error, IsADirectoryError) else NotADirectoryError
+        message = "Private robot memory filesystem entry type invalid"
+    else:
+        category = OSError
+        message = "Private robot memory filesystem operation failed"
+    return category(message)
+
+
+def _private_filesystem_errors():
+    def decorate(function):
+        @wraps(function)
+        def guarded(*args, **kwargs):
+            try:
+                return function(*args, **kwargs)
+            except OSError as error:
+                private_error = _private_filesystem_error(error)
+            # ContextDecorator raises inside __exit__, where the original
+            # exception is still active. Raise here after leaving the handler.
+            raise private_error
+        return guarded
+    return decorate
+
+
 def _valid_search_row(
     robot_id: str,
     row: _SearchRow,
@@ -235,6 +301,7 @@ def _rank_search_rows(
 class MemoryStore:
     """One local SQLite database per robot; explicit observed vs told provenance."""
 
+    @_private_filesystem_errors()
     def __init__(self, root: Path, robot_ids: list[str] | tuple[str, ...]):
         # Anchor relative paths to this store's original working directory.
         # absolute() preserves lexical symlinks and ".." for the checks below.
@@ -543,6 +610,17 @@ class MemoryStore:
 
     @contextmanager
     def _connect(self, robot_id: str, *, initializing: bool = False):
+        try:
+            with self._open_database(robot_id, initializing=initializing) as db:
+                yield db
+        except OSError as error:
+            private_error = _private_filesystem_error(error)
+        else:
+            return
+        raise private_error
+
+    @contextmanager
+    def _open_database(self, robot_id: str, *, initializing: bool = False):
         # A str subclass can override hashing or filename construction. Only
         # a plain schema string may select a private database.
         if type(robot_id) is not str or robot_id not in self.robot_ids:
@@ -571,6 +649,22 @@ class MemoryStore:
             ):
                 raise PermissionError("Robot memory root changed during pre-open check")
             validate_private_sqlite_files(path)
+            # Detect a persisted WAL database before SQLite can open or
+            # recover it. Reuse the pinned private root and reject symlinks.
+            try:
+                header_fd = os.open(
+                    db_filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd,
+                )
+            except FileNotFoundError:
+                if not initializing:
+                    raise
+            else:
+                try:
+                    header = os.pread(header_fd, 20, 0)
+                    if header.startswith(b"SQLite format 3\x00") and 2 in header[18:20]:
+                        _require_patched_wal_runtime()
+                finally:
+                    os.close(header_fd)
             # Only initialization may create a database. A runtime read or write
             # must not leave an empty replacement if the private file vanished.
             # SQLite URI mode=rw enforces this at open, without an exists/open
@@ -622,6 +716,8 @@ class MemoryStore:
             # Preserve the existing journal mode. Do not implicitly activate WAL:
             # its reset race requires a patched SQLite runtime (see sqlite.org/wal.html),
             # and switching mode requires a separate privacy and deployment decision.
+            if db.execute("PRAGMA journal_mode").fetchone() == ("wal",):
+                _require_patched_wal_runtime()
             db.execute("PRAGMA busy_timeout=3000")
             # SQLite ordinarily leaves deleted row bytes in free pages.
             # Restore secure_delete on every connection, including legacy
