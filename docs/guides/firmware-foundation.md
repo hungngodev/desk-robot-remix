@@ -87,7 +87,10 @@ separately; no model-controlled recovery was added.
 cliff sensors and one front sensor are safety critical, while three side/rear
 channels are read-only. It uses pinned Pololu VL53L0X initialization plus
 checked, bounded I2C results and a TCA9548A bus.
-Local USB calibration stores a checksummed 50-byte NVS policy bound to that WROOM's eFuse MAC. Upgrading from earlier 40-byte v1 NVS records does not preserve NVS persistence across firmware versions: legacy 40-byte blobs fail the production length check and boot unconfigured, requiring a one-time local USB physical recalibration (`calfloor`, `calfront`, `calfresh`, `calcommit`). Missing, stale, invalid
+Local USB calibration stores a checksummed 50-byte NVS policy bound to that
+WROOM's eFuse MAC. Legacy 40-byte v1 records fail the production length check
+and boot unconfigured. Upgraded units need a one-time local USB physical
+recalibration (`calfloor`, `calfront`, `calfresh`, `calcommit`). Missing, stale, invalid
 or bus-fault samples latch the body disarmed until a fresh local USB rearm.
 No fabricated calibration is in firmware, so a fresh unassembled image cannot
 arm on its own. The actual breakouts, optical heights, surface reflectance,
