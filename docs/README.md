@@ -22,6 +22,7 @@ OLED face, speech, tracks and a lifting claw. A shared Mac handles the AI.
 | See actual reused open source implementations and new tests | [November 10 open source integration pass](research/2026-11-10-active-open-source-reuse-pass.md) |
 | Check the only current five-pet shopping quantities | [Generated owned and buy lists](hardware/complete-shopping-checklist.md), [generated full fleet CSV](hardware/fleet-components.csv) and [sole physical-gated machine plan](hardware/full-feature-plan.json). The detailed wiring page and old one-pet pages are reference material, not purchase authority |
 | Check reported stock and historical prototype quote | [Owned inventory](hardware/fleet-inventory.json) and [historical prototype BOM](hardware/bom.json) |
+| Review one complete robot, dock and shared station before ordering | [Generated first-unit ordering review](hardware/first-robot-order-review.md): all 49 roles, 14 linked decisions, priced subset and explicit missing checkout work |
 | Start the first physical check | [Gripper fit and bench guide](guides/first-gripper-test.md) |
 | Find current firmware build commands without enabling motion | [Current XIAO Sense and WROOM build guide](guides/build.md) |
 

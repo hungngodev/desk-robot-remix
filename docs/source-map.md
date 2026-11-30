@@ -172,7 +172,12 @@ authority; the room station supplies opt-in environment observations.
 
 **`code/firmware/head/waveshare/`**: [config.h](../code/firmware/head/waveshare/config.h), [config.json](../code/firmware/head/waveshare/config.json), [desk_robot_waveshare.cc](../code/firmware/head/waveshare/desk_robot_waveshare.cc).
 
-**`code/firmware/room_station/`**: [platformio.ini](../code/firmware/room_station/platformio.ini).
+**`code/firmware/room_station/`**: [platformio.ini](../code/firmware/room_station/platformio.ini), [driver_adaptations.py](../code/firmware/room_station/driver_adaptations.py), [prepare_drivers.py](../code/firmware/room_station/prepare_drivers.py), [verify_adapted_drivers.py](../code/firmware/room_station/verify_adapted_drivers.py).
+
+The target-local driver adapters bound the pinned Wire event waits and require
+fresh, stable BME gas fields. The verifier executes the adapted upstream methods
+under fault injection. [room_wire_deadline.h](../code/firmware/room_station/src/room_wire_deadline.h)
+owns the common transaction deadline and abort sequence.
 
 **`code/firmware/room_station/src/`**: [bme_completed_sample.h](../code/firmware/room_station/src/bme_completed_sample.h), [main.cpp](../code/firmware/room_station/src/main.cpp), [radar_data_frame_gate.h](../code/firmware/room_station/src/radar_data_frame_gate.h), [radar_sample_clock.h](../code/firmware/room_station/src/radar_sample_clock.h), [scd_sample_freshness.h](../code/firmware/room_station/src/scd_sample_freshness.h), [sensor_recovery.h](../code/firmware/room_station/src/sensor_recovery.h), [soil_sample.h](../code/firmware/room_station/src/soil_sample.h), [thermal_consent_gate.h](../code/firmware/room_station/src/thermal_consent_gate.h), [thermal_pixels.h](../code/firmware/room_station/src/thermal_pixels.h), [usb_epoch_sync.h](../code/firmware/room_station/src/usb_epoch_sync.h).
 

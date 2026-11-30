@@ -62,6 +62,12 @@ access; reject oversized bodies and commands. Never auto-arm from an MCP tool.
 - `POST /api/command`, JSON `{ "command": "drive 20 20 150" }`:
   `{ "ok": true, "reply": "OK drive ...", "robot_id": "robot-01" }`.
   Body ERR => HTTP400; UART failure/timeout => 503/504, never pretend success.
+- `POST /api/stop`, **no body**: authenticated urgent HALT with its own worker
+  admission slot, so occupied ordinary command slots cannot reject STOP.
+  A supporting head advertises `X-Desk-Urgent-Stop: 1`. The Mac uses this route
+  after seeing that header and falls back to `/api/command` only on 404/405
+  from older firmware. Success still requires the matching `OK halt` reply
+  and robot identity; timeout, wrong ACK and other errors remain unconfirmed.
 - `GET /api/aux`: raw body sensor data with independent dock seat GPIOA, no net battery charging assertion.
 - `GET /api/ir`: WROOM two-channel read-only RMT NEC evidence; 34-symbol classic NEC, code checksum and fresh per-side sequences. A matched code never authorizes movement or charging.
 - `GET /api/pose`: authenticated, bounded read-only WROOM pose v2, with v1 diagnostic compatibility. Old body firmware returns HTTP 501 when pose is unsupported.

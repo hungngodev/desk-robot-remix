@@ -30,6 +30,17 @@ supplier, fit, electrical, power, charging or physical safety HOLDs. The
 original photographs and ownership evidence remain in the dedicated
 [photo inventory](photo-inventory-2026-11-04.md).
 
+## Complete ordering review before delivery
+
+Open the [generated first-unit ordering review](first-robot-order-review.md)
+for all 49 robot/dock/station roles and all 14 linked component decisions.
+It retains exact selections, published compatibility, listing quotes,
+unselected carriers, stock assumptions and separate after-delivery checks.
+Regenerate it with `--format order-review-markdown`. This view makes sourcing
+decisions visible before physical commissioning; it does not claim a complete
+delivered quote or change the $50 cap. The strict physical release view above
+continues to require its own evidence.
+
 
 ## First range and audio evaluation
 
