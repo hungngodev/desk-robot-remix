@@ -352,6 +352,8 @@ jobs:
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_full_thermal
       - name: Verify resolved room station library inventory
         run: python3 code/scripts/verify_room_station_dependencies.py feather_nrf52840_room_bench feather_nrf52840_room_full feather_nrf52840_room_bench_thermal feather_nrf52840_room_full_thermal
+      - name: Exercise adapted pinned Wire and BME source with fault injection
+        run: python3 code/firmware/room_station/verify_adapted_drivers.py
       - name: Compile hornless one-shot WROOM MG90S centering fixture
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_servo_center_bench
       - name: Compile preserved DC reference

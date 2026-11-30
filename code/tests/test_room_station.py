@@ -79,7 +79,7 @@ def test_soil_adc_contract_rejects_saturation_and_noninteger_without_calibration
 def test_measured_soil_calibration_flows_into_shared_room_observation():
     payload = frame(seq=2, clock=5000)
     payload["readings"]["soil"] = {
-        "valid": True, "sample_ms": 5000, "raw_adc": 2250,
+        "valid": True, "sample_ms": 5000, "raw_adc": 2250, "moisture_valid": True,
     }
     raw = RoomStationDecoder().accept(json.dumps(payload), now=10.0)
     assert "Station soil probe raw ADC 2250" in raw.summary
@@ -97,6 +97,29 @@ def test_measured_soil_calibration_flows_into_shared_room_observation():
     payload["seq"], payload["at_ms"] = 3, 6000
     no_soil = decoder.accept(json.dumps(payload), now=11.0)
     assert "relative soil moisture" not in no_soil.summary
+
+
+@pytest.mark.parametrize("qualification", [None, False])
+def test_midrail_raw_sample_without_probe_continuity_cannot_claim_moisture(qualification):
+    payload = frame()
+    payload["readings"]["soil"] = {"valid": True, "sample_ms": 1000, "raw_adc": 2250}
+    if qualification is not None:
+        payload["readings"]["soil"]["moisture_valid"] = qualification
+    decoder = RoomStationDecoder(soil_calibration=SoilCalibration(3200, 1300))
+    observation = decoder.accept(json.dumps(payload), now=10.0)
+    assert "raw ADC 2250" in observation.summary
+    assert "relative soil moisture" not in observation.summary
+
+
+@pytest.mark.parametrize("ppm,accepted", [(1, True), (40000, True), (40001, False), (50000, False)])
+def test_scd40_mac_decoder_matches_firmware_extended_range(ppm, accepted):
+    payload = frame()
+    payload["readings"]["scd40"]["co2_ppm"] = ppm
+    if accepted:
+        assert f"CO2 {ppm} ppm" in accept(payload).summary
+    else:
+        with pytest.raises(ValueError, match="out of range"):
+            accept(payload)
 
 
 def test_room_station_soil_calibration_requires_a_real_pair_and_live_source():

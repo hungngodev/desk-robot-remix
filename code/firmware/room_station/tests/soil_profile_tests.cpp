@@ -44,11 +44,11 @@ void acquire(int a, int b, int c, uint32_t now) {
 }
 
 int main() {
-  const char* invalid = "\"soil\":{\"valid\":false}";
+  const char* invalid = "\"soil\":{\"valid\":false,\"moisture_valid\":false}";
   expect_observation(0, invalid);
   acquire(2000, 2002, 2001, 100);
 #if EXPECT_SOIL_ENABLED
-  const char* valid = "\"soil\":{\"valid\":true,\"sample_ms\":100,\"raw_adc\":2001}";
+  const char* valid = "\"soil\":{\"valid\":true,\"sample_ms\":100,\"raw_adc\":2001,\"moisture_valid\":false}";
   expect_observation(100, valid);
   expect_observation(100 + kReportMs, valid);
   expect_observation(101 + kReportMs, invalid);
@@ -65,8 +65,16 @@ int main() {
   }
   acquire(3000, 3001, 3002, 300);
 #if EXPECT_SOIL_ENABLED
-  expect_observation(300, "\"soil\":{\"valid\":true,\"sample_ms\":300,\"raw_adc\":3001}");
+  expect_observation(300, "\"soil\":{\"valid\":true,\"sample_ms\":300,\"raw_adc\":3001,\"moisture_valid\":false}");
 #else
   expect_observation(300, invalid);
+#endif
+  // A floating analog input may be perfectly steady at any non-rail value.
+  // ADC quality remains available for capture, moisture authority stays false.
+  acquire(2048, 2048, 2048, 400);
+#if EXPECT_SOIL_ENABLED
+  expect_observation(400, "\"soil\":{\"valid\":true,\"sample_ms\":400,\"raw_adc\":2048,\"moisture_valid\":false}");
+#else
+  expect_observation(400, invalid);
 #endif
 }

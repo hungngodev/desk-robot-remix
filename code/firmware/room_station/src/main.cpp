@@ -354,7 +354,7 @@ void scd_step(uint32_t now) {
       uint16_t ppm = 0;
       float t = 0, rh = 0;
       measurement_valid = scd.readMeasurement(ppm, t, rh) == 0 &&
-          ppm > 0 && ppm <= 50000 && finite_temperature(t) &&
+          ppm > 0 && ppm <= 40000 && finite_temperature(t) &&
           isfinite(rh) && rh >= 0 && rh <= 100;
       if (measurement_valid) {
         co2_ppm = ppm;
@@ -508,6 +508,10 @@ void soil_observation(uint32_t now) {
   (void)now;
   jsbool(false);
 #endif
+  // SEN0193 has analog AOUT only. Stable midscale ADC data cannot prove a
+  // connected probe: retain raw diagnostics for calibration capture, but do
+  // not authorize a moisture interpretation without independent evidence.
+  telemetry.print(F(",\"moisture_valid\":false"));
   telemetry.print('}');
 }
 // The pinned Adafruit AMG88xx readPixels() returns void and its underlying

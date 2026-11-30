@@ -107,8 +107,14 @@ recovery contract and **not** a physical hot-unplug or supply integrity pass.
 Bench test all fitted carrier revisions, bus pullups and actual reconnect time.
 
 
-The pinned nRF52 Wire implementation can still wait indefinitely for a
-hardware event: staged sensor scheduling is not a transaction timeout.
+The pristine pinned nRF52 Wire implementation can wait indefinitely for a
+hardware event. `prepare_drivers.py` applies reviewed, build-local source
+adapters to that exact core: every TX/RX/STOP/SUSPEND event shares one
+10 ms deadline per transaction. A timeout disables DMA/TWIM, clears the
+partial receive, reinitializes the bus and returns an error. Installed
+packages and the upstream clone stay intact. Anchor drift fails the build.
+`verify_adapted_drivers.py` compiles the actual adapted upstream methods
+with deterministic missing-event, timeout and recovery cases under sanitizers.
 Both station profiles therefore start the nRF52840 hardware watchdog before
 initializing Wire and feed its sole reload channel only after a complete
 main-loop pass. The nominal timeout is four seconds, including CPU sleep
@@ -128,6 +134,9 @@ The pinned Adafruit BME680 2.0.5 source uses `beginReading()` and
 `remainingReadingMillis()` to avoid holding the Feather loop during its
 150 ms gas-heater cycle. The firmware calls `endReading()` only after the
 conversion reports completion; the LD2410C UART remains polled independently.
+The build-local BME adapter initializes the returned field and accepts it
+only when one fresh field has NEW_DATA, GASM_VALID and HEAT_STAB together.
+The SCD40 producer and Mac decoder both reject values above 40,000 ppm.
 The USB frame timestamps the last successfully collected BME tuple at its
 conservative acquisition start, not its potentially delayed collection time.
 The firmware rejects a conversion collected more than 3 seconds after its
@@ -262,5 +271,13 @@ The exact host files `thermal_pixels.h` (blob `b1c38da57be7db1956d4dafe21d7ed986
 
 
 ## C++11 compatible optional soil ADC source
+
+The full profile reports ADC acquisition separately from moisture confidence.
+It emits `moisture_valid: false` even for a stable midrail ADC sample: the
+current analog-only connection cannot distinguish an unplugged input from
+a real probe. Legacy frames without the flag are also unqualified. Raw ADC
+capture and calibration remain available, but the Mac does not narrate a
+moisture percentage without explicit qualified continuity evidence. A fitted
+disconnect discriminator and unplug/reconnect trials are still needed.
 
 The pinned Feather nRF52840 Arduino core compiles the optional `ROOM_SOIL_FITTED=1` source under an older C++ language mode. `soil_sample.h` uses explicit member assignment to construct accepted `SoilSample` values. The exact committed header and fake ADC test were independently compiled and executed with C++11, C++14, and C++17 with address/undefined behavior sanitizers; verification details and blob hashes are in `docs/records/verification.md`. The November 17 room full PlatformIO job initially failed compilation due to C++11 aggregate rules, and the subsequent complete PlatformIO rebuild was not yet observed. The source filter cannot establish real probe calibration, analog 3.3 V input safety, soil moisture percent, or electrical suitability.

@@ -107,8 +107,13 @@ def _valid_reading(sensor: str, data: dict, clock: int) -> bool:
     if not isinstance(data, dict):
         raise ValueError("Invalid room sensor object")
     _boolean(data, "valid")
+    if sensor == "soil" and "moisture_valid" in data:
+        _boolean(data, "moisture_valid")
     if data["valid"] is False:
-        if set(data) != {"valid"}:
+        allowed = {"valid"}
+        if sensor == "soil" and data.get("moisture_valid") is False:
+            allowed.add("moisture_valid")
+        if set(data) != allowed:
             raise ValueError("Invalid sensor cannot claim measurements")
         return False
     timestamp = _uint(data.get("sample_ms"))
@@ -123,10 +128,12 @@ def _valid_reading(sensor: str, data: dict, clock: int) -> bool:
         "soil": {"raw_adc"},
         "amg8833": {"pixels_c"},
     }[sensor]
+    if sensor == "soil" and "moisture_valid" in data:
+        fields = fields | {"moisture_valid"}
     if set(data) != {"valid", "sample_ms"} | fields:
         raise ValueError(f"Unknown or missing {sensor} measurement field")
     if sensor == "scd40":
-        _value(data, "co2_ppm", 1, 50000)
+        _value(data, "co2_ppm", 1, 40000)
         if type(data["co2_ppm"]) is not int:
             raise ValueError("CO2 ppm must be an integer")
         _value(data, "temp_c", -40, 125)
@@ -197,7 +204,9 @@ def _summary(readings: dict, calibration: SoilCalibration | None = None) -> str:
     soil = readings["soil"]
     if soil["valid"]:
         bits.append(f"Station soil probe raw ADC {soil['raw_adc']}")
-        if calibration is not None:
+        # ADC acquisition and wet/dry calibration cannot prove the analog
+        # probe remains connected. Legacy producers carry no such evidence.
+        if calibration is not None and soil.get("moisture_valid") is True:
             relative = calibration.percentage(soil["raw_adc"])
             bits.append(f"Station relative soil moisture {relative}% from measured calibration")
     thermal = readings["amg8833"]
