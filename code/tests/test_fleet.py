@@ -677,6 +677,77 @@ async def test_runtime_shared_http_client_ignores_ambient_proxy(fleet, tmp_path,
         await runtime.close()
 
 
+async def test_hardware_runtime_peer_stop_bypasses_other_heads_stalled_status(
+    tmp_path, monkeypatch,
+):
+    """One shared HTTP client must not couple two heads' urgent STOP paths."""
+    from desk_robot.transport import BODY_STATUS_PROTOCOL, HttpHead
+
+    settings = load_settings(ROOT / "config/fleet.example.toml")
+    settings.robots = settings.robots[:2]
+    settings.memory_dir = tmp_path / "private_memories"
+    by_host = {httpx.URL(robot.head_url).host: robot for robot in settings.robots}
+    for index, robot in enumerate(settings.robots):
+        monkeypatch.setenv(robot.token_env, f"head-{index}-" + "t" * 32)
+    entered, release, halted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    first, second = (robot.id for robot in settings.robots)
+
+    async def handler(request):
+        robot = by_host[request.url.host]
+        index = settings.robots.index(robot)
+        assert request.headers["Authorization"] == f"Bearer head-{index}-" + "t" * 32
+        if request.method == "GET" and request.url.path == "/api/status":
+            if robot.id == first:
+                entered.set()
+                await release.wait()
+            return httpx.Response(200, headers={"X-Desk-Urgent-Stop": "1"}, json={
+                "robot_id": robot.id, "protocol": BODY_STATUS_PROTOCOL,
+            })
+        if request.method == "POST" and request.url.path in {"/api/stop", "/api/command"}:
+            if request.url.path == "/api/stop":
+                assert request.content == b""
+                if not release.is_set():
+                    assert robot.id == second
+            else:
+                assert json.loads(request.content) == {"command": "halt"}
+            if robot.id == second:
+                halted.set()
+            return httpx.Response(200, json={
+                "ok": True, "reply": "OK halt", "robot_id": robot.id,
+            })
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    original_client = httpx.AsyncClient
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        "desk_robot.runtime.httpx.AsyncClient",
+        lambda **kwargs: original_client(transport=transport, **kwargs),
+    )
+    runtime = Runtime(settings)
+    pending = None
+    try:
+        heads = runtime.coordinator.heads
+        assert all(isinstance(head, HttpHead) for head in heads.values())
+        assert all(head.client is runtime.client for head in heads.values())
+        # Learn the real reserved endpoint capability from head 2's response.
+        await heads[second].status()
+        runtime.coordinator.permits.update({first: float("inf"), second: float("inf")})
+        pending = asyncio.create_task(heads[first].status())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert heads[first].lock.locked()
+        receipt = await asyncio.wait_for(runtime.coordinator.stop(second), timeout=1)
+        assert receipt == {"ok": True, "reply": "OK halt", "robot_id": second}
+        assert halted.is_set() and not pending.done() and not release.is_set()
+        assert second not in runtime.coordinator.permits
+        assert runtime.coordinator._permit_epoch[second] == 1
+        assert first in runtime.coordinator.permits
+    finally:
+        release.set()
+        if pending is not None:
+            await asyncio.gather(pending, return_exceptions=True)
+        await runtime.close()
+
+
 async def test_all_five_full_system_simulated_integration_and_persistent_motion(fleet, tmp_path):
     # One integrated runtime, NOT a five-system mock or independent plan:
     # five local head adapters, one coordinator, one speaker owner, five DBs.
