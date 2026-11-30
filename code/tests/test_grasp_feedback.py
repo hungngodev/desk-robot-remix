@@ -44,6 +44,29 @@ async def healthy():
     return {"armed": True}
 
 
+async def test_disarm_during_closure_stops_before_force_read_or_reopen(monkeypatch):
+    async def instant(_seconds):
+        pass
+
+    monkeypatch.setattr("desk_robot.grasp_feedback.asyncio.sleep", instant)
+    head = FakeHead([100, 100])
+    calls = 0
+
+    async def disarmed_after_pulse():
+        nonlocal calls
+        calls += 1
+        if calls >= 2:
+            raise OperationError("Body disarmed")
+        return {"armed": True}
+
+    with pytest.raises(OperationError, match="Body disarmed"):
+        await guarded_grasp(
+            head, Settings(), robot_id="robot-01", health=disarmed_after_pulse,
+        )
+    assert head.commands == ["grip 64"]
+    assert head.seq == 2  # Two baseline conversions, none after the closing pulse.
+
+
 def test_servo_increments_respect_both_linkage_orientations():
     assert grip_angles(60, 73, 4) == (60, 64, 68, 72, 73)
     assert grip_angles(102, 87, 4) == (102, 98, 94, 90, 87)

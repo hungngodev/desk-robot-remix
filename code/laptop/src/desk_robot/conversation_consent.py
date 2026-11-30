@@ -1,11 +1,11 @@
 """Source admission fence for a single group conversation."""
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .brain_context import live_asr_in_current_grant
+from .brain_context import _UNTRACKED_VOICE_GENERATIONS, live_asr_in_current_grant
 from .sensor_event_contract import is_finite_number
 
 if TYPE_CHECKING:
@@ -29,10 +29,26 @@ class GroupContextConsent:
     room_generation: int | None = None
     room_received_at: float | None = None
     room_connection_epoch: int | None = None
+    voice_turn_generations: object = field(default=_UNTRACKED_VOICE_GENERATIONS)
+    _voice_generations_fn: Callable[[], Mapping[str, int] | None] | None = field(
+        default=None, repr=False,
+    )
 
     @classmethod
-    def capture(cls, settings: Settings, *, has_multimodal: bool) -> GroupContextConsent:
+    def capture(
+        cls,
+        settings: Settings,
+        *,
+        has_multimodal: bool,
+        voice_generations_fn: Callable[[], Mapping[str, int] | None] | None = None,
+    ) -> GroupContextConsent:
         fence = cls(settings)
+        if callable(voice_generations_fn):
+            snap = voice_generations_fn()
+            fence.voice_turn_generations = (
+                dict(snap) if isinstance(snap, Mapping) else None
+            )
+            fence._voice_generations_fn = voice_generations_fn
         if settings.mode == "hardware" and settings.fleet_text_sharing_enabled:
             fence.sharing_generation = settings.fleet_sharing_consent_generation
             if settings.voice_memory_tools_enabled:
@@ -95,11 +111,26 @@ class GroupContextConsent:
         live_relay_allowed = self._sharing_current() and self._camera_current()
         # Match the hub's 30-second visible ASR lifetime at the admission boundary.
         earliest_source_at = max(start, now - 30.0)
+        voice_generations = self.voice_turn_generations
+        if callable(self._voice_generations_fn):
+            live_gens = self._voice_generations_fn()
+            if (
+                not isinstance(voice_generations, Mapping)
+                or not isinstance(live_gens, Mapping)
+            ):
+                voice_generations = None
+            else:
+                voice_generations = {
+                    robot_id: generation
+                    for robot_id, generation in voice_generations.items()
+                    if live_gens.get(robot_id) == generation
+                }
         return [
             item for item in timeline
             if live_asr_in_current_grant(
                 item, now=now, enabled=live_relay_allowed,
                 consent_started_at=earliest_source_at,
+                voice_turn_generations=voice_generations,
             )
         ]
 

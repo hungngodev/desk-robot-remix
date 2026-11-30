@@ -3507,3 +3507,271 @@ async def test_hardware_pickup_waits_for_settled_open_jaw_before_lift_down(
             )
     finally:
         await c.close()
+
+
+@pytest.mark.parametrize("slip_phase", ["lift_up", "hold_interval"])
+async def test_hardware_pickup_fails_promptly_on_slip_during_lift_and_hold(
+    settings, tmp_path, slip_phase,
+):
+    """Tactile loss during lift_up or hold_seconds aborts promptly without jaw re-close."""
+    import json
+
+    calibration = json.loads(settings.robots[0].calibration.read_text())
+    calibration.update(
+        simulation_only=False, hold_seconds=3, robot_id="robot-01",
+        grip_force_delta_raw=100, grip_force_limit_raw=500,
+        pickup_floor_clearance_mm=0.25, head_device_id="xiaozhi-01",
+    )
+    measured = tmp_path / "slip-hold-cal.json"
+    measured.write_text(json.dumps(calibration))
+    settings.robots[0].calibration = measured
+    settings.robots[0].device_id = "xiaozhi-01"
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.robots = [settings.robots[0]]
+
+    c, _ = make(settings)
+    head = HardwareStatusHead("robot-01")
+    head.position = [100.0, 120.0]
+    c.heads["robot-01"] = head
+    open_angle = calibration.get("grip_open", 60)
+    down_angle = calibration.get("lift_down", 60)
+    up_angle = calibration.get("lift_up", 110)
+    commanded_grip = open_angle
+    commanded_lift = up_angle
+    lift_polls = 0
+    aux_seq = 0
+    hold_aux_reads = 0
+    slip_triggered = False
+    lift_cmd_at: float | None = None
+    orig_cmd = head.command
+    orig_status = head.status
+
+    async def status():
+        nonlocal lift_polls
+        body = await orig_status()
+        head._watchdog(time.monotonic())
+        settled = True
+        lift_now = commanded_lift
+        if f"lift {up_angle}" in head.commands and head.commands.count(f"lift {up_angle}") >= 1:
+            if f"grip {commanded_grip}" != f"grip {open_angle}":
+                lift_polls += 1
+                if slip_phase == "lift_up" and lift_polls < 4:
+                    lift_now = down_angle + 5
+                    settled = False
+        body["armed"] = head.armed
+        body["servo"] = {
+            "attached": True, "position_source": "commanded",
+            "lift": lift_now, "lift_target": commanded_lift,
+            "grip": commanded_grip, "grip_target": commanded_grip, "settled": settled,
+        }
+        body["imu"] = {**body["imu"], "boot_id": 1}
+        return body
+
+    async def command(value):
+        nonlocal commanded_grip, commanded_lift, lift_cmd_at
+        receipt = await orig_cmd(value)
+        if value.startswith("grip "):
+            commanded_grip = int(value.split()[1])
+        elif value.startswith("lift "):
+            commanded_lift = int(value.split()[1])
+            if commanded_lift == up_angle and commanded_grip != open_angle:
+                lift_cmd_at = time.monotonic()
+        return receipt
+
+    async def aux_status():
+        nonlocal aux_seq, hold_aux_reads, slip_triggered
+        aux_seq += 1
+        adc = 350 if head.gripped else 100
+        lifting_up = f"lift {up_angle}" in head.commands and head.gripped
+        if lifting_up and head.commands[-1] != f"grip {open_angle}":
+            hold_aux_reads += 1
+            if slip_phase == "lift_up" and lift_polls >= 1:
+                adc = 100
+                slip_triggered = True
+            elif slip_phase == "hold_interval" and lift_polls >= 1 and hold_aux_reads >= 6:
+                adc = 100
+                slip_triggered = True
+        return {"robot_id": "robot-01", "force": {
+            "jaw_valid": True, "calibrated": False, "adc": [0, adc],
+            "jaw_seq": aux_seq, "jaw_age_ms": 0, "boot_id": 1,
+        }}
+
+    frames = []
+
+    async def wait_for_frame(robot_id, after, *, timeout_s):
+        frames[:] = [SimpleNamespace(
+            source="proactive", jpeg=await head.snapshot(), received_at=time.monotonic(),
+        )]
+        return True
+
+    head.status = status
+    head.command = command
+    head.aux_status = aux_status
+    c.multimodal = SimpleNamespace(
+        settings=settings,
+        stream_owns_camera=lambda _id: True,
+        status=lambda _id: {"camera_stream_connected": True},
+        hub=SimpleNamespace(frames={"robot-01": frames}),
+        wait_for_proactive_frame=wait_for_frame,
+    )
+    try:
+        await c.operator_arm("robot-01")
+        job = c.pickup("robot-01", "key")
+        await asyncio.wait_for(c.tasks[job.id], timeout=5)
+        assert lift_cmd_at is not None
+        since_lift = time.monotonic() - lift_cmd_at
+        assert job.state == "failed"
+        assert "object_lost" in job.error
+        assert slip_triggered
+        assert hold_aux_reads >= (1 if slip_phase == "lift_up" else 6)
+        if slip_phase == "hold_interval":
+            assert since_lift < calibration["hold_seconds"] - 1.0
+        lift_idx = head.commands.index(f"lift {up_angle}")
+        assert not any(cmd.startswith("grip ") for cmd in head.commands[lift_idx:])
+    finally:
+        await c.close()
+
+
+async def test_retired_health_reader_cannot_record_fault_or_invalidate_navigation(settings):
+    """A superseded _assert_armed_health call must not trip local fault or nav boot."""
+    settings.mode = "hardware"
+    c, head = make(settings)
+    head = HardwareStatusHead("robot-01")
+    head.body_status["armed"] = True
+    head.body_status["imu"]["boot_id"] = 1
+    c.heads["robot-01"] = head
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_status():
+        entered.set()
+        await release.wait()
+        return {
+            **head.body_status,
+            "armed": False,
+            "safety": {"required": True, "ready": False, "fault": "floor_out_of_range"},
+            "imu": {**head.body_status["imu"], "boot_id": 99},
+        }
+
+    head.status = blocked_status
+    recorded_faults = []
+    invalidations = []
+    c._record_local_fault = lambda rid, body: recorded_faults.append((rid, body))
+    c.spatial = SimpleNamespace(
+        state=lambda _rid: SimpleNamespace(body_boot=1),
+        invalidate_robot=lambda rid, *, reason: invalidations.append((rid, reason)),
+    )
+    job = Job("nav-a", "robot-01", "navigate", state="running", _motion_epoch=1, _body_boot=1)
+    c.jobs[job.id] = job
+    c._permit_epoch["robot-01"] = 1
+    c._fleet_motion_owner = job.id
+    task = asyncio.create_task(c._assert_armed_health("robot-01", job=job))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        c._retire_permit("robot-01")
+        c._fleet_motion_owner = "nav-b"
+        job.state = "cancelled"
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+        assert recorded_faults == []
+        assert invalidations == []
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await c.close()
+
+
+@pytest.mark.parametrize(
+    "stage",
+    ["pre_arm", "keepalive", "drive", "deferred_before_preflight", "deferred_after_preflight"],
+)
+async def test_motion_enabled_false_then_true_blocks_queued_and_deferred_motion(
+    settings, stage,
+):
+    """Toggling motion_enabled false->true invalidates queued jobs, loops, and deferrals."""
+    robot = settings.robots[0]
+    c, head = make(settings)
+    try:
+        if stage in {"deferred_before_preflight", "deferred_after_preflight"}:
+            await c.operator_arm("robot-01")
+            submitted = []
+            req = c.defer_motion("robot-01", "manual", submit_fn=lambda: submitted.append(1))
+            if stage == "deferred_before_preflight":
+                robot.motion_enabled = False
+                robot.motion_enabled = True
+                result = await c.dispatch_next_deferred()
+            else:
+                entered, release = asyncio.Event(), asyncio.Event()
+                async def slow_preflight(_rid):
+                    entered.set()
+                    await release.wait()
+                    return None
+                c._hardware_preflight = slow_preflight
+                task = asyncio.create_task(c.dispatch_next_deferred())
+                await asyncio.wait_for(entered.wait(), timeout=1)
+                robot.motion_enabled = False
+                robot.motion_enabled = True
+                release.set()
+                result = await asyncio.wait_for(task, timeout=1)
+            assert result is None
+            assert req.state == "discarded"
+            assert submitted == []
+            return
+
+        await c.operator_arm("robot-01")
+        if stage == "pre_arm":
+            entered, release = asyncio.Event(), asyncio.Event()
+            async def slow_preflight(_rid):
+                entered.set()
+                await release.wait()
+                return None
+            c._hardware_preflight = slow_preflight
+            job = c.manual("robot-01", "drive 20 20 100")
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            robot.motion_enabled = False
+            robot.motion_enabled = True
+            release.set()
+            await asyncio.wait_for(c.tasks[job.id], timeout=2)
+            assert job.state == "failed"
+            assert "motion_enabled toggled" in job.error
+            assert "arm" not in head.commands
+        elif stage == "keepalive":
+            entered, release = asyncio.Event(), asyncio.Event()
+            orig_cmd = head.command
+            async def gated_cmd(cmd):
+                if cmd == "keepalive":
+                    entered.set()
+                    await release.wait()
+                return await orig_cmd(cmd)
+            head.command = gated_cmd
+            async def hang(_job):
+                await asyncio.sleep(5)
+                return {"ok": True}
+            job = c._submit("robot-01", "manual", hang)
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            robot.motion_enabled = False
+            robot.motion_enabled = True
+            release.set()
+            await asyncio.wait_for(c.tasks[job.id], timeout=2)
+            assert job.state == "failed"
+            assert "motion_enabled toggled" in job.error
+        else:
+            entered, release = asyncio.Event(), asyncio.Event()
+            async def work(job):
+                entered.set()
+                await release.wait()
+                await c._motion_command(job, "drive 20 20 100")
+                return {"ok": True}
+            job = c._submit("robot-01", "manual", work)
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            robot.motion_enabled = False
+            robot.motion_enabled = True
+            release.set()
+            await asyncio.wait_for(c.tasks[job.id], timeout=2)
+            assert job.state == "failed"
+            assert "motion_enabled toggled" in job.error
+            assert not any(cmd.startswith("drive ") for cmd in head.commands)
+    finally:
+        await c.close()

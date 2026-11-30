@@ -4,8 +4,15 @@ from __future__ import annotations
 import json
 import math
 import time
+from datetime import UTC
 from typing import Callable
 
+from . import calibration as calibration_module
+from .calibration import (
+    calibration_digest,
+    parse_aware_utc_datetime,
+    verify_durable_calibration_expiry,
+)
 from .dock_process import DetectorPool, DockDetectorBusy
 from .dock_timing import DOCK_OBSERVATION_MAX_AGE_S, dock_age_is_fresh, dock_time_remaining
 from .dock_vision import DockCameraCalibration, DockPose, assess_dock
@@ -35,8 +42,9 @@ def load_real_dock_calibration(
 ) -> tuple[DockCameraCalibration, float]:
     if path is None:
         raise ValueError("No dock calibration configured")
+    raw_text = path.read_text(encoding="utf-8")
     data = json.loads(
-        path.read_text(encoding="utf-8"),
+        raw_text,
         object_pairs_hook=_unique_calibration_object,
         parse_constant=_reject_calibration_json_constant,
     )
@@ -45,6 +53,19 @@ def load_real_dock_calibration(
         raise ValueError("Unsupported or missing dock camera schema_version")
     if data.get("measured") is not True:
         raise ValueError("Dock camera geometry is not physically measured")
+    expires_raw: str | None = None
+    if "expires_at" in data:
+        expires_raw = data["expires_at"]
+        expires_dt = parse_aware_utc_datetime(
+            expires_raw, label="Dock calibration expires_at",
+        )
+        verify_durable_calibration_expiry(
+            path,
+            calibration_digest(raw_text),
+            expires_dt,
+            now_utc=calibration_module.datetime.now(UTC),
+            label="Dock calibration",
+        )
     # A camera model, PID and frame size cannot establish the robot that
     # physically produced these checkerboard and mount measurements.
     if robot_id is not None and (
@@ -78,6 +99,7 @@ def load_real_dock_calibration(
         mount_yaw_deg=data.get("mount_yaw_deg"),
         mount_forward_offset_mm=data.get("mount_forward_offset_mm"),
         beacon_id=data.get("beacon_id"),
+        expires_at=expires_raw,
     )
     target = data.get("target_distance_mm")
     if type(target) not in (float, int) or not 50 <= target <= 500 or not math.isfinite(target):

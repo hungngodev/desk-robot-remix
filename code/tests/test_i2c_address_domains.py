@@ -11,12 +11,54 @@ ROOT = Path(__file__).resolve().parents[2]
 BODY = ROOT / "code/firmware/body/lib"
 
 
+def _strip_cpp_comments(source: str) -> str:
+    return re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+
+
 def _source_address(path, symbol):
-    source = path.read_text(encoding="utf-8")
-    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.S)
+    source = _strip_cpp_comments(path.read_text(encoding="utf-8"))
     matches = re.findall(rf"\b{symbol}\s*=\s*(0x[0-9a-fA-F]+)\b", source)
     assert len(matches) == 1, (path, symbol, matches)
     return int(matches[0], 16)
+
+
+def _accessory_driver_addresses(source: str) -> dict[str, set[int]]:
+    clean = _strip_cpp_comments(source)
+    literal_calls = {
+        int(addr, 16)
+        for addr in re.findall(
+            r"\b(?:probe|read|read16|write8|write16|write_command)\s*\(\s*(0x[0-9a-fA-F]+)\b",
+            clean,
+        )
+    }
+    bmp_addrs = {
+        int(addr, 16)
+        for addr in re.findall(r"static_cast<std::uint8_t>\(\s*(0x7[67])\s*\)", clean)
+    }
+    sht_request = {
+        int(addr, 16)
+        for addr in re.findall(
+            r"requestFrom\s*\(\s*static_cast<std::uint8_t>\(\s*(0x[0-9a-fA-F]+)\s*\)",
+            clean,
+        )
+    }
+    mapped = literal_calls | bmp_addrs | sht_request
+    expected_implemented = {0x20, 0x36, 0x39, 0x40, 0x44, 0x48, 0x76, 0x77}
+    assert mapped == expected_implemented, (mapped, expected_implemented)
+    return {
+        "APDS9960": {0x39} if "read(0x39," in clean else set(),
+        "ADS1115": {0x48} if "probe(0x48)" in clean and "read16(0x48," in clean else set(),
+        "SHT41": (
+            {0x44}
+            if "probe(0x44)" in clean and "write_command(0x44," in clean
+            else set()
+        ),
+        "BMP280": bmp_addrs,
+        "INA226": {0x40} if "read16(0x40," in clean else set(),
+        "MAX17048": {0x36} if "read16(0x36, 0x08" in clean else set(),
+        "AS5600": {0x36} if "probe(0x36)" in clean and "read(0x36, 0x0B" in clean else set(),
+        "MCP23017": {0x20} if "probe(0x20)" in clean and "read(0x20," in clean else set(),
+    }
 
 
 def _address_rows():
@@ -26,6 +68,12 @@ def _address_rows():
     rows = [("wroom", None, None, d["address"]) for d in bus["upstream"]]
     touch = BODY / "ExpansionTouch/ExpansionTouch.h"
     tof = BODY / "TofBus/TofBus.h"
+    pulse = BODY / "PulsePad/PulsePad.cpp"
+    pn532 = BODY / "AccessorySensors/Pn532Frames.h"
+    accessory = (BODY / "AccessorySensors/AccessorySensors.cpp").read_text(encoding="utf-8")
+    accessory_addrs = _accessory_driver_addresses(accessory)
+    max30102_addr = _source_address(pulse, "kMax30102")
+    pn532_addr = _source_address(pn532, "kPn532Address")
     for key, symbol in (("mux_ranges", "kMuxAddress"),
                         ("mux_extras", "kOptionalMuxAddress")):
         mux = bus[key]
@@ -34,18 +82,29 @@ def _address_rows():
         for lane in mux["channels"]:
             for device in lane["devices"]:
                 address = device["address"]
+                name = device["name"]
                 if key == "mux_ranges":
                     assert address == _source_address(tof, "kSensorAddress")
                 rows.append(("wroom", mux["address"], lane["channel"], address))
-                if device["name"] == "CAP1188":
+                if name == "CAP1188":
                     assert address == _source_address(touch, "kPreferredAddress")
                     rows.append(("wroom", mux["address"], lane["channel"],
                                  _source_address(touch, "kAlternativeAddress")))
-                elif device["name"] == "BMP280":
+                elif name == "MAX30102 paw pad":
+                    assert address == max30102_addr
+                elif name == "PN532 I2C":
+                    assert address == pn532_addr
+                elif name == "BMP280":
+                    assert accessory_addrs["BMP280"] == {0x76, 0x77}
                     # Both supported strap choices must avoid all lane peers.
                     assert address in (0x76, 0x77)
                     rows.append(("wroom", mux["address"], lane["channel"],
                                  0x77 if address == 0x76 else 0x76))
+                elif key == "mux_extras":
+                    driver = next(
+                        key for key in accessory_addrs if name.startswith(key)
+                    )
+                    assert accessory_addrs[driver] == {address}, (name, address, accessory_addrs)
     # MPU6050 AD0 may be strapped high; reserve both supported addresses.
     mpu = next(d["address"] for d in bus["upstream"] if d["device"] == "MPU6050")
     assert mpu in (0x68, 0x69)

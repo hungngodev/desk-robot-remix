@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 import uuid
@@ -29,6 +30,7 @@ from .dock_vision import assess_dock
 from .grasp_feedback import (
     await_commanded_jaw_target,
     await_commanded_lift_target,
+    await_hold_interval,
     guarded_grasp,
     verify_grasp_hold,
 )
@@ -161,6 +163,11 @@ class _DockCameraQueueExpired(Exception):
     pass
 
 
+_CURRENT_HEALTH_JOB: contextvars.ContextVar[Job | None] = contextvars.ContextVar(
+    "desk_robot_health_job", default=None,
+)
+
+
 @dataclass
 class Job:
     id: str
@@ -172,11 +179,13 @@ class Job:
     events: list[str] = field(default_factory=list)
     _motion_epoch: int | None = field(default=None, repr=False)
     _body_boot: int | None = field(default=None, repr=False)
+    _motion_toggle_generation: int | None = field(default=None, repr=False)
 
     def data(self):
         data = asdict(self)
         data.pop("_motion_epoch")
         data.pop("_body_boot")
+        data.pop("_motion_toggle_generation")
         return data
 
 
@@ -189,6 +198,7 @@ class DeferredMotionRequest:
     queue_generation: int
     submit_fn: Callable[[], Job] = field(repr=False)
     robot_generation: int = 0
+    motion_toggle_generation: int = 0
     consent_check: Callable[[], bool] | None = field(default=None, repr=False)
     state: str = "queued"  # queued, dispatched, discarded, expired, failed
     job_id: str | None = None
@@ -247,6 +257,7 @@ class Coordinator:
         self._permit_continuous_deadlines: dict[str, float] = {}
         self.shutdown_stop_failures: dict[str, str] = {}
         self._permit_epoch = {r.id: 0 for r in settings.robots}
+        self._permit_motion_generation: dict[str, int] = {}
         self._stop_confirmations = StopConfirmationTracker(r.id for r in settings.robots)
         self._voice_active_robots: set[str] = set()
         self._voice_monitor_enforced = False
@@ -368,13 +379,24 @@ class Coordinator:
             self.permits.pop(robot_id, None)
             if hasattr(self, "_permit_continuous_deadlines"):
                 self._permit_continuous_deadlines.pop(robot_id, None)
+            if hasattr(self, "_permit_motion_generation"):
+                self._permit_motion_generation.pop(robot_id, None)
             raise OperationError("Operator permit missing or expired; enable one operation first")
+        expected_toggle = getattr(self, "_permit_motion_generation", {}).get(robot_id)
+        if (
+            expected_toggle is not None
+            and getattr(self.robot(robot_id), "motion_toggle_generation", 0) != expected_toggle
+        ):
+            self._retire_permit(robot_id)
+            raise OperationError("motion_enabled toggled; fresh authorization required")
 
     def _retire_permit(self, robot_id: str) -> int:
         self._permit_epoch[robot_id] += 1
         self.permits.pop(robot_id, None)
         if hasattr(self, "_permit_continuous_deadlines"):
             self._permit_continuous_deadlines.pop(robot_id, None)
+        if hasattr(self, "_permit_motion_generation"):
+            self._permit_motion_generation.pop(robot_id, None)
         return self._permit_epoch[robot_id]
 
     def _record_local_fault(self, robot_id: str, body: object) -> None:
@@ -410,6 +432,7 @@ class Coordinator:
             raise OperationError("Robot busy")
         # Retire any older in-flight preflight before awaiting the head.
         owner_epoch = self._retire_permit(robot_id)
+        toggle_generation = getattr(robot, "motion_toggle_generation", 0)
         request_at = time.monotonic()
         status = await self._hardware_preflight(robot_id)
         if require_low_battery:
@@ -420,6 +443,8 @@ class Coordinator:
             )
         if not self.robot(robot_id).motion_enabled:
             raise OperationError("motion_enabled=false; no permit granted")
+        if getattr(self.robot(robot_id), "motion_toggle_generation", 0) != toggle_generation:
+            raise OperationError("motion_enabled toggled; no permit granted")
         voice_reason = self.voice_blocks_motion()
         if voice_reason is not None:
             raise OperationError(voice_reason)
@@ -427,6 +452,8 @@ class Coordinator:
                 or self._robot_busy(robot_id)):
             raise OperationError("Operator arm superseded or robot became busy")
         self.permits[robot_id] = time.monotonic() + 30
+        if hasattr(self, "_permit_motion_generation"):
+            self._permit_motion_generation[robot_id] = toggle_generation
         deadlines = getattr(self, "_permit_continuous_deadlines", None)
         if deadlines is not None:
             deadlines[robot_id] = continuous_monotonic() + 30
@@ -779,6 +806,7 @@ class Coordinator:
             expires_at=time.monotonic() + max_wait_seconds,
             queue_generation=self._deferred_voice_generation,
             robot_generation=self._deferred_robot_generation.get(robot_id, 0),
+            motion_toggle_generation=getattr(robot, "motion_toggle_generation", 0),
             submit_fn=submit_fn,
             consent_check=consent_check,
         )
@@ -841,6 +869,8 @@ class Coordinator:
                     continue
                 if (
                     not self.robot(req.robot_id).motion_enabled
+                    or getattr(self.robot(req.robot_id), "motion_toggle_generation", 0)
+                    != req.motion_toggle_generation
                     or (
                         self.dock_inhibited(req.robot_id)
                         and req.kind in {"manual", "exploration", "pickup", "navigate"}
@@ -874,6 +904,8 @@ class Coordinator:
                     or self._permit_epoch[req.robot_id] != dispatch_epoch
                     or self._stop_confirmations.blocked(req.robot_id)
                     or not self.robot(req.robot_id).motion_enabled
+                    or getattr(self.robot(req.robot_id), "motion_toggle_generation", 0)
+                    != req.motion_toggle_generation
                     or (
                         self.dock_inhibited(req.robot_id)
                         and req.kind in {"manual", "exploration", "pickup", "navigate"}
@@ -898,6 +930,10 @@ class Coordinator:
                     req.error = "Deferred motion permit wait window expired"
                     continue
                 self.permits[req.robot_id] = time.monotonic() + 5.0
+                if hasattr(self, "_permit_motion_generation"):
+                    self._permit_motion_generation[req.robot_id] = (
+                        req.motion_toggle_generation
+                    )
                 if hasattr(self, "_permit_continuous_deadlines"):
                     self._permit_continuous_deadlines[req.robot_id] = (
                         continuous_monotonic() + 5.0
@@ -969,8 +1005,16 @@ class Coordinator:
                     del self.jobs[jid]
                     del self.tasks[jid]
                     break
+        robot = self.robot(robot_id)
+        toggle_generation = getattr(robot, "motion_toggle_generation", 0)
         epoch = self._retire_permit(robot_id)  # consume once, even if ACK/job later fails
-        job = Job(uuid.uuid4().hex, robot_id, kind, _motion_epoch=epoch)
+        job = Job(
+            uuid.uuid4().hex,
+            robot_id,
+            kind,
+            _motion_epoch=epoch,
+            _motion_toggle_generation=toggle_generation,
+        )
         if self.settings.mode == "hardware" and kind == "navigate":
             job._body_boot = self.spatial.state(robot_id).body_boot
         # Claim synchronously, before the task is even scheduled. No queued
@@ -1007,8 +1051,14 @@ class Coordinator:
             raise asyncio.CancelledError
         # An admitted job must recheck the operator toggle at the actual
         # transport boundary, including ARM and KEEPALIVE queued behind I/O.
-        if job._motion_epoch is not None and not self.robot(job.robot_id).motion_enabled:
+        robot = self.robot(job.robot_id)
+        if job._motion_epoch is not None and not robot.motion_enabled:
             raise OperationError("motion_enabled=false; no movement sent")
+        if (
+            job._motion_toggle_generation is not None
+            and getattr(robot, "motion_toggle_generation", 0) != job._motion_toggle_generation
+        ):
+            raise OperationError("motion_enabled toggled; fresh authorization required")
         # Private phase helpers are also exercised directly in host tests.
         require_active_operation(job.state if job.id in self.jobs else "running")
 
@@ -1219,14 +1269,43 @@ class Coordinator:
 
         return self._submit(robot_id, "manual", work)
 
+    async def _health_for_job(
+        self, job: Job, *, require_front_clearance: bool = False,
+    ) -> dict:
+        """Bind _assert_armed_health to caller job before awaiting hardware status."""
+        self._require_job_motion(job)
+        token = _CURRENT_HEALTH_JOB.set(job)
+        try:
+            return await self._assert_armed_health(
+                job.robot_id, require_front_clearance=require_front_clearance,
+            )
+        finally:
+            _CURRENT_HEALTH_JOB.reset(token)
+
     async def _assert_armed_health(
-        self, robot_id: str, *, require_front_clearance: bool = False
+        self,
+        robot_id: str,
+        *,
+        require_front_clearance: bool = False,
+        job: Job | None = None,
     ) -> dict:
         """Recheck WROOM local sensor verdict before every physical movement.
 
         This is shared by sustained exploration and each pickup phase.
         A remote status never clears a local fault or creates a new permit.
         """
+        caller_job = job if job is not None else _CURRENT_HEALTH_JOB.get()
+        owner_job = caller_job
+        if owner_job is None and self._fleet_motion_owner is not None:
+            candidate = self.jobs.get(self._fleet_motion_owner)
+            if candidate is not None and candidate.robot_id == robot_id:
+                owner_job = candidate
+        expected_owner = owner_job.id if owner_job is not None else None
+        expected_epoch = (
+            owner_job._motion_epoch
+            if owner_job is not None and owner_job._motion_epoch is not None
+            else self._permit_epoch[robot_id]
+        )
         # Exploration has no overall job deadline. An alternate head adapter
         # holding this status request must not keep the WROOM armed forever.
         body_started_at = time.monotonic()
@@ -1235,11 +1314,20 @@ class Coordinator:
             timeout_message="WROOM active health status timeout",
         )
         body_elapsed_ms = max(0, int((time.monotonic() - body_started_at) * 1000.0))
+        # Fence retired/cancelled callers before mutating fault or navigation state.
+        if caller_job is not None:
+            self._require_job_motion(caller_job)
+        elif (
+            self.closed
+            or self._permit_epoch[robot_id] != expected_epoch
+            or self._fleet_motion_owner != expected_owner
+            or (owner_job is not None and owner_job.state != "running")
+        ):
+            raise asyncio.CancelledError
         if self.settings.mode == "hardware":
             self._record_local_fault(robot_id, body)
-        active = self.jobs.get(self._fleet_motion_owner) if self._fleet_motion_owner else None
-        if active is not None and active.robot_id == robot_id:
-            self._require_navigation_body_boot(active, body)
+        if owner_job is not None and owner_job.robot_id == robot_id:
+            self._require_navigation_body_boot(owner_job, body)
         fault_suffix = (
             _body_fault_suffix(body, robot_id) if self.settings.mode == "hardware" else ""
         )
@@ -1558,13 +1646,13 @@ class Coordinator:
         while True:
             require_motion_authority()
             require_camera_grant()
-            await self._assert_armed_health(job.robot_id, require_front_clearance=True)
+            await self._health_for_job(job, require_front_clearance=True)
             # The reused Sense camera source must be alive before and after
             # each short pulse; an image does not by itself prove a clear path.
             await observe_camera()
             # A camera request can hang while a local cliff, touch or IMU
             # fault disarms WROOM. Never drive from a pre-camera verdict.
-            await self._assert_armed_health(job.robot_id, require_front_clearance=True)
+            await self._health_for_job(job, require_front_clearance=True)
             # A voice edge or operator revocation may arrive while health IO
             # is suspended, before the separate asynchronous STOP task runs.
             require_motion_authority()
@@ -1750,8 +1838,8 @@ class Coordinator:
                 raise OperationError("Dock approach refused: robot is seated or powered on dock")
             # Check before vision and AGAIN afterwards: camera and PnP may
             # pause for seconds while the hardware floor/front state changes.
-            await self._assert_armed_health(
-                job.robot_id, require_front_clearance=True
+            await self._health_for_job(
+                job, require_front_clearance=True
             )
             # Camera receipt time is NOT equivalent to image exposure time.
             # Local WROOM cliff stop remains mandatory for every short pulse.
@@ -1883,8 +1971,8 @@ class Coordinator:
             # Read live WROOM health and corridor clearance only AFTER it.
             # A healthy pre-camera response is NEVER reused as movement
             # authority after a slow snapshot or AprilTag inference.
-            body = await self._assert_armed_health(
-                job.robot_id, require_front_clearance=True
+            body = await self._health_for_job(
+                job, require_front_clearance=True
             )
             self._require_job_motion(job)
             if decision.phase == "align":
@@ -2165,7 +2253,7 @@ class Coordinator:
                 if not 0 <= time.monotonic() - last_live_frame_at <= 2.0:
                     raise OperationError("Pickup visual evidence expired after health check")
 
-        await self._assert_armed_health(job.robot_id)
+        await self._health_for_job(job)
         self._require_camera_motion_grant(camera_grant)
         if self._uses_guarded_body_profile(job.robot_id):
             precheck, _ = await observe()
@@ -2181,9 +2269,7 @@ class Coordinator:
                     "Pickup refused: guarded WROOM profile prohibits differential turn or reverse"
                 )
         async def grasp_health() -> dict:
-            self._require_job_motion(job)
-            body = await self._assert_armed_health(job.robot_id)
-            self._require_job_motion(job)
+            body = await self._health_for_job(job)
             self._pickup_live_media(job.robot_id, camera_grant)
             servo = body.get("servo")
             if not isinstance(servo, dict) or type(servo.get("settled")) is not bool:
@@ -2191,11 +2277,12 @@ class Coordinator:
             return body
 
         async def _await_pickup_servo(
-            wait_fn: Callable[[Callable[[], Awaitable[dict]], int], Awaitable[None]],
+            wait_fn: Callable[..., Awaitable[None]],
             target_angle: int,
+            *,
+            hold_check: Callable[[], Awaitable[None]] | None = None,
         ) -> None:
-            body = await self._assert_armed_health(job.robot_id)
-            self._require_job_motion(job)
+            body = await self._health_for_job(job)
             self._pickup_live_media(job.robot_id, camera_grant)
             if "servo" not in body and not self._uses_guarded_body_profile(job.robot_id):
                 return
@@ -2210,7 +2297,10 @@ class Coordinator:
                     return first
                 return await grasp_health()
 
-            await wait_fn(_health, target_angle)
+            if hold_check is None:
+                await wait_fn(_health, target_angle)
+            else:
+                await wait_fn(_health, target_angle, hold_check=hold_check)
 
         self._require_camera_motion_grant(camera_grant)
         await send_command(f"grip {c.grip_open}")
@@ -2218,16 +2308,18 @@ class Coordinator:
             # Confirm WROOM-reported jaw settlement before commanding lift down.
             await _await_pickup_servo(await_commanded_jaw_target, c.grip_open)
         else:
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
         self._require_camera_motion_grant(camera_grant)
         await send_command(f"lift {c.lift_down}")
         if self.settings.mode == "hardware":
             await _await_pickup_servo(await_commanded_lift_target, c.lift_down)
-        await asyncio.sleep(c.servo_settle_seconds)
+        await await_hold_interval(
+            c.servo_settle_seconds, health=lambda: self._health_for_job(job),
+        )
         fence_observation()
         initial = None
         for attempt in range(24):
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
             detection, visual_received_at = await observe()
             point = c.ground(detection.center)
             if not c.within(point):
@@ -2259,7 +2351,7 @@ class Coordinator:
                 command = f"drive {direction * 20} {direction * 20} 100"
             # Vision and geometry may have taken seconds. Never re-use the
             # pre-camera WROOM fault/IMU/cliff/bumper verdict for a drive.
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
             if (self.settings.mode == "hardware"
                     and time.monotonic() - visual_received_at > 2.0):
                 raise OperationError("Pickup visual evidence expired before movement")
@@ -2268,10 +2360,10 @@ class Coordinator:
             await asyncio.sleep(0.12)
             await _bounded_pulse_stop(head, job.robot_id)
             fence_observation()
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
         if initial is None:
             raise OperationError("Alignment attempt limit reached")
-        await self._assert_armed_health(job.robot_id)
+        await self._health_for_job(job)
         require_fresh_observation()
         tactile = None
 
@@ -2301,14 +2393,22 @@ class Coordinator:
         else:
             self._require_camera_motion_grant(camera_grant)
             await send_command(f"grip {c.grip_closed}")
-            await asyncio.sleep(c.servo_settle_seconds)
+            await await_hold_interval(
+                c.servo_settle_seconds, health=lambda: self._health_for_job(job),
+            )
         await check_hold()
-        await self._assert_armed_health(job.robot_id)
+        await self._health_for_job(job)
         self._require_camera_motion_grant(camera_grant)
         await send_command(f"lift {c.lift_up}")
         if self.settings.mode == "hardware":
-            await await_commanded_lift_target(grasp_health, c.lift_up)
-        await asyncio.sleep(c.servo_settle_seconds)
+            await await_commanded_lift_target(
+                grasp_health, c.lift_up, hold_check=check_hold,
+            )
+        await await_hold_interval(
+            c.servo_settle_seconds,
+            health=lambda: self._health_for_job(job),
+            hold_check=check_hold,
+        )
         # Image evidence: same category moves upward into measured raised-jaw region and remains
         # there in two fresh frames while wheels are stopped. A servo ACK alone never passes.
         await _bounded_pulse_stop(head, job.robot_id)
@@ -2318,9 +2418,13 @@ class Coordinator:
         observed = []
         for sample in range(2):
             if sample:
-                await asyncio.sleep(c.hold_seconds)
+                await await_hold_interval(
+                    c.hold_seconds,
+                    health=lambda: self._health_for_job(job),
+                    hold_check=check_hold,
+                )
                 fence_observation()
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
             detection, _ = await observe()
             await check_hold()
             px, py = detection.center
@@ -2343,7 +2447,7 @@ class Coordinator:
         # suspended in the claw. Placement is a separate, observed phase: do
         # not open the jaws unless the object is visibly back over the
         # calibrated ground area. No blind wheel movement or drop command.
-        await self._assert_armed_health(job.robot_id)
+        await self._health_for_job(job)
         require_fresh_observation()
         job.events.append(
             "lift and hold sampled target endpoints; uninterrupted travel visibility unverified"
@@ -2351,8 +2455,14 @@ class Coordinator:
         self._require_camera_motion_grant(camera_grant)
         await send_command(f"lift {c.lift_down}")
         if self.settings.mode == "hardware":
-            await await_commanded_lift_target(grasp_health, c.lift_down)
-        await asyncio.sleep(c.servo_settle_seconds)
+            await await_commanded_lift_target(
+                grasp_health, c.lift_down, hold_check=check_hold,
+            )
+        await await_hold_interval(
+            c.servo_settle_seconds,
+            health=lambda: self._health_for_job(job),
+            hold_check=check_hold,
+        )
         fence_observation()
         lowered, _ = await observe()
         await check_hold()
@@ -2364,7 +2474,7 @@ class Coordinator:
         ):
             raise OperationError("Placement unverified: object not over calibrated release area")
 
-        await self._assert_armed_health(job.robot_id)
+        await self._health_for_job(job)
         require_fresh_observation()
         # Release only after observing the object near the table, then raise
         # the empty jaws to distinguish a placed object from one stuck in them.
@@ -2376,23 +2486,27 @@ class Coordinator:
             # WROOM opening is limited by fresh jaw conversions, not the
             # command ACK or a fixed servo settle interval.
             await await_commanded_jaw_target(grasp_health, c.grip_open)
-        await asyncio.sleep(c.servo_settle_seconds)
+        await await_hold_interval(
+            c.servo_settle_seconds, health=lambda: self._health_for_job(job),
+        )
         if self.settings.mode == "hardware":
             await await_commanded_jaw_target(grasp_health, c.grip_open)
         else:
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
         self._require_camera_motion_grant(camera_grant)
         await send_command(f"lift {c.lift_up}")
         if self.settings.mode == "hardware":
             await await_commanded_lift_target(grasp_health, c.lift_up)
-        await asyncio.sleep(c.servo_settle_seconds)
+        await await_hold_interval(
+            c.servo_settle_seconds, health=lambda: self._health_for_job(job),
+        )
         fence_observation()
         placed_positions = []
         for sample in range(2):
             if sample:
                 await asyncio.sleep(0.15)
                 fence_observation()
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
             placed, _ = await observe()
             ground = c.ground(placed.center)
             if (
@@ -2408,7 +2522,7 @@ class Coordinator:
             abs(placed_positions[0][i] - placed_positions[1][i]) for i in (0, 1)
         ) > c.alignment_tolerance_mm:
             raise OperationError("Placement unverified: object moved after jaw withdrawal")
-        await self._assert_armed_health(job.robot_id)
+        await self._health_for_job(job)
         require_fresh_observation()
         job.events.append("two frames support placement after jaw withdrawal")
         return {
@@ -2741,8 +2855,8 @@ class Coordinator:
             # Pose IO can yield to sensor updates, STOP and consent revocation.
             # Refresh local health and then recheck the full inflated edge
             # synchronously immediately before the caller dispatches a pulse.
-            await self._assert_armed_health(
-                job.robot_id, require_front_clearance=start_cell != goal_cell,
+            await self._health_for_job(
+                job, require_front_clearance=start_cell != goal_cell,
             )
             _check_step_authority(start_cell, goal_cell)
             if self.settings.mode == "hardware" and (
@@ -2774,12 +2888,12 @@ class Coordinator:
             if len(route.cells) <= 1 and (
                 route.final_heading is None or route.final_heading == cur_heading
             ):
-                await self._assert_armed_health(job.robot_id, require_front_clearance=False)
+                await self._health_for_job(job, require_front_clearance=False)
                 await _verify_step_authority(route.cells[0], route.cells[0])
             else:
                 prev_cell = route.cells[0]
                 for next_cell in route.cells[1:]:
-                    await self._assert_armed_health(job.robot_id, require_front_clearance=True)
+                    await self._health_for_job(job, require_front_clearance=True)
                     voice_block = self.voice_blocks_motion()
                     if voice_block is not None:
                         return {
@@ -2802,8 +2916,8 @@ class Coordinator:
                         await asyncio.sleep(0.05)
                         await _bounded_pulse_stop(head, job.robot_id)
                         cur_heading = desired_heading
-                        await self._assert_armed_health(
-                            job.robot_id, require_front_clearance=True
+                        await self._health_for_job(
+                            job, require_front_clearance=True
                         )
                         if self.voice_blocks_motion() is not None:
                             return {
@@ -2849,7 +2963,7 @@ class Coordinator:
                     search=search, observation_status=status, reason=reason,
                 )
 
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
             _check_step_authority(route.cells[-1], route.cells[-1])
             if self.voice_blocks_motion() is not None:
                 return target_result("rejected", "voice_barge_in")
@@ -2920,7 +3034,7 @@ class Coordinator:
                     not job.id or self.jobs.get(job.id, job).state == "running"
                 ),
             )
-            await self._assert_armed_health(job.robot_id)
+            await self._health_for_job(job)
             _check_step_authority(route.cells[-1], route.cells[-1])
             if self.voice_blocks_motion() is not None:
                 return target_result("rejected", "voice_barge_in")

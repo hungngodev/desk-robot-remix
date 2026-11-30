@@ -46,6 +46,13 @@ def test_implementation_inventory_matches_sources() -> None:
     listed = _inventory_paths(document)
     assert len(listed) == len(set(listed)), "Duplicate implementation inventory links"
     assert set(listed) == _source_paths(ROOT)
+    mac_count = sum(
+        path.startswith("code/laptop/src/desk_robot/") for path in listed
+    )
+    assert (
+        f"All {mac_count} direct Python modules, including the package initializer."
+        in document
+    )
 
 
 def test_inventory_does_not_count_historical_links() -> None:

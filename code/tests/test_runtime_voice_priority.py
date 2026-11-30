@@ -2461,3 +2461,91 @@ async def test_deferred_dispatch_off_listener_lets_vad_preempt_open_preflight(
     finally:
         release_preflight.set()
         await coordinator.close()
+
+
+async def test_voice_session_rollover_clears_and_fences_heard_asr_across_pet_and_peers(
+    settings, tmp_path,
+):
+    from desk_robot.brain_context import live_asr_in_current_grant
+    from desk_robot.controller import Coordinator
+    from desk_robot.conversation_consent import GroupContextConsent
+    from desk_robot.memory import MemoryStore
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.simulator import SimulatedHead, SimulatedScene, SimulationVision
+
+    settings.mode = "hardware"
+    settings.fleet_text_sharing_enabled = True
+    settings.voice_vision_tools_enabled = True
+    r0, r1 = settings.robots[0].id, settings.robots[1].id
+    heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+    coordinator = Coordinator(settings, heads, SimulationVision())
+    conversation = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+    memory = MemoryStore(tmp_path / "private", [r.id for r in settings.robots])
+    pet = PetController(settings, heads, conversation, memory, SimulatedScene())
+    hub = CameraFrameHub([r.id for r in settings.robots])
+    runtime = Runtime.__new__(Runtime)
+    configure_room_dispatch(runtime)
+    runtime._closed = False
+    runtime.settings = settings
+    runtime.coordinator = coordinator
+    runtime.conversation = conversation
+    runtime.pet = pet
+    runtime.multimodal = SimpleNamespace(hub=hub)
+    runtime._voice_turn_generations = None
+    runtime._last_voice_turn_generations = {}
+    runtime._voice_gap_generations = None
+    runtime._voice_speech_active = frozenset()
+    runtime._deferred_voice_dispatch = None
+    conversation._voice_turn_generations_fn = (
+        lambda: getattr(runtime, "_voice_turn_generations", None)
+    )
+    pet._voice_turn_generations_fn = (
+        lambda: getattr(runtime, "_voice_turn_generations", None)
+    )
+
+    try:
+        runtime._on_voice_generations({r0: 1, r1: 1})
+        now = time.monotonic()
+        ev1 = "omni_" + "1" * 12 + "_" + "a" * 20
+        assert hub.remember_heard(r0, ev1, "Old turn one words", now, voice_turn_generation=1)
+        assert hub.heard_generations[r0][ev1] == 1
+
+        # Rollover of r0 clears its ephemeral heard cache and generations.
+        runtime._on_voice_generations({r0: 2, r1: 1})
+        assert not hub.heard_history[r0]
+        assert not hub.heard_generations[r0]
+
+        # A late write with a fresh turn-1 event ID cannot pass pet or peer gating.
+        ev_late = "omni_" + "3" * 12 + "_" + "c" * 20
+        ev2 = "omni_" + "2" * 12 + "_" + "b" * 20
+        assert hub.remember_heard(r0, ev_late, "Late turn one words", now, voice_turn_generation=1)
+        assert hub.remember_heard(r0, ev2, "Live turn two words", now, voice_turn_generation=2)
+        items = hub.interaction_timeline(r0, now, limit=10)
+        kept = [
+            item for item in items
+            if live_asr_in_current_grant(
+                item, now=now, enabled=True,
+                consent_started_at=settings.camera_consent_started_at,
+                voice_turn_generations=pet._voice_turn_generations_fn(),
+                robot_id=r0,
+            )
+        ]
+        assert [item.get("content") for item in kept] == ["Live turn two words"]
+
+        fence = GroupContextConsent.capture(
+            settings,
+            has_multimodal=True,
+            voice_generations_fn=conversation._voice_turn_generations_fn,
+        )
+        peer_kept = fence.filter_live_transcripts(items, now=now)
+        assert [item.get("content") for item in peer_kept] == ["Live turn two words"]
+
+        # Disconnecting the VAD monitor fences even previously captured group turn-2 ASR
+        # and clears the volatile hub cache immediately.
+        await runtime._on_voice_monitor_ready(False)
+        assert runtime._voice_turn_generations is None
+        assert not hub.heard_history[r0]
+        assert not hub.heard_generations[r0]
+        assert fence.filter_live_transcripts(items, now=now) == []
+    finally:
+        await coordinator.close()

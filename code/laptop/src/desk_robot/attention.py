@@ -14,6 +14,13 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Sequence
 
+from .sensor_event_contract import (
+    TOUCH_BURST_WINDOW_S,
+    TOUCH_EVENT_KINDS,
+    touch_burst_representative,
+    touch_burst_summary,
+)
+
 
 def _clock(value: float) -> None:
     if type(value) not in (int, float):
@@ -79,6 +86,7 @@ class _Attention:
         default_factory=lambda: deque(maxlen=6)
     )
     sensor_details: dict[str, str] = field(default_factory=dict)
+    touch_burst: dict | None = None
 
 
 class AttentionLedger:
@@ -333,6 +341,33 @@ class AttentionLedger:
             return False
         if state.sensor_edges and at < state.sensor_edges[-1][1]:
             return False
+        if kind in TOUCH_EVENT_KINDS:
+            burst = state.touch_burst
+            if (
+                burst is not None
+                and burst["generation"] == state.generation
+                and 0 <= at - burst["first_at"] <= TOUCH_BURST_WINDOW_S
+                and at >= burst["last_at"]
+            ):
+                old_kind, old_last = burst["kind"], burst["last_at"]
+                burst["counts"][kind] = burst["counts"].get(kind, 0) + 1
+                burst["kind"] = touch_burst_representative(old_kind, kind)
+                burst["last_at"] = at
+                old_edge = (old_kind, old_last, state.generation)
+                if old_edge in state.sensor_edges:
+                    state.sensor_edges.remove(old_edge)
+                state.sensor_edges.append((burst["kind"], at, state.generation))
+                state.sensor_details.pop(old_kind, None)
+                if detail is not None:
+                    state.sensor_details[burst["kind"]] = detail
+                return burst["kind"] != old_kind
+            state.touch_burst = {
+                "kind": kind,
+                "counts": {kind: 1},
+                "first_at": at,
+                "last_at": at,
+                "generation": state.generation,
+            }
         previous = next(
             (edge for edge in state.sensor_edges if edge[0] == kind), None
         )
@@ -447,7 +482,20 @@ class AttentionLedger:
                  if kind == "safety_fault"), events[-1]
             )
             detail = state.sensor_details.get(kind)
-            description = f"WROOM {kind} edge {int(now - stamp)}s ago"
+            burst = state.touch_burst
+            if (
+                kind in TOUCH_EVENT_KINDS
+                and burst is not None
+                and burst["last_at"] == stamp
+                and sum(burst["counts"].values()) > 1
+            ):
+                summary = touch_burst_summary(burst["counts"])
+                description = (
+                    f"WROOM {kind} burst ({summary[:48]}) "
+                    f"{int(now - burst['first_at'])}..{int(now - stamp)}s ago"
+                )
+            else:
+                description = f"WROOM {kind} edge {int(now - stamp)}s ago"
             if kind == "safety_fault" and detail == "floor_out_of_range_upright_lift":
                 description += " (floor out of range; possible lift, not confirmed)"
             elif detail:
@@ -465,8 +513,16 @@ class AttentionLedger:
                      if name != kind), None
                 )
             if another is not None:
+                extra = ""
+                if (
+                    another[0] in TOUCH_EVENT_KINDS
+                    and burst is not None
+                    and burst["last_at"] == another[1]
+                    and sum(burst["counts"].values()) > 1
+                ):
+                    extra = f" ({sum(burst['counts'].values())}x)"
                 description += (
-                    f"; also {another[0]} {int(now - another[1])}s ago"
+                    f"; also {another[0]}{extra} {int(now - another[1])}s ago"
                 )
             event_piece = description + " (historical, not current telemetry)"
             pieces.append(event_piece)

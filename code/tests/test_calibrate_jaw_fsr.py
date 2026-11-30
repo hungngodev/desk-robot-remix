@@ -337,3 +337,51 @@ def test_jaw_candidate_rejects_nested_root_owned_alias_on_macos(tmp_path, monkey
     with pytest.raises(ValueError, match="alias"):
         jaw.write_jaw_candidate(alias / "trial.jaw_candidate.json", {"measured": False})
     assert not (actual / "trial.jaw_candidate.json").exists()
+
+
+async def test_jaw_cli_clears_prior_pickup_floor_clearance(tmp_path, monkeypatch):
+    """Force-only recalibration must not carry forward prior floor-sweep margin."""
+    import json
+
+    from desk_robot.calibration import Calibration
+
+    source_path = tmp_path / "measured.json"
+    source_path.write_text(
+        json.dumps({
+            "measured": True,
+            "robot_id": "robot-01",
+            "head_device_id": "xiaozhi-01",
+            "image_width": 320,
+            "image_height": 240,
+            "pixel_points": [[20, 120], [300, 120], [300, 220], [20, 220]],
+            "ground_points_mm": [[-100, 50], [100, 50], [100, 150], [-100, 150]],
+            "work_area_mm": [-100, 50, 100, 150],
+            "grip_ground_mm": [0, 75],
+            "lifted_roi_px": [120, 30, 200, 90],
+            "pickup_floor_clearance_mm": 3.5,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["calibrate_jaw_fsr.py", "--calibration", str(source_path), "--samples", "5"],
+    )
+    steps = iter([
+        [(100, 1), (102, 2), (101, 3), (100, 4), (103, 5)],
+        [(500, 6), (510, 7), (505, 8), (508, 9), (512, 10)],
+        [(2000, 11), (2010, 12), (2005, 13), (2008, 14), (2015, 15)],
+    ])
+
+    async def fake_capture(*_args, **_kwargs):
+        return next(steps)
+
+    monkeypatch.setattr("builtins.input", lambda *_args: "")
+    monkeypatch.setattr(jaw, "capture", fake_capture)
+    await jaw.main()
+    candidate_path = tmp_path / "measured.jaw_candidate.json"
+    candidate_raw = json.loads(candidate_path.read_text(encoding="utf-8"))
+    assert candidate_raw["measured"] is False
+    assert "pickup_floor_clearance_mm" not in candidate_raw
+    candidate_raw["measured"] = True
+    assert not Calibration.model_validate(candidate_raw).has_pickup_floor_clearance()

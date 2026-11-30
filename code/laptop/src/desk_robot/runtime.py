@@ -90,6 +90,9 @@ class Runtime:
         self.conversation.coordinator_jobs = self.coordinator.jobs
         self.conversation.host_stop_state = self.coordinator.host_stop_state
         self.conversation.attention = self.attention
+        self.conversation._voice_turn_generations_fn = (
+            lambda: getattr(self, "_voice_turn_generations", None)
+        )
         self.pet = PetController(
             settings, heads, self.conversation, self.memory, scene,
             on_local_fault=self.coordinator.stop_for_local_fault,
@@ -104,6 +107,9 @@ class Runtime:
         # still exclusively owns the job, permits and physical commands.
         self.pet.coordinator_jobs = self.coordinator.jobs
         self.pet.host_stop_state = self.coordinator.host_stop_state
+        self.pet._voice_turn_generations_fn = (
+            lambda: getattr(self, "_voice_turn_generations", None)
+        )
         self.pet.attention = self.attention
         self.multimodal: MultimodalOrchestrator | None = None
         if settings.mode == "hardware":
@@ -395,6 +401,21 @@ class Runtime:
                     self.pet.start(robot.id)
 
 
+    def _clear_ephemeral_heard(self, robot_id: str | None = None) -> None:
+        hub = getattr(getattr(self, "multimodal", None), "hub", None)
+        if hub is None:
+            return
+        history = getattr(hub, "heard_history", None)
+        if not isinstance(history, dict):
+            return
+        targets = (robot_id,) if robot_id is not None else tuple(history)
+        generations = getattr(hub, "heard_generations", None)
+        for rid in targets:
+            if rid in history:
+                history[rid].clear()
+            if isinstance(generations, dict) and rid in generations:
+                generations[rid].clear()
+
     def _on_voice_generations(self, generations: dict[str, int] | None) -> None:
         """Keep only current authenticated Xiaozhi source turn ownership.
 
@@ -416,8 +437,10 @@ class Runtime:
                 for robot_id, generation in previous.items():
                     if generations.get(robot_id) != generation:
                         hub.tool_history[robot_id].clear()
-                        hub.heard_history[robot_id].clear()
+                        self._clear_ephemeral_heard(robot_id)
             self._last_voice_turn_generations = dict(generations)
+        else:
+            self._clear_ephemeral_heard()
 
     def _recovered_voice_starts(self, active: frozenset[str]) -> set[str]:
         """Distinguish a missed turn from the same VAD lease after a replay gap."""
@@ -649,6 +672,7 @@ class Runtime:
         # A dead VAD monitor cannot certify a current signed tool turn.
         self._cancel_deferred_voice_dispatch()
         self._voice_turn_generations = None
+        self._clear_ephemeral_heard()
         if callable(sync_voice):
             sync_voice(monitor_enforced=True, monitor_ready=False)
         try:
@@ -673,6 +697,7 @@ class Runtime:
             )
         self._cancel_deferred_voice_dispatch()
         self._voice_turn_generations = None
+        self._clear_ephemeral_heard()
         stop_attempt = self._begin_voice_stop()
         coord = getattr(self, "coordinator", None)
         sync_voice = getattr(coord, "set_voice_state", None)
@@ -944,6 +969,7 @@ class Runtime:
     def _begin_shutdown(self) -> asyncio.Task:
         self._closed = True
         self._voice_turn_generations = None
+        self._clear_ephemeral_heard()
         task = getattr(self, "_close_task", None)
         fatal = getattr(self, "_fatal_service_error", None)
         retry_failed_fatal = (

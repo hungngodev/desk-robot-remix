@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
+from .calibration import parse_aware_utc_datetime
 from .dock_timing import DOCK_OBSERVATION_MAX_AGE_S, dock_age_is_fresh
 from .spatial_frames import rotate_xy
 from .vision import _check_camera_jpeg
@@ -56,6 +58,7 @@ class DockCameraCalibration:
     # chassis dock-stop origin (+ ahead of origin, - recessed behind front edge).
     mount_forward_offset_mm: float | None = None
     beacon_id: int | None = None
+    expires_at: str | None = None
 
     def __post_init__(self):
         for name in ("fx", "fy", "cx", "cy", "tag_side_mm"):
@@ -130,6 +133,10 @@ class DockCameraCalibration:
             type(self.beacon_id) is not int or not 1 <= self.beacon_id <= 5
         ):
             raise ValueError("Dock calibration beacon_id out of range")
+        if self.expires_at is not None:
+            parse_aware_utc_datetime(
+                self.expires_at, label="Dock calibration expires_at",
+            )
 
     def opencv_parameters(
         self,
@@ -240,6 +247,12 @@ def detect_apriltag(
     if (calibration.image_width_px is not None
             and encoded_size != (calibration.image_width_px, calibration.image_height_px)):
         raise ValueError("Dock JPEG resolution differs from measured intrinsics")
+    if calibration.expires_at is not None:
+        expires_dt = parse_aware_utc_datetime(
+            calibration.expires_at, label="Dock calibration expires_at",
+        )
+        if datetime.now(UTC) >= expires_dt:
+            raise ValueError("Dock calibration expired; re-calibrate before use")
     try:
         import cv2
         import numpy as np

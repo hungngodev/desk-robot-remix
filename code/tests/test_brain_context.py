@@ -181,7 +181,7 @@ def test_latched_safety_fault_survives_tiny_live_context_and_newer_touch():
     # More than twelve routine events evict the safety fault from the normal
     # deque. The original authenticated fault timestamp must still survive.
     for n in range(20):
-        hub.notify("robot-01", "touch_tap", now - 0.2 + n * 0.005)
+        hub.notify("robot-01", "side_object", now - 0.2 + n * 0.005)
     assert not any(kind in {"safety_fault", "human_voice"} for kind, _ in
                    hub.event_history["robot-01"])
     recent = hub.recent_events("robot-01", now)
@@ -2348,3 +2348,51 @@ def test_full_memory_budget_preserves_topical_recall_despite_duplicate_records(m
     assert len(expected_core.split("; ")) <= 6
     assert brain_context._recent_memory_context([], None) == ""
     assert brain_context._core_memory_context([]) == ""
+
+
+def test_touch_burst_coalesces_in_hub_attention_and_brain_context():
+    """Twenty taps in 500 ms consume one event slot without evicting safety/voice cues."""
+    from desk_robot.attention import AttentionLedger
+
+    now = time.monotonic()
+    hub = CameraFrameHub(["robot-01", "robot-02"])
+    attention = AttentionLedger(["robot-01", "robot-02"])
+    attention.sent("robot-01", "did you feel that", at=now - 0.6)
+    hub.notify("robot-01", "safety_fault", now - 0.5)
+    attention.sensor("robot-01", "safety_fault", now - 0.5, detail="floor_out_of_range")
+    hub.notify("robot-01", "human_voice", now - 0.45)
+    for n in range(18):
+        t = now - 0.40 + n * 0.015
+        hub.notify("robot-01", "touch_tap", t)
+        attention.sensor("robot-01", "touch_tap", t)
+    hub.notify("robot-01", "touch_double", now - 0.12)
+    attention.sensor("robot-01", "touch_double", now - 0.12)
+    hub.notify("robot-01", "touch_tap", now - 0.05)
+    attention.sensor("robot-01", "touch_tap", now - 0.05)
+
+    assert len(hub.event_history["robot-01"]) == 3
+    assert any(kind == "safety_fault" for kind, _ in hub.event_history["robot-01"])
+    recent = hub.recent_events("robot-01", now)
+    touch_recent = next(item for item in recent if item["kind"] == "touch_double")
+    assert touch_recent["count"] == 20
+    assert touch_recent["counts"] == {"touch_tap": 19, "touch_double": 1}
+    assert touch_recent["first_age_ms"] == 400
+    assert touch_recent["last_age_ms"] == 50
+
+    timeline = hub.interaction_timeline("robot-01", now, limit=4)
+    prompt = compose_brain_context([], [], timeline).interaction
+    assert "Physical sensor edge: touch_double burst" in prompt
+    assert "touch_tap:19" in prompt and "touch_double:1" in prompt
+
+    attn_lines = attention.timeline("robot-01", now)
+    assert attn_lines and "touch_double (20x)" in attn_lines[0]["content"]
+    assert "safety_fault" in attn_lines[0]["content"]
+
+    solo = AttentionLedger(["robot-01"])
+    solo.sent("robot-01", "hi", at=now - 0.6)
+    solo.sensor("robot-01", "touch_tap", now - 0.4)
+    solo.sensor("robot-01", "touch_double", now - 0.1)
+    assert (
+        "touch_double burst (touch_double:1, touch_tap:1)"
+        in solo.timeline("robot-01", now)[0]["content"]
+    )

@@ -10697,3 +10697,127 @@ async def test_five_pet_interleaved_native_and_legacy_private_turns(native, monk
         await asyncio.gather(*tasks, return_exceptions=True)
         for session in sessions:
             bridge.unregister(session.conn)
+
+
+async def test_native_asr_queue_drops_on_disconnect_and_generation_rollover(native):
+    """Queued ASR cannot survive socket disconnect, turn rollover, or HTTP 409."""
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    bridge.voice_turn_generation = {"mac-01": 1}
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    session._live_transcript_enabled = True
+    posted: list[dict] = []
+    done = asyncio.Event()
+
+    class Reply:
+        def __init__(self, status: int):
+            self.status = status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def json(self):
+            return {
+                "robot_id": "robot-01",
+                "stored": False,
+                "retention_consent_enabled": False,
+                "retained_on_disk": False,
+                "episode_persisted": False,
+                "ephemeral_context_added": True,
+                "source": "model_estimated_xiaozhi_audio_transcription",
+            }
+
+    class Mac:
+        def post(self, _url, *, json=None, **_kwargs):
+            posted.append(dict(json))
+            if json["transcript"] == "third gen live":
+                done.set()
+            return Reply(409 if json["transcript"] == "second gen rejected" else 200)
+
+    def enqueue(turn_id: int, text: str) -> None:
+        session._pending_audio_commits.append((
+            session._input_generation, session._readonly_turn,
+            time.monotonic_ns() // 1000,
+        ))
+        event = {
+            "item_id": f"item_{turn_id}",
+            "event": {"turn_id": turn_id},
+            "transcript": text,
+        }
+        session._bind_native_audio_commit(event)
+        assert session._accept_current_audio_item(event)
+        session._accept_heard_transcript(event)
+
+    enqueue(1, "first gen rolled over")
+    # Rollover before _persist_heard runs must drop gen=1 locally without HTTP POST.
+    bridge.voice_turn_generation["mac-01"] = 2
+    enqueue(2, "second gen rejected")
+    bridge.voice_turn_generation["mac-01"] = 3
+    # Disconnected head cannot enqueue ASR even if _accept_heard_transcript is called.
+    bridge.connections.pop("mac-01")
+    session._accept_heard_transcript({
+        "item_id": "item_99",
+        "event": {"turn_id": 99},
+        "transcript": "ignored while disconnected",
+    })
+    assert session._heard_queue.qsize() == 2
+
+    bridge.connections["mac-01"] = conn
+    bridge.voice_turn_generation["mac-01"] = 3
+    enqueue(3, "third gen live")
+
+    worker = asyncio.create_task(session._persist_heard(Mac()))
+    try:
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+        assert not session.closed
+        assert [p["transcript"] for p in posted] == ["third gen live"]
+        assert posted[0]["voice_turn_generation"] == 3
+        assert session.heard_memories_dropped == 2
+        assert session.heard_live_delivered == 1
+    finally:
+        session.closed = True
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    # Standalone 409 test so HTTP 409 path is deterministically verified too.
+    session2 = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session2.connected = True
+    session2._live_transcript_enabled = True
+    posted2: list[dict] = []
+    done2 = asyncio.Event()
+
+    class Mac409:
+        def post(self, _url, *, json=None, **_kwargs):
+            posted2.append(dict(json))
+            if json["transcript"] == "fourth gen live":
+                done2.set()
+                return Reply(200)
+            return Reply(409)
+
+    session2._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "f" * 20, "second gen rejected"))
+    session2._heard_queue.put_nowait(("omni_" + "a" * 12 + "_" + "1" * 20, "fourth gen live"))
+    worker2 = asyncio.create_task(session2._persist_heard(Mac409()))
+    try:
+        await asyncio.wait_for(done2.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        assert not session2.closed
+        assert [p["transcript"] for p in posted2] == [
+            "second gen rejected", "fourth gen live",
+        ]
+        assert session2.heard_memories_dropped == 1
+        assert session2.heard_live_delivered == 1
+    finally:
+        session2.closed = True
+        worker2.cancel()
+        await asyncio.gather(worker2, return_exceptions=True)

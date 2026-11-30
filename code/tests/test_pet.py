@@ -10195,7 +10195,7 @@ async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
         await pet._remember_touch(
             "robot-01", 1, "touch_tap", "Quiet vetoed tap", received_at=time.monotonic(),
         )
-        assert state.deferred_speech_candidate is not None, state.last_initiative_gate_reason
+        assert state.deferred_speech_candidate is not None
         await pet.set_quiet("robot-01", True)
         assert state.deferred_speech_candidate is None
         conversation.active.cancel()
@@ -11351,3 +11351,155 @@ async def test_lift_context_requires_fresh_range_and_imu_evidence(
     finally:
         state.enabled = False
         await pet.close()
+
+
+
+async def test_activity_local_veto_reports_manual_and_scheduled_quiet_distinction(
+    fleet, tmp_path, monkeypatch,
+):
+    """Activity scheduler uses the same quiet_veto_rules reasons as spontaneous speech."""
+    import desk_robot.config as config_module
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
+
+    fleet = fleet.model_copy(update={
+        "memory_dir": tmp_path / "mem",
+        "pet_quiet_hours": ("22:00", "07:00"),
+    })
+    mem = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
+    conv = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=mem)
+    clock_hhmm = {"hhmm": "23:00"}
+    monkeypatch.setattr(
+        config_module.time,
+        "strftime",
+        lambda *_args: clock_hhmm["hhmm"],
+    )
+    pet = PetController(fleet, heads, conv, mem, SimulatedScene())
+    pet.start("robot-01")
+    try:
+        assert pet._activity_local_veto("robot-01", time.monotonic()) == "scheduled_quiet_hours"
+        pet.states["robot-01"].quiet = True
+        assert pet._activity_local_veto("robot-01", time.monotonic()) == "manual_quiet"
+        clock_hhmm["hhmm"] = "12:00"
+        assert pet._activity_local_veto("robot-01", time.monotonic()) == "manual_quiet"
+    finally:
+        await pet.close()
+
+
+async def test_out_of_order_unready_clear_does_not_overwrite_newer_safety_clock(fleet, tmp_path):
+    """fault@t1 -> unready clear@t3 advances last_safety_received_at so ready@t2 cannot clear."""
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
+
+    fleet.memory_dir = tmp_path / "mem"
+    mem = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
+    conv = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=mem)
+    pet = PetController(fleet, heads, conv, mem, SimulatedScene())
+    pet.start("robot-01")
+    gen = pet.states["robot-01"].generation
+    try:
+        fault_body = {"safety": {"required": True, "ready": False, "fault": "floor_out_of_range"}}
+        unready_clear = {"safety": {"required": True, "ready": False, "fault": "none"}}
+        ready_clear = {"safety": {"required": True, "ready": True, "fault": "none"}}
+        await pet._observe_body_safety("robot-01", gen, fault_body, received_at=10.0)
+        await pet._observe_body_safety("robot-01", gen, unready_clear, received_at=30.0)
+        assert pet.states["robot-01"].last_safety_received_at == 30.0
+        assert pet.states["robot-01"].last_safety_ready is False
+        assert pet.states["robot-01"].last_safety_fault == "floor_out_of_range"
+        await pet._observe_body_safety("robot-01", gen, ready_clear, received_at=20.0)
+        assert pet.states["robot-01"].last_safety_received_at == 30.0
+        assert pet.states["robot-01"].last_safety_ready is False
+        assert pet.states["robot-01"].last_safety_fault == "floor_out_of_range"
+    finally:
+        await pet.close()
+
+
+async def test_touch_burst_coalesces_memory_while_keeping_stop_and_hold_quiet_immediate(
+    fleet, tmp_path,
+):
+    """Rapid taps within 500 ms coalesce hub/attention without delaying STOP or touch_hold."""
+    from desk_robot.attention import AttentionLedger
+    from desk_robot.controller import Coordinator
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import (
+        SimulatedChat,
+        SimulatedHead,
+        SimulatedScene,
+        SimulatedSpeaker,
+        SimulationVision,
+    )
+
+    fleet.memory_dir = tmp_path / "mem"
+    mem = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
+    coord = Coordinator(fleet, heads, SimulationVision())
+    fault_stops: list[str] = []
+
+    async def on_fault(robot_id: str) -> None:
+        fault_stops.append(robot_id)
+        await coord.stop(robot_id)
+
+    on_fault.__self__ = coord  # type: ignore[attr-defined]
+    hub = CameraFrameHub([r.id for r in fleet.robots])
+    attention = AttentionLedger([r.id for r in fleet.robots])
+    conv = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=mem)
+    pet = PetController(
+        fleet, heads, conv, mem, SimulatedScene(), on_local_fault=on_fault,
+    )
+    pet.multimodal = SimpleNamespace(hub=hub)
+    pet.attention = attention
+    pet.start("robot-01")
+    gen = pet.states["robot-01"].generation
+    try:
+        base_t = time.monotonic() - 1.0
+        attention.sent("robot-01", "listening", at=base_t - 0.1)
+        await coord.operator_arm("robot-01")
+        coord.manual("robot-01", "drive 20 20 200")
+        await asyncio.sleep(0.02)
+        for i in range(10):
+            if i == 5:
+                await coord.operator_arm("robot-01")
+                coord.manual("robot-01", "drive 20 20 200")
+                await asyncio.sleep(0.02)
+            await pet._notify_touch_safety_stop("robot-01", gen)
+            await pet._remember_touch(
+                "robot-01", gen, "touch_tap", "Someone has tapped me",
+                received_at=base_t + i * 0.04,
+            )
+        assert len(fault_stops) == 2
+        assert len(hub.event_history["robot-01"]) == 1
+        assert hub.recent_events("robot-01", base_t + 0.5)[0]["count"] == 10
+        assert pet.states["robot-01"].touch_burst_counts == {"touch_tap": 10}
+
+        # A touch_hold inside the SAME 500 ms window must still immediately quiet the pet.
+        await pet._remember_touch(
+            "robot-01", gen, "touch_hold", "Someone has held my touch pad",
+            received_at=base_t + 0.45,
+        )
+        assert pet.states["robot-01"].quiet is True
+        assert hub.recent_events("robot-01", base_t + 0.5)[0]["counts"] == {
+            "touch_tap": 10, "touch_hold": 1,
+        }
+        assert len(attention._robots["robot-01"].sensor_edges) == 1
+        attn_timeline = attention.timeline("robot-01", base_t + 0.5)
+        assert attn_timeline and "touch_hold burst" in attn_timeline[0]["content"]
+
+        # A tap strictly past 500 ms starts a second burst.
+        await pet._remember_touch(
+            "robot-01", gen, "touch_tap", "Someone has tapped me",
+            received_at=base_t + 0.60,
+        )
+        assert len(hub.event_history["robot-01"]) == 2
+        assert pet.states["robot-01"].touch_burst_counts == {"touch_tap": 1}
+    finally:
+        await pet.close()
+        await coord.close()

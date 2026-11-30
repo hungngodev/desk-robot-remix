@@ -20,6 +20,7 @@ import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import (
     Any,
@@ -37,12 +38,14 @@ from typing import (
 
 from .aux import NoseDialGate, _aux_boot_epoch, _fresh_aux_acquisition, validate_aux
 from .brain_context import (
+    _UNTRACKED_VOICE_GENERATIONS,
     active_job_timeline,
     compose_brain_context,
     host_stop_timeline,
     live_asr_in_current_grant,
     repeated_spontaneous_line,
 )
+from .calibration import calibration_digest
 from .config import Settings, quiet_hours_active
 from .conversation import Conversation
 from .dock_evidence import DockContactInhibit
@@ -57,6 +60,7 @@ from .initiative_policy import (
     event_identity,
     event_window_has_capacity,
     first_initiative_veto,
+    quiet_veto_rules,
     quiet_voice_reason,
     receipt_veto,
 )
@@ -74,12 +78,15 @@ from .personality_policy import (
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
     PHYSICAL_INITIATIVE_KINDS,
+    TOUCH_BURST_WINDOW_S,
+    TOUCH_EVENT_KINDS,
     ProactiveToolData,
     ProactiveToolReceipt,
     fuel_sample_is_fresh,
     has_upright_floor_loss,
+    touch_burst_summary,
 )
-from .side_ranging import SideRangeEvents
+from .side_ranging import SideRangeCalibration, SideRangeEvents
 from .transport import Head, HeadError
 from .vision import OllamaScene, SceneChange, VisualChangeGate
 
@@ -266,6 +273,10 @@ class PetState:
     last_touch_events: dict[str, int] | None = None
     last_touch_boot_id: int | None = None
     retired_touch_boot_ids: set[int] = field(default_factory=set, repr=False)
+    touch_burst_first_at: float = -math.inf
+    touch_burst_last_at: float = -math.inf
+    touch_burst_counts: dict[str, int] = field(default_factory=dict, repr=False)
+    touch_burst_generation: int | None = None
     last_safety_fault: str | None = None
     last_safety_ready: bool | None = None
     last_safety_was_possible_lift: bool = False
@@ -433,6 +444,7 @@ class PetController:
         # planner or motion controller. Runtime sets the shared dict.
         self.coordinator_jobs: Mapping[str, Any] | None = None
         self.host_stop_state: Callable[[str], HostStopState] | None = None
+        self._voice_turn_generations_fn: Callable[[], Mapping[str, int] | None] | None = None
         # No unsolicited physical speaker output before Xiaozhi VAD has
         # authenticated a healthy live event stream. Simulation stays usable.
         self.voice_monitor_ready = settings.mode != "hardware"
@@ -455,6 +467,9 @@ class PetController:
         # WROOM ambient acquisition from an authenticated current boot.
         self._proactive_aux_cursors: dict[
             tuple[str, str], tuple[int, int]
+        ] = {}
+        self._side_calibrations: dict[
+            str, tuple[Path, str, SideRangeCalibration]
         ] = {}
         self._proactive_aux_active_boot: dict[str, int] = {}
         self._proactive_aux_retired_boots: dict[str, set[int]] = {}
@@ -1453,15 +1468,34 @@ class PetController:
         if not state.enabled or state.generation != generation:
             return
         received_at = time.monotonic() if received_at is None else received_at
-        change = SceneChange(kind, description, 1.0)
-        if kind in ("touch", "touch_tap", "touch_double", "touch_hold"):
-            self._notify_sensor(robot_id, kind, received_at=received_at)
-        state.events += 1
-        state.last_event = description
         if kind == "touch_hold":
             # Local long-touch quiet preempts speech before disk I/O; never
             # authorizes motors or clears the body safety latch.
             await self.set_quiet(robot_id, True)
+        in_burst = (
+            kind in TOUCH_EVENT_KINDS
+            and bool(state.touch_burst_counts)
+            and state.touch_burst_generation == generation
+            and 0.0 <= received_at - state.touch_burst_first_at <= TOUCH_BURST_WINDOW_S
+            and received_at >= state.touch_burst_last_at
+        )
+        if kind in TOUCH_EVENT_KINDS:
+            if in_burst:
+                state.touch_burst_counts[kind] = state.touch_burst_counts.get(kind, 0) + 1
+                state.touch_burst_last_at = received_at
+            else:
+                state.touch_burst_first_at = received_at
+                state.touch_burst_last_at = received_at
+                state.touch_burst_counts = {kind: 1}
+                state.touch_burst_generation = generation
+        change = SceneChange(kind, description, 1.0)
+        if kind in TOUCH_EVENT_KINDS:
+            self._notify_sensor(robot_id, kind, received_at=received_at)
+        state.events += 1
+        state.last_event = (
+            f"{description} ({touch_burst_summary(state.touch_burst_counts)})"
+            if in_burst else description
+        )
         await self._store_observation(robot_id, change)
         if state.enabled and state.generation == generation:
             self._consider_speech(
@@ -2405,6 +2439,39 @@ class PetController:
                     robot_id, change, generation, received_at=received_at,
                 )
 
+    def _verified_side_threshold(self, robot: Any) -> int | None:
+        state = self.states[robot.id]
+        path = getattr(robot, "side_calibration", None)
+        if path is None:
+            state.side_events = SideRangeEvents()
+            return None
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+            digest = calibration_digest(raw_text)
+            cached = self._side_calibrations.get(robot.id)
+            if cached is not None and cached[0] == path and cached[1] == digest:
+                calibration = cached[2]
+            else:
+                calibration = SideRangeCalibration.load(path)
+                self._side_calibrations[robot.id] = (path, digest, calibration)
+            calibration.verify_ready(
+                robot_id=robot.id,
+                head_device_id=getattr(robot, "device_id", None) or None,
+            )
+            configured_mm = getattr(robot, "side_near_threshold_mm", None)
+            if (
+                configured_mm is not None
+                and configured_mm != calibration.side_near_threshold_mm
+            ):
+                raise ValueError(
+                    "Configured side_near_threshold_mm mismatches measured side calibration"
+                )
+        except (OSError, UnicodeError, ValueError) as exc:
+            state.last_error = f"Side calibration rejected: {type(exc).__name__}"
+            state.side_events = SideRangeEvents()
+            return None
+        return calibration.side_near_threshold_mm
+
     async def _observe_side_ranges(
         self, robot_id: str, generation: int, body: dict, *,
         request_elapsed_ms: float = 0.0,
@@ -2416,11 +2483,13 @@ class PetController:
         robot = self.settings.robot(robot_id)
         if (self.settings.mode != "hardware" or not state.enabled
                 or state.generation != generation
-                or not robot.side_interactions_qualified
-                or robot.side_near_threshold_mm is None):
+                or not robot.side_interactions_qualified):
+            return
+        near_mm = self._verified_side_threshold(robot)
+        if near_mm is None:
             return
         detected = state.side_events.observe(
-            body, now=time.monotonic(), near_mm=robot.side_near_threshold_mm,
+            body, now=time.monotonic(), near_mm=near_mm,
             require_hardware_identity=True,
             request_elapsed_ms=request_elapsed_ms,
         )
@@ -3236,7 +3305,10 @@ class PetController:
             return waits
 
         return first_initiative_veto(
-            ("quiet_mode", lambda: self.is_quiet(robot_id)),
+            *quiet_veto_rules(
+                local_quiet=getattr(state, "quiet", False),
+                scheduled_quiet=self._quiet_hours_active(),
+            ),
             ("dock_charging_inhibited", lambda: self.is_dock_charging_inhibited(robot_id)),
             ("battery_low", lambda: state.last_battery_low),
             ("invalid_fleet_speech_clock", lambda: elapsed is None),
@@ -3402,7 +3474,7 @@ class PetController:
             interaction_interval=self.interaction_cooldown,
         )
         quiet_reason = quiet_voice_reason(
-            local_quiet=state.quiet, scheduled_quiet=scheduled_quiet,
+            local_quiet=getattr(state, "quiet", False), scheduled_quiet=scheduled_quiet,
             human_active=lambda: self._human_active_in_fleet(now),
         )
         battery_reason = (
@@ -3919,6 +3991,12 @@ class PetController:
                                      consent_started_at=(
                                          self.settings.camera_consent_started_at
                                      ),
+                                     voice_turn_generations=(
+                                         self._voice_turn_generations_fn()
+                                         if callable(self._voice_turn_generations_fn)
+                                         else _UNTRACKED_VOICE_GENERATIONS
+                                     ),
+                                     robot_id=robot_id,
                                  ))
                         ]
                     else:

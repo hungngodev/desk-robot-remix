@@ -29,6 +29,23 @@ TRIGGERS = PHYSICAL_INITIATIVE_KINDS | {"human_voice", "safety_fault", "stable_p
 assert DIRECT_INTERACTION_KINDS <= PHYSICAL_INITIATIVE_KINDS
 assert PHYSICAL_INITIATIVE_KINDS <= TRIGGERS
 
+TOUCH_EVENT_KINDS = frozenset({"touch", "touch_tap", "touch_double", "touch_hold"})
+TOUCH_BURST_WINDOW_S = 0.5
+_TOUCH_KIND_PRIORITY = {"touch": 0, "touch_tap": 1, "touch_double": 2, "touch_hold": 3}
+
+
+def touch_burst_representative(current: str, incoming: str) -> str:
+    """Choose the highest-salience touch kind within a coalesced burst."""
+    if _TOUCH_KIND_PRIORITY.get(incoming, -1) >= _TOUCH_KIND_PRIORITY.get(current, -1):
+        return incoming
+    return current
+
+
+def touch_burst_summary(counts: dict[str, int]) -> str:
+    """Format stable sorted counts for bounded touch-burst summaries."""
+    parts = [f"{kind}:{counts[kind]}" for kind in sorted(counts) if counts[kind] > 0]
+    return ", ".join(parts)
+
 
 def is_finite_number(value: object) -> bool:
     """Accept only native int/float values representable as finite floats."""

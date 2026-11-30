@@ -15,7 +15,11 @@ from typing import Iterable, Mapping, Sequence, TypedDict
 
 from .memory import FICTIONAL_MEMORY_KINDS, PEER_MEMORY_KINDS, CoreFact, Memory
 from .range_context import visual_range_caveat
-from .sensor_event_contract import DIRECT_INTERACTION_KINDS
+from .sensor_event_contract import (
+    DIRECT_INTERACTION_KINDS,
+    TOUCH_EVENT_KINDS,
+    touch_burst_summary,
+)
 
 
 class TimelineEntry(TypedDict, total=False):
@@ -24,6 +28,12 @@ class TimelineEntry(TypedDict, total=False):
     channel: str
     kind: str
     age_ms: int
+    robot_id: str
+    voice_turn_generation: int
+    count: int
+    counts: dict[str, int]
+    first_age_ms: int
+    last_age_ms: int
     source: str
     content: str | None
     source_at: float
@@ -100,12 +110,17 @@ def is_camera_derived_timeline_item(entry: object) -> bool:
     )
 
 
+_UNTRACKED_VOICE_GENERATIONS = object()
+
+
 def live_asr_in_current_grant(
     entry: Mapping[str, object] | TimelineEntry,
     *,
     now: float,
     enabled: bool,
     consent_started_at: float,
+    voice_turn_generations: object = _UNTRACKED_VOICE_GENERATIONS,
+    robot_id: str | None = None,
 ) -> bool:
     """Use the exact Mac source stamp, never a rounded display age.
 
@@ -116,6 +131,16 @@ def live_asr_in_current_grant(
     """
     if entry.get("channel") != "human_transcript":
         return True
+    if voice_turn_generations is not _UNTRACKED_VOICE_GENERATIONS:
+        owner = entry.get("robot_id") or robot_id
+        entry_gen = entry.get("voice_turn_generation")
+        if (
+            not isinstance(voice_turn_generations, Mapping)
+            or not isinstance(owner, str)
+            or type(entry_gen) is not int
+            or voice_turn_generations.get(owner) != entry_gen
+        ):
+            return False
     source_at = entry.get("source_at")
     return (
         enabled is True and type(source_at) in (int, float)
@@ -467,6 +492,24 @@ def _sensor_cue(item: dict, kind: str) -> str:
         )
     elif kind == "stable_putdown":
         phrase = "Physical sensor edge: stable_putdown (context only, no motor rearm)"
+    elif kind in TOUCH_EVENT_KINDS and isinstance(item.get("counts"), dict):
+        raw_counts = {
+            str(k): int(v) for k, v in item["counts"].items()
+            if k in TOUCH_EVENT_KINDS and type(v) is int and v > 0
+        }
+        if sum(raw_counts.values()) > 1:
+            first_ms = item.get("first_age_ms")
+            last_ms = item.get("last_age_ms")
+            window = (
+                f"; {first_ms}..{last_ms}ms ago"
+                if type(first_ms) is int and type(last_ms) is int else ""
+            )
+            phrase = (
+                f"Physical sensor edge: {_clean(kind, limit=40)} burst "
+                f"({touch_burst_summary(raw_counts)}{window})"
+            )
+        else:
+            phrase = f"Physical sensor edge: {_clean(kind, limit=40)}"
     else:
         phrase = f"Physical sensor edge: {_clean(kind, limit=40)}"
     return phrase

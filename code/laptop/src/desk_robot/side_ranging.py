@@ -6,10 +6,102 @@ A physical operator must first measure geometry and opt in per robot.
 """
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal, Self
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+
+from .calibration import (
+    _unique_calibration_json_fields,
+    calibration_digest,
+    check_expiry_deadline,
+)
+from .private_files import is_private_robot_id, replace_private_text
 
 SIDE_NAMES = ("left", "right", "rear")
+
+
+def _reject_nonfinite_side_json(token: str) -> None:
+    raise ValueError(f"Nonfinite side calibration JSON constant: {token}")
+
+
+class SideRangeCalibration(BaseModel):
+    """Measured, robot-bound, expiring calibration for side/rear VL53L0X interactions."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    schema_version: Literal[1] = 1
+    measured: bool = Field(default=False, strict=True)
+    robot_id: str = Field(strict=True, min_length=1, max_length=160)
+    head_device_id: str | None = Field(default=None, strict=True, min_length=1, max_length=160)
+    side_near_threshold_mm: int = Field(strict=True, ge=35, le=1000)
+    expires_at: AwareDatetime
+    _expiry_deadline: float | None = PrivateAttr(default=None)
+    _expired_latched: bool = PrivateAttr(default=False)
+    _source_path: Path | None = PrivateAttr(default=None)
+    _source_digest: str | None = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def _validate_identity(self) -> Self:
+        if not is_private_robot_id(self.robot_id):
+            raise ValueError("Invalid side calibration robot_id")
+        if self.head_device_id is not None and self.head_device_id.strip() != self.head_device_id:
+            raise ValueError("Side calibration head_device_id must not have outer whitespace")
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return all(
+            getattr(self, name) == getattr(other, name)
+            for name in type(self).model_fields
+        )
+
+    def verify_ready(
+        self, *, robot_id: str, head_device_id: str | None = None,
+    ) -> None:
+        """Require measured identity match, expiry freshness, and durable anti-rollback."""
+        if not self.measured:
+            raise ValueError("Side range calibration is not physically measured")
+        if not is_private_robot_id(robot_id) or self.robot_id != robot_id:
+            raise ValueError("Side calibration robot_id does not match requested robot")
+        if head_device_id is not None and self.head_device_id != head_device_id:
+            raise ValueError("Side calibration head_device_id does not match requested head")
+        try:
+            self._expiry_deadline, self._expired_latched = check_expiry_deadline(
+                expires_at=self.expires_at,
+                expiry_deadline=self._expiry_deadline,
+                expired_latched=self._expired_latched,
+                source_path=self._source_path,
+                source_digest=self._source_digest,
+                label="Side calibration",
+                durable=self._expiry_deadline is None,
+            )
+        except ValueError as exc:
+            if "expired" in str(exc):
+                self._expired_latched = True
+            raise
+
+    @classmethod
+    def load(cls, path: Path) -> Self:
+        contents = path.read_text(encoding="utf-8")
+        json.loads(
+            contents,
+            object_pairs_hook=_unique_calibration_json_fields,
+            parse_constant=_reject_nonfinite_side_json,
+        )
+        model = cls.model_validate_json(contents)
+        model._source_path = path
+        model._source_digest = calibration_digest(contents)
+        return model
+
+    def save(self, path: Path) -> None:
+        serialized = json.dumps(self.model_dump(mode="json"), indent=2) + "\n"
+        replace_private_text(path, serialized)
+        self._source_path = path
+        self._source_digest = calibration_digest(serialized)
 
 
 @dataclass

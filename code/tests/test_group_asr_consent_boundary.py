@@ -5,6 +5,27 @@ import pytest
 from desk_robot.conversation_consent import GroupContextConsent
 
 
+def test_new_turn_for_one_robot_preserves_other_robots_current_context():
+    settings = SimpleNamespace(
+        mode="hardware", fleet_text_sharing_enabled=True,
+        fleet_sharing_consent_generation=0, voice_memory_tools_enabled=False,
+        voice_vision_tools_enabled=True, camera_consent_generation=0,
+        camera_consent_started_at=10.0,
+    )
+    generations = {"robot-01": 1, "robot-02": 7}
+    fence = GroupContextConsent.capture(
+        settings, has_multimodal=True, voice_generations_fn=lambda: generations,
+    )
+    entries = [
+        {"channel": "human_transcript", "robot_id": robot_id,
+         "voice_turn_generation": generation, "source_at": 11.0}
+        for robot_id, generation in generations.items()
+    ]
+    assert fence.filter_live_transcripts(entries, now=12.0) == entries
+    generations["robot-02"] += 1
+    assert fence.filter_live_transcripts(entries, now=12.1) == entries[:1]
+
+
 @pytest.mark.parametrize("regrant", [False, True])
 def test_group_asr_snapshot_revoked_before_brain_context(regrant):
     settings = SimpleNamespace(

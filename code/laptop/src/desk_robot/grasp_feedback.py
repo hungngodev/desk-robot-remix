@@ -94,7 +94,10 @@ async def await_commanded_jaw_target(
 
 
 async def await_commanded_lift_target(
-    health: Callable[[], Awaitable[dict]], target: int,
+    health: Callable[[], Awaitable[dict]],
+    target: int,
+    *,
+    hold_check: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """Wait for commanded lift settlement; does not measure torque, current, or pose."""
     async with asyncio.timeout(_RELIEF_WAIT_S):
@@ -116,11 +119,38 @@ async def await_commanded_lift_target(
                         or not 60 <= servo["grip_target"] <= 120):
                     raise OperationError("Lift servo grip telemetry invalid")
                 if servo["grip"] != servo["grip_target"]:
+                    if hold_check is not None:
+                        await hold_check()
                     await asyncio.sleep(_RELIEF_POLL_INTERVAL_S)
                     continue
+            if hold_check is not None:
+                await hold_check()
             if _servo_targets_settled(servo) and servo["lift"] == target:
                 return
             await asyncio.sleep(_RELIEF_POLL_INTERVAL_S)
+
+
+async def await_hold_interval(
+    seconds: float,
+    *,
+    health: Callable[[], Awaitable[dict]] | None = None,
+    hold_check: Callable[[], Awaitable[None]] | None = None,
+    poll_interval_s: float = 0.15,
+) -> None:
+    """Wait in bounded intervals while rechecking WROOM health and tactile hold."""
+    if seconds <= 0:
+        return
+    deadline = time.monotonic() + seconds
+    step_cap = max(_JAW_POLL_INTERVAL_S, poll_interval_s)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(remaining, step_cap))
+        if health is not None:
+            await health()
+        if hold_check is not None:
+            await hold_check()
 
 
 def grip_angles(start: int, end: int, step: int) -> tuple[int, ...]:

@@ -40,7 +40,7 @@ delivered cap, physical HOLD, or license requirements.
 
 ### Mac package
 
-All 73 direct Python modules, including the package initializer.
+All 74 direct Python modules, including the package initializer.
 API and policy helpers are part of the same runtime, not additional services.
 
 | File | Responsibility |

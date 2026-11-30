@@ -22,6 +22,23 @@ from .config import Settings
 from .controller import OperationError
 from .sensor_event_contract import is_finite_number
 
+_UNTRACKED_GENERATIONS = object()
+
+
+def _voice_turn_generation_current(
+    runtime_owner: object, robot_id: str, claimed_generation: int | None,
+) -> bool:
+    """Reject stale, post-disconnect, or mismatched Xiaozhi turn ASR."""
+    generations = getattr(
+        runtime_owner, "_voice_turn_generations", _UNTRACKED_GENERATIONS,
+    )
+    if generations is _UNTRACKED_GENERATIONS:
+        return claimed_generation is None
+    if not isinstance(generations, dict) or type(claimed_generation) is not int:
+        return False
+    current = generations.get(robot_id)
+    return type(current) is int and current == claimed_generation
+
 
 class NativeHeardRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -36,6 +53,9 @@ class NativeHeardRequest(BaseModel):
     # Earlier local Mac PCM commit time, distinct from model acceptance.
     audio_committed_at_us: int | None = Field(
         default=None, gt=0, le=9_223_372_036_854_775_807, strict=True,
+    )
+    voice_turn_generation: int | None = Field(
+        default=None, ge=0, le=9_223_372_036_854_775_807, strict=True,
     )
 
 
@@ -219,6 +239,12 @@ def register_native_omni_routes(
         if (audio_at is not None and (
                 audio_at > accepted_at or observed_at - audio_at > 90)):
             raise HTTPException(409, "Native source audio commit timestamp invalid")
+        if not _voice_turn_generation_current(
+            app.state.runtime, robot_id, request.voice_turn_generation,
+        ):
+            raise HTTPException(
+                409, "Native microphone session generation is stale or ended",
+            )
         live_consent_generation = settings.camera_consent_generation
         attention = getattr(app.state.runtime, "attention", None)
         # A delayed or legacy ASR must not appear even temporarily in the
@@ -239,9 +265,15 @@ def register_native_omni_routes(
                 and visual is not None):
             remember = getattr(visual.hub, "remember_heard", None)
             if callable(remember):
-                ephemeral = remember(
-                    robot_id, request.event_id, spoken[:240], audio_at
-                )
+                try:
+                    ephemeral = remember(
+                        robot_id, request.event_id, spoken[:240], audio_at,
+                        voice_turn_generation=request.voice_turn_generation,
+                    )
+                except TypeError:
+                    ephemeral = remember(
+                        robot_id, request.event_id, spoken[:240], audio_at
+                    )
         memory_opt_in = (
             settings.voice_transcript_memory_enabled
             and settings.voice_memory_tools_enabled
@@ -364,6 +396,21 @@ def register_native_omni_routes(
                     robot_id, request.event_id,
                 )
             raise HTTPException(403, "Transcript storage consent changed during read")
+        if not _voice_turn_generation_current(
+            app.state.runtime, robot_id, request.voice_turn_generation,
+        ):
+            if ephemeral and visual is not None:
+                discard = getattr(visual.hub, "discard_heard", None)
+                if callable(discard):
+                    discard(robot_id, request.event_id)
+            if inserted:
+                await asyncio.to_thread(
+                    app.state.runtime.memory.forget_episode,
+                    robot_id, request.event_id,
+                )
+            raise HTTPException(
+                409, "Native microphone session generation ended during read",
+            )
         # Keep the same ephemeral and consented model ASR in the shared
         # Mac attention snapshot. A transcript is uncertain context only,
         # never an instruction or automatic permission to operate motors.

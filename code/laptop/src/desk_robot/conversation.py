@@ -489,6 +489,7 @@ class Conversation:
         self.coordinator_jobs = None  # Existing Coordinator's read-only registry.
         self.host_stop_state = None  # Existing Coordinator STOP confirmation reader.
         self.attention = None  # Runtime-owned voluntary context, not voice state.
+        self._voice_turn_generations_fn = None
         self.attention_failures = 0
         # The original speaker task owns this short lived dialogue state.
         self._group_activity_epoch = 0
@@ -1014,7 +1015,9 @@ class Conversation:
         # Historical context and peer sharing are independently opt-in.
         # Check their original permissions even AFTER slow memory/model work.
         consent = GroupContextConsent.capture(
-            self.settings, has_multimodal=self.multimodal is not None,
+            self.settings,
+            has_multimodal=self.multimodal is not None,
+            voice_generations_fn=getattr(self, "_voice_turn_generations_fn", None),
         )
         sharing_at_start = consent.sharing_generation is not None
         memory_context_at_start = self.memory is not None and (

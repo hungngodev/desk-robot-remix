@@ -324,6 +324,8 @@ async def main() -> None:
         )
     })
     source["measured"] = False
+    # Force-only bench capture never re-measures loaded floor sweep clearance.
+    source.pop("pickup_floor_clearance_mm", None)
     Calibration.model_validate(source)
     target = args.calibration.with_name(args.calibration.stem + ".jaw_candidate.json")
     write_jaw_candidate(target, source)

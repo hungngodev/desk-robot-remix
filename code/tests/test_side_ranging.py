@@ -79,12 +79,22 @@ def test_side_masks_and_untrusted_ranges_fail_closed():
 
 
 async def test_real_side_event_is_one_robot_memory_not_motion(tmp_path):
+    from desk_robot.side_ranging import SideRangeCalibration
+
     settings = load_settings(
         Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
     )
+    side_cal = tmp_path / "side_robot_01.json"
+    SideRangeCalibration.model_validate({
+        "measured": True,
+        "robot_id": "robot-01",
+        "side_near_threshold_mm": 180,
+        "expires_at": "2099-01-01T00:00:00Z",
+    }).save(side_cal)
     settings.mode = "hardware"
     settings.robots[0].side_interactions_qualified = True
     settings.robots[0].side_near_threshold_mm = 180
+    settings.robots[0].side_calibration = side_cal
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
     speaker = SimulatedSpeaker()
     conversation = Conversation(
@@ -324,12 +334,22 @@ async def test_real_side_status_slow_transport_never_records_stale_firsthand_eve
     tmp_path,
 ):
     """The actual Mac status await must contribute to the side freshness gate."""
+    from desk_robot.side_ranging import SideRangeCalibration
+
     settings = load_settings(
         Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
     )
+    side_cal = tmp_path / "side_robot_01.json"
+    SideRangeCalibration.model_validate({
+        "measured": True,
+        "robot_id": "robot-01",
+        "side_near_threshold_mm": 180,
+        "expires_at": "2099-01-01T00:00:00Z",
+    }).save(side_cal)
     settings.mode = "hardware"
     settings.robots[0].side_interactions_qualified = True
     settings.robots[0].side_near_threshold_mm = 180
+    settings.robots[0].side_calibration = side_cal
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
     conversation = Conversation(
         settings, SimulatedChat(), SimulatedSpeaker(), memory=memory
@@ -596,3 +616,102 @@ def test_hardware_host_gap_expires_pending_votes_without_losing_replay_fence(sta
     assert observe(600, 400, 12.6) == []
     assert observe(100, 500, 12.7) == []
     assert observe(95, 600, 12.8) == [("left", 95)]
+
+
+async def test_side_calibration_requires_verified_nonexpired_bound_artifact(
+    tmp_path, monkeypatch,
+):
+    """Side interactions fail closed without verified, matching, non-rolled-back calibration."""
+    from datetime import UTC, datetime
+
+    from desk_robot import calibration as calibration_module
+    from desk_robot.side_ranging import SideRangeCalibration
+
+    wall = datetime(2099, 1, 1, 0, 0, 5, tzinfo=UTC)
+    ticks = 50.0
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is UTC
+            return wall
+
+    monkeypatch.setattr(calibration_module, "datetime", FixedClock)
+    monkeypatch.setattr(calibration_module, "monotonic", lambda: ticks)
+
+    cal_path = tmp_path / "side.json"
+    SideRangeCalibration.model_validate({
+        "measured": True,
+        "robot_id": "robot-01",
+        "head_device_id": "xiaozhi-01",
+        "side_near_threshold_mm": 180,
+        "expires_at": "2099-01-01T00:00:10Z",
+    }).save(cal_path)
+
+    # Direct schema / binding validation failures.
+    with pytest.raises(ValueError, match=" robot_id"):
+        SideRangeCalibration.model_validate({
+            "measured": True, "robot_id": "bad/../id",
+            "side_near_threshold_mm": 180, "expires_at": "2099-01-01T00:00:10Z",
+        })
+    loaded = SideRangeCalibration.load(cal_path)
+    with pytest.raises(ValueError, match="robot_id does not match"):
+        loaded.verify_ready(robot_id="robot-02", head_device_id="xiaozhi-01")
+    with pytest.raises(ValueError, match="head_device_id does not match"):
+        loaded.verify_ready(robot_id="robot-01", head_device_id="xiaozhi-02")
+
+    # Runtime PetController rejects missing calibration, unmeasured, mismatch, rollback, and expiry.
+    settings = load_settings(
+        Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
+    )
+    settings.mode = "hardware"
+    settings.robots[0].side_interactions_qualified = True
+    settings.robots[0].side_near_threshold_mm = 180
+    settings.robots[0].device_id = "xiaozhi-01"
+    memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
+    pet = PetController(
+        settings, {}, Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory),
+        memory, SimulatedScene(),
+    )
+    state = pet.states["robot-01"]
+    state.enabled, state.quiet, state.generation = True, True, 3
+    try:
+        # 1) Missing side_calibration fails closed.
+        for seq in range(1, 4):
+            await pet._observe_side_ranges(
+                "robot-01", 3,
+                body(mm=(600, 80, 600), sample_ms=(seq * 100,) * 3, boot_id=1),
+            )
+        assert [m for m in memory.recent("robot-01") if m.kind == "side_object"] == []
+
+        # 2) Attach valid side_calibration -> emits one memory event and records hw clock.
+        settings.robots[0].side_calibration = cal_path
+        await pet._observe_side_ranges(
+            "robot-01", 3, body(mm=(600, 600, 600), sample_ms=(400, 400, 400), boot_id=2),
+        )
+        await pet._observe_side_ranges(
+            "robot-01", 3, body(mm=(600, 80, 600), sample_ms=(500, 500, 500), boot_id=2),
+        )
+        await pet._observe_side_ranges(
+            "robot-01", 3, body(mm=(600, 75, 600), sample_ms=(600, 600, 600), boot_id=2),
+        )
+        assert sum(m.kind == "side_object" for m in memory.recent("robot-01")) == 1
+
+        # 3) Clock rollback after restart (clear cache) fails closed.
+        pet._side_calibrations.clear()
+        wall = datetime(2099, 1, 1, 0, 0, 1, tzinfo=UTC)
+        await pet._observe_side_ranges(
+            "robot-01", 3, body(mm=(600, 600, 600), sample_ms=(700, 700, 700), boot_id=2),
+        )
+        assert "Side calibration rejected" in (state.last_error or "")
+
+        # 4) Past expiry fails closed cleanly without admitting side events.
+        wall = datetime(2099, 1, 1, 0, 0, 10, tzinfo=UTC)
+        ticks = 100.0
+        await pet._observe_side_ranges(
+            "robot-01", 3, body(mm=(600, 80, 600), sample_ms=(800, 800, 800), boot_id=2),
+        )
+        assert "Side calibration rejected" in (state.last_error or "")
+    finally:
+        state.enabled = False
+        await pet.close()

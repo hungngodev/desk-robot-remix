@@ -64,6 +64,7 @@ def _require_boolean_assignment(model: BaseModel, name: str, value: object) -> N
 
 class RobotConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
+    _motion_toggle_generation: int = PrivateAttr(default=0)
     id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")
     name: str
     persona: str = "You are a friendly desk companion. Keep replies to one short sentence."
@@ -102,6 +103,7 @@ class RobotConfig(BaseModel):
     side_interactions_qualified: StrictBool = False  # Measured 3-dir geometry, no motor permit.
     calibration: Path | None = None
     dock_calibration: Path | None = None
+    side_calibration: Path | None = None
     dock_motion_qualified: StrictBool = False
     autonomous_low_battery_dock_enabled: StrictBool = False
     spatial_navigation_qualified: StrictBool = False
@@ -114,9 +116,17 @@ class RobotConfig(BaseModel):
     dock_forward_sign: int | None = Field(default=None, strict=True, ge=-1, le=1)
     voice: str = "af_heart"
 
+    @property
+    def motion_toggle_generation(self) -> int:
+        return self._motion_toggle_generation
+
     def __setattr__(self, name: str, value: object) -> None:
         _require_boolean_assignment(self, name, value)
+        previous = getattr(self, "motion_enabled", None) if name == "motion_enabled" else None
         super().__setattr__(name, value)
+        if (name == "motion_enabled" and previous is not None
+                and value is not previous and hasattr(self, "_motion_toggle_generation")):
+            self._motion_toggle_generation += 1
 
     @model_validator(mode="after")
     def local_http(self):
@@ -572,6 +582,8 @@ def load_settings(
     for robot in settings.robots:
         if robot.dock_calibration and not robot.dock_calibration.is_absolute():
             robot.dock_calibration = _resolve_config_path(path.parent / robot.dock_calibration)
+        if robot.side_calibration and not robot.side_calibration.is_absolute():
+            robot.side_calibration = _resolve_config_path(path.parent / robot.side_calibration)
     if settings.vision_weights and not settings.vision_weights.is_absolute():
         settings.vision_weights = _resolve_config_path(path.parent / settings.vision_weights)
     if not settings.trials_file.is_absolute():

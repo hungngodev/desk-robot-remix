@@ -435,6 +435,7 @@ class NativeOmniSession:
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
         self._heard_seen: set[str] = set()
+        self._heard_turn_generations: dict[str, int] = {}
         self.heard_memories_stored = 0
         self.heard_memories_dropped = 0
         self.heard_live_delivered = 0
@@ -744,10 +745,21 @@ class NativeOmniSession:
             self.native_readonly_tools_dropped += 1
         return accepted
 
+    def _voice_turn_generation(self) -> int | None:
+        import desk_robot_bridge as bridge
+
+        if getattr(bridge, "connections", {}).get(self.device) is not self.conn:
+            return None
+        gen = getattr(bridge, "voice_turn_generation", {}).get(self.device, 0)
+        return gen if type(gen) is int and gen >= 0 else None
+
     def _accept_heard_transcript(self, event: dict) -> None:
         """Queue optional completed ASR without ever blocking mic or Opus."""
         if not (self._live_transcript_enabled
                 or self._transcript_memory_enabled):
+            return
+        turn_generation = self._voice_turn_generation()
+        if turn_generation is None:
             return
         item_id, transcript = event.get("item_id"), event.get("transcript")
         if (not isinstance(item_id, str) or not 1 <= len(item_id) <= 128
@@ -789,6 +801,10 @@ class NativeOmniSession:
                 ))
             except asyncio.QueueFull:
                 self.heard_memories_dropped += 1
+            else:
+                if len(self._heard_turn_generations) >= 128:
+                    self._heard_turn_generations.clear()
+                self._heard_turn_generations[event_id] = turn_generation
 
     async def _persist_heard(self, http: aiohttp.ClientSession) -> None:
         """Deliver uncertain ASR for live RAM context or opt-in disk memory."""
@@ -806,13 +822,27 @@ class NativeOmniSession:
                 event_id, transcript = queued
                 accepted_at_us = time.monotonic_ns() // 1000
                 audio_committed_at_us = accepted_at_us
+            turn_generation = self._heard_turn_generations.pop(event_id, None)
+            current_generation = self._voice_turn_generation()
+            if (
+                current_generation is None
+                or (turn_generation is not None and current_generation != turn_generation)
+            ):
+                self.heard_memories_dropped += 1
+                continue
+            payload: dict[str, object] = {
+                "event_id": event_id,
+                "transcript": transcript,
+                "accepted_at_us": accepted_at_us,
+                "audio_committed_at_us": audio_committed_at_us,
+            }
+            if turn_generation is not None:
+                payload["voice_turn_generation"] = turn_generation
             try:
                 async with http.post(
                     url,
                     headers={"Authorization": f"Bearer {self.token}"},
-                    json={"event_id": event_id, "transcript": transcript,
-                          "accepted_at_us": accepted_at_us,
-                          "audio_committed_at_us": audio_committed_at_us},
+                    json=payload,
                     timeout=aiohttp.ClientTimeout(total=2),
                 ) as response:
                     if response.status in (401, 403):
@@ -821,6 +851,9 @@ class NativeOmniSession:
                         # Do not forward the next queued ASR segment.
                         self.fail("Mac native transcript permission revoked")
                         return
+                    if response.status == 409:
+                        self.heard_memories_dropped += 1
+                        continue
                     if response.status == 200:
                         data = await response.json()
                         if (not isinstance(data, dict)

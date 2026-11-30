@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import math
+import os
+import re
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
@@ -11,7 +16,150 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from .private_files import is_private_robot_id, replace_private_text
+from .private_files import is_private_robot_id, read_private_text, replace_private_text
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_EXPIRED_DIGESTS = 64
+
+
+def calibration_digest(contents: str) -> str:
+    """Stable SHA-256 digest of a serialized calibration payload."""
+    return hashlib.sha256(contents.encode("utf-8")).hexdigest()
+
+
+def parse_aware_utc_datetime(value: object, *, label: str = "expires_at") -> datetime:
+    """Require an ISO-8601 timezone-aware timestamp normalized to UTC."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"Invalid timezone-aware {label}")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"Invalid timezone-aware {label}") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{label} must include timezone offset")
+    return parsed.astimezone(UTC)
+
+
+def _read_expiry_state(
+    sidecar: Path, *, label: str,
+) -> tuple[datetime | None, list[str]]:
+    try:
+        raw = read_private_text(sidecar)
+    except FileNotFoundError:
+        return None, []
+    try:
+        state = json.loads(raw, object_pairs_hook=_unique_calibration_json_fields)
+    except ValueError as exc:
+        raise ValueError(f"{label} expiry state is corrupt") from exc
+    if (not isinstance(state, dict) or type(state.get("version")) is not int
+            or state["version"] != 1):
+        raise ValueError(f"{label} expiry state is corrupt")
+    if not set(state).issubset({"version", "high_water_utc", "expired_digests"}):
+        raise ValueError(f"{label} expiry state is corrupt")
+    hw_raw = state.get("high_water_utc")
+    high_water = (
+        parse_aware_utc_datetime(hw_raw, label=f"{label} high_water_utc")
+        if hw_raw is not None else None
+    )
+    digests = state.get("expired_digests", [])
+    if (
+        not isinstance(digests, list)
+        or len(digests) > _MAX_EXPIRED_DIGESTS
+        or any(not isinstance(item, str) or _HEX64_RE.fullmatch(item) is None for item in digests)
+    ):
+        raise ValueError(f"{label} expiry state is corrupt")
+    return high_water, digests
+
+
+def verify_durable_calibration_expiry(
+    path: Path,
+    digest: str,
+    expires_at: datetime,
+    *,
+    now_utc: datetime,
+    label: str = "Calibration",
+) -> None:
+    """Serialize the complete state transaction across processes and threads."""
+    lock_path = path.with_name(f".{path.name}.expiry_state.lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise ValueError(f"{label} expiry lock must be an owner-only regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _verify_durable_calibration_expiry_unlocked(
+            path, digest, expires_at, now_utc=now_utc, label=label,
+        )
+    finally:
+        os.close(fd)
+
+
+def _verify_durable_calibration_expiry_unlocked(
+    path: Path,
+    digest: str,
+    expires_at: datetime,
+    *,
+    now_utc: datetime,
+    label: str = "Calibration",
+) -> None:
+    """Enforce persistent high-water UTC and expired-digest latching on disk."""
+    sidecar = path.with_name(f".{path.name}.expiry_state.json")
+    high_water, expired = _read_expiry_state(sidecar, label=label)
+    if digest in expired:
+        raise ValueError(f"{label} expired; re-calibrate before use")
+    if high_water is not None and now_utc < high_water:
+        raise ValueError(
+            f"{label} wall clock rolled back before recorded high-water time; "
+            "re-calibrate before use"
+        )
+    new_hw = now_utc if high_water is None or now_utc > high_water else high_water
+    if now_utc >= expires_at or (high_water is not None and high_water >= expires_at):
+        updated = [*[d for d in expired if d != digest], digest][-_MAX_EXPIRED_DIGESTS:]
+        replace_private_text(sidecar, json.dumps({
+            "version": 1,
+            "high_water_utc": new_hw.isoformat(),
+            "expired_digests": updated,
+        }))
+        raise ValueError(f"{label} expired; re-calibrate this robot before use")
+    if high_water is None or now_utc > high_water:
+        replace_private_text(sidecar, json.dumps({
+            "version": 1,
+            "high_water_utc": new_hw.isoformat(),
+            "expired_digests": expired,
+        }))
+
+
+def check_expiry_deadline(
+    *,
+    expires_at: datetime | None,
+    expiry_deadline: float | None,
+    expired_latched: bool,
+    source_path: Path | None,
+    source_digest: str | None,
+    label: str = "Calibration",
+    durable: bool = True,
+) -> tuple[float | None, bool]:
+    """Shared in-process monotonic clamp + durable anti-rollback check."""
+    if expires_at is None:
+        return expiry_deadline, expired_latched
+    if expired_latched:
+        raise ValueError(f"{label} expired; re-calibrate this robot before use")
+    now_utc = datetime.now(UTC)
+    now_mono = monotonic()
+    remaining = (expires_at - now_utc).total_seconds()
+    deadline = now_mono + remaining
+    new_deadline = (
+        deadline if expiry_deadline is None or deadline < expiry_deadline else expiry_deadline
+    )
+    expired = now_utc >= expires_at or now_mono >= new_deadline
+    if source_path is not None and source_digest is not None and (durable or expired):
+        verify_durable_calibration_expiry(
+            source_path, source_digest, expires_at, now_utc=now_utc, label=label,
+        )
+    if expired:
+        raise ValueError(f"{label} expired; re-calibrate this robot before use")
+    return new_deadline, False
 
 
 def _unique_calibration_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -33,6 +181,9 @@ class Calibration(BaseModel):
     # Explicit operator expiry; legacy files have no known expiry.
     expires_at: AwareDatetime | None = None
     _expiry_deadline: float | None = PrivateAttr(default=None)
+    _expired_latched: bool = PrivateAttr(default=False)
+    _source_path: Path | None = PrivateAttr(default=None)
+    _source_digest: str | None = PrivateAttr(default=None)
     image_width: int = Field(gt=0)
     image_height: int = Field(gt=0)
     pixel_points: list[tuple[float, float]] = Field(min_length=4)
@@ -167,18 +318,28 @@ class Calibration(BaseModel):
             if self.robot_id is not None and self.robot_id != robot_id:
                 raise ValueError("Calibration robot_id does not match requested robot")
 
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return all(
+            getattr(self, name) == getattr(other, name)
+            for name in type(self).model_fields
+        )
+
     def _verify_expiry(self) -> None:
-        if self.expires_at is None:
-            return
-        # A wall-clock correction may shorten, but never extend, readiness
-        # for this loaded calibration. Keep the deadline process-local.
-        now = monotonic()
-        remaining = (self.expires_at - datetime.now(UTC)).total_seconds()
-        deadline = now + remaining
-        if self._expiry_deadline is None or deadline < self._expiry_deadline:
-            self._expiry_deadline = deadline
-        if now >= self._expiry_deadline:
-            raise ValueError("Calibration expired; re-calibrate this robot before pickup")
+        try:
+            self._expiry_deadline, self._expired_latched = check_expiry_deadline(
+                expires_at=self.expires_at,
+                expiry_deadline=self._expiry_deadline,
+                expired_latched=self._expired_latched,
+                source_path=self._source_path,
+                source_digest=self._source_digest,
+                label="Calibration",
+            )
+        except ValueError as exc:
+            if "expired" in str(exc):
+                self._expired_latched = True
+            raise
 
     def has_pickup_floor_clearance(self) -> bool:
         """Require positive measured sweep clearance, not object thickness."""
@@ -192,7 +353,13 @@ class Calibration(BaseModel):
         # Refuse ambiguous measured permission and point geometry first, then
         # retain Pydantic's existing strict JSON model validation behavior.
         json.loads(contents, object_pairs_hook=_unique_calibration_json_fields)
-        return cls.model_validate_json(contents)
+        model = cls.model_validate_json(contents)
+        model._source_path = path
+        model._source_digest = calibration_digest(contents)
+        return model
 
     def save(self, path: Path) -> None:
-        replace_private_text(path, json.dumps(self.model_dump(mode="json"), indent=2) + "\n")
+        serialized = json.dumps(self.model_dump(mode="json"), indent=2) + "\n"
+        replace_private_text(path, serialized)
+        self._source_path = path
+        self._source_digest = calibration_digest(serialized)

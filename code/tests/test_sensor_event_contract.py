@@ -70,6 +70,12 @@ def test_zero_width_integer_ranges():
     "ranges, expected",
     [({"mm": [40, 40, 40, 40, 40]}, False),
      ({"mm": [40, 40, 40, 40, 40], "valid_mask": 0}, False),
+
+
+     ({"mm": [500, 500, 500, 500, 40], "valid_mask": 0}, False),
+     ({"mm": [500, 40, 40, 40, 40], "valid_mask": 1}, False),
+     ({"mm": [40, 40, 500, 500, 40], "valid_mask": 3}, False),
+     ({"mm": [121, 121, 40, 40, 40], "valid_mask": 3}, True),
      ({"mm": [121, 121, 40, 40, 40], "valid_mask": 31}, True),
      ({"mm": [120, 121, 40, 40, 40], "valid_mask": 31}, False),
      ({"mm": [121, 121, 40, 40, 40], "valid_mask": True}, False),

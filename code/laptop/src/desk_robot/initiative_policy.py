@@ -56,13 +56,22 @@ def first_initiative_veto(*rules: tuple[str, Callable[[], bool]]) -> str | None:
     return None
 
 
+def quiet_veto_rules(
+    *, local_quiet: bool, scheduled_quiet: bool,
+) -> tuple[tuple[str, Callable[[], bool]], ...]:
+    """Shared ordered manual/scheduled quiet rules across speech and activity."""
+    return (
+        ("manual_quiet", lambda: local_quiet),
+        ("scheduled_quiet_hours", lambda: scheduled_quiet),
+    )
+
+
 def quiet_voice_reason(
     *, local_quiet: bool, scheduled_quiet: bool, human_active: Callable[[], bool],
 ) -> str | None:
     """Silence is a hard veto, independent of the available speech budget."""
     return first_initiative_veto(
-        ("manual_quiet", lambda: local_quiet),
-        ("scheduled_quiet_hours", lambda: scheduled_quiet),
+        *quiet_veto_rules(local_quiet=local_quiet, scheduled_quiet=scheduled_quiet),
         ("human_floor_busy", human_active),
     )
 

@@ -456,3 +456,72 @@ def test_native_durable_asr_requires_real_audio_commit_timestamp(settings, tmp_p
         assert current_audio.json()["episode_persisted"] is True
         assert store.count(robot_id) == 1
         assert store.count(ids[1]) == 0
+
+
+@pytest.mark.parametrize("end_kind", ["rollover", "disconnect"])
+def test_omni_heard_rejects_stale_and_midwrite_disconnected_generation(
+    settings, tmp_path, end_kind,
+):
+    """Voice session generation fencing rejects stale ASR before and during writes."""
+    from desk_robot.multimodal import CameraFrameHub
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    ids = [r.id for r in settings.robots]
+    robot_id = ids[0]
+    store = MemoryStore(tmp_path / "private", ids)
+    hub = CameraFrameHub(ids)
+    runtime = SimpleNamespace(
+        memory=store,
+        multimodal=SimpleNamespace(hub=hub),
+        attention=None,
+        _voice_turn_generations={robot_id: 2},
+    )
+    app = FastAPI()
+    app.state.runtime = runtime
+    register_native_omni_routes(
+        app, settings, authorize=lambda: None,
+        coordinator=lambda: SimpleNamespace(robot=settings.robot),
+        native_pet_speech_policy=lambda _robot_id: {},
+    )
+    url = f"/v1/pet/{robot_id}/omni-heard"
+    stamp = time.monotonic_ns() // 1000
+    with TestClient(app) as client:
+        for extra in ({}, {"voice_turn_generation": 1}):
+            resp = client.post(url, json={
+                "event_id": "omni_" + "d" * 12 + "_" + "a" * 20,
+                "transcript": "Stale or missing session generation",
+                "accepted_at_us": stamp,
+                "audio_committed_at_us": stamp,
+                **extra,
+            })
+            assert resp.status_code == 409
+            assert store.count(robot_id) == 0
+            assert not hub.heard_history[robot_id]
+
+        # Session disconnect mid-write rolls back both SQLite and live hub context.
+        orig_remember = store.remember
+        midwrite_id = "omni_" + "e" * 12 + "_" + "b" * 20
+
+        def end_session_while_writing(*args, **kwargs):
+            ok = orig_remember(*args, **kwargs)
+            if end_kind == "rollover":
+                runtime._voice_turn_generations[robot_id] = 3
+            else:
+                runtime._voice_turn_generations = None
+            return ok
+
+        store.remember = end_session_while_writing
+        raced = client.post(url, json={
+            "event_id": midwrite_id,
+            "transcript": "Written while socket ended",
+            "accepted_at_us": stamp,
+            "audio_committed_at_us": stamp,
+            "voice_turn_generation": 2,
+        })
+        assert raced.status_code == 409
+        assert store.count(robot_id) == 0
+        assert store.get_episode(robot_id, midwrite_id) is None
+        assert not hub.heard_history[robot_id]

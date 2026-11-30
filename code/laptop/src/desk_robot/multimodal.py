@@ -37,8 +37,11 @@ from .scene_motion import change_fraction
 from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
     DIRECT_INTERACTION_KINDS,
+    TOUCH_BURST_WINDOW_S,
+    TOUCH_EVENT_KINDS,
     TRIGGERS,
     is_finite_number,
+    touch_burst_representative,
 )
 from .sleep_clock import continuous_monotonic
 from .vision import OllamaScene, valid_visual_text
@@ -213,6 +216,11 @@ class CameraFrameHub:
         self.latest_direct_interaction: dict[str, tuple[str, float] | None] = {
             robot: None for robot in robot_ids
         }
+        # Incremental 500 ms per-robot touch burst ledger keeps rapid taps from
+        # flooding event_history while preserving counts and window endpoints.
+        self.touch_bursts: dict[str, deque[dict]] = {
+            robot: deque(maxlen=12) for robot in robot_ids
+        }
         # Ephemeral successful tool interpretations accompany sensor cues,
         # not raw JPEG/PCM or persistent user memories. One existing owner.
         self.tool_history = {
@@ -238,6 +246,9 @@ class CameraFrameHub:
         # Each robot's words remain isolated and deduped by source item ID.
         self.heard_history = {
             robot: deque(maxlen=4) for robot in robot_ids
+        }
+        self.heard_generations: dict[str, dict[str, int | None]] = {
+            robot: {} for robot in robot_ids
         }
         # An ASR receipt stays seen even after the four content slots roll
         # over or voice transport clears the transient display. Each pet has
@@ -358,6 +369,63 @@ class CameraFrameHub:
         if type(robot_id) is not str or robot_id not in self.robots:
             raise ValueError("Unknown robot camera identity")
 
+    def _record_touch_burst(self, robot_id: str, kind: str, now: float) -> None:
+        bursts = self.touch_bursts[robot_id]
+        burst = bursts[-1] if bursts else None
+        old_entry: tuple[str, float] | None = None
+        if (
+            burst is not None
+            and 0 <= now - burst["first_at"] <= TOUCH_BURST_WINDOW_S
+            and now >= burst["last_at"]
+        ):
+            old_entry = (burst["kind"], burst["last_at"])
+            burst["counts"][kind] = burst["counts"].get(kind, 0) + 1
+            burst["kind"] = touch_burst_representative(burst["kind"], kind)
+            burst["last_at"] = now
+            history = self.event_history[robot_id]
+            items = list(history)
+            for idx in range(len(items) - 1, -1, -1):
+                if items[idx] == old_entry:
+                    items[idx] = (burst["kind"], now)
+                    history.clear()
+                    history.extend(items)
+                    break
+            else:
+                history.append((burst["kind"], now))
+        else:
+            burst = {
+                "kind": kind,
+                "counts": {kind: 1},
+                "first_at": now,
+                "last_at": now,
+            }
+            bursts.append(burst)
+            self.event_history[robot_id].append((kind, now))
+        previous = self.latest_direct_interaction[robot_id]
+        if burst["kind"] in DIRECT_INTERACTION_KINDS:
+            if previous is None or now >= previous[1]:
+                self.latest_direct_interaction[robot_id] = (burst["kind"], now)
+        elif old_entry is not None and previous == old_entry:
+            self.latest_direct_interaction[robot_id] = None
+
+    def _touch_burst_extra(
+        self, robot_id: str, kind: str, stamp: float, now: float,
+    ) -> dict:
+        if kind not in TOUCH_EVENT_KINDS:
+            return {}
+        for burst in reversed(self.touch_bursts[robot_id]):
+            if burst["kind"] == kind and burst["last_at"] == stamp:
+                total = sum(burst["counts"].values())
+                if total > 1:
+                    return {
+                        "counts": dict(burst["counts"]),
+                        "count": total,
+                        "first_age_ms": round(1000 * (now - burst["first_at"])),
+                        "last_age_ms": round(1000 * (now - burst["last_at"])),
+                    }
+                return {}
+        return {}
+
     def notify(
         self, robot_id: str, kind: str, now: float, *, detail: str | None = None,
     ) -> None:
@@ -370,11 +438,14 @@ class CameraFrameHub:
         ):
             detail = None
         self.urgent[robot_id] = True
-        self.event_history[robot_id].append((kind, now))
-        if kind in DIRECT_INTERACTION_KINDS:
-            previous = self.latest_direct_interaction[robot_id]
-            if previous is None or now >= previous[1]:
-                self.latest_direct_interaction[robot_id] = (kind, now)
+        if kind in TOUCH_EVENT_KINDS:
+            self._record_touch_burst(robot_id, kind, now)
+        else:
+            self.event_history[robot_id].append((kind, now))
+            if kind in DIRECT_INTERACTION_KINDS:
+                previous = self.latest_direct_interaction[robot_id]
+                if previous is None or now >= previous[1]:
+                    self.latest_direct_interaction[robot_id] = (kind, now)
         # Only situational cues survive a long utterance. Routine contact
         # and the separately owned WROOM safety-fault event retain their
         # original short TTL; neither may be resurrected as a new warning.
@@ -613,6 +684,7 @@ class CameraFrameHub:
                 "age_ms": round(1000 * (now - events[i][1])),
                 "source": ("xiaozhi_vad" if events[i][0] == "human_voice"
                            else "wroom_sensed_event"),
+                **self._touch_burst_extra(robot_id, events[i][0], events[i][1], now),
                 **(
                     {"fault_detail": fault_detail}
                     if events[i][0] == "safety_fault" and fault_detail is not None
@@ -749,8 +821,15 @@ class CameraFrameHub:
         seen[event_id] = mac_now
         return True
 
-    def remember_heard(self, robot_id: str, event_id: str, transcript: str,
-                       received_at: float) -> bool:
+    def remember_heard(
+        self,
+        robot_id: str,
+        event_id: str,
+        transcript: str,
+        received_at: float,
+        *,
+        voice_turn_generation: int | None = None,
+    ) -> bool:
         """Keep completed model ASR in per-pet RAM for one short conversation.
 
         Caller authentication, transcript consent and durable SQLite storage
@@ -762,6 +841,10 @@ class CameraFrameHub:
                 or not 1 <= len(transcript.strip()) <= 240
                 or "\x00" in transcript or not _finite(received_at)):
             raise ValueError("Invalid native ASR turn evidence")
+        if voice_turn_generation is not None and (
+            type(voice_turn_generation) is not int or voice_turn_generation < 0
+        ):
+            raise ValueError("Invalid native ASR turn generation")
         # A future Mac receipt could remain dormant and later reappear as
         # a new human request. Keep historical ASR only within its normal TTL.
         mac_now = time.monotonic()
@@ -785,6 +868,12 @@ class CameraFrameHub:
         self.heard_history[robot_id].append(
             (event_id, " ".join(transcript.split())[:240], received_at)
         )
+        self.heard_generations[robot_id][event_id] = voice_turn_generation
+        live_ids = {item[0] for item in self.heard_history[robot_id]}
+        self.heard_generations[robot_id] = {
+            eid: gen for eid, gen in self.heard_generations[robot_id].items()
+            if eid in live_ids
+        }
         seen[event_id] = mac_now
         return True
 
@@ -807,6 +896,7 @@ class CameraFrameHub:
             (item for item in entries if item[0] != event_id),
             maxlen=entries.maxlen,
         )
+        self.heard_generations[robot_id].pop(event_id, None)
 
     def interaction_timeline(self, robot_id: str, now: float,
                              *, limit: int = 10) -> list[dict]:
@@ -868,12 +958,13 @@ class CameraFrameHub:
                 items.append((stamp, self._timeline_event_item(
                     kind, stamp, now, voice=kind == "human_voice",
                     fault_detail=fault_detail if kind == "safety_fault" else None,
+                    burst_extra=self._touch_burst_extra(robot_id, kind, stamp, now),
                 )))
 
     @staticmethod
     def _timeline_event_item(
         kind: str, stamp: float, now: float, *, voice: bool = False,
-        fault_detail: str | None = None,
+        fault_detail: str | None = None, burst_extra: dict | None = None,
     ) -> dict:
         item = {
             "channel": "human_voice" if voice else "sensor",
@@ -883,6 +974,8 @@ class CameraFrameHub:
             "content": None,
             "physical_action_verified": False,
         }
+        if burst_extra:
+            item.update(burst_extra)
         if fault_detail is not None:
             item["fault_detail"] = fault_detail
         return item
@@ -923,7 +1016,10 @@ class CameraFrameHub:
         if (direct is not None and 0 <= now - direct[1] <= 8
                 and direct not in self.event_history[robot_id]):
             kind, stamp = direct
-            items.append((stamp, self._timeline_event_item(kind, stamp, now)))
+            items.append((stamp, self._timeline_event_item(
+                kind, stamp, now,
+                burst_extra=self._touch_burst_extra(robot_id, kind, stamp, now),
+            )))
         # Keep the authenticated voice-start edge for its original short TTL
         # even if routine sensor traffic filled the shared deque. This is
         # audio event provenance, not a new ASR guess or a speech permit.
@@ -990,9 +1086,9 @@ class CameraFrameHub:
         voice_at = self.voice_started_at[robot_id]
         # The short visible VAD cue may expire before ASR history does.
         # Its persistent per-robot timestamp still fences prior-turn intent.
-        for _event_id, transcript, stamp in self.heard_history[robot_id]:
+        for event_id, transcript, stamp in self.heard_history[robot_id]:
             if stamp >= voice_at and 0 <= now - stamp <= 30:
-                items.append((stamp, {
+                item = {
                     "channel": "human_transcript",
                     "kind": "model_asr_completed",
                     "age_ms": round(1000 * (now - stamp)),
@@ -1004,7 +1100,12 @@ class CameraFrameHub:
                     "transcription_verified": False,
                     "speaker_identity_verified": False,
                     "physical_action_verified": False,
-                }))
+                }
+                gen = self.heard_generations[robot_id].get(event_id)
+                if gen is not None:
+                    item["robot_id"] = robot_id
+                    item["voice_turn_generation"] = gen
+                items.append((stamp, item))
         for said, stamp, source in self.spoken_history[robot_id]:
             if 0 <= now - stamp <= 30:
                 items.append((stamp, {
@@ -1065,9 +1166,11 @@ class CameraFrameHub:
         self.native_spoken_ids[robot_id].clear()
         self.native_spoken_seen[robot_id].clear()
         self.heard_history[robot_id].clear()
+        self.heard_generations[robot_id].clear()
         # Do not clear heard_seen_ids or retractions on session/display loss:
         # a delayed old native HTTP receipt must remain idempotent.
         self.event_history[robot_id].clear()
+        self.touch_bursts[robot_id].clear()
         self.situation_edges[robot_id].clear()
         self.latest_safety_fault[robot_id] = -math.inf
         self.latest_safety_fault_detail[robot_id] = None

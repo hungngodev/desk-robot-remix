@@ -1112,3 +1112,51 @@ def test_dock_loader_rejects_missing_or_unsupported_schema(tmp_path, version):
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(ValueError, match="schema_version"):
         dock_runtime.load_real_dock_calibration(path)
+
+
+def test_dock_calibration_expiry_and_durable_anti_rollback(tmp_path, monkeypatch):
+    """Dock camera calibration enforces expires_at, rejects null/naive, and blocks rollback."""
+    from datetime import UTC, datetime
+
+    from desk_robot import calibration as calibration_module
+
+    wall = datetime(2099, 1, 1, 0, 0, 5, tzinfo=UTC)
+
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is UTC
+            return wall
+
+    monkeypatch.setattr(calibration_module, "datetime", FixedClock)
+    path = tmp_path / "dock.json"
+    base = {
+        "schema_version": 1,
+        "measured": True, "robot_id": "robot-01", "head_device_id": "xiaozhi-01",
+        "fx": 410, "fy": 408, "cx": 320, "cy": 240,
+        "tag_side_mm": 60, "marker_id": 12, "target_distance_mm": 120,
+    }
+    for bad_exp in (None, "2099-01-01T00:00:10", "not-a-date", 12345):
+        path.write_text(json.dumps({**base, "expires_at": bad_exp}), encoding="utf-8")
+        with pytest.raises(ValueError, match="expires_at"):
+            dock_runtime.load_real_dock_calibration(path)
+
+    path.write_text(
+        json.dumps({**base, "expires_at": "2099-01-01T00:00:10Z"}), encoding="utf-8",
+    )
+    camera, target = dock_runtime.load_real_dock_calibration(path)
+    assert camera.expires_at == "2099-01-01T00:00:10Z"
+    assert target == 120.0
+
+    # Restart rollback before expiry fails closed.
+    wall = datetime(2099, 1, 1, 0, 0, 2, tzinfo=UTC)
+    with pytest.raises(ValueError, match="rolled back"):
+        dock_runtime.load_real_dock_calibration(path)
+
+    # Past expiry latches permanently.
+    wall = datetime(2099, 1, 1, 0, 0, 10, tzinfo=UTC)
+    with pytest.raises(ValueError, match="expired"):
+        dock_runtime.load_real_dock_calibration(path)
+    wall = datetime(2099, 1, 1, 0, 0, 1, tzinfo=UTC)
+    with pytest.raises(ValueError, match="expired"):
+        dock_runtime.load_real_dock_calibration(path)
