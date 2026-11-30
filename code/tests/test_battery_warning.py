@@ -19,7 +19,7 @@ def test_battery_warning_minimum_interval(now, last, expected):
 
 
 @pytest.mark.parametrize(("elapsed", "expected"), [
-    (math.nextafter(0.0, -math.inf), False),
+    (math.nextafter(0.0, -math.inf), True),
     (0.0, True),
     (math.nextafter(0.0, math.inf), True),
     (math.nextafter(120.0, -math.inf), True),

@@ -59,7 +59,7 @@ esp_err_t Transfer(esp_lcd_panel_t*, int, int, int x2, int y2, const void* pixel
     const auto& frame = *static_cast<const Frame*>(pixels);
     if (fail) {
         // Simulate a bus error after the first page, with NO completion callback.
-        for (int i = 0; i < 128; ++i) panel_pixels[i] = frame[i];
+        for (std::size_t i = 0; i < 128; ++i) panel_pixels[i] = frame[i];
         return ESP_ERR_TIMEOUT;
     }
     if (x2 == 128 && y2 == 64) panel_pixels = frame;

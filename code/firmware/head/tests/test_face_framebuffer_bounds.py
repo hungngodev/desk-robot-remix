@@ -28,7 +28,7 @@ def test_all_expression_aperture_transitions(tmp_path):
 using namespace desk_robot::face_eye_geometry;
 using desk_robot::FaceMoodMorph;
 
-struct Expression { std::string_view name; int aperture; };
+struct Expression { const char* name; int aperture; };
 // Xiaozhi Noto emoji names: neutral plus twenty emotional expressions.
 // Zero means the local morph must yield to the stock glyph.
 constexpr Expression expressions[] = {

@@ -312,7 +312,7 @@ class WaveshareSelectionTests(unittest.TestCase):
             python = root / ".tools/sdk-bootstrap/bin/python"
             python.parent.mkdir(parents=True)
             python.write_text(
-                f"#!{sys.executable}\nimport json,os,sys\n"
+                f"#!{Path(sys.executable).resolve()}\nimport json,os,sys\n"
                 'if sys.argv[1:2]==["-c"]:\n exec(sys.argv[2])\nelse:\n'
                 ' open(os.environ["TRACE_PATH"],"w").write(json.dumps(sys.argv[1:]))\n'
             )

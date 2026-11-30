@@ -286,7 +286,7 @@ async def test_drx062_fault_handling_discrimination_in_active_dialogue_without_m
         # 1. Slow upright lift candidate: multi-cliff floor loss + upright qualified IMU.
         await pet._observe_body_safety("robot-01", 12, {
             "safety": {"required": True, "ready": False, "fault": "floor_out_of_range", "sensor": 0},
-            "ranges": {"valid_mask": 0x10, "mm": [260, 260, 260, 260, 500]},
+            "ranges": {"valid_mask": 0x1F, "age_ms": [20] * 5, "mm": [260, 260, 260, 260, 500]},
             "imu": {"valid": True, "age_ms": 20, "acc": [0, 0, 16384]},
         })
         lift_ctx = render_live()

@@ -728,7 +728,7 @@ def test_round2_safety_driver_preserves_all_eight_muxed_ready_checked_ranges():
     assert "readRangeSingleMillimeters(" not in body
     assert "readRangeContinuousMillimeters(" not in body
     assert "guard.sample(channel, distance, accepted, now_ms)" in body
-    assert "if (configured_) latch(sample_fault(channel), channel)" in guard
+    assert "if (configured_) latch(sample_fault(channel), static_cast<std::uint8_t>(channel))" in guard
     assert "latch(CliffFault::BusFailure)" in guard
     assert "bool CliffGuard::try_rearm" in guard
     assert "GPIO_NUM_18" not in (

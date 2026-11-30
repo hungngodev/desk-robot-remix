@@ -153,16 +153,19 @@ def test_terminal_refusals_preserve_liveness_failure(monkeypatch, exit_path, fai
         blocked = request.start if exit_path == "unsafe_start" else request.goal
         blocked_index = blocked[1] * grid.width + blocked[0]
 
-        class InvalidatingSupport(tuple):
-            def __getitem__(self, index):
-                nonlocal invalidated
-                if isinstance(index, slice) and index.start == blocked_index:
-                    invalidated = True
-                return super().__getitem__(index)
+        # Plain tuples are required by the current input contract. Inject the
+        # invalidation during clearance geometry instead of a rejected subclass.
+        original_hypot = planner.math.hypot
 
+        def hypot(*args):
+            nonlocal invalidated
+            invalidated = True
+            return original_hypot(*args)
+
+        monkeypatch.setattr(planner.math, "hypot", hypot)
         support = list(grid.support)
         support[blocked_index] = "unknown"
-        grid = replace(grid, support=InvalidatingSupport(support))
+        grid = replace(grid, support=tuple(support))
     else:
         original_pop = planner.heapq.heappop
         pops = 0

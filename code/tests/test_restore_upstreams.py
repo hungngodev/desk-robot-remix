@@ -236,7 +236,7 @@ def stall_git_command(tmp_path, monkeypatch, command):
     bin_dir.mkdir()
     wrapper = bin_dir / "git"
     wrapper.write_text(
-        f"#!{sys.executable}\n"
+        f"#!{Path(sys.executable).resolve()}\n"
         "import os, sys, time\n"
         f"if sys.argv[1] == {command!r}:\n"
         "    time.sleep(30)\n"

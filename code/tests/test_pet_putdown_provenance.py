@@ -36,8 +36,8 @@ def test_putdown_requires_prior_possible_lift(fault, lift_evidence, putdown):
     async def scenario():
         await observe("none", True, 10.0)
         extra = {
-            "ranges": {"mm": [200, 200, 35, 35, 100], "valid_mask": 31},
-            "imu": {"valid": True, "acc": [0, 0, 16384]},
+            "ranges": {"mm": [200, 200, 35, 35, 100], "valid_mask": 31, "age_ms": [20] * 5},
+            "imu": {"valid": True, "age_ms": 20, "acc": [0, 0, 16384]},
         } if lift_evidence else {}
         await observe(fault, False, 11.0, **extra)
         await observe("none", True, 10.5)

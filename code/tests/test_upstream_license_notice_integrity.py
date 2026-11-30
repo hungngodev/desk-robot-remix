@@ -44,6 +44,7 @@ def test_ld2410_pin_matches_distribution_notice() -> None:
         "- Room station mmWave presence library", 1
     )[1].split("\n- ", 1)[0]
     assert "`ncmreynolds/ld2410` `v0.2.2`" in notice
-    assert "https://github.com/ncmreynolds/ld2410/blob/v0.2.2/LICENSE" in notice
+    assert ("https://github.com/ncmreynolds/ld2410/blob/"
+            "9e202ad6f2340bc79ee0dd802e1ef58b0ae2cfa2/LICENSE") in notice
     assert "[GNU LGPL-2.1](docs/licenses/ld2410-LGPL-2.1.txt)" in notice
     assert "Section 6(a)" in notice

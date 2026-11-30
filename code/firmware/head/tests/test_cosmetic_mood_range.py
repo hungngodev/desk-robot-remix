@@ -46,8 +46,8 @@ static void CheckTransitions(char** events) {
     for (uint32_t start : {0U, 0xfffffff0U}) {
         for (unsigned i = 0; i < 4; ++i) {
             for (unsigned j = 0; j < 4; ++j) {
-                const auto from = std::string_view(events[i]).substr(5);
-                const auto to = std::string_view(events[j]).substr(5);
+                const auto from = events[i] + 5;
+                const auto to = events[j] + 5;
                 FaceMoodMorph face;
                 assert(face.Step(start, from, true, true) == heights[i]);
                 assert(face.Step(start + 1, to, true, true) == heights[i]);
