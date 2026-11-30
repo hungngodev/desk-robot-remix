@@ -3,7 +3,7 @@
 import traceback
 
 import pytest
-from desk_robot.config import ConfigurationError, load_settings
+from desk_robot.config import ConfigurationError, RobotConfig, Settings, load_settings
 
 
 def _configuration(tmp_path, mode="hardware", *, device_id="voice-pip"):
@@ -74,3 +74,22 @@ def test_reversed_activity_intervals_fail_during_load(tmp_path, minimum, maximum
             "pet_activity_min_interval_seconds": minimum,
             "pet_activity_max_interval_seconds": maximum,
         })
+
+
+@pytest.mark.parametrize("field,lower", [
+    ("max_job_seconds", 1), ("pet_activity_min_interval_seconds", 5),
+    ("pet_activity_max_interval_seconds", 5), ("fleet_social_min_interval_seconds", 30),
+])
+@pytest.mark.parametrize("invalid", [0, -1])
+def test_positive_intervals_reject_zero_and_negative_in_model_and_loader(
+    tmp_path, field, lower, invalid,
+):
+    base = {"pet_activity_min_interval_seconds": 5, "pet_activity_max_interval_seconds": 600}
+    robot = RobotConfig(id="pip", name="Pip", token_env="HEAD_TOKEN")
+    with pytest.raises(ValueError, match=field):
+        Settings(robots=[robot], **{**base, field: invalid})
+    with pytest.raises(ConfigurationError, match=field):
+        load_settings(_configuration(tmp_path), overrides={**base, field: invalid})
+    assert getattr(Settings(robots=[robot], **{**base, field: lower}), field) == lower
+    assert getattr(load_settings(_configuration(tmp_path), overrides={**base, field: lower}),
+                   field) == lower

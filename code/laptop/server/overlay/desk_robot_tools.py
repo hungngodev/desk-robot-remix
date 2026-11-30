@@ -270,6 +270,8 @@ def _valid_pickup_job(result: dict) -> bool:
         return False
     if "status" in result and result["status"] != result["state"]:
         return False
+    if any(key in result and result[key] is not True for key in ("accepted", "available")):
+        return False
     return _valid_optional_bool(result, "accepted", "available")
 
 
@@ -282,6 +284,8 @@ def _valid_route_receipt(route: str, result: dict) -> bool:
         # A software STOP acknowledgement is distinct from measured physical standstill.
         if (result.get("physical_stop_verified") is True
                 or result.get("measured_physical_stop") is True):
+            return False
+        if any(key in result and result[key] is not True for key in ("stopped", "acknowledged")):
             return False
         return (result.get("ok") is True and result.get("reply") == "OK halt"
                 and _valid_optional_bool(

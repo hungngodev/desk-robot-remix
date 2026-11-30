@@ -1714,9 +1714,13 @@ async def test_dispatch_route_contract(
     ("stop", {}), ("stop", {"ok": True}),
     ("stop", {"ok": True, "reply": "OK arm"}),
     ("stop", {"ok": False, "reply": "OK halt"}),
+    ("stop", {"ok": True, "reply": "OK halt", "stopped": False}),
+    ("stop", {"ok": True, "reply": "OK halt", "acknowledged": False}),
     ("stop", {"ok": True, "reply": "OK halt", "physical_stop_verified": True}),
     ("pickup", {}), ("pickup", {"id": "job", "state": "queued"}),
     ("pickup", {"id": "job", "kind": "pickup", "state": "queued", "result": {"ok": True}}),
+    ("pickup", {"id": "job", "kind": "pickup", "state": "queued", "accepted": False}),
+    ("pickup", {"id": "job", "kind": "pickup", "state": "queued", "available": False}),
     ("latest-pickup", {"available": False}),
 ])
 async def test_action_routes_reject_partial_or_contradictory_success_receipts(
