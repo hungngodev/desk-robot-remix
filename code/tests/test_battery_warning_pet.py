@@ -3,12 +3,120 @@ import asyncio
 import math
 from pathlib import Path
 
+import pytest
+from desk_robot.aux import validate_aux
 from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
-from desk_robot.simulator import SimulatedSpeaker
+from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.vision import SceneChange
+
+
+def battery_observer(tmp_path, monkeypatch):
+    fleet = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.example.toml")
+    robot = fleet.robot("robot-01")
+    robot.battery_low_percent = 20
+    robot.autonomous_low_battery_dock_enabled = True
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, chat, memory, object())
+    state = pet.states[robot.id]
+    state.enabled, state.generation = True, 7
+    calls = []
+    pet.on_low_battery_dock = lambda robot_id, initial: calls.append((robot_id, initial))
+    # This matrix owns acquisition/recovery, memory and dock episode admission;
+    # speech grounding and physical motor dispatch have separate regressions.
+    monkeypatch.setattr(pet, "_consider_speech", lambda *_args, **_kwargs: None)
+
+    async def observe(soc, seq, *, valid=True, age_ms=10, elapsed_ms=0):
+        data = validate_aux({
+            "robot_id": robot.id,
+            "pulse": {"present": False, "valid": False, "part_id": 0,
+                      "red": 0, "ir": 0, "age_ms": 0, "bpm": None, "medical": False},
+            "angles": {"raw": [0, 0, 0], "present_mask": 0, "valid_mask": 0,
+                       "magnet": [0, 0, 0], "seq": [0, 0, 0], "age_ms": [0, 0, 0],
+                       "boot_id": 3},
+            "force": {"adc": [0, 0], "jaw_seq": 0, "valid": False,
+                      "calibrated": False, "boot_id": 3},
+            "climate": {"temp_centi": 0, "rh_centi": 0, "valid": False},
+            "power": {"cell_mv": 3700, "soc_centi": soc, "bus_mv": 5000,
+                      "shunt_uv": 0, "fuel_valid": valid, "fuel_seq": seq,
+                      "fuel_age_ms": age_ms, "monitor_valid": False,
+                      "current_calibrated": False},
+            "proximity": {"raw": 0, "valid": False, "gesture": 0,
+                          "gesture_events": 0, "physically_qualified": False, "boot_id": 3},
+        }, robot.id)
+        await pet._observe_aux(
+            robot.id, state.generation, data, request_elapsed_ms=elapsed_ms,
+        )
+
+    return pet, state, memory, calls, observe
+
+
+@pytest.mark.parametrize("soc", [1999, 2000, 2001])
+async def test_aux_low_charge_requires_three_fresh_acquisitions_at_exact_boundary(
+    tmp_path, monkeypatch, soc,
+):
+    pet, state, memory, calls, observe = battery_observer(tmp_path, monkeypatch)
+    try:
+        await observe(5000, 1)  # accepted healthy baseline, not a low sample
+        for seq in (2, 3):
+            await observe(soc, seq)
+            assert state.last_battery_low is False and calls == []
+            assert not state.low_battery_dock_episode_attempted
+        await observe(soc, 4)
+        expected = soc <= 2000
+        assert state.last_battery_low is expected
+        assert state.low_battery_dock_episode_attempted is expected
+        assert calls == ([("robot-01", False)] if expected else [])
+        assert sum(row.kind == "battery_low" for row in memory.recent("robot-01")) == int(expected)
+        assert memory.count("robot-02") == 0
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("soc", [2199, 2200, 2201])
+@pytest.mark.parametrize("interruption", ["none", "invalid", "stale", "replay", "backward"])
+async def test_aux_recovery_requires_two_fresh_samples_before_resetting_dock_episode(
+    tmp_path, monkeypatch, soc, interruption,
+):
+    pet, state, memory, calls, observe = battery_observer(tmp_path, monkeypatch)
+    try:
+        await observe(5000, 1)
+        for seq in (2, 3, 4):
+            await observe(2000, seq)
+        assert state.last_battery_low is True
+        assert state.low_battery_dock_episode_attempted and len(calls) == 1
+        await observe(soc, 5)
+        assert state.last_battery_low is True and state.low_battery_dock_episode_attempted
+        if interruption != "none":
+            await observe(
+                soc, {"invalid": 6, "stale": 6, "replay": 5, "backward": 4}[interruption],
+                valid=interruption != "invalid", age_ms=499 if interruption == "stale" else 10,
+                elapsed_ms=1 if interruption == "stale" else 0,
+            )
+            assert state.recovered_fuel_streak == 0
+            assert state.last_battery_low is True and state.low_battery_dock_episode_attempted
+            await observe(soc, 7)
+            assert state.last_battery_low is True and state.low_battery_dock_episode_attempted
+            final_seq = 8
+        else:
+            final_seq = 6
+        await observe(soc, final_seq)
+        recovered = soc >= 2200
+        assert state.last_battery_low is (not recovered)
+        assert state.low_battery_dock_episode_attempted is (not recovered)
+        assert len(calls) == 1
+        # Only a confirmed recovery permits a new three-acquisition low episode.
+        for seq in range(final_seq + 1, final_seq + 4):
+            await observe(2000, seq)
+        assert len(calls) == (2 if recovered else 1)
+        expected_events = 2 if recovered else 1
+        events = sum(row.kind == "battery_low" for row in memory.recent("robot-01"))
+        assert events == expected_events
+    finally:
+        await pet.close()
 
 
 async def test_battery_warning_cooldown_survives_description_and_generation_changes(tmp_path):

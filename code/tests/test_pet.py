@@ -7247,16 +7247,21 @@ async def test_proactive_tool_request_dropped_after_model_context_revocation(
         await pet.close()
 
 
+@pytest.mark.parametrize("percent", [13, 67, 92])
 async def test_proactive_ollama_tool_round_trip_is_bounded_and_grounded(
-    fleet, tmp_path,
+    fleet, tmp_path, percent,
 ):
+    entered, release = asyncio.Event(), asyncio.Event()
+
     class Head:
         def __init__(self):
             self.status_reads = 0
 
         async def status(self):
             self.status_reads += 1
-            return {"robot_id": "robot-01", "battery": {"percent": 48},
+            entered.set()
+            await release.wait()
+            return {"robot_id": "robot-01", "battery": {"percent": percent},
                     "data": {"docked": False}}
 
         async def command(self, *_):
@@ -7270,7 +7275,10 @@ async def test_proactive_ollama_tool_round_trip_is_bounded_and_grounded(
             self.histories.append(json.loads(json.dumps(history)))
             if len(self.histories) == 1:
                 return {"action": "inspect", "text": "", "tool": "status"}
-            return {"action": "speak", "text": "My battery reads 48 percent.",
+            assert history[-1]["role"] == "tool"
+            receipt = json.loads(history[-1]["content"])
+            reading = receipt["data"]["battery"]["percent"]
+            return {"action": "speak", "text": f"My battery reads {reading} percent.",
                     "tool": "none"}
 
         async def reply(self, history):
@@ -7291,6 +7299,10 @@ async def test_proactive_ollama_tool_round_trip_is_bounded_and_grounded(
         pet._consider_speech(
             "robot-01", SceneChange("battery_low", "Battery seems low", 1.0), 44
         )
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert speaker.spoken == [] and state.spoken == 0
+        assert len(chat.histories) == 1
+        release.set()
         await wait_for(lambda: pet._speech_task is None)
         assert head.status_reads == 1
         assert len(chat.histories) == 2
@@ -7301,22 +7313,27 @@ async def test_proactive_ollama_tool_round_trip_is_bounded_and_grounded(
         assert second[-1]["tool_name"] == "status"
         receipt = json.loads(second[-1]["content"])
         assert receipt["robot_id"] == "robot-01"
-        assert receipt["data"]["battery"]["percent"] == 48
+        assert receipt["data"]["battery"]["percent"] == percent
         assert receipt["verified_motion"] is False
         assert receipt["verified_charging"] is False
-        assert speaker.spoken == [("robot-01", "My battery reads 48 percent.")]
+        assert speaker.spoken == [("robot-01", f"My battery reads {percent} percent.")]
         assert state.spoken == 1
     finally:
+        release.set()
         state.enabled = False
         await pet.close()
 
 
+@pytest.mark.parametrize("receipt_robot_id", [None, "robot-02", "Robot-01"])
 async def test_proactive_inspection_rejects_cross_pet_receipts_and_tool_loops(
-    fleet, tmp_path,
+    fleet, tmp_path, receipt_robot_id,
 ):
     class WrongHead:
         async def status(self):
-            return {"robot_id": "robot-02", "battery": {"percent": 55}}
+            data = {"battery": {"percent": 55}}
+            if receipt_robot_id is not None:
+                data["robot_id"] = receipt_robot_id
+            return data
 
     class DecisionChat:
         def __init__(self):
