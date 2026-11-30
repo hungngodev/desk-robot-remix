@@ -102,6 +102,40 @@ It remains open. Uncertain haptic timing, actual ground-truth XY production,
 physical grasp/dock/acoustic trials, and other unresolved implementation or
 review findings are not closed by the passing test count.
 
+### Additional review acceptance cases
+
+Four focused follow-ups extend the existing implementation's evidence:
+
+- `d7ac8673`: a zero-footprint envelope must return a rejected empty route;
+  the registered scene-scoring entry point receives the complete invalid
+  threshold matrix; the wiring guide and a source-parity regression now use
+  the actual shared **10 ms** Wire limit. A transaction limit still does not
+  prove the elapsed full poll/recovery or physical cutoff bound.
+- `d81eb0ef`: constant, reversing and insufficiently separated jaw curves,
+  saturation at 32767, non-finite and wrong-type ADCs are rejected. Every
+  rejected curve also runs through the CLI and leaves the original geometry
+  unchanged with no candidate file. Valid reversed raw polarity remains
+  supported and is tested independently of a reversing phase trend.
+- `aedc8760`: a hardware-mode Runtime with two actual HttpHead objects and one
+  shared HTTP client receives robot 2's exact HALT receipt and revokes its
+  permit before releasing robot 1's stalled status response. Authentication,
+  identity, reserved endpoint negotiation, and independent robot 1 authority
+  are asserted; the existing same-head queued-command regression remains.
+- `f98d0d46`: the production auxiliary observer receives exact 19.99/20/20.01
+  percent low boundaries and 21.99/22/22.01 percent recovery boundaries.
+  Three fresh low acquisitions and two fresh recovery acquisitions are
+  required; invalid, stale-at-consumption, replayed and backward samples break
+  the streak. A new dock episode is admitted only after recovery. Status-tool
+  speech uses varied returned readings, is silent until the tool is released,
+  and rejects missing, foreign and case-mismatched robot identity.
+
+The combined affected suites passed **875 tests and two subtests** in 38.17
+seconds, with one dependency deprecation warning; the full workflow Ruff scope
+also passed. No production Python behavior was changed by these four commits.
+These cases close specific evidence gaps after the published candidate passes
+its own remote checks; they do not create physical playback, force, charging,
+or stopping measurements.
+
 ### Complete shopping decision still requires exact inputs
 
 Use the generated [first-robot order review](../hardware/first-robot-order-review.md),
