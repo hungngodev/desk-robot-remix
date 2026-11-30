@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <map>
 #include "AccessoryReadings.h"
 #include "Arduino.h"
 
@@ -21,6 +22,13 @@ class TwoWire {
   unsigned rejected_ads_reads = 0;
   unsigned rejected_ads_config_writes = 0;
   std::uint8_t current_address = 0, register_address = 0;
+  // Each physical responder owns its pointer. Mux writes must not overwrite
+  // another device's pointer, including a same-address device on another lane.
+  std::map<unsigned, std::uint8_t> register_pointers;
+  unsigned pointer_key(std::uint8_t address) const {
+    return (static_cast<unsigned>(ranges) << 16U) |
+        (static_cast<unsigned>(extras) << 8U) | address;
+  }
   std::vector<std::uint8_t> outbound;
   std::vector<std::uint8_t> inbound;
   std::size_t pos = 0;
@@ -170,7 +178,8 @@ class TwoWire {
   }
 
   bool fail_begin = false;
-  bool begin(int, int, int) { return !fail_begin; }
+  unsigned begin_calls = 0;
+  bool begin(int, int, int) { ++begin_calls; return !fail_begin; }
   std::uint16_t timeout_ms = 50;
   void setTimeOut(std::uint16_t ms) { timeout_ms = ms; }
   std::uint16_t getTimeOut() { return timeout_ms; }
@@ -360,9 +369,11 @@ class TwoWire {
     } else if (current_address == 0x29 && extras == 1 &&
                cap_uses_0x29 && !outbound.empty()) {
       register_address = outbound[0];
+      register_pointers[pointer_key(current_address)] = register_address;
     } else if (current_address == 0x29 && !outbound.empty()) {
       if (outbound.size() < 1 || outbound.size() > 2) return 4;
       tof_register = outbound[0];
+      register_pointers[pointer_key(current_address)] = tof_register;
       if (outbound.size() == 2) {
         ++tof_register_writes;
         if (fail_tof_write_index != 0U && tof_register_writes == fail_tof_write_index) {
@@ -378,6 +389,7 @@ class TwoWire {
       nfc_phase = 1; // deterministic ACK, then response on separate mux slots
     } else if (!outbound.empty()) {
       register_address = outbound[0];
+      register_pointers[pointer_key(current_address)] = register_address;
       if (current_address == 0x20 && outbound.size() == 2) {
         if (register_address == 0x15) {
           if ((mcp_olatb & 0x04U) == 0 && (outbound[1] & 0x04U) != 0)
@@ -450,6 +462,9 @@ class TwoWire {
           applyTransmission() != 0) return 0;
     }
     if (!connected(addr)) return 0;
+    register_address = register_pointers[pointer_key(addr)];
+    if (addr == 0x29 && ranges != 0 && extras == 0)
+      tof_register = register_address;
     if (addr == 0x39 && register_address == fail_apds_read_register) return 0;
     if (addr == 0x48 && extras == 4 &&
         register_address == fail_ads_read_register) {

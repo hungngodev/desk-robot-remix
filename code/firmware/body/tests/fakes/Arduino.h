@@ -13,6 +13,7 @@
 // Deterministic open-drain line model for the WROOM GPIO21/22 bus.
 // An external device may release SDA after N real SCL rising edges.
 struct FakeI2cLines {
+  unsigned gpio_reads = 0, gpio_modes = 0, gpio_writes = 0;
   bool sda_stuck = false;
   bool scl_stuck = false;
   bool sda_driven_low = false;
@@ -34,6 +35,7 @@ inline FakeI2cLines& fake_i2c_lines() {
   return lines;
 }
 inline int digitalRead(int pin) {
+  ++fake_i2c_lines().gpio_reads;
   const auto& lines = fake_i2c_lines();
   if (pin == 21) return lines.sda_stuck || lines.sda_driven_low ? LOW : HIGH;
   if (pin == 22) return lines.scl_stuck || lines.scl_driven_low ? LOW : HIGH;
@@ -41,11 +43,13 @@ inline int digitalRead(int pin) {
 }
 inline void pinMode(int pin, int mode) {
   auto& lines = fake_i2c_lines();
+  ++lines.gpio_modes;
   if (pin == 21) lines.sda_mode = mode;
   else if (pin == 22) lines.scl_mode = mode;
 }
 inline void digitalWrite(int pin, int value) {
   auto& lines = fake_i2c_lines();
+  ++lines.gpio_writes;
   if (pin != 21 && pin != 22) return;
   const int mode = pin == 21 ? lines.sda_mode : lines.scl_mode;
   if ((mode & OUTPUT_OPEN_DRAIN) != OUTPUT_OPEN_DRAIN && value == HIGH)

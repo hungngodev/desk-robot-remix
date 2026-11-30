@@ -2,6 +2,7 @@
 #include "TofResult.h"
 #include "../../include/TofTransactions.h"
 #include "BerryImu.h"
+#include "../../include/BodyPins.h"
 
 #if (defined(DESK_ROBOT_STEPPER) && DESK_ROBOT_STEPPER) || \
     (defined(DESK_ROBOT_FULL_SENSORS) && DESK_ROBOT_FULL_SENSORS)
@@ -141,6 +142,12 @@ bool TofBus::recover_bus() {
 
 bool TofBus::begin(int sda, int scl, int mux_reset_pin) {
   initialized_ = false;
+  wire_started_ = false;
+  // Only the canonical bus allocation is permitted. In particular an
+  // arbitrary output-capable pin may be a motor input or CPU heartbeat.
+  // Reject before even reading GPIO or opening Wire.
+  if (sda != body_pins::kSensorSda || scl != body_pins::kSensorScl ||
+      mux_reset_pin != body_pins::kMuxReset) return false;
   boot_health_mask_ = 0;
   sda_pin_ = sda;
   scl_pin_ = scl;

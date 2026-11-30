@@ -487,6 +487,43 @@ static void checked_mux_staggered_nacks() {
 
 int main() {
   try {
+    // Bad public pin arguments must have no Wire or GPIO side effects,
+    // including reads. Cover every GPIO, hence both motor harnesses and the
+    // DC heartbeat, plus the disabled reset sentinel and invalid values.
+    for (int pin = -2; pin <= 40; ++pin) {
+      for (unsigned argument = 0; argument < 3; ++argument) {
+        const int sda = argument == 0 ? pin : 21;
+        const int scl = argument == 1 ? pin : 22;
+        const int reset = argument == 2 ? pin : -1;
+        if (sda == 21 && scl == 22 && reset == -1) continue;
+        Wire = TwoWire{};
+        fake_i2c_lines() = FakeI2cLines{};
+        desk_robot::TofBus bus;
+        CHECK(!bus.begin(sda, scl, reset));
+        CHECK(!bus.ready() && Wire.begin_calls == 0 && Wire.transactions == 0);
+        CHECK(fake_i2c_lines().gpio_reads == 0 &&
+              fake_i2c_lines().gpio_modes == 0 &&
+              fake_i2c_lines().gpio_writes == 0);
+      }
+    }
+    {
+      // STOP releases the bus; a later mux/device access cannot replace a
+      // previously addressed responder's register pointer.
+      TwoWire wire;
+      auto write = [&wire](std::uint8_t addr, std::uint8_t reg) {
+        wire.beginTransmission(addr); CHECK(wire.write(reg) == 1);
+        CHECK(wire.endTransmission(true) == 0);
+      };
+      write(0x71, 2); write(0x36, 0x0B); write(0x39, 0x92);
+      CHECK(wire.requestFrom(0x36, 1, true) == 1);
+      CHECK(wire.read() == 0x20); // AS5600 magnet status, not APDS ID
+      write(0x71, 16); write(0x36, 0x08); // same address, fuel gauge
+      write(0x71, 2);
+      CHECK(wire.requestFrom(0x36, 1, true) == 1 && wire.read() == 0x20);
+      write(0x71, 16);
+      CHECK(wire.requestFrom(0x36, 2, true) == 2);
+      CHECK(wire.read() == 0 && wire.read() == 0x11); // fuel version
+    }
     checked_dual_mux_deselect_after_transfer_error();
     checked_mux_staggered_nacks();
     raw_range_word_acceptance_is_exact();
