@@ -2604,14 +2604,22 @@ class MultimodalOrchestrator:
         )
         return self._publish_look(robot_id, answer, chosen, completed_at, metrics)
 
-    async def look(self, robot_id: str, question: str) -> dict:
+    async def look(
+        self, robot_id: str, question: str, *,
+        turn_is_current: Callable[[], bool] | None = None,
+    ) -> dict:
+        # A delayed signed request must not claim the current question slot
+        # or cancel a newer look, even before the Mac processes its next VAD.
+        if turn_is_current is not None and not turn_is_current():
+            raise RuntimeError("Visual question superseded by source voice turn")
         camera_consent_generation = self._validate_look(robot_id, question)
         metrics, turn, question_epoch, current, reserved, end = self._claim_look(robot_id)
 
         def current_turn() -> bool:
             return (not self._closed
                     and self._turn_epoch[robot_id] == turn
-                    and self._question_epoch[robot_id] == question_epoch)
+                    and self._question_epoch[robot_id] == question_epoch
+                    and (turn_is_current is None or turn_is_current()))
 
         try:
             return await self._run_look(
