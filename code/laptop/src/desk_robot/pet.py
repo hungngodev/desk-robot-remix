@@ -1615,6 +1615,23 @@ class PetController:
         else:
             target(robot_id, kind, received_at)
 
+    async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> bool:
+        """Isolate optional persistence failures from the remaining body events.
+
+        A WROOM packet can contain a safety fault, handling and several touch
+        edges. Their counters and immediate effects must not depend on a
+        successful SQLite write. A failed write cannot offer optional speech.
+        Cancellation and unexpected programming errors still propagate.
+        """
+        try:
+            await self._store_observation(robot_id, change)
+        except (sqlite3.Error, OSError) as exc:
+            self.states[robot_id].last_error = (
+                f"Body observation {change.kind}: {type(exc).__name__}"
+            )
+            return False
+        return True
+
     async def _remember_touch(
         self, robot_id: str, generation: int, kind: str, description: str,
         *, received_at: float | None = None,
@@ -1651,7 +1668,8 @@ class PetController:
             f"{description} ({touch_burst_summary(state.touch_burst_counts)})"
             if in_burst else description
         )
-        await self._store_observation(robot_id, change)
+        if not await self._persist_body_observation(robot_id, change):
+            return
         if state.enabled and state.generation == generation:
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
@@ -2297,7 +2315,8 @@ class PetController:
             state.events += 1
             state.handling_events += 1
             state.last_event = description
-            await self._store_observation(robot_id, change)
+            if not await self._persist_body_observation(robot_id, change):
+                continue
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
             )
@@ -2420,7 +2439,7 @@ class PetController:
         self._notify_sensor(robot_id, "safety_fault", received_at=received_at, detail=detail)
         # Report the firmware's own status, not an inferred physical drop,
         # desk height, or an unverified cliff-stop distance.
-        await self._store_observation(robot_id, SceneChange(
+        await self._persist_body_observation(robot_id, SceneChange(
             "safety_fault", description, 1.0
         ))
 
@@ -2486,7 +2505,8 @@ class PetController:
         state.last_event = description
         change = SceneChange("petting_zone", description, 1.0)
         self._notify_sensor(robot_id, "petting_zone", received_at=received_at)
-        await self._store_observation(robot_id, change)
+        if not await self._persist_body_observation(robot_id, change):
+            return
         self._consider_speech(
             robot_id, change, generation, received_at=received_at,
         )
@@ -2588,7 +2608,8 @@ class PetController:
             state.last_event = description
             change = SceneChange(kind, description, 1.0)
             self._notify_sensor(robot_id, kind, received_at=received_at)
-            await self._store_observation(robot_id, change)
+            if not await self._persist_body_observation(robot_id, change):
+                continue
             if key != "bumps":
                 self._consider_speech(
                     robot_id, change, generation, received_at=received_at,
@@ -2661,7 +2682,8 @@ class PetController:
             state.last_event = change.description
             state.last_aux_kind = change.kind
             self._notify_sensor(robot_id, "side_object", received_at=received_at)
-            await self._store_observation(robot_id, change)
+            if not await self._persist_body_observation(robot_id, change):
+                continue
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
             )
