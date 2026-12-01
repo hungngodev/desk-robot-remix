@@ -50,19 +50,20 @@ and [Broadcom APDS-9960 product documentation](https://www.broadcom.com/products
 
 ### GitHub findings were acted on
 
-**31 specific PR review threads** have evidence replies and were resolved in
+**41 specific PR review threads** have evidence replies and were resolved in
 this follow-through. This includes the newly implemented camera gate, host,
 simulator and station fixes, and recovered calibration, touch, slip-detection,
 receipt-ordering and motion-generation changes whose production paths and
 regressions now close their original findings. A closure is not a claim that
-all 31 fixes were newly invented here, nor that every other thread is closed.
+all 41 fixes were newly invented here, nor that every other thread is closed.
 The following links are the posted evidence, rather than a private read-only
 review count:
 
 <details>
-<summary>31 posted review resolutions</summary>
+<summary>41 posted review resolutions</summary>
 
 - [Finding 4703539036](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744781041)
+- [Finding 4706002981](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747327543)
 - [Finding 4706448436](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744781800)
 - [Finding 4719294983](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744782333)
 - [Finding 4725747376](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747040966)
@@ -78,12 +79,17 @@ review count:
 - [Finding 4726496828](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747044811)
 - [Finding 4726661018](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747045042)
 - [Finding 4726837077](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747045368)
+- [Finding 4727414910](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747327936)
 - [Finding 4727457173](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747045769)
 - [Finding 4730293371](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744783118)
 - [Finding 4730393064](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747018746)
 - [Finding 4730454182](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744783798)
 - [Finding 4730498881](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744784539)
+- [Finding 4730507495](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747328273)
 - [Finding 4730543852](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744785151)
+- [Finding 4730661970](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747328533)
+- [Finding 4730677248](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747328808)
+- [Finding 4730696859](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747329101)
 - [Finding 4730735085](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744785843)
 - [Finding 4730735137](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744786540)
 - [Finding 4730750038](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744787502)
@@ -92,6 +98,10 @@ review count:
 - [Finding 4731043265](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744789857)
 - [Finding 4731067205](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744790658)
 - [Finding 4731067245](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744791522)
+- [Finding 4731142727](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747329425)
+- [Finding 4731142781](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747329750)
+- [Finding 4731222678](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747330104)
+- [Finding 4731240646](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747330482)
 - [Finding 4731271434](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744792216)
 
 </details>
@@ -158,6 +168,36 @@ from the existing real elapsed-time timeout test. The affected pet, battery,
 and fleet suites passed **574 tests** in 34.33 seconds, with one dependency
 warning. The failed published run remains visible; the new head requires its
 own complete remote run before the pending review resolutions are advanced.
+
+### Verified follow-up head and complete ordering trace
+
+Published `a8d0443a8ec3a4ddeb5a8a90da070ab42ec3f1fb` passed all five jobs in
+[run 46540712174](https://github.com/hungngodev/desk-robot-remix/actions/runs/46540712174).
+The broad Linux host step passed **16,297 tests and 51 subtests**, with two
+explicit legacy/archive skips and three warnings. Its OpenSCAD-enabled runner
+also exercised the CAD cases skipped on this Mac. The formerly intermittent
+touch fixture passed. Ten additional specific evidence replies were posted
+and resolved, bringing the linked total above to **41**.
+
+Two further focused commits are ready for their own published checks:
+
+- `619424f8` extends the real guarded BodyControl + StepperDrive expiry case
+  to 250 ms. A single keepalive at 100 ms avoids the earlier communication
+  timeout; fresh safety samples continue, motion remains active at 249 ms,
+  and both outputs and the coil mask become zero at 250 ms. Subsequent
+  keepalives cannot revive that expired drive. The original 50 ms case stays.
+  All **63** body sanitizer tests passed in 12.33 seconds. This is software
+  boundary evidence, not a measured physical stopping time.
+- `b9435afa` joins the ordering view to the existing source-ownership
+  projection. All **49 parent roles and 14 linked decisions** now show their
+  canonical implementation/wiring/assembly owner, verification source and
+  implementation classification in the generated shopping review. Missing,
+  unsafe or dangling source/test references and absent classifications fail
+  generation. A documentation owner remains explicitly different from code;
+  the generator does not run tests or promote a part to physical qualification.
+  The **257** relevant procurement/inventory cases passed in 3.40 seconds.
+  Quantities, partial prices, strict release gates and the source-of-truth
+  ownership register are unchanged.
 
 ### Complete shopping decision still requires exact inputs
 
