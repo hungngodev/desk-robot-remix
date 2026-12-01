@@ -1,5 +1,6 @@
 """Regression: cell datasheet is not connector, NTC, dock, or full robot approval."""
 import importlib.util
+import json
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,96 @@ def module(name):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+@pytest.fixture
+def complete_paper_pack(monkeypatch):
+    """Synthetic complete specification, never an assertion about a vendor pack."""
+    screen = module("screen_vendor_battery_harness")
+    model = "SYNTHETIC-PAPER-PACK"
+    pack = {
+        "source": "https://example.invalid/synthetic-pack",
+        "size_mm": (60.0, 30.0, 8.0),
+        "continuous_a": 3.0, "max_discharge_a": 4.0,
+        "pcm": True, "ntc": "10k", "connector": "TEST-3P",
+        "connector_continuous_a": 4.0, "lead_continuous_a": 4.0,
+        "terminal_roles": (("1", "positive"), ("2", "negative_ntc_return"), ("3", "ntc")),
+    }
+    monkeypatch.setitem(screen._PACKS, model, pack)
+    demand = {"minimum_rated_cell_and_boost_input_a": 2.55,
+              "minimum_continuous_cell_input_a": 1.5}
+    selected = {"expected_connector": "TEST-3P",
+                "expected_terminal_roles": dict(pack["terminal_roles"])}
+    return screen, model, pack, demand, selected
+
+
+def test_complete_published_pack_can_be_order_eligible_without_physical_qualification(
+    complete_paper_pack,
+):
+    screen, model, _pack, demand, selected = complete_paper_pack
+    result = screen.evaluate(model, demand, tray_mm=(90, 46, 25), **selected)
+    assert result["pack_purchase_eligible_from_published_specs"] is True
+    assert result["pack_purchase_spec_blockers"] == []
+    assert result["physical_qualification_blockers"]
+    assert not set(result["physical_qualification_blockers"]) & set(
+        result["pack_purchase_spec_blockers"]
+    )
+    assert result["physical_pack_and_power_path_qualified"] is False
+    assert result["complete_power_path_safe_to_buy"] is False
+    assert result["checkout_and_budget_approved"] is False
+    assert result["power_demand_independently_verified"] is False
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("continuous_a", None), ("max_discharge_a", None),
+    ("connector_continuous_a", None), ("lead_continuous_a", None),
+    ("continuous_a", 1.49), ("max_discharge_a", 2.54),
+    ("connector_continuous_a", 2.54), ("lead_continuous_a", 2.54),
+    ("connector_continuous_a", True), ("pcm", False), ("ntc", "unknown"),
+    ("terminal_roles", None), ("terminal_roles", (("1", "positive"),)),
+    ("size_mm", (90.0, 30.0, 8.0)), ("size_mm", (True, 30.0, 8.0)),
+])
+def test_missing_or_inadequate_published_spec_blocks_pack_order(
+    complete_paper_pack, field, value,
+):
+    screen, model, pack, demand, selected = complete_paper_pack
+    pack[field] = value
+    result = screen.evaluate(model, demand, tray_mm=(90, 46, 25), **selected)
+    assert result["pack_purchase_eligible_from_published_specs"] is False
+    assert result["pack_purchase_spec_blockers"]
+
+
+def test_pack_order_requires_selected_harness_and_matching_pinout(complete_paper_pack):
+    screen, model, _pack, demand, selected = complete_paper_pack
+    missing = screen.evaluate(model, demand, tray_mm=(90, 46, 25))
+    assert missing["pack_purchase_eligible_from_published_specs"] is False
+    assert "selected_harness_not_specified_or_pinout_unconfirmed" in missing[
+        "pack_purchase_spec_blockers"
+    ]
+    selected["expected_terminal_roles"] = {"1": "negative_ntc_return", "2": "positive", "3": "ntc"}
+    mismatch = screen.evaluate(model, demand, tray_mm=(90, 46, 25), **selected)
+    assert mismatch["pack_purchase_eligible_from_published_specs"] is False
+    assert "selected_connector_terminal_roles_mismatch" in mismatch["pack_purchase_spec_blockers"]
+
+
+def test_pack_cli_reports_paper_eligibility_without_energizing_permission(
+    complete_paper_pack, monkeypatch, capsys,
+):
+    screen, model, pack, _demand, selected = complete_paper_pack
+    monkeypatch.setattr(screen, "_PACKS", {model: pack})
+    monkeypatch.setattr("sys.argv", [
+        "screen_vendor_battery_harness.py", "--peak-5v-a", "1.0", "--continuous-5v-a", "0.6",
+        "--tray-length-mm", "90", "--tray-width-mm", "46", "--tray-height-mm", "25",
+        "--expected-connector", selected["expected_connector"],
+        "--expected-terminal-roles", json.dumps(selected["expected_terminal_roles"]),
+    ])
+    screen.main()
+    result = json.loads(capsys.readouterr().out)["candidates"][0]
+    assert result["model"] == model
+    assert result["pack_purchase_eligible_from_published_specs"] is True
+    assert result["physical_pack_and_power_path_qualified"] is False
+    assert result["checkout_and_budget_approved"] is False
+    assert result["complete_power_path_safe_to_buy"] is False
 
 
 def test_exact_ten_vendor_variants_and_unchanged_power_sizing_source():

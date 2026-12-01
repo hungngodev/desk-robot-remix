@@ -1,6 +1,6 @@
 # Protected single-cell power decision gate for one full robot
 
-**The full robot battery and dock charger are not yet selected** because the assembled peak and continuous 5V currents have not been measured. The current `esp32_full` default now deliberately refuses to arm/energize the existing 28BYJ48/ULN2003 coils; its `DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0` build is an inert, sensor-capable firmware baseline, NOT an autonomous moving unit. Reuse the owned steppers for unplugged bench characterization only, or physically qualify a genuine independent fail-low stepper motor-rail cutoff before enabling them. The guarded DC alternative has a CD74HC123/DRV8833 source path, but the actual nSLEEP hardware and motor/track load remain unqualified. Neither profile is physically approved for live desk-edge motion. The XIAO Sense official wiki documents a roughly **100 mA board battery charging path**, which is not a motor power system. Do not wire the steppers, MG90S or amplifier through the XIAO's onboard battery charge output. Reference https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/ .
+**The full robot battery and dock charger are not yet selected** because the exact protected pack/harness and charger carrier, documented load envelope and delivered quote remain incomplete. Pack ordering can be assessed from complete published specifications; installed motion and charging still require their existing physical qualification. The current `esp32_full` default now deliberately refuses to arm/energize the existing 28BYJ48/ULN2003 coils; its `DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0` build is an inert, sensor-capable firmware baseline, NOT an autonomous moving unit. Reuse the owned steppers for unplugged bench characterization only, or physically qualify a genuine independent fail-low stepper motor-rail cutoff before enabling them. The guarded DC alternative has a CD74HC123/DRV8833 source path, but the actual nSLEEP hardware and motor/track load remain unqualified. Neither profile is physically approved for live desk-edge motion. The XIAO Sense official wiki documents a roughly **100 mA board battery charging path**, which is not a motor power system. Do not wire the steppers, MG90S or amplifier through the XIAO's onboard battery charge output. Reference https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/ .
 
 The active 1S concept is: one correctly rated protected Li-ion cell/pack and fuse; a 5V boost regulator rated at **low pack voltage** for the *simultaneous* WROOM, Sense, two ULN2003/28BYJ48, two servos, audio amplifier and sensor loads (including any downstream 3.3V conversion); separately qualified charging and true load-sharing path; keyed and short-protected dock contacts; own stable sensor logic supply. This is not yet a PCB schematic, so do not place an unverified battery order.
 
@@ -18,6 +18,27 @@ After actual measurement, example command:
     uv run python scripts/power_preflight.py --peak-5v-a 3.0 --continuous-5v-a 1.8
 
 The numbers above are **illustrative, not measurements of the user's robot**. The printed result never sets physical_load_verified or candidate_physically_qualified true. A charger with a power path and the protection/BMS are separate electrical design and physical verification tasks. Keep the charge contacts unpowered during software-only testing.
+
+## Pack ordering versus installed power qualification
+
+[The vendor-pack screen](../../code/scripts/screen_vendor_battery_harness.py)
+now reports `pack_purchase_eligible_from_published_specs` and the separate
+`pack_purchase_spec_blockers`. A positive paper decision requires a fitting
+complete protected pack, adequate published peak/continuous and connector/lead
+ratings, the specified 10k NTC, and a complete terminal map matching the selected
+harness. Supply the actual selected connector and pin roles through the existing
+CLI options; missing assignments are not inferred from wire color or a cell rating.
+The demand and cavity supplied to this calculation must be documented design
+bounds or recorded measurements, with their basis retained.
+
+`physical_pack_and_power_path_qualified` remains false until the installed
+system is tested. Its `physical_qualification_blockers` are reported separately
+and do not automatically erase an otherwise complete pack ordering specification.
+The legacy `complete_power_path_safe_to_buy` flag still describes the entire
+unqualified power path, not the new pack-only decision. Neither a paper pass nor
+this script approves checkout cost, budget, stock, charging, connection or motion.
+The positive regression uses an explicitly synthetic complete pack specification;
+it does not select a real product or fill missing vendor ratings.
 
 ## Sense USB and signal-domain isolation
 

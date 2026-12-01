@@ -1,9 +1,10 @@
 """Manufacturer sourced 1S candidates versus the robot's whole harness.
 
-This screen purposely cannot authorize an order. It uses the pre-existing
-power_preflight sizing math and refuses to assume a high discharge pack also
-has a high current connector, wire or correctly fitted PCM/NTC.
-No battery vendor listed here is a recommendation to buy without trials.
+This screen separates pack ordering specifications from installed power-path
+qualification. It uses the existing power_preflight sizing math and refuses
+to infer connector/lead ratings, protection or NTC from a cell rating alone.
+Paper eligibility is conditional on the supplied demand and cavity; it does
+not establish stock, checkout cost, budget approval or permission to energize.
 """
 from __future__ import annotations
 
@@ -255,18 +256,34 @@ def evaluate(model: str, demand: dict, *, tray_mm=None,
     connector_match = _selected_connector_match(
         src, expected_connector, expected_terminal_roles, reasons,
     )
-    reasons.append("physical_harness_wiring_not_verified")
     ntc = src.get("ntc")
     if ntc != "10k":
         reasons.append("pack_ntc_10k_not_fitted_in_exact_variant")
     if model == "THOR-18650-1S2P-5200":
         reasons.append("bare_cell_envelope_not_complete_protected_pack")
         reasons.append("pcm_current_limit_and_connector_configuration_unselected")
-    reasons += ["physical_pack_protection_not_verified",
-                "physical_pack_ntc_not_verified",
-                "fuel_gauge_not_qualified",
-                "charger_ntc_circuit_not_qualified",
-                "physical_power_and_fit_trials_not_executed"]
+    purchase_blockers = list(reasons)
+    if not all(type(value) in (int, float) and 0 < value < 1000
+               for value in src["size_mm"]):
+        purchase_blockers.append("published_pack_dimensions_missing_or_invalid")
+    if connector_match is None:
+        purchase_blockers.append("selected_harness_not_specified_or_pinout_unconfirmed")
+    roles = dict(terminal_roles) if terminal_roles else {}
+    if (len(roles) != 3 or set(roles.values()) not in (
+            {"positive", "negative", "ntc"},
+            {"positive", "negative_ntc_return", "ntc"})):
+        purchase_blockers.append("manufacturer_terminal_pinout_incomplete")
+    # Published current ratings must be actual numbers, not bools/coercions.
+    if not all(type(rating) in (int, float) and 0 < rating < 100
+               for rating in (pack_max, continuous, conn, lead)):
+        purchase_blockers.append("published_current_ratings_missing_or_invalid")
+    physical_blockers = ["physical_harness_wiring_not_verified",
+                         "physical_pack_protection_not_verified",
+                         "physical_pack_ntc_not_verified",
+                         "fuel_gauge_not_qualified",
+                         "charger_ntc_circuit_not_qualified",
+                         "physical_power_and_fit_trials_not_executed"]
+    reasons += physical_blockers
     return {
         "model": model, "vendor_source": src["source"],
         "protected": protected, "ntc": ntc,
@@ -281,6 +298,17 @@ def evaluate(model: str, demand: dict, *, tray_mm=None,
         "pack_peak_within_published_max_on_paper": peak_ok,
         "pack_current_enough_on_paper": pack_ok,
         "harness_ampacity_enough_on_paper": harness_ok,
+        "pack_purchase_eligible_from_published_specs": (
+            not purchase_blockers and fit is True and pack_ok is True
+            and harness_ok and connector_match is True
+        ),
+        "pack_purchase_spec_blockers": purchase_blockers,
+        "purchase_scope": "pack_and_selected_harness_only_not_complete_power_path",
+        "power_demand_independently_verified": False,
+        "checkout_and_budget_approved": False,
+        "physical_pack_and_power_path_qualified": False,
+        "physical_qualification_blockers": physical_blockers,
+        # Legacy whole-system field is not the pack ordering decision.
         "complete_power_path_safe_to_buy": False,
         "blocking_reasons": reasons,
     }
