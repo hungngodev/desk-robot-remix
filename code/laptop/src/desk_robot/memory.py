@@ -20,6 +20,7 @@ import time
 import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
 
@@ -276,6 +277,76 @@ def _valid_search_row(
     )
 
 
+def _diversify_ranked_memories(
+    ranked: list[tuple[tuple[float, float, float, str], Memory]],
+    limit: int,
+) -> list[Memory]:
+    """Preserve top matches while demoting near-duplicate bursts past distinct hits."""
+    if len(ranked) <= limit:
+        return [memory for _, memory in ranked]
+    selected: list[Memory] = []
+    selected_norms: list[str] = []
+    deferred: list[Memory] = []
+    for _, memory in ranked:
+        norm = " ".join(memory.summary.casefold().split())
+        if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in selected_norms):
+            deferred.append(memory)
+            continue
+        selected.append(memory)
+        selected_norms.append(norm)
+        if len(selected) >= limit:
+            return selected
+    for memory in deferred:
+        selected.append(memory)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+_PREFERENCE_MODIFIERS = frozenset({
+    "favorite", "favourite", "preferred", "default", "current", "main", "usual",
+    "user", "owner", "pet", "robot", "like", "likes", "liked", "love", "loves",
+    "play", "plays", "playing",
+})
+
+
+def _informative_tokens(text: str) -> set[str]:
+    stripped = _VOICE_RECALL_PREFIX.sub("", unicodedata.normalize("NFC", text.casefold()).strip())
+    return {
+        tok for tok in _WORDS.findall(stripped)
+        if tok not in _QUERY_FILLER and tok not in _PREFERENCE_MODIFIERS
+    }
+
+
+def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | None:
+    """Match an operator-curated fact via slot phrase or unambiguous semantic tokens."""
+    if not core:
+        return None
+    if query is None:
+        return core[0]
+    words = " " + " ".join(
+        "".join(ch if ch.isalnum() else " " for ch in query.casefold()).split()
+    ) + " "
+    for fact in core:
+        if " " + fact.slot.replace("_", " ").casefold() + " " in words:
+            return fact
+    q_info = _informative_tokens(query)
+    if not q_info:
+        return None
+    best: tuple[tuple[int, int, int], CoreFact] | None = None
+    for idx, fact in enumerate(core):
+        s_info = _informative_tokens(fact.slot.replace("_", " "))
+        v_info = {t for t in _informative_tokens(fact.value) if len(t) >= 4}
+        score: tuple[int, int, int] | None = None
+        if s_info and s_info <= q_info:
+            score = (2, len(s_info), -idx)
+        elif v_info and q_info <= v_info:
+            score = (1, len(v_info & q_info), -idx)
+        if score is not None and (best is None or score > best[0]):
+            best = (score, fact)
+    return best[1] if best is not None else None
+
+
 def _rank_search_rows(
     robot_id: str,
     rows: list[_SearchRow],
@@ -295,7 +366,7 @@ def _rank_search_rows(
         is not None
     ]
     ranked.sort(key=lambda entry: entry[0], reverse=True)
-    return [memory for _, memory in ranked[:limit]]
+    return _diversify_ranked_memories(ranked, limit)
 
 
 class MemoryStore:

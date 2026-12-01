@@ -7,6 +7,7 @@ import math
 import sqlite3
 import time
 import uuid
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from typing import Callable, Protocol
@@ -24,6 +25,7 @@ from .conversation_consent import GroupContextConsent
 from .fleet_dialogue_budget import RollingGroupBudget, group_utterance_limit
 from .memory import MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryWriteBackpressure, optional_memory_writer
+from .proactive_brain import PROACTIVE_DEFAULT_TOOLS, PROACTIVE_EXTENDED_TOOLS
 from .streamed_ollama import ollama_speech_segments
 
 _SPEAKER_ABORT_TIMEOUT_S = 2.0
@@ -132,29 +134,70 @@ class OllamaChat:
         return text
 
 
-    async def proactive_decision(self, history: list[dict]) -> dict:
-        """Reuse Ollama's native JSON Schema constrained decoding as a
-        proactive speak/silence/read-only decision, not free-form TTS text.
+    @staticmethod
+    def _validate_proactive_decision(
+        raw: object,
+        *,
+        action_enum: Sequence[str],
+        tool_enum: Sequence[str],
+    ) -> dict:
+        if not isinstance(raw, str) or not 1 <= len(raw) <= 1200:
+            raise RuntimeError("Invalid proactive decision response")
+        try:
+            value = json.loads(raw)
+        except ValueError as exc:
+            raise RuntimeError("Malformed proactive model decision") from exc
+        if (not isinstance(value, dict)
+                or set(value) not in (
+                    {"action", "text", "tool"},
+                    {"action", "text", "tool", "mood"},
+                )
+                or type(value.get("mood", "none")) is not str
+                or value.get("mood", "none") not in {
+                    "none", "neutral", "happy", "thinking", "surprised",
+                }
+                # A JSON array or object here is unhashable and would
+                # otherwise escape the validated decision boundary as
+                # TypeError, bypassing the caller's ordinary model fallback.
+                or type(value["action"]) is not str
+                or value["action"] not in action_enum
+                or type(value["tool"]) is not str
+                or value["tool"] not in tool_enum
+                or not isinstance(value["text"], str)
+                or len(value["text"]) > 200
+                or (value["action"] == "speak" and (
+                    not value["text"].strip() or value["tool"] != "none"
+                ))
+                or (value["action"] == "inspect" and (
+                    value["tool"] == "none" or value["text"].strip()
+                    or value.get("mood", "none") != "none"
+                ))
+                or (value["action"] == "silence" and (
+                    value["tool"] != "none" or value["text"].strip()
+                ))):
+            raise RuntimeError("Invalid proactive model decision envelope")
+        return value
 
-        One inference step may ask for the existing head status or aux
-        telemetry. The caller alone performs that read with source validation,
-        then sends its result as a separate typed tool message for one final
-        inference. There is no path from this API to motor or charger tools.
-        """
+    async def proactive_decision(
+        self, history: list[dict], *, tools: Sequence[str] | None = None,
+    ) -> dict:
+        """Reuse Ollama native JSON Schema decoding for speak/silence/inspect."""
+        if tools is None:
+            allowed = list(PROACTIVE_DEFAULT_TOOLS)
+        else:
+            if (not isinstance(tools, Sequence) or isinstance(tools, (str, bytes))
+                    or any(type(t) is not str or t not in PROACTIVE_EXTENDED_TOOLS
+                           for t in tools)):
+                raise ValueError("Unsupported proactive tool list")
+            allowed = list(dict.fromkeys(tools))
+        action_enum = ["silence", "speak", "inspect"] if allowed else ["silence", "speak"]
+        tool_enum = ["none", *allowed]
         schema = {
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["silence", "speak", "inspect"],
-                },
+                "action": {"type": "string", "enum": action_enum},
                 "text": {"type": "string", "maxLength": 200},
-                "tool": {
-                    "type": "string",
-                    "enum": ["none", "status", "aux_status"],
-                },
-                # Optional for older local-model fixtures. A model can
-                # choose silence plus a subtle OLED expression without TTS.
+                "tool": {"type": "string", "enum": tool_enum},
                 "mood": {
                     "type": "string",
                     "enum": ["none", "neutral", "happy", "thinking", "surprised"],
@@ -176,43 +219,11 @@ class OllamaChat:
             timeout=15,
         )
         response.raise_for_status()
-        raw = response.json()["message"]["content"]
-        if not isinstance(raw, str) or not 1 <= len(raw) <= 1200:
-            raise RuntimeError("Invalid proactive decision response")
-        try:
-            value = json.loads(raw)
-        except ValueError as exc:
-            raise RuntimeError("Malformed proactive model decision") from exc
-        if (not isinstance(value, dict)
-                or set(value) not in (
-                    {"action", "text", "tool"},
-                    {"action", "text", "tool", "mood"},
-                )
-                or type(value.get("mood", "none")) is not str
-                or value.get("mood", "none") not in {
-                    "none", "neutral", "happy", "thinking", "surprised",
-                }
-                # A JSON array or object here is unhashable and would
-                # otherwise escape the validated decision boundary as
-                # TypeError, bypassing the caller's ordinary model fallback.
-                or type(value["action"]) is not str
-                or value["action"] not in {"silence", "speak", "inspect"}
-                or type(value["tool"]) is not str
-                or value["tool"] not in {"none", "status", "aux_status"}
-                or not isinstance(value["text"], str)
-                or len(value["text"]) > 200
-                or (value["action"] == "speak" and (
-                    not value["text"].strip() or value["tool"] != "none"
-                ))
-                or (value["action"] == "inspect" and (
-                    value["tool"] == "none" or value["text"].strip()
-                    or value.get("mood", "none") != "none"
-                ))
-                or (value["action"] == "silence" and (
-                    value["tool"] != "none" or value["text"].strip()
-                ))):
-            raise RuntimeError("Invalid proactive model decision envelope")
-        return value
+        return self._validate_proactive_decision(
+            response.json()["message"]["content"],
+            action_enum=action_enum,
+            tool_enum=tool_enum,
+        )
 
 
     async def readonly_tool_plan(self, history: list[dict]) -> str:
