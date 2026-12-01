@@ -1,5 +1,6 @@
 """Execute the conservative G018/G024 OpenSCAD guard against synthetic geometry."""
 
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -94,3 +95,82 @@ def test_multiple_protected_boxes_checked(tmp_path):
     records[-1] = '["amp_vent", [[[0,0,0],[1,1,1]], [[3,0,0],[4,1,1]]]]'
     result = render(tmp_path, keepouts=records)
     assert_rejected(tmp_path, result, "Costume occlusion: amp_vent")
+
+
+def _tof_view_cone_aperture_margin_mm(
+    *,
+    fov_deg: float,
+    shell_depth_mm: float,
+    aperture_radius_mm: float,
+    beam_offset_mm: float = 0.0,
+    clearance_mm: float = 0.5,
+) -> float:
+    """Signed radial margin between a VL53L0X 25 deg view cone and a shell aperture.
+
+    Does NOT depend on OpenSCAD CLI and does NOT assert physical shell CAD fit.
+    """
+    half_angle_deg = fov_deg / 2.0
+    cone_radius_mm = shell_depth_mm * math.tan(math.radians(half_angle_deg))
+    required_radius_mm = cone_radius_mm + abs(beam_offset_mm) + clearance_mm
+    return aperture_radius_mm - required_radius_mm
+
+
+def test_tof_25deg_view_cone_shell_aperture_clearance_boundary_and_mutations():
+    import importlib.util
+
+    preflight_path = Path(__file__).resolve().parents[1] / "scripts/cliff_mount_preflight.py"
+    spec = importlib.util.spec_from_file_location("cliff_preflight_fov", preflight_path)
+    assert spec and spec.loader
+    preflight = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(preflight)
+    fov_deg = preflight.ST_SYSTEM_FOV_DEG
+    assert fov_deg == 25.0
+
+    shell_depth_mm = 8.0
+    clearance_mm = 0.5
+    half_cone_radius = shell_depth_mm * math.tan(math.radians(fov_deg / 2.0))
+    exact_aperture_radius = half_cone_radius + clearance_mm
+
+    # Unmeasured CAD remains explicitly unresolved even when synthetic math clears.
+    provenance = {
+        "measured_cad_available": False,
+        "fov_clearance_physically_qualified": False,
+    }
+    assert not provenance["measured_cad_available"]
+    assert not provenance["fov_clearance_physically_qualified"]
+
+    assert _tof_view_cone_aperture_margin_mm(
+        fov_deg=fov_deg, shell_depth_mm=shell_depth_mm,
+        aperture_radius_mm=exact_aperture_radius, clearance_mm=clearance_mm,
+    ) == pytest.approx(0.0, abs=1e-12)
+    assert _tof_view_cone_aperture_margin_mm(
+        fov_deg=fov_deg, shell_depth_mm=shell_depth_mm,
+        aperture_radius_mm=exact_aperture_radius + 0.01, clearance_mm=clearance_mm,
+    ) > 0.0
+    assert _tof_view_cone_aperture_margin_mm(
+        fov_deg=fov_deg, shell_depth_mm=shell_depth_mm,
+        aperture_radius_mm=exact_aperture_radius - 0.01, clearance_mm=clearance_mm,
+    ) < 0.0
+
+    # Off-axis aperture misalignment reduces radial clearance equally.
+    assert _tof_view_cone_aperture_margin_mm(
+        fov_deg=fov_deg, shell_depth_mm=shell_depth_mm,
+        aperture_radius_mm=exact_aperture_radius + 0.4,
+        beam_offset_mm=0.41, clearance_mm=clearance_mm,
+    ) < 0.0
+
+    # Mutation 1: mistaking 25 deg full FOV for half-angle (doubling cone angle) fails.
+    full_as_half_margin = _tof_view_cone_aperture_margin_mm(
+        fov_deg=2.0 * fov_deg, shell_depth_mm=shell_depth_mm,
+        aperture_radius_mm=exact_aperture_radius + 0.1, clearance_mm=clearance_mm,
+    )
+    assert full_as_half_margin < 0.0
+
+    # Mutation 2: comparing aperture diameter (2*r) directly against radius allows clipping.
+    clipping_radius = half_cone_radius + clearance_mm - 0.5
+    assert clipping_radius < exact_aperture_radius
+    assert (2.0 * clipping_radius) > (half_cone_radius + clearance_mm)
+    assert _tof_view_cone_aperture_margin_mm(
+        fov_deg=fov_deg, shell_depth_mm=shell_depth_mm,
+        aperture_radius_mm=clipping_radius, clearance_mm=clearance_mm,
+    ) < 0.0

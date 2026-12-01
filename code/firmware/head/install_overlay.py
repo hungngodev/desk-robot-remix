@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -29,6 +30,42 @@ def replace_once(text: str, old: str, new: str) -> str:
     if text.count(old) != 1:
         raise ValueError(f"Upstream patch anchor changed: {old[:80]!r}")
     return text.replace(old, new, 1)
+
+
+def harden_oled_display_locks(source: str) -> str:
+    """Guard all Sense OledDisplay LVGL mutations when DisplayLockGuard times out."""
+    methods = (
+        ("void OledDisplay::SetChatMessage(", "return;"),
+        ("void OledDisplay::RemoveChatMessage(", "return;"),
+        ("void OledDisplay::SetupUI_128x64(", "return;"),
+        ("void OledDisplay::SetupUI_128x32(", "return;"),
+        ("bool OledDisplay::SetEmotion(", "return false;"),
+        ("void OledDisplay::SetTheme(", "return;"),
+    )
+    lock_stmt = "    DisplayLockGuard lock(this);"
+    for signature, return_stmt in methods:
+        start = source.find(signature)
+        if start == -1 or source.find(signature, start + 1) != -1:
+            raise ValueError(f"Upstream OLED method anchor changed: {signature!r}")
+        after = source.find("\n", start + len(signature))
+        match = (
+            re.search(r"^\S[^\n]*OledDisplay::", source[after:], re.MULTILINE)
+            if after != -1 else None
+        )
+        end = len(source) if match is None else after + match.start()
+        body = source[start:end]
+        guarded = (
+            f"{lock_stmt}\n"
+            "#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3\n"
+            "    if (!lock) {\n"
+            f"        {return_stmt}\n"
+            "    }\n"
+            "#endif"
+        )
+        source = source[:start] + replace_once(body, lock_stmt, guarded) + source[end:]
+    if source.count(lock_stmt) != source.count("#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3\n    if (!lock) {"):
+        raise ValueError("Upstream OLED source retains an unguarded DisplayLockGuard")
+    return source
 
 
 def harden_release_tooling(source: str) -> str:
@@ -729,6 +766,8 @@ def planned_files(target: Path, board: str = "cores3") -> dict[str, bytes]:
 public:
     OledDisplay(""",
         ).encode()
+        path = "main/display/oled_display.cc"
+        files[path] = harden_oled_display_locks((target / path).read_text()).encode()
         # Only Sense has a real playback reference. Permit Xiaozhi's existing
         # ESP-SR AFE device AEC for this exact board, without enabling it for
         # any other profile or modifying the pristine upstream clone.

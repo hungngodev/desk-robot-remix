@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "currency": "USD",
-  "cap_usd": 50.00,
+  "cap_usd": 300.00,
   "purpose": "Canonical reviewed prior spending baseline for first-unit prototype accounting; archived bom.json never overrides this ledger.",
   "reported_already_purchased_usd": 13.67,
   "all_project_prior_spend_reconciled": false,

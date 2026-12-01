@@ -40,7 +40,7 @@ def test_power_tool_requires_same_live_human_turn_after_wroom_read(
             return {
                 "robot_id": "robot-01",
                 "power": {
-                    "fuel_valid": True, "fuel_seq": 4,
+                    "fuel_valid": True, "fuel_seq": 4, "fuel_age_ms": 25,
                     "cell_mv": 3860, "soc_centi": 5300,
                 },
             }

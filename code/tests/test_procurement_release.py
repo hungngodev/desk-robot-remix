@@ -1623,10 +1623,10 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
     assert pilot["pilot_sample_count"] == 17
     assert pilot["pilot_historical_quoted_subtotal_usd"] == 40.41
     assert pilot["historical_first_unit_budget"] == {
-        "first_unit_cap_usd": 50.0,
+        "first_unit_cap_usd": 300.0,
         "reported_prior_spend_usd": 13.67,
         "historical_combined_before_tax_shipping_usd": 54.08,
-        "historical_over_cap_before_tax_shipping_usd": 4.08,
+        "historical_over_cap_before_tax_shipping_usd": 0.0,
         "current_landed_total_verified": False,
         "historical_over_cap_is_hypothetical": True,
         "all_previous_project_spend_reconciled": False,
@@ -1696,7 +1696,7 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
                 "Deferred optional station role; no purchase required |") in text
     assert "SEN-19-006" in text
     assert "40.41" in text
-    assert "13.67" in text and "54.08" in text and "4.08" in text
+    assert "13.67" in text and "54.08" in text and "0.00" in text
     assert "NOT a current landed quote or purchase approval" in text
     assert "not a physically qualified robot" in text
 
@@ -1924,7 +1924,7 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert cart["historical_priced_partial_subtotal_usd"] == 40.41
     assert cart["historical_first_unit_budget"]["reported_prior_spend_usd"] == 13.67
     assert cart["historical_first_unit_budget"]["historical_combined_before_tax_shipping_usd"] == 54.08
-    assert cart["historical_first_unit_budget"]["historical_over_cap_before_tax_shipping_usd"] == 4.08
+    assert cart["historical_first_unit_budget"]["historical_over_cap_before_tax_shipping_usd"] == 0.0
     assert cart["historical_first_unit_budget"]["historical_over_cap_is_hypothetical"]
     assert not cart["historical_first_unit_budget"]["all_previous_project_spend_reconciled"]
     assert not cart["historical_first_unit_budget"]["lowest_complete_compatible_cart_verified"]
@@ -1974,7 +1974,7 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert "| DigiKey | Challenge Electronics | CS20-02P110-04-1X |" in rendered
     assert "| DigiKey | Vishay | TSOP38438 |" in rendered
     assert "shared DigiKey listings do NOT verify a single shipment" in rendered
-    assert "13.67" in rendered and "54.08" in rendered and "4.08" in rendered
+    assert "13.67" in rendered and "54.08" in rendered and "0.00" in rendered
     assert "hypothetical excess for this incomplete sample selection" in rendered
     assert "NOT PURCHASED sample merchandise" in rendered
     assert "amount already above cap" not in rendered
@@ -2171,7 +2171,7 @@ def test_verified_checkout_evidence_is_embedded_in_existing_shopping_lists():
         "payable_now_cents": 725,
         "prior_paid_orders_cents": 1250,
         "prototype_cumulative_cents": 1975,
-        "remaining_under_cap_cents": 3025,
+        "remaining_under_cap_cents": 28025,
         "reviewed_pack_surplus_units": {"robot:i2c_mux": 3},
     }
     evidence = {
@@ -2207,7 +2207,7 @@ def test_verified_checkout_evidence_is_embedded_in_existing_shopping_lists():
                 "robot:i2c_mux = 3 unit(s).") in shown
         assert "quoted 2026-11-20" in shown
         assert "https://supplier.example/mux" in shown
-    assert "Remaining under prototype $50 cap: $30.25" in one
+    assert "Remaining under prototype $300 cap: $280.25" in one
     # The stored quote must preserve its validated role identity. It must
     # never let a different component inherit an unrelated seller receipt.
     bad = {**quote, "role_key": "station:unknown_sensor"}
@@ -2221,12 +2221,12 @@ def test_landed_cost_markdown_allocations_are_visible_and_not_checkout_prices():
     values = {
         "scope": "evaluation", "calculation_complete_not_physical_approval": True,
         "payable_now_cents": 755, "prior_paid_orders_cents": 1250,
-        "prototype_cumulative_cents": 2005, "remaining_under_cap_cents": 2995,
+        "prototype_cumulative_cents": 2005, "remaining_under_cap_cents": 27995,
         "material_subtotals_cents": {"robot": 223, "dock": 100, "station": 0},
         "allocated_landed_subtotals_cents": {
             "robot": 521, "dock": 234, "station": 0,
         },
-        "within_prototype_cap": True, "prototype_cap_cents": 5000,
+        "within_prototype_cap": True, "prototype_cap_cents": 30000,
         "seller_payable_cents": {"Example": 755}, "errors": [],
         "reviewed_pack_surplus_units": {"robot:i2c_mux": 4},
     }
@@ -2248,7 +2248,7 @@ def test_landed_cost_markdown_allocations_are_visible_and_not_checkout_prices():
     # evidence look like a confirmed supplier checkout or budget balance.
     assert "Payable now: unknown" in shown
     assert "Cumulative prototype spending: unknown" in shown
-    assert "Remaining under prototype $50 cap: unknown" in shown
+    assert "Remaining under prototype $300 cap: unknown" in shown
     assert "Partial supplier quote Example: $7.55" in shown
     assert "Reviewed minimum-pack surplus" not in shown
 
@@ -2302,16 +2302,18 @@ def test_fleet_landed_quote_does_not_inherit_first_unit_budget_hold():
     }
     displayed = mod.cost_quote_markdown(values)
     assert "Cumulative fleet spending: $66.00" in displayed
-    assert "First-unit $50 cap does not apply" in displayed
-    assert "Remaining under prototype $50 cap" not in displayed
+    assert "First-unit $300 cap does not apply" in displayed
+    assert "Remaining under prototype $300 cap" not in displayed
     assert "HOLD: cumulative prototype spending" not in displayed
     values["scope"] = "first_robot"
+    values["payable_now_cents"] = 31500
+    values["prototype_cumulative_cents"] = 31600
     values["within_prototype_cap"] = False
-    values["prototype_cap_cents"] = 5000
+    values["prototype_cap_cents"] = 30000
     values["remaining_under_cap_cents"] = -1600
     first = mod.cost_quote_markdown(values)
-    assert "Remaining under prototype $50 cap: -$16.00" in first
-    assert "HOLD: cumulative prototype spending exceeds the $50.00 cap" in first
+    assert "Remaining under prototype $300 cap: -$16.00" in first
+    assert "HOLD: cumulative prototype spending exceeds the $300.00 cap" in first
     values["scope"] = "fleet"
     values["calculation_complete_not_physical_approval"] = False
     incomplete = mod.cost_quote_markdown(values)
@@ -2765,7 +2767,7 @@ def test_historical_pilot_rejects_binary_float_hidden_subcent(
 ):
     monkeypatch.setattr(mod, "PLAN", tmp_path / "full-feature-plan.json")
     payload = (
-        '{"currency":"USD","cap_usd":50,"reported_already_purchased_usd":'
+        '{"currency":"USD","cap_usd":300,"reported_already_purchased_usd":'
         + paid_token + ',"paid_reconciliation":{"payment_total_usd":13.67}}'
     )
     (tmp_path / "bom.json").write_text(payload, encoding="utf-8")
@@ -2776,7 +2778,7 @@ def test_historical_pilot_rejects_binary_float_hidden_subcent(
         mod._documented_prior_spend_baseline()
 
 
-@pytest.mark.parametrize("cap, paid", [("50.01", "13.67"), ("50.00", "13.66")])
+@pytest.mark.parametrize("cap, paid", [("300.01", "13.67"), ("300.00", "13.66")])
 def test_historical_pilot_rejects_cap_and_paid_floor_drift(tmp_path, monkeypatch, cap, paid):
     monkeypatch.setattr(mod, "PLAN", tmp_path / "full-feature-plan.json")
     payload = (
@@ -2786,24 +2788,24 @@ def test_historical_pilot_rejects_cap_and_paid_floor_drift(tmp_path, monkeypatch
     )
     (tmp_path / "prior-paid-ledger.json").write_text(payload, encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid historical first-unit"):
-        mod._historical_pilot_budget(36.33)
+        mod._historical_pilot_budget(286.33)
 
 
 def test_historical_pilot_exact_cents_preserve_budget_output(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "PLAN", tmp_path / "full-feature-plan.json")
     payload = (
-        '{"currency":"USD","cap_usd":50.00,"reported_already_purchased_usd":'
+        '{"currency":"USD","cap_usd":300.00,"reported_already_purchased_usd":'
         '13.6700,"paid_reconciliation":{"payment_total_usd":13.6700}}'
     )
     (tmp_path / "bom.json").write_text(payload, encoding="utf-8")
     (tmp_path / "prior-paid-ledger.json").write_text(payload, encoding="utf-8")
-    for sample, expected in ((36.32, 49.99), (36.33, 50.00)):
+    for sample, expected in ((286.32, 299.99), (286.33, 300.00)):
         boundary = mod._historical_pilot_budget(sample)
         assert boundary["historical_combined_before_tax_shipping_usd"] == expected
         assert boundary["historical_over_cap_before_tax_shipping_usd"] == 0
         assert not boundary["current_landed_total_verified"]
-    out = mod._historical_pilot_budget(36.34)
-    assert out["historical_combined_before_tax_shipping_usd"] == 50.01
+    out = mod._historical_pilot_budget(286.34)
+    assert out["historical_combined_before_tax_shipping_usd"] == 300.01
     assert out["historical_over_cap_before_tax_shipping_usd"] == 0.01
     assert mod._documented_prior_spend_baseline()["known_paid_cents"] == 1367
 

@@ -38,7 +38,7 @@ It retains exact selections, published compatibility, listing quotes,
 unselected carriers, stock assumptions and separate after-delivery checks.
 Regenerate it with `--format order-review-markdown`. This view makes sourcing
 decisions visible before physical commissioning; it does not claim a complete
-delivered quote or change the $50 cap. The strict physical release view above
+delivered quote or change the approved $300 cap. The strict physical release view above
 continues to require its own evidence.
 
 
@@ -68,7 +68,7 @@ USD 13.67 payment is only the known minimum, not proof that other purchases
 never occurred. Account for the actual delivered price, shipping, tax and
 discounts of every earlier paid order without double-counting received stock.
 
-The USD 50.00 cap minus the known USD 13.67 payment leaves at most USD 36.33
+The USD 300.00 cap minus the known USD 13.67 payment leaves at most USD 286.33
 for all further landed costs, including freight and tax. This is a ceiling,
 not a verified remaining allowance: other prior payments may reduce it.
 The baseline comes from [prior-paid-ledger.json](prior-paid-ledger.json).

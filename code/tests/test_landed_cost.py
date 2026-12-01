@@ -137,7 +137,7 @@ def test_exact_landed_cost_includes_shipping_tax_and_paid_spend_once():
     assert out["payable_now_cents"] == 655
     assert out["prior_paid_orders_cents"] == 1250
     assert out["prototype_cumulative_cents"] == 1905
-    assert out["remaining_under_cap_cents"] == 3095
+    assert out["remaining_under_cap_cents"] == 28095
     assert out["within_prototype_cap"]
     assert not out["landed_price_is_a_verified_supplier_checkout"]
 
@@ -397,10 +397,10 @@ def test_unknown_stock_quote_url_and_wrong_scope_fail():
 
 def test_budget_overflow_remains_visible():
     ev = sample()
-    ev["paid_orders"][0]["total_paid_usd"] = "49.00"
+    ev["paid_orders"][0]["total_paid_usd"] = "299.00"
     out = calculate(ev)
     assert out["calculation_complete_not_physical_approval"]
-    assert out["prototype_cumulative_cents"] == 5555
+    assert out["prototype_cumulative_cents"] == 30555
     assert not out["within_prototype_cap"]
     assert out["remaining_under_cap_cents"] == -555
 
@@ -689,13 +689,13 @@ def test_fleet_total_is_not_rejected_by_first_unit_prototype_cap():
         line["quoted_at"] = date.today().isoformat()
         line["stock_checked_at"] = date.today().isoformat()
         line["stock_availability"] = "in_stock"
-    ev["paid_orders"][0]["total_paid_usd"] = "49.00"
+    ev["paid_orders"][0]["total_paid_usd"] = "299.00"
     fleet = mod.account_landed_cost(
         ev, REQUIRED, CATEGORIES, expected_scope="fleet"
     )
     assert fleet["calculation_complete_not_physical_approval"]
     assert fleet["errors"] == []
-    assert fleet["prototype_cumulative_cents"] == 5555
+    assert fleet["prototype_cumulative_cents"] == 30555
     assert fleet["payable_now_cents"] == 655
     assert fleet["prototype_cap_cents"] is None
     assert fleet["remaining_under_cap_cents"] is None
@@ -706,7 +706,7 @@ def test_fleet_total_is_not_rejected_by_first_unit_prototype_cap():
         ev, REQUIRED, CATEGORIES, expected_scope="first_robot"
     )
     assert first["calculation_complete_not_physical_approval"]
-    assert first["prototype_cap_cents"] == 5000
+    assert first["prototype_cap_cents"] == 30000
     assert first["remaining_under_cap_cents"] == -555
     assert first["within_prototype_cap"] is False
 
@@ -914,7 +914,7 @@ def test_two_seller_duties_discounts_and_independent_freight_exact_cents():
     assert out["payable_now_cents"] == 1247
     assert out["prior_paid_orders_cents"] == 1367
     assert out["prototype_cumulative_cents"] == 2614
-    assert out["remaining_under_cap_cents"] == 2386
+    assert out["remaining_under_cap_cents"] == 27386
 
     for missing_field in ("shipping_usd", "tax_usd", "duties_usd", "discount_usd"):
         bad = {
@@ -943,13 +943,13 @@ def test_two_seller_duties_discounts_and_independent_freight_exact_cents():
 
 @pytest.mark.parametrize("scope", ["evaluation", "first_robot"])
 @pytest.mark.parametrize("freight,total,within", [
-    ("4.00", 4999, True), ("4.01", 5000, True), ("4.02", 5001, False),
+    ("4.00", 29999, True), ("4.01", 30000, True), ("4.02", 30001, False),
 ])
 def test_sense_payment_exact_prototype_cap_with_tax_and_freight(scope, freight, total, within):
     ev = sample()
     ev["scope"] = scope
     ev["paid_orders"][0]["total_paid_usd"] = "13.67"
-    ev["lines"][0]["package_price_usd"] = "31.53"
+    ev["lines"][0]["package_price_usd"] = "281.53"
     for line in ev["lines"]:
         line["quoted_at"] = date.today().isoformat()
         line["stock_checked_at"] = date.today().isoformat()
@@ -959,7 +959,7 @@ def test_sense_payment_exact_prototype_cap_with_tax_and_freight(scope, freight, 
     assert out["errors"] == []
     assert out["prior_paid_orders_cents"] == 1367
     assert out["prototype_cumulative_cents"] == total
-    assert out["remaining_under_cap_cents"] == 5000 - total
+    assert out["remaining_under_cap_cents"] == 30000 - total
     assert out["within_prototype_cap"] is within
     assert not out["landed_price_is_a_verified_supplier_checkout"]
 

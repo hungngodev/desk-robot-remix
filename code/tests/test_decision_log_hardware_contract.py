@@ -16,10 +16,19 @@ def decision(prefix: str) -> str:
 
 
 def test_selected_range_mux_is_not_the_accessory_mux():
+    import configparser
+
     row = decision("| Edge sensing ")
     driver = read("code/firmware/body/lib/TofBus/TofBus.h")
     assert "kMuxAddress = 0x70" in driver
     assert "kRangeCount = 5 + (DESK_ROBOT_EXTRA_RANGERS ? 3 : 0)" in driver
+    assert "#define DESK_ROBOT_EXTRA_RANGERS 0" in driver
+    ini = configparser.ConfigParser()
+    ini.read_string(read("code/firmware/body/platformio.ini"))
+    assert ini["platformio"]["default_envs"].strip() == "esp32_full"
+    for env_name in ("env:esp32_full", "env:esp32_dc_full"):
+        flags = ini[env_name]["build_flags"].split()
+        assert "-DDESK_ROBOT_EXTRA_RANGERS=1" in flags, env_name
     assert "8 generic VL53L0X GY-530" in row
     assert "`0x70` lanes 0–7" in row
     assert "separate `0x71` mux is for accessories" in row
@@ -57,15 +66,16 @@ def test_procurement_decision_preserves_budget_and_owned_exception():
     assert decision("| Procurement policy ") == (
         "| Procurement policy (current) | No new Adafruit hardware purchases. "
         "Reported owned hardware may be reused only after qualification; "
-        "driver references are not purchases. The $50 first-unit delivered cap "
-        "includes prior spending, shipping, tax, its dock and the shared station. |"
+        "driver references are not purchases. The $300 first-unit delivered cap "
+        "includes prior spending, shipping, tax, its dock and the shared station "
+        "(raised from $50 on 2026-11-30). |"
     )
     policy = run_path(str(ROOT / "code/scripts/procurement_policy.py"))
     blocked = policy["adafruit_new_hardware"]
     assert blocked({"brand": "Adafruit"}, 1) is True
     assert blocked({"brand": "Adafruit"}, 0) is False
     assert blocked({"brand": "Generic"}, 1) is False
-    assert "PROTOTYPE_CAP_CENTS = 5000" in read("code/scripts/landed_cost.py").splitlines()
+    assert "PROTOTYPE_CAP_CENTS = 30000" in read("code/scripts/landed_cost.py").splitlines()
 
 
 def test_voice_decision_preserves_priority_and_acoustic_gate():

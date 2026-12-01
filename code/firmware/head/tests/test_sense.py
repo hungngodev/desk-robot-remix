@@ -40,7 +40,7 @@ class SenseOverlayTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         names = ['main/Kconfig.projbuild', 'main/CMakeLists.txt', 'main/mcp_server.cc',
                  'main/application.cc', 'main/application.h',
-                 'main/display/oled_display.h',
+                 'main/display/oled_display.cc', 'main/display/oled_display.h',
                  'main/audio/audio_codec.cc', 'main/audio/audio_codec.h',
                  'main/audio/audio_service.cc', 'main/audio/audio_service.h',
                  'main/audio/codecs/no_audio_codec.cc',

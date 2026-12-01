@@ -81,7 +81,7 @@ def test_full_pilot_sample_landed_cost_accounts_for_sellers_and_prior_spend(pilo
     assert result["documented_prior_paid_minimum_cents"] == 1367
     assert "Previously paid: $13.67" in procurement.cost_quote_markdown(result)
     assert result["prototype_cumulative_cents"] == 5558
-    assert result["within_prototype_cap"] is False
+    assert result["within_prototype_cap"] is True
     assert result["full_first_robot_purchase_approved"] is False
     assert result["motor_or_lithium_charge_authorized"] is False
 

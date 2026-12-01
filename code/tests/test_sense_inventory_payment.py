@@ -92,3 +92,51 @@ def test_historical_sense_display_price_cannot_replace_paid_total():
     assert purchase["pasted_display_price_usd"] == 18.87
     assert purchase["pasted_display_price_usd"] != purchase["payment_total_usd"]
     assert purchase["delivered_receipt_total_verified"] is False
+
+
+def test_canonical_prior_paid_ledger_agrees_exactly_with_sense_receipt():
+    from decimal import Decimal
+
+    ledger = json.loads(
+        (ROOT / "docs/hardware/prior-paid-ledger.json").read_text(encoding="utf-8"),
+        parse_float=Decimal,
+    )
+    inventory = json.loads(
+        (ROOT / "docs/hardware/fleet-inventory.json").read_text(encoding="utf-8"),
+        parse_float=Decimal,
+    )
+    bom = json.loads(
+        (ROOT / "docs/hardware/bom.json").read_text(encoding="utf-8"),
+        parse_float=Decimal,
+    )
+    paid_row = next(
+        item for item in bom["items"]
+        if item.get("price_status") == "reported_purchase"
+    )
+    assert _reconcile_sense_purchase(
+        _record("docs/hardware/fleet-inventory.json"),
+        _record("docs/hardware/bom.json"),
+    )["unit_usd"] == 13.67
+    expected = Decimal("13.67")
+    ledger_rec = ledger["paid_reconciliation"]
+    bom_rec = bom["paid_reconciliation"]
+    assert ledger["currency"] == "USD"
+    assert ledger["cap_usd"] == Decimal("300.00")
+    assert ledger["reported_already_purchased_usd"] == expected
+    assert ledger_rec["payment_total_usd"] == expected
+    assert ledger_rec["payment_total_verified"] is True
+    assert ledger["all_project_prior_spend_reconciled"] is False
+    assert "archived bom.json never overrides this ledger" in ledger["purpose"]
+    assert inventory["s3_purchase"]["payment_total_usd"] == expected
+    assert paid_row["unit_usd"] == expected
+    assert bom["reported_already_purchased_usd"] == expected
+    assert bom_rec["payment_total_usd"] == expected
+    assert ledger_rec["reviewed_at"] == bom_rec["reviewed_at"]
+    assert ledger_rec["item_scope"] == bom_rec["item_scope"]
+    assert ledger_rec["carrier_delivery_notice_date"] == bom_rec["carrier_delivery_notice_date"]
+    assert ledger_rec["inspected_usable_hardware"] is False
+    assert bom_rec["inspected_usable_hardware"] is False
+    assert ledger_rec["all_project_prior_spend_reconciled"] is False
+    assert bom_rec["all_project_prior_spend_reconciled"] is False
+    assert ledger_rec["redacted_receipts_not_public"] is True
+    assert bom_rec["redacted_receipts_not_public"] is True

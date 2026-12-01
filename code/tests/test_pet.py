@@ -11555,3 +11555,122 @@ async def test_touch_burst_coalesces_memory_while_keeping_stop_and_hold_quiet_im
     finally:
         await pet.close()
         await coord.close()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "mood", "expected_cues", "expect_spoken"),
+    [
+        ("silence", "happy", ["mood:happy"], False),
+        ("silence", "none", ["person_detected"], False),
+        ("speak", "happy", ["mood:happy"], True),
+        ("vad_preempt", "happy", [], False),
+    ],
+)
+async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
+    fleet, tmp_path, outcome, mood, expected_cues, expect_spoken,
+):
+    """One camera person observation emits at most one cosmetic OLED cue."""
+    from desk_robot.attention import AttentionLedger
+    from desk_robot.multimodal import MultimodalOrchestrator
+
+    fleet.mode = "hardware"
+    fleet.voice_vision_tools_enabled = True
+    fleet.vision_model = "local-vision"
+    decided_entered = asyncio.Event()
+    release_decide = asyncio.Event()
+
+    class PersonHead:
+        def __init__(self):
+            self.face_events = []
+
+        async def snapshot(self):
+            raise AssertionError("Stream-backed proactive loop must not poll snapshots")
+
+        async def stream_frames(self):
+            for frame in (WHITE, WHITE, RED, RED, RED):
+                yield frame, time.monotonic()
+                await asyncio.sleep(0.28)
+
+        async def face_event(self, event: str):
+            self.face_events.append(event)
+
+    class PersonScene:
+        async def compare(self, before, after):
+            return SceneChange("person", "Someone walked up to the desk", 0.96)
+
+    class DecisionChat:
+        def __init__(self):
+            self.calls = 0
+
+        async def proactive_decision(self, history):
+            self.calls += 1
+            decided_entered.set()
+            if outcome == "vad_preempt":
+                await release_decide.wait()
+            action = "speak" if outcome == "speak" else "silence"
+            text = "Hi there, good timing." if action == "speak" else ""
+            return {"action": action, "text": text, "mood": mood, "tool": "none"}
+
+    head = PersonHead()
+    scene = PersonScene()
+    speaker = PassiveBudgetSimulatedSpeaker()
+    ids = [robot.id for robot in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    attention = AttentionLedger(ids)
+    attention.begin_topic("robot-01", "desk project planning", time.monotonic() - 1.0)
+    chat = DecisionChat()
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    conversation.attention = attention
+    pet = PetController(
+        fleet, {"robot-01": head}, conversation, memory, scene,
+        interval=0.03, speech_cooldown=0.0, interaction_cooldown=0.0,
+    )
+    pet.attention = attention
+    pet.voice_monitor_ready = True
+    visual = MultimodalOrchestrator(
+        fleet, {"robot-01": head}, scene, pet._vision_lock,
+    )
+    pet.multimodal = visual
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 21
+    visual.start_streams()
+    observer = asyncio.create_task(pet._observe("robot-01", 21))
+    try:
+        await asyncio.wait_for(decided_entered.wait(), timeout=5)
+        if outcome == "vad_preempt":
+            visual.voice_started("robot-01")
+            release_decide.set()
+        if expect_spoken:
+            await wait_for(lambda: state.spoken == 1, timeout=5)
+        else:
+            expected_suppression = (
+                "model_context_superseded"
+                if outcome == "vad_preempt"
+                else "model_chose_silence"
+            )
+            await wait_for(
+                lambda: state.last_initiative_suppression == expected_suppression,
+                timeout=5,
+            )
+        if state.face_cue_task is not None:
+            await asyncio.wait_for(state.face_cue_task, timeout=2)
+        if pet._speech_task is not None:
+            await asyncio.wait_for(pet._speech_task, timeout=2)
+        assert chat.calls == 1
+        assert head.face_events == expected_cues
+        assert len(head.face_events) <= 1
+        if not expect_spoken:
+            assert state.spoken == 0
+            assert speaker.spoken == []
+            assert speaker.session_modes == []
+        else:
+            assert len(speaker.spoken) == 1
+            assert speaker.spoken[0][0] == "robot-01"
+        assert attention._state("robot-01").topic == "desk project planning"
+    finally:
+        release_decide.set()
+        state.enabled = False
+        observer.cancel()
+        await asyncio.gather(observer, return_exceptions=True)
+        await visual.close()
+        await pet.close()

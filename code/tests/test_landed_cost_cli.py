@@ -131,13 +131,13 @@ def test_markdown_missing_quotes_never_claims_zero_material_totals():
 
 def test_markdown_budget_overrun_is_explicit_hold(tmp_path):
     quote = sample_quote()
-    quote["costs"]["paid_orders"][0]["total_paid_usd"] = "49.00"
+    quote["costs"]["paid_orders"][0]["total_paid_usd"] = "299.00"
     path = tmp_path / "over_budget_quote.json"
     path.write_text(json.dumps(quote), encoding="utf-8")
     result = run_cost("--evidence", str(path), "--format", "landed-cost-markdown")
     assert result.returncode == 0, result.stderr
-    assert "Cumulative prototype spending: $55.55" in result.stdout
-    assert "HOLD: cumulative prototype spending exceeds the $50.00 cap" in result.stdout
+    assert "Cumulative prototype spending: $305.55" in result.stdout
+    assert "HOLD: cumulative prototype spending exceeds the $300.00 cap" in result.stdout
 
 
 def test_landed_cost_markdown_reports_delivered_category_allocation(tmp_path):
