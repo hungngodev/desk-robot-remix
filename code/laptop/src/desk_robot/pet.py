@@ -692,8 +692,9 @@ class PetController:
             task, robot_id=None, kind="cooldown_persist", record_errors=False,
         )
 
+    @staticmethod
     def _observation_age_s(
-        self, offered_at: float, offered_continuous_at: float | None = None,
+        offered_at: float, offered_continuous_at: float | None = None,
         *, now_monotonic: float | None = None, now_continuous: float | None = None,
     ) -> float | None:
         mono_now = time.monotonic() if now_monotonic is None else now_monotonic
@@ -2447,7 +2448,7 @@ class PetController:
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     state.last_error = f"Dock retry reservation: {type(exc).__name__}"
                 else:
-                    fuel_elapsed_s = self._observation_age_s(
+                    fuel_elapsed_s = PetController._observation_age_s(
                         received_at, received_continuous_at,
                     )
                     dispatch = (
@@ -2552,8 +2553,8 @@ class PetController:
         state = self.states[robot_id]
         if not state.enabled or state.generation != generation or self._closed:
             return
-        turn_gen = self._fleet_human_turn_generation()
-        admission_s = self._observation_age_s(received_at, received_continuous_at)
+        turn_gen = PetController._fleet_human_turn_generation(self)
+        admission_s = PetController._observation_age_s(received_at, received_continuous_at)
         if admission_s is None:
             state.handling_gate._revoke_pose_keep_acquisition()
             return
@@ -2563,7 +2564,7 @@ class PetController:
             and state.last_imu_at is not None
             and state.last_imu_continuous_at is not None
         ):
-            gap_s = self._observation_age_s(
+            gap_s = PetController._observation_age_s(
                 state.last_imu_at,
                 state.last_imu_continuous_at,
                 now_monotonic=received_at,
@@ -3018,7 +3019,7 @@ class PetController:
         def _body_request_elapsed_ms() -> float:
             if self.settings.mode != "hardware":
                 return 0.0
-            elapsed_s = self._observation_age_s(
+            elapsed_s = PetController._observation_age_s(
                 request_started_at, request_started_cont,
             )
             return elapsed_s * 1000.0 if elapsed_s is not None else 999_999.0
@@ -3332,7 +3333,7 @@ class PetController:
                             and received <= voice_started_at()):
                         state.stale_camera_events += 1
                         continue
-                    age_s = self._observation_age_s(received, camera_cont)
+                    age_s = PetController._observation_age_s(received, camera_cont)
                     if age_s is None or age_s > self.max_observation_age:
                         state.stale_camera_events += 1
                         continue
@@ -3346,7 +3347,7 @@ class PetController:
                     # occurs synchronously on the event-loop owner.
                     preemption_epoch = self._vision_preemption_epoch
                     gray = await asyncio.to_thread(state.gate._reduced, jpeg)
-                    age_after_decode = self._observation_age_s(received, camera_cont)
+                    age_after_decode = PetController._observation_age_s(received, camera_cont)
                     if (not state.enabled or state.generation != generation
                             or self._closed or not current_camera_grant()
                             or (self.settings.mode == "hardware"
@@ -3451,7 +3452,7 @@ class PetController:
                         finally:
                             if self._vision_inflight is inference:
                                 self._vision_inflight = None
-                    age_after_vlm = self._observation_age_s(received, camera_cont)
+                    age_after_vlm = PetController._observation_age_s(received, camera_cont)
                     if (age_after_vlm is None
                             or age_after_vlm > self.max_observation_age
                             or not current_camera_grant()
@@ -3495,7 +3496,7 @@ class PetController:
                         # Wait until _consider_speech decides whether a proactive
                         # model task owns this observation so one camera person
                         # event emits at most ONE cosmetic OLED cue.
-                        age_before_speak = self._observation_age_s(received, camera_cont)
+                        age_before_speak = PetController._observation_age_s(received, camera_cont)
                         if (not state.enabled or state.generation != generation
                                 or self._closed or not current_camera_grant()
                                 or self._vision_preemption_epoch != preemption_epoch
@@ -4097,7 +4098,7 @@ class PetController:
                    and state.deferred_speech_candidate is not None):
                 offered_at = state.deferred_speech_candidate[3]
                 offered_cont = state.deferred_speech_continuous_at
-                elapsed_s = self._observation_age_s(offered_at, offered_cont)
+                elapsed_s = PetController._observation_age_s(offered_at, offered_cont)
                 if elapsed_s is None:
                     break
                 remaining = self.max_observation_age - elapsed_s
@@ -4646,7 +4647,9 @@ class PetController:
                 or not self.voice_monitor_ready
                 or self._human_active_in_fleet(time.monotonic())
                 or newer_human_turn()
-                or (age_s := self._observation_age_s(offered_at, offered_continuous_at)) is None
+                or (age_s := PetController._observation_age_s(
+                    offered_at, offered_continuous_at,
+                )) is None
                 or age_s > self.max_observation_age):
             state.suppressed += 1
             state.last_initiative_suppression = "social_peer_or_event_unavailable"
@@ -4711,7 +4714,7 @@ class PetController:
                 and not newer_human_turn()
                 # Both the first robot and any later peer reply must still
                 # describe a live event after queued model/TTS work.
-                and (seg_age_s := self._observation_age_s(
+                and (seg_age_s := PetController._observation_age_s(
                     offered_at, offered_continuous_at,
                 )) is not None
                 and seg_age_s <= self.max_observation_age
@@ -4870,7 +4873,7 @@ class PetController:
         offered_continuous_at: float | None = None,
     ) -> _T | None:
         """Bound a single local model inference to the remaining observation lifetime."""
-        elapsed_s = self._observation_age_s(offered_at, offered_continuous_at)
+        elapsed_s = PetController._observation_age_s(offered_at, offered_continuous_at)
         if elapsed_s is None:
             return None
         remaining = self.max_observation_age - elapsed_s
@@ -5298,7 +5301,7 @@ class PetController:
         )
         snap_cont = getattr(state, "_proactive_receipt_continuous_at", None)
         snap_age_s = (
-            self._observation_age_s(snap_at, snap_cont)
+            PetController._observation_age_s(snap_at, snap_cont)
             if snap_receipt is not None else None
         )
         fresh_receipt = (
@@ -5342,7 +5345,7 @@ class PetController:
             state.suppressed += 1
             state.last_initiative_suppression = "repetitive_spontaneous_reply"
             return None
-        age_s = self._observation_age_s(offered_at, offered_continuous_at)
+        age_s = PetController._observation_age_s(offered_at, offered_continuous_at)
         if age_s is None or age_s > self.max_observation_age:
             state.suppressed += 1
             state.last_initiative_suppression = "event_expired_during_reasoning"
@@ -5470,7 +5473,7 @@ class PetController:
         def speech_context_permitted() -> bool:
             now = time.monotonic()
             cont_now = continuous_monotonic()
-            age_s = self._observation_age_s(
+            age_s = PetController._observation_age_s(
                 offered_at, offered_continuous_at,
                 now_monotonic=now, now_continuous=cont_now,
             )
@@ -5559,13 +5562,13 @@ class PetController:
     ) -> Callable[[], bool]:
         """Return a closure checking whether a newer human turn started after offered_at."""
         captured_gen = (
-            self._fleet_human_turn_generation()
+            PetController._fleet_human_turn_generation(self)
             if baseline_turn_gen is None else baseline_turn_gen
         )
 
         def newer_human_turn() -> bool:
             if captured_gen is not None:
-                current_gen = self._fleet_human_turn_generation()
+                current_gen = PetController._fleet_human_turn_generation(self)
                 if current_gen is None or current_gen > captured_gen:
                     return True
             latest = getattr(self.multimodal, "latest_fleet_human_turn_at", None)

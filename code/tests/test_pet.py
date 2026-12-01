@@ -5952,7 +5952,7 @@ def test_camera_observer_passes_original_receipt_into_speech_scheduler():
     ).read_text()
     assert "camera_derived=True,\n                                received_at=received," in src
     assert "offered_at = received_at if received_at is not None else now" in src
-    assert "self._observation_age_s(offered_at, offered_continuous_at)" in src
+    assert "PetController._observation_age_s(offered_at, offered_continuous_at)" in src
     assert "age_s > self.max_observation_age" in src
 
 
