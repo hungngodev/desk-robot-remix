@@ -341,6 +341,13 @@ def test_barge_in_tracks_actuator_noise_subgate_and_false_vad_starts(tmp_path):
     rows_with_act[-2]["actuator_load_during_tts_observed"] = True
     rows_with_act[-2]["false_vad_starts"] = 0
     rows_with_act.append({
+        **{
+            k: rows[0][k]
+            for k in (
+                "robot_id", "firmware_commit",
+                "audio_config_id", "mic_speaker_placement_id",
+            )
+        },
         "kind": "actuator_only", "duration_seconds": 60,
         "actuator_load_observed": True, "false_vad_starts": 0,
     })

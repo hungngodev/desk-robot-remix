@@ -1,7 +1,17 @@
 """Handling may interrupt speech without granting motion or reviving commands."""
 
+import asyncio
+import sqlite3
+import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+
 import pytest
 from desk_robot.attention import AttentionLedger
+from desk_robot.conversation import Conversation
+from desk_robot.memory import MemoryStore
+from desk_robot.pet import PetController
+from desk_robot.simulator import SimulatedChat, SimulatedScene
 
 
 @pytest.mark.parametrize("edge,detail", [
@@ -123,3 +133,184 @@ def test_retracted_or_stale_pending_candidate_cannot_promote_on_later_sensor(mon
     assert ledger.sensor("pet", "handling_tilt", 30.0)
     assert ledger._state("pet").interrupted_asr is None
     assert "older phrase" not in str(ledger.timeline("pet", 31, live_consent_generation=7))
+
+
+@pytest.mark.parametrize("failed_kind", ["safety_fault", "handling_tilt", "touch_double"])
+async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
+    fleet, tmp_path, monkeypatch, failed_kind,
+):
+    """Exercise actual body dispatch, handling, speaker abort and attention together."""
+    fleet = fleet.model_copy(update={"mode": "hardware", "pet_quiet_hours": None})
+    robot = fleet.robot("robot-01")
+    robot.handling_interactions_qualified = True
+    robot.handling_thresholds_calibrated = True
+
+    class BlockingSpeaker:
+        supports_permission_checks = True
+        supports_passive_speech_budget = True
+        supports_head_drain_receipt = True
+
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.interrupts = 0
+            self.sessions = 0
+
+        @asynccontextmanager
+        async def session(self, robots, *, passive=False):
+            self.sessions += 1
+            try:
+                yield
+            finally:
+                self.sessions -= 1
+
+        async def say(self, robot, text, *, permission_check=None):
+            assert permission_check is not None and permission_check()
+            self.started.set()
+            await asyncio.Event().wait()
+
+        async def interrupt(self, robot):
+            self.interrupts += 1
+            return {
+                "device_id": robot.device_id,
+                "interrupted": True,
+                "head_flush_requested": True,
+                "head_flush_acknowledged": True,
+                "head_queue_drained": True,
+                "queued_pcm_samples": 0,
+                "flush_generation": 1,
+            }
+
+    # Only the pet receipt clock is controlled; asyncio's timeout clock remains real.
+    tick = time.monotonic() - 2.0
+    monkeypatch.setattr(
+        "desk_robot.pet.time", SimpleNamespace(monotonic=lambda: tick, time=time.time),
+    )
+    frame = {}
+
+    async def read_status():
+        return frame
+
+    memory = MemoryStore(tmp_path / "memory", [item.id for item in fleet.robots])
+    original_remember = memory.remember
+    writes = []
+
+    def remember(*args, **kwargs):
+        kind = kwargs["kind"]
+        writes.append(kind)
+        if kind == failed_kind:
+            raise sqlite3.OperationalError("injected body memory failure")
+        return original_remember(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "remember", remember)
+    speaker = BlockingSpeaker()
+    conversation = Conversation(fleet, SimulatedChat(), speaker, memory=memory)
+    stops = []
+
+    async def on_fault(robot_id):
+        stops.append(robot_id)
+
+    pet = PetController(
+        fleet, {robot.id: SimpleNamespace(status=read_status)},
+        conversation, memory, SimulatedScene(), on_local_fault=on_fault,
+    )
+    attention = AttentionLedger([item.id for item in fleet.robots])
+    pet.attention = attention
+    state = pet.states[robot.id]
+    state.enabled, state.generation = True, 1
+    offered = []
+    original_consider = pet._consider_speech
+
+    def consider(robot_id, change, generation, **kwargs):
+        offered.append(change.kind)
+        return original_consider(robot_id, change, generation, **kwargs)
+
+    monkeypatch.setattr(pet, "_consider_speech", consider)
+
+    async def body(sample, *, tilted=False, burst=False):
+        nonlocal frame, tick
+        tick += 0.05
+        frame = {
+            "robot_id": robot.id,
+            "motor": {"m0": 0, "m1": 0},
+            "drive_ms": 0,
+            "imu": {
+                "family": 4, "gyro_id": 0x68, "valid": True,
+                "acc": [12551, 0, 10531] if tilted else [0, 0, 16384],
+                "gyro": [0, 0, 0], "age_ms": 0, "boot_id": 1, "sample_ms": sample,
+            },
+            "safety": {
+                "required": True, "ready": not (tilted and burst),
+                "fault": "floor_out_of_range" if tilted and burst else "none",
+            },
+            "touch": {
+                "count": 3 if burst else 0,
+                "hold_count": int(burst), "double_count": int(burst),
+                "tap_count": int(burst),
+            },
+        }
+        await pet._touch_from_body(robot.id, 1)
+
+    previous = "omni_" + "a" * 12 + "_" + "b" * 20
+    current = "omni_" + "a" * 12 + "_" + "c" * 20
+    attention.human_started(robot.id, tick - 0.3)
+    assert attention.heard(robot.id, previous, "red mug", tick - 0.2, consent_generation=7)
+    attention.human_ended(robot.id, tick - 0.1)
+    speech = None
+    try:
+        for sample in range(1, 9):
+            await body(sample)
+        assert state.handling_gate.reference == (0, 0, 1)
+
+        # Admit real Conversation speech and let the touch hold cancel its owner.
+        speech = asyncio.create_task(conversation.say_proactive(robot, "A long remark"))
+        pet._speech_task = speech
+        pet._speech_participants = frozenset({robot.id})
+        await asyncio.wait_for(speaker.started.wait(), timeout=2.0)
+
+        await body(9, tilted=True)
+        await body(10, tilted=True, burst=True)
+        assert state.handling_gate.tilt_active
+        assert state.quiet
+        assert state.touch_burst_counts == {"touch_hold": 1, "touch_double": 1, "touch_tap": 1}
+        assert stops == [robot.id, robot.id]
+        assert speech.cancelled()
+        assert speaker.interrupts == 1 and speaker.sessions == 0
+        assert not conversation.session_lock.locked()
+        assert not conversation.speaker_lock.locked()
+        assert not conversation.speaker_stop_unconfirmed
+        assert not conversation._has_unsettled_speaker_abort()
+        assert state.last_error == f"Body observation {failed_kind}: OperationalError"
+        assert failed_kind not in offered
+        assert writes.count(failed_kind) == 1
+
+        # A duplicate packet cannot replay the gesture or failed memory write.
+        original_writes = list(writes)
+        await pet._touch_from_body(robot.id, 1)
+        assert writes == original_writes
+
+        # Upright putdown clears the relative tilt latch, not operator quiet.
+        await body(11, burst=True)
+        assert not state.handling_gate.tilt_active
+        assert state.quiet
+        tick += 0.05
+        attention.human_started(robot.id, tick)
+        await pet.interrupt(robot.id)
+        assert attention.heard(
+            robot.id, current, "blue cup?", tick + 0.01, consent_generation=7,
+        )
+        cue = attention.timeline(robot.id, tick + 0.02, live_consent_generation=7)[0]
+        assert "blue cup?" in cue["content"]
+        assert "Earlier ASR (uncertain context): red mug" in cue["content"]
+        assert cue["motor_authorized"] is False
+        assert cue["physical_action_verified"] is False
+        assert state.deferred_speech_candidate is None
+        saved = {row.kind for row in memory.recent(robot.id, limit=20)}
+        assert saved == {
+            "safety_fault", "handling_tilt", "touch_hold", "touch_double", "touch_tap",
+        } - {failed_kind}
+    finally:
+        if speech is not None and not speech.done():
+            speech.cancel()
+            await asyncio.gather(speech, return_exceptions=True)
+        state.enabled = False
+        await pet.close()
