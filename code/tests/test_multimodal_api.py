@@ -902,8 +902,9 @@ def test_real_wroom_power_tool_reports_raw_gauge_only_without_charging_claim(
             self.raw = {
                 "robot_id": robot,
                 "power": {
-                    "fuel_valid": True, "fuel_seq": 7, "cell_mv": 3875,
-                    "soc_centi": 6275, "current_calibrated": False,
+                    "fuel_valid": True, "fuel_seq": 7, "fuel_age_ms": 25,
+                    "cell_mv": 3875, "soc_centi": 6275,
+                    "current_calibrated": False,
                 },
             }
 

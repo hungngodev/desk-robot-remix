@@ -28,7 +28,7 @@ def test_one_complete_robot_guide_is_discoverable_and_links_real_files():
 def test_builder_guide_does_not_claim_unqualified_power_or_print_release():
     text = GUIDE.read_text()
     assert "HOLD" in text
-    assert "USD 50 delivered cap" in text
+    assert "USD 300 delivered cap" in text
     assert "including previously paid items" in text
     assert "first-robot-markdown" in text
     assert "five-pet fleet projection" in text

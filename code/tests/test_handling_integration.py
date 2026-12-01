@@ -337,3 +337,196 @@ async def test_drx062_fault_handling_discrimination_in_active_dialogue_without_m
         state.enabled = False
         await pet.close()
 
+
+async def test_object_labeled_jaw_grasp_and_release_integration_cycles(monkeypatch):
+    """DRX-1302: key/candy object trials bind jaw ADC samples and grasp/release steps."""
+    import asyncio
+    import hashlib
+    import runpy
+
+    from desk_robot.controller import OperationError
+    from desk_robot.grasp_feedback import (
+        GraspLimitation,
+        await_commanded_jaw_target,
+        await_commanded_lift_target,
+        guarded_grasp,
+        verify_grasp_hold,
+    )
+
+    root = Path(__file__).resolve().parents[1]
+    cal_tool = runpy.run_path(str(root / "scripts/calibrate_jaw_fsr.py"))
+    trial_tool = runpy.run_path(str(root / "scripts/check_trials.py"))
+
+    real_sleep = asyncio.sleep
+
+    async def instant(_seconds):
+        await real_sleep(0)
+
+    monkeypatch.setattr("desk_robot.grasp_feedback.asyncio.sleep", instant)
+    proposed = cal_tool["propose_force_limits"]({
+        "free": [(120 + (i % 3), i + 1) for i in range(8)],
+        "contact": [(720 + (i % 3), i + 9) for i in range(8)],
+        "upper": [(2000 + (i % 3), i + 17) for i in range(8)],
+    })
+    assert proposed["manual_review_required"] is True
+    assert proposed["physical_force_safety_qualified"] is False
+
+    class JawCal:
+        grip_open = 60
+        grip_closed = 76
+        grip_force_delta_raw = proposed["grip_force_delta_raw"]
+        grip_force_limit_raw = proposed["grip_force_limit_raw"]
+        grip_force_sign = proposed["grip_force_sign"]
+        grip_step_deg = 4
+        lift_down = 60
+        lift_up = 90
+
+    cal = JawCal()
+
+    class ObjectTrialHead:
+        def __init__(self, samples, *, release_settles=True, release_clear_adc=122):
+            self.samples = iter(samples)
+            self.seq = 0
+            self.grip = cal.grip_open
+            self.grip_target = cal.grip_open
+            self.lift = cal.lift_down
+            self.lift_target = cal.lift_down
+            self.release_settles = release_settles
+            self.release_clear_adc = release_clear_adc
+            self.commands = []
+
+        async def aux_status(self):
+            item = next(self.samples)
+            if isinstance(item, dict):
+                return item
+            if isinstance(item, tuple):
+                adc, self.seq, boot_id, age_ms = item
+            else:
+                self.seq += 1
+                adc, boot_id, age_ms = item, 5103, 5
+            return {
+                "robot_id": "robot-01",
+                "force": {
+                    "valid": True, "jaw_valid": True, "calibrated": False,
+                    "jaw_seq": self.seq, "adc": [0, adc],
+                    "jaw_age_ms": age_ms, "boot_id": boot_id,
+                },
+            }
+
+        async def command(self, cmd: str):
+            self.commands.append(cmd)
+            verb, val = cmd.split()[0], int(cmd.split()[1])
+            if verb == "grip":
+                self.grip_target = val
+                if val != cal.grip_open or self.release_settles:
+                    self.grip = val
+            elif verb == "lift":
+                self.lift_target = val
+                self.lift = val
+            return {"ok": True, "robot_id": "robot-01", "reply": f"OK {verb} angle={val}"}
+
+        async def health(self):
+            return {
+                "robot_id": "robot-01", "armed": True, "imu": {"boot_id": 5103},
+                "servo": {
+                    "attached": True, "position_source": "commanded",
+                    "grip": self.grip, "grip_target": self.grip_target,
+                    "lift": self.lift, "lift_target": self.lift_target,
+                    "settled": self.grip == self.grip_target and self.lift == self.lift_target,
+                },
+            }
+
+    for target_label, contact_adc in (("key", 730), ("wrapped_candy", 690)):
+        # Sequence: baseline x2, angle-1 break, angle-2 contact x2, lift hold, post-release clear
+        head = ObjectTrialHead([
+            122,
+            124,
+            130,
+            contact_adc,
+            contact_adc + 5,
+            contact_adc + 8,
+            122,
+        ])
+        tactile = await guarded_grasp(head, cal, robot_id="robot-01", health=head.health)
+        assert tactile["grasped"] is True
+        assert tactile["physical_acceptance_pass"] is False
+
+        await head.command(f"lift {cal.lift_up}")
+        await await_commanded_lift_target(head.health, cal.lift_up)
+        await verify_grasp_hold(head, cal, tactile, robot_id="robot-01")
+        assert tactile["grasped"] is True
+
+        await head.command(f"grip {cal.grip_open}")
+        await await_commanded_jaw_target(head.health, cal.grip_open)
+        post_release = await head.aux_status()
+        assert next(head.samples, None) is None
+        trial_record = {
+            "target_label": target_label,
+            "tactile": tactile,
+            "commands": list(head.commands),
+            "post_release_clear": (
+                post_release["force"]["adc"][1] - tactile["baseline_raw"]
+            ) < cal.grip_force_delta_raw,
+            "physical_qualification_verified": False,
+        }
+        assert trial_record["post_release_clear"] is True
+        assert trial_record["physical_qualification_verified"] is False
+        assert f"grip {cal.grip_open}" in trial_record["commands"]
+
+    # 1. Miss: no tactile contact across full closing sweep; safe relief opens jaw.
+    miss_head = ObjectTrialHead([120, 125, 125, 130, 130, 132, 132, 135, 135, 138, 138])
+    with pytest.raises(GraspLimitation, match="no confirmed tactile contact"):
+        await guarded_grasp(miss_head, cal, robot_id="robot-01", health=miss_head.health)
+    assert miss_head.commands[-1] == f"grip {cal.grip_open}"
+
+    # 2. Slip during hold check: tactile contact drops below calibrated threshold.
+    slip_head = ObjectTrialHead([122, 124, 720, 725, 125])
+    slip_tactile = await guarded_grasp(slip_head, cal, robot_id="robot-01", health=slip_head.health)
+    with pytest.raises(OperationError, match="object_lost"):
+        await verify_grasp_hold(slip_head, cal, slip_tactile, robot_id="robot-01")
+    assert slip_tactile["grasped"] is False
+
+    # 3. Incomplete release: jaw target never settles at grip_open.
+    stuck_head = ObjectTrialHead([122, 124, 720, 725], release_settles=False)
+    await guarded_grasp(stuck_head, cal, robot_id="robot-01", health=stuck_head.health)
+    await stuck_head.command(f"lift {cal.lift_down}")
+    await stuck_head.command(f"grip {cal.grip_open}")
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await await_commanded_jaw_target(stuck_head.health, cal.grip_open)
+
+    # 4. Interrupted capture: stale/expired jaw sample (>=500 ms) fails closed.
+    stale_head = ObjectTrialHead([(122, 1, 5103, 500)])
+    with pytest.raises(OperationError, match="Fresh force feedback required") as exc_info:
+        await guarded_grasp(stale_head, cal, robot_id="robot-01", health=stale_head.health)
+    assert isinstance(exc_info.value.__cause__, ValueError)
+    assert "stale ADS1115 gripper sample" in str(exc_info.value.__cause__)
+
+    # 5. Tampered-pass defense: valid 10/10 CSV rows with mismatched manifest digest or
+    # placeholder reviewer cannot claim A5/DRR-044 readiness (nor can IMU handling_tilt alone).
+    base_rows = []
+    for category, desc in (("key", "brass house key"), ("candy", "wrapped hard candy")):
+        for trial_idx in range(1, 11):
+            row = {
+                "robot_id": "robot-01", "category": category, "trial": str(trial_idx),
+                "object_description": desc, "date": "2026-11-28",
+                "firmware": "body-abc123", "calibration": "jaw-cal-1", "assembly_id": "unit-1",
+                "placed_under_control": "true", "assisted": "false",
+                "mass_g": "12.5", "lift_mm": "15.0", "hold_seconds": "4.0",
+            }
+            if category == "key":
+                row["flat_start"] = "true"
+            base_rows.append(row)
+    tampered_manifest = {
+        "run_id": "run-1", "commit_sha": "a" * 40, "robot_id": "robot-01",
+        "assembly_id": "unit-1", "firmware": "body-abc123", "calibration": "jaw-cal-1",
+        "calibration_sha": "b" * 40, "objective_evidence_path": "evidence/a5",
+        "reviewer": "Alice", "acceptance_state": "bench_passed",
+        "trials_csv_sha256": hashlib.sha256(b"tampered").hexdigest(),
+    }
+    with pytest.raises(ValueError, match="trials_csv_sha256 disagrees"):
+        trial_tool["summarize"](
+            base_rows, "robot-01", run_manifest=tampered_manifest,
+            csv_sha256=hashlib.sha256(b"actual-csv").hexdigest(),
+        )
+

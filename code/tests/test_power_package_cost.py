@@ -189,21 +189,21 @@ def test_first_robot_power_delivered_cost_includes_paid_sense_at_cap(
 ):
     if mode == "complete_kit":
         lines = [quote(release.POWER_PARENT_ROLE, "COMPLETE-PACK", kit=kit_contents())]
-        lines[0]["package_price_usd"] = "35.34" if over_cap else "35.33"
+        lines[0]["package_price_usd"] = "285.34" if over_cap else "285.33"
     else:
         lines = [
             quote(release.POWER_PARENT_ROLE + ":" + part, part)
             for part in release.POWER_CHILDREN
         ]
         # Three other carriers cost $2 each, plus $1 freight.
-        lines[0]["package_price_usd"] = "29.34" if over_cap else "29.33"
+        lines[0]["package_price_usd"] = "279.34" if over_cap else "279.33"
 
     cost = report_quote(monkeypatch, mode, lines, shipping="1.00")
 
     assert cost["errors"] == []
     assert cost["calculation_complete_not_physical_approval"]
     assert cost["prior_paid_orders_cents"] == 1367
-    assert cost["payable_now_cents"] == (3634 if over_cap else 3633)
-    assert cost["prototype_cumulative_cents"] == (5001 if over_cap else 5000)
+    assert cost["payable_now_cents"] == (28634 if over_cap else 28633)
+    assert cost["prototype_cumulative_cents"] == (30001 if over_cap else 30000)
     assert cost["remaining_under_cap_cents"] == (-1 if over_cap else 0)
     assert cost["within_prototype_cap"] is (not over_cap)

@@ -117,10 +117,10 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     assert len({line["cost_role_key"] for line in lines}) == len(lines)
     assert sum(line["line_price_cents"] for line in lines) == 22621
     assert result["listed_priced_partial_subtotal_usd"] == "226.21"
-    assert result["quoted_subset_excess_over_cap_usd"] == "176.21"
+    assert result["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert result["exact_overage_for_user_approval_usd"] is None
-    assert result["prototype_cap_usd"] == "50.00"
-    assert result["budget_change_approved"] is False
+    assert result["prototype_cap_usd"] == "300.00"
+    assert result["budget_change_approved"] is True
     assert sum(line["sku"] == "ES-12129-v1" for line in lines) == 1
     assert sum(line["sku"] == "4082" for line in lines) == 1
     assert sum(line["sku"] == "BOB-16784" for line in lines) == 1

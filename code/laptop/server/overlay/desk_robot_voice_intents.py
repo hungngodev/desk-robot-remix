@@ -673,6 +673,7 @@ def _ground_aux_status(result: dict) -> dict | None:
         }
     if (power.get("fuel_valid") is True
             and _measured(power.get("fuel_seq"), 1, 0xffffffff)
+            and _measured(power.get("fuel_age_ms"), 0, 499)
             and _measured(power.get("soc_centi"), 0, 10000)
             and _measured(power.get("cell_mv"), 2500, 4500)):
         observed["fuel_gauge"] = {
@@ -713,7 +714,8 @@ def _ground_power_status(result: dict) -> dict | None:
     # The authenticated Mac endpoint forwards only successful MAX17048
     # I2C acquisitions. A model-facing transport may not drop this token
     # and still assert that an estimate is current.
-    if not _measured(result.get("raw_fuel_acquisition_seq"), 1, 0xffffffff):
+    if (not _measured(result.get("raw_fuel_acquisition_seq"), 1, 0xffffffff)
+            or not _measured(result.get("raw_fuel_age_ms"), 0, 499)):
         return None
     if (type(soc) is not int or type(mv) is not int
             or not 0 <= soc <= 10000 or not 2500 <= mv <= 4500):

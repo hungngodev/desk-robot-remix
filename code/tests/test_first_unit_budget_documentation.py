@@ -14,7 +14,7 @@ def _validate_budget_guidance(ledger: dict, guide: str) -> None:
     paid = ledger["reported_already_purchased_usd"]
     receipt = ledger["paid_reconciliation"]
     assert ledger["currency"] == "USD"
-    assert cap == Decimal("50.00")
+    assert cap == Decimal("300.00")
     assert paid == receipt["payment_total_usd"]
     assert receipt["payment_total_verified"] is True
     assert ledger["all_project_prior_spend_reconciled"] is False
@@ -50,9 +50,9 @@ def test_first_unit_budget_guidance_matches_ledger(guidance):
 @pytest.mark.parametrize(
     "old,new",
     [
-        ("USD 50.00 cap", "USD 55.00 cap"),
+        ("USD 300.00 cap", "USD 305.00 cap"),
         ("known USD 13.67 payment", "known USD 13.66 payment"),
-        ("at most USD 36.33", "at most USD 36.34"),
+        ("at most USD 286.33", "at most USD 286.34"),
         ("not a verified remaining allowance", "a verified remaining allowance"),
         ("`shipping_usd`", "estimated shipping"),
         ("`tax_usd`", "estimated tax"),

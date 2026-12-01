@@ -15,7 +15,7 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 
 MAX_ACCOUNTING_USD = Decimal("1000000000000")
-PROTOTYPE_CAP_CENTS = 5000
+PROTOTYPE_CAP_CENTS = 30000
 
 
 def cents(value: object, label: str) -> int:
@@ -541,7 +541,7 @@ def _accounting_result(
     cumulative = (payable + already_paid
                   if payable is not None and already_paid is not None
                   else None)
-    # The $50 delivered cap is for the FIRST robot, not for five complete
+    # The $300 delivered cap is for the FIRST robot, not for five complete
     # units. Keep evaluation samples under the same prototype discipline.
     cap_applies = expected_scope != "fleet"
     return {

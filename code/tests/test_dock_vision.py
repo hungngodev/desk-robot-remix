@@ -1186,3 +1186,96 @@ def test_coercible_nonreal_dock_corners_never_reach_pnp(monkeypatch, dtype):
     decision = assess_dock(pose, now=5.1, target_distance_mm=120)
     assert decision.phase == "hold"
     assert not decision.motor_authorized and not decision.charging_authorized
+
+
+@pytest.mark.parametrize(
+    ("view_name", "tx", "ty", "tz", "yaw_deg", "max_xyz_err_mm"),
+    [
+        ("near", 0.0, 0.0, 160.0, 0.0, 6.0),
+        ("far", 15.0, -5.0, 650.0, 0.0, 35.0),
+        ("oblique_pos25", -10.0, 5.0, 320.0, 25.0, 18.0),
+        ("oblique_neg25", 10.0, -5.0, 320.0, -25.0, 18.0),
+        ("edge_frame", -195.0, -115.0, 320.0, 5.0, 15.0),
+    ],
+)
+def test_detect_apriltag_noisy_corners_across_range_oblique_and_edge_views(
+    monkeypatch, view_name, tx, ty, tz, yaw_deg, max_xyz_err_mm,
+):
+    """Real projectPoints + solvePnP behavior under corner noise; covariance remains open."""
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    cal = DockCameraCalibration(
+        fx=410.0, fy=410.0, cx=320.0, cy=240.0, tag_side_mm=60.0, marker_id=12,
+        distortion_coeffs=(0.0, 0.0, 0.0, 0.0, 0.0),
+        image_width_px=640, image_height_px=480,
+    )
+    matrix, dist = cal.opencv_parameters()
+    intrinsics = np.array(matrix, dtype=np.float64)
+    distortion = np.asarray(dist, dtype=np.float64).reshape(-1, 1)
+    side = cal.tag_side_mm / 2.0
+    object_points = np.array([
+        [-side, side, 0.0], [side, side, 0.0],
+        [side, -side, 0.0], [-side, -side, 0.0],
+    ], dtype=np.float64)
+
+    # Rotate printed tag toward camera (pi around X), then oblique yaw around Y.
+    yaw = math.radians(yaw_deg)
+    rot_x_pi = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+    rot_y = np.array([
+        [math.cos(yaw), 0.0, math.sin(yaw)],
+        [0.0, 1.0, 0.0],
+        [-math.sin(yaw), 0.0, math.cos(yaw)],
+    ])
+    rvec_true, _ = cv2.Rodrigues(rot_y @ rot_x_pi)
+    tvec_true = np.array([[tx], [ty], [tz]], dtype=np.float64)
+    projected, _ = cv2.projectPoints(
+        object_points, rvec_true, tvec_true, intrinsics, distortion,
+    )
+    clean_corners = projected.reshape(1, 4, 2)
+
+    detected_box = {"points": clean_corners}
+
+    class StubDetector:
+        def __init__(self, dictionary):
+            pass
+
+        def detectMarkers(self, frame):
+            return [detected_box["points"]], np.array([[12]], dtype=np.int32), []
+
+    monkeypatch.setattr(cv2.aruco, "ArucoDetector", StubDetector)
+    frame = _encoded_frame()
+
+    clean_pose = detect_apriltag(frame, cal, captured_at=10.0)
+    assert clean_pose is not None, f"clean projection rejected for {view_name}"
+    assert math.hypot(clean_pose.x_mm - tx, clean_pose.y_mm - ty) < 1.0
+    assert abs(clean_pose.z_mm - tz) < 1.0
+    assert clean_pose.reprojection_error_px < 0.05
+
+    # Inject deterministic sub-pixel corner noise and run real solvePnP.
+    subpixel_noise = np.array([
+        [[0.25, -0.20], [-0.25, 0.25], [0.20, 0.25], [-0.20, -0.25]],
+    ], dtype=np.float64)
+    detected_box["points"] = clean_corners + subpixel_noise
+    noisy_pose = detect_apriltag(frame, cal, captured_at=10.0)
+    assert noisy_pose is not None, f"sub-pixel noise rejected for {view_name}"
+    assert noisy_pose.reprojection_error_px > clean_pose.reprojection_error_px
+    assert (noisy_pose.x_mm, noisy_pose.y_mm, noisy_pose.z_mm) != (
+        clean_pose.x_mm, clean_pose.y_mm, clean_pose.z_mm,
+    )
+    assert abs(noisy_pose.x_mm - tx) <= max_xyz_err_mm
+    assert abs(noisy_pose.y_mm - ty) <= max_xyz_err_mm
+    assert abs(noisy_pose.z_mm - tz) <= max_xyz_err_mm
+    decision = assess_dock(noisy_pose, now=10.1, target_distance_mm=120)
+    assert decision.motor_authorized is False and decision.charging_authorized is False
+
+    # Large non-rigid corner noise exceeds residual budget and fails closed.
+    large_noise = np.array([
+        [[18.0, -14.0], [-14.0, 18.0], [16.0, 14.0], [-16.0, -16.0]],
+    ], dtype=np.float64)
+    detected_box["points"] = clean_corners + large_noise
+    rejected_pose = detect_apriltag(frame, cal, captured_at=10.0)
+    assert rejected_pose is None
+    hold_decision = assess_dock(rejected_pose, now=10.1, target_distance_mm=120)
+    assert hold_decision.phase == "hold"
+    assert not hold_decision.motor_authorized and not hold_decision.charging_authorized

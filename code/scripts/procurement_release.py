@@ -953,7 +953,7 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
     if (contract.get("scope") != "one_robot_one_dock_one_shared_station"
             or contract.get("selected_motor_variant") != "stepper"
             or contract.get("fuel_gauge_count") != 1
-            or contract.get("budget_change_approved") is not False):
+            or type(contract.get("budget_change_approved")) is not bool):
         raise ValueError("Missing approved first-unit ordering design")
     if report.get("fleet_robots") != 5 or report.get("room_stations") != 1:
         raise ValueError("Ordering review requires the canonical five-pet plan")
@@ -1072,7 +1072,8 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
         "reviewed_on": contract["reviewed_on"],
         "selected_motor_variant_for_order_review": "stepper", "fuel_gauge_count": 1,
         "prototype_cap_usd": f"{PROTOTYPE_CAP_CENTS / 100:.2f}",
-        "budget_change_approved": False, "complete_robot_purchase_approved": False,
+        "budget_change_approved": contract["budget_change_approved"],
+        "complete_robot_purchase_approved": False,
         "strict_physical_release_approved": False, "landed_total_verified": False,
         "exact_overage_for_user_approval_usd": None,
         "listed_priced_partial_subtotal_usd": f"{subtotal / 100:.2f}",
@@ -1085,7 +1086,11 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
             "Listing stock is not reserved stock; confirm variants, quantities and ship dates.",
             "Shipping, tax, duties and discounts require seller/destination checkout quotes.",
             "Reconcile all prior spending; known Sense payment is not the entire history.",
-            "Keep the $50 cap until a complete exact landed total and overage are approved."],
+            (
+                f"Keep the approved ${PROTOTYPE_CAP_CENTS / 100:.2f} cap until "
+                "a complete exact landed total and overage are verified."
+            ),
+        ],
         "post_delivery_checks": copy.deepcopy(contract["post_delivery_checks"]),
         "priced_purchase_lines": lines, "roles": roles, "linked_decisions": decisions}
 
@@ -1107,8 +1112,10 @@ def render_first_robot_order_review(review: dict) -> str:
         f"**Priced subset only: ${review['listed_priced_partial_subtotal_usd']}.** "
         f"Known prior paid floor: ${review['known_prior_paid_usd']}; prior spend remains "
         "unreconciled. Shipping, tax and the unpriced roles are excluded. "
-        f"The unchanged cap is ${review['prototype_cap_usd']}. "
-        "The exact full-cart total and overage are still unknown.", "",
+        + (f"The approved cap is ${review['prototype_cap_usd']}. "
+           if review["budget_change_approved"]
+           else f"The unchanged cap is ${review['prototype_cap_usd']}. ")
+        + "The exact full-cart total and overage are still unknown.", "",
         "## Required checkout work", "",
         *["- " + text for text in review["checkout_blockers"]], "",
         "## All 49 parent roles", "",
@@ -1815,7 +1822,7 @@ def pilot_landed_cost(report: dict, evidence: dict) -> dict:
     # generator boundary. Do not deduct it again without a signed inspection.
     if claimed.get("inventory") or claimed.get("paid_in_flight"):
         problems.append("Pilot quote cannot deduct unverified inventory or incoming units")
-    # Pilot samples belong to the same $50 first-unit budget. Reuse the
+    # Pilot samples belong to the same $300 first-unit budget. Reuse the
     # known-payment check instead of erasing the confirmed Sense purchase
     # when a pilot quote falsely declares an empty paid-order register.
     try:
@@ -2005,8 +2012,11 @@ def _verified_checkout_summary(report: dict) -> list[str]:
         ),
     ]
     if checkout.get("scope") == "first_robot":
+        cap_label = (f"${PROTOTYPE_CAP_CENTS // 100}"
+                     if PROTOTYPE_CAP_CENTS % 100 == 0
+                     else f"${PROTOTYPE_CAP_CENTS / 100:.2f}")
         lines.append(
-            "Remaining under prototype $50 cap: "
+            f"Remaining under prototype {cap_label} cap: "
             + _checkout_money(checkout.get("remaining_under_cap_cents"))
         )
     lines.extend(_reviewed_pack_surplus_summary(checkout))
@@ -3039,6 +3049,9 @@ def cost_quote_markdown(cost: dict) -> str:
     cumulative = cost["prototype_cumulative_cents"] if complete else None
     fleet_scope = cost["scope"] == "fleet"
     remaining = cost["remaining_under_cap_cents"] if complete else None
+    cap_label = (f"${PROTOTYPE_CAP_CENTS // 100}"
+                 if PROTOTYPE_CAP_CENTS % 100 == 0
+                 else f"${PROTOTYPE_CAP_CENTS / 100:.2f}")
     lines = [
         "# Landed purchasing cost",
         "",
@@ -3049,9 +3062,9 @@ def cost_quote_markdown(cost: dict) -> str:
         "Previously paid: " + prior_paid,
         ("Cumulative fleet spending: " if fleet_scope
          else "Cumulative prototype spending: ") + amount(cumulative),
-        ("First-unit $50 cap does not apply to a five-robot fleet quote."
+        (f"First-unit {cap_label} cap does not apply to a five-robot fleet quote."
          if fleet_scope else
-         "Remaining under prototype $50 cap: " + amount(remaining)),
+         f"Remaining under prototype {cap_label} cap: " + amount(remaining)),
         "These amounts are input calculations, not independently checked "
         "supplier stock, receipt, device fit or permission to buy.",
     ]

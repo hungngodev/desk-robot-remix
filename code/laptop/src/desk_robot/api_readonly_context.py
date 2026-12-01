@@ -22,6 +22,7 @@ from .brain_context import (
 )
 from .config import Settings
 from .controller import OperationError
+from .sensor_event_contract import FUEL_SAMPLE_MAX_AGE_MS, fuel_sample_is_fresh
 from .transport import HeadError
 
 
@@ -78,7 +79,9 @@ def register_readonly_context_routes(
         # A dashboard poll has no turn lease and remains independently readable.
         if request.headers.get("x-desk-robot-tool-receipt") == "1" and owner is None:
             raise HTTPException(409, "Voice power tool turn identity unavailable")
+        started = time.monotonic()
         data = await coordinator().heads[robot_id].aux_status()
+        elapsed_ms = (time.monotonic() - started) * 1000.0
         if owner is not None:
             # The result must still belong to BOTH the Mac cancellation
             # epoch and the authenticated Xiaozhi source voice generation.
@@ -91,21 +94,28 @@ def register_readonly_context_routes(
             raise HeadError("WROOM fuel-gauge robot identity mismatch")
         power = data["power"]
         # A valid flag with no independent completed MAX17048 acquisition
-        # identity can be a stale/replayed optional telemetry payload.
+        # identity or bounded wire age can be stale or replayed telemetry.
         fuel_seq = power.get("fuel_seq")
-        valid = (power.get("fuel_valid") is True
-                 and type(fuel_seq) is int and 0 < fuel_seq <= 0xffffffff)
+        raw_valid = (power.get("fuel_valid") is True
+                     and type(fuel_seq) is int and 0 < fuel_seq <= 0xffffffff)
         cell = power.get("cell_mv")
         soc = power.get("soc_centi")
-        if (valid and (type(cell) is not int or not 2500 <= cell <= 4500
-                       or type(soc) is not int or not 0 <= soc <= 10000)):
+        if (raw_valid and (type(cell) is not int or not 2500 <= cell <= 4500
+                           or type(soc) is not int or not 0 <= soc <= 10000)):
             raise OperationError("Malformed WROOM auxiliary fuel gauge values")
+        fuel_age_ms = power.get("fuel_age_ms")
+        fresh = raw_valid and fuel_sample_is_fresh(fuel_age_ms, elapsed_ms)
+        effective_age_ms = (
+            min(FUEL_SAMPLE_MAX_AGE_MS - 1, int(fuel_age_ms + elapsed_ms))
+            if fresh else None
+        )
         result = {
             "robot_id": robot_id,
-            "gauge_available": valid,
-            "reported_cell_mv": cell if valid else None,
-            "reported_soc_centi": soc if valid else None,
-            "raw_fuel_acquisition_seq": fuel_seq if valid else None,
+            "gauge_available": fresh,
+            "reported_cell_mv": cell if fresh else None,
+            "reported_soc_centi": soc if fresh else None,
+            "raw_fuel_acquisition_seq": fuel_seq if fresh else None,
+            "raw_fuel_age_ms": effective_age_ms,
             "sample_freshness_verified": False,
             "charging_verified": False,
             "battery_capacity_verified": False,
@@ -113,10 +123,10 @@ def register_readonly_context_routes(
             "charging_authorized": False,
             "source": "wroom_aux_fuel_gauge_raw_unqualified",
         }
-        if valid:
+        if fresh:
             summary = (
                 f"WROOM fuel gauge reports {soc / 100:.1f}% estimate and "
-                f"{cell}mV; sample freshness and charging unverified"
+                f"{cell}mV (age {effective_age_ms}ms); sample freshness and charging unverified"
             )
         else:
             summary = "WROOM fuel gauge unavailable; no verified charge or battery percentage"

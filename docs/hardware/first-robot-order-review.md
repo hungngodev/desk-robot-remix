@@ -6,7 +6,7 @@ Source review date: 2026-11-30. Selected drivetrain: guarded stepper. One fuel g
 
 This is the complete role inventory for choosing orders before delivery. Listing prices and reported stock do not prove received stock, delivered cost, physical qualification, or purchase approval.
 
-**Priced subset only: $226.21.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The unchanged cap is $50.00. The exact full-cart total and overage are still unknown.
+**Priced subset only: $226.21.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
 
 ## Required checkout work
 
@@ -14,7 +14,7 @@ This is the complete role inventory for choosing orders before delivery. Listing
 - Listing stock is not reserved stock; confirm variants, quantities and ship dates.
 - Shipping, tax, duties and discounts require seller/destination checkout quotes.
 - Reconcile all prior spending; known Sense payment is not the entire history.
-- Keep the $50 cap until a complete exact landed total and overage are approved.
+- Keep the approved $300.00 cap until a complete exact landed total and overage are verified.
 
 ## All 49 parent roles
 

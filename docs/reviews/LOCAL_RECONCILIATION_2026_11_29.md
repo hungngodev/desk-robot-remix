@@ -243,8 +243,9 @@ remaining blockers — `robot:speaker` (`CS20-02P110-04-1X`), `encoder_magnets`,
 `ina226` (5 mOhm Kelvin carrier), `bq24075_charger_candidate`,
 `protected_ntc_pack`, the seven subassembly/harness/dock BOMs, seller-level
 shipping/tax, prior spend, and the resulting complete delivered total — still
-need evidence. The existing $50 landed cap has not been silently raised
-(`budget_change_approved: false`). No purchase was made.
+need evidence. The first-unit landed cap was explicitly raised from $50.00 to
+$300.00 on 2026-11-30 (`budget_change_approved: true`,
+`complete_robot_purchase_approved: false`, `strict_physical_release_approved: false`). No purchase was made.
 
 The shipping destination supplied by the user is stored privately for estimates
 and is deliberately absent from public source. Physical qualification remains
@@ -555,7 +556,7 @@ Selection/fit/code reachability must be reviewed together for these linked roles
 
 For a completed cart, supply seller/orderable SKU, pack size, required and spare
 quantity, allocated usable stock, dated availability, shipping/tax/duty and
-prior-spend treatment. Apply the existing USD 50 landed-cost rule without
+prior-spend treatment. Apply the approved USD 300 landed-cost rule without
 silently dropping features. Every remaining physical gate must name its unit,
 flashed revision, measurement and pass condition in the canonical evidence
 ledger. A successful compile does not supply those measurements.

@@ -56,9 +56,9 @@ def _evidence():
 
 
 @pytest.mark.parametrize("tax, cumulative, remaining, within", [
-    ("0.41", 4999, 1, True),
-    ("0.42", 5000, 0, True),
-    ("0.43", 5001, -1, False),
+    ("250.41", 29999, 1, True),
+    ("250.42", 30000, 0, True),
+    ("250.43", 30001, -1, False),
 ])
 def test_combined_pack_charges_and_prior_spend_at_exact_cap(tax, cumulative, remaining, within):
     ev = _evidence()

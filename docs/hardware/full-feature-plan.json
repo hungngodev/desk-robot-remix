@@ -1764,8 +1764,8 @@
     "scope": "one_robot_one_dock_one_shared_station",
     "selected_motor_variant": "stepper",
     "fuel_gauge_count": 1,
-    "budget_change_approved": false,
-    "purpose": "User-selected ordering design. Published specifications and listing quotes support order review before delivery/calibration; metadata is not a physical receipt, inspected stock, checkout, payment or budget approval.",
+    "budget_change_approved": true,
+    "purpose": "User-selected ordering design with approved $300.00 first-unit cap. Published specifications and listing quotes support order review before delivery/calibration; metadata is not a physical receipt, inspected stock, checkout, payment or complete-robot purchase approval.",
     "post_delivery_checks": [
       "Inspect actual received quantity, PCB revision, polarity and connector pinout before applying power.",
       "Complete existing isolated rail, thermal, charging, stall-cutoff and loaded motion acceptance before their applicable physical release.",

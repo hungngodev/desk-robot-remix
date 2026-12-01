@@ -3006,19 +3006,9 @@ class PetController:
                                 or not self._camera_generation_current(robot_id, hub_generation)):
                             state.stale_camera_events += 1
                             continue
-                        self._schedule_face_cue(
-                            robot_id,
-                            lambda rid=robot_id, ch=change, gen=generation, rec=received,
-                            pe=preemption_epoch, ccg=camera_consent_generation,
-                            cg=hub_generation: self._cue_person_face(
-                                rid, ch, gen, rec, pe,
-                                camera_consent_generation=ccg,
-                                camera_generation=cg,
-                            ),
-                        )
-                        # A newer human turn, disabled camera consent or a
-                        # replaced observation generation still blocks speech
-                        # scheduling without stalling on optional display IO.
+                        # Wait until _consider_speech decides whether a proactive
+                        # model task owns this observation so one camera person
+                        # event emits at most ONE cosmetic OLED cue.
                         if (not state.enabled or state.generation != generation
                                 or self._closed or not current_camera_grant()
                                 or self._vision_preemption_epoch != preemption_epoch
@@ -3037,13 +3027,26 @@ class PetController:
                             # public pet status event or speech candidate.
                             state.events += 1
                             state.last_event = change.description
-                            self._consider_speech(
+                            person_cue = (
+                                (lambda rid=robot_id, ch=change, gen=generation, rec=received,
+                                 pe=preemption_epoch, ccg=camera_consent_generation,
+                                 cg=hub_generation: self._cue_person_face(
+                                     rid, ch, gen, rec, pe,
+                                     camera_consent_generation=ccg,
+                                     camera_generation=cg,
+                                 ))
+                                if change.kind == "person" else None
+                            )
+                            started_proactive = self._consider_speech(
                                 robot_id, change, generation,
                                 camera_derived=True,
                                 received_at=received,
                                 camera_consent_generation=camera_consent_generation,
                                 camera_generation=hub_generation,
+                                person_cue_fallback=person_cue,
                             )
+                            if person_cue is not None and not started_proactive:
+                                self._schedule_face_cue(robot_id, person_cue)
                 # The camera stream owns the observation clock. Keep its
                 # wait in the same error boundary as frame processing.
                 wake = getattr(
@@ -3390,7 +3393,8 @@ class PetController:
         camera_derived: bool = False, received_at: float | None = None,
         camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
-    ) -> None:
+        person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
+    ) -> bool:
         if camera_derived and camera_generation is None:
             hub = getattr(self.multimodal, "hub", None)
             camera_generation = getattr(hub, "_generation", {}).get(robot_id)
@@ -3408,12 +3412,12 @@ class PetController:
                          or self.settings.camera_consent_generation
                              != admitted_camera_grant))):
             state.suppress_initiative("pet_disabled_or_generation_changed")
-            return
+            return False
         if camera_derived and not self._camera_generation_current(
             robot_id, camera_generation,
         ):
             state.suppress_initiative("camera_source_replaced")
-            return
+            return False
         # Physical events, like camera receipts, may wait for SQLite or
         # peer fanout. Never let persistence renew the initiative lifetime.
         offered_at = received_at if received_at is not None else now
@@ -3424,17 +3428,17 @@ class PetController:
         )
         if veto is not None:
             state.suppress_initiative(veto)
-            return
+            return False
         if fleet_speech_elapsed(now, self._group_last_spoken) is None:
             state.suppress_initiative("invalid_fleet_speech_clock")
-            return
+            return False
         if not _initiative_evidence(change):
             state.low_value_speech_candidates += 1
             state.suppress_initiative("insufficient_grounded_context")
-            return
+            return False
         if not self.voice_monitor_ready:
             state.suppress_initiative("voice_monitor_unavailable")
-            return
+            return False
         event_key, description_key = event_identity(
             robot_id=robot_id, kind=change.kind, description=change.description,
             camera_derived=camera_derived,
@@ -3459,7 +3463,7 @@ class PetController:
             habituation_key = (change.kind, description_key)
             if state.camera_habituation.refresh_if_repeated(habituation_key, now):
                 state.suppress_initiative("repeated_camera_scene")
-                return
+                return False
         direct_interaction = change.kind in _DIRECT_INTERACTION_KINDS
         passive_floor = (
             self.speech_cooldown if direct_interaction and not camera_derived
@@ -3491,10 +3495,10 @@ class PetController:
             if quiet_reason is not None:
                 self._clear_deferred_speech(state)
             state.suppress_initiative(budget_reason, legacy_reason="quiet_voice_or_group_budget")
-            return
+            return False
         if not admission_capacity:
             state.suppress_initiative("initiative_window_capacity")
-            return
+            return False
         active = self.conversation.active
         if (
             (active is not None and not active.done())
@@ -3513,7 +3517,7 @@ class PetController:
                 state.deferred_speech_task = asyncio.create_task(
                     self._await_deferred_speech_floor(robot_id, generation)
                 )
-            return
+            return False
         self._admitted_event_kinds[event_key] = now
         if habituation_key is not None:
             state.camera_habituation.record(habituation_key, now)
@@ -3539,8 +3543,10 @@ class PetController:
                         social_peer_generation=peer_generation,
                         camera_derived=camera_derived,
                         camera_consent_generation=admitted_camera_grant,
-                        camera_generation=camera_generation)
+                        camera_generation=camera_generation,
+                        person_cue_fallback=person_cue_fallback)
         )
+        return True
 
     async def _await_deferred_speech_floor(
         self, robot_id: str, generation: int,
@@ -4185,6 +4191,7 @@ class PetController:
     async def _generate_proactive_line(
         self, robot_id: str, change: SceneChange, context,
         *, offered_at: float, model_context_permitted: Callable[[], bool],
+        person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> str | None:
         """Bound the existing local model and optional read only tool decision.
 
@@ -4407,23 +4414,23 @@ class PetController:
                 if scheduled_activity:
                     state.last_activity_decision = "defer"
                 return
-            if choice["action"] == "speak":
-                schedule_face = getattr(self, "_schedule_face_cue", None)
-                if callable(schedule_face):
-                    schedule_face(
-                        robot_id,
-                        lambda rid=robot_id, m=mood, perm=model_context_permitted: (
-                            self._cue_decided_face(rid, m, perm)
-                        ),
-                    )
-                else:
-                    await self._cue_decided_face(
-                        robot_id, mood, model_context_permitted,
-                    )
-            elif choice["action"] == "silence":
-                await self._cue_decided_face(
-                    robot_id, mood, model_context_permitted,
-                )
+            # Emit at most one cosmetic OLED cue per observation cycle:
+            # explicit allowed model mood takes precedence over person_detected.
+            selected_cue = None
+            if model_mood_event(mood) is not None:
+                def selected_cue(rid=robot_id, m=mood, perm=model_context_permitted):
+                    return self._cue_decided_face(rid, m, perm)
+            elif person_cue_fallback is not None and model_context_permitted():
+                selected_cue = person_cue_fallback
+            if selected_cue is not None:
+                if choice["action"] == "speak":
+                    schedule_face = getattr(self, "_schedule_face_cue", None)
+                    if callable(schedule_face):
+                        schedule_face(robot_id, selected_cue)
+                    else:
+                        await selected_cue()
+                elif choice["action"] == "silence":
+                    await selected_cue()
             # A silent decision is evidence of deliberate restraint only if
             # its context survived both model inference and optional OLED IO.
             if choice["action"] == "silence" and not model_context_permitted():
@@ -4463,6 +4470,12 @@ class PetController:
                 if scheduled_activity:
                     state.last_activity_decision = "defer"
                 return
+            if person_cue_fallback is not None and model_context_permitted():
+                schedule_face = getattr(self, "_schedule_face_cue", None)
+                if callable(schedule_face):
+                    schedule_face(robot_id, person_cue_fallback)
+                else:
+                    await person_cue_fallback()
         return text
 
     async def _speak(
@@ -4472,6 +4485,7 @@ class PetController:
         camera_derived: bool = False,
         camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
+        person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         state = self.states[robot_id]
         robot = self.settings.robot(robot_id)
@@ -4613,6 +4627,7 @@ class PetController:
                     social_choice = await self._generate_proactive_line(
                         robot_id, change, context, offered_at=offered_at,
                         model_context_permitted=speech_context_permitted,
+                        person_cue_fallback=person_cue_fallback,
                     )
                     if social_choice is None:
                         return
@@ -4630,6 +4645,7 @@ class PetController:
             text = await self._generate_proactive_line(
                 robot_id, change, context, offered_at=offered_at,
                 model_context_permitted=speech_context_permitted,
+                person_cue_fallback=person_cue_fallback,
             )
             if text is None:
                 return
