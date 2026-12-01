@@ -1,0 +1,768 @@
+"""Deterministic integration & unit tests for Wave D memory, planner & async tools.
+
+Covers RFCs #212, #213, #216, #217, #221, and #230 with asyncio barriers and SQLite stores.
+No real hardware, external LLMs, or network calls.
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import math
+import threading
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from desk_robot.api import _tool_receipt_message, create_app
+from desk_robot.api_memory_routes import (
+    register_memory_routes,
+    register_voice_context_route,
+)
+from desk_robot.api_readonly_planner import register_readonly_planner_routes
+from desk_robot.async_tool_scheduler import (
+    AsyncToolLease,
+    AsyncToolScheduler,
+    ProgressAckPolicy,
+    validate_readonly_observation_plan,
+)
+from desk_robot.config import secret
+from desk_robot.memory import MemoryStore, actr_activation
+from desk_robot.memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
+from desk_robot.runtime import Runtime
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+
+@pytest.mark.asyncio
+async def test_async_tool_scheduler_delivery_dedup_exit_and_progress():
+    """#212: lifecycle states, dedup, SILENT/WHEN_IDLE/INTERRUPT, P0 preemption, ack policy."""
+    clock = [100.0]
+    scheduler = AsyncToolScheduler(max_per_robot=2, max_fleet=4, clock=lambda: clock[0])
+    policy = ProgressAckPolicy(ack_delay_s=0.85, progress_delay_s=5.0, max_progress_updates=1)
+
+    entered = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def slow_look():
+        entered.set()
+        try:
+            await asyncio.sleep(10.0)
+        finally:
+            await release_cleanup.wait()
+
+    lease = AsyncToolLease(
+        tool_call_id="call-1",
+        route="look",
+        robot_id="robot-01",
+        connection_id="conn-a",
+        turn_gen=4,
+        consent_epoch=2,
+        delivery_policy="WHEN_IDLE",
+        created_at=100.0,
+        deadline_at=112.0,
+    )
+    assert scheduler.admit(lease, slow_look, request_signature="sig-look", now=100.0) == "call-1"
+    await entered.wait()
+
+    # Duplicate signature in SAME turn deduplicates to existing call-1 without consuming a slot.
+    dup_lease = AsyncToolLease(
+        tool_call_id="call-dup",
+        route="look",
+        robot_id="robot-01",
+        connection_id="conn-a",
+        turn_gen=4,
+        consent_epoch=2,
+        delivery_policy="WHEN_IDLE",
+        created_at=100.1,
+        deadline_at=112.0,
+    )
+    assert scheduler.admit(
+        dup_lease, lambda: asyncio.sleep(0), request_signature="sig-look", now=100.1
+    ) == "call-1"
+
+    # Ack policy suppresses during human speaking, quiet, or before ack_delay_s.
+    assert policy.should_emit_ack(
+        now=100.5, lease=lease, human_speaking=False, quiet=False,
+        consent_valid=True, completed=False, already_acked=False,
+    ) is False
+    assert policy.should_emit_ack(
+        now=100.9, lease=lease, human_speaking=True, quiet=False,
+        consent_valid=True, completed=False, already_acked=False,
+    ) is False
+    assert policy.should_emit_ack(
+        now=100.9, lease=lease, human_speaking=False, quiet=False,
+        consent_valid=True, completed=False, already_acked=False,
+    ) is True
+    assert policy.should_emit_progress(
+        now=105.5, lease=lease, stage_changed=True, updates_sent=0,
+        human_speaking=False, quiet=False, consent_valid=True, completed=False,
+    ) is True
+    assert policy.should_emit_progress(
+        now=106.0, lease=lease, stage_changed=True, updates_sent=1,
+        human_speaking=False, quiet=False, consent_valid=True, completed=False,
+    ) is False
+    hb = policy.heartbeat(lease, "inferring", now=106.0)
+    assert hb["deadline_at"] == 112.0
+
+    # Cancelling does NOT pretend exit until coroutine actually exits finally.
+    assert scheduler.cancel_turn("robot-01", older_than_or_equal_turn=4) == ["call-1"]
+    assert await scheduler.await_retired("call-1", timeout=0.02) is False
+    release_cleanup.set()
+    assert await scheduler.await_retired("call-1", timeout=1.0) is True
+    assert scheduler.state("call-1") == "cancelled"
+
+    # Fast succeeding tool under SILENT vs INTERRUPT delivery policy & P0/VAD fences.
+    silent_lease = AsyncToolLease(
+        tool_call_id="call-silent",
+        route="status",
+        robot_id="robot-01",
+        connection_id="conn-a",
+        turn_gen=5,
+        consent_epoch=2,
+        delivery_policy="SILENT",
+        created_at=101.0,
+        deadline_at=112.0,
+    )
+
+    async def fast_ok():
+        return {"ok": True}
+
+    scheduler.admit(silent_lease, fast_ok, now=101.0)
+    assert await scheduler.await_retired("call-silent", timeout=1.0) is True
+    assert scheduler.can_publish_context(
+        "call-silent", now=101.1, current_turn_gen=5,
+        current_connection_id="conn-a", current_consent_epoch=2,
+    ) is True
+    assert scheduler.can_speak_result(
+        "call-silent", now=101.1, current_turn_gen=5,
+        current_connection_id="conn-a", current_consent_epoch=2,
+        human_speaking=False, floor_idle=True, safety_stop_active=False,
+    ) is False
+
+    intr_lease = AsyncToolLease(
+        tool_call_id="call-intr",
+        route="status",
+        robot_id="robot-01",
+        connection_id="conn-a",
+        turn_gen=5,
+        consent_epoch=2,
+        delivery_policy="INTERRUPT",
+        created_at=101.0,
+        deadline_at=112.0,
+    )
+    scheduler.admit(intr_lease, fast_ok, request_signature="sig-intr", now=101.0)
+    assert await scheduler.await_retired("call-intr", timeout=1.0) is True
+    # INTERRUPT can speak even while robot floor is busy, but NEVER over P0 or human VAD.
+    assert scheduler.can_speak_result(
+        "call-intr", now=101.2, current_turn_gen=5,
+        current_connection_id="conn-a", current_consent_epoch=2,
+        human_speaking=False, floor_idle=False, safety_stop_active=False,
+    ) is True
+    assert scheduler.can_speak_result(
+        "call-intr", now=101.2, current_turn_gen=5,
+        current_connection_id="conn-a", current_consent_epoch=2,
+        human_speaking=True, floor_idle=False, safety_stop_active=False,
+    ) is False
+    assert scheduler.can_speak_result(
+        "call-intr", now=101.2, current_turn_gen=5,
+        current_connection_id="conn-a", current_consent_epoch=2,
+        human_speaking=False, floor_idle=False, safety_stop_active=True,
+    ) is False
+
+
+def test_semantic_consolidation_triggers_actr_and_curated_slot_lookup(tmp_path):
+    """#213: provenance-scoped semantic consolidation, triggers, ACT-R & older slot >8."""
+    assert actr_activation([10.0, 20.0]) > actr_activation([10.0])
+    assert math.isfinite(actr_activation([0.0]))
+    with pytest.raises(ValueError):
+        actr_activation([])
+
+    store = MemoryStore(tmp_path / "mem", ["robot-01", "robot-02"])
+    store.remember(
+        "robot-01",
+        event_id="ev_seen_1",
+        source_robot="robot-01",
+        witnessed=True,
+        kind="visual_observation",
+        summary="Saw blue keys on wooden desk",
+        observed_at=100.0,
+        confidence=0.9,
+    )
+    store.remember(
+        "robot-01",
+        event_id="ev_seen_2",
+        source_robot="robot-01",
+        witnessed=True,
+        kind="visual_observation",
+        summary="Confirmed blue keys still on wooden desk",
+        observed_at=200.0,
+        confidence=0.95,
+    )
+    store.remember(
+        "robot-01",
+        event_id="ev_dream_1",
+        source_robot="robot-01",
+        witnessed=True,
+        kind="fictional_dream",
+        summary="Dreamt keys flew away",
+        observed_at=300.0,
+        confidence=0.8,
+    )
+
+    # Dreams / peer rumors never promote to derived semantic facts.
+    assert store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="keys.dream_loc",
+        predicate="location",
+        value="cloud",
+        source_event_ids=["ev_dream_1"],
+        confidence=0.9,
+        consent_epoch=1,
+        verified_at=300.0,
+    ) is None
+
+    # Replaying the exact same event_id does not inflate observation_count.
+    fact1 = store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="keys.location",
+        predicate="object_location",
+        value="wooden desk",
+        source_event_ids=["ev_seen_1", "ev_seen_1"],
+        confidence=0.9,
+        consent_epoch=1,
+        verified_at=100.0,
+    )
+    assert fact1 is not None and fact1.observation_count == 1
+    assert store.core_facts("robot-01") == []  # CoreFact stays operator-only
+    assert store.active_semantic_facts("robot-02") == []  # Per-robot isolated
+
+    # Distinct second firsthand observation reinforces count to 2.
+    fact2 = store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="keys.location",
+        predicate="object_location",
+        value="wooden desk",
+        source_event_ids=["ev_seen_2"],
+        confidence=0.95,
+        consent_epoch=1,
+        verified_at=200.0,
+    )
+    assert fact2 is not None and fact2.observation_count == 2
+
+    # SQLite AFTER UPDATE OF summary trigger invalidates single-source derived facts on correction.
+    store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="temp.fact",
+        predicate="note",
+        value="red mug",
+        source_event_ids=["ev_seen_2"],
+        confidence=0.8,
+        consent_epoch=1,
+        verified_at=210.0,
+    )
+    gen_ep = store.reserve_episode_mutation("robot-01", "ev_seen_2")
+    store.correct_episode(
+        "robot-01", "ev_seen_2", "Corrected: green mug on desk", mutation_generation=gen_ep
+    )
+    assert [f.fact_key for f in store.active_semantic_facts("robot-01")] == ["keys.location"]
+
+    # SQLite AFTER DELETE trigger invalidates remaining source cleanly even across reopen.
+    gen_del = store.reserve_episode_mutation("robot-01", "ev_seen_1")
+    store.forget_episode("robot-01", "ev_seen_1", mutation_generation=gen_del)
+    reopened = MemoryStore(tmp_path / "mem", ["robot-01", "robot-02"])
+    assert reopened.active_semantic_facts("robot-01") == []
+
+    # Older curated CoreFact slot (>8 newest) found by topical voice-context query.
+    for idx in range(12):
+        slot_name = f"slot_{idx:02d}"
+        val = "silver chamomile tea" if idx == 0 else f"generic item {idx}"
+        gen_c = reopened.reserve_core_fact_mutation("robot-01", slot_name)
+        reopened.set_core_fact("robot-01", slot_name, val, mutation_generation=gen_c)
+
+    app = FastAPI()
+    runtime = SimpleNamespace(
+        memory=reopened,
+        conversation=SimpleNamespace(_private_memory_generation={"robot-01": 1}),
+        multimodal=SimpleNamespace(hub=SimpleNamespace(
+            recent_events=lambda *_a: [],
+            recent_tool_context=lambda *_a: [],
+            interaction_timeline=lambda *_a, **_kw: [],
+        )),
+    )
+    app.state.runtime = runtime
+    settings = SimpleNamespace(
+        robots=[SimpleNamespace(id="robot-01")],
+        voice_memory_tools_enabled=True,
+        voice_memory_consent_generation=1,
+        fleet_text_sharing_enabled=False,
+        fleet_sharing_consent_generation=1,
+        voice_vision_tools_enabled=False,
+        camera_consent_generation=0,
+        camera_consent_started_at=0.0,
+        room_station_context_enabled=False,
+        room_station_consent_generation=0,
+    )
+    register_voice_context_route(
+        app,
+        settings,
+        authorize=lambda: None,
+        requested_tool_context=lambda *_a: None,
+        remember_tool_context=lambda *_a: None,
+        current_tool_context=lambda *_a: None,
+    )
+    client = TestClient(app)
+    resp = client.get("/v1/pet/robot-01/voice-context", params={"query": "silver chamomile"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["core_facts"]) == 8
+    assert body["selected_core_fact"] == {"slot": "slot_00", "value": "silver chamomile tea"}
+
+
+@pytest.mark.asyncio
+async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch):
+    """#216: normal POST /v1/pet/{robot_id}/look enforces signed source-turn barrier."""
+    monkeypatch.setenv(settings.coordinator_token_env, "op-" + "a" * 32)
+    monkeypatch.setenv(settings.tools_token_env, "tl-" + "b" * 32)
+    monkeypatch.setenv(settings.speech_bridge_token_env, "br-" + "c" * 32)
+    for r in settings.robots:
+        monkeypatch.setenv(r.token_env, "rb-" + "d" * 32)
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot_id = settings.robots[0].id
+    device_id = settings.robots[0].device_id or "mac-01"
+    settings.robots[0].device_id = device_id
+
+    app = create_app(settings)
+    entered_look = asyncio.Event()
+    release_look = asyncio.Event()
+    look_calls: list[str] = []
+
+    class FakeVisual:
+        def __init__(self) -> None:
+            self._turn_epoch = {robot_id: 1}
+            self.hub = SimpleNamespace()
+
+        async def look(self, rid: str, question: str, *, turn_is_current=None):
+            look_calls.append(question)
+            entered_look.set()
+            await release_look.wait()
+            if turn_is_current is not None and not turn_is_current():
+                raise RuntimeError("Visual question superseded by source voice turn")
+            return {"robot_id": rid, "answer": "a blue mug"}
+
+    visual = FakeVisual()
+    app.state.runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=lambda rid: rid),
+        multimodal=visual,
+        _voice_turn_generations={robot_id: 5},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        pet=SimpleNamespace(voice_monitor_ready=True),
+    )
+    tool_token = secret(settings.tools_token_env)
+    app.state.operator_token = secret(settings.coordinator_token_env)
+    app.state.tool_token = tool_token
+    signing_token = secret(settings.speech_bridge_token_env)
+
+    def _signed_headers(generation: int, receipt_hex: str) -> dict[str, str]:
+        issued_us = time.monotonic_ns() // 1000
+        sig = hmac.new(
+            signing_token.encode("utf-8"),
+            _tool_receipt_message(
+                robot_id, device_id, generation, "POST",
+                f"/v1/pet/{robot_id}/look", issued_us, receipt_hex,
+            ),
+            hashlib.sha256,
+        ).hexdigest()
+        return {
+            "Authorization": f"Bearer {tool_token}",
+            "x-desk-robot-tool-receipt": "1",
+            "x-desk-robot-tool-receipt-id": receipt_hex,
+            "x-desk-robot-tool-receipt-at-us": str(issued_us),
+            "x-desk-robot-tool-receipt-device": device_id,
+            "x-desk-robot-tool-receipt-generation": str(generation),
+            "x-desk-robot-tool-receipt-signature": sig,
+        }
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # Stale generation (4 != 5) is rejected BEFORE visual.look is called.
+        stale = await client.post(
+            f"/v1/pet/{robot_id}/look",
+            headers=_signed_headers(4, "1" * 32),
+            json={"question": "what do you see"},
+        )
+        assert stale.status_code == 409
+        assert look_calls == []
+
+        # Current generation enters visual.look, pauses while source generation advances,
+        # and rejects publication with 409 even though local Mac _turn_epoch did not move.
+        req_task = asyncio.create_task(
+            client.post(
+                f"/v1/pet/{robot_id}/look",
+                headers=_signed_headers(5, "2" * 32),
+                json={"question": "what is on the desk"},
+            )
+        )
+        await entered_look.wait()
+        app.state.runtime._voice_turn_generations[robot_id] = 6
+        release_look.set()
+        res = await req_task
+        assert res.status_code == 409
+
+        # Fresh turn succeeds.
+        res_ok = await client.post(
+            f"/v1/pet/{robot_id}/look",
+            headers=_signed_headers(6, "3" * 32),
+            json={"question": "what is on the desk now"},
+        )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["answer"] == "a blue mug"
+
+
+@pytest.mark.asyncio
+async def test_memory_commit_invalidation_barrier_and_agm_belief_revision(tmp_path):
+    """#217: voice-context blocked during SQLite-commit-to-invalidate gap + AGM contraction."""
+    store = MemoryStore(tmp_path / "mem2", ["robot-01"])
+    committed_barrier = threading.Event()
+    allow_return = threading.Event()
+    orig_set_core = store.set_core_fact
+
+    def blocked_after_commit(robot_id, slot, value, *, mutation_generation=None):
+        changed = orig_set_core(
+            robot_id, slot, value, mutation_generation=mutation_generation
+        )
+        committed_barrier.set()
+        allow_return.wait(timeout=2.0)
+        return changed
+
+    store.set_core_fact = blocked_after_commit
+    priv_gens = {"robot-01": 1}
+
+    class FakeConv:
+        def __init__(self):
+            self._private_memory_generation = priv_gens
+
+        def invalidate_private_memory(self, rid):
+            priv_gens[rid] += 1
+
+    app = FastAPI()
+    app.state.runtime = SimpleNamespace(
+        memory=store,
+        conversation=FakeConv(),
+        multimodal=SimpleNamespace(hub=SimpleNamespace(
+            recent_events=lambda *_a: [],
+            recent_tool_context=lambda *_a: [],
+            interaction_timeline=lambda *_a, **_kw: [],
+            discard_memory_tools=lambda *_a: None,
+        )),
+    )
+    settings = SimpleNamespace(
+        robots=[SimpleNamespace(id="robot-01")],
+        voice_memory_tools_enabled=True,
+        voice_memory_consent_generation=1,
+        fleet_text_sharing_enabled=False,
+        fleet_sharing_consent_generation=1,
+        voice_vision_tools_enabled=False,
+        camera_consent_generation=0,
+        camera_consent_started_at=0.0,
+        room_station_context_enabled=False,
+        room_station_consent_generation=0,
+    )
+    register_memory_routes(app, settings, operator=lambda: None)
+    register_voice_context_route(
+        app,
+        settings,
+        authorize=lambda: None,
+        requested_tool_context=lambda *_a: None,
+        remember_tool_context=lambda *_a: None,
+        current_tool_context=lambda *_a: None,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        put_task = asyncio.create_task(
+            client.put("/v1/pet/robot-01/core-memory/favorite_tea", json={"value": "oolong"})
+        )
+        # Wait until SQLite COMMIT happened in thread while invalidate() has NOT run yet!
+        while not committed_barrier.is_set():
+            await asyncio.sleep(0.01)
+
+        race_read = await client.get("/v1/pet/robot-01/voice-context")
+        assert race_read.status_code == 409
+        allow_return.set()
+        put_res = await put_task
+        assert put_res.status_code == 200
+        assert priv_gens["robot-01"] == 2
+
+        clean_read = await client.get("/v1/pet/robot-01/voice-context")
+        assert clean_read.status_code == 200
+        assert clean_read.json()["private_memory_generation"] == 2
+
+    # AGM contraction & supersession retain episode provenance without inventing values.
+    store.remember(
+        "robot-01",
+        event_id="ev_tea_old",
+        source_robot="robot-01",
+        witnessed=True,
+        kind="user_statement",
+        summary="Favorite tea is green tea",
+        observed_at=100.0,
+        confidence=0.9,
+    )
+    store.remember(
+        "robot-01",
+        event_id="ev_tea_new",
+        source_robot="robot-01",
+        witnessed=True,
+        kind="user_statement",
+        summary="Actually favorite tea is oolong",
+        observed_at=200.0,
+        confidence=0.95,
+    )
+    assert store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="tea.pref.v1",
+        predicate="favorite_tea",
+        value="green tea",
+        source_event_ids=["ev_tea_old"],
+        confidence=0.9,
+        consent_epoch=1,
+        verified_at=100.0,
+    ) is not None
+    assert store.contract_semantic_fact("robot-01", fact_key="tea.pref.v1") is True
+    assert store.active_semantic_facts("robot-01") == []
+    assert store.count("robot-01") == 2  # Original episode provenance preserved!
+
+    # Supersession links old fact -> new replacement.
+    store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="tea.pref.v1",
+        predicate="favorite_tea",
+        value="green tea",
+        source_event_ids=["ev_tea_old"],
+        confidence=0.9,
+        consent_epoch=1,
+        verified_at=100.0,
+    )
+    sup = store.supersede_semantic_fact(
+        "robot-01",
+        old_fact_key="tea.pref.v1",
+        new_fact_key="tea.pref.v2",
+        predicate="favorite_tea",
+        value="oolong",
+        source_event_ids=["ev_tea_new"],
+        confidence=0.95,
+        consent_epoch=1,
+        verified_at=200.0,
+    )
+    assert sup is not None and sup.value == "oolong"
+    assert [f.value for f in store.active_semantic_facts("robot-01")] == ["oolong"]
+
+
+def test_validated_observation_plan_and_planner_route(settings):
+    """#221: unified observation validation, dedup, capacity telemetry & FastAPI wiring."""
+    intents = {
+        "power-status": True,
+        "voice-context": True,
+        "look": False,
+        "status": False,
+        "aux-status": True,
+        "latest-pickup": True,
+        "interaction-context": True,
+    }
+    plan = validate_readonly_observation_plan(
+        [
+            {"route": "status"},  # Rewritten to power-status for battery-only
+            {"route": "power-status"},  # Deduped against rewritten power-status
+            {"route": "look"},  # Rejected because camera_enabled=False
+            {"route": "aux-status"},
+            {"route": "latest-pickup"},
+            {"route": "interaction-context"},  # Exceeds max_routes=3
+        ],
+        recall_only=False,
+        intents=intents,
+        camera_enabled=False,
+        memory_allowed=True,
+    )
+    assert plan.routes == ("power-status", "aux-status", "latest-pickup")
+    assert plan.deduped_routes == ("power-status",)
+    assert plan.rejected_routes == ("look",)
+    assert plan.capacity_exceeded is True
+
+    app = FastAPI()
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = False
+    settings.voice_memory_tools_enabled = True
+    robot_id = settings.robots[0].id
+    async def _fake_plan(_msgs):
+        return (
+            '{"tools":[{"route":"status"},{"route":"power-status"},'
+            '{"route":"voice-context"}]}'
+        )
+
+    app.state.runtime = SimpleNamespace(
+        conversation=SimpleNamespace(
+            chat=SimpleNamespace(readonly_tool_plan=_fake_plan)
+        ),
+        multimodal=SimpleNamespace(
+            _turn_epoch={robot_id: 1},
+            hub=SimpleNamespace(interaction_timeline=lambda *_a, **_kw: []),
+        ),
+    )
+    register_readonly_planner_routes(app, settings, authorize=lambda: None)
+    client = TestClient(app)
+    resp = client.post(
+        f"/v1/pet/{robot_id}/plan-readonly",
+        json={"transcript": "check my battery level and what did i say"},
+    )
+    assert resp.status_code == 200
+    assert [tool["route"] for tool in resp.json()["tools"]] == [
+        "power-status",
+        "voice-context",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_memory_admission_controller_fairness_coalesce_receipt_and_shutdown():
+    """#230: per-robot fairness, compatible-key coalescing, required receipts & runtime drain."""
+    clock = [100.0]
+    ctrl = MemoryAdmissionController(
+        optional_workers=4,
+        per_robot_optional_limit=1,
+        reserved_required_slots=1,
+        coalesce_max_age_s=2.0,
+        clock=lambda: clock[0],
+    )
+    try:
+        entered_r1 = threading.Event()
+        release_r1 = threading.Event()
+        executed_tags: list[str] = []
+
+        t1 = asyncio.create_task(
+            ctrl.submit_optional(
+                request_id="opt-1",
+                robot_id="robot-01",
+                source="touch",
+                kind="pet_touch",
+                consent_epoch=1,
+                observed_at=100.0,
+                write=lambda: (
+                    entered_r1.set(),
+                    release_r1.wait(timeout=2.0),
+                    executed_tags.append("r1-first"),
+                )[-1],
+            )
+        )
+        while not entered_r1.is_set():
+            await asyncio.sleep(0.01)
+
+        # Compatible same-key optional burst coalesces safely without spawning extra worker.
+        coal = await ctrl.submit_optional(
+            request_id="opt-1b",
+            robot_id="robot-01",
+            source="touch",
+            kind="pet_touch",
+            consent_epoch=1,
+            observed_at=100.2,
+            write=lambda: executed_tags.append("r1-coalesced"),
+        )
+        assert coal.coalesced is True and coal.committed is False
+
+        # Distinct kind cannot coalesce and hits per-robot quota=1 without blocking robot-02!
+        with pytest.raises(MemoryWriteBackpressure):
+            await ctrl.submit_optional(
+                request_id="opt-distinct",
+                robot_id="robot-01",
+                source="camera",
+                kind="scene_changed",
+                consent_epoch=1,
+                observed_at=100.3,
+                write=lambda: None,
+            )
+
+        # Another robot (robot-02) progresses freely on optional lane while robot-01 is saturated!
+        r2_rec = await ctrl.submit_optional(
+            request_id="opt-r2",
+            robot_id="robot-02",
+            source="touch",
+            kind="pet_touch",
+            consent_epoch=1,
+            observed_at=100.3,
+            write=lambda: executed_tags.append("r2"),
+        )
+        assert r2_rec.committed is True
+
+        # Dedicated required lane succeeds with explicit MemoryCommitReceipt & idempotent retry.
+        req_calls = [0]
+
+        def req_write():
+            req_calls[0] += 1
+
+        req_rec = await ctrl.submit_required(
+            request_id="req-1", robot_id="robot-01", write=req_write
+        )
+        req_rec_dup = await ctrl.submit_required(
+            request_id="req-1", robot_id="robot-01", write=req_write
+        )
+        assert req_rec.committed is True and req_rec == req_rec_dup
+        assert req_calls[0] == 1
+
+        # Failing required write records committed=False with error name (never false success).
+        def fail_write():
+            raise RuntimeError("sqlite busy")
+
+        fail_rec = await ctrl.submit_required(
+            request_id="req-fail", robot_id="robot-01", write=fail_write
+        )
+        assert fail_rec.committed is False and fail_rec.error == "RuntimeError"
+
+        # Seal & drain waits honestly for unsettled transaction + operator drain hook.
+        assert await ctrl.seal_and_drain(timeout_s=0.02) is False
+        release_r1.set()
+        await t1
+        extra_drained = [False]
+
+        async def extra_drain():
+            extra_drained[0] = True
+
+        assert await ctrl.seal_and_drain(timeout_s=1.0, extra_drain=extra_drain) is True
+        assert extra_drained[0] is True
+        with pytest.raises(MemoryWriteBackpressure):
+            await ctrl.submit_required(
+                request_id="req-after-seal", robot_id="robot-01", write=lambda: None
+            )
+    finally:
+        ctrl.close()
+
+    # Runtime.close drains _drain_operator_memory_mutations alongside optional_memory_writer.
+    drained_op = asyncio.Event()
+
+    async def op_drain():
+        drained_op.set()
+
+    async def noop_async():
+        return None
+
+    rt = Runtime.__new__(Runtime)
+    rt._room_dispatch_lock = threading.Lock()
+    rt._room_dispatch_pending = None
+    rt._room_dispatch_enqueued = False
+    rt._voice_task = None
+    rt.multimodal = None
+    rt.settings = SimpleNamespace(mode="simulation", robots=[])
+    rt.coordinator = SimpleNamespace(
+        robots=lambda: (),
+        close=noop_async,
+        shutdown_stop_failures={},
+        vision=SimpleNamespace(close=noop_async),
+    )
+    rt.pet = SimpleNamespace(close=noop_async)
+    rt.conversation = SimpleNamespace(stop=noop_async)
+    rt.client = SimpleNamespace(aclose=noop_async)
+    rt._drain_operator_memory_mutations = op_drain
+    rt._has_pending_memory_mutations = lambda: not drained_op.is_set()
+    await rt.close()
+    assert drained_op.is_set()
+    assert rt.process_shutdown_confirmed is True

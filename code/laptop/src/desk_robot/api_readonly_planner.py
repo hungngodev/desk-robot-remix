@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .async_tool_scheduler import validate_readonly_observation_plan
 from .brain_context import (
     compose_brain_context,
     host_stop_timeline,
@@ -281,31 +282,15 @@ def _select_routes(
     camera_enabled: bool, memory_allowed: bool,
 ) -> list[str]:
     """Filter bounded untrusted proposals without performing any tool call."""
-    allowed = {
-        "look", "status", "power-status", "aux-status",
-        "latest-pickup", "interaction-context", "voice-context",
-    }
-    picked: list[str] = []
-    # Scan at most eight proposals and accept at most three distinct routes.
-    for item in choices[:8] if isinstance(choices, list) else []:
-        route = item.get("route") if isinstance(item, dict) else None
-        if route == "status" and intents["power-status"] and not intents["status"]:
-            # Battery-only requests must use the WROOM fuel gauge source.
-            route = "power-status"
-        if not isinstance(route, str) or route not in allowed or route in picked:
-            continue
-        if not intents.get(route, False):
-            continue
-        if recall_only and route != "voice-context":
-            continue
-        if route == "look" and not camera_enabled:
-            continue
-        if route == "voice-context" and not memory_allowed:
-            continue
-        picked.append(route)
-        if len(picked) == 3:
-            break
-    return picked
+    return list(
+        validate_readonly_observation_plan(
+            choices,
+            recall_only=recall_only,
+            intents=intents,
+            camera_enabled=camera_enabled,
+            memory_allowed=memory_allowed,
+        ).routes
+    )
 
 
 def _filter_timeline(

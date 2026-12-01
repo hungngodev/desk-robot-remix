@@ -1274,12 +1274,25 @@ class Runtime:
         # Audio STOP must never wait on SQLite. Drain only at runtime
         # shutdown, after speech and the optional memory producers stop.
         from .memory_worker import optional_memory_writer
+        op_drain = getattr(self, "_drain_operator_memory_mutations", None)
+        has_op_pending = getattr(self, "_has_pending_memory_mutations", None)
+
+        async def _drain_all_memory_writes() -> None:
+            await optional_memory_writer.drain()
+            if callable(op_drain):
+                await op_drain()
+
+        def _any_memory_pending() -> bool:
+            return optional_memory_writer.has_pending() or (
+                callable(has_op_pending) and bool(has_op_pending())
+            )
+
         memory_drain = getattr(self, "_unsettled_memory_drain", None)
-        if optional_memory_writer.has_pending() or (
+        if _any_memory_pending() or (
             memory_drain is not None and not memory_drain.done()
         ):
             if memory_drain is None or memory_drain.done():
-                memory_drain = asyncio.create_task(optional_memory_writer.drain())
+                memory_drain = asyncio.create_task(_drain_all_memory_writes())
                 self._unsettled_memory_drain = memory_drain
                 memory_drain.add_done_callback(
                     lambda done: None if done.cancelled() else done.exception()
@@ -1290,7 +1303,7 @@ class Runtime:
 
             self.process_shutdown_confirmed = False
             await step("Optional memory writes", wait_memory_drain, 4.0)
-            if memory_drain.done() and not optional_memory_writer.has_pending():
+            if memory_drain.done() and not _any_memory_pending():
                 self._unsettled_memory_drain = None
                 self.process_shutdown_confirmed = not errors
             else:
@@ -1303,8 +1316,8 @@ class Runtime:
                             "process shutdown unconfirmed while SQLite worker finishes"
                         )
         else:
-            await step("Optional memory writes", optional_memory_writer.drain, 4.0)
-            if optional_memory_writer.has_pending():
+            await step("Optional memory writes", _drain_all_memory_writes, 4.0)
+            if _any_memory_pending():
                 self.process_shutdown_confirmed = False
             else:
                 self._unsettled_memory_drain = None
