@@ -67,6 +67,8 @@ class _Attention:
     voice_at: float = -math.inf
     voice_active: bool = False
     human_turns: int = 0
+    voice_turn_gen: tuple[str | None, int] | None = None
+    owner_token: int | None = None
     asr: str = ""
     asr_at: float = -math.inf
     # Ordering fence survives retraction of the associated private text.
@@ -199,9 +201,23 @@ class AttentionLedger:
         state = self._state(robot_id)
         return at > state.cleared_at and at >= max(state.voice_at, state.asr_order_at)
 
-    def human_started(self, robot_id: str, at: float) -> None:
+    def human_started(
+        self,
+        robot_id: str,
+        at: float,
+        *,
+        source_turn_gen: int | None = None,
+        bridge_session_id: str | None = None,
+    ) -> None:
         _clock(at)
         state = self._state(robot_id)
+        if source_turn_gen is not None and state.voice_turn_gen is not None:
+            prior_session, prior_gen = state.voice_turn_gen
+            if bridge_session_id == prior_session:
+                if source_turn_gen < prior_gen:
+                    return
+                if source_turn_gen > 0 and source_turn_gen == prior_gen:
+                    return
         if at <= max(state.voice_at, state.cleared_at):
             return
         state.interrupted_asr = None
@@ -227,6 +243,8 @@ class AttentionLedger:
         state.voice_at = at
         state.voice_active = True
         state.human_turns += 1
+        if source_turn_gen is not None:
+            state.voice_turn_gen = (bridge_session_id, source_turn_gen)
         # The new human has priority even if their next words are too short
         # for a finished ASR transcript. Do not keep the previous model guess
         # labelled as the current task during that silence.
@@ -235,11 +253,31 @@ class AttentionLedger:
             state.asr_consent_generation = None
             state.last_heard_id = None
 
-    def human_ended(self, robot_id: str, at: float) -> None:
+    def human_ended(
+        self,
+        robot_id: str,
+        at: float,
+        *,
+        source_turn_gen: int | None = None,
+        bridge_session_id: str | None = None,
+    ) -> None:
         _clock(at)
         state = self._state(robot_id)
+        if source_turn_gen is not None and state.voice_turn_gen is not None:
+            prior_session, prior_gen = state.voice_turn_gen
+            if (
+                bridge_session_id is not None
+                and prior_session is not None
+                and bridge_session_id != prior_session
+            ):
+                return
+            if bridge_session_id == prior_session and source_turn_gen < prior_gen:
+                return
         if at >= state.voice_at:
             state.voice_active = False
+
+    def set_owner_token(self, robot_id: str, owner_token: int | None) -> None:
+        self._state(robot_id).owner_token = owner_token
 
     def heard(
         self, robot_id: str, event_id: str, transcript: str, at: float, *,
@@ -339,7 +377,7 @@ class AttentionLedger:
                 and not reconciles_pending
                 and not 0 <= at - max(state.asr_at, state.sent_at) <= 120):
             return False
-        if state.sensor_edges and at < state.sensor_edges[-1][1]:
+        if not reconciles_pending and state.sensor_edges and at < state.sensor_edges[-1][1]:
             return False
         if kind in TOUCH_EVENT_KINDS:
             burst = state.touch_burst
@@ -392,7 +430,16 @@ class AttentionLedger:
             )
             state.sensor_edges.remove(victim)
             state.sensor_details.pop(victim[0], None)
-        state.sensor_edges.append((kind, at, state.generation))
+        edge = (kind, at, state.generation)
+        if reconciles_pending and state.sensor_edges and at < state.sensor_edges[-1][1]:
+            ordered = sorted([*state.sensor_edges, edge], key=lambda item: item[1])
+            state.sensor_edges.clear()
+            if state.sensor_edges.maxlen is not None:
+                state.sensor_edges.extend(ordered[-state.sensor_edges.maxlen:])
+            else:
+                state.sensor_edges.extend(ordered)
+        else:
+            state.sensor_edges.append(edge)
         if detail is not None:
             state.sensor_details[kind] = detail
         else:
@@ -573,11 +620,17 @@ class AttentionLedger:
             "physical_action_verified": False,
         }]
 
-    def clear(self, robot_id: str) -> None:
+    def clear(self, robot_id: str, *, owner_token: int | None = None) -> None:
         # Drop private transient context while preserving an ever-increasing
         # activity lease. An old completion must never match a new topic after
         # an operator reset, consent revoke or optional ledger failure.
         prior = self._state(robot_id)
+        if (
+            owner_token is not None
+            and prior.owner_token is not None
+            and owner_token != prior.owner_token
+        ):
+            return
         # Retraction is not a new VAD epoch. Preserve only bounded opaque
         # receipt identities and ordering metadata, never the private words.
         self._robots[robot_id] = _Attention(
@@ -591,6 +644,7 @@ class AttentionLedger:
                 prior.sensor_edges[-1][1] if prior.sensor_edges else -math.inf,
             ),
             voice_at=prior.voice_at,
+            voice_turn_gen=prior.voice_turn_gen,
             asr_order_at=prior.asr_order_at,
             heard_ids=deque(prior.heard_ids, maxlen=prior.heard_ids.maxlen),
         )

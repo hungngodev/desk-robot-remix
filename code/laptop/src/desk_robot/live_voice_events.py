@@ -6,7 +6,10 @@ No microphone samples, camera images, commands, or motor permits pass here.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -29,10 +32,49 @@ def _defer_end_for_active_peer(
     )
 
 
+@dataclass(frozen=True)
+class VoiceInterruptEvent:
+    """Metadata-enriched voice interrupt event from the desk-robot bridge."""
+
+    robot_id: str
+    kind: str
+    seq: int | None = None
+    voice_turn_generation: int | None = None
+    bridge_session_id: str | None = None
+    source_event_at_us: int | None = None
+
+
+def _callback_accepts_event(cb: Any) -> bool:
+    try:
+        params = list(inspect.signature(cb).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [
+        p for p in params
+        if p.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    return len(positional) >= 3 or any(
+        p.kind is inspect.Parameter.VAR_POSITIONAL for p in params
+    )
+
+
+def _int_or_none(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
 class VoiceEventListener:
     def __init__(
         self, client: httpx.AsyncClient, *, url: str, token: str,
-        robot_ids: set[str], on_interrupt: Callable[[str, str], Awaitable[None]],
+        robot_ids: set[str],
+        on_interrupt: (
+            Callable[[str, str], Awaitable[None]]
+            | Callable[[str, str, VoiceInterruptEvent], Awaitable[None]]
+        ),
         on_global_interrupt: Callable[[str], Awaitable[None]] | None = None,
         on_monitor_ready: Callable[[bool], Awaitable[None]] | None = None,
         on_speech_snapshot: Callable[[frozenset[str]], Awaitable[None]] | None = None,
@@ -166,6 +208,39 @@ class VoiceEventListener:
         )
         response.raise_for_status()
         data = response.json()
+        headers = getattr(response, "headers", None)
+        if headers:
+            session_id = (
+                headers.get("X-Desk-Robot-Bridge-Session")
+                or headers.get("x-desk-robot-bridge-session")
+            )
+            if isinstance(session_id, str) and session_id.strip():
+                self._bridge_session_id = session_id.strip()
+            ts_raw = (
+                headers.get("X-Desk-Robot-Event-Timestamps")
+                or headers.get("x-desk-robot-event-timestamps")
+            )
+            if isinstance(ts_raw, str) and ts_raw.strip():
+                try:
+                    parsed_ts = json.loads(ts_raw)
+                except ValueError:
+                    parsed_ts = None
+                if isinstance(parsed_ts, dict):
+                    ts_store = getattr(self, "_event_timestamps_us", None)
+                    if ts_store is None:
+                        ts_store = {}
+                        self._event_timestamps_us = ts_store
+                    for k, v in parsed_ts.items():
+                        try:
+                            seq_key = int(k)
+                        except (TypeError, ValueError):
+                            continue
+                        ts_val = _int_or_none(v)
+                        if ts_val is not None:
+                            ts_store[seq_key] = ts_val
+                    while len(ts_store) > 256:
+                        oldest = next(iter(ts_store))
+                        del ts_store[oldest]
         if (not isinstance(data, dict) or type(data.get("cursor")) is not int
                 or not 0 <= data["cursor"] <= 0x7fffffffffffffff
                 or type(data.get("reset")) is not bool
@@ -374,9 +449,42 @@ class VoiceEventListener:
                 self.handled += 1
                 continue
             if task is None:
-                task = asyncio.create_task(
-                    self.on_interrupt(event["robot_id"], event["kind"])
-                )
+                accepts = getattr(self, "_accepts_event_arg", None)
+                if accepts is None:
+                    accepts = _callback_accepts_event(self.on_interrupt)
+                    self._accepts_event_arg = accepts
+                if accepts:
+                    seq = _int_or_none(event.get("seq"))
+                    ts_store = getattr(self, "_event_timestamps_us", None) or {}
+                    raw_ts = event.get("source_event_at_us")
+                    raw_session = event.get("bridge_session_id")
+                    voice_event = VoiceInterruptEvent(
+                        robot_id=event["robot_id"],
+                        kind=event["kind"],
+                        seq=seq,
+                        voice_turn_generation=_int_or_none(
+                            event.get("voice_turn_generation")
+                        ),
+                        bridge_session_id=(
+                            raw_session
+                            if isinstance(raw_session, str) and raw_session
+                            else getattr(self, "_bridge_session_id", None)
+                        ),
+                        source_event_at_us=(
+                            _int_or_none(raw_ts)
+                            if raw_ts is not None
+                            else (ts_store.get(seq) if seq is not None else None)
+                        ),
+                    )
+                    task = asyncio.create_task(
+                        self.on_interrupt(
+                            event["robot_id"], event["kind"], voice_event
+                        )
+                    )
+                else:
+                    task = asyncio.create_task(
+                        self.on_interrupt(event["robot_id"], event["kind"])
+                    )
                 self._event_task = task
                 self._event_sequence = seq
                 self._event_task_generation = self._event_generation

@@ -15,6 +15,7 @@ import base64
 import binascii
 import ipaddress
 import os
+from collections import deque
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -180,6 +181,19 @@ def _decode_audio_delta(encoded: object, *, max_bytes: int) -> bytes:
     return pcm
 
 
+@dataclass(frozen=True)
+class RetiringPlaybackTarget:
+    """Bounded record for audio-bearing interrupted output awaiting final drain cutoff."""
+
+    response_id: str
+    generation: int
+    generated_bytes: int
+    last_played_ms: int
+    finalized: bool = False
+    cutoff_ms: int | None = None
+    cutoff_unknown: bool = False
+
+
 class OmniDuplexWire:
     INPUT_RATE = 16000
     OUTPUT_RATE = 24000
@@ -187,6 +201,7 @@ class OmniDuplexWire:
     MAX_IMAGE_BYTES = MAX_IMAGE_BYTES
     MAX_OUTPUT_BYTES = 96_000  # A two-second 24k PCM16 response unit.
     MAX_RESPONSES_PER_SESSION = 4096  # Bound replay state; reconnect on exhaustion.
+    MAX_RETIRING_TARGETS = 16
 
     def __init__(self, *, model: str = "openbmb/MiniCPM-o-4_5",
                  instructions: str = "You are a helpful desk companion."):
@@ -217,6 +232,8 @@ class OmniDuplexWire:
         self._min_server_epoch: int | None = None
         self._interrupted = False
         self._response_ids_seen: set[str] = set()
+        self._retiring_targets: dict[tuple[str, int], RetiringPlaybackTarget] = {}
+        self._retiring_order: deque[tuple[str, int]] = deque()
 
     def session_update(self) -> dict:
         return {
@@ -311,6 +328,29 @@ class OmniDuplexWire:
 
     def interrupt(self) -> tuple[dict, ...]:
         """Cancel stale backend speech; the separate head MUST flush its DMA."""
+        if self.response_id is not None and self.generated_bytes > 0:
+            key = (self.response_id, self.epoch)
+            if key not in self._retiring_targets:
+                while len(self._retiring_targets) >= self.MAX_RETIRING_TARGETS:
+                    oldest_finalized = next(
+                        (
+                            k for k in self._retiring_order
+                            if self._retiring_targets.get(k) is not None
+                            and self._retiring_targets[k].finalized
+                        ),
+                        None,
+                    )
+                    if oldest_finalized is None:
+                        raise RuntimeError("Retiring playback ledger capacity exceeded")
+                    self._retiring_order.remove(oldest_finalized)
+                    self._retiring_targets.pop(oldest_finalized, None)
+                self._retiring_targets[key] = RetiringPlaybackTarget(
+                    response_id=self.response_id,
+                    generation=self.epoch,
+                    generated_bytes=self.generated_bytes,
+                    last_played_ms=self.played_ms,
+                )
+                self._retiring_order.append(key)
         self.epoch += 1
         self._interrupted = True
         # Both response.cancel AND output_audio_buffer.clear advance the
@@ -540,4 +580,70 @@ class OmniDuplexWire:
             "played_ms": actually_played_ms,
             "committed_ms": actually_played_ms,
             "truncate": truncate,
+        }
+
+    def finalize_interrupted_playback(
+        self,
+        *,
+        response_id: str,
+        generation: int,
+        played_ms: int | None = None,
+        cutoff_unknown: bool = False,
+    ) -> dict:
+        """Finalize one interrupted audio-bearing target without re-enabling output."""
+        if (
+            not isinstance(response_id, str)
+            or not response_id
+            or type(generation) is not int
+            or type(cutoff_unknown) is not bool
+        ):
+            raise ValueError("Invalid interrupted playback finalization target")
+        key = (response_id, generation)
+        target = self._retiring_targets.get(key)
+        if target is None or target.finalized:
+            raise ValueError("No active retiring playback target")
+        if cutoff_unknown:
+            if played_ms is not None:
+                raise ValueError("Unknown cutoff cannot simultaneously report played_ms")
+            self._retiring_targets[key] = RetiringPlaybackTarget(
+                response_id=target.response_id,
+                generation=target.generation,
+                generated_bytes=target.generated_bytes,
+                last_played_ms=target.last_played_ms,
+                finalized=True,
+                cutoff_ms=None,
+                cutoff_unknown=True,
+            )
+            return {
+                "type": "playback.finalized",
+                "response_id": response_id,
+                "generation": generation,
+                "played_ms": None,
+                "cutoff_unknown": True,
+                "history_requires_reconciliation": True,
+            }
+        max_ms = target.generated_bytes * 1000 // (self.OUTPUT_RATE * 2)
+        if (
+            type(played_ms) is not int
+            or played_ms < target.last_played_ms
+            or played_ms > max_ms
+        ):
+            raise ValueError("Invalid interrupted playback cutoff evidence")
+        self._retiring_targets[key] = RetiringPlaybackTarget(
+            response_id=target.response_id,
+            generation=target.generation,
+            generated_bytes=target.generated_bytes,
+            last_played_ms=target.last_played_ms,
+            finalized=True,
+            cutoff_ms=played_ms,
+            cutoff_unknown=False,
+        )
+        return {
+            "type": "playback.finalized",
+            "response_id": response_id,
+            "generation": generation,
+            "played_ms": played_ms,
+            "committed_ms": played_ms,
+            "cutoff_unknown": False,
+            "history_requires_reconciliation": False,
         }

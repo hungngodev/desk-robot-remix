@@ -70,6 +70,8 @@ async def encode_opus_owned(audio: bytes) -> list[bytes]:
     return await asyncio.wrap_future(future)
 
 
+BRIDGE_SESSION_ID: str = secrets.token_hex(6)
+voice_event_timestamps: deque[tuple[int, int]] = deque(maxlen=128)
 # Retain the PR #7 device-specific generation fence for queued or encoding TTS.
 interrupt_generation: dict[str, int] = {}
 # Each real current-head human speech start supersedes tool results from
@@ -221,6 +223,7 @@ def record_human_voice(conn, kind: str) -> bool:
         voice_turn_generation[device] = voice_turn_generation.get(device, 0) + 1
         _invalidate_tool_turn(device)
     voice_event_cursor += 1
+    voice_event_timestamps.append((voice_event_cursor, time.monotonic_ns() // 1000))
     voice_event_history.append({
         "seq": voice_event_cursor, "robot_id": robot_id,
         "kind": kind,
@@ -228,6 +231,17 @@ def record_human_voice(conn, kind: str) -> bool:
                   else "xiaozhi_aec_vad",
         "voice_turn_generation": voice_turn_generation.get(device, 0),
     })
+    if kind in ("speech_start", "normal", "group"):
+        try:
+            native = _native_adapter()
+        except Exception:
+            native = None
+        mark_fn = getattr(native, "mark_human_onset_for_preroll", None)
+        if callable(mark_fn):
+            try:
+                mark_fn(device)
+            except Exception:
+                pass
     if kind in ("speech_start", "normal", "group"):
         try:
             native = _native_adapter()
@@ -1137,7 +1151,12 @@ def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) ->
         raise ValueError("Passive initiative must own exactly one robot")
     native = _native_adapter()
     if native is not None and any(
-        native.active(device) for device in device_map().values()
+        (
+            floor_fn(device)
+            if callable(floor_fn := getattr(native, "owns_speech_floor", None))
+            else native.active(device)
+        )
+        for device in device_map().values()
     ):
         raise RuntimeError("Native realtime model owns the shared fleet speech floor")
     if passive:
@@ -1377,27 +1396,50 @@ async def _handle_voice_events(request):
     if after > 0x7fffffffffffffff:
         raise ValueError("Voice event cursor out of range")
     if request.query.get("bootstrap") == "1":
-        return web.json_response({
-            "cursor": voice_event_cursor, "events": [],
-            "reset": False, "lost": False,
-            "active_human_robots": active_idle_speech_robots(),
-            "voice_turn_generations": current_voice_turn_generations(),
-        })
+        return web.json_response(
+            {
+                "cursor": voice_event_cursor, "events": [],
+                "reset": False, "lost": False,
+                "active_human_robots": active_idle_speech_robots(),
+                "voice_turn_generations": current_voice_turn_generations(),
+            },
+            headers={
+                "X-Desk-Robot-Bridge-Session": BRIDGE_SESSION_ID,
+                "X-Desk-Robot-Event-Timestamps": "{}",
+            },
+        )
     if after > voice_event_cursor:
-        return web.json_response({
-            "cursor": voice_event_cursor, "events": [],
-            "reset": True, "lost": False,
+        return web.json_response(
+            {
+                "cursor": voice_event_cursor, "events": [],
+                "reset": True, "lost": False,
+                "active_human_robots": active_idle_speech_robots(),
+                "voice_turn_generations": current_voice_turn_generations(),
+            },
+            headers={
+                "X-Desk-Robot-Bridge-Session": BRIDGE_SESSION_ID,
+                "X-Desk-Robot-Event-Timestamps": "{}",
+            },
+        )
+    earliest = voice_event_history[0]["seq"] if voice_event_history else voice_event_cursor + 1
+    events = [item for item in voice_event_history if item["seq"] > after]
+    event_seqs = {item["seq"] for item in events}
+    ts_map = {
+        str(seq): ts for seq, ts in voice_event_timestamps if seq in event_seqs
+    }
+    return web.json_response(
+        {
+            "cursor": voice_event_cursor,
+            "events": events,
+            "reset": False, "lost": after < earliest - 1,
             "active_human_robots": active_idle_speech_robots(),
             "voice_turn_generations": current_voice_turn_generations(),
-        })
-    earliest = voice_event_history[0]["seq"] if voice_event_history else voice_event_cursor + 1
-    return web.json_response({
-        "cursor": voice_event_cursor,
-        "events": [item for item in voice_event_history if item["seq"] > after],
-        "reset": False, "lost": after < earliest - 1,
-        "active_human_robots": active_idle_speech_robots(),
-        "voice_turn_generations": current_voice_turn_generations(),
-    })
+        },
+        headers={
+            "X-Desk-Robot-Bridge-Session": BRIDGE_SESSION_ID,
+            "X-Desk-Robot-Event-Timestamps": json.dumps(ts_map, separators=(",", ":")),
+        },
+    )
 
 
 def create_app():
