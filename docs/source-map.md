@@ -42,7 +42,7 @@ delivered cap, physical HOLD, or license requirements.
 
 ### Mac package
 
-All 74 direct Python modules, including the package initializer.
+All 75 direct Python modules, including the package initializer.
 API and policy helpers are part of the same runtime, not additional services.
 
 | File | Responsibility |
@@ -97,6 +97,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [personality_policy.py](../code/laptop/src/desk_robot/personality_policy.py) | Cosmetic personality and optional initiative timing |
 | [pet.py](../code/laptop/src/desk_robot/pet.py) | Explicitly enabled pet initiative and speech orchestration |
 | [private_files.py](../code/laptop/src/desk_robot/private_files.py) | Private file, directory and SQLite path utilities |
+| [proactive_brain.py](../code/laptop/src/desk_robot/proactive_brain.py) | Modular proactive deliberation and read-only context receipts |
 | [range_context.py](../code/laptop/src/desk_robot/range_context.py) | Nearby range evidence caveats for visual guesses |
 | [realtime_omni_protocol.py](../code/laptop/src/desk_robot/realtime_omni_protocol.py) | Opt-in native duplex wire protocol, not a second speaker |
 | [room_station.py](../code/laptop/src/desk_robot/room_station.py) | Read-only opt-in USB room sensor feed validation |
