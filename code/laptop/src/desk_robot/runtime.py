@@ -802,7 +802,9 @@ class Runtime:
             ) from failures[0]
         self._confirm_voice_stop(stop_attempt)
 
-    async def _on_voice_interrupt(self, robot_id: str, kind: str) -> None:
+    async def _on_voice_interrupt(
+        self, robot_id: str, kind: str, event: object | None = None,
+    ) -> None:
         if getattr(self, "_closed", False):
             return
         if robot_id not in {robot.id for robot in self.settings.robots}:
@@ -810,6 +812,12 @@ class Runtime:
         # The listener validated this real VAD edge. Fence any earlier
         # asynchronously recovering server snapshot before changing leases.
         self._voice_edge_generation = getattr(self, "_voice_edge_generation", 0) + 1
+        source_turn_gen = getattr(event, "voice_turn_generation", None)
+        if not isinstance(source_turn_gen, int) or isinstance(source_turn_gen, bool):
+            source_turn_gen = None
+        bridge_session_id = getattr(event, "bridge_session_id", None)
+        if not isinstance(bridge_session_id, str) or not bridge_session_id:
+            bridge_session_id = None
         attention = getattr(self, "attention", None)
         speech_active = getattr(self, "_voice_speech_active", None)
         if speech_active is None:
@@ -818,13 +826,23 @@ class Runtime:
         coord = getattr(self, "coordinator", None)
         sync_voice = getattr(coord, "set_voice_state", None)
         if attention is not None and kind in ("speech_start", "normal", "group"):
-            attention.human_started(robot_id, time.monotonic())
+            attention.human_started(
+                robot_id,
+                time.monotonic(),
+                source_turn_gen=source_turn_gen,
+                bridge_session_id=bridge_session_id,
+            )
         if kind == "speech_end":
             speech_active.discard(robot_id)
             if callable(sync_voice):
                 sync_voice(active_robots=speech_active)
             if attention is not None:
-                attention.human_ended(robot_id, time.monotonic())
+                attention.human_ended(
+                    robot_id,
+                    time.monotonic(),
+                    source_turn_gen=source_turn_gen,
+                    bridge_session_id=bridge_session_id,
+                )
             # A real VAD-negative transition only slows camera sampling.
             # It MUST NOT stop current Xiaozhi playback or clear the last
             # visual evidence needed by the human's just-finished question.

@@ -64,6 +64,9 @@ class NativeSpokenRequest(BaseModel):
     event_id: str = Field(pattern=r"^omni_sent_[0-9a-f]{12}_[0-9a-f]{20}$")
     model_text: str = Field(min_length=1, max_length=200)
     sent_at_us: int = Field(gt=0, le=9_223_372_036_854_775_807, strict=True)
+    source_turn_generation: int | None = Field(default=None, ge=0, strict=True)
+    bridge_session_id: str | None = Field(default=None, min_length=1, max_length=64)
+    response_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 
@@ -476,17 +479,28 @@ def register_native_omni_routes(
         # receipt sent in the first microsecond of the new grant.
         if request.sent_at_us < int(settings.camera_consent_started_at * 1_000_000):
             raise HTTPException(403, "Native sent receipt predates current live consent")
-        added = visual.hub.remember_native_spoken(
-            robot_id, request.event_id, request.model_text, sent_at,
+        turn_is_current = (
+            request.source_turn_generation is None
+            or _voice_turn_generation_current(
+                app.state.runtime, robot_id, request.source_turn_generation
+            )
         )
-        attention = getattr(app.state.runtime, "attention", None)
-        if added and attention is not None and settings.voice_vision_tools_enabled:
-            # This receipt proves the server forwarded encoded audio, not
-            # that the XIAO speaker acoustically played every word.
-            attention.sent(robot_id, request.model_text, sent_at)
+        added = False
+        attention_sent = True
+        if turn_is_current:
+            added = visual.hub.remember_native_spoken(
+                robot_id, request.event_id, request.model_text, sent_at,
+            )
+            attention = getattr(app.state.runtime, "attention", None)
+            if added and attention is not None and settings.voice_vision_tools_enabled:
+                # This receipt proves the server forwarded encoded audio, not
+                # that the XIAO speaker acoustically played every word.
+                attention_sent = (
+                    attention.sent(robot_id, request.model_text, sent_at) is not False
+                )
         return {
             "robot_id": robot_id,
-            "ephemeral_context_added": added,
+            "ephemeral_context_added": bool(added and attention_sent),
             "retained_on_disk": False,
             "source": "native_model_text_opus_sent_playback_unverified",
             "audio_playback_verified": False,

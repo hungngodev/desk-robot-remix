@@ -143,6 +143,12 @@ async def measure(head, robot_id: str, *, seconds: float,
     first: dict | None = None
     last: dict | None = None
     first_receipt_ns = last_receipt_ns = 0
+    first_mono: float | None = None
+    last_mono: float | None = None
+    prev_mono: float | None = None
+    max_poll_gap_s = 0.0
+    gap_count = 0
+    gap_threshold_s = max(poll_period_s * 3.0, 0.5)
     errors: list[str] = []
     invalid_receipts = 0
     received = 0
@@ -182,9 +188,19 @@ async def measure(head, robot_id: str, *, seconds: float,
                 raise ValueError("Sense AEC counter reset or identity continuity lost")
             previous = sample
             received += 1
+            poll_mono = time.monotonic()
             if first is None:
                 first = sample
                 first_receipt_ns = receipt_ns
+                first_mono = poll_mono
+            if prev_mono is not None:
+                poll_gap_s = max(0.0, poll_mono - prev_mono)
+                if poll_gap_s > max_poll_gap_s:
+                    max_poll_gap_s = poll_gap_s
+                if poll_gap_s > gap_threshold_s:
+                    gap_count += 1
+            prev_mono = poll_mono
+            last_mono = poll_mono
             last = sample
             last_receipt_ns = receipt_ns
             integrity_failure_seen |= sample["reference_integrity_failed"]
@@ -202,11 +218,26 @@ async def measure(head, robot_id: str, *, seconds: float,
         if first is not None and last is not None else None
     )
     rate_report = _sample_rate_report(deltas, last_receipt_ns - first_receipt_ns)
+    first_receipt_span_s = (
+        round(max(0.0, last_mono - first_mono), 3)
+        if first_mono is not None and last_mono is not None else 0.0
+    )
+    expected_span_floor_s = max(
+        0.0, seconds - max(poll_period_s * 3.0, min(0.5, seconds * 0.5))
+    )
     return {
         "robot_id": robot_id,
         **rate_report,
         "head_boot": first["boot"] if first is not None else None,
         "elapsed_s": round(time.monotonic() - started, 3),
+        "first_receipt_span_s": first_receipt_span_s,
+        "max_poll_gap_s": round(max_poll_gap_s, 3),
+        "gap_count": gap_count,
+        "coverage_complete": (
+            received >= 2
+            and gap_count == 0
+            and first_receipt_span_s >= expected_span_floor_s
+        ),
         "samples": received,
         "probe_errors": invalid_receipts,
         "probe_error_details": errors,

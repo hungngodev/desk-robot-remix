@@ -1,0 +1,814 @@
+"""Deterministic integration & unit tests for Wave C full-duplex turn arbitration.
+
+Covers RFCs #210, #211, #214, #215, #220 (software), #227, #232, #233 (software), #234.
+No real hardware, audio devices, or network calls.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import importlib.util
+import json
+import sys
+import time
+import types
+from pathlib import Path
+from queue import Queue
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from desk_robot.attention import AttentionLedger
+from desk_robot.duplex_turn_arbiter import (
+    MicPreRollBuffer,
+    OverlapDecisionArbiter,
+    OverlapKey,
+    StopLatencyRecorder,
+    StopLatencyTrace,
+)
+from desk_robot.handling import HandlingGate
+from desk_robot.live_voice_events import VoiceEventListener, VoiceInterruptEvent
+from desk_robot.realtime_omni_protocol import OmniDuplexWire
+from desk_robot.runtime import Runtime
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_script(name: str):
+    path = ROOT / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"test_script_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_bridge(monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "test_sota_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    core = types.ModuleType("core")
+    core.__path__ = []
+    utils = types.ModuleType("core.utils")
+    utils.__path__ = []
+    dialogue = types.ModuleType("core.utils.dialogue")
+
+    class Message:
+        def __init__(self, role, content=None, uniq_id=None, tool_calls=None, tool_call_id=None):
+            self.role = role
+            self.content = content
+            self.uniq_id = uniq_id
+            self.tool_calls = tool_calls
+            self.tool_call_id = tool_call_id
+
+    dialogue.Message = Message
+    monkeypatch.setitem(sys.modules, "core", core)
+    monkeypatch.setitem(sys.modules, "core.utils", utils)
+    monkeypatch.setitem(sys.modules, "core.utils.dialogue", dialogue)
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)
+    monkeypatch.setenv(
+        "DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": "mac-01", "robot-02": "mac-02"})
+    )
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", module)
+    return module
+
+
+def _load_native(monkeypatch, bridge=None):
+    if bridge is None:
+        bridge = SimpleNamespace(
+            connections={},
+            robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
+            lease_stopping=False,
+            lease_ids=frozenset(),
+            lease_until=0.0,
+            speaker_lock=asyncio.Lock(),
+            human_speech_active=lambda: False,
+            voice_turn_generation={"mac-01": 1},
+            BRIDGE_SESSION_ID="bridge_s1",
+        )
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
+    spec = importlib.util.spec_from_file_location(
+        "desk_robot_native_omni",
+        ROOT / "laptop/server/overlay/desk_robot_native_omni.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    monkeypatch.setitem(sys.modules, "desk_robot_native_omni", module)
+    spec.loader.exec_module(module)
+    return module, bridge
+
+
+def _emit_audio_response(wire: OmniDuplexWire, response_id: str, ms: int = 200) -> None:
+    if wire._interrupted or wire._needs_new_input:
+        wire.append_audio(b"\x01\x00" * 960, speech=True)
+        wire.commit(final=True)
+    next_epoch = max(wire._server_epoch_seen, wire._min_server_epoch or 0)
+    wire.handle_event({
+        "type": "response.created",
+        "epoch": next_epoch,
+        "response": {"id": response_id},
+    })
+    wire.handle_event(_pcm16_delta_event(response_id, ms=ms, epoch=next_epoch))
+
+
+def _pcm16_delta_event(response_id: str, ms: int = 200, *, epoch: int = 0) -> dict:
+    pcm = b"\x01\x00" * (OmniDuplexWire.OUTPUT_RATE * ms // 1000)
+    return {
+        "type": "response.output_audio.delta",
+        "response_id": response_id,
+        "format": "pcm16",
+        "sample_rate_hz": OmniDuplexWire.OUTPUT_RATE,
+        "metadata": {"epoch": epoch},
+        "delta": base64.b64encode(pcm).decode("ascii"),
+    }
+
+
+def _imu_sample(
+    *,
+    acc=(0, 0, 16384),
+    boot_id=1,
+    sample_ms=1,
+    low_g_valid=True,
+    low_g_irq=False,
+    low_g_seq=0,
+):
+    return {
+        "motor": {"m0": 0, "m1": 0},
+        "drive_ms": 0,
+        "imu": {
+            "family": 4,
+            "gyro_id": 0x68,
+            "aux_id": 0,
+            "valid": True,
+            "acc": list(acc),
+            "gyro": [0, 0, 0],
+            "age_ms": 10,
+            "boot_id": boot_id,
+            "sample_ms": sample_ms,
+            "low_g_valid": low_g_valid,
+            "low_g_irq": low_g_irq,
+            "low_g_seq": low_g_seq,
+        },
+    }
+
+
+def test_overlap_decision_arbiter_backchannel_vs_interrupt():
+    arbiter = OverlapDecisionArbiter(max_pending_s=0.45)
+    k1 = OverlapKey("conn-1", "robot-01", output_generation=3, candidate_generation=1)
+    assert arbiter.begin_overlap(k1, now=10.0) == "pending_overlap"
+    assert arbiter.suppress_unsolicited_p3("robot-01", now=10.2) is True
+
+    # Listener backchannel while robot speaking does NOT commit human turn.
+    assert arbiter.resolve(k1, now=10.2, transcript="uh-huh", robot_speaking=True) == (
+        "backchannel",
+        False,
+    )
+    # Duplicate resolution of same key is idempotent no-op.
+    assert arbiter.resolve(k1, now=10.3, transcript="uh-huh", robot_speaking=True) == (
+        "backchannel",
+        False,
+    )
+
+    # Same word when robot is NOT speaking (e.g. answering a question) commits turn once.
+    k2 = OverlapKey("conn-1", "robot-01", output_generation=3, candidate_generation=2)
+    arbiter.begin_overlap(k2, now=11.0)
+    assert arbiter.resolve(k2, now=11.1, transcript="yes", robot_speaking=False) == (
+        "interrupt",
+        True,
+    )
+    assert arbiter.resolve(k2, now=11.2, transcript="yes", robot_speaking=False) == (
+        "interrupt",
+        False,
+    )
+
+    # Explicit stop / correction commits immediately.
+    k3 = OverlapKey("conn-1", "robot-01", output_generation=4, candidate_generation=3)
+    arbiter.begin_overlap(k3, now=12.0)
+    assert arbiter.resolve(k3, now=12.05, transcript="yeah wait actually", robot_speaking=True) == (
+        "interrupt",
+        True,
+    )
+
+    # Timeout / classifier failure / safety active all fail safe to interrupt.
+    k4 = OverlapKey("conn-1", "robot-01", output_generation=5, candidate_generation=4)
+    arbiter.begin_overlap(k4, now=13.0)
+    assert arbiter.resolve(k4, now=13.5, transcript="", robot_speaking=True) == (
+        "interrupt",
+        True,
+    )
+
+    k5 = OverlapKey("conn-1", "robot-01", output_generation=6, candidate_generation=5)
+    arbiter.begin_overlap(k5, now=14.0)
+    assert arbiter.resolve(k5, now=14.1, classifier_failed=True) == ("interrupt", True)
+
+    k6 = OverlapKey("conn-2", "robot-02", output_generation=1, candidate_generation=1)
+    arbiter.begin_overlap(k6, now=15.0)
+    arbiter.invalidate_connection("conn-2", robot_id="robot-02")
+    assert arbiter.suppress_unsolicited_p3("robot-02", now=15.1) is False
+    assert arbiter.resolve(k6, now=15.1, connection_current=False) == ("unknown", False)
+
+
+@pytest.mark.asyncio
+async def test_retried_vad_event_idempotent_and_preserves_current_asr():
+    """#210 & #214: retrying same source turn must not wipe active ASR or double-count."""
+    runtime = Runtime.__new__(Runtime)
+    runtime.settings = SimpleNamespace(robots=[SimpleNamespace(id="robot-01")])
+    runtime.attention = AttentionLedger(["robot-01"])
+    runtime.pet = SimpleNamespace(interrupt=lambda _rid: asyncio.sleep(0))
+    runtime.conversation = SimpleNamespace(stop=lambda: asyncio.sleep(0))
+
+    runtime.attention.begin_topic("robot-01", "active goal", 5.0)
+    ev1 = VoiceInterruptEvent(
+        robot_id="robot-01",
+        kind="speech_start",
+        seq=5,
+        voice_turn_generation=2,
+        bridge_session_id="sess_a",
+    )
+    await runtime._on_voice_interrupt("robot-01", "speech_start", ev1)
+    start_turns = runtime.attention._state("robot-01").human_turns
+    assert start_turns == 1
+
+    # Human finishes speaking their new words right before a retry of seq=5 arrives.
+    now = time.monotonic() + 0.05
+    assert runtime.attention.heard(
+        "robot-01",
+        "omni_001122334455_0123456789abcdef0123",
+        "check the mug on desk",
+        now,
+        consent_generation=1,
+    )
+    await runtime._on_voice_interrupt("robot-01", "speech_start", ev1)
+    assert runtime.attention._state("robot-01").human_turns == 1
+    assert runtime.attention.heard_is_current("robot-01", now) is True
+    assert runtime.attention._state("robot-01").asr == "check the mug on desk"
+
+    # Superseded speech_end from earlier gen or old session must NOT clear voice_active.
+    stale_end = VoiceInterruptEvent(
+        "robot-01", "speech_end", seq=4, voice_turn_generation=1, bridge_session_id="sess_a"
+    )
+    await runtime._on_voice_interrupt("robot-01", "speech_end", stale_end)
+    assert runtime.attention._state("robot-01").voice_active is True
+
+    old_session_end = VoiceInterruptEvent(
+        "robot-01", "speech_end", seq=9, voice_turn_generation=5, bridge_session_id="sess_old"
+    )
+    await runtime._on_voice_interrupt("robot-01", "speech_end", old_session_end)
+    assert runtime.attention._state("robot-01").voice_active is True
+
+    # Matching session/gen speech_end DOES clear voice_active.
+    curr_end = VoiceInterruptEvent(
+        "robot-01", "speech_end", seq=6, voice_turn_generation=2, bridge_session_id="sess_a"
+    )
+    await runtime._on_voice_interrupt("robot-01", "speech_end", curr_end)
+    assert runtime.attention._state("robot-01").voice_active is False
+
+
+@pytest.mark.asyncio
+async def test_listener_header_propagation_and_backward_compat_two_arg_callback():
+    received_3: list[VoiceInterruptEvent] = []
+    received_2: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("bootstrap") == "1":
+            return httpx.Response(
+                200,
+                json={"cursor": 0, "events": [], "reset": False, "lost": False,
+                      "active_human_robots": [], "voice_turn_generations": {"robot-01": 1}},
+                headers={"X-Desk-Robot-Bridge-Session": "br_hex01",
+                         "X-Desk-Robot-Event-Timestamps": "{}"},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "cursor": 1,
+                "events": [{"seq": 1, "robot_id": "robot-01", "kind": "speech_start",
+                            "source": "xiaozhi_server_vad", "voice_turn_generation": 2}],
+                "reset": False,
+                "lost": False,
+                "active_human_robots": ["robot-01"],
+                "voice_turn_generations": {"robot-01": 2},
+            },
+            headers={
+                "X-Desk-Robot-Bridge-Session": "br_hex01",
+                "X-Desk-Robot-Event-Timestamps": '{"1": 987654321}',
+            },
+        )
+
+    async def cb3(robot_id: str, kind: str, event: VoiceInterruptEvent) -> None:
+        assert (robot_id, kind) == (event.robot_id, event.kind)
+        received_3.append(event)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        listener3 = VoiceEventListener(
+            client, url="http://127.0.0.1:9999", token="t" * 32,
+            robot_ids={"robot-01"}, on_interrupt=cb3,
+        )
+        await listener3.poll()
+        await listener3.poll()
+        await asyncio.sleep(0.02)
+
+    assert len(received_3) == 1
+    assert received_3[0] == VoiceInterruptEvent(
+        robot_id="robot-01",
+        kind="speech_start",
+        seq=1,
+        voice_turn_generation=2,
+        bridge_session_id="br_hex01",
+        source_event_at_us=987654321,
+    )
+
+    async def cb2(robot_id: str, kind: str) -> None:
+        received_2.append((robot_id, kind))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        listener2 = VoiceEventListener(
+            client, url="http://127.0.0.1:9999", token="t" * 32,
+            robot_ids={"robot-01"}, on_interrupt=cb2,
+        )
+        await listener2.poll()
+        await listener2.poll()
+        await asyncio.sleep(0.02)
+
+    assert received_2 == [("robot-01", "speech_start")]
+
+
+def test_native_spoken_route_rejects_stale_turn_and_attention_clear_owner_token(settings):
+    from desk_robot.api_native_omni_routes import register_native_omni_routes
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings._camera_consent_started_at = 1.0
+    attention = AttentionLedger(["robot-01"])
+    remembered: list[str] = []
+
+    class FakeHub:
+        def remember_native_spoken(self, _rid, event_id, _text, _at):
+            remembered.append(event_id)
+            return True
+
+    runtime = SimpleNamespace(
+        attention=attention,
+        multimodal=SimpleNamespace(hub=FakeHub()),
+        _voice_turn_generations={"robot-01": 5},
+    )
+    app = FastAPI()
+    app.state.runtime = runtime
+    register_native_omni_routes(
+        app,
+        settings,
+        authorize=lambda: None,
+        coordinator=lambda: SimpleNamespace(robot=lambda _r: None),
+        native_pet_speech_policy=lambda *_a: {},
+    )
+    client = TestClient(app)
+    base_url = "/v1/pet/robot-01/omni-spoken"
+
+    # Stale turn generation (4 < 5): rejected BEFORE remember_native_spoken.
+    stale_resp = client.post(
+        base_url,
+        json={
+            "event_id": "omni_sent_001122334455_0123456789abcdef0123",
+            "model_text": "stale answer",
+            "sent_at_us": 2_000_000,
+            "source_turn_generation": 4,
+            "bridge_session_id": "br_s1",
+            "response_id": "resp_old",
+        },
+    )
+    assert stale_resp.status_code == 200
+    assert stale_resp.json()["ephemeral_context_added"] is False
+    assert remembered == []
+
+    # Current turn generation (5 == 5) accepted when Attention accepts.
+    curr_resp = client.post(
+        base_url,
+        json={
+            "event_id": "omni_sent_001122334455_abcdef01234567890123",
+            "model_text": "current answer",
+            "sent_at_us": 5_000_000,
+            "source_turn_generation": 5,
+            "response_id": "resp_curr",
+        },
+    )
+    assert curr_resp.status_code == 200
+    assert curr_resp.json()["ephemeral_context_added"] is True
+    assert len(remembered) == 1
+
+    # Current turn generation but Attention.sent returns False (e.g., human started speaking later):
+    attention.human_started("robot-01", 10.0, source_turn_gen=6, bridge_session_id="br_s1")
+    runtime._voice_turn_generations["robot-01"] = 6
+    rejected_attn = client.post(
+        base_url,
+        json={
+            "event_id": "omni_sent_001122334455_fedcba98765432100123",
+            "model_text": "older than human voice_at",
+            "sent_at_us": 5_000_001,
+            "source_turn_generation": 6,
+        },
+    )
+    assert rejected_attn.status_code == 200
+    assert rejected_attn.json()["ephemeral_context_added"] is False
+
+    # Owner token fences stale cleanup from clearing newer owner.
+    attention.set_owner_token("robot-01", 42)
+    attention.clear("robot-01", owner_token=7)
+    assert attention._state("robot-01").owner_token == 42
+    attention.clear("robot-01", owner_token=42)
+    assert attention._state("robot-01").owner_token is None
+
+
+@pytest.mark.asyncio
+async def test_mic_preroll_buffer_and_route_audio_onset_preservation(monkeypatch):
+    buf = MicPreRollBuffer(max_age_s=1.5)
+    # 7 * 60ms = 420ms -> ring keeps last 5 frames (300ms)
+    chunks = [bytes([i + 1]) * 1920 for i in range(7)]
+    for i in range(6):
+        assert buf.stage_frame(
+            chunks[i],
+            have_voice=(i >= 4),
+            captured_at=10.0 + i * 0.06,
+            seq=i + 1,
+            connection_id="c1",
+            robot_id="robot-01",
+            consent_epoch=1,
+            now=10.0 + i * 0.06,
+        )
+    assert buf.commit_onset(10.35, connection_id="c1", robot_id="robot-01", consent_epoch=1)
+    assert buf.stage_frame(
+        chunks[6], have_voice=True, captured_at=10.36, seq=7,
+        connection_id="c1", robot_id="robot-01", consent_epoch=1, now=10.36,
+    )
+    drained = buf.drain_ordered(10.40, connection_id="c1", robot_id="robot-01", consent_epoch=1)
+    # 5 ring frames (chunks[1:6]) + 1 post-onset live frame (chunks[6]) == exact bytes preserved.
+    assert [f.pcm for f in drained] == chunks[1:]
+    # Draining twice does not duplicate already-forwarded audio.
+    assert buf.drain_ordered(10.41, connection_id="c1", robot_id="robot-01", consent_epoch=1) == []
+
+    # Now verify real desk_robot_native_omni.route_audio end-to-end with confirmed onset.
+    module, bridge = _load_native(monkeypatch)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01")
+    forwarded: list[tuple[bytes, bool]] = []
+    conn = SimpleNamespace(
+        device_id="mac-01",
+        session_id="sock-1",
+        microphone_privacy_muted=False,
+        microphone_privacy_epoch=1,
+    )
+    bridge.connections["mac-01"] = conn
+    bridge.lease_ids = frozenset({"mac-02"})
+    bridge.lease_until = 100.4
+    module._sessions["mac-01"] = SimpleNamespace(
+        conn=conn,
+        closed=False,
+        queue_mic=lambda pcm, hv: forwarded.append((pcm, hv)),
+    )
+
+    f1 = b"\x11" * 1920
+    f2 = b"\x22" * 1920
+    f3 = b"\x33" * 1920
+    f4 = b"\x44" * 1920
+    assert module.route_audio(conn, f1, False) is True
+    assert module.route_audio(conn, f2, True) is True
+    assert forwarded == []
+    assert module.mark_human_onset_for_preroll("mac-01") is True
+    clock.now = 100.06
+    assert module.route_audio(conn, f3, True) is True
+    assert forwarded == []
+
+    # Release lease within max_age_s -> staged pre-roll + live FIFO drain strictly before f4.
+    clock.now = 100.5
+    assert module.route_audio(conn, f4, True) is True
+    assert [p for p, _ in forwarded] == [f1, f2, f3, f4]
+
+    # Expired frames past max_age_s are dropped safely instead of replaying stale audio.
+    forwarded.clear()
+    bridge.lease_until = 102.0
+    assert module.route_audio(conn, f1, True) is True
+    assert module.mark_human_onset_for_preroll("mac-01") is True
+    clock.now = 103.0
+    assert module.route_audio(conn, f4, True) is True
+    assert [p for p, _ in forwarded] == [f4]
+
+    # Privacy mute revokes/clears any uncommitted buffered frames cleanly.
+    forwarded.clear()
+    bridge.lease_until = 110.0
+    assert module.route_audio(conn, f1, True) is True
+    conn.microphone_privacy_muted = True
+    assert module.mark_human_onset_for_preroll("mac-01") is False
+    clock.now = 111.0
+    conn.microphone_privacy_muted = False
+    assert module.route_audio(conn, f4, True) is True
+    assert [p for p, _ in forwarded] == [f4]
+
+
+@pytest.mark.asyncio
+async def test_bench_head_audio_coverage_and_barge_strict_zero_gate(monkeypatch):
+    bench = _load_script("bench_head_audio")
+    barge = _load_script("check_barge_in_trials")
+
+    # Sparse/gapped clock yields coverage_complete=False even with valid counters.
+    clock = [0.0]
+    ns_times = [0]
+    sleep_calls = [0]
+
+    async def fake_sleep(_d):
+        sleep_calls[0] += 1
+        step = 1.4 if sleep_calls[0] == 1 else 0.7
+        clock[0] += step
+        ns_times[0] += int(step * 1_000_000_000)
+
+    class FakeHead:
+        def __init__(self):
+            self.n = 0
+
+        async def audio_reference_status(self):
+            idx = self.n
+            self.n += 1
+            return {
+                "robot_id": "robot-01",
+                "boot": 1,
+                "reference_underflow_reads": 0,
+                "reference_overwrite_reads": 0,
+                "discarded_stale_writes": 0,
+                "short_output_writes": 0,
+                "microphone_frames_read": 100 + idx * 22400,
+                "speaker_frames_accepted": 200 + idx * 44800,
+                "reference_integrity_failed": False,
+                "microphone_privacy_muted": False,
+                "microphone_privacy_epoch": 1,
+                "speaker_playback_verified": False,
+                "aec_physically_qualified": False,
+            }
+
+    monkeypatch.setattr(bench, "time", SimpleNamespace(
+        monotonic=lambda: clock[0],
+        monotonic_ns=lambda: ns_times[0],
+    ))
+    monkeypatch.setattr(bench.asyncio, "sleep", fake_sleep)
+    report = await bench.measure(FakeHead(), "robot-01", seconds=2.0, poll_period_s=0.2)
+    assert report["gap_count"] == 1
+    assert report["max_poll_gap_s"] == pytest.approx(1.4)
+    assert report["coverage_complete"] is False
+
+    # Missing false_vad_starts fails strict gate even when legacy gate passes.
+    records = []
+    for d in (50, 100):
+        offset = 0 if d == 50 else 30000
+        for n in range(20):
+            base_t = offset + n * 1000
+            records.append({
+                "kind": "human",
+                "id": f"trial-{d}-{n}",
+                "volume": ("low", "medium", "high")[n % 3],
+                "human_onset_ms": base_t,
+                "vad_arrival_ms": base_t + 50,
+                "abort_dispatch_ms": base_t + 70,
+                "head_queue_clear_ms": base_t + 100,
+                "i2s_stop_ms": base_t + 110,
+                "audible_stop_ms": base_t + 200,
+                "audible_robot_speech_at_onset": True,
+                "new_utterance_captured": True,
+                "new_intent_correct": True,
+                "utterance_beginning_intelligible": True,
+                "obsolete_audio_never_resumed": True,
+                "interruption_position": ("early", "late")[n % 2],
+                "load_profile": ("voice_only", "camera_wifi", "motors_servos_stand")[n % 3],
+                "speaker_id": ("speaker_a", "speaker_b")[n % 2],
+                "conversation_turn": 1 + n // 4,
+                "speaker_distance_cm": d,
+                "room_noise_db_a": 32,
+                "robot_id": "robot-01",
+                "firmware_commit": "sha-test",
+                "audio_config_id": "cfg-1",
+                "mic_speaker_placement_id": "mount-v1",
+            })
+    records.append({
+        "kind": "robot_only",
+        "duration_seconds": 600,
+        "self_interruptions": 0,
+        "robot_speech_seconds": 120,
+        "robot_speech_seconds_by_minute": [12.0] * 10,
+        "robot_speech_volumes_observed": ["low", "medium", "high"],
+        "audible_robot_speech_observed": True,
+        "robot_id": "robot-01",
+        "firmware_commit": "sha-test",
+        "audio_config_id": "cfg-1",
+        "mic_speaker_placement_id": "mount-v1",
+    })
+    records.append({
+        "kind": "quiet",
+        "duration_seconds": 600,
+        "quiet_mode_enabled": True,
+        "unsolicited_speech_events": 0,
+        "unsolicited_motion_events": 0,
+        "robot_id": "robot-01",
+        "firmware_commit": "sha-test",
+        "audio_config_id": "cfg-1",
+        "mic_speaker_placement_id": "mount-v1",
+    })
+    ev_missing = barge.evaluate(records)
+    assert ev_missing["meets_proposed_gate"] is True
+    assert ev_missing["strict_zero_false_vad_gate"] is False
+
+    records[-2]["false_vad_starts"] = 0
+    ev_explicit_zero = barge.evaluate(records)
+    assert ev_explicit_zero["strict_zero_false_vad_gate"] is True
+
+
+def test_retiring_playback_target_finalizes_zero_equal_unknown_and_bounds():
+    wire = OmniDuplexWire()
+    _emit_audio_response(wire, "resp_1", ms=400)
+    gen0 = wire.epoch
+    ack1 = wire.playback_ack(response_id="resp_1", actually_played_ms=120)
+    assert ack1["played_ms"] == 120
+
+    # Interrupt creates retiring target preserving response_id/gen/generated_bytes/last_played_ms.
+    wire.interrupt()
+    assert wire.response_id is None
+    with pytest.raises(ValueError):
+        wire.playback_ack(response_id="resp_1", actually_played_ms=240)
+
+    # Final cutoff equal to last acknowledged played_ms (120) succeeds on retiring target.
+    fin1 = wire.finalize_interrupted_playback(
+        response_id="resp_1", generation=gen0, played_ms=120
+    )
+    assert fin1 == {
+        "type": "playback.finalized",
+        "response_id": "resp_1",
+        "generation": gen0,
+        "played_ms": 120,
+        "committed_ms": 120,
+        "cutoff_unknown": False,
+        "history_requires_reconciliation": False,
+    }
+    # Double finalize rejected.
+    with pytest.raises(ValueError):
+        wire.finalize_interrupted_playback(
+            response_id="resp_1", generation=gen0, played_ms=120
+        )
+
+    # Generated audio stopped at 0 ms before any speaker progress: 0 is valid terminal cutoff.
+    _emit_audio_response(wire, "resp_2", ms=200)
+    gen1 = wire.epoch
+    wire.interrupt()
+    fin2 = wire.finalize_interrupted_playback(
+        response_id="resp_2", generation=gen1, played_ms=0
+    )
+    assert fin2["played_ms"] == 0 and fin2["cutoff_unknown"] is False
+
+    # Unknown cutoff explicitly marks cutoff_unknown without fabricating 0.
+    _emit_audio_response(wire, "resp_3", ms=200)
+    gen2 = wire.epoch
+    wire.interrupt()
+    fin3 = wire.finalize_interrupted_playback(
+        response_id="resp_3", generation=gen2, cutoff_unknown=True
+    )
+    assert fin3["played_ms"] is None
+    assert fin3["cutoff_unknown"] is True
+    assert fin3["history_requires_reconciliation"] is True
+
+    # Overflowing unfinalized retiring targets fails closed.
+    for i in range(wire.MAX_RETIRING_TARGETS):
+        _emit_audio_response(wire, f"resp_ov_{i}", ms=100)
+        wire.interrupt()
+    _emit_audio_response(wire, "resp_ov_overflow", ms=100)
+    with pytest.raises(RuntimeError, match="Retiring playback ledger capacity exceeded"):
+        wire.interrupt()
+
+
+def test_handling_typed_low_g_conflict_and_attention_reconciles_order():
+    gate = HandlingGate()
+    for i in range(8):
+        gate.observe(
+            _imu_sample(boot_id=1, sample_ms=1 + i),
+            100.0 + i * 0.15,
+            qualified=True,
+            calibrated=True,
+        )
+    assert gate.reference is not None
+    saved_last_at = gate.last_at
+    assert gate.last_native_low_g == (True, True, False, 0)
+
+    # Same boot_id & sample_ms with Python-equal mismatched types (1 vs True, 0 vs False, 0.0 vs 0).
+    typed_alias = _imu_sample(
+        boot_id=1, sample_ms=8, low_g_valid=1, low_g_irq=0, low_g_seq=0.0
+    )
+    assert gate.observe(typed_alias, 99.0, qualified=True, calibrated=True) == ()
+    assert gate.reference is None
+    assert gate.last_at == saved_last_at
+
+    # Chronological insertion when delayed reconciles_pending arrives after routine contact.
+    ledger = AttentionLedger(["robot-01"])
+    ledger.begin_topic("robot-01", "active", 10.0)
+    assert ledger.heard(
+        "robot-01",
+        "omni_001122334455_abcdef01234567890123",
+        "tell me a story",
+        11.0,
+        consent_generation=1,
+    )
+    ledger.human_started("robot-01", 12.0, source_turn_gen=1)
+    assert ledger._state("robot-01").pending_interrupted_asr is not None
+
+    # Routine non-handling contact edge arrives with t=12.6 FIRST.
+    assert ledger.sensor("robot-01", "contact", 12.6) is True
+    # Delayed handling edge arrives with t=12.3 (within [11.0, 17.0] reconciliation window).
+    assert ledger.sensor("robot-01", "handling_tilt", 12.3) is True
+    assert ledger._state("robot-01").interrupted_asr is not None
+    stamps = [edge[1] for edge in ledger._state("robot-01").sensor_edges]
+    assert stamps == sorted(stamps)
+
+
+def test_stop_latency_recorder_and_bridge_floor_ownership(monkeypatch):
+    recorder = StopLatencyRecorder(maxlen=4)
+    trace = StopLatencyTrace(
+        robot_id="robot-01",
+        connection_id="c1",
+        turn_gen=2,
+        playback_gen=1,
+        stop_gen=1,
+        onset_at=10.0,
+        vad_commit_at=10.03,
+        fence_at=10.035,
+        stop_enqueued_at=10.04,
+        stop_sent_at=10.05,
+        digital_cutoff_at=10.09,
+        acoustic_cutoff_at=None,
+        confirmed_delivery=False,
+    )
+    recorder.record(trace)
+    hops = trace.hop_durations_ms()
+    assert hops["onset_to_vad_commit_ms"] == pytest.approx(30.0)
+    assert hops["onset_to_digital_cutoff_ms"] == pytest.approx(90.0)
+    assert hops["onset_to_acoustic_cutoff_ms"] is None
+    assert recorder.unconfirmed_deliveries == 1
+
+    # #234: bridge respects owns_speech_floor (idle native connected session allows lease).
+    bridge = _load_bridge(monkeypatch)
+    native, _ = _load_native(monkeypatch, bridge)
+    native.passive_speech_allowed = lambda: True
+    bridge.connections["mac-01"] = SimpleNamespace(
+        device_id="mac-01",
+        session_id="s1",
+        client_is_speaking=False,
+        calling=False,
+        tts=SimpleNamespace(tts_text_queue=Queue(), tts_audio_queue=Queue()),
+    )
+    idle_session = SimpleNamespace(
+        conn=bridge.connections["mac-01"],
+        closed=False,
+        connected=True,
+        _user_was_talking=False,
+        _tool_speech_turn=None,
+        _pending_audio_commits=(),
+        _asr_item_turns={},
+        _readonly_queue=asyncio.Queue(),
+        _readonly_inflight=None,
+        outgoing=asyncio.Queue(),
+        _outgoing_bytes=0,
+        wire=SimpleNamespace(response_id=None, _retiring_targets={}),
+    )
+    native._sessions["mac-01"] = idle_session
+    assert native.active("mac-01") is True
+    assert native.owns_speech_floor("mac-01") is False
+
+    # Lease succeeds while native is idle.
+    bridge._grant_session_lease(frozenset({"mac-01"}), True, "lease-tok-1")
+    assert bridge.lease_ids == frozenset({"mac-01"})
+
+    # Busy / connecting native still blocks Mac lease.
+    idle_session.connected = False
+    assert native.owns_speech_floor("mac-01") is True
+    with pytest.raises(RuntimeError, match="Native realtime model owns"):
+        bridge._grant_session_lease(frozenset({"mac-01"}), True, "lease-tok-2")
+
+
+@pytest.mark.asyncio
+async def test_native_claim_speaker_respects_active_bridge_lease(monkeypatch):
+    module, bridge = _load_native(monkeypatch)
+    conn = SimpleNamespace(
+        device_id="mac-01", session_id="s1", client_listen_mode="realtime"
+    )
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    bridge.lease_ids = frozenset({"mac-02"})
+    bridge.lease_until = module.time.monotonic() + 10.0
+    assert await module.claim_speaker(session) is False
+    bridge.lease_ids = frozenset()
+    bridge.lease_stopping = True
+    assert await module.claim_speaker(session) is False
+    bridge.lease_stopping = False
+    assert await module.claim_speaker(session) is True

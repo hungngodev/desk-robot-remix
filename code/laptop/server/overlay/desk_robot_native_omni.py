@@ -71,6 +71,11 @@ except ModuleNotFoundError:
         verify_native_server,
     )
 
+try:
+    from desk_robot.duplex_turn_arbiter import MicPreRollBuffer
+except ModuleNotFoundError:
+    MicPreRollBuffer = None
+
 
 def _pet_coordinator_url(robot: str, route: str) -> str:
     return f"{coordinator_base_url()}/v1/pet/{robot}/{route}"
@@ -138,11 +143,111 @@ def _robot_id(conn) -> str | None:
     return bridge.robot_for_device(conn.device_id)
 
 
+_preroll_buffers: dict[str, object] = {}
+_preroll_seq: dict[str, int] = {}
+
+
 def active(device: str) -> bool:
     s = _sessions.get(device)
     # A connecting native backend already owns the audio route. Do not
     # grant a competing Mac Kokoro speaker lease during its handshake.
     return s is not None and not s.closed
+
+
+def owns_speech_floor(device: str) -> bool:
+    """Return True only while native omni owns or is stopping speech."""
+    if _output_owner == device or _output_owner_unverified == device:
+        return True
+    s = _sessions.get(device)
+    if s is None or getattr(s, "closed", True):
+        return False
+    if not getattr(s, "connected", False):
+        return True
+    readonly_q = getattr(s, "_readonly_queue", None)
+    readonly_inflight = getattr(s, "_readonly_inflight", None)
+    outgoing_q = getattr(s, "outgoing", None)
+    if (
+        getattr(s, "_user_was_talking", False)
+        or getattr(s, "_tool_speech_turn", None) is not None
+        or bool(getattr(s, "_pending_audio_commits", None))
+        or bool(getattr(s, "_asr_item_turns", None))
+        or (readonly_q is not None and not readonly_q.empty())
+        or (readonly_inflight is not None and not readonly_inflight.done())
+        or (outgoing_q is not None and not outgoing_q.empty())
+        or getattr(s, "_outgoing_bytes", 0) > 0
+    ):
+        return True
+    wire = getattr(s, "wire", None)
+    if wire is not None and (
+        getattr(wire, "response_id", None) is not None
+        or bool(getattr(wire, "_retiring_targets", None))
+    ):
+        return True
+    return False
+
+
+def _preroll_scope(conn, device: str) -> tuple[str, str, int]:
+    import desk_robot_bridge as bridge
+
+    conn_id = str(getattr(conn, "session_id", None) or id(conn))
+    robot_id = bridge.robot_for_device(device) or device
+    consent_epoch = int(getattr(conn, "microphone_privacy_epoch", 0))
+    return conn_id, robot_id, consent_epoch
+
+
+def clear_preroll_for_device(device: str, reason: str = "reset") -> None:
+    buf = _preroll_buffers.pop(device, None)
+    _preroll_seq.pop(device, None)
+    if buf is not None:
+        buf.clear(reason)
+
+
+def mark_human_onset_for_preroll(device: str) -> bool:
+    """Freeze staged pre-roll at confirmed human onset for once-ordered flush."""
+    buf = _preroll_buffers.get(device)
+    if buf is None:
+        return False
+    import desk_robot_bridge as bridge
+
+    conn = bridge.connections.get(device)
+    if conn is None or getattr(conn, "microphone_privacy_muted", False):
+        clear_preroll_for_device(device, "no_conn_or_muted")
+        return False
+    conn_id, robot_id, consent_epoch = _preroll_scope(conn, device)
+    return buf.commit_onset(
+        time.monotonic(),
+        connection_id=conn_id,
+        robot_id=robot_id,
+        consent_epoch=consent_epoch,
+    )
+
+
+def _stage_preroll_frame(
+    conn, device: str, pcm_frame: bytes, have_voice: bool,
+) -> None:
+    if MicPreRollBuffer is None:
+        return
+    if getattr(conn, "microphone_privacy_muted", False):
+        clear_preroll_for_device(device, "privacy_muted")
+        return
+    now = time.monotonic()
+    conn_id, robot_id, consent_epoch = _preroll_scope(conn, device)
+    buf = _preroll_buffers.get(device)
+    if buf is None:
+        buf = MicPreRollBuffer()
+        _preroll_buffers[device] = buf
+    seq = _preroll_seq.get(device, 0) + 1
+    _preroll_seq[device] = seq
+    buf.stage_frame(
+        pcm_frame,
+        have_voice=have_voice,
+        captured_at=now,
+        seq=seq,
+        connection_id=conn_id,
+        robot_id=robot_id,
+        consent_epoch=consent_epoch,
+        now=now,
+    )
 
 
 def status(device: str) -> dict:
@@ -434,6 +539,9 @@ class NativeOmniSession:
         self._spoken_queue: asyncio.Queue[tuple[str, str, int]] = (
             asyncio.Queue(maxsize=8)
         )
+        self._spoken_meta: dict[
+            str, tuple[str, int | None, str | None]
+        ] = {}
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
         self._heard_seen: set[str] = set()
@@ -481,6 +589,7 @@ class NativeOmniSession:
         self.last_error = reason[:140]
         self.closed = True
         self._mac_context_verified = False
+        clear_preroll_for_device(self.device, "session_failed")
         task = self.started
         # Cancelling before run enters skips its finally altogether, leaving
         # a permanently closed session in the registry.
@@ -904,8 +1013,24 @@ class NativeOmniSession:
             + hashlib.sha256(response_id.encode("utf-8")).hexdigest()[:20]
         )
         try:
+            import desk_robot_bridge as bridge
+            raw_turn_gen = bridge.voice_turn_generation.get(self.device)
+            source_turn_gen = raw_turn_gen if type(raw_turn_gen) is int else None
+            bridge_session_id = getattr(bridge, "BRIDGE_SESSION_ID", None)
+        except Exception:
+            source_turn_gen = None
+            bridge_session_id = None
+        try:
             self._spoken_queue.put_nowait(
                 (event_id, cleaned, time.monotonic_ns() // 1000)
+            )
+            if len(self._spoken_meta) >= 32:
+                oldest = next(iter(self._spoken_meta))
+                del self._spoken_meta[oldest]
+            self._spoken_meta[event_id] = (
+                response_id,
+                source_turn_gen,
+                bridge_session_id,
             )
         except asyncio.QueueFull:
             self.native_spoken_context_dropped += 1
@@ -915,11 +1040,25 @@ class NativeOmniSession:
         url = _pet_coordinator_url(self.robot, "omni-spoken")
         while not self.closed:
             event_id, text, sent_at_us = await self._spoken_queue.get()
+            meta = getattr(self, "_spoken_meta", {}).pop(event_id, None)
+            response_id, source_turn_gen, bridge_session_id = (
+                meta if meta is not None else (None, None, None)
+            )
+            payload: dict[str, object] = {
+                "event_id": event_id,
+                "model_text": text,
+                "sent_at_us": sent_at_us,
+            }
+            if isinstance(response_id, str) and response_id:
+                payload["response_id"] = response_id
+            if type(source_turn_gen) is int and source_turn_gen >= 0:
+                payload["source_turn_generation"] = source_turn_gen
+            if isinstance(bridge_session_id, str) and bridge_session_id:
+                payload["bridge_session_id"] = bridge_session_id
             try:
                 async with http.post(
                     url, headers={"Authorization": f"Bearer {self.token}"},
-                    json={"event_id": event_id, "model_text": text,
-                          "sent_at_us": sent_at_us},
+                    json=payload,
                     timeout=aiohttp.ClientTimeout(total=2),
                 ) as response:
                     if response.status in (401, 403):
@@ -3298,7 +3437,10 @@ async def claim_speaker(
                 # Reusing the same device ID is not physical STOP evidence.
                 # The reconnect path must flush the new authenticated head.
                 return False
-            if bridge.human_speech_active() or _external_speaker_owner is not None:
+            if (bridge.human_speech_active()
+                    or _external_speaker_owner is not None
+                    or bridge.lease_stopping
+                    or (bridge.lease_ids and time.monotonic() < bridge.lease_until)):
                 return False
             # An ineligible passive candidate must not interrupt an active peer.
             if passive and not passive_speech_allowed():
@@ -3332,6 +3474,8 @@ async def claim_speaker(
             if (_output_owner_unverified is not None
                     or bridge.human_speech_active()
                     or _external_speaker_owner is not None
+                    or bridge.lease_stopping
+                    or (bridge.lease_ids and time.monotonic() < bridge.lease_until)
                     or _output_owner not in (
                         None, other_id, session.device
                     )):
@@ -3548,6 +3692,7 @@ async def _retire_opt_out_session(device: str, session: NativeOmniSession) -> No
     except Exception:
         stop_confirmed = False
     finally:
+        clear_preroll_for_device(device, "session_ended")
         if _sessions.get(device) is session:
             _sessions.pop(device, None)
         async with _output_owner_lock:
@@ -3567,6 +3712,8 @@ def route_audio(conn, pcm_frame: bytes, have_voice: bool) -> bool:
     device = getattr(conn, "device_id", None)
     session = _sessions.get(device) if device is not None else None
     if not opted_in(conn):
+        if device is not None:
+            clear_preroll_for_device(device, "opt_in_disabled")
         if session is not None and session.conn is conn:
             # Disabling native opt-in mid-session must retire native output
             # and flush the head BEFORE legacy Xiaozhi can consume mic frames.
@@ -3595,6 +3742,7 @@ def route_audio(conn, pcm_frame: bytes, have_voice: bool) -> bool:
     if (bridge.lease_stopping
             or bridge.speaker_lock.locked()
             or (bridge.lease_ids and time.monotonic() < bridge.lease_until)):
+        _stage_preroll_frame(conn, device, pcm_frame, have_voice)
         return True
     if time.monotonic() < _retry_after.get(device, 0.0):
         return True  # fail closed during reconnect cooldown, no flood
@@ -3605,6 +3753,7 @@ def route_audio(conn, pcm_frame: bytes, have_voice: bool) -> bool:
         # authenticated human VAD still owns interruption of the Mac voice.
         if (_external_speaker_owner == device
                 and _external_speaker_connection is conn):
+            _stage_preroll_frame(conn, device, pcm_frame, have_voice)
             return True
         try:
             token = os.environ.get("DESK_ROBOT_TOOL_TOKEN", "")
@@ -3623,9 +3772,25 @@ def route_audio(conn, pcm_frame: bytes, have_voice: bool) -> bool:
             # unexpectedly to another provider or synthesize old responses.
             _terminal_errors[device] = str(exc)[:140]
             _retry_after[device] = time.monotonic() + 15.0
+            clear_preroll_for_device(device, "session_start_failed")
             return True
     if session.conn is not conn or session.closed:
+        clear_preroll_for_device(device, "session_closed_or_replaced")
         return True
+    buf = _preroll_buffers.pop(device, None)
+    _preroll_seq.pop(device, None)
+    if buf is not None:
+        if buf.onset_committed and not getattr(conn, "microphone_privacy_muted", False):
+            conn_id, robot_id, consent_epoch = _preroll_scope(conn, device)
+            for staged in buf.drain_ordered(
+                time.monotonic(),
+                connection_id=conn_id,
+                robot_id=robot_id,
+                consent_epoch=consent_epoch,
+            ):
+                session.queue_mic(staged.pcm, staged.have_voice)
+        else:
+            buf.clear("uncommitted_lease_release")
     session.queue_mic(pcm_frame, have_voice)
     return True
 

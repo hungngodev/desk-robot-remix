@@ -447,6 +447,14 @@ def evaluate(records: list[dict]) -> dict:
             and quiet_report["quiet_unsolicited_motion_events"] == 0
             and all(r["obsolete_audio_never_resumed"] for r in human)
         ),
+        "strict_zero_false_vad_gate": (
+            all(b["meets_human_gate"] for b in distance_results.values())
+            and echo_report["self_interruptions"] == 0
+            and echo_report["robot_only_false_vad_starts"] == 0
+            and quiet_report["quiet_unsolicited_speech_events"] == 0
+            and quiet_report["quiet_unsolicited_motion_events"] == 0
+            and all(r["obsolete_audio_never_resumed"] for r in human)
+        ),
         "records_are_operator_supplied_not_independently_attested": True,
     }
 

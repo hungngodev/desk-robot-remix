@@ -199,6 +199,16 @@ class HandlingGate:
             imu.get("low_g_seq"),
         )
 
+    @staticmethod
+    def _native_low_g_typed_snapshot(
+        imu: dict,
+    ) -> tuple[bool, tuple[type, object], tuple[type, object], tuple[type, object]]:
+        fields = ("low_g_valid", "low_g_irq", "low_g_seq")
+        return (
+            any(key in imu for key in fields),
+            *((type(imu.get(key)), imu.get(key)) for key in fields),
+        )
+
     def reset(self, *, preserve_shake_cooldown: bool = False) -> None:
         """Clear a stale pose without rearming a recent gesture cooldown.
 
@@ -224,6 +234,7 @@ class HandlingGate:
         self.last_boot_id = None
         self.last_sample_ms = None
         self.last_native_low_g = None
+        self._last_native_low_g_typed = None
         self.last_low_g_seq = low_g_seq
         if not preserve_shake_cooldown:
             # The bounded retired-boot replay fence belongs to one operator
@@ -284,10 +295,17 @@ class HandlingGate:
     def _revoke_pose_keep_acquisition(self, *, preserve_native_metadata: bool = True) -> None:
         """Invalidate pose and retain the replay fence and gesture cooldown."""
         boot_id, sample_ms = self.last_boot_id, self.last_sample_ms
+        previous_at = self.last_at
         native = self.last_native_low_g if preserve_native_metadata else None
+        native_typed = (
+            getattr(self, "_last_native_low_g_typed", None)
+            if preserve_native_metadata else None
+        )
         self.reset(preserve_shake_cooldown=True)
         self.last_boot_id, self.last_sample_ms = boot_id, sample_ms
+        self.last_at = previous_at
         self.last_native_low_g = native
+        self._last_native_low_g_typed = native_typed
 
     @staticmethod
     def _validate_observation(
@@ -317,7 +335,11 @@ class HandlingGate:
                 and imu["sample_ms"] == self.last_sample_ms
                 and self.last_native_low_g is not None):
             current_native = self._native_low_g_snapshot(imu)
-            if current_native != self.last_native_low_g:
+            current_typed = self._native_low_g_typed_snapshot(imu)
+            prior_typed = getattr(self, "_last_native_low_g_typed", None)
+            if current_native != self.last_native_low_g or (
+                prior_typed is not None and current_typed != prior_typed
+            ):
                 if current_native[0]:
                     self.native_low_g_seen = True
                 seq = imu.get("low_g_seq")
@@ -480,6 +502,7 @@ class HandlingGate:
         # count across automatic telemetry faults. This is an unqualified
         # low-g candidate, never a verified fall or motor/speech command.
         self.last_native_low_g = self._native_low_g_snapshot(source)
+        self._last_native_low_g_typed = self._native_low_g_typed_snapshot(source)
         fields = ("low_g_valid", "low_g_irq", "low_g_seq")
         if any(key in source for key in fields):
             self.native_low_g_seen = True
