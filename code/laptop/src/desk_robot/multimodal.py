@@ -365,6 +365,22 @@ class CameraFrameHub:
             return None
         return room.received_at, epoch
 
+    def interaction_timeline_with_room_stamp(
+        self, robot_id: str, now: float, *, limit: int = 10,
+    ) -> tuple[list[dict], tuple[float, int] | None]:
+        """Atomically capture timeline cues together with the coherent room stamp."""
+        stamp = self.admitted_room_stamp()
+        timeline = self.interaction_timeline(robot_id, now, limit=limit)
+        post_stamp = self.admitted_room_stamp()
+        if any(item.get("channel") == "room_station" for item in timeline):
+            if stamp is None or post_stamp != stamp:
+                timeline = [
+                    item for item in timeline if item.get("channel") != "room_station"
+                ]
+                return timeline, None
+            return timeline, stamp
+        return timeline, None
+
     def _check(self, robot_id: str) -> None:
         if type(robot_id) is not str or robot_id not in self.robots:
             raise ValueError("Unknown robot camera identity")

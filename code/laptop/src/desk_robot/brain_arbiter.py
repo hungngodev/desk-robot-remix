@@ -1,0 +1,610 @@
+"""Orthogonal brain arbitration, interruptibility, bid backoff and claim grants."""
+from __future__ import annotations
+
+import math
+import re
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Literal
+
+from .sensor_event_contract import is_finite_number
+
+LifecycleState = Literal["paused", "running", "draining", "closed"]
+FloorState = Literal["unknown", "idle", "active", "hold"]
+SpeakerResourceState = Literal[
+    "idle", "reserved", "generating", "transmitting", "draining", "stop_unconfirmed",
+]
+VisionResourceState = Literal["idle", "background", "direct", "retiring"]
+PriorityTier = Literal["P0", "P1", "P2", "P3"]
+
+_LIFECYCLE_STATES = frozenset({"paused", "running", "draining", "closed"})
+_FLOOR_STATES = frozenset({"unknown", "idle", "active", "hold"})
+_SPEAKER_STATES = frozenset({
+    "idle", "reserved", "generating", "transmitting", "draining", "stop_unconfirmed",
+})
+_VISION_STATES = frozenset({"idle", "background", "direct", "retiring"})
+_PRIORITY_TIERS = frozenset({"P0", "P1", "P2", "P3"})
+
+_LITERAL_QUALITATIVE_BATTERY_RE = re.compile(
+    r"\b(?:my\s+)?(?:battery|charge|cell|fuel\s*gauge|power)\s+"
+    r"(?:is\s+getting|are\s+getting|is\s+running|is|are|looks|feels|getting|running)\s+"
+    r"(?:very\s+|nearly\s+|almost\s+|completely\s+)?"
+    r"(?P<state>low|critical|empty|dead|full|fully\s+charged|charging|depleted|drained)\b",
+    re.IGNORECASE,
+)
+_SOCIAL_METAPHOR_RE = re.compile(
+    r"\b(?:social\s+battery|in\s+charge\s+of|charged\s+atmosphere"
+    r"|low[-\s]?key|take\s+charge|free\s+of\s+charge)\b",
+    re.IGNORECASE,
+)
+_EXACT_DISTANCE_CLAIM_RE = re.compile(
+    r"\b(?:\d+(?:\.\d+)?)\s*(?:mm|millimeters?|cm|centimeters?|m|meters?)\s+"
+    r"(?:away|from|ahead|close|far)\b",
+    re.IGNORECASE,
+)
+_PRESENT_SIGHT_RE = re.compile(
+    r"\b(?:i\s+(?:can\s+)?see|looking\s+at|i\s+spot)\b.*\bright\s+now\b",
+    re.IGNORECASE,
+)
+
+
+def _valid_stamp(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0.0
+
+
+@dataclass(frozen=True)
+class BrainRegionSnapshot:
+    """Orthogonal state regions per pet; never grants WROOM motor authority."""
+
+    robot_id: str
+    lifecycle: LifecycleState
+    quiet: bool
+    deep_focus: bool
+    consent_epochs: tuple[tuple[str, int], ...]
+    fleet_human_floor: FloorState
+    speaker_resource: SpeakerResourceState
+    vision_resource: VisionResourceState
+    wroom_motion_independent: bool = True
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.robot_id, str) or not self.robot_id:
+            raise ValueError("robot_id must be a non-empty string")
+        if self.lifecycle not in _LIFECYCLE_STATES:
+            raise ValueError(f"Invalid lifecycle state: {self.lifecycle!r}")
+        if self.fleet_human_floor not in _FLOOR_STATES:
+            raise ValueError(f"Invalid floor state: {self.fleet_human_floor!r}")
+        if self.speaker_resource not in _SPEAKER_STATES:
+            raise ValueError(f"Invalid speaker state: {self.speaker_resource!r}")
+        if self.vision_resource not in _VISION_STATES:
+            raise ValueError(f"Invalid vision state: {self.vision_resource!r}")
+        if self.wroom_motion_independent is not True:
+            raise ValueError("WROOM motor authority must stay independent of Mac brain regions")
+
+    def allows_proactive_output(self) -> bool:
+        """True only when orthogonal regions simultaneously permit optional P3 speech."""
+        return (
+            self.lifecycle == "running"
+            and not self.quiet
+            and not self.deep_focus
+            and self.fleet_human_floor == "idle"
+            and self.speaker_resource == "idle"
+        )
+
+    def allows_concurrent_safety_and_perception(self) -> bool:
+        """Direct safety monitoring and sensing remain live unless draining/closed."""
+        return self.lifecycle in {"paused", "running"}
+
+
+@dataclass(frozen=True)
+class ScopedTurnLease:
+    """Immutable lease binding session, source turn, consent and focus epochs."""
+
+    robot_id: str
+    session_id: str
+    owner_id: str
+    source_turn_gen: int
+    logical_turn_id: str
+    consent_revision: int
+    focus_epoch: int
+    issued_at: float
+    deadline_at: float
+    priority: PriorityTier = "P3"
+
+    def __post_init__(self) -> None:
+        if self.priority not in _PRIORITY_TIERS:
+            raise ValueError(f"Invalid priority tier: {self.priority!r}")
+        if not (_valid_stamp(self.issued_at) and _valid_stamp(self.deadline_at)):
+            raise ValueError("Lease clocks must be finite non-negative numbers")
+
+    def is_valid(
+        self,
+        now: float,
+        *,
+        current_session_id: str,
+        current_turn_gen: int,
+        current_consent_revision: int,
+        current_focus_epoch: int,
+        current_robot_id: str | None = None,
+    ) -> bool:
+        """Verify monotonic deadline and every orthogonal ownership fence."""
+        if not _valid_stamp(now):
+            return False
+        if current_robot_id is not None and current_robot_id != self.robot_id:
+            return False
+        return (
+            self.issued_at <= now <= self.deadline_at
+            and self.session_id == current_session_id
+            and self.source_turn_gen == current_turn_gen
+            and self.consent_revision == current_consent_revision
+            and self.focus_epoch == current_focus_epoch
+        )
+
+
+@dataclass(frozen=True)
+class ReceptivitySnapshot:
+    """Ephemeral, bounded task-receptivity observation separated from hard floor fences."""
+
+    source_id: str
+    observed_at: float
+    expires_at: float
+    consent_epoch: int
+    connection_epoch: int
+    deep_focus: bool | None
+    uncertainty: float
+    reason: str
+    dismissed_until: float = -math.inf
+
+
+def evaluate_receptivity(
+    snapshot: ReceptivitySnapshot | None,
+    *,
+    now: float,
+    current_consent_epoch: int,
+    current_connection_epoch: int,
+    manual_quiet: bool,
+    scheduled_quiet: bool,
+    human_vad_active: bool,
+    advisory_breakpoint: bool = False,
+    focus_exempt: bool = False,
+) -> tuple[bool, str]:
+    """Arbitrate hard floor fences separately from advisory receptivity cues."""
+    if manual_quiet:
+        return False, "manual_quiet"
+    if scheduled_quiet:
+        return False, "scheduled_quiet_hours"
+    if human_vad_active:
+        return False, "human_floor_busy"
+    if snapshot is None:
+        return False, "missing_receptivity_snapshot"
+    if (
+        not _valid_stamp(now)
+        or not _valid_stamp(snapshot.observed_at)
+        or not _valid_stamp(snapshot.expires_at)
+        or now < snapshot.observed_at
+        or now > snapshot.expires_at
+        or snapshot.consent_epoch != current_consent_epoch
+        or snapshot.connection_epoch != current_connection_epoch
+    ):
+        return False, "stale_or_mismatched_receptivity"
+    if (
+        type(snapshot.dismissed_until) in (int, float)
+        and math.isfinite(snapshot.dismissed_until)
+        and now < snapshot.dismissed_until
+    ):
+        return False, "explicit_dismissal_snooze"
+    if not focus_exempt and snapshot.deep_focus is True:
+        return False, "deep_focus_active"
+    if snapshot.deep_focus is None and not advisory_breakpoint:
+        return False, "uncertain_receptivity"
+    return True, snapshot.reason or "receptive"
+
+
+def backoff_seconds(streak: int) -> float:
+    """Bounded exponential P3 backoff: 120, 240, 480, 960, 1800 seconds."""
+    if type(streak) is not int:
+        raise ValueError("Backoff streak must be an integer")
+    clamped = min(max(streak, 0), 4)
+    return min(1800.0, 120.0 * float(2 ** clamped))
+
+
+@dataclass
+class ProactiveBidRecord:
+    """Outcome-scoped tracking for one optional proactive bid."""
+
+    bid_id: str
+    robot_id: str
+    category: str
+    generation: int
+    response_seeking: bool
+    delivery_confirmed: bool
+    voice_monitored: bool
+    user_present: bool
+    issued_at: float
+    response_window_end: float
+    finalized: bool = False
+
+
+class ProactiveBidTracker:
+    """Tracks P3 response-seeking bid outcomes without false-positive penalties."""
+
+    MAX_RECORDS = 128
+
+    def __init__(self, *, idle_decay_interval_s: float = 3600.0) -> None:
+        self._idle_decay_interval_s = float(idle_decay_interval_s)
+        self._bids: dict[str, ProactiveBidRecord] = {}
+        self._bid_order: deque[str] = deque()
+        self._streaks: dict[tuple[str, str], int] = {}
+        self._blocked_until: dict[tuple[str, str], float] = {}
+        self._last_penalty_at: dict[tuple[str, str], float] = {}
+        self._fleet_blocked_until: float = -math.inf
+        self._fleet_streak: int = 0
+        self._fleet_last_penalty_at: float = -math.inf
+
+    def record_bid(
+        self,
+        *,
+        bid_id: str,
+        robot_id: str,
+        category: str,
+        generation: int,
+        response_seeking: bool,
+        delivery_confirmed: bool,
+        voice_monitored: bool,
+        user_present: bool,
+        issued_at: float,
+        response_window_s: float = 60.0,
+    ) -> ProactiveBidRecord:
+        if not _valid_stamp(issued_at) or not _valid_stamp(response_window_s):
+            raise ValueError("Invalid proactive bid timestamps")
+        if bid_id in self._bids:
+            return self._bids[bid_id]
+        record = ProactiveBidRecord(
+            bid_id=bid_id,
+            robot_id=robot_id,
+            category=category,
+            generation=generation,
+            response_seeking=bool(response_seeking),
+            delivery_confirmed=bool(delivery_confirmed),
+            voice_monitored=bool(voice_monitored),
+            user_present=bool(user_present),
+            issued_at=float(issued_at),
+            response_window_end=float(issued_at) + float(response_window_s),
+        )
+        while len(self._bid_order) >= self.MAX_RECORDS:
+            oldest = self._bid_order.popleft()
+            self._bids.pop(oldest, None)
+        self._bids[bid_id] = record
+        self._bid_order.append(bid_id)
+        return record
+
+    def confirm_delivery(self, bid_id: str) -> bool:
+        bid = self._bids.get(bid_id)
+        if bid is None or bid.finalized:
+            return False
+        bid.delivery_confirmed = True
+        return True
+
+    def cancel_neutral(self, bid_id: str, reason: str = "neutral") -> bool:
+        """Finalize a bid neutrally (safety/quiet/consent/peer abort never penalizes)."""
+        _ = reason
+        bid = self._bids.get(bid_id)
+        if bid is None or bid.finalized:
+            return False
+        bid.finalized = True
+        return True
+
+    def record_engagement(
+        self, robot_id: str, category: str | None = None, *, bid_id: str | None = None,
+    ) -> bool:
+        """Recover backoff on genuine attributable human engagement."""
+        changed = False
+        if bid_id is not None:
+            bid = self._bids.get(bid_id)
+            if bid is None or bid.finalized or bid.robot_id != robot_id:
+                return False
+            bid.finalized = True
+            category = category or bid.category
+            changed = True
+        for key in list(self._streaks):
+            if key[0] == robot_id and (category is None or key[1] == category):
+                current = self._streaks.get(key, 0)
+                if current > 0:
+                    self._streaks[key] = max(0, current - 1)
+                    changed = True
+                self._blocked_until[key] = -math.inf
+        if self._fleet_streak > 0:
+            self._fleet_streak = max(0, self._fleet_streak - 1)
+            self._fleet_blocked_until = -math.inf
+            changed = True
+        return changed
+
+    def record_decline(
+        self, robot_id: str, category: str, now: float, *, bid_id: str | None = None,
+    ) -> float:
+        """Explicit user decline immediately advances backoff."""
+        if not _valid_stamp(now):
+            raise ValueError("Invalid decline timestamp")
+        if bid_id is not None:
+            bid = self._bids.get(bid_id)
+            if bid is not None:
+                if bid.finalized:
+                    return 0.0
+                bid.finalized = True
+        return self._apply_penalty((robot_id, category), now)
+
+    def _apply_penalty(self, key: tuple[str, str], now: float) -> float:
+        streak = self._streaks.get(key, 0)
+        wait = backoff_seconds(streak)
+        self._streaks[key] = min(streak + 1, 5)
+        self._blocked_until[key] = max(self._blocked_until.get(key, -math.inf), now + wait)
+        self._last_penalty_at[key] = now
+
+        fleet_wait = backoff_seconds(self._fleet_streak)
+        self._fleet_streak = min(self._fleet_streak + 1, 5)
+        self._fleet_blocked_until = max(self._fleet_blocked_until, now + min(fleet_wait, wait))
+        self._fleet_last_penalty_at = now
+        return wait
+
+    def finalize_unanswered(self, bid_id: str, now: float, *, current_generation: int) -> bool:
+        """Advance backoff at most once if all no-response qualifications hold."""
+        if not _valid_stamp(now):
+            return False
+        bid = self._bids.get(bid_id)
+        if bid is None or bid.finalized:
+            return False
+        if now < bid.response_window_end:
+            return False
+        bid.finalized = True
+        if (
+            not bid.response_seeking
+            or not bid.delivery_confirmed
+            or not bid.voice_monitored
+            or not bid.user_present
+            or bid.generation != current_generation
+        ):
+            return False
+        self._apply_penalty((bid.robot_id, bid.category), now)
+        return True
+
+    def sweep_expired(self, now: float, *, generation_for: Mapping[str, int]) -> int:
+        """Finalize any bids whose response window closed at or before now."""
+        advanced = 0
+        for bid_id in list(self._bid_order):
+            bid = self._bids.get(bid_id)
+            if bid is None or bid.finalized or now < bid.response_window_end:
+                continue
+            gen = generation_for.get(bid.robot_id)
+            if gen is not None and self.finalize_unanswered(bid_id, now, current_generation=gen):
+                advanced += 1
+        return advanced
+
+    def _decay_idle(self, key: tuple[str, str], now: float) -> None:
+        if not _valid_stamp(now):
+            return
+        last = self._last_penalty_at.get(key)
+        if last is not None and now - last >= self._idle_decay_interval_s:
+            steps = int((now - last) // self._idle_decay_interval_s)
+            current = self._streaks.get(key, 0)
+            self._streaks[key] = max(0, current - steps)
+            self._last_penalty_at[key] = now
+            if self._streaks[key] == 0:
+                self._blocked_until[key] = -math.inf
+        if (
+            math.isfinite(self._fleet_last_penalty_at)
+            and now - self._fleet_last_penalty_at >= self._idle_decay_interval_s
+        ):
+            steps = int((now - self._fleet_last_penalty_at) // self._idle_decay_interval_s)
+            self._fleet_streak = max(0, self._fleet_streak - steps)
+            self._fleet_last_penalty_at = now
+            if self._fleet_streak == 0:
+                self._fleet_blocked_until = -math.inf
+
+    def blocked_reason(self, robot_id: str, category: str, now: float) -> str | None:
+        """Return P3 backoff veto reason for (robot_id, category) or fleet optional floor."""
+        if not _valid_stamp(now):
+            return "invalid_fleet_speech_clock"
+        key = (robot_id, category)
+        self._decay_idle(key, now)
+        if now < self._blocked_until.get(key, -math.inf):
+            return "proactive_bid_backoff"
+        if now < self._fleet_blocked_until:
+            return "proactive_fleet_backoff"
+        return None
+
+    def streak(self, robot_id: str, category: str) -> int:
+        return self._streaks.get((robot_id, category), 0)
+
+    def export_metadata(self, *, wall_now: float, mono_now: float) -> dict[str, object]:
+        """Export bounded wall-clock-relative penalty metadata without pending bids."""
+        if not (_valid_stamp(wall_now) and _valid_stamp(mono_now)):
+            return {}
+        pets: list[dict[str, object]] = []
+        for (robot_id, category), streak in sorted(self._streaks.items())[:32]:
+            if streak <= 0:
+                continue
+            until = self._blocked_until.get((robot_id, category), -math.inf)
+            rem = max(0.0, until - mono_now) if math.isfinite(until) else 0.0
+            pets.append({
+                "robot_id": robot_id[:40],
+                "category": category[:40],
+                "streak": min(int(streak), 5),
+                "remaining_s": min(round(rem, 3), 1800.0),
+            })
+        fleet_rem = (
+            min(max(0.0, self._fleet_blocked_until - mono_now), 1800.0)
+            if math.isfinite(self._fleet_blocked_until) else 0.0
+        )
+        return {
+            "version": 1,
+            "exported_wall_at": float(wall_now),
+            "fleet_streak": min(int(self._fleet_streak), 5),
+            "fleet_remaining_s": round(fleet_rem, 3),
+            "pets": pets,
+        }
+
+    def import_metadata(
+        self, payload: object, *, wall_now: float, mono_now: float, max_age_s: float = 3600.0,
+    ) -> bool:
+        """Restore bounded finite backoff metadata; reject corrupt/future/oversized input."""
+        if (
+            not isinstance(payload, Mapping)
+            or payload.get("version") != 1
+            or not _valid_stamp(wall_now)
+            or not _valid_stamp(mono_now)
+        ):
+            return False
+        exported = payload.get("exported_wall_at")
+        if type(exported) not in (int, float) or not math.isfinite(exported):
+            return False
+        age = wall_now - float(exported)
+        if age < 0 or age > max_age_s:
+            return False
+        fleet_streak = payload.get("fleet_streak", 0)
+        fleet_rem = payload.get("fleet_remaining_s", 0.0)
+        pets = payload.get("pets", [])
+        if (
+            type(fleet_streak) is not int or not 0 <= fleet_streak <= 5
+            or type(fleet_rem) not in (int, float) or not math.isfinite(fleet_rem)
+            or not 0 <= fleet_rem <= 1800.0
+            or not isinstance(pets, list) or len(pets) > 32
+        ):
+            return False
+        parsed_pets: list[tuple[tuple[str, str], int, float]] = []
+        for entry in pets:
+            if not isinstance(entry, Mapping):
+                return False
+            rid = entry.get("robot_id")
+            cat = entry.get("category")
+            streak = entry.get("streak")
+            rem = entry.get("remaining_s")
+            if (
+                not isinstance(rid, str) or not 1 <= len(rid) <= 40
+                or not isinstance(cat, str) or not 1 <= len(cat) <= 40
+                or type(streak) is not int or not 0 <= streak <= 5
+                or type(rem) not in (int, float) or not math.isfinite(rem)
+                or not 0 <= rem <= 1800.0
+            ):
+                return False
+            rem_left = float(rem) - age
+            until = mono_now + rem_left if rem_left > 0 else -math.inf
+            parsed_pets.append(((rid, cat), streak, until))
+        self._fleet_streak = fleet_streak
+        adjusted_fleet = float(fleet_rem) - age
+        self._fleet_blocked_until = (
+            mono_now + adjusted_fleet if adjusted_fleet > 0 else -math.inf
+        )
+        if fleet_streak > 0:
+            self._fleet_last_penalty_at = mono_now
+        for key, streak, until in parsed_pets:
+            self._streaks[key] = streak
+            self._blocked_until[key] = until
+            self._last_penalty_at[key] = mono_now
+        return True
+
+
+@dataclass(frozen=True)
+class EvidenceClaimGrant:
+    """Immutable per-utterance evidence grant scoping factual spoken claims."""
+
+    robot_id: str
+    evidence_id: str
+    kind: str
+    source_boot: int | None
+    acquisition_id: int | str
+    acquired_at: float
+    field_expires_at: float
+    consent_epoch: int
+    logical_turn_id: int | str
+    qualified: bool
+    measured_fields: Mapping[str, object] = field(default_factory=dict)
+
+
+def claim_grant_allows(
+    grant: EvidenceClaimGrant | None,
+    *,
+    robot_id: str,
+    now: float,
+    consent_epoch: int,
+    logical_turn_id: int | str,
+    required_field: str | None = None,
+) -> bool:
+    """Validate ownership, monotonic per-field expiry, consent and logical turn."""
+    if grant is None or not isinstance(grant, EvidenceClaimGrant):
+        return False
+    if (
+        not _valid_stamp(now)
+        or not _valid_stamp(grant.acquired_at)
+        or not _valid_stamp(grant.field_expires_at)
+    ):
+        return False
+    if (
+        grant.robot_id != robot_id
+        or grant.consent_epoch != consent_epoch
+        or grant.logical_turn_id != logical_turn_id
+        or not grant.acquired_at <= now <= grant.field_expires_at
+    ):
+        return False
+    if required_field is not None:
+        return required_field in grant.measured_fields
+    return True
+
+
+def qualitative_claim_violates_grant(
+    text: str,
+    grant: EvidenceClaimGrant | None,
+    *,
+    now: float,
+    robot_id: str,
+    consent_epoch: int,
+    logical_turn_id: int | str,
+) -> bool:
+    """Reject unsupported qualitative charge, exact range, or memory-as-sight claims."""
+    if not isinstance(text, str):
+        return True
+    normalized = " ".join(text.split())
+    if not normalized:
+        return False
+    cleaned_for_idiom = _SOCIAL_METAPHOR_RE.sub("", normalized)
+    battery_match = _LITERAL_QUALITATIVE_BATTERY_RE.search(cleaned_for_idiom)
+    if battery_match:
+        if grant is None or not claim_grant_allows(
+            grant, robot_id=robot_id, now=now,
+            consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
+        ):
+            return True
+        if grant.kind not in {"battery_low", "status", "aux_status", "fuel_gauge"}:
+            return True
+        fields = grant.measured_fields
+        claimed = battery_match.group("state").lower()
+        pct = fields.get("percent")
+        if pct is None and type(fields.get("soc_centi")) is int:
+            pct = fields["soc_centi"] / 100.0
+        if "full" in claimed:
+            if not (fields.get("charge_state") == "full" or (is_finite_number(pct) and pct >= 90)):
+                return True
+        elif claimed == "charging":
+            if not (fields.get("charging") is True or fields.get("charge_state") == "charging"):
+                return True
+        else:
+            if not (
+                fields.get("battery_low") is True
+                or fields.get("charge_state") == "low"
+                or (is_finite_number(pct) and pct <= 25)
+            ):
+                return True
+    if _EXACT_DISTANCE_CLAIM_RE.search(normalized):
+        if grant is None or not claim_grant_allows(
+            grant, robot_id=robot_id, now=now, consent_epoch=consent_epoch,
+            logical_turn_id=logical_turn_id, required_field="tof_range_mm",
+        ):
+            return True
+    if _PRESENT_SIGHT_RE.search(normalized):
+        if grant is None or grant.kind == "memory" or not claim_grant_allows(
+            grant, robot_id=robot_id, now=now,
+            consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
+        ):
+            return True
+        if not is_finite_number(grant.acquired_at):
+            return True
+    return False
