@@ -371,11 +371,13 @@ class CameraFrameHub:
         """Atomically capture timeline cues together with the coherent room stamp."""
         stamp = self.admitted_room_stamp()
         timeline = self.interaction_timeline(robot_id, now, limit=limit)
+        post_stamp = self.admitted_room_stamp()
         if any(item.get("channel") == "room_station" for item in timeline):
-            if stamp is None:
+            if stamp is None or post_stamp != stamp:
                 timeline = [
                     item for item in timeline if item.get("channel") != "room_station"
                 ]
+                return timeline, None
             return timeline, stamp
         return timeline, None
 

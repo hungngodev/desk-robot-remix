@@ -971,15 +971,16 @@ class Conversation:
         if not self.settings.room_station_context_enabled:
             timeline = [item for item in timeline if item.get("channel") != "room_station"]
         elif any(item.get("channel") == "room_station" for item in timeline):
-            info = atomic_stamp
-            if not used_atomic:
-                stamp = getattr(hub, "admitted_room_stamp", None)
-                info = stamp() if callable(stamp) else None
+            stamp = getattr(hub, "admitted_room_stamp", None)
+            has_stamp_api = used_atomic or callable(stamp)
+            info = atomic_stamp if used_atomic else (stamp() if callable(stamp) else None)
             if info is not None:
                 received_at, conn_epoch = info
                 consent.admit_room(
                     received_at=received_at, connection_epoch=conn_epoch,
                 )
+            elif not has_stamp_api:
+                consent.admit_room()
             else:
                 # Never admit unscoped room context after disconnect/regrant race.
                 timeline = [

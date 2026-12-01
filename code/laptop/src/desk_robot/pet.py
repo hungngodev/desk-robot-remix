@@ -3429,7 +3429,7 @@ class PetController:
             robot.id for robot in self.settings.robots
             if robot.id != robot_id and self.states[robot.id].enabled
             and not self.states[robot.id].quiet
-            and not self.states[robot.id].deep_focus
+            and not getattr(self.states[robot.id], "deep_focus", False)
             and self._social_safety_clear(robot.id)
         ]
         if not candidates:
@@ -4284,13 +4284,18 @@ class PetController:
                 and offered_at >= max(state.last_social_fault_at, peer.last_social_fault_at)
             )
 
-        if (not state.enabled or self.is_quiet(robot_id) or state.deep_focus
+        if (not state.enabled or self.is_quiet(robot_id)
+                or getattr(state, "deep_focus", False)
                 or not safety_current()
                 or state.generation != generation or self._closed
-                or not peer.enabled or self.is_quiet(social_peer_id) or peer.deep_focus
+                or not peer.enabled or self.is_quiet(social_peer_id)
+                or getattr(peer, "deep_focus", False)
                 or peer.generation != social_peer_generation
                 or offered_at < max(state.quiet_changed_at, peer.quiet_changed_at)
-                or offered_at < max(state.deep_focus_changed_at, peer.deep_focus_changed_at)
+                or offered_at < max(
+                    getattr(state, "deep_focus_changed_at", -math.inf),
+                    getattr(peer, "deep_focus_changed_at", -math.inf),
+                )
                 or (camera_derived and not self._camera_generation_current(
                     robot_id, camera_generation))
                 or (camera_derived and self.settings.mode == "hardware"
@@ -4342,12 +4347,17 @@ class PetController:
                 and getattr(self.settings, "fleet_social_autonomy_generation", None)
                     == social_grant
                 and safety_current()
-                and state.enabled and not self.is_quiet(robot_id) and not state.deep_focus
+                and state.enabled and not self.is_quiet(robot_id)
+                and not getattr(state, "deep_focus", False)
                 and state.generation == generation
-                and peer.enabled and not self.is_quiet(social_peer_id) and not peer.deep_focus
+                and peer.enabled and not self.is_quiet(social_peer_id)
+                and not getattr(peer, "deep_focus", False)
                 and peer.generation == social_peer_generation
                 and offered_at >= max(state.quiet_changed_at, peer.quiet_changed_at)
-                and offered_at >= max(state.deep_focus_changed_at, peer.deep_focus_changed_at)
+                and offered_at >= max(
+                    getattr(state, "deep_focus_changed_at", -math.inf),
+                    getattr(peer, "deep_focus_changed_at", -math.inf),
+                )
                 and (not camera_derived or self._camera_generation_current(
                     robot_id, camera_generation))
                 and (not camera_derived
