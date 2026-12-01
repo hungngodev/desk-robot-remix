@@ -138,3 +138,9 @@ def test_incomplete_or_non_text_commands_are_rejected(command):
 def test_ack_requires_plain_expected_wire_strings(robot_id, expected):
     receipt = {"ok": True, "robot_id": "r1", "reply": "OK halt"}
     assert not command_ack_matches(receipt, robot_id, expected)
+
+
+@pytest.mark.parametrize("helper", [validate_command, expected_ack])
+def test_status_uses_structured_read_not_command_ack(helper):
+    with pytest.raises(ValueError, match="status"):
+        helper("status")
