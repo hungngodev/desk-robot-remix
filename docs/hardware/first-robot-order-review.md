@@ -6,7 +6,7 @@ Source review date: 2026-11-30. Selected drivetrain: guarded stepper. One fuel g
 
 This is the complete role inventory for choosing orders before delivery. Listing prices and reported stock do not prove received stock, delivered cost, physical qualification, or purchase approval.
 
-**Priced subset only: $96.83.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The unchanged cap is $50.00. The exact full-cart total and overage are still unknown.
+**Priced subset only: $171.94.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The unchanged cap is $50.00. The exact full-cart total and overage are still unknown.
 
 ## Required checkout work
 
@@ -29,39 +29,39 @@ This is the complete role inventory for choosing orders before delivery. Listing
 | robot:imu | 1 | 0 | At least one reported; BerryIMU preserved as spare | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:head_touch | 1 | 0 | At least one photographed; retain as independent local stop | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:max30102 | 1 | 0 | Original user HTML says this is APPROVED as a robot-mounted paw pad and claims about five are already owned. Independent photo audit did not establish exact stock. No purchase before recount and module voltage check. Use WROOM I2C 0x57, not Sense GPIO41/42 PDM mic. | ESTIMATED_STOCK_RECOUNT_PENDING |
-| robot:cliff_obstacle | 8 | 8 | Four downward cliff sensors, one front and three read-only directions (8 total per robot). One exact low-price SOURCE CANDIDATE: ElectroPeak SEN-19-006 GY-530 VL53L0X, advertised 10.5 x 13.3 mm, 2.8 to 5V carrier power, 30mm to 2m sensing and USD $1.44 listed 2026-11-18 before shipping and tax. This vendor page does not verify physical SDA/SCL 3.3V pullups, cloned IC or motor-loaded 30-80mm optical desk safety. Buy or borrow one sample to qualify, NEVER order all 40 without measurements. Rejected $80 premium VL53L4CD. | EXACT_CARRIER_REQUIRED |
-| robot:i2c_mux | 2 | 2 | One at 0x70 for optical, one at 0x71 for interaction | EXACT_CARRIER_REQUIRED |
-| robot:amp | 1 | 1 | Direct Sense audio; do not buy an analog DAC for owned PAM8403 | EXACT_CARRIER_REQUIRED |
-| robot:speaker | 1 | 1 | Current fixed source candidate is active Challenge Electronics CS20-02P110-04-1X, 8 ohm rated 2W, 20 x 16 x 4.7 mm, DigiKey 2603-CS20-02P110-04-1X-ND. MAX98357A 5V output can deliver about 1.8W into 8 ohm, within 2W nominal rating but still needs verified volume, transients, thermal and acoustic baffle. Manufacturer performance quotes 1cc sealed enclosure, not the existing open 20mm round grille. The rectangular geometry and lead routing are only a printed prototype fit until physically measured. Differential speaker + and - must NEVER be grounded. Manufacturer datasheet: https://www.challengeelectronics.com/speakers/pdf/CS20-02P110-04-1X.pdf | EXACT_CARRIER_REQUIRED |
-| robot:cap1188 | 1 | 1 | Choose generic 3.3V CAP1188 I2C breakout at common 0x29 or strapped 0x28; range 0x70 mux is verified off before 0x71 lane0 opens | EXACT_CARRIER_REQUIRED |
-| robot:touch_electrodes | 1 | 1 | Eight zones per pet, not more controllers | EXACT_CARRIER_REQUIRED |
-| robot:apds9960 | 1 | 1 | One multifunction optical sensor | EXACT_CARRIER_REQUIRED |
-| robot:fsr | 2 | 2 | One belly, one gripper; not proof of loaded grip without calibration | EXACT_CARRIER_REQUIRED |
-| robot:ads1115 | 1 | 1 | 3.3V analog input for two FSR dividers | EXACT_CARRIER_REQUIRED |
-| robot:rgb | 1 | 1 | Sense GPIO9, dedicated logic buffer | EXACT_CARRIER_REQUIRED |
-| robot:logic_level | 1 | 1 | 5V part and input threshold from vendor spec | EXACT_CARRIER_REQUIRED |
-| robot:as5600 | 3 | 3 | Three AS5600 roles per pet: two actual measured wheel-angle/displacement channels for first-unit remembered-object navigation and one twist-nose input, on isolated mux segments. Wheel coupling, actual gear ratio, wrap rate, magnetic gap, source timing and encoder-to-wheel transmission remain unqualified. AS5600 board alone is not a complete mounted encoder. | EXACT_CARRIER_REQUIRED |
-| robot:encoder_magnets | 3 | 3 | Three diametric magnets per pet, mechanically paired with AS5600 only when shaft coupling and axial gap are physically measured. Require the correct magnet size, polarity, bracket clearance and drive-shaft support; do not order either the final wheel encoder hardware or its brackets before selected drivetrain and mount compatibility are checked. | EXACT_CARRIER_REQUIRED |
+| robot:cliff_obstacle | 8 | 8 | Eight ElectroPeak SEN-19-006 GY-530 VL53L0X positions. Obtain one sample first and match its PCB revision for the other seven. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:i2c_mux | 2 | 2 | Two SparkFun BOB-16784 TCA9548A red boards. Leave the range mux at 0x70 and close ADR0 for accessory mux 0x71. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:amp | 1 | 1 | DFRobot DFR0954 MAX98357A I2S mono amplifier for the Sense head. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:speaker | 1 | 1 | Challenge CS20-02P110-04-1X, rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W. DigiKey 2603-CS20-02P110-04-1X-ND. | CURRENT_QUOTE_REQUIRED |
+| robot:cap1188 | 1 | 1 | ElectroPeak SEN-25-020 assembled eight-input CAP1188 touch controller. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:touch_electrodes | 1 | 1 | Eight zones per pet, not more controllers | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:apds9960 | 1 | 1 | ElectroPeak SEN-24-027 APDS9960 for proximity and gesture. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:fsr | 2 | 2 | Two Interlink 34-00015 FSR402 short-tail pads, one for the belly and one for the jaw. | CURRENT_QUOTE_REQUIRED |
+| robot:ads1115 | 1 | 1 | ElectroPeak COM-05-045 ADS1115 four-channel breakout for the belly and jaw FSR inputs. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:rgb | 1 | 1 | One SparkFun BOB-13282 WS2812B single pixel for the Sense expression output. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:logic_level | 1 | 1 | TI SN74AHCT1G125DBVR single buffer, DBV SOT-23-5. DigiKey cut tape 296-4708-1-ND. | CURRENT_QUOTE_REQUIRED |
+| robot:as5600 | 3 | 3 | Three ElectroPeak SEN-23-011 AS5600 modules for nose, left wheel and right wheel. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:encoder_magnets | 3 | 3 | Three diametric magnets. First screen the magnets supplied with the chosen SEN-23-011 boards. | EXACT_CARRIER_REQUIRED |
 | robot:ina226 | 1 | 1 | Existing INA226 0x40 firmware now has a dedicated signed pack-line current source in opt-in esp32_dc_integrated_lab for EXACT five milliohm Kelvin shunt. Candidate resistor Vishay WSL25125L000FEA18, 0.005 ohm 1 percent 2 watt 2512, LCSC C844694 around $0.52 each before shipping versus DigiKey around $1.78 each. Exact resistor pinout and rating source https://www.lcsc.com/product-detail/C844694.html. This selects the low-cost RESISTOR VALUE and reference SKU, not an electrically qualified generic INA226 breakout or charger board. Check actual installed shunt, proper Kelvin layout, high current 2W copper dissipation, connector, source calibration and polarity before installing battery. | EXACT_CARRIER_REQUIRED |
 | robot:max17048 | 1 | 1 | Exactly one MAX17048 gauge; no second charger-integrated BQ27441/MAX17048 gauge. | EXACT_CARRIER_REQUIRED |
 | robot:cap_power | 1 | 1 | Protected 1S pack with real 10k NTC to BQ24075 TS, Pololu #4082 fixed 5V and one MAX17048; separate components. | SUBASSEMBLY_COMPONENTS_REQUIRED |
-| robot:sensor_3v3 | 1 | 1 | Regulator and bulk/decoupling based on verified sensor power | EXACT_CARRIER_REQUIRED |
-| robot:switch_power | 1 | 1 | One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients. | EXACT_CARRIER_REQUIRED |
-| robot:bumper | 2 | 2 | Two NC in series to WROOM GPIO35 with external pullup | EXACT_CARRIER_REQUIRED |
+| robot:sensor_3v3 | 1 | 1 | Pololu #2873 S9V11F3S5C3 for the dedicated 3.3 V expansion sensor rail. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:switch_power | 1 | 1 | One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients. | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:bumper | 2 | 2 | Two exact D2F-01L3 low-current SPDT simulated-roller switches. Wire COM and NC in the GPIO35 series loop. | CURRENT_QUOTE_REQUIRED |
 | robot:reed | 1 | 0 | One owned; optional read-only MCP23017 GPIOB0 active-low reed input on mux 0x71 lane 5. WROOM GPIO36 is reserved exclusively for left terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:pir | 1 | 0 | One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. WROOM GPIO39 is reserved exclusively for right terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:bmp280 | 1 | 0 | One photographed; do not mistake for humidity sensor | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:sht41 | 1 | 1 | Breath reaction with condensation resistant mounting | EXACT_CARRIER_REQUIRED |
-| robot:pn532 | 1 | 1 | Select genuine 3.3V I2C PN532 breakout at 0x24; WROOM already has bounded read-only Seeed-derived SAM and tag polling. Current source polls without controlling reset/IRQ pins through MCP23017. Verify the exact carrier mode straps, startup/reset requirements, I2C readiness and mechanical antenna fit before physical qualification. | EXACT_CARRIER_REQUIRED |
-| robot:mcp23017 | 1 | 1 | Required MCP23017 GPIOA dock seating/charger status is a local fail-closed WROOM motion interlock. GPIOB0 reed and GPIOB1 PIR are read-only optional signals. I2C expander never directly drives motors or charging. | EXACT_CARRIER_REQUIRED |
+| robot:pn532 | 1 | 1 | Seeed Grove NFC PN532 113020006, set the carrier to I2C mode for accessory lane 5. | INDEXED_QUOTE_RECONFIRM |
+| robot:mcp23017 | 1 | 1 | DFRobot DFR0626 MCP23017 expander at 0x20 on accessory lane 5. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:haptic_motor | 1 | 0 | One photographed; buy further units after count | REPORTED_STOCK_INSPECTION_PENDING |
-| robot:haptic_driver | 1 | 1 | MCP23017 GPB2 triggers a generic 3.3V HC123 hardware one-shot into a MOSFET motor stage; CAP1188 local petting event, dock-first source gating and OLATB readback are implemented in opt-in esp32_full_haptic_lab and esp32_dc_integrated_lab, NOT production power-qualified. Verify exact timer board, pulse bound, motor current/thermal and fail-off during I2C stall. See docs/hardware/haptic-one-shot-wiring.md. | EXACT_CARRIER_REQUIRED |
-| robot:dock_ir_receivers | 2 | 2 | One receiver to WROOM GPIO36 and one to GPIO39; 3.3V supply, active LOW, external bias and the correct physical TSOP pin order. Reuse reference Vishay TSOP38438 datasheet and ESP32 RMT receiver source. Receiver chip candidate only, no measured sunlight immunity, range or fit. | EXACT_CARRIER_REQUIRED |
+| robot:haptic_driver | 1 | 1 | MCP23017 GPB2 triggers a generic 3.3V HC123 hardware one-shot into a MOSFET motor stage; CAP1188 local petting event, dock-first source gating and OLATB readback are implemented in opt-in esp32_full_haptic_lab and esp32_dc_integrated_lab, NOT production power-qualified. Verify exact timer board, pulse bound, motor current/thermal and fail-off during I2C stall. See docs/hardware/haptic-one-shot-wiring.md. | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:dock_ir_receivers | 2 | 2 | Two Vishay TSOP38438 through-hole 38 kHz receivers for the left and right dock channels. | CURRENT_QUOTE_REQUIRED |
 | robot:dock_ir_beacon_controller | 1 | 1 | Selected classic Arduino Nano ATmega328P 5V; exact reference SKU A000005 for one dock. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:dock_ir_emitter_channels | 2 | 2 | Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter. | CURRENT_QUOTE_REQUIRED |
-| robot:dock_contacts | 1 | 1 | Matched protected 1S charger INPUT only, never directly to bare cell. Include two independent normally closed seat/position switches and independently sampled charger PGOOD, with protected unpowered recessed contacts until safe charger netlist is reviewed. | EXACT_CARRIER_REQUIRED |
-| robot:dock_fixture | 1 | 1 | Physical autonomous docking unqualified; separately mounted dock per pet | EXACT_CARRIER_REQUIRED |
-| robot:assembly | 1 | 1 | Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved. | EXACT_CARRIER_REQUIRED |
+| robot:dock_contacts | 1 | 1 | Matched protected 1S charger INPUT only, never directly to bare cell. Include two independent normally closed seat/position switches and independently sampled charger PGOOD, with protected unpowered recessed contacts until safe charger netlist is reviewed. | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:dock_fixture | 1 | 1 | Physical autonomous docking unqualified; separately mounted dock per pet | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:assembly | 1 | 1 | Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | station:scd40 | 1 | 1 | Selected 7Semi SCD40 breakout mini ES-12129-v1 for shared station. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | station:bme688 | 1 | 1 | Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680. | INDEXED_QUOTE_RECONFIRM |
 | station:ld2410c | 1 | 1 | Selected genuine Hi-Link HLK-LD2410C, not LD2410B or an unidentified clone. | CURRENT_QUOTE_REQUIRED |
@@ -183,145 +183,239 @@ State: **ESTIMATED_STOCK_RECOUNT_PENDING**. Vendor/SKU: unselected / unselected.
 
 ### robot:cliff_obstacle
 
-Four downward cliff sensors, one front and three read-only directions (8 total per robot). One exact low-price SOURCE CANDIDATE: ElectroPeak SEN-19-006 GY-530 VL53L0X, advertised 10.5 x 13.3 mm, 2.8 to 5V carrier power, 30mm to 2m sensing and USD $1.44 listed 2026-11-18 before shipping and tax. This vendor page does not verify physical SDA/SCL 3.3V pullups, cloned IC or motor-loaded 30-80mm optical desk safety. Buy or borrow one sample to qualify, NEVER order all 40 without measurements. Rejected $80 premium VL53L4CD.
+Eight ElectroPeak SEN-19-006 GY-530 VL53L0X positions. Obtain one sample first and match its PCB revision for the other seven.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: ElectroPeak / SEN-19-006.
+
+[Selected product](https://electropeak.com/gy-530-vl53l0x-laser-range-finder)
+
+Listed unit price $1.44 observed 2026-11-30: Seller page lists in stock without a reserved quantity. Reconfirm the actual variant, quantity and checkout total.
+
+The seller identifies this exact GY-530 as a 10.5 × 13.3 mm VL53L0X carrier with 2.8–5 V supply. The WROOM uses the ST chip at 0x29 on eight separate 0x70 mux lanes.
 
 - Source owner: [code/firmware/body/lib/TofBus/TofBus.cpp](../../code/firmware/body/lib/TofBus/TofBus.cpp)
 - Verification source: [code/firmware/body/tests/tof_mux_tests.cpp](../../code/firmware/body/tests/tof_mux_tests.cpp)
 - Source classification: `local_guarded_ranger_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://electropeak.com/gy-530-vl53l0x-laser-range-finder)
+- [Compatibility source 2](https://www.st.com/resource/datasheet/vl53l0x.pdf)
+- Sourcing: Confirm the supplier can ship the same PCB revision for all eight. The displayed eight-unit price is a cost projection.
+- After delivery: Verify the sample chip identity, SDA/SCL pull-up voltage, short-range floor readings and loaded desk-edge response before obtaining seven matching boards.
 
 ### robot:i2c_mux
 
-One at 0x70 for optical, one at 0x71 for interaction
+Two SparkFun BOB-16784 TCA9548A red boards. Leave the range mux at 0x70 and close ADR0 for accessory mux 0x71.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: SparkFun / BOB-16784.
+
+[Selected product](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html)
+
+Listed unit price $6.95 observed 2026-11-30: Manufacturer page lists in stock. Reconfirm the actual variant, quantity and checkout total.
+
+The exact red board has eight switched pairs, a 3.3 V Qwiic supply, address jumpers, documented pull-up options and a published schematic. The cheaper COM-05-067 listing has a conflicting PCA9548A board image.
 
 - Source owner: [code/firmware/body/lib/TofBus/TofBus.cpp](../../code/firmware/body/lib/TofBus/TofBus.cpp)
 - Verification source: [code/firmware/body/tests/tof_mux_tests.cpp](../../code/firmware/body/tests/tof_mux_tests.cpp)
 - Source classification: `two_mux_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html)
+- [Compatibility source 2](https://learn.sparkfun.com/tutorials/qwiic-mux-hookup-guide/all)
+- Sourcing: Include the required upstream connector pigtails and downstream harness in the assembly quote.
+- After delivery: Confirm both addresses, the received pull-up configuration, single-lane isolation and the complete installed bus timing.
 
 ### robot:amp
 
-Direct Sense audio; do not buy an analog DAC for owned PAM8403
+DFRobot DFR0954 MAX98357A I2S mono amplifier for the Sense head.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: DFRobot / DFR0954.
+
+[Selected product](https://www.dfrobot.com/product-2614.html)
+
+Listed unit price $4.90 observed 2026-11-30: Manufacturer lists a single-unit purchase price. Reconfirm the actual variant, quantity and checkout total.
+
+The 18 × 18 mm module accepts 3.3–5 V supply, has a PH2.0 speaker output and defaults to mixed mono. The MAX98357A supports the compiled 32 kHz I2S feed. DFRobot rates 1.8 W into 8 Ω at its stated condition.
 
 - Source owner: [code/firmware/head/sense/sense_reference_codec.cc](../../code/firmware/head/sense/sense_reference_codec.cc)
 - Verification source: [code/firmware/head/tests/test_sense.py](../../code/firmware/head/tests/test_sense.py)
 - Source classification: `native_i2s_audio_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.dfrobot.com/product-2614.html)
+- [Compatibility source 2](https://www.analog.com/media/en/technical-documentation/data-sheets/MAX98357A-MAX98357B.pdf)
+- Sourcing: Include the mating PH2.0 speaker lead or use the documented speaker output pads in the harness.
+- After delivery: Verify SD_MODE and GAIN straps on the received board, cable polarity, cavity fit, load, SPL and thermal/AEC response.
 
 ### robot:speaker
 
-Current fixed source candidate is active Challenge Electronics CS20-02P110-04-1X, 8 ohm rated 2W, 20 x 16 x 4.7 mm, DigiKey 2603-CS20-02P110-04-1X-ND. MAX98357A 5V output can deliver about 1.8W into 8 ohm, within 2W nominal rating but still needs verified volume, transients, thermal and acoustic baffle. Manufacturer performance quotes 1cc sealed enclosure, not the existing open 20mm round grille. The rectangular geometry and lead routing are only a printed prototype fit until physically measured. Differential speaker + and - must NEVER be grounded. Manufacturer datasheet: https://www.challengeelectronics.com/speakers/pdf/CS20-02P110-04-1X.pdf
+Challenge CS20-02P110-04-1X, rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W. DigiKey 2603-CS20-02P110-04-1X-ND.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Challenge Electronics / CS20-02P110-04-1X.
+
+[Selected product](https://www.digikey.com/en/products/detail/challenge-electronics/CS20-02P110-04-1X/30407069)
+
+This is the exact rectangular speaker named by the accepted audio design. The nominal 2 W rating accommodates the selected amp listing’s 8 Ω output rating. The published acoustic reference is a 1 cc sealed enclosure.
 
 - Source owner: [docs/cad/remixes/speaker_rect_fit_gauge.scad](../../docs/cad/remixes/speaker_rect_fit_gauge.scad)
 - Verification source: [code/tests/test_export_fit_kit.py](../../code/tests/test_export_fit_kit.py)
 - Source classification: `speaker_fit_reference_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.digikey.com/en/products/detail/challenge-electronics/CS20-02P110-04-1X/30407069)
+- [Compatibility source 2](https://www.challengeelectronics.com/speakers/pdf/CS20-02P110-04-1X.pdf)
+- Sourcing: Refresh the seller quote. Confirm the final enclosure drawing around the rectangular frame before cutting or printing.
+- Sourcing: Current seller price, availability and delivered quote required.
+- After delivery: Check printed rectangular pocket and lead exit, keep both speaker terminals differential, and qualify fitted SPL, temperature and echo.
 
 ### robot:cap1188
 
-Choose generic 3.3V CAP1188 I2C breakout at common 0x29 or strapped 0x28; range 0x70 mux is verified off before 0x71 lane0 opens
+ElectroPeak SEN-25-020 assembled eight-input CAP1188 touch controller.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: ElectroPeak / SEN-25-020.
+
+[Selected product](https://electropeak.com/cap1188-capacitive-touch-module)
+
+Listed unit price $6.95 observed 2026-11-30: Seller page lists in stock without a reserved quantity. Reconfirm the actual variant, quantity and checkout total.
+
+The seller specifies 3–5 V supply and address selection on the named 8-input breakout. The WROOM uses 3.3 V I2C at 0x29 or 0x28 on accessory lane 0.
 
 - Source owner: [code/firmware/body/lib/ExpansionTouch/ExpansionTouch.cpp](../../code/firmware/body/lib/ExpansionTouch/ExpansionTouch.cpp)
 - Verification source: [code/firmware/body/tests/optional_i2c_io_tests.cpp](../../code/firmware/body/tests/optional_i2c_io_tests.cpp)
 - Source classification: `touch_driver_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://electropeak.com/cap1188-capacitive-touch-module)
+- [Compatibility source 2](https://www.microchip.com/en-us/product/CAP1188)
+- Sourcing: Confirm the received PCB and strap match the eight-electrode I2C configuration.
+- After delivery: Check the actual address, pull-ups, electrode baseline and crosstalk with the shell fitted.
 
 ### robot:touch_electrodes
 
 Eight zones per pet, not more controllers
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [docs/cad/remixes/one_robot_adapter_kit.scad](../../docs/cad/remixes/one_robot_adapter_kit.scad)
 - Verification source: [code/tests/test_assembly_harness.py](../../code/tests/test_assembly_harness.py)
 - Source classification: `passive_bom_geometry_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- Sourcing: Choose the eight electrode dimensions, foil or pad material, insulation and lead lengths for the printed shell.
 
 ### robot:apds9960
 
-One multifunction optical sensor
+ElectroPeak SEN-24-027 APDS9960 for proximity and gesture.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: ElectroPeak / SEN-24-027.
+
+[Selected product](https://electropeak.com/apds-9960-infrared-gesture-sensor-module)
+
+Listed unit price $2.25 observed 2026-11-30: Seller page lists in stock without a reserved quantity. Reconfirm the actual variant, quantity and checkout total.
+
+This listing identifies a 3.3 V APDS9960 carrier with SDA/SCL and optional LED supply pin. It matches the WROOM 0x39 client on accessory lane 1.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/accessory_math_tests.cpp](../../code/firmware/body/tests/accessory_math_tests.cpp)
 - Source classification: `optional_gesture_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://electropeak.com/apds-9960-infrared-gesture-sensor-module)
+- [Compatibility source 2](https://www.broadcom.com/products/optical-sensors/integrated-ambient-light-and-proximity-sensors/apds-9960)
+- After delivery: Check the LED supply jumper and installed 3.3 V signals before testing near/gesture calibration and saturation recovery.
 
 ### robot:fsr
 
-One belly, one gripper; not proof of loaded grip without calibration
+Two Interlink 34-00015 FSR402 short-tail pads, one for the belly and one for the jaw.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Interlink Electronics / 34-00015.
+
+[Selected product](https://www.digikey.com/en/products/detail/interlink-electronics/34-00015/5416350)
+
+Interlink identifies the exact MPN as FSR402 short tail with a 12.7 mm active circle. This is the documented FSR402 form factor for the existing jaw pocket and two ADS1115 resistance-divider inputs.
 
 - Source owner: [code/laptop/src/desk_robot/grasp_feedback.py](../../code/laptop/src/desk_robot/grasp_feedback.py)
 - Verification source: [code/tests/test_grasp_feedback.py](../../code/tests/test_grasp_feedback.py)
 - Source classification: `closed_loop_host_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.digikey.com/en/products/detail/interlink-electronics/34-00015/5416350)
+- [Compatibility source 2](https://www.interlinkelectronics.com/downloads/datasheets/fsr-400-series-datasheet.pdf#page=7)
+- Sourcing: Refresh the seller quote and include the mating two-pin termination or breakout.
+- Sourcing: Current seller price, availability and delivered quote required.
+- After delivery: Verify both mounts and tail routing on the fitted parts, then record independent baseline and loaded calibration.
 
 ### robot:ads1115
 
-3.3V analog input for two FSR dividers
+ElectroPeak COM-05-045 ADS1115 four-channel breakout for the belly and jaw FSR inputs.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: ElectroPeak / COM-05-045.
+
+[Selected product](https://electropeak.com/ads1115-16-bit-adc-4-channel-programmable-gain-amplifier-b00soy52cu)
+
+Listed unit price $1.50 observed 2026-11-30: Seller page lists in stock without a reserved quantity. Reconfirm the actual variant, quantity and checkout total.
+
+The seller identifies the ADS1115 I2C module and lists supply compatibility with 3.3 V. Use the TI ADDR-to-GND selection for 0x48 on accessory lane 2, with the dividers on AIN0 and AIN1.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/optional_i2c_io_tests.cpp](../../code/firmware/body/tests/optional_i2c_io_tests.cpp)
 - Source classification: `adc_driver_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://electropeak.com/ads1115-16-bit-adc-4-channel-programmable-gain-amplifier-b00soy52cu)
+- [Compatibility source 2](https://www.ti.com/product/ADS1115)
+- After delivery: Inspect actual chip marking, ADDR and I2C pull-ups. Qualify calibration under load for each sensor.
 
 ### robot:rgb
 
-Sense GPIO9, dedicated logic buffer
+One SparkFun BOB-13282 WS2812B single pixel for the Sense expression output.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: SparkFun / BOB-13282.
+
+[Selected product](https://www.sparkfun.com/sparkfun-rgb-led-breakout-ws2812b.html)
+
+Listed unit price $1.50 observed 2026-11-30: Manufacturer page lists in stock. Reconfirm the actual variant, quantity and checkout total.
+
+The exact breakout exposes 5 V power and the one-wire data input used by the GPIO9 path. The separate AHCT buffer adapts the 3.3 V logic signal.
 
 - Source owner: [code/firmware/head/sense/desk_robot_sense.cc](../../code/firmware/head/sense/desk_robot_sense.cc)
 - Verification source: [code/firmware/head/tests/test_sense.py](../../code/firmware/head/tests/test_sense.py)
 - Source classification: `opt_in_rgb_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.sparkfun.com/sparkfun-rgb-led-breakout-ws2812b.html)
+- [Compatibility source 2](https://learn.sparkfun.com/tutorials/ws2812-breakout-hookup-guide/all)
+- After delivery: Verify GPIO9/J3 isolation on the received Sense board and check the fitted diffuser, startup behavior and signal level.
 
 ### robot:logic_level
 
-5V part and input threshold from vendor spec
+TI SN74AHCT1G125DBVR single buffer, DBV SOT-23-5. DigiKey cut tape 296-4708-1-ND.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Texas Instruments / SN74AHCT1G125DBVR.
+
+[Selected product](https://www.digikey.com/en/products/detail/texas-instruments/SN74AHCT1G125DBVR/376028)
+
+TI specifies 4.5–5.5 V supply, TTL-compatible input and output enable for the identified buffer. Use the design’s 5 V RGB rail and the 3.3 V GPIO9 signal.
 
 - Source owner: [code/firmware/head/sense/config.h](../../code/firmware/head/sense/config.h)
 - Verification source: [code/tests/test_assembly_harness.py](../../code/tests/test_assembly_harness.py)
 - Source classification: `physical_electronics_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.digikey.com/en/products/detail/texas-instruments/SN74AHCT1G125DBVR/376028)
+- [Compatibility source 2](https://www.ti.com/product/SN74AHCT1G125/part-details/SN74AHCT1G125DBVR)
+- Sourcing: Select the SOT-23-5 adapter and record its decoupling and enable wiring in the harness BOM. Current quote must cover the finished buffer assembly.
+- Sourcing: Current seller price, availability and delivered quote required.
+- After delivery: Verify the assembled adapter pinout, decoupling and output-enable/startup behavior.
 
 ### robot:as5600
 
-Three AS5600 roles per pet: two actual measured wheel-angle/displacement channels for first-unit remembered-object navigation and one twist-nose input, on isolated mux segments. Wheel coupling, actual gear ratio, wrap rate, magnetic gap, source timing and encoder-to-wheel transmission remain unqualified. AS5600 board alone is not a complete mounted encoder.
+Three ElectroPeak SEN-23-011 AS5600 modules for nose, left wheel and right wheel.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: ElectroPeak / SEN-23-011.
+
+[Selected product](https://electropeak.com/as5600-12bit-magnetic-encoder-induction-angle-measurement-sensor-module)
+
+Listed unit price $1.08 observed 2026-11-30: Seller page lists in stock without a reserved quantity. Reconfirm the actual variant, quantity and checkout total.
+
+The exact listing identifies a 23.3 × 22.8 mm I2C module with 3.3 V operation and one included magnet. The WROOM’s three 0x36 clients use separate accessory mux lanes 1, 6 and 7.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/accessory_math_tests.cpp](../../code/firmware/body/tests/accessory_math_tests.cpp)
 - Source classification: `angle_driver_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://electropeak.com/as5600-12bit-magnetic-encoder-induction-angle-measurement-sensor-module)
+- [Compatibility source 2](https://github.com/RobTillaart/AS5600)
+- Sourcing: Model the published board footprint at each mount. Allocate the included magnets only after the seller confirms their geometry and diametric polarization.
+- After delivery: Check board clearance, axle coupling, magnet field and gap, signed wheel travel and nose direction.
 
 ### robot:encoder_magnets
 
-Three diametric magnets per pet, mechanically paired with AS5600 only when shaft coupling and axial gap are physically measured. Require the correct magnet size, polarity, bracket clearance and drive-shaft support; do not order either the final wheel encoder hardware or its brackets before selected drivetrain and mount compatibility are checked.
+Three diametric magnets. First screen the magnets supplied with the chosen SEN-23-011 boards.
 
 State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [docs/cad/remixes/one_robot_adapter_kit.scad](../../docs/cad/remixes/one_robot_adapter_kit.scad)
 - Verification source: [code/tests/test_assembly_harness.py](../../code/tests/test_assembly_harness.py)
 - Source classification: `passive_bom_geometry_only`. These are source references; this generator does not run tests or qualify the received part.
+- Sourcing: Confirm included magnet diameter, thickness and diametric polarization. Choose a separately priced replacement only if the included magnets do not fit.
 - Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
 
 ### robot:ina226
@@ -333,6 +427,7 @@ State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/optional_i2c_io_tests.cpp](../../code/firmware/body/tests/optional_i2c_io_tests.cpp)
 - Source classification: `readonly_power_telemetry_source`. These are source references; this generator does not run tests or qualify the received part.
+- Sourcing: Find a documented INA226 board with a true 5 mΩ Kelvin shunt and rated current path, or finalize the carrier and external WSL25125L000FEA18 shunt as one assembly. The shunt SKU alone does not specify the board.
 - Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
 
 ### robot:max17048
@@ -345,6 +440,7 @@ State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 - Verification source: [code/firmware/body/tests/optional_i2c_io_tests.cpp](../../code/firmware/body/tests/optional_i2c_io_tests.cpp)
 - Source classification: `readonly_fuel_source`. These are source references; this generator does not run tests or qualify the received part.
 - Sourcing: Select a non-Adafruit exact MAX17048 carrier with schematic, PCB identity, pullups, stock and delivered quote; a chip name is not an orderable breakout.
+- Sourcing: Identify one documented 0x36 MAX17048 carrier with a dedicated cell-sense connection and 3.3 V bus compatibility. Keep the gauge separate from the charger and choose the matching pack connection.
 - Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
 
 ### robot:cap_power
@@ -360,36 +456,51 @@ State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 ### robot:sensor_3v3
 
-Regulator and bulk/decoupling based on verified sensor power
+Pololu #2873 S9V11F3S5C3 for the dedicated 3.3 V expansion sensor rail.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Pololu / 2873.
+
+[Selected product](https://www.pololu.com/product/2873)
+
+Listed unit price $5.95 observed 2026-11-30: Manufacturer lists backorders. Reconfirm the actual variant, quantity and checkout total.
+
+Use the default 3.3 V output and the protected regulated 5 V input already allocated in the power design. Pololu publishes 3 V fixed cutoff and about 700 mA startup limit. Sustained output depends on input and thermal conditions.
 
 - Source owner: [code/scripts/emit_wiring_manifest.py](../../code/scripts/emit_wiring_manifest.py)
 - Verification source: [code/tests/test_i2c_electrical_preflight.py](../../code/tests/test_i2c_electrical_preflight.py)
 - Source classification: `power_harness_signal_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.pololu.com/product/2873)
+- [Compatibility source 2](https://www.pololu.com/product/2873/specs)
+- After delivery: Verify default SEL, combined sensor startup, sustained current, ripple and temperature with the received board.
 
 ### robot:switch_power
 
 One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [code/scripts/emit_wiring_manifest.py](../../code/scripts/emit_wiring_manifest.py)
 - Verification source: [code/tests/test_xiao_power_integrity.py](../../code/tests/test_xiao_power_integrity.py)
 - Source classification: `power_harness_signal_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- Sourcing: Complete the measured or specified branch-current budget, switch and fuse ratings, mating connectors, wire gauge and isolation hardware.
 
 ### robot:bumper
 
-Two NC in series to WROOM GPIO35 with external pullup
+Two exact D2F-01L3 low-current SPDT simulated-roller switches. Wire COM and NC in the GPIO35 series loop.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Aratas (formerly Omron Components) / D2F-01L3.
+
+[Selected product](https://www.digikey.com/en/products/detail/omron-electronics-inc-emc-div/D2F-01L3/368448)
+
+The exact PCB-terminal switch supplies the normally closed contact required by the existing bumper input. The lever and its dimensions must be used in the mount and cable design.
 
 - Source owner: [code/firmware/body/src/main.cpp](../../code/firmware/body/src/main.cpp)
 - Verification source: [code/firmware/body/tests/body_tests.cpp](../../code/firmware/body/tests/body_tests.cpp)
 - Source classification: `local_nc_bumper_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.digikey.com/en/products/detail/omron-electronics-inc-emc-div/D2F-01L3/368448)
+- [Compatibility source 2](https://components.omron.com/eu-en/system/files/2023-01/datasheet_pdf/B036-E1.pdf)
+- Sourcing: Current seller price, availability and delivered quote required.
+- After delivery: Verify terminal identity, intrusion travel, bounce and broken-loop stop on the fitted assembly.
 
 ### robot:reed
 
@@ -430,29 +541,49 @@ State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/accessory_math_tests.cpp](../../code/firmware/body/tests/accessory_math_tests.cpp)
 - Source classification: `environment_driver_source`. These are source references; this generator does not run tests or qualify the received part.
+- Sourcing: Confirm a small 3.3 V breakout that explicitly identifies SHT41 at 0x44. Listings that group SHT40, SHT41 and SHT45 need a separately identified SHT41 variant.
 - Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
 
 ### robot:pn532
 
-Select genuine 3.3V I2C PN532 breakout at 0x24; WROOM already has bounded read-only Seeed-derived SAM and tag polling. Current source polls without controlling reset/IRQ pins through MCP23017. Verify the exact carrier mode straps, startup/reset requirements, I2C readiness and mechanical antenna fit before physical qualification.
+Seeed Grove NFC PN532 113020006, set the carrier to I2C mode for accessory lane 5.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **INDEXED_QUOTE_RECONFIRM**. Vendor/SKU: Seeed Studio / 113020006.
+
+[Selected product](https://www.seeedstudio.com/Grove-NFC.html)
+
+Listed unit price $17.50 observed 2026-11-30: Manufacturer listing shows in stock. Reconfirm the actual variant, quantity and checkout total.
+
+Seeed documents 3.3 V operation, selectable I2C and PN532 address 0x24. Its published Arduino example uses the same Seeed I2C protocol family as the WROOM driver. The carrier ships with UART as the documented default.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/pn532_frames_tests.cpp](../../code/firmware/body/tests/pn532_frames_tests.cpp)
 - Source classification: `read_only_nfc_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.seeedstudio.com/Grove-NFC.html)
+- [Compatibility source 2](https://wiki.seeedstudio.com/Grove_NFC/)
+- [Compatibility source 3](https://wiki.seeedstudio.com/I2C_And_I2C_Address_of_Seeed_Product/)
+- Sourcing: Account for the exact Grove-to-body lead in the harness.
+- After delivery: Set I2C mode for the delivered revision and verify startup, tag polling, antenna fit and coexistence with MCP dock sampling.
 
 ### robot:mcp23017
 
-Required MCP23017 GPIOA dock seating/charger status is a local fail-closed WROOM motion interlock. GPIOB0 reed and GPIOB1 PIR are read-only optional signals. I2C expander never directly drives motors or charging.
+DFRobot DFR0626 MCP23017 expander at 0x20 on accessory lane 5.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: DFRobot / DFR0626.
+
+[Selected product](https://www.dfrobot.com/product-2002.html)
+
+Listed unit price $5.90 observed 2026-11-30: Manufacturer lists a single-unit purchase price. Reconfirm the actual variant, quantity and checkout total.
+
+The named module supports 3.3 V operation, GPIOA and GPIOB access, and hardware address settings 0x20–0x27. It matches the firmware’s 0x20 expander bus.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/haptic_mcp_bus_tests.cpp](../../code/firmware/body/tests/haptic_mcp_bus_tests.cpp)
 - Source classification: `dock_gpio_haptic_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.dfrobot.com/product-2002.html)
+- [Compatibility source 2](https://wiki.dfrobot.com/dfr0626)
+- Sourcing: Account for mounting and cable exit on this carrier in the harness.
+- After delivery: Verify received address switch positions, connector pin order and normally closed input behavior for both dock seat switches and charger status.
 
 ### robot:haptic_motor
 
@@ -468,23 +599,30 @@ State: **REPORTED_STOCK_INSPECTION_PENDING**. Vendor/SKU: unselected / unselecte
 
 MCP23017 GPB2 triggers a generic 3.3V HC123 hardware one-shot into a MOSFET motor stage; CAP1188 local petting event, dock-first source gating and OLATB readback are implemented in opt-in esp32_full_haptic_lab and esp32_dc_integrated_lab, NOT production power-qualified. Verify exact timer board, pulse bound, motor current/thermal and fail-off during I2C stall. See docs/hardware/haptic-one-shot-wiring.md.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [docs/hardware/haptic-one-shot-wiring.md](../../docs/hardware/haptic-one-shot-wiring.md)
 - Verification source: [code/tests/test_haptic_wiring_contract.py](../../code/tests/test_haptic_wiring_contract.py)
 - Source classification: `external_hardware_timing_unverified`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- Sourcing: List the exact CD74HC123/MOSFET package variants, timed passives, flyback diode, PCB or carrier and rated 3 V motor feed in one assembly BOM.
 
 ### robot:dock_ir_receivers
 
-One receiver to WROOM GPIO36 and one to GPIO39; 3.3V supply, active LOW, external bias and the correct physical TSOP pin order. Reuse reference Vishay TSOP38438 datasheet and ESP32 RMT receiver source. Receiver chip candidate only, no measured sunlight immunity, range or fit.
+Two Vishay TSOP38438 through-hole 38 kHz receivers for the left and right dock channels.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Vishay / TSOP38438.
+
+[Selected product](https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478)
+
+The receiver supports 3.3 V supply and demodulated active-low output for GPIO36/39. Use the manufacturer’s pin numbering and separate directional baffles.
 
 - Source owner: [code/firmware/body/lib/TerminalIr/TerminalIr.cpp](../../code/firmware/body/lib/TerminalIr/TerminalIr.cpp)
 - Verification source: [code/firmware/body/tests/terminal_ir_tests.cpp](../../code/firmware/body/tests/terminal_ir_tests.cpp)
 - Source classification: `read_only_dual_nec_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478)
+- [Compatibility source 2](https://www.vishay.com/docs/82491/tsop382.pdf)
+- Sourcing: Current seller price, availability and delivered quote required.
+- After delivery: Verify the fitted baffle geometry, burst recognition, ambient light rejection and loss of either cue.
 
 ### robot:dock_ir_beacon_controller
 
@@ -527,34 +665,34 @@ Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select t
 
 Matched protected 1S charger INPUT only, never directly to bare cell. Include two independent normally closed seat/position switches and independently sampled charger PGOOD, with protected unpowered recessed contacts until safe charger netlist is reviewed.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/tests/test_dock_charge_pins.py](../../code/tests/test_dock_charge_pins.py)
 - Source classification: `readonly_contact_detection_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- Sourcing: Choose the paired recessed contacts, return polarity, independent normally closed seat switches and current-limited input harness.
 
 ### robot:dock_fixture
 
 Physical autonomous docking unqualified; separately mounted dock per pet
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [docs/cad/remixes/dock/dock_passive_fit.scad](../../docs/cad/remixes/dock/dock_passive_fit.scad)
 - Verification source: [code/tests/test_export_fit_kit.py](../../code/tests/test_export_fit_kit.py)
 - Source classification: `passive_dock_adapter_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- Sourcing: Finish the dock geometry, optical baffles, contact carrier, supply lead and retention hardware BOM.
 
 ### robot:assembly
 
 Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [docs/cad/remixes/fusion_assembly_scaffold.py](../../docs/cad/remixes/fusion_assembly_scaffold.py)
 - Verification source: [code/tests/test_fusion_scaffold.py](../../code/tests/test_fusion_scaffold.py)
 - Source classification: `cad_scaffold_not_assembly`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- Sourcing: Name the printable revisions, mounting screws and inserts, encoder brackets, connectors and consumable quantities.
 
 ### station:scd40
 
@@ -734,6 +872,7 @@ State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 - [Compatibility source 1](https://www.batteryspace.com/custom-polymer-li-ion-battery-3-7v-2000mah-7-4-wh-4a-rate-with-10k-thermistor.aspx)
 - Sourcing: Existing manufacturer variants do not establish assembled envelope, continuous plus transient current, connector ampacity, NTC characteristic and polarity together.
 - Sourcing: Resolve canonical protected-pack/harness audit and obtain exact protected assembled pack quote; do not assume any third wire is a compatible NTC.
+- Sourcing: Compare the complete protected pack, connector and bend relief with the current 86 × 35 × 14 mm CAD cavity. The 86 mm LPHD7430085 already uses the full cavity length before lead exit and clearance.
 - Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
 - After delivery: Inspect actual dimensions, protection, lead/connector identity and NTC characteristic; qualify current, thermal limits and clearance.
 
