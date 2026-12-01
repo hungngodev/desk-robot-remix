@@ -4,6 +4,7 @@ import argparse
 import ipaddress
 import os
 import secrets
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -91,6 +92,25 @@ def enable_streaming_voice(config: dict, env: dict[str, str]) -> dict:
     return config
 
 
+def write_private_config(target: Path, data: dict) -> None:
+    """Publish complete YAML without replacing an existing configuration."""
+    fd, temporary = tempfile.mkstemp(prefix=".configure-", dir=target.parent)
+    try:
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                fd = -1  # The stream now owns the descriptor.
+                yaml.safe_dump(data, stream, sort_keys=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        # A hard link publishes atomically and refuses to replace another writer.
+        os.link(temporary, target)
+    finally:
+        os.unlink(temporary)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--server-ip", required=True)
@@ -128,11 +148,9 @@ def main():
         p.error("Install the server overlay first")
     target.parent.mkdir(exist_ok=True)
     try:
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        write_private_config(target, data)
     except FileExistsError:
         p.error(f"Private configuration already exists at {target}; preserve or move it first")
-    with os.fdopen(fd, "w") as stream:
-        yaml.safe_dump(data, stream, sort_keys=False)
     print(f"Private local provider settings created at {target}; credential hidden")
 
 

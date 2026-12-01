@@ -201,6 +201,8 @@ status, not a guarantee that a request passes consent or runtime checks.
 | `POST /v1/pet/{robot_id}/start` | operator | 200 | Start pet mode, not motor authorization |
 | `POST /v1/pet/{robot_id}/pause` | tool or operator | 200 | Pause pet mode |
 | `POST /v1/pet/{robot_id}/quiet` | operator | 200 | JSON `quiet` |
+| `POST /v1/pet/{robot_id}/deep-focus` | operator | 200 | JSON `active`; deterministic activity silence, `deep_focus_detector_qualified=false` |
+| `POST /v1/pet/{robot_id}/sound-event` | tool or operator | 200 | JSON `kind` (`sound_clap` or `whistle`), optional `description` |
 | `GET /v1/pet/{robot_id}/vision-status` | tool or operator | 200 | Vision status |
 | `POST /v1/pet/{robot_id}/look` | tool or operator | 200 | JSON `question`, 3 to 280 characters |
 | `POST /v1/pet/{robot_id}/share` | operator | 200 | JSON `to_robot`, `event_id`; text only |

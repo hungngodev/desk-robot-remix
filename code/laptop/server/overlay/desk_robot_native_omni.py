@@ -1465,7 +1465,7 @@ class NativeOmniSession:
 
     def _queue_readonly_tool(self, event: dict) -> bool:
         """One explicit actual ASR request, never guessed physical authority."""
-        if not self._live_transcript_enabled:
+        if not (self._live_transcript_enabled or self._memory_tools_enabled):
             return False
         # The first grounded reply was already sent. A late completed ASR
         # chunk from that very same human utterance must not enqueue a
@@ -1499,6 +1499,16 @@ class NativeOmniSession:
             transcript, robot_name=self._robot_name,
             fleet_names=self._fleet_pet_names,
         )
+        if not self._live_transcript_enabled and requests:
+            disallowed_nonvisual = {"look", "interaction-context"}
+            had_disallowed = any(route in disallowed_nonvisual for route, _ in requests)
+            requests = tuple(
+                (route, payload)
+                for route, payload in requests
+                if route not in disallowed_nonvisual
+            )
+            if had_disallowed and not requests:
+                return False
         if over_capacity:
             # The final distinct request did not fit the supported three
             # tool capacity. Preserve the existing three routes, but NEVER
@@ -1506,7 +1516,7 @@ class NativeOmniSession:
             self._readonly_capacity_exceeded = (
                 self._generation, self._readonly_turn,
             )
-        if not requests:
+        if not requests and self._live_transcript_enabled:
             # Follow a nearby visual object across questions without
             # inventing its location or pretending native MiniCPM consumed
             # the previous Mac tool result. The previous sight question must
@@ -1643,9 +1653,11 @@ class NativeOmniSession:
                 or self._generation != epoch or self._readonly_turn != request_turn):
             return []
         allowed = {
-            "look", "status", "power-status", "aux-status",
-            "latest-pickup", "interaction-context", "voice-context",
+            "status", "power-status", "aux-status",
+            "latest-pickup", "voice-context",
         }
+        if not (self._memory_tools_enabled and not self._live_transcript_enabled):
+            allowed |= {"look", "interaction-context"}
         batch_routes = allowed | {"plan-readonly"}
         # Defense in depth at the last boundary before the shared tool bridge.
         # A rejected queue item must not become a model-visible observation.
@@ -2891,6 +2903,7 @@ class NativeOmniSession:
                 self._tasks.append(asyncio.create_task(
                     self._refresh_live_context(http)
                 ))
+            if self._live_transcript_enabled or self._memory_tools_enabled:
                 self._tasks.append(asyncio.create_task(
                     self._readonly_tool_worker()
                 ))

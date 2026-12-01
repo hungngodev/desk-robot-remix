@@ -98,6 +98,17 @@ class QuietRequest(BaseModel):
     quiet: bool
 
 
+class DeepFocusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    active: bool
+
+
+class SoundEventRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["sound_clap", "whistle"]
+    description: str = Field(default="", max_length=160)
+
+
 class PeerShareRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     to_robot: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")
@@ -622,6 +633,40 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             return result
         return await app.state.runtime.pet.set_quiet(robot_id, False)
 
+    @app.post("/v1/pet/{robot_id}/deep-focus", dependencies=[Depends(operator)])
+    async def pet_deep_focus(robot_id: str, request: DeepFocusRequest):
+        coordinator().robot(robot_id)
+        if request.active:
+            pet_res, audio_res = await asyncio.gather(
+                _bounded_cleanup(
+                    app.state.runtime.pet.interrupt(robot_id),
+                    seconds=_PET_SHUTDOWN_TIMEOUT_S,
+                    message="Pet interrupt timeout during deep-focus",
+                ),
+                stop_native_pet_speech(robot_id),
+                return_exceptions=True,
+            )
+            for outcome in (pet_res, audio_res):
+                if isinstance(outcome, BaseException):
+                    raise outcome
+        return await app.state.runtime.pet.set_deep_focus(robot_id, request.active)
+
+    @app.post("/v1/pet/{robot_id}/sound-event", dependencies=[Depends(authorize)])
+    async def pet_sound_event(robot_id: str, request: SoundEventRequest):
+        coordinator().robot(robot_id)
+        if "\x00" in request.description:
+            raise HTTPException(400, "Invalid sound event description")
+        desc = " ".join(request.description.split()) or f"{request.kind} detected"
+        admitted = await app.state.runtime.pet.observe_sound_event(
+            robot_id, request.kind, description=desc,
+        )
+        return {
+            "robot_id": robot_id,
+            "kind": request.kind,
+            "admitted": bool(admitted),
+            "safety_latch_cleared": False,
+        }
+
     register_memory_routes(app, settings, operator=operator)
 
     register_native_omni_routes(
@@ -640,7 +685,9 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         return visual.status(robot_id)
 
     @app.post("/v1/pet/{robot_id}/look", dependencies=[Depends(authorize)])
-    async def vision_question(robot_id: str, request: VisionQuestion):
+    async def vision_question(
+        robot_id: str, request: VisionQuestion, http_request: Request,
+    ):
         """One authenticated real camera plus local VLM tool invocation.
 
         This endpoint has no body movement or charger permission. Tool token
@@ -650,8 +697,28 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         visual = getattr(app.state.runtime, "multimodal", None)
         if visual is None:
             raise OperationError("No physically connected multimodal vision runtime")
+        marked_receipt = http_request.headers.get("x-desk-robot-tool-receipt") == "1"
+        if marked_receipt:
+            owner = requested_tool_context(http_request, robot_id)
+            current_tool_context(owner, robot_id, "Voice visual tool receipt missing or superseded")
+
+            def turn_is_current() -> bool:
+                try:
+                    current_tool_context(owner, robot_id, "Voice visual tool superseded")
+                except HTTPException:
+                    return False
+                return True
+
         try:
-            return await visual.look(robot_id, request.question)
+            if not marked_receipt:
+                return await visual.look(robot_id, request.question)
+            # The owner must remain valid inside the VLM path, before it
+            # publishes a visual receipt, not just after the HTTP response.
+            answer = await visual.look(
+                robot_id, request.question, turn_is_current=turn_is_current,
+            )
+            current_tool_context(owner, robot_id, "Voice visual tool superseded")
+            return answer
         except RuntimeError as exc:
             # A newer human utterance can cancel a slow previous visual
             # answer. Return an explicit conflict, never old model text.
