@@ -10,7 +10,9 @@ from desk_robot.api import create_app
 from fastapi.testclient import TestClient
 
 
-def _signed_tool_headers(settings, tokens, robot_id, path, generation, monkeypatch):
+def _signed_tool_headers(
+    settings, tokens, robot_id, path, generation, monkeypatch, *, method="GET",
+):
     """Mint an independent, one-use Xiaozhi receipt for a real Mac route."""
     robot = settings.robot(robot_id)
     if not robot.device_id:
@@ -21,7 +23,7 @@ def _signed_tool_headers(settings, tokens, robot_id, path, generation, monkeypat
     issued_us = time.monotonic_ns() // 1000
     receipt_id = secrets.token_hex(16)
     message = json.dumps(
-        [1, robot_id, robot.device_id, generation, "GET", path,
+        [1, robot_id, robot.device_id, generation, method, path,
          issued_us, receipt_id],
         separators=(",", ":"),
         ensure_ascii=True,
@@ -3600,3 +3602,152 @@ def test_native_asr_storage_error_retracts_new_live_receipt(
     # retention read failed. It must not become an acknowledged live receipt.
     assert memory.count(robot) == int(failure_method == "get_episode")
     assert memory.count(ids[1]) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_only", [False, True])
+async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
+    settings, tokens, monkeypatch, source_only,
+):
+    """A retired source turn cannot claim a new look or publish old VLM text."""
+    import asyncio
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from PIL import Image
+
+    settings.voice_vision_tools_enabled = True
+    settings.vision_model = "local-vlm"
+    robot = settings.robots[0].id
+    path = f"/v1/pet/{robot}/look"
+    old_question = "Where is the red mug?"
+    new_question = "Where is the blue book?"
+    old_entered = asyncio.Event()
+    old_cancelled = asyncio.Event()
+    old_release = asyncio.Event()
+    old_finished = asyncio.Event()
+    new_entered = asyncio.Event()
+    new_release = asyncio.Event()
+    calls = []
+    output = BytesIO()
+    Image.new("RGB", (160, 120), "gray").save(output, "JPEG")
+    jpeg = output.getvalue()
+
+    class Head:
+        async def snapshot(self):
+            return jpeg
+
+    class Scene:
+        async def answer(self, question, frames):
+            calls.append(question)
+            assert frames
+            if question == old_question:
+                old_entered.set()
+                try:
+                    try:
+                        await old_release.wait()
+                    except asyncio.CancelledError:
+                        old_cancelled.set()
+                        await old_release.wait()
+                    return "Obsolete red mug"
+                finally:
+                    old_finished.set()
+            assert question == new_question
+            new_entered.set()
+            await new_release.wait()
+            return "Current blue book"
+
+    service = MultimodalOrchestrator(
+        settings, {r.id: Head() for r in settings.robots}, Scene(), asyncio.Lock(),
+    )
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot),
+        multimodal=service, start=noop, close=noop,
+        _voice_turn_generations={robot: 10},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
+        pet=SimpleNamespace(voice_monitor_ready=True),
+    )
+    app = create_app(settings, runtime=runtime)
+
+    def headers(generation):
+        return _signed_tool_headers(
+            settings, tokens, robot, path, generation, monkeypatch, method="POST",
+        )
+
+    first_headers = headers(10)
+    delayed_headers = headers(10)
+    tasks = []
+    try:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test",
+            ) as client:
+                old = asyncio.create_task(client.post(
+                    path, headers=first_headers, json={"question": old_question},
+                ))
+                tasks.append(old)
+                await asyncio.wait_for(old_entered.wait(), timeout=2)
+                runtime._voice_turn_generations[robot] = 11
+                if source_only:
+                    # The bridge's updated generation can arrive before the
+                    # local VAD event. It alone must prevent publication.
+                    old_release.set()
+                else:
+                    service.prepare_human_turn(robot, end_expected=True)
+                    await asyncio.wait_for(old_cancelled.wait(), timeout=2)
+
+                previous = await asyncio.wait_for(old, timeout=2)
+                assert previous.status_code == 409
+                assert "Obsolete red mug" not in previous.text
+                assert service.hub.recent_tool_context(robot, time.monotonic()) == []
+                if source_only:
+                    service.prepare_human_turn(robot, end_expected=True)
+                else:
+                    assert not old_finished.is_set()
+
+                new = asyncio.create_task(client.post(
+                    path, headers=headers(11), json={"question": new_question},
+                ))
+                tasks.append(new)
+                await asyncio.wait_for(new_entered.wait(), timeout=2)
+                question_epoch = service._question_epoch[robot]
+                current_owner = service._look_tasks[robot]
+
+                delayed = await asyncio.wait_for(client.post(
+                    path, headers=delayed_headers, json={"question": old_question},
+                ), timeout=2)
+                assert delayed.status_code == 409
+                assert service._question_epoch[robot] == question_epoch
+                assert service._look_tasks[robot] is current_owner
+                assert not current_owner.cancelling()
+
+                old_release.set()
+                await asyncio.wait_for(old_finished.wait(), timeout=2)
+                assert service.hub.recent_tool_context(robot, time.monotonic()) == []
+                assert not new.done()
+                new_release.set()
+                current = await asyncio.wait_for(new, timeout=2)
+                assert current.status_code == 200
+                assert current.json()["answer"] == "Current blue book"
+                history = service.hub.recent_tool_context(robot, time.monotonic())
+                assert len(history) == 1
+                assert "Current blue book" in str(history)
+                assert "Obsolete red mug" not in str(history)
+                assert calls == [old_question, new_question]
+                assert service._metrics[robot]["visual_questions"] == 2
+                assert service._metrics[robot]["visual_answers"] == 1
+                assert not service._look_tasks
+    finally:
+        old_release.set()
+        new_release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await service.close()
