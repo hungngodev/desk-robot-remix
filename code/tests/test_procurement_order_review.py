@@ -198,3 +198,70 @@ def test_generated_order_review_document_is_current():
     expected = release.render_first_robot_order_review(review())
     saved = release.PLAN.parent / "first-robot-order-review.md"
     assert saved.read_text(encoding="utf-8") == expected
+
+
+def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
+    plan_fixture = tmp_path / "full-feature-plan.json"
+    plan_fixture.write_bytes(release.PLAN.read_bytes())
+
+    json_runs = [
+        subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--plan",
+                str(plan_fixture),
+                "--format",
+                "order-review-json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        for _ in range(2)
+    ]
+    for run in json_runs:
+        assert run.returncode == 0
+        assert run.stderr == ""
+    assert json_runs[0].stdout == json_runs[1].stdout
+
+    parsed = json.loads(json_runs[0].stdout)
+    assert parsed["prototype_cap_usd"] == "300.00"
+    assert parsed["listed_priced_partial_subtotal_usd"] == "226.21"
+    assert parsed["known_prior_paid_usd"] == "13.67"
+    assert parsed["quoted_subset_excess_over_cap_usd"] == "0.00"
+    assert parsed["exact_overage_for_user_approval_usd"] is None
+    assert parsed["budget_change_approved"] is True
+    assert parsed["selected_motor_variant_for_order_review"] == "stepper"
+    assert parsed["complete_robot_purchase_approved"] is False
+    assert parsed["strict_physical_release_approved"] is False
+    assert parsed["landed_total_verified"] is False
+    assert len(parsed["roles"]) == 49
+    assert len(parsed["linked_decisions"]) == 14
+
+    md_runs = [
+        subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--plan",
+                str(plan_fixture),
+                "--format",
+                "order-review-markdown",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        for _ in range(2)
+    ]
+    for run in md_runs:
+        assert run.returncode == 0
+        assert run.stderr == ""
+    assert md_runs[0].stdout == md_runs[1].stdout
+    assert md_runs[0].stdout.startswith("# First robot, dock and shared station: ordering review")
+    assert "$300.00" in md_runs[0].stdout
+    assert "$226.21" in md_runs[0].stdout
+    assert md_runs[0].stdout == release.render_first_robot_order_review(parsed)

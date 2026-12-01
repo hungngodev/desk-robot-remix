@@ -1389,35 +1389,122 @@ def test_readonly_timeline_filter_keeps_independent_sources_without_mutation(
     assert filtered is not timeline
 
 
-@pytest.mark.parametrize("change, expected_status", [
-    ("none", 200), ("turn", 409), ("camera", 409), ("memory", 409),
-    ("camera_off", 403), ("memory_off", 403), ("receipt", 409),
-])
-def test_readonly_endpoint_rechecks_authority_after_model_await(change, expected_status):
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "use_receipt", "expected_status", "expected_detail"),
+    [
+        ("none", True, 200, None),
+        ("turn", False, 409, "Read-only plan superseded by a newer human turn"),
+        ("turn", True, 409, "Voice planner receipt superseded during read"),
+        ("camera", True, 409, "Live observation grant changed during planning"),
+        ("memory", True, 409, "Private memory grant changed during planning"),
+        ("camera_off", True, 403, "Live observation consent revoked during planning"),
+        ("memory_off", True, 403, "Private memory consent revoked during planning"),
+        ("visual_replaced", True, 409, "Voice planner receipt superseded during read"),
+        ("source_generation", True, 409, "Voice planner receipt superseded during read"),
+        ("listener_replaced", True, 409, "Voice planner receipt superseded during read"),
+        ("listener_epoch", True, 409, "Voice planner receipt superseded during read"),
+        ("listener_monitor_lost", True, 409, "Voice planner receipt superseded during read"),
+        ("pet_monitor_lost", True, 409, "Voice planner receipt superseded during read"),
+        ("owner_robot_mismatch", True, 409, "Voice planner receipt superseded during read"),
+    ],
+)
+async def test_readonly_endpoint_rechecks_authority_after_model_await(
+    change, use_receipt, expected_status, expected_detail,
+):
+    import asyncio
     import json
 
+    import httpx
     from desk_robot.api_readonly_planner import register_readonly_planner_routes
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
 
     settings = SimpleNamespace(
-        robot=lambda robot_id: robot_id, mode="hardware",
-        voice_vision_tools_enabled=True, camera_consent_started_at=0.0,
-        camera_consent_generation=1, voice_memory_tools_enabled=True,
-        voice_memory_consent_generation=1, room_station_context_enabled=False,
+        robot=lambda robot_id: robot_id,
+        mode="hardware",
+        voice_vision_tools_enabled=True,
+        camera_consent_started_at=0.0,
+        camera_consent_generation=1,
+        voice_memory_tools_enabled=True,
+        voice_memory_consent_generation=1,
+        room_station_context_enabled=False,
         room_station_consent_generation=1,
     )
     robot_id = "robot-01"
     calls = []
-    owner = [1]
+    entered = asyncio.Event()
+    release = asyncio.Event()
     visual = SimpleNamespace(
         _turn_epoch={robot_id: 1},
         hub=SimpleNamespace(interaction_timeline=lambda *args, **kwargs: []),
     )
+    listener = SimpleNamespace(monitor_ready=True, _event_generation=5)
+    pet = SimpleNamespace(voice_monitor_ready=True)
 
     class Planner:
         async def readonly_tool_plan(self, history):
             calls.append(history)
+            entered.set()
+            await asyncio.wait_for(release.wait(), timeout=2)
+            return json.dumps({"tools": [{"route": "look"}, {"route": "voice-context"}]})
+
+    runtime = SimpleNamespace(
+        multimodal=visual,
+        conversation=SimpleNamespace(chat=Planner()),
+        voice_events=listener,
+        _voice_turn_generations={robot_id: 2},
+        pet=pet,
+    )
+    app = FastAPI()
+    app.state.runtime = runtime
+
+    def requested_tool_context(_request, rid):
+        owner_rid = "robot-02" if change == "owner_robot_mismatch" else rid
+        if change == "owner_robot_mismatch":
+            # Mismatch occurs after initial check; simulate independent owner swap post-entry.
+            owner_rid = rid
+        return (
+            runtime.multimodal,
+            runtime.multimodal._turn_epoch[rid],
+            runtime._voice_turn_generations[rid],
+            runtime.voice_events,
+            runtime.voice_events._event_generation,
+            owner_rid,
+        )
+
+    def current_tool_context(owner, rid, message):
+        req_visual, mac_epoch, source_gen, req_listener, listener_epoch, owner_rid = owner
+        cur = app.state.runtime
+        cur_listener = cur.voice_events
+        if (
+            owner_rid != rid
+            or (change == "owner_robot_mismatch" and release.is_set())
+            or cur.multimodal is not req_visual
+            or cur.multimodal._turn_epoch.get(rid) != mac_epoch
+            or cur._voice_turn_generations.get(rid) != source_gen
+            or cur_listener is not req_listener
+            or cur_listener.monitor_ready is not True
+            or cur_listener._event_generation != listener_epoch
+            or cur.pet.voice_monitor_ready is not True
+        ):
+            raise HTTPException(409, message)
+
+    register_readonly_planner_routes(
+        app, settings, authorize=lambda: None,
+        requested_tool_context=requested_tool_context, current_tool_context=current_tool_context,
+    )
+    transcript = "Look at my desk and what do you remember about our earlier conversation?"
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        req = asyncio.create_task(
+            client.post(
+                f"/v1/pet/{robot_id}/plan-readonly",
+                json={"transcript": transcript},
+                headers={"x-desk-robot-tool-receipt": "1"} if use_receipt else {},
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
             if change == "turn":
                 visual._turn_epoch[robot_id] += 1
             elif change == "camera":
@@ -1428,27 +1515,28 @@ def test_readonly_endpoint_rechecks_authority_after_model_await(change, expected
                 settings.voice_vision_tools_enabled = False
             elif change == "memory_off":
                 settings.voice_memory_tools_enabled = False
-            elif change == "receipt":
-                owner[0] += 1
-            return json.dumps({"tools": [{"route": "look"}, {"route": "voice-context"}]})
+            elif change == "visual_replaced":
+                runtime.multimodal = SimpleNamespace(
+                    _turn_epoch={robot_id: 1},
+                    hub=SimpleNamespace(interaction_timeline=lambda *args, **kwargs: []),
+                )
+            elif change == "source_generation":
+                runtime._voice_turn_generations[robot_id] += 1
+            elif change == "listener_replaced":
+                runtime.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=5)
+            elif change == "listener_epoch":
+                listener._event_generation += 1
+            elif change == "listener_monitor_lost":
+                listener.monitor_ready = False
+            elif change == "pet_monitor_lost":
+                pet.voice_monitor_ready = False
+            release.set()
+            response = await asyncio.wait_for(req, timeout=2)
+        finally:
+            release.set()
+            if not req.done():
+                await asyncio.gather(req, return_exceptions=True)
 
-    def current_owner(receipt, robot_id, message):
-        if receipt != owner[0]:
-            raise HTTPException(409, message)
-
-    app = FastAPI()
-    app.state.runtime = SimpleNamespace(
-        multimodal=visual, conversation=SimpleNamespace(chat=Planner()),
-    )
-    register_readonly_planner_routes(
-        app, settings, authorize=lambda: None,
-        requested_tool_context=lambda *args: owner[0], current_tool_context=current_owner,
-    )
-    transcript = "Look at my desk and what do you remember about our earlier conversation?"
-    response = TestClient(app).post(
-        f"/v1/pet/{robot_id}/plan-readonly", json={"transcript": transcript},
-        headers={"x-desk-robot-tool-receipt": "1"},
-    )
     assert len(calls) == 1
     assert response.status_code == expected_status
     if expected_status == 200:
@@ -1463,7 +1551,89 @@ def test_readonly_endpoint_rechecks_authority_after_model_await(change, expected
             "charging_authorized": False,
         }
     else:
+        assert response.json() == {"detail": expected_detail}
         assert "tools" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_suspended_readonly_planner_cancels_cleanly_and_allows_fresh_request():
+    import asyncio
+    import json
+
+    import httpx
+    from desk_robot.api_readonly_planner import register_readonly_planner_routes
+    from fastapi import FastAPI
+
+    settings = SimpleNamespace(
+        robot=lambda robot_id: robot_id,
+        mode="hardware",
+        voice_vision_tools_enabled=True,
+        camera_consent_started_at=0.0,
+        camera_consent_generation=1,
+        voice_memory_tools_enabled=True,
+        voice_memory_consent_generation=1,
+        room_station_context_enabled=False,
+        room_station_consent_generation=1,
+    )
+    entered = asyncio.Event()
+    cleanup_ran = asyncio.Event()
+    allow_finish = False
+
+    class CancellablePlanner:
+        async def readonly_tool_plan(self, _history):
+            if not allow_finish:
+                entered.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    cleanup_ran.set()
+                    raise
+            return json.dumps({"tools": [{"route": "look"}]})
+
+    visual = SimpleNamespace(
+        _turn_epoch={"robot-01": 1},
+        hub=SimpleNamespace(interaction_timeline=lambda *args, **kwargs: []),
+    )
+    app = FastAPI()
+    app.state.runtime = SimpleNamespace(
+        multimodal=visual, conversation=SimpleNamespace(chat=CancellablePlanner()),
+    )
+    owner = (visual, 1, 1, SimpleNamespace(monitor_ready=True, _event_generation=1), 1, "robot-01")
+    register_readonly_planner_routes(
+        app,
+        settings,
+        authorize=lambda: None,
+        requested_tool_context=lambda _req, _rid: owner,
+        current_tool_context=lambda *_args: None,
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        req = asyncio.create_task(
+            client.post(
+                "/v1/pet/robot-01/plan-readonly",
+                json={"transcript": "What is on the desk?"},
+                headers={"x-desk-robot-tool-receipt": "1"},
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        req.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await req
+        await asyncio.wait_for(cleanup_ran.wait(), timeout=2)
+
+        allow_finish = True
+        fresh = await asyncio.wait_for(
+            client.post(
+                "/v1/pet/robot-01/plan-readonly",
+                json={"transcript": "What is on the desk?"},
+                headers={"x-desk-robot-tool-receipt": "1"},
+            ),
+            timeout=2,
+        )
+        assert fresh.status_code == 200
+        assert fresh.json()["tools"] == [
+            {"route": "look", "payload": {"question": "What is on the desk?"}},
+        ]
 
 
 def test_readonly_model_failure_is_empty_but_cancellation_propagates():
