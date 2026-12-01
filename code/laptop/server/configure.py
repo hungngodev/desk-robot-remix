@@ -11,6 +11,26 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def load_local_template(path: Path) -> dict:
+    """Reject malformed templates without including their contents in diagnostics."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ValueError("Cannot read local configuration template") from None
+    server = data.get("server") if isinstance(data, dict) else None
+    auth = server.get("auth") if isinstance(server, dict) else None
+    if (
+        not isinstance(auth, dict)
+        or auth.get("enabled") is not True
+        or auth.get("allowed_devices") != []
+        or data.get("read_config_from_api") is not False
+    ):
+        raise ValueError(
+            "Invalid local configuration template: require local device authentication"
+        )
+    return data
+
+
 def enable_streaming_voice(config: dict, env: dict[str, str]) -> dict:
     """Select adapters already present in pinned xinnan Xiaozhi server.
 
@@ -24,12 +44,20 @@ def enable_streaming_voice(config: dict, env: dict[str, str]) -> dict:
         "VOLCENGINE_TTS_ACCESS_TOKEN": "Volcengine speech token",
         "VOLCENGINE_TTS_SPEAKER": "an activated Volcengine speaker ID",
     }
-    missing = [key for key in keys if not env.get(key, "").strip()]
+    if not isinstance(env, dict):
+        raise ValueError("Streaming profile needs a private environment mapping")
+    missing = [
+        key for key in keys if not isinstance(env.get(key), str) or not env[key].strip()
+    ]
     if missing:
         raise ValueError(
             "Streaming profile needs private environment variables: "
             + ", ".join(missing)
         )
+    if not isinstance(config, dict) or any(
+        not isinstance(config.get(section), dict) for section in ("selected_module", "ASR", "TTS")
+    ):
+        raise ValueError("Streaming profile needs configuration mappings")
     config = dict(config)
     config["selected_module"] = dict(config["selected_module"])
     config["selected_module"]["ASR"] = "AliyunBLStreamASR"
@@ -84,7 +112,10 @@ def main():
         or address in ipaddress.IPv4Network("0.0.0.0/8")
     ):
         p.error("Use the Mac's reachable LAN IPv4 address")
-    data = yaml.safe_load((ROOT / "config/xiaozhi.local.example.yaml").read_text())
+    try:
+        data = load_local_template(ROOT / "config/xiaozhi.local.example.yaml")
+    except ValueError as exc:
+        p.error(str(exc))
     data["server"]["websocket"] = f"ws://{address}:8000/xiaozhi/v1/"
     data["server"]["auth_key"] = secrets.token_urlsafe(32)
     if args.streaming_profile:
