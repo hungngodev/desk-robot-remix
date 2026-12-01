@@ -745,3 +745,54 @@ def test_empty_echo_measurement_arrays_cannot_pass(field):
 def test_empty_or_nonobject_acoustic_records_cannot_pass(records):
     with pytest.raises(ValueError, match="Trial log|20 human trials"):
         evaluate(records)
+
+
+def _with_actuator_control():
+    rows = both_distances()
+    rows[-2]["false_vad_starts"] = 0
+    rows[-2]["actuator_load_during_tts_observed"] = True
+    fields = (
+        "robot_id", "firmware_commit", "audio_config_id",
+        "mic_speaker_placement_id",
+    )
+    actuator = {field: rows[0][field] for field in fields}
+    actuator.update(
+        kind="actuator_only", duration_seconds=60,
+        actuator_load_observed=True, false_vad_starts=0,
+    )
+    return rows, actuator
+
+
+def test_actuator_control_same_setup_retains_separate_declared_subgate():
+    rows, actuator = _with_actuator_control()
+    assert not evaluate(rows)["meets_actuator_noise_subgate"]
+    report = evaluate([*rows, actuator])
+    assert report["meets_proposed_gate"] is True
+    assert report["meets_actuator_noise_subgate"] is True
+    assert report["records_are_operator_supplied_not_independently_attested"] is True
+    actuator["false_vad_starts"] = 1
+    assert not evaluate([*rows, actuator])["meets_actuator_noise_subgate"]
+
+
+@pytest.mark.parametrize("field", [
+    "robot_id", "firmware_commit", "audio_config_id", "mic_speaker_placement_id",
+])
+@pytest.mark.parametrize("missing", [False, True])
+def test_actuator_control_cannot_mix_or_omit_setup(field, missing):
+    rows, actuator = _with_actuator_control()
+    if missing:
+        del actuator[field]
+    else:
+        actuator[field] = "different-setup"
+    with pytest.raises(ValueError, match="Actuator-only control must use the same"):
+        evaluate([*rows, actuator])
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_actuator_control_duplicate_cannot_hide_failed_trial(reverse):
+    rows, actuator = _with_actuator_control()
+    controls = [actuator, {**actuator, "false_vad_starts": 1}]
+    if reverse:
+        controls.reverse()
+    with pytest.raises(ValueError, match="at most one actuator-only"):
+        evaluate([*rows, *controls])
