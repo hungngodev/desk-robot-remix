@@ -6,7 +6,7 @@ Source review date: 2026-11-30. Selected drivetrain: guarded stepper. One fuel g
 
 This is the complete role inventory for choosing orders before delivery. Listing prices and reported stock do not prove received stock, delivered cost, physical qualification, or purchase approval.
 
-**Priced subset only: $171.94.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The unchanged cap is $50.00. The exact full-cart total and overage are still unknown.
+**Priced subset only: $226.21.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The unchanged cap is $50.00. The exact full-cart total and overage are still unknown.
 
 ## Required checkout work
 
@@ -36,35 +36,35 @@ This is the complete role inventory for choosing orders before delivery. Listing
 | robot:cap1188 | 1 | 1 | ElectroPeak SEN-25-020 assembled eight-input CAP1188 touch controller. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:touch_electrodes | 1 | 1 | Eight zones per pet, not more controllers | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:apds9960 | 1 | 1 | ElectroPeak SEN-24-027 APDS9960 for proximity and gesture. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| robot:fsr | 2 | 2 | Two Interlink 34-00015 FSR402 short-tail pads, one for the belly and one for the jaw. | CURRENT_QUOTE_REQUIRED |
+| robot:fsr | 2 | 2 | Two Interlink 34-00015 FSR402 short-tail pads, one for the belly and one for the jaw. | INDEXED_QUOTE_RECONFIRM |
 | robot:ads1115 | 1 | 1 | ElectroPeak COM-05-045 ADS1115 four-channel breakout for the belly and jaw FSR inputs. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:rgb | 1 | 1 | One SparkFun BOB-13282 WS2812B single pixel for the Sense expression output. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| robot:logic_level | 1 | 1 | TI SN74AHCT1G125DBVR single buffer, DBV SOT-23-5. DigiKey cut tape 296-4708-1-ND. | CURRENT_QUOTE_REQUIRED |
+| robot:logic_level | 1 | 1 | TI SN74AHCT1G125DBVR single buffer, DBV SOT-23-5. DigiKey cut tape 296-4708-1-ND. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:as5600 | 3 | 3 | Three ElectroPeak SEN-23-011 AS5600 modules for nose, left wheel and right wheel. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:encoder_magnets | 3 | 3 | Three diametric magnets. First screen the magnets supplied with the chosen SEN-23-011 boards. | EXACT_CARRIER_REQUIRED |
 | robot:ina226 | 1 | 1 | Existing INA226 0x40 firmware now has a dedicated signed pack-line current source in opt-in esp32_dc_integrated_lab for EXACT five milliohm Kelvin shunt. Candidate resistor Vishay WSL25125L000FEA18, 0.005 ohm 1 percent 2 watt 2512, LCSC C844694 around $0.52 each before shipping versus DigiKey around $1.78 each. Exact resistor pinout and rating source https://www.lcsc.com/product-detail/C844694.html. This selects the low-cost RESISTOR VALUE and reference SKU, not an electrically qualified generic INA226 breakout or charger board. Check actual installed shunt, proper Kelvin layout, high current 2W copper dissipation, connector, source calibration and polarity before installing battery. | EXACT_CARRIER_REQUIRED |
-| robot:max17048 | 1 | 1 | Exactly one MAX17048 gauge; no second charger-integrated BQ27441/MAX17048 gauge. | EXACT_CARRIER_REQUIRED |
+| robot:max17048 | 1 | 1 | 7Semi BO-10143 MAX17048 LiPoly/LiIon Fuel Gauge Mini Breakout; single standalone 0x36 fuel gauge with no second charger-integrated BQ27441/MAX17048 gauge. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:cap_power | 1 | 1 | Protected 1S pack with real 10k NTC to BQ24075 TS, Pololu #4082 fixed 5V and one MAX17048; separate components. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:sensor_3v3 | 1 | 1 | Pololu #2873 S9V11F3S5C3 for the dedicated 3.3 V expansion sensor rail. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:switch_power | 1 | 1 | One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients. | SUBASSEMBLY_COMPONENTS_REQUIRED |
-| robot:bumper | 2 | 2 | Two exact D2F-01L3 low-current SPDT simulated-roller switches. Wire COM and NC in the GPIO35 series loop. | CURRENT_QUOTE_REQUIRED |
+| robot:bumper | 2 | 2 | Two exact D2F-01L3 low-current SPDT simulated-roller switches. Wire COM and NC in the GPIO35 series loop. | INDEXED_QUOTE_RECONFIRM |
 | robot:reed | 1 | 0 | One owned; optional read-only MCP23017 GPIOB0 active-low reed input on mux 0x71 lane 5. WROOM GPIO36 is reserved exclusively for left terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:pir | 1 | 0 | One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. WROOM GPIO39 is reserved exclusively for right terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:bmp280 | 1 | 0 | One photographed; do not mistake for humidity sensor | REPORTED_STOCK_INSPECTION_PENDING |
-| robot:sht41 | 1 | 1 | Breath reaction with condensation resistant mounting | EXACT_CARRIER_REQUIRED |
+| robot:sht41 | 1 | 1 | 7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 × 6.12 mm, fixed 0x44) for breath reaction with condensation-resistant mounting. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:pn532 | 1 | 1 | Seeed Grove NFC PN532 113020006, set the carrier to I2C mode for accessory lane 5. | INDEXED_QUOTE_RECONFIRM |
 | robot:mcp23017 | 1 | 1 | DFRobot DFR0626 MCP23017 expander at 0x20 on accessory lane 5. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:haptic_motor | 1 | 0 | One photographed; buy further units after count | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:haptic_driver | 1 | 1 | MCP23017 GPB2 triggers a generic 3.3V HC123 hardware one-shot into a MOSFET motor stage; CAP1188 local petting event, dock-first source gating and OLATB readback are implemented in opt-in esp32_full_haptic_lab and esp32_dc_integrated_lab, NOT production power-qualified. Verify exact timer board, pulse bound, motor current/thermal and fail-off during I2C stall. See docs/hardware/haptic-one-shot-wiring.md. | SUBASSEMBLY_COMPONENTS_REQUIRED |
-| robot:dock_ir_receivers | 2 | 2 | Two Vishay TSOP38438 through-hole 38 kHz receivers for the left and right dock channels. | CURRENT_QUOTE_REQUIRED |
+| robot:dock_ir_receivers | 2 | 2 | Two Vishay TSOP38438 through-hole 38 kHz receivers for the left and right dock channels. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:dock_ir_beacon_controller | 1 | 1 | Selected classic Arduino Nano ATmega328P 5V; exact reference SKU A000005 for one dock. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| robot:dock_ir_emitter_channels | 2 | 2 | Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter. | CURRENT_QUOTE_REQUIRED |
+| robot:dock_ir_emitter_channels | 2 | 2 | Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:dock_contacts | 1 | 1 | Matched protected 1S charger INPUT only, never directly to bare cell. Include two independent normally closed seat/position switches and independently sampled charger PGOOD, with protected unpowered recessed contacts until safe charger netlist is reviewed. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:dock_fixture | 1 | 1 | Physical autonomous docking unqualified; separately mounted dock per pet | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:assembly | 1 | 1 | Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | station:scd40 | 1 | 1 | Selected 7Semi SCD40 breakout mini ES-12129-v1 for shared station. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| station:bme688 | 1 | 1 | Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680. | INDEXED_QUOTE_RECONFIRM |
-| station:ld2410c | 1 | 1 | Selected genuine Hi-Link HLK-LD2410C, not LD2410B or an unidentified clone. | CURRENT_QUOTE_REQUIRED |
+| station:bme688 | 1 | 1 | Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| station:ld2410c | 1 | 1 | Selected genuine Hi-Link HLK-LD2410C, not LD2410B or an unidentified clone. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | station:soil_probe | 1 | 1 | Selected DFRobot Gravity capacitive soil probe SEN0193, one shared external plant accessory. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | station:nfc_game_props | 0 | 0 | New purchase deferred by user; retain role visibility without first-robot checkout. | DEFERRED_OPTIONAL |
 | station:amg8833 | 0 | 0 | New purchase deferred by user; retain role visibility without first-robot checkout. | DEFERRED_OPTIONAL |
@@ -77,8 +77,8 @@ This is the complete role inventory for choosing orders before delivery. Listing
 - **bq24075_charger_candidate**: BQ24075 power-path selected at IC level with real pack 10k NTC to TS and no second fuel gauge; exact carrier unresolved.. Additional quantity 1; EXACT_CARRIER_REQUIRED. Parent: `robot:cap_power`.
 - **boost_5v_candidate**: Selected Pololu S13V30F5 #4082 fixed 5V buck-boost, one for the first robot.. Additional quantity 1; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:cap_power`.
 - **protected_ntc_pack**: Protected 1S pack with real 10k NTC and rated complete connector/lead harness; exact pack not selected.. Additional quantity 1; EXACT_CARRIER_REQUIRED. Parent: `robot:cap_power`.
-- **dock_5v_adapter**: Selected MEAN WELL GST18A05-P1J; grounded C13 mains lead and matching center-positive DC harness also required.. Additional quantity 1; CURRENT_QUOTE_REQUIRED. Parent: `robot:dock_fixture`.
-- **dock_ir_transistor_channels**: Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.. Additional quantity 2; CURRENT_QUOTE_REQUIRED. Parent: `robot:dock_ir_emitter_channels`.
+- **dock_5v_adapter**: Selected MEAN WELL GST18A05-P1J; grounded C13 mains lead and matching center-positive DC harness also required.. Additional quantity 1; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:dock_fixture`.
+- **dock_ir_transistor_channels**: Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.. Additional quantity 2; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:dock_ir_emitter_channels`.
 - **shared_room_controller**: Reuse reported-owned Adafruit Feather nRF52840 Express #4062; no new Adafruit purchase.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:room_controller`.
 - **room_scd40**: Selected 7Semi SCD40 breakout mini ES-12129-v1 for shared station.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:scd40`.
 - **room_bme688**: Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:bme688`.
@@ -314,9 +314,11 @@ This listing identifies a 3.3 V APDS9960 carrier with SDA/SCL and optional LED s
 
 Two Interlink 34-00015 FSR402 short-tail pads, one for the belly and one for the jaw.
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Interlink Electronics / 34-00015.
+State: **INDEXED_QUOTE_RECONFIRM**. Vendor/SKU: Interlink Electronics / 34-00015.
 
 [Selected product](https://www.digikey.com/en/products/detail/interlink-electronics/34-00015/5416350)
+
+Listed unit price $9.35 observed 2026-11-30: Indexed DigiKey listing (1027-1018-ND) shows $9.35 for qty 1 (1,600+ in stock); direct fetch returned 403 so live stock and checkout price require reconfirmation.. Reconfirm the actual variant, quantity and checkout total.
 
 Interlink identifies the exact MPN as FSR402 short tail with a 12.7 mm active circle. This is the documented FSR402 form factor for the existing jaw pocket and two ADS1115 resistance-divider inputs.
 
@@ -325,8 +327,7 @@ Interlink identifies the exact MPN as FSR402 short tail with a 12.7 mm active ci
 - Source classification: `closed_loop_host_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.digikey.com/en/products/detail/interlink-electronics/34-00015/5416350)
 - [Compatibility source 2](https://www.interlinkelectronics.com/downloads/datasheets/fsr-400-series-datasheet.pdf#page=7)
-- Sourcing: Refresh the seller quote and include the mating two-pin termination or breakout.
-- Sourcing: Current seller price, availability and delivered quote required.
+- Sourcing: Direct DigiKey page fetch returned 403; reconfirm live single-unit price ($9.35 indexed on DigiKey 1027-1018-ND), stock, and mating two-pin termination/breakout at checkout.
 - After delivery: Verify both mounts and tail routing on the fitted parts, then record independent baseline and loaded calibration.
 
 ### robot:ads1115
@@ -371,9 +372,11 @@ The exact breakout exposes 5 V power and the one-wire data input used by the GPI
 
 TI SN74AHCT1G125DBVR single buffer, DBV SOT-23-5. DigiKey cut tape 296-4708-1-ND.
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Texas Instruments / SN74AHCT1G125DBVR.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Texas Instruments / SN74AHCT1G125DBVR.
 
-[Selected product](https://www.digikey.com/en/products/detail/texas-instruments/SN74AHCT1G125DBVR/376028)
+[Selected product](https://www.lcsc.com/product-detail/C7484.html)
+
+Listed unit price $0.12 observed 2026-11-30: LCSC C7484 live catalog API reports 3,225 in stock (TI SN74AHCT1G125DBVR, MOQ 5 at $0.1133/ea rounded up to $0.12); bare IC only, carrier and shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 TI specifies 4.5–5.5 V supply, TTL-compatible input and output enable for the identified buffer. Use the design’s 5 V RGB rail and the 3.3 V GPIO9 signal.
 
@@ -382,8 +385,9 @@ TI specifies 4.5–5.5 V supply, TTL-compatible input and output enable for the 
 - Source classification: `physical_electronics_only`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.digikey.com/en/products/detail/texas-instruments/SN74AHCT1G125DBVR/376028)
 - [Compatibility source 2](https://www.ti.com/product/SN74AHCT1G125/part-details/SN74AHCT1G125DBVR)
+- [Compatibility source 3](https://www.lcsc.com/product-detail/C7484.html)
+- Sourcing: LCSC C7484 requires MOQ 5 ($0.1133/ea = $0.57 minimum bare-IC line before shipping, rounded up to $0.12/unit in partial subtotal); DigiKey cut tape 296-4708-1-ND is an MOQ-1 alternative ($0.14 indexed).
 - Sourcing: Select the SOT-23-5 adapter and record its decoupling and enable wiring in the harness BOM. Current quote must cover the finished buffer assembly.
-- Sourcing: Current seller price, availability and delivered quote required.
 - After delivery: Verify the assembled adapter pinout, decoupling and output-enable/startup behavior.
 
 ### robot:as5600
@@ -432,16 +436,24 @@ State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 ### robot:max17048
 
-Exactly one MAX17048 gauge; no second charger-integrated BQ27441/MAX17048 gauge.
+7Semi BO-10143 MAX17048 LiPoly/LiIon Fuel Gauge Mini Breakout; single standalone 0x36 fuel gauge with no second charger-integrated BQ27441/MAX17048 gauge.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: 7Semi / BO-10143.
+
+[Selected product](https://7semi.com/max17048-lipoly-liion-fuel-gauge-mini-breakout/)
+
+Listed unit price $4.70 observed 2026-11-30: Manufacturer page reports InStock, shipped in 24 hours from Mumbai Warehouse; quantity and checkout delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
+
+Manufacturer manual specifies standalone MAX17048 at default I2C address 0x36, 2.5–4.5 V operating supply (3.3 V typical), Qwiic/header I2C pins, and dedicated Battery +ve / Battery -ve cell-sense terminals. Keeps the single gauge separate from the BQ24075 charger.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/optional_i2c_io_tests.cpp](../../code/firmware/body/tests/optional_i2c_io_tests.cpp)
 - Source classification: `readonly_fuel_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Select a non-Adafruit exact MAX17048 carrier with schematic, PCB identity, pullups, stock and delivered quote; a chip name is not an orderable breakout.
-- Sourcing: Identify one documented 0x36 MAX17048 carrier with a dedicated cell-sense connection and 3.3 V bus compatibility. Keep the gauge separate from the charger and choose the matching pack connection.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://7semi.com/max17048-lipoly-liion-fuel-gauge-mini-breakout/)
+- [Compatibility source 2](https://7semi.com/content/datasheets/MAX17048.pdf)
+- [Compatibility source 3](https://7semi.com/content/datasheets/BO-10143.pdf)
+- Sourcing: Obtain or verify full PCB schematic, onboard I2C pull-up resistance, and cell-sense wiring polarity against the final protected 1S pack before connecting battery power; confirm Mumbai-to-destination shipping at checkout.
+- After delivery: Verify MAX17048 VERSION register (0x001x) at 0x36 on accessory lane 4, cell polarity before power-up, pull-up loading on the 3.3 V bus, and SoC/voltage correlation under load.
 
 ### robot:cap_power
 
@@ -488,9 +500,11 @@ State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 Two exact D2F-01L3 low-current SPDT simulated-roller switches. Wire COM and NC in the GPIO35 series loop.
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Aratas (formerly Omron Components) / D2F-01L3.
+State: **INDEXED_QUOTE_RECONFIRM**. Vendor/SKU: Aratas (formerly Omron Components) / D2F-01L3.
 
 [Selected product](https://www.digikey.com/en/products/detail/omron-electronics-inc-emc-div/D2F-01L3/368448)
+
+Listed unit price $2.35 observed 2026-11-30: Indexed DigiKey and Mouser listings show $2.35 for qty 1; direct fetch was blocked so live stock and checkout price require reconfirmation.. Reconfirm the actual variant, quantity and checkout total.
 
 The exact PCB-terminal switch supplies the normally closed contact required by the existing bumper input. The lever and its dimensions must be used in the mount and cable design.
 
@@ -499,7 +513,7 @@ The exact PCB-terminal switch supplies the normally closed contact required by t
 - Source classification: `local_nc_bumper_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.digikey.com/en/products/detail/omron-electronics-inc-emc-div/D2F-01L3/368448)
 - [Compatibility source 2](https://components.omron.com/eu-en/system/files/2023-01/datasheet_pdf/B036-E1.pdf)
-- Sourcing: Current seller price, availability and delivered quote required.
+- Sourcing: Direct DigiKey/Mouser page fetch returned 403/JS-gated; reconfirm live single-unit price ($2.35 indexed on DigiKey and Mouser 653-D2F-01L3), stock, and shipping at checkout.
 - After delivery: Verify terminal identity, intrusion travel, bounce and broken-loop stop on the fitted assembly.
 
 ### robot:reed
@@ -534,15 +548,24 @@ State: **REPORTED_STOCK_INSPECTION_PENDING**. Vendor/SKU: unselected / unselecte
 
 ### robot:sht41
 
-Breath reaction with condensation resistant mounting
+7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 × 6.12 mm, fixed 0x44) for breath reaction with condensation-resistant mounting.
 
-State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: 7Semi / ES-13522.
+
+[Selected product](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/)
+
+Listed unit price $3.20 observed 2026-11-30: Manufacturer page reports InStock, shipped in 24 hours from Mumbai Warehouse; quantity and checkout delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
+
+Manufacturer manual specifies Sensirion SHT41, 1.08–3.6 V supply (3.3 V typical), fixed I2C address 0x44, 14.35 × 6.12 mm footprint, and a Qwiic connector compatible with SparkFun BOB-16784 on accessory lane 3.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/accessory_math_tests.cpp](../../code/firmware/body/tests/accessory_math_tests.cpp)
 - Source classification: `environment_driver_source`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Confirm a small 3.3 V breakout that explicitly identifies SHT41 at 0x44. Listings that group SHT40, SHT41 and SHT45 need a separately identified SHT41 variant.
-- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- [Compatibility source 1](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/)
+- [Compatibility source 2](https://7semi.com/content/datasheets/7Semi%20_ES-13522_SHT41_BREAKOUT_1.0.pdf)
+- [Compatibility source 3](https://7semi.com/content/datasheets/Datasheet_SHT4x.pdf)
+- Sourcing: Confirm Qwiic/1.27 mm mating lead, condensation-resistant breath-port mounting, and Mumbai-to-destination shipping in the checkout quote.
+- After delivery: Verify received SHT41 chip identity, onboard I2C pull-ups on accessory lane 3, 0x44 CRC reads, and breath/condensation recovery on the mounted shell.
 
 ### robot:pn532
 
@@ -610,9 +633,11 @@ State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 Two Vishay TSOP38438 through-hole 38 kHz receivers for the left and right dock channels.
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Vishay / TSOP38438.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Vishay / TSOP38438.
 
-[Selected product](https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478)
+[Selected product](https://www.lcsc.com/product-detail/C145271.html)
+
+Listed unit price $0.90 observed 2026-11-30: LCSC C145271 live catalog API reports 3,470 in stock (Vishay TSOP38438, MOQ 1 at $0.8965/ea rounded up to $0.90); checkout shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 The receiver supports 3.3 V supply and demodulated active-low output for GPIO36/39. Use the manufacturer’s pin numbering and separate directional baffles.
 
@@ -621,7 +646,8 @@ The receiver supports 3.3 V supply and demodulated active-low output for GPIO36/
 - Source classification: `read_only_dual_nec_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478)
 - [Compatibility source 2](https://www.vishay.com/docs/82491/tsop382.pdf)
-- Sourcing: Current seller price, availability and delivered quote required.
+- [Compatibility source 3](https://www.lcsc.com/product-detail/C145271.html)
+- Sourcing: LCSC C145271 lists $0.8965/unit (rounded up to $0.90 in partial subtotal), MOQ 1; confirm final shipping/tax or alternative single-vendor consolidation (e.g., Pololu #2471) at checkout.
 - After delivery: Verify the fitted baffle geometry, burst recognition, ambient light rejection and loss of either cue.
 
 ### robot:dock_ir_beacon_controller
@@ -646,9 +672,11 @@ Official classic Nano is 5V AVR/ATmega328, 16MHz, Mini-B USB; matches existing c
 
 Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter.
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Vishay / TSAL6200.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Vishay / TSAL6200.
 
-[Selected product](https://www.vishay.com/en/product/81010/)
+[Selected product](https://www.lcsc.com/product-detail/C55528.html)
+
+Listed unit price $0.18 observed 2026-11-30: LCSC C55528 live catalog API reports 6,220 in stock (Vishay TSAL6200, MOQ 5 at $0.1778/ea rounded up to $0.18); checkout shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select the complete resistor/transistor carrier.
 
@@ -656,9 +684,9 @@ Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select t
 - Verification source: [code/tests/test_dock_beacon_reference.py](../../code/tests/test_dock_beacon_reference.py)
 - Source classification: `dock_beacon_firmware_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.vishay.com/en/product/81010/)
-- Sourcing: Obtain current seller quote/stock for two genuine emitters; pilot price is historical.
+- [Compatibility source 2](https://www.lcsc.com/product-detail/C55528.html)
+- Sourcing: LCSC C55528 requires MOQ 5 ($0.1778/ea = $0.89 minimum line before shipping, rounded up to $0.18/unit for the 2-unit partial subtotal).
 - Sourcing: Finalize current-limiting, gate resistor, pulldown and carrier/connector BOM.
-- Sourcing: Current seller price, availability and delivered quote required.
 - After delivery: Measure optical coverage, sunlight immunity, LED current, duty, temperature and baffle alignment.
 
 ### robot:dock_contacts
@@ -716,11 +744,11 @@ Manufacturer lists 2.4-5.5V supply and I2C; use 3.3V pod logic and ventilated en
 
 Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680.
 
-State: **INDEXED_QUOTE_RECONFIRM**. Vendor/SKU: Waveshare / 24244.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Waveshare / 24244.
 
 [Selected product](https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244)
 
-Listed unit price $21.99 observed 2026-11-30: Indexed listing displays Add to Cart; direct live fetch returned 403. Stock unverified.. Reconfirm the actual variant, quantity and checkout total.
+Listed unit price $21.99 observed 2026-11-30: Direct live manufacturer listing (SKU 24244, BME688 Environmental Sensor) reports InStock with Add to Cart; checkout quantity and delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 Manufacturer listing specifies 3.3V/5V power, onboard logic translation and default I2C. Account for gas heater peaks.
 
@@ -728,16 +756,18 @@ Manufacturer listing specifies 3.3V/5V power, onboard logic translation and defa
 - Verification source: [code/tests/test_room_station.py](../../code/tests/test_room_station.py)
 - Source classification: `station_read_only_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244)
-- Sourcing: Search index reports a three-month-old crawl; reconfirm price, stock and exact BME688 option directly.
+- Sourcing: Explicitly select the BME688 SKU 24244 option (not BME680) and confirm destination shipping and checkout quantity.
 - After delivery: Confirm SKU/PCB, address/pullups and heater peaks; calibrate ambient offsets, report VOC resistance without claiming calibrated gas identification.
 
 ### station:ld2410c
 
 Selected genuine Hi-Link HLK-LD2410C, not LD2410B or an unidentified clone.
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Hi-Link / HLK-LD2410C.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Hi-Link / HLK-LD2410C.
 
 [Selected product](https://www.hlktech.net/index.php?id=1095)
+
+Listed unit price $2.46 observed 2026-11-30: Direct live Hi-Link manufacturer store page displays $2.46 with Add to cart / Buy now; exact stock count and US checkout delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 Manufacturer manual specifies 5V supply with capacity above 200mA, 3.3V IO and default UART 256000 8N1; do not power from Feather 3.3V.
 
@@ -746,8 +776,7 @@ Manufacturer manual specifies 5V supply with capacity above 200mA, 3.3V IO and d
 - Source classification: `station_read_only_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.hlktech.net/index.php?id=1095)
 - [Compatibility source 2](https://r0.hlktech.com/download/HLK-LD2410C-24G/1/HLK%20LD2410C%E7%94%9F%E5%91%BD%E5%AD%98%E5%9C%A8%E6%84%9F%E5%BA%94%E6%A8%A1%E7%BB%84%E8%AF%B4%E6%98%8E%E4%B9%A6%20V1.09.pdf)
-- Sourcing: Obtain exact genuine manufacturer/authorized-seller price, stock and delivered quote.
-- Sourcing: Current seller price, availability and delivered quote required.
+- Sourcing: Confirm bare-module vs pin-header variant, shipping, and delivery lead time at Hi-Link checkout.
 - After delivery: Inspect genuine module, verify 5V peaks, 3.3V UART, pod transport and presence zones/delays after placement.
 
 ### station:soil_probe
@@ -880,9 +909,11 @@ State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 Selected MEAN WELL GST18A05-P1J; grounded C13 mains lead and matching center-positive DC harness also required.
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: MEAN WELL / GST18A05-P1J.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: MEAN WELL / GST18A05-P1J.
 
-[Selected product](https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF)
+[Selected product](https://www.trcelectronics.com/products/mean-well-gst18a05-p1j)
+
+Listed unit price $18.07 observed 2026-11-30: Authorized US distributor TRC Electronics live listing reports 52 in stock, ready to ship; checkout reservation and shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 Manufacturer identifies 5V variant as 3A/15W and Class I C14 input. Source the appropriate grounded mains lead; this is dock supply, not direct battery wiring.
 
@@ -890,17 +921,19 @@ Manufacturer identifies 5V variant as 3A/15W and Class I C14 input. Source the a
 - Verification source: [code/tests/test_power_preflight.py](../../code/tests/test_power_preflight.py)
 - Source classification: `dock_adapter_paper_screen_only`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF)
-- Sourcing: Select seller SKU/stock, US-compatible grounded C13 cord and matching DC jack/harness; shipping and tax unknown.
-- Sourcing: Current seller price, availability and delivered quote required.
+- [Compatibility source 2](https://www.trcelectronics.com/products/mean-well-gst18a05-p1j)
+- Sourcing: Add a US-compatible grounded NEMA 5-15P to IEC320-C13 mains cord (e.g., TRC-C13-03-3-NA) and matching center-positive DC jack/harness; shipping and tax require checkout quote.
 - After delivery: Verify received polarity/marking, dock input protection and loaded voltage/current before energizing contacts.
 
 ### dock_ir_transistor_channels
 
 Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Alpha & Omega Semiconductor / AO3400A.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Alpha & Omega Semiconductor / AO3400A.
 
-[Selected product](https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400a)
+[Selected product](https://www.lcsc.com/product-detail/C20917.html)
+
+Listed unit price $0.08 observed 2026-11-30: LCSC C20917 live catalog API reports 592,855 in stock (AOS AO3400A, MOQ 5 at $0.0786/ea rounded up to $0.08); checkout shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within gate ratings. Package pinout and current-limiting design still need final carrier.
 
@@ -908,8 +941,9 @@ Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within ga
 - Verification source: [code/tests/test_dock_beacon_reference.py](../../code/tests/test_dock_beacon_reference.py)
 - Source classification: `dock_driver_source_only`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400a)
-- Sourcing: Exact carrier or assembly BOM, current/gate resistors, pulldowns and seller quote for two complete channels required.
-- Sourcing: Current seller price, availability and delivered quote required.
+- [Compatibility source 2](https://www.lcsc.com/product-detail/C20917.html)
+- Sourcing: LCSC C20917 requires MOQ 5 ($0.0786/ea = $0.39 minimum line before shipping, rounded up to $0.08/unit for the 2-unit partial subtotal).
+- Sourcing: Exact carrier or assembly BOM, current/gate resistors, pulldowns and delivered quote for two complete channels required.
 - After delivery: Verify MOSFET pinout, fail-low gate bias, LED current and thermal behavior at actual 38kHz duty.
 
 ### shared_room_controller
@@ -955,7 +989,7 @@ State: **INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE**. Vendor/SKU: Waveshare / 24244.
 
 [Selected product](https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244)
 
-Listed unit price $21.99 observed 2026-11-30: Indexed listing displays Add to Cart; direct live fetch returned 403. Stock unverified.. Reconfirm the actual variant, quantity and checkout total.
+Listed unit price $21.99 observed 2026-11-30: Direct live manufacturer listing (SKU 24244, BME688 Environmental Sensor) reports InStock with Add to Cart; checkout quantity and delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 Manufacturer listing specifies 3.3V/5V power, onboard logic translation and default I2C. Account for gas heater peaks.
 
@@ -963,7 +997,7 @@ Manufacturer listing specifies 3.3V/5V power, onboard logic translation and defa
 - Verification source: [code/tests/test_room_station.py](../../code/tests/test_room_station.py)
 - Source classification: `station_read_only_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.waveshare.com/bme68x-environmental-sensor.htm?sku=24244)
-- Sourcing: Search index reports a three-month-old crawl; reconfirm price, stock and exact BME688 option directly.
+- Sourcing: Explicitly select the BME688 SKU 24244 option (not BME680) and confirm destination shipping and checkout quantity.
 - After delivery: Confirm SKU/PCB, address/pullups and heater peaks; calibrate ambient offsets, report VOC resistance without claiming calibrated gas identification.
 
 ### room_ld2410c
@@ -974,6 +1008,8 @@ State: **INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE**. Vendor/SKU: Hi-Link / HLK-LD241
 
 [Selected product](https://www.hlktech.net/index.php?id=1095)
 
+Listed unit price $2.46 observed 2026-11-30: Direct live Hi-Link manufacturer store page displays $2.46 with Add to cart / Buy now; exact stock count and US checkout delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
+
 Manufacturer manual specifies 5V supply with capacity above 200mA, 3.3V IO and default UART 256000 8N1; do not power from Feather 3.3V.
 
 - Source owner: [code/firmware/room_station/src/main.cpp](../../code/firmware/room_station/src/main.cpp)
@@ -981,8 +1017,7 @@ Manufacturer manual specifies 5V supply with capacity above 200mA, 3.3V IO and d
 - Source classification: `station_read_only_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.hlktech.net/index.php?id=1095)
 - [Compatibility source 2](https://r0.hlktech.com/download/HLK-LD2410C-24G/1/HLK%20LD2410C%E7%94%9F%E5%91%BD%E5%AD%98%E5%9C%A8%E6%84%9F%E5%BA%94%E6%A8%A1%E7%BB%84%E8%AF%B4%E6%98%8E%E4%B9%A6%20V1.09.pdf)
-- Sourcing: Obtain exact genuine manufacturer/authorized-seller price, stock and delivered quote.
-- Sourcing: Current seller price, availability and delivered quote required.
+- Sourcing: Confirm bare-module vs pin-header variant, shipping, and delivery lead time at Hi-Link checkout.
 - After delivery: Inspect genuine module, verify 5V peaks, 3.3V UART, pod transport and presence zones/delays after placement.
 
 ### room_amg8833

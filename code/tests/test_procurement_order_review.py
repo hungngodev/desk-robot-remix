@@ -115,9 +115,9 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     result = review()
     lines = result["priced_purchase_lines"]
     assert len({line["cost_role_key"] for line in lines}) == len(lines)
-    assert sum(line["line_price_cents"] for line in lines) == 17194
-    assert result["listed_priced_partial_subtotal_usd"] == "171.94"
-    assert result["quoted_subset_excess_over_cap_usd"] == "121.94"
+    assert sum(line["line_price_cents"] for line in lines) == 22621
+    assert result["listed_priced_partial_subtotal_usd"] == "226.21"
+    assert result["quoted_subset_excess_over_cap_usd"] == "176.21"
     assert result["exact_overage_for_user_approval_usd"] is None
     assert result["prototype_cap_usd"] == "50.00"
     assert result["budget_change_approved"] is False
@@ -125,18 +125,36 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     assert sum(line["sku"] == "4082" for line in lines) == 1
     assert sum(line["sku"] == "BOB-16784" for line in lines) == 1
     assert sum(line["sku"] == "SEN-19-006" for line in lines) == 1
+    assert sum(line["sku"] == "BO-10143" for line in lines) == 1
+    assert sum(line["sku"] == "ES-13522" for line in lines) == 1
+    assert sum(line["sku"] == "GST18A05-P1J" for line in lines) == 1
+    assert sum(line["sku"] == "HLK-LD2410C" for line in lines) == 1
     assert not any(line["id"] in ("room_controller", "amg8833", "nfc_game_props")
                    for line in lines)
 
 
-def test_unknown_pack_charger_and_gauge_carrier_are_genuine_sourcing_blockers():
+def test_unknown_pack_charger_and_shunt_carrier_are_genuine_sourcing_blockers():
     result = review()
     by_id = {row["id"]: row for row in
              result["roles"] + result["linked_decisions"]}
-    for ident in ("protected_ntc_pack", "bq24075_charger_candidate", "max17048"):
+    for ident in ("protected_ntc_pack", "bq24075_charger_candidate",
+                  "ina226", "encoder_magnets"):
         assert by_id[ident]["order_review_status"] == "EXACT_CARRIER_REQUIRED"
         assert by_id[ident]["listed_unit_price_usd"] is None
         assert by_id[ident]["sourcing_blockers"]
+    assert by_id["max17048"]["sku"] == "BO-10143"
+    assert by_id["max17048"]["listed_unit_price_usd"] == "4.70"
+    assert by_id["max17048"]["order_review_status"] == "SOURCE_REVIEWED_CONFIRM_CHECKOUT"
+    assert by_id["max17048"]["sourcing_blockers"]
+    assert by_id["max17048"]["post_delivery_checks"]
+    assert by_id["sht41"]["sku"] == "ES-13522"
+    assert by_id["sht41"]["listed_unit_price_usd"] == "3.20"
+    assert by_id["sht41"]["order_review_status"] == "SOURCE_REVIEWED_CONFIRM_CHECKOUT"
+    assert by_id["sht41"]["sourcing_blockers"]
+    assert by_id["sht41"]["post_delivery_checks"]
+    assert by_id["bme688"]["sku"] == "24244"
+    assert by_id["bme688"]["listed_unit_price_usd"] == "21.99"
+    assert by_id["bme688"]["order_review_status"] == "SOURCE_REVIEWED_CONFIRM_CHECKOUT"
     assert by_id["room_controller"]["new_purchase_quantity_if_reported_stock_works"] == 0
     assert "Feather nRF52840 Express" in by_id["room_controller"]["selection_summary"]
     assert by_id["amg8833"]["required_first_unit_quantity"] == 0

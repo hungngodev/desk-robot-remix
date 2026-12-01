@@ -381,11 +381,18 @@
         ],
         "published_compatibility": "Interlink identifies the exact MPN as FSR402 short tail with a 12.7 mm active circle. This is the documented FSR402 form factor for the existing jaw pocket and two ADS1115 resistance-divider inputs.",
         "sourcing_blockers": [
-          "Refresh the seller quote and include the mating two-pin termination or breakout."
+          "Direct DigiKey page fetch returned 403; reconfirm live single-unit price ($9.35 indexed on DigiKey 1027-1018-ND), stock, and mating two-pin termination/breakout at checkout."
         ],
         "post_delivery_checks": [
           "Verify both mounts and tail routing on the fitted parts, then record independent baseline and loaded calibration."
-        ]
+        ],
+        "quote": {
+          "unit_price_usd": "9.35",
+          "observed_on": "2026-11-30",
+          "availability": "Indexed DigiKey listing (1027-1018-ND) shows $9.35 for qty 1 (1,600+ in stock); direct fetch returned 403 so live stock and checkout price require reconfirmation.",
+          "evidence_kind": "indexed_manufacturer_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -460,18 +467,27 @@
         "disposition": "selected",
         "vendor": "Texas Instruments",
         "sku": "SN74AHCT1G125DBVR",
-        "product_url": "https://www.digikey.com/en/products/detail/texas-instruments/SN74AHCT1G125DBVR/376028",
+        "product_url": "https://www.lcsc.com/product-detail/C7484.html",
         "spec_sources": [
           "https://www.digikey.com/en/products/detail/texas-instruments/SN74AHCT1G125DBVR/376028",
-          "https://www.ti.com/product/SN74AHCT1G125/part-details/SN74AHCT1G125DBVR"
+          "https://www.ti.com/product/SN74AHCT1G125/part-details/SN74AHCT1G125DBVR",
+          "https://www.lcsc.com/product-detail/C7484.html"
         ],
         "published_compatibility": "TI specifies 4.5\u20135.5 V supply, TTL-compatible input and output enable for the identified buffer. Use the design\u2019s 5 V RGB rail and the 3.3 V GPIO9 signal.",
         "sourcing_blockers": [
+          "LCSC C7484 requires MOQ 5 ($0.1133/ea = $0.57 minimum bare-IC line before shipping, rounded up to $0.12/unit in partial subtotal); DigiKey cut tape 296-4708-1-ND is an MOQ-1 alternative ($0.14 indexed).",
           "Select the SOT-23-5 adapter and record its decoupling and enable wiring in the harness BOM. Current quote must cover the finished buffer assembly."
         ],
         "post_delivery_checks": [
           "Verify the assembled adapter pinout, decoupling and output-enable/startup behavior."
-        ]
+        ],
+        "quote": {
+          "unit_price_usd": "0.12",
+          "observed_on": "2026-11-30",
+          "availability": "LCSC C7484 live catalog API reports 3,225 in stock (TI SN74AHCT1G125DBVR, MOQ 5 at $0.1133/ea rounded up to $0.12); bare IC only, carrier and shipping unverified.",
+          "evidence_kind": "seller_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -544,12 +560,30 @@
       "notes": "Connect to matched protected 1S battery rail",
       "group": "pet",
       "order_review": {
-        "selection_summary": "Exactly one MAX17048 gauge; no second charger-integrated BQ27441/MAX17048 gauge.",
-        "disposition": "exact_carrier_required",
+        "selection_summary": "7Semi BO-10143 MAX17048 LiPoly/LiIon Fuel Gauge Mini Breakout; single standalone 0x36 fuel gauge with no second charger-integrated BQ27441/MAX17048 gauge.",
+        "disposition": "selected",
+        "vendor": "7Semi",
+        "sku": "BO-10143",
+        "product_url": "https://7semi.com/max17048-lipoly-liion-fuel-gauge-mini-breakout/",
+        "spec_sources": [
+          "https://7semi.com/max17048-lipoly-liion-fuel-gauge-mini-breakout/",
+          "https://7semi.com/content/datasheets/MAX17048.pdf",
+          "https://7semi.com/content/datasheets/BO-10143.pdf"
+        ],
+        "published_compatibility": "Manufacturer manual specifies standalone MAX17048 at default I2C address 0x36, 2.5\u20134.5 V operating supply (3.3 V typical), Qwiic/header I2C pins, and dedicated Battery +ve / Battery -ve cell-sense terminals. Keeps the single gauge separate from the BQ24075 charger.",
         "sourcing_blockers": [
-          "Select a non-Adafruit exact MAX17048 carrier with schematic, PCB identity, pullups, stock and delivered quote; a chip name is not an orderable breakout.",
-          "Identify one documented 0x36 MAX17048 carrier with a dedicated cell-sense connection and 3.3 V bus compatibility. Keep the gauge separate from the charger and choose the matching pack connection."
-        ]
+          "Obtain or verify full PCB schematic, onboard I2C pull-up resistance, and cell-sense wiring polarity against the final protected 1S pack before connecting battery power; confirm Mumbai-to-destination shipping at checkout."
+        ],
+        "post_delivery_checks": [
+          "Verify MAX17048 VERSION register (0x001x) at 0x36 on accessory lane 4, cell polarity before power-up, pull-up loading on the 3.3 V bus, and SoC/voltage correlation under load."
+        ],
+        "quote": {
+          "unit_price_usd": "4.70",
+          "observed_on": "2026-11-30",
+          "availability": "Manufacturer page reports InStock, shipped in 24 hours from Mumbai Warehouse; quantity and checkout delivery unverified.",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -630,10 +664,19 @@
           "https://components.omron.com/eu-en/system/files/2023-01/datasheet_pdf/B036-E1.pdf"
         ],
         "published_compatibility": "The exact PCB-terminal switch supplies the normally closed contact required by the existing bumper input. The lever and its dimensions must be used in the mount and cable design.",
-        "sourcing_blockers": [],
+        "sourcing_blockers": [
+          "Direct DigiKey/Mouser page fetch returned 403/JS-gated; reconfirm live single-unit price ($2.35 indexed on DigiKey and Mouser 653-D2F-01L3), stock, and shipping at checkout."
+        ],
         "post_delivery_checks": [
           "Verify terminal identity, intrusion travel, bounce and broken-loop stop on the fitted assembly."
-        ]
+        ],
+        "quote": {
+          "unit_price_usd": "2.35",
+          "observed_on": "2026-11-30",
+          "availability": "Indexed DigiKey and Mouser listings show $2.35 for qty 1; direct fetch was blocked so live stock and checkout price require reconfirmation.",
+          "evidence_kind": "indexed_manufacturer_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -668,11 +711,30 @@
       "notes": "Breath reaction with condensation resistant mounting",
       "group": "pet",
       "order_review": {
-        "disposition": "exact_carrier_required",
-        "selection_summary": "Breath reaction with condensation resistant mounting",
+        "selection_summary": "7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 \u00d7 6.12 mm, fixed 0x44) for breath reaction with condensation-resistant mounting.",
+        "disposition": "selected",
+        "vendor": "7Semi",
+        "sku": "ES-13522",
+        "product_url": "https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/",
+        "spec_sources": [
+          "https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/",
+          "https://7semi.com/content/datasheets/7Semi%20_ES-13522_SHT41_BREAKOUT_1.0.pdf",
+          "https://7semi.com/content/datasheets/Datasheet_SHT4x.pdf"
+        ],
+        "published_compatibility": "Manufacturer manual specifies Sensirion SHT41, 1.08\u20133.6 V supply (3.3 V typical), fixed I2C address 0x44, 14.35 \u00d7 6.12 mm footprint, and a Qwiic connector compatible with SparkFun BOB-16784 on accessory lane 3.",
         "sourcing_blockers": [
-          "Confirm a small 3.3 V breakout that explicitly identifies SHT41 at 0x44. Listings that group SHT40, SHT41 and SHT45 need a separately identified SHT41 variant."
-        ]
+          "Confirm Qwiic/1.27 mm mating lead, condensation-resistant breath-port mounting, and Mumbai-to-destination shipping in the checkout quote."
+        ],
+        "post_delivery_checks": [
+          "Verify received SHT41 chip identity, onboard I2C pull-ups on accessory lane 3, 0x44 CRC reads, and breath/condensation recovery on the mounted shell."
+        ],
+        "quote": {
+          "unit_price_usd": "3.20",
+          "observed_on": "2026-11-30",
+          "availability": "Manufacturer page reports InStock, shipped in 24 hours from Mumbai Warehouse; quantity and checkout delivery unverified.",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -775,16 +837,26 @@
         "disposition": "selected",
         "vendor": "Vishay",
         "sku": "TSOP38438",
-        "product_url": "https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478",
+        "product_url": "https://www.lcsc.com/product-detail/C145271.html",
         "spec_sources": [
           "https://www.digikey.com/en/products/detail/vishay-semiconductor-opto-division/TSOP38438/4073478",
-          "https://www.vishay.com/docs/82491/tsop382.pdf"
+          "https://www.vishay.com/docs/82491/tsop382.pdf",
+          "https://www.lcsc.com/product-detail/C145271.html"
         ],
         "published_compatibility": "The receiver supports 3.3 V supply and demodulated active-low output for GPIO36/39. Use the manufacturer\u2019s pin numbering and separate directional baffles.",
-        "sourcing_blockers": [],
+        "sourcing_blockers": [
+          "LCSC C145271 lists $0.8965/unit (rounded up to $0.90 in partial subtotal), MOQ 1; confirm final shipping/tax or alternative single-vendor consolidation (e.g., Pololu #2471) at checkout."
+        ],
         "post_delivery_checks": [
           "Verify the fitted baffle geometry, burst recognition, ambient light rejection and loss of either cue."
-        ]
+        ],
+        "quote": {
+          "unit_price_usd": "0.90",
+          "observed_on": "2026-11-30",
+          "availability": "LCSC C145271 live catalog API reports 3,470 in stock (Vishay TSOP38438, MOQ 1 at $0.8965/ea rounded up to $0.90); checkout shipping unverified.",
+          "evidence_kind": "seller_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -828,18 +900,26 @@
         "disposition": "selected",
         "vendor": "Vishay",
         "sku": "TSAL6200",
-        "product_url": "https://www.vishay.com/en/product/81010/",
+        "product_url": "https://www.lcsc.com/product-detail/C55528.html",
         "spec_sources": [
-          "https://www.vishay.com/en/product/81010/"
+          "https://www.vishay.com/en/product/81010/",
+          "https://www.lcsc.com/product-detail/C55528.html"
         ],
         "published_compatibility": "Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select the complete resistor/transistor carrier.",
         "sourcing_blockers": [
-          "Obtain current seller quote/stock for two genuine emitters; pilot price is historical.",
+          "LCSC C55528 requires MOQ 5 ($0.1778/ea = $0.89 minimum line before shipping, rounded up to $0.18/unit for the 2-unit partial subtotal).",
           "Finalize current-limiting, gate resistor, pulldown and carrier/connector BOM."
         ],
         "post_delivery_checks": [
           "Measure optical coverage, sunlight immunity, LED current, duty, temperature and baffle alignment."
-        ]
+        ],
+        "quote": {
+          "unit_price_usd": "0.18",
+          "observed_on": "2026-11-30",
+          "availability": "LCSC C55528 live catalog API reports 6,220 in stock (Vishay TSAL6200, MOQ 5 at $0.1778/ea rounded up to $0.18); checkout shipping unverified.",
+          "evidence_kind": "seller_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -1420,17 +1500,25 @@
         "cost_binding": "additional_component",
         "vendor": "MEAN WELL",
         "sku": "GST18A05-P1J",
-        "product_url": "https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF",
+        "product_url": "https://www.trcelectronics.com/products/mean-well-gst18a05-p1j",
         "spec_sources": [
-          "https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF"
+          "https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF",
+          "https://www.trcelectronics.com/products/mean-well-gst18a05-p1j"
         ],
         "published_compatibility": "Manufacturer identifies 5V variant as 3A/15W and Class I C14 input. Source the appropriate grounded mains lead; this is dock supply, not direct battery wiring.",
         "sourcing_blockers": [
-          "Select seller SKU/stock, US-compatible grounded C13 cord and matching DC jack/harness; shipping and tax unknown."
+          "Add a US-compatible grounded NEMA 5-15P to IEC320-C13 mains cord (e.g., TRC-C13-03-3-NA) and matching center-positive DC jack/harness; shipping and tax require checkout quote."
         ],
         "post_delivery_checks": [
           "Verify received polarity/marking, dock input protection and loaded voltage/current before energizing contacts."
-        ]
+        ],
+        "quote": {
+          "unit_price_usd": "18.07",
+          "observed_on": "2026-11-30",
+          "availability": "Authorized US distributor TRC Electronics live listing reports 52 in stock, ready to ship; checkout reservation and shipping unverified.",
+          "evidence_kind": "seller_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -1445,17 +1533,26 @@
         "cost_binding": "additional_component",
         "vendor": "Alpha & Omega Semiconductor",
         "sku": "AO3400A",
-        "product_url": "https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400a",
+        "product_url": "https://www.lcsc.com/product-detail/C20917.html",
         "spec_sources": [
-          "https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400a"
+          "https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400a",
+          "https://www.lcsc.com/product-detail/C20917.html"
         ],
         "published_compatibility": "Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within gate ratings. Package pinout and current-limiting design still need final carrier.",
         "sourcing_blockers": [
-          "Exact carrier or assembly BOM, current/gate resistors, pulldowns and seller quote for two complete channels required."
+          "LCSC C20917 requires MOQ 5 ($0.0786/ea = $0.39 minimum line before shipping, rounded up to $0.08/unit for the 2-unit partial subtotal).",
+          "Exact carrier or assembly BOM, current/gate resistors, pulldowns and delivered quote for two complete channels required."
         ],
         "post_delivery_checks": [
           "Verify MOSFET pinout, fail-low gate bias, LED current and thermal behavior at actual 38kHz duty."
-        ]
+        ],
+        "quote": {
+          "unit_price_usd": "0.08",
+          "observed_on": "2026-11-30",
+          "availability": "LCSC C20917 live catalog API reports 592,855 in stock (AOS AO3400A, MOQ 5 at $0.0786/ea rounded up to $0.08); checkout shipping unverified.",
+          "evidence_kind": "seller_listing",
+          "checkout_verified": false
+        }
       }
     },
     {
@@ -1527,7 +1624,7 @@
         ],
         "published_compatibility": "Manufacturer listing specifies 3.3V/5V power, onboard logic translation and default I2C. Account for gas heater peaks.",
         "sourcing_blockers": [
-          "Search index reports a three-month-old crawl; reconfirm price, stock and exact BME688 option directly."
+          "Explicitly select the BME688 SKU 24244 option (not BME680) and confirm destination shipping and checkout quantity."
         ],
         "post_delivery_checks": [
           "Confirm SKU/PCB, address/pullups and heater peaks; calibrate ambient offsets, report VOC resistance without claiming calibrated gas identification."
@@ -1535,8 +1632,8 @@
         "quote": {
           "unit_price_usd": "21.99",
           "observed_on": "2026-11-30",
-          "availability": "Indexed listing displays Add to Cart; direct live fetch returned 403. Stock unverified.",
-          "evidence_kind": "indexed_manufacturer_listing",
+          "availability": "Direct live manufacturer listing (SKU 24244, BME688 Environmental Sensor) reports InStock with Add to Cart; checkout quantity and delivery unverified.",
+          "evidence_kind": "manufacturer_listing",
           "checkout_verified": false
         }
       }
@@ -1560,11 +1657,18 @@
         ],
         "published_compatibility": "Manufacturer manual specifies 5V supply with capacity above 200mA, 3.3V IO and default UART 256000 8N1; do not power from Feather 3.3V.",
         "sourcing_blockers": [
-          "Obtain exact genuine manufacturer/authorized-seller price, stock and delivered quote."
+          "Confirm bare-module vs pin-header variant, shipping, and delivery lead time at Hi-Link checkout."
         ],
         "post_delivery_checks": [
           "Inspect genuine module, verify 5V peaks, 3.3V UART, pod transport and presence zones/delays after placement."
-        ]
+        ],
+        "quote": {
+          "unit_price_usd": "2.46",
+          "observed_on": "2026-11-30",
+          "availability": "Direct live Hi-Link manufacturer store page displays $2.46 with Add to cart / Buy now; exact stock count and US checkout delivery unverified.",
+          "evidence_kind": "manufacturer_listing",
+          "checkout_verified": false
+        }
       }
     },
     {

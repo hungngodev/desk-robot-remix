@@ -231,12 +231,20 @@ prerequisite to selecting every pack. This follow-up needs its own remote run.
 
 Use the generated [first-robot order review](../hardware/first-robot-order-review.md),
 not a new hand-maintained cart. It retains all 49 parent roles and 14 linked
-choices. The selected currently priced subset totals **$96.83 item-only**;
-that is neither the complete cart nor a delivered quote. The known prior Sense
-payment floor is separate and unreconciled. Exact pack/charger carriers, several
-other variants and harness/assembly lines, seller-level shipping/tax, prior
-spend, and the resulting complete delivered total still need evidence. The
-existing $50 landed cap has not been silently raised. No purchase was made.
+choices. The selected currently priced subset progressed from **$96.83 item-only**
+(`2c781431`) to **$171.94 item-only** (`0a070653`) and now **$226.21 item-only**
+on `2026-11-30` after recording non-Adafruit live quotes for `7Semi ES-13522`
+SHT41, `7Semi BO-10143` MAX17048, live Waveshare `24244` BME688 reconfirmation,
+Hi-Link `HLK-LD2410C`, TRC `GST18A05-P1J`, LCSC `TSOP38438`/`TSAL6200`/`AO3400A`/
+`SN74AHCT1G125DBVR`, and indexed DigiKey/Mouser quotes for `34-00015` and
+`D2F-01L3`. That is still neither the complete cart nor a delivered quote. The
+known prior Sense payment floor ($13.67) is separate and unreconciled. Exact
+remaining blockers — `robot:speaker` (`CS20-02P110-04-1X`), `encoder_magnets`,
+`ina226` (5 mOhm Kelvin carrier), `bq24075_charger_candidate`,
+`protected_ntc_pack`, the seven subassembly/harness/dock BOMs, seller-level
+shipping/tax, prior spend, and the resulting complete delivered total — still
+need evidence. The existing $50 landed cap has not been silently raised
+(`budget_change_approved: false`). No purchase was made.
 
 The shipping destination supplied by the user is stored privately for estimates
 and is deliberately absent from public source. Physical qualification remains
