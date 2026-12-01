@@ -1,6 +1,9 @@
 """Mac API to authenticated Sense to WROOM pose read-only contract replay."""
 
+import asyncio
 import sqlite3
+import threading
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -20,8 +23,8 @@ def _client(settings, handler):
     head = HttpHead(robot, http)
     sent_commands = []
 
-    async def forbidden_command(command):
-        sent_commands.append(command)
+    async def forbidden_command(command, *, dispatch_check=None):
+        sent_commands.append((command, dispatch_check))
         raise AssertionError("Pose observation must never dispatch a command")
 
     head.command = forbidden_command
@@ -135,29 +138,50 @@ def test_readonly_pose_old_firmware_returns_501_without_breaking_status(
 
 def test_readonly_pose_replay_and_foreign_robot_fail_closed(settings, tokens):
     robot = settings.robots[0]
-    packet = {
+    base_packet = {
         "robot_id": robot.id, "v": 2,
         "heading_quality": "valid", "xy_quality": "valid", "body_boot": 3, "origin": 2,
-        "seq": 1, "sample_us": 100_000, "x_mm": 0, "y_mm": 0,
-        "yaw_mrad": 0, "quality": "valid",
+        "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid", "head_boot": 9,
     }
-    calls = 0
+    responses = [
+        {**base_packet, "robot_id": "robot-foreign", "seq": 1, "sample_us": 100_000},
+        {**base_packet, "seq": 1, "sample_us": 100_000},
+        {**base_packet, "seq": 2, "sample_us": 200_000, "x_mm": 12, "y_mm": -4},
+        {**base_packet, "seq": 2, "sample_us": 200_000, "x_mm": 12, "y_mm": -4},
+    ]
 
     def handler(request):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return httpx.Response(200, json={**packet, "robot_id": "robot-foreign"})
-        return httpx.Response(200, json=packet)
+        return httpx.Response(200, json=responses.pop(0))
 
     client, commands, head = _client(settings, handler)
     auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
     path = f"/v1/robots/{robot.id}/pose"
     with client:
-        assert client.get(path, headers=auth).status_code == 503
-        assert client.get(path, headers=auth).status_code == 200
-        assert client.get(path, headers=auth).status_code == 503
-        assert head.pose_fence.current(1) is None
+        # Foreign robot packet is rejected without establishing continuity.
+        foreign = client.get(path, headers=auth)
+        assert foreign.status_code == 503
+
+        # Two consecutive valid samples establish real continuous local odometry.
+        baseline = client.get(path, headers=auth)
+        assert baseline.status_code == 200
+        assert baseline.json()["local_odometry_continuous"] is False
+
+        continuous = client.get(path, headers=auth)
+        assert continuous.status_code == 200
+        body = continuous.json()
+        assert body["local_odometry_continuous"] is True
+        assert body["pose"]["seq"] == 2
+        assert body["pose"]["x_mm"] == 12
+        assert body["pose"]["y_mm"] == -4
+        valid_receipt = head.pose_fence.current(time.monotonic())
+        assert valid_receipt is not None
+        captured_ts = valid_receipt.received_at
+
+        # Injecting the replayed seq=2 packet revokes the formerly valid continuity at captured_ts.
+        replay = client.get(path, headers=auth)
+        assert replay.status_code == 503
+        assert head.pose_fence.current(captured_ts) is None
+        assert head.pose_fence.blocked_reason == "replayed_or_reset_pose_clock"
     assert commands == []
 
 
@@ -338,3 +362,91 @@ def test_navigation_request_is_an_immutable_snapshot():
     assert request.goal == (0, 63)
     assert request.heading == 0
     assert request.label is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mutation", "expected_status", "expected_detail"),
+    [
+        ("none", 200, None),
+        ("runtime_replaced", 409, "Private memory changed during read"),
+        ("body_boot_changed", 409, "Spatial origin changed during read"),
+        ("origin_changed", 409, "Spatial origin changed during read"),
+        ("memory_revision_bumped", 409, "Private memory changed during read"),
+        ("consent_revoked", 403, "Spatial memory consent changed during read"),
+    ],
+)
+async def test_spatial_memory_concurrent_interleaving_fences(
+    mutation, expected_status, expected_detail,
+):
+    app = FastAPI()
+    settings = SimpleNamespace(
+        mode="hardware",
+        voice_memory_tools_enabled=True,
+        voice_memory_consent_generation=1,
+    )
+    state = SimpleNamespace(epoch=1, body_boot=7, origin_id="odom-1")
+    conversation = SimpleNamespace(_private_memory_generation={"robot-01": 4})
+    recall_entered = threading.Event()
+    recall_release = threading.Event()
+
+    def recall(robot_id: str, object_key: str) -> dict:
+        recall_entered.set()
+        assert recall_release.wait(timeout=3)
+        return {
+            "robot_id": robot_id,
+            "object_key": object_key,
+            "status": "remembered",
+            "x_mm": 45,
+            "y_mm": -12,
+            "navigation_authorized": False,
+        }
+
+    owner = SimpleNamespace(state=lambda _rid: state, recall_memory=recall)
+    app.state.runtime = SimpleNamespace(spatial=owner, conversation=conversation)
+    register_spatial_pose_route(
+        app,
+        operator=lambda: None,
+        coordinator=lambda: SimpleNamespace(robot=lambda _rid: None),
+        settings=settings,
+    )
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        req = asyncio.create_task(
+            client.get("/v1/robots/robot-01/spatial/memory?object_key=key")
+        )
+        try:
+            assert await asyncio.to_thread(recall_entered.wait, 2)
+            if mutation == "runtime_replaced":
+                app.state.runtime = SimpleNamespace(
+                    spatial=owner,
+                    conversation=SimpleNamespace(_private_memory_generation={"robot-01": 4}),
+                )
+            elif mutation == "body_boot_changed":
+                state.body_boot += 1
+            elif mutation == "origin_changed":
+                state.origin_id = "odom-2"
+            elif mutation == "memory_revision_bumped":
+                conversation._private_memory_generation["robot-01"] += 1
+            elif mutation == "consent_revoked":
+                settings.voice_memory_tools_enabled = False
+            recall_release.set()
+            resp = await asyncio.wait_for(req, timeout=2)
+            assert resp.status_code == expected_status
+            if expected_status == 200:
+                assert resp.json() == {
+                    "robot_id": "robot-01",
+                    "object_key": "key",
+                    "status": "remembered",
+                    "x_mm": 45,
+                    "y_mm": -12,
+                    "navigation_authorized": False,
+                }
+            else:
+                assert resp.json() == {"detail": expected_detail}
+                assert "object_key" not in resp.json()
+        finally:
+            recall_release.set()
+            if not req.done():
+                await asyncio.gather(req, return_exceptions=True)

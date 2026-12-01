@@ -100,11 +100,13 @@ the physical revision before releasing printed parts.
    angle and pad-side 3.3 V SDA/SCL pullups are still unmeasured. A nominal
    13.5 mm optical mounting height cannot be declared a working floor read
    against a 30 mm published minimum.
-2. [ElectroPeak TCA9548A eight channel board COM-05-067](https://electropeak.com/tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board)
-   is listed as **30 by 21 by 2 mm** before header/wire clearance. It advertises
-   3.3 V and 5 V compatibility, but the actual breakout pullups must be
-   measured on the installed 3.3 V bus. Chip capability alone does not prove
-   this specific assembled board safely isolates voltages.
+2. Selected mux: [SparkFun Qwiic Mux Breakout - 8 Channel (TCA9548A) BOB-16784](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html)
+   (two per robot: range mux `0x70` and accessory mux `0x71`, per [full-feature-plan.json](../hardware/full-feature-plan.json)),
+   listed in the SparkFun Eagle dimensional drawing as **55.1 by 36.0 by 4.7 mm**
+   (**2.15 by 1.40 in** nominal PCB with four M3 mounting holes) before Qwiic/header/wire
+   clearance. It advertises 3.3 V Qwiic power, but the actual shipped PCB outline,
+   connector/header clearance, installed fit, and breakout pullups must be measured
+   on the delivered 3.3 V bus. *(Historical note: ElectroPeak COM-05-067 at 30 by 21 by 2 mm is rejected/historical due to a conflicting PCA9548A board listing image and must not be used for final CAD mounts.)*
 3. [Pololu S13V30F5 #4082](https://www.pololu.com/product/4082) is a
    candidate, not a released converter. Its manufacturer mechanical envelope
    is **22.9 by 22.9 by 9.7 mm** before wiring and thermal air space. Its

@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 from desk_robot.api import create_app
@@ -1434,6 +1435,58 @@ async def test_proactive_group_activated_while_waiting_for_speaker_lock(settings
         conversation.active = None
 
 
+async def test_proactive_remark_yields_to_real_conversation_run_owner(settings):
+    """A remark waiting on speaker_lock must yield to a real Conversation.run owner."""
+    remark_waiting = asyncio.Event()
+    group_waiting = asyncio.Event()
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(settings, SimulatedChat(), speaker)
+    orig_speaker_acquire = conversation.speaker_lock.acquire
+    orig_session_acquire = conversation.session_lock.acquire
+
+    async def tracked_speaker_acquire():
+        if conversation.speaker_lock.locked():
+            remark_waiting.set()
+        return await orig_speaker_acquire()
+
+    async def tracked_session_acquire():
+        if conversation.session_lock.locked():
+            group_waiting.set()
+        return await orig_session_acquire()
+
+    conversation.speaker_lock.acquire = tracked_speaker_acquire
+    conversation.session_lock.acquire = tracked_session_acquire
+    await conversation.speaker_lock.acquire()
+    group_task = None
+    remark = None
+    try:
+        remark = asyncio.create_task(
+            conversation.say_proactive(settings.robot("robot-01"), "Outdated background remark")
+        )
+        await asyncio.wait_for(remark_waiting.wait(), timeout=2)
+        group_task = asyncio.create_task(
+            conversation.run(["robot-01", "robot-02"], "Live table topic", utterances=2)
+        )
+        await asyncio.wait_for(group_waiting.wait(), timeout=2)
+        assert conversation.active is group_task
+    finally:
+        conversation.speaker_lock.release()
+    try:
+        assert await asyncio.wait_for(remark, timeout=2) is False
+        turns = await asyncio.wait_for(group_task, timeout=2)
+        assert len(turns) == 2
+        assert all(line != "Outdated background remark" for _, line in speaker.spoken)
+        assert len(speaker.spoken) == 2
+    finally:
+        for pending in (group_task, remark):
+            if pending is not None and not pending.done():
+                pending.cancel()
+        await asyncio.gather(
+            *(t for t in (group_task, remark) if t is not None),
+            return_exceptions=True,
+        )
+
+
 async def test_kokoro_permission_revoked_during_bridge_transmission_stops_head(
     settings, monkeypatch,
 ):
@@ -2722,14 +2775,23 @@ def test_group_startup_cannot_outlive_stop(settings, tokens, monkeypatch, stop_p
             started.set()
             assert await asyncio.to_thread(release.wait, 5)
 
-    async def run(*args):
-        runs.append(args)
+    async def run_impl(
+        robot_ids,
+        topic,
+        utterances=None,
+        *,
+        permission_check=None,
+        origin="operator",
+        segment_sent=None,
+    ):
+        runs.append((list(robot_ids), topic, utterances, origin))
         return []
 
     with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
         owner = app.state.runtime.conversation
+        run_spy = create_autospec(owner.run, side_effect=run_impl)
         monkeypatch.setattr(app.state.runtime.pet, "interrupt", interrupt)
-        monkeypatch.setattr(owner, "run", run)
+        monkeypatch.setattr(owner, "run", run_spy)
         pending = pool.submit(client.post, "/v1/conversation", json=body, headers=headers)
         try:
             assert started.wait(5)
@@ -2746,9 +2808,11 @@ def test_group_startup_cannot_outlive_stop(settings, tokens, monkeypatch, stop_p
         assert result.status_code == 409
         assert "superseded by STOP" in result.json()["detail"]
         assert runs == []
+        run_spy.assert_not_awaited()
         # Fresh operator authorization after STOP is not permanently disabled.
         assert client.post("/v1/conversation", json=body, headers=headers).status_code == 200
-        assert len(runs) == 1
+        assert runs == [(["robot-01", "robot-02"], "Compare notes", 2, "operator")]
+        assert len(run_spy.await_args_list) == 1
 
 
 @pytest.mark.parametrize("trigger", ["consent_revoked", "urgent_stop"])
@@ -2832,6 +2896,15 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         speaker = KokoroHeadSpeaker(settings, http)
         conversation = Conversation(settings, SimulatedChat(), speaker)
+        contender_waiting = asyncio.Event()
+        orig_acquire = conversation.session_lock.acquire
+
+        async def tracked_acquire():
+            if conversation.session_lock.locked():
+                contender_waiting.set()
+            return await orig_acquire()
+
+        conversation.session_lock.acquire = tracked_acquire
         robot = settings.robots[0]
         contender: asyncio.Task | None = None
         if trigger == "consent_revoked":
@@ -2866,7 +2939,10 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
                     deliberate=True,
                 )
             )
-            await asyncio.sleep(0.02)
+            if trigger == "consent_revoked":
+                await asyncio.wait_for(contender_waiting.wait(), timeout=3)
+            else:
+                assert await asyncio.wait_for(contender, timeout=3) is False
             assert sum(1 for route, _ in calls if route == "/speak") == 1
 
             if trigger == "consent_revoked":
@@ -2876,8 +2952,16 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
                     await asyncio.wait_for(primary, timeout=3)
             else:
                 permit = False
+                stop_cancelled_primary = asyncio.Event()
+                orig_cancel = primary.cancel
+
+                def tracked_cancel(*args, **kwargs):
+                    stop_cancelled_primary.set()
+                    return orig_cancel(*args, **kwargs)
+
+                primary.cancel = tracked_cancel
                 stop_task = asyncio.create_task(conversation.stop())
-                await asyncio.sleep(0.02)
+                await asyncio.wait_for(stop_cancelled_primary.wait(), timeout=3)
                 assert sum(1 for route, _ in calls if route == "/speak") == 1
                 speak_release.set()
                 await asyncio.wait_for(stop_task, timeout=3)

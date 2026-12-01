@@ -1,5 +1,6 @@
-"""Prevent historical runner failures from being presented as current CI status."""
+"""Prevent historical runner failures and stale docs/CAD specs from drifting."""
 
+import json
 import re
 from pathlib import Path
 
@@ -30,7 +31,12 @@ def test_build_plan_directs_reader_to_exact_revision_ci_and_physical_gates():
     checkpoint = _section(plan, "November 12 integration checkpoint")
     assert "**Historical CI context:**" in checkpoint
     assert WORKFLOW_URL in _link_targets(checkpoint)
-    assert "exact PR #17 commit SHA" in checkpoint
+    assert "exact head commit SHA" in checkpoint
+    assert (
+        "[PR #17](https://github.com/hungngodev/desk-robot-remix/pull/17)"
+        " is merged into `codex/initial-remix`" in checkpoint
+    )
+    assert "only integration PR" not in checkpoint
     assert "each job's success, failure, cancellation, skip or queue status" in checkpoint
     assert "separate physical trial evidence" in checkpoint
     assert "records/verification.md" in _link_targets(checkpoint)
@@ -43,13 +49,47 @@ def test_build_plan_current_evidence_requires_live_exact_sha_ci():
     plan = (ROOT / "docs/PLAN.md").read_text(encoding="utf-8")
     current = _section(plan, "Current evidence")
     assert WORKFLOW_URL in _link_targets(current)
-    assert "exact PR #17 head SHA" in current
+    assert "exact head commit SHA on `codex/initial-remix` or the active PR" in current
+    assert "exact PR #17 head SHA" not in current
     assert "job logs and tests for that same commit" in current
     assert "executed failing test is not a pre-step runner failure" in current
     assert "before recording any steps, with unavailable logs" not in current
     assert "all five jobs must succeed on the same reviewed commit" in " ".join(current.split())
     assert "physical, assembly, charging and procurement HOLD" in current
     assert "bench stop margin remains unmeasured" in current
+
+
+def test_agents_and_plan_reconciled_with_cap_drivetrain_workflow_and_eight_tof_lanes():
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    plan = (ROOT / "docs/PLAN.md").read_text(encoding="utf-8")
+    assert "$50" not in plan
+    assert "$50" not in agents
+    assert "$300.00" in agents and "$226.21" in agents and "$13.67" in agents
+    assert "$300.00" in plan and "$226.21" in plan and "$13.67" in plan
+    assert "28BYJ-48" in agents and "ULN2003" in agents
+    assert "currently UNRESOLVED" not in agents
+    assert "Only active consolidation PR" not in agents
+    assert "canonical implementation is ONLY this draft PR #17" not in agents
+    assert "Continue ONLY on existing draft PR #17" not in agents
+    assert "Keep canonical PR #17 DRAFT" not in agents
+    assert "channel 0–4 selection" not in plan
+    assert "channels (`0–7`:" in plan
+    assert "4 downward cliff, 1 forward safety, 3 read-only side/rear perception" in plan
+
+
+def test_cad_measurement_sheet_matches_selected_mux_in_canonical_plan():
+    plan = json.loads((ROOT / "docs/hardware/full-feature-plan.json").read_text(encoding="utf-8"))
+    selected_mux = next(part for part in plan["parts"] if part["id"] == "i2c_mux")
+    sku = selected_mux["order_review"]["sku"]
+    assert sku == "BOB-16784"
+    sheet = (ROOT / "docs/cad/FUSION_MEASUREMENT_SHEET.md").read_text(encoding="utf-8")
+    selected_line = next(line for line in sheet.splitlines() if "Selected mux:" in line)
+    assert sku in selected_line
+    assert "COM-05-067" not in selected_line
+    assert "55.1 by 36.0 by 4.7 mm" in sheet
+    assert "rejected/historical" in sheet
+    # Blank Measured mm cells remain blank until physical calipers measure the shipped board.
+    assert "| TCA9548A and ULN2003 board physical widths | | mux_w, driver_w |" in sheet
 
 
 @pytest.mark.parametrize(
