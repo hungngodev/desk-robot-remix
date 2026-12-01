@@ -46,7 +46,11 @@ from .sensor_event_contract import (
     is_finite_number,
     is_valid_fuel_measurement,
 )
-from .sleep_clock import continuous_monotonic, elapsed_with_sleep
+from .sleep_clock import (
+    continuous_monotonic,
+    elapsed_with_sleep,
+    validate_elapsed_with_sleep,
+)
 from .transport import Head, HeadError
 from .vision import Detection, Vision, validated_camera_sizes
 
@@ -292,11 +296,19 @@ class Coordinator:
                 "Hardware preflight: verified motor backend is not configured"
             )
         status_started_at = time.monotonic()
+        status_started_cont = continuous_monotonic()
         status = await _bounded_head_reply(
             self.heads[robot_id].status(), seconds=2.5,
             timeout_message="WROOM preflight status timeout",
         )
-        status_elapsed_ms = max(0, int((time.monotonic() - status_started_at) * 1000.0))
+        status_elapsed_s, status_clock_reason = validate_elapsed_with_sleep(
+            status_started_at, status_started_cont,
+            now_monotonic=time.monotonic(),
+            now_continuous=continuous_monotonic(),
+        )
+        if status_clock_reason is not None or status_elapsed_s is None:
+            raise OperationError("Hardware preflight: local clock invalid or regressed")
+        status_elapsed_ms = max(0, int(status_elapsed_s * 1000.0))
         if not isinstance(status, dict) or status.get("robot_id") != robot_id:
             raise OperationError("Hardware preflight: body identity missing or mismatched")
         self._record_local_fault(robot_id, status)
@@ -434,12 +446,20 @@ class Coordinator:
         owner_epoch = self._retire_permit(robot_id)
         toggle_generation = getattr(robot, "motion_toggle_generation", 0)
         request_at = time.monotonic()
+        request_continuous = continuous_monotonic()
         status = await self._hardware_preflight(robot_id)
+        arm_elapsed_s, arm_clock_reason = validate_elapsed_with_sleep(
+            request_at, request_continuous,
+            now_monotonic=time.monotonic(),
+            now_continuous=continuous_monotonic(),
+        )
+        if arm_clock_reason is not None or arm_elapsed_s is None or arm_elapsed_s >= 30.0:
+            raise OperationError("Hardware preflight expired before permit grant")
         if require_low_battery:
             _require_fresh_auto_dock_fuel(
                 status.get("power") if isinstance(status, dict) else None,
                 max_soc_centi=robot.battery_low_percent * 100,
-                elapsed_ms=(time.monotonic() - request_at) * 1000,
+                elapsed_ms=arm_elapsed_s * 1000.0,
             )
         if not self.robot(robot_id).motion_enabled:
             raise OperationError("motion_enabled=false; no permit granted")
@@ -451,12 +471,12 @@ class Coordinator:
         if (self.closed or self._permit_epoch[robot_id] != owner_epoch
                 or self._robot_busy(robot_id)):
             raise OperationError("Operator arm superseded or robot became busy")
-        self.permits[robot_id] = time.monotonic() + 30
+        self.permits[robot_id] = request_at + 30
         if hasattr(self, "_permit_motion_generation"):
             self._permit_motion_generation[robot_id] = toggle_generation
         deadlines = getattr(self, "_permit_continuous_deadlines", None)
         if deadlines is not None:
-            deadlines[robot_id] = continuous_monotonic() + 30
+            deadlines[robot_id] = request_continuous + 30
         return {
             "robot_id": robot_id,
             "operator_permit": True,
@@ -1309,11 +1329,21 @@ class Coordinator:
         # Exploration has no overall job deadline. An alternate head adapter
         # holding this status request must not keep the WROOM armed forever.
         body_started_at = time.monotonic()
+        body_started_cont = continuous_monotonic()
         body = await _bounded_head_reply(
             self.heads[robot_id].status(), seconds=2.5,
             timeout_message="WROOM active health status timeout",
         )
-        body_elapsed_ms = max(0, int((time.monotonic() - body_started_at) * 1000.0))
+        body_elapsed_s, body_clock_reason = validate_elapsed_with_sleep(
+            body_started_at, body_started_cont,
+            now_monotonic=time.monotonic(),
+            now_continuous=continuous_monotonic(),
+        )
+        body_elapsed_ms = (
+            max(0, int(body_elapsed_s * 1000.0))
+            if body_clock_reason is None and body_elapsed_s is not None
+            else 999_999
+        )
         # Fence retired/cancelled callers before mutating fault or navigation state.
         if caller_job is not None:
             self._require_job_motion(caller_job)
@@ -1586,6 +1616,8 @@ class Coordinator:
                         and 0 <= elapsed_with_sleep(
                             frame.received_at,
                             getattr(frame, "received_continuous_at", None),
+                            now_monotonic=time.monotonic(),
+                            now_continuous=continuous_monotonic(),
                         ) <= 1.0
                     ), None)
 
@@ -1633,7 +1665,11 @@ class Coordinator:
                 raise OperationError("Exploration camera returned invalid JPEG dimensions")
             require_camera_grant()
             if camera_grant is not None and (
-                elapsed_with_sleep(last_live_frame_at, last_live_frame_cont) > 1.0
+                elapsed_with_sleep(
+                    last_live_frame_at, last_live_frame_cont,
+                    now_monotonic=time.monotonic(),
+                    now_continuous=continuous_monotonic(),
+                ) > 1.0
                 or self.multimodal is not media
                 or not media.stream_owns_camera(job.robot_id)
                 or not media.status(job.robot_id)["camera_stream_connected"]
@@ -2152,6 +2188,8 @@ class Coordinator:
                     and 0 <= elapsed_with_sleep(
                         frame.received_at,
                         getattr(frame, "received_continuous_at", None),
+                        now_monotonic=time.monotonic(),
+                        now_continuous=continuous_monotonic(),
                     ) <= 1.0
                 ), None)
 
@@ -2187,7 +2225,11 @@ class Coordinator:
             raise OperationError("Camera resolution differs from measured calibration")
         if self.settings.mode == "hardware":
             self._pickup_live_media(robot_id, camera_grant)
-            if elapsed_with_sleep(jpeg_received_at, jpeg_received_cont) > 2.0:
+            if elapsed_with_sleep(
+                jpeg_received_at, jpeg_received_cont,
+                now_monotonic=time.monotonic(),
+                now_continuous=continuous_monotonic(),
+            ) > 2.0:
                 raise OperationError("Pickup visual evidence expired during JPEG validation")
         async def detect_current() -> list[Detection]:
             # The queued inference may start after the operator opts out.
@@ -2210,7 +2252,11 @@ class Coordinator:
             raise OperationError("Lost or ambiguous target; stop and request operator intervention")
         if self.settings.mode == "hardware":
             self._pickup_live_media(robot_id, camera_grant)
-            if elapsed_with_sleep(jpeg_received_at, jpeg_received_cont) > 2.0:
+            if elapsed_with_sleep(
+                jpeg_received_at, jpeg_received_cont,
+                now_monotonic=time.monotonic(),
+                now_continuous=continuous_monotonic(),
+            ) > 2.0:
                 raise OperationError("Pickup visual evidence expired during inference")
         return objects[0], jpeg_received_at
 

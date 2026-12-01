@@ -35,14 +35,29 @@ def _receipt_fence_allows(stamp: float, offered_at: float) -> bool:
 def receipt_veto(
     *, now: float, offered_at: float, max_age: float, quiet_changed_at: float,
     latest_human_turn: Callable[[], float] | None,
+    received_continuous_at: float | None = None,
+    now_continuous: float | None = None,
+    offered_turn_epoch: int | None = None,
+    current_turn_epoch: Callable[[], int] | None = None,
 ) -> str | None:
     """Persistence and quiet toggles must not renew a receipt's lifetime."""
     if not _valid_clock_value(offered_at) or not receipt_age_is_current(
-        received_at=offered_at, now=now, max_age=max_age,
+        received_at=offered_at,
+        now=now,
+        max_age=max_age,
+        received_continuous_at=received_continuous_at,
+        now_continuous=now_continuous,
     ):
         return "event_expired_before_admission"
     if not _receipt_fence_allows(quiet_changed_at, offered_at):
         return "quiet_transition_superseded_event"
+    if offered_turn_epoch is not None and current_turn_epoch is not None:
+        try:
+            active_epoch = current_turn_epoch()
+        except Exception:
+            return "human_turn_superseded_event"
+        if type(active_epoch) is not int or active_epoch > offered_turn_epoch:
+            return "human_turn_superseded_event"
     if latest_human_turn is not None:
         try:
             human_at = latest_human_turn()

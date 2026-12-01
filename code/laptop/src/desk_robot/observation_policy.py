@@ -3,24 +3,33 @@ from __future__ import annotations
 
 import math
 
+from .sleep_clock import is_valid_clock_sample, validate_elapsed_with_sleep
 
-def _valid_clock_value(value: object) -> bool:
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value) and value >= 0
-    except OverflowError:
-        return False
+_valid_clock_value = is_valid_clock_sample
 
 
-def receipt_age_is_current(*, received_at: float, now: float, max_age: float) -> bool:
+def receipt_age_is_current(
+    *,
+    received_at: float,
+    now: float,
+    max_age: float,
+    received_continuous_at: float | None = None,
+    now_continuous: float | None = None,
+    require_continuous: bool = False,
+) -> bool:
     """Reject impossible or expired Mac receipt times before admission."""
-    if not all(_valid_clock_value(value) for value in (received_at, now, max_age)):
+    if not is_valid_clock_sample(max_age):
         return False
-    try:
-        return 0 <= now - received_at <= max_age
-    except OverflowError:
+    elapsed, reason = validate_elapsed_with_sleep(
+        received_at,
+        received_continuous_at,
+        now_monotonic=now,
+        now_continuous=now_continuous,
+        require_continuous=require_continuous,
+    )
+    if reason is not None or elapsed is None:
         return False
+    return elapsed <= float(max_age)
 
 
 # Preserve the camera-specific call site while sharing the age rule with initiative.
@@ -31,10 +40,17 @@ def prepare_camera_receipt(
     *, robot_id: str, event_id: str, wall_now: float, monotonic_now: float,
     received_at: float, max_age: float, source_identity: tuple[int, int, int] | None,
     receipt_wall_at: float | None = None,
+    received_continuous_at: float | None = None,
+    now_continuous: float | None = None,
+    allow_legacy_wall_fallback: bool = True,
 ) -> tuple[str, float] | None:
     """Calculate replay identity and original wall time before any SQLite write."""
     if not receipt_age_is_current(
-        received_at=received_at, now=monotonic_now, max_age=max_age,
+        received_at=received_at,
+        now=monotonic_now,
+        max_age=max_age,
+        received_continuous_at=received_continuous_at,
+        now_continuous=now_continuous,
     ):
         return None
     if receipt_wall_at is not None:
@@ -43,13 +59,13 @@ def prepare_camera_receipt(
             return None
         observed_at = float(receipt_wall_at)
     else:
-        if not _valid_clock_value(wall_now):
+        if not allow_legacy_wall_fallback or not _valid_clock_value(wall_now):
             return None
         try:
             observed_at = wall_now - (monotonic_now - received_at)
         except OverflowError:
             return None
-        if not _valid_clock_value(observed_at):
+        if not math.isfinite(observed_at) or not _valid_clock_value(observed_at):
             return None
     if source_identity is not None:
         identity = source_identity
