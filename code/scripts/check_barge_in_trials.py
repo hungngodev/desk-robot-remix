@@ -281,7 +281,9 @@ def _score_human_trials(human: list[dict]) -> dict:
     }
 
 
-def _validate_control_setup(human: dict, control: dict, quiet: dict) -> None:
+def _validate_control_setup(
+    human: dict, control: dict, quiet: dict, *, actuator_only: dict | None = None,
+) -> None:
     # The ten-minute echo-only control must run on the SAME robot and
     # flashed AEC setup as the human barge trials, not a quieter second unit.
     for field in (
@@ -295,6 +297,10 @@ def _validate_control_setup(human: dict, control: dict, quiet: dict) -> None:
         if quiet.get(field) != human[field]:
             raise ValueError(
                 "Quiet-mode control must use the same robot and setup as human trials"
+            )
+        if actuator_only is not None and actuator_only.get(field) != human[field]:
+            raise ValueError(
+                "Actuator-only control must use the same robot and setup as human trials"
             )
 
 
@@ -403,17 +409,16 @@ def _quiet_control(quiet: dict) -> dict:
 
 
 def evaluate(records: list[dict]) -> dict:
-    actuator_only = next(
-        (r for r in records if isinstance(r, dict) and r.get("kind") == "actuator_only"),
-        None,
-    )
-    filtered = [
-        r for r in records
-        if not (isinstance(r, dict) and r.get("kind") == "actuator_only")
-    ]
+    if not isinstance(records, list) or any(not isinstance(r, dict) for r in records):
+        raise ValueError("Trial log must contain objects")
+    actuator_controls = [r for r in records if r.get("kind") == "actuator_only"]
+    if len(actuator_controls) > 1:
+        raise ValueError("Need at most one actuator-only control")
+    actuator_only = actuator_controls[0] if actuator_controls else None
+    filtered = [r for r in records if r.get("kind") != "actuator_only"]
     human, control, quiet = _partition_records(filtered)
     human_report = _score_human_trials(human)
-    _validate_control_setup(human[0], control, quiet)
+    _validate_control_setup(human[0], control, quiet, actuator_only=actuator_only)
     echo_report = _echo_control(control, actuator_only=actuator_only)
     quiet_report = _quiet_control(quiet)
     distance_results = human_report["distance_results"]

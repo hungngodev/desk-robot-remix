@@ -139,6 +139,16 @@ separate real stand observations with actuators active during TTS and without
 TTS, and separate false VAD counts, are still needed. A true
 `meets_proposed_gate` is not evidence that these observations were made.
 
+For the optional declared actuator noise subgate, append at most one
+`kind: actuator_only` row with the same four setup identifiers as the
+human and control rows, at least 60 seconds of observed actuator load,
+`actuator_load_observed=true` and the measured `false_vad_starts` count.
+The robot-only row must separately declare
+`actuator_load_during_tts_observed=true` and zero `false_vad_starts`.
+Duplicate actuator-only rows and mismatched or missing setup identities
+are invalid, even if one row would otherwise pass. This subgate is
+reported separately and cannot attest physical performance.
+
 ## Active hardware and software reuse
 
 Use the purchased **XIAO ESP32S3 Sense**, its onboard PDM microphone and included
