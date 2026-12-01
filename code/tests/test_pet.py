@@ -986,8 +986,6 @@ async def test_continuous_stream_changes_reach_real_pet_scene_memory_without_pol
         await pet.close()
 
 
-
-
 async def test_one_real_change_initiates_one_grounded_speech_and_memory(fleet, tmp_path):
     camera, chat, speaker, scene = ChangingCamera(), GroundedChat(), SimulatedSpeaker(), KeyScene()
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -10414,7 +10412,10 @@ async def test_pet_status_public_type_contract(fleet, tmp_path):
     conversation = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, conversation, memory, KeyScene())
     try:
-        for method in (pet.status, pet.start, pet.pause, pet.interrupt, pet.set_quiet):
+        for method in (
+            pet.status, pet.start, pet.pause, pet.interrupt,
+            pet.set_quiet, pet.set_deep_focus,
+        ):
             assert get_type_hints(method)["return"] is PetStatus
         assert get_type_hints(pet.share_with_peer)["return"] is PeerShareReceipt
         hints = get_type_hints(PetStatus)
@@ -10426,14 +10427,22 @@ async def test_pet_status_public_type_contract(fleet, tmp_path):
         assert initial["dock_seated"] is None
         assert initial["dock_input_good"] is None
         assert initial["dock_charge_indicated"] is None
+        assert initial["deep_focus"] is False
+        assert initial["deep_focus_detector_qualified"] is False
         with pytest.raises(ValueError, match="quiet must be a boolean"):
             await pet.set_quiet(ids[0], 1)
+        with pytest.raises(ValueError, match="deep_focus must be a boolean"):
+            await pet.set_deep_focus(ids[0], "yes")
         assert pet.status(ids[0]) == initial
         updated = await pet.set_quiet(ids[0], True)
         assert set(updated) == set(initial)
         assert updated["manual_quiet"] is True
         assert updated["quiet"] is True
         assert pet.status(ids[1])["manual_quiet"] is False
+        focused = await pet.set_deep_focus(ids[0], True)
+        assert focused["deep_focus"] is True
+        assert focused["deep_focus_detector_qualified"] is False
+        assert pet.status(ids[1])["deep_focus"] is False
     finally:
         await pet.close()
 
@@ -11673,4 +11682,170 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
         observer.cancel()
         await asyncio.gather(observer, return_exceptions=True)
         await visual.close()
+        await pet.close()
+
+
+async def test_deep_focus_forces_deterministic_activity_silence_without_recent_repeats(
+    fleet, tmp_path,
+):
+    """PR #17 #4721402304: observed deep_focus forces deterministic silence with zero repeats."""
+    ids = [robot.id for robot in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    speaker = PassiveBudgetSimulatedSpeaker()
+    chat = GroundedChat()
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    pet = PetController(
+        fleet, {}, conversation, memory, KeyScene(),
+        speech_cooldown=0.0, interaction_cooldown=0.0,
+    )
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 11
+    try:
+        assert state.session_habituation.recent_repeats(time.monotonic()) == {}
+        assert state.camera_habituation.recent_repeats(time.monotonic()) == {}
+        focused = await pet.set_deep_focus("robot-01", True)
+        assert focused["deep_focus"] is True
+        assert focused["deep_focus_detector_qualified"] is False
+
+        # No-perception activity tick must choose deterministic silence even with zero repeats.
+        pet._reconsider_activity()
+        assert state.activity_silences == 1
+        assert state.last_activity_decision == "silence"
+        assert state.last_initiative_suppression == "deep_focus_active"
+        assert pet._speech_task is None
+
+        # Non-direct passive camera/sound initiative is suppressed during deep focus.
+        assert pet._consider_speech(
+            "robot-01", SceneChange("key", "A silver key appeared on the desk", 0.99),
+            11, camera_derived=True,
+        ) is False
+        assert state.last_initiative_suppression == "deep_focus_active"
+
+        # Battery-low safety warning and direct touch remain exempt from deep_focus.
+        assert pet._consider_speech(
+            "robot-01", SceneChange("battery_low", "Battery charge is low", 1.0),
+            11, camera_derived=False,
+        ) is True
+        if pet._speech_task is not None:
+            await asyncio.wait_for(pet._speech_task, timeout=2)
+        assert state.spoken == 1
+        assert len(speaker.spoken) == 1
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_sound_clap_and_whistle_habituate_without_clearing_safety_latch(
+    fleet, tmp_path,
+):
+    """DRX-867: sound_clap/whistle habituate on repeat without clearing last_safety_fault."""
+    ids = [robot.id for robot in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    speaker = PassiveBudgetSimulatedSpeaker()
+    conversation = Conversation(fleet, GroundedChat(), speaker, memory=memory)
+    pet = PetController(
+        fleet, {}, conversation, memory, KeyScene(),
+        speech_cooldown=0.0, interaction_cooldown=0.0, group_window=0.01,
+    )
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 17
+    state.last_safety_fault = "floor_out_of_range"
+    try:
+        with pytest.raises(ValueError, match="Unsupported sound event kind"):
+            await pet.observe_sound_event("robot-01", "airhorn")
+
+        now = time.monotonic()
+        admitted_first = await pet.observe_sound_event(
+            "robot-01", "sound_clap", description="Loud clap near desk",
+            received_at=now - 2.0,
+        )
+        assert admitted_first is True
+        if pet._speech_task is not None:
+            await asyncio.wait_for(pet._speech_task, timeout=2)
+        assert state.spoken == 1
+
+        admitted_second = await pet.observe_sound_event(
+            "robot-01", "sound_clap", description="Loud clap near desk",
+            received_at=now - 1.0,
+        )
+        assert admitted_second is False
+        assert state.last_initiative_suppression == "repetitive_sound_event"
+        assert state.session_habituation.recent_repeats(now - 1.0)["sound_clap"] == 2
+        assert state.last_safety_fault == "floor_out_of_range"
+
+        # Distinct sound kind (`whistle`) is tracked independently until it also repeats.
+        admitted_whistle = await pet.observe_sound_event(
+            "robot-01", "whistle", description="Short whistle",
+            received_at=time.monotonic(),
+        )
+        assert admitted_whistle is True
+        if pet._speech_task is not None:
+            await asyncio.wait_for(pet._speech_task, timeout=2)
+        assert state.last_safety_fault == "floor_out_of_range"
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_proactive_helpers_stay_concise_and_preserve_vad_tool_battery_memory_gates(
+    fleet, tmp_path,
+):
+    """DRX-1227: split helpers stay concise and preserve grounding and memory gates."""
+    import inspect
+
+    gen_lines, _ = inspect.getsourcelines(PetController._generate_proactive_line)
+    speak_lines, _ = inspect.getsourcelines(PetController._speak)
+    assert len(gen_lines) < 85
+    assert len(speak_lines) < 85
+
+    ids = [robot.id for robot in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    speaker = PassiveBudgetSimulatedSpeaker()
+
+    class UnverifiedBatteryChat:
+        async def proactive_decision(self, _history):
+            return {
+                "action": "speak",
+                "text": "My battery is at 99% right now!",
+                "mood": "none",
+                "tool": "none",
+            }
+
+    conversation = Conversation(fleet, UnverifiedBatteryChat(), speaker, memory=memory)
+    pet = PetController(
+        fleet, {}, conversation, memory, KeyScene(),
+        speech_cooldown=0.0, interaction_cooldown=0.0,
+    )
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 19
+    try:
+        # Unverified battery percentage without fresh receipt must still be rejected.
+        await pet._speak(
+            "robot-01", SceneChange("hand_wave", "Someone waved", 1.0), 19,
+            offered_at=time.monotonic(),
+        )
+        assert state.last_initiative_suppression == "unverified_or_contradictory_battery_claim"
+        assert state.spoken == 0
+
+        # Revoking private memory consent mid-cycle blocks TTS transmission in hardware mode.
+        fleet.mode = "hardware"
+        fleet.voice_memory_tools_enabled = True
+
+        class ConsentRevokingChat:
+            async def reply(self, _history):
+                fleet.voice_memory_tools_enabled = False
+                return "I remember your desk preference."
+
+        pet.conversation = Conversation(fleet, ConsentRevokingChat(), speaker, memory=memory)
+        await pet._speak(
+            "robot-01", SceneChange("hand_wave", "Someone waved again", 1.0), 19,
+            offered_at=time.monotonic(),
+        )
+        assert state.last_initiative_suppression == "memory_consent_revoked"
+        assert state.spoken == 0
+    finally:
+        state.enabled = False
         await pet.close()

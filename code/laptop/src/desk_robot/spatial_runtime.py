@@ -31,6 +31,9 @@ from .spatial_memory import SpatialEvidence, SpatialMemory, SpatialSighting
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .vision import Vision
 
+DEFAULT_MAX_TARGET_SEARCH_ATTEMPTS = 3
+DEFAULT_TARGET_SEARCH_COOLDOWN_US = 30_000_000
+
 
 @dataclass
 class RobotSpatialState:
@@ -48,6 +51,7 @@ class RobotSpatialState:
     envelope: SafetyEnvelope | None = None
     viewpoints: list[SearchViewpoint] = field(default_factory=list)
     observations: list[ObjectEvidence] = field(default_factory=list)
+    search_attempts: dict[str, tuple[int, int]] = field(default_factory=dict)
     anchored_cliff_borders: dict[tuple[str, str, int, int], set[tuple[int, int]]] = field(
         default_factory=dict,
     )
@@ -57,10 +61,22 @@ class RobotSpatialState:
 class SpatialRuntime:
     """Cohesive per-robot Guide 50/60 coordinator shared across Runtime, API, and Controller."""
 
-    def __init__(self, settings: Settings, memory: MemoryStore):
+    def __init__(
+        self,
+        settings: Settings,
+        memory: MemoryStore,
+        *,
+        max_search_attempts: int = DEFAULT_MAX_TARGET_SEARCH_ATTEMPTS,
+        search_cooldown_us: int = DEFAULT_TARGET_SEARCH_COOLDOWN_US,
+    ):
+        if (type(max_search_attempts) is not int or max_search_attempts <= 0
+                or type(search_cooldown_us) is not int or search_cooldown_us <= 0):
+            raise ValueError("Invalid search attempt budget or cooldown")
         self.settings = settings
         self.memory = memory
         self.spatial_memory = SpatialMemory(memory)
+        self.max_search_attempts = max_search_attempts
+        self.search_cooldown_us = search_cooldown_us
         self.host_boot_id = f"host-{uuid.uuid4().hex[:16]}"
         self.states: dict[str, RobotSpatialState] = {
             robot.id: RobotSpatialState(robot_id=robot.id, pose_fence=PoseFence(robot.id))
@@ -94,6 +110,7 @@ class SpatialRuntime:
         else:
             state.origin_id = f"reset-{state.epoch}"
         state.viewpoints.clear()
+        state.search_attempts.clear()
 
     def bind_qualified_grid(
         self,
@@ -168,6 +185,7 @@ class SpatialRuntime:
             }
         state.grid = grid
         state.viewpoints.clear()
+        state.search_attempts.clear()
         return grid
 
     def observe_pose(
@@ -334,6 +352,8 @@ class SpatialRuntime:
         state.observations.append(evidence)
         if len(state.observations) > 64:
             state.observations = state.observations[-64:]
+        if evidence.source == "camera_seen":
+            state.search_attempts.pop(evidence.label.strip().lower(), None)
         if event_id is not None and spatial_evidence is not None:
             return self.spatial_memory.attach(robot_id, event_id, spatial_evidence)
         return True
@@ -437,16 +457,30 @@ class SpatialRuntime:
                 now_us=current_us,
             )
             if chosen_goal is None:
+                target_key = label.strip().lower()
                 if (
                     target_res.status == "current_sighting"
                     and target_res.confirmed_floor_mm is not None
                 ):
+                    state.search_attempts.pop(target_key, None)
                     cx, cy = target_res.confirmed_floor_mm
                     chosen_goal = (cx // CELL_MM, cy // CELL_MM)
                 elif state.viewpoints:
                     if self.settings.mode == "hardware":
                         return (
                             RouteResult("rejected", "camera_stationarity_unproven"),
+                            target_res,
+                            None,
+                        )
+                    prior_count, last_us = state.search_attempts.get(target_key, (0, 0))
+                    if prior_count > 0 and current_us - last_us >= self.search_cooldown_us:
+                        prior_count = 0
+                    if (
+                        prior_count >= self.max_search_attempts
+                        and 0 <= current_us - last_us < self.search_cooldown_us
+                    ):
+                        return (
+                            RouteResult("rejected", "search_cooldown_active"),
                             target_res,
                             None,
                         )
@@ -476,6 +510,7 @@ class SpatialRuntime:
                         request_is_current=request_current,
                     )
                     if search_res.status == "viewpoint_proposal" and search_res.route is not None:
+                        state.search_attempts[target_key] = (prior_count + 1, current_us)
                         return search_res.route, target_res, search_res
                     return RouteResult("rejected", search_res.reason), target_res, search_res
                 else:

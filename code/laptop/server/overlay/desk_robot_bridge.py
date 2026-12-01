@@ -1070,12 +1070,8 @@ async def transmit(conn, text, frames, *, passive: bool = False):
                         )
 
 
-def create_app():
-    token = os.environ.get("DESK_ROBOT_SPEECH_TOKEN", "")
-    if len(token) < 24 or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
-        raise ValueError("Set private DESK_ROBOT_SPEECH_TOKEN to a valid ASCII bearer token")
-    expected_digest = hashlib.sha256(token.encode("ascii")).digest()
-    device_map()
+def _build_auth_middleware(expected_digest: bytes):
+    """Enforce per-app bearer token authentication and consistent JSON errors."""
 
     @web.middleware
     async def auth(request, handler):
@@ -1098,285 +1094,327 @@ def create_app():
         except RuntimeError as exc:
             raise web.HTTPConflict(text=str(exc)) from exc
 
-    app = web.Application(middlewares=[auth], client_max_size=5_700_000)
+    return auth
 
-    async def session(request):
-        global lease_ids, lease_until, lease_stopping, lease_cleanup_task
-        global lease_passive, lease_token, lease_human_generation
-        body = await request.json()
-        if type(body) is not dict:
-            raise ValueError("Request body must be a JSON object")
-        ids = body.get("device_ids")
-        passive = body.get("passive", False)
-        if type(passive) is not bool:
-            raise ValueError("passive must be a boolean")
+
+def _parse_session_request(body: object) -> tuple[bool, frozenset[str], bool, str]:
+    """Validate `/session` payload and normalize its device set and lease token."""
+    if type(body) is not dict:
+        raise ValueError("Request body must be a JSON object")
+    ids = body.get("device_ids")
+    passive = body.get("passive", False)
+    if type(passive) is not bool:
+        raise ValueError("passive must be a boolean")
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or len(ids) > 5
+        or not all(isinstance(i, str) for i in ids)
+    ):
+        raise ValueError("Choose one to five device IDs")
+    selected = frozenset(ids)
+    if len(selected) != len(ids) or not selected.issubset(set(device_map().values())):
+        raise ValueError("Unknown or duplicate device identity")
+    token = body.get("lease_id")
+    # Older grant-only callers may receive an issued token, but every
+    # release and send must present that exact opaque grant identity.
+    if body.get("enabled") is True and token is None:
+        token = secrets.token_hex(16)
+    if not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None:
+        raise ValueError("Valid per-grant lease_id required")
+    enabled = body.get("enabled")
+    if type(enabled) is not bool:
+        raise ValueError("enabled must be a boolean")
+    return enabled, selected, passive, token
+
+
+def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) -> None:
+    """Admit a coordinated speech lease when acoustic and native gates allow."""
+    global lease_ids, lease_until, lease_passive, lease_token, lease_human_generation
+    if last_released_lease is not None and token == last_released_lease[0]:
+        raise RuntimeError("Previously released lease identity reused")
+    if passive and len(selected) != 1:
+        raise ValueError("Passive initiative must own exactly one robot")
+    native = _native_adapter()
+    if native is not None and any(
+        native.active(device) for device in device_map().values()
+    ):
+        raise RuntimeError("Native realtime model owns the shared fleet speech floor")
+    if passive:
+        allowed = getattr(native, "passive_speech_allowed", None)
+        if not callable(allowed):
+            raise RuntimeError("Native adapter lacks the shared passive speech budget")
+        if not allowed():
+            raise RuntimeError("Passive fleet speech cooldown is active")
+    # A deliberate physical touch bypasses the passive chatter
+    # timer, never the authenticated human speech floor.
+    if human_speech_active():
+        raise RuntimeError("A human turn owns the speech floor")
+    # Expiry revokes permission, not the old sender's ownership of
+    # the transmit/STOP critical section. Do not admit its successor
+    # until that section has settled, even for a different device.
+    if lease_stopping or speaker_lock.locked() or time.monotonic() < lease_until:
+        raise RuntimeError("A coordinated session is already active")
+    for device in selected:
+        conn = connections.get(device)
+        if conn is None or conn.tts is None:
+            raise RuntimeError("Selected robot is offline or audio is not ready")
+    # A single-pet grant still shares the room's acoustic floor.
+    for conn in connections.values():
+        tts = getattr(conn, "tts", None)
         if (
-            not isinstance(ids, list)
-            or not ids
-            or len(ids) > 5
-            or not all(isinstance(i, str) for i in ids)
+            conn.client_is_speaking
+            or conn.calling
+            or (tts is not None and (
+                not tts.tts_text_queue.empty()
+                or not tts.tts_audio_queue.empty()
+            ))
         ):
-            raise ValueError("Choose one to five device IDs")
-        selected = frozenset(ids)
-        if len(selected) != len(ids) or not selected.issubset(set(device_map().values())):
-            raise ValueError("Unknown or duplicate device identity")
-        token = body.get("lease_id")
-        # Older grant-only callers may receive an issued token, but every
-        # release and send must present that exact opaque grant identity.
-        if body.get("enabled") is True and token is None:
-            token = secrets.token_hex(16)
-        if (not isinstance(token, str)
-                or re.fullmatch(r"[0-9a-f]{32}", token) is None):
-            raise ValueError("Valid per-grant lease_id required")
-        if body.get("enabled") is True:
-            if last_released_lease is not None and token == last_released_lease[0]:
-                raise RuntimeError("Previously released lease identity reused")
-            if passive and len(selected) != 1:
-                raise ValueError("Passive initiative must own exactly one robot")
-            native = _native_adapter()
-            if native is not None and any(
-                native.active(device) for device in device_map().values()
-            ):
-                raise RuntimeError("Native realtime model owns the shared fleet speech floor")
-            if passive:
-                allowed = getattr(native, "passive_speech_allowed", None)
-                if not callable(allowed):
-                    raise RuntimeError(
-                        "Native adapter lacks the shared passive speech budget"
-                    )
-                if not allowed():
-                    raise RuntimeError("Passive fleet speech cooldown is active")
-            # A deliberate physical touch bypasses the passive chatter
-            # timer, never the authenticated human speech floor.
-            if human_speech_active():
-                raise RuntimeError("A human turn owns the speech floor")
-            # Expiry revokes permission, not the old sender's ownership of
-            # the transmit/STOP critical section. Do not admit its successor
-            # until that section has settled, even for a different device.
-            if lease_stopping or speaker_lock.locked() or time.monotonic() < lease_until:
-                raise RuntimeError("A coordinated session is already active")
-            for device in selected:
-                conn = connections.get(device)
-                if conn is None or conn.tts is None:
-                    raise RuntimeError("Selected robot is offline or audio is not ready")
-            # A single-pet grant still shares the room's acoustic floor.
-            for conn in connections.values():
-                tts = getattr(conn, "tts", None)
-                if (
-                    conn.client_is_speaking
-                    or conn.calling
-                    or (tts is not None and (
-                        not tts.tts_text_queue.empty()
-                        or not tts.tts_audio_queue.empty()
-                    ))
-                ):
-                    raise RuntimeError("Wait for the current robot speech to finish")
-            lease_ids, lease_until = selected, time.monotonic() + 305
-            lease_passive = passive
-            lease_token = token
-            lease_human_generation = fleet_human_generation
-        elif body.get("enabled") is False:
-            if lease_token != token:
-                # Retrying an already completed stop is safe only when no
-                # replacement session now owns the shared acoustic floor.
-                if not lease_ids and last_released_lease == (token, selected, passive):
-                    return web.json_response({
-                        "device_ids": sorted(selected), "enabled": False,
-                        "expires_in_seconds": 0, "lease_id": token,
-                        **({"passive": True} if passive else {}),
-                    })
-                raise RuntimeError("Session lease incarnation differs")
-            if lease_ids and lease_ids != selected:
-                raise RuntimeError("Session identities differ")
-            if lease_ids and passive is not lease_passive:
-                raise RuntimeError("Session passive mode differs")
-            if not lease_stopping:
-                for device in lease_ids:
-                    interrupt_generation[device] = interrupt_generation.get(device, 0) + 1
-                    if device in connections and device not in human_interrupted_devices:
-                        connections[device].client_abort = True
-                _start_lease_cleanup()
-            if lease_cleanup_task is not None:
-                await asyncio.shield(lease_cleanup_task)
-        else:
-            raise ValueError("enabled must be a boolean")
-        response = {
-            "device_ids": sorted(selected),
-            "enabled": body["enabled"],
-            "expires_in_seconds": 305 if body["enabled"] else 0,
-            "lease_id": token,
-        }
-        if passive:
-            response["passive"] = True
-        return web.json_response(response)
+            raise RuntimeError("Wait for the current robot speech to finish")
+    lease_ids, lease_until = selected, time.monotonic() + 305
+    lease_passive = passive
+    lease_token = token
+    lease_human_generation = fleet_human_generation
 
-    async def speak(request):
-        body = await request.json()
-        if type(body) is not dict:
-            raise ValueError("Request body must be a JSON object")
-        device, text = body.get("device_id"), body.get("text")
-        request_token = body.get("lease_id")
-        connection = connections.get(device) if isinstance(device, str) else None
-        if (connection is None or lease_stopping or not muted(device)
-                or not isinstance(request_token, str)
-                or request_token != lease_token):
-            raise RuntimeError("No active matching coordinated session for this robot")
-        if coordinated_speech_preempted():
-            raise RuntimeError("Coordinated session interrupted by human speech")
-        if not isinstance(text, str) or not 1 <= len(text) <= 2000:
-            raise ValueError("Speech text must be 1..2000 characters")
-        audio = wav_audio(body.get("wav_base64"))
-        # Snapshot before the potentially long speaker queue and Opus encoding.
-        # Never clear a more recent interrupt by beginning an obsolete request.
-        generation = interrupt_generation.get(device, 0)
-        async with speaker_lock:
+
+async def _release_session_lease(
+    selected: frozenset[str], passive: bool, token: str,
+) -> dict | None:
+    """Release the matching lease and await any in-flight speaker cleanup."""
+    if lease_token != token:
+        # Retrying an already completed stop is safe only when no
+        # replacement session now owns the shared acoustic floor.
+        if not lease_ids and last_released_lease == (token, selected, passive):
+            return {
+                "device_ids": sorted(selected),
+                "enabled": False,
+                "expires_in_seconds": 0,
+                "lease_id": token,
+                **({"passive": True} if passive else {}),
+            }
+        raise RuntimeError("Session lease incarnation differs")
+    if lease_ids and lease_ids != selected:
+        raise RuntimeError("Session identities differ")
+    if lease_ids and passive is not lease_passive:
+        raise RuntimeError("Session passive mode differs")
+    if not lease_stopping:
+        for device in lease_ids:
+            interrupt_generation[device] = interrupt_generation.get(device, 0) + 1
+            if device in connections and device not in human_interrupted_devices:
+                connections[device].client_abort = True
+        _start_lease_cleanup()
+    if lease_cleanup_task is not None:
+        await asyncio.shield(lease_cleanup_task)
+    return None
+
+
+async def _handle_session(request):
+    enabled, selected, passive, token = _parse_session_request(await request.json())
+    if enabled:
+        _grant_session_lease(selected, passive, token)
+    else:
+        idempotent = await _release_session_lease(selected, passive, token)
+        if idempotent is not None:
+            return web.json_response(idempotent)
+    response = {
+        "device_ids": sorted(selected),
+        "enabled": enabled,
+        "expires_in_seconds": 305 if enabled else 0,
+        "lease_id": token,
+    }
+    if passive:
+        response["passive"] = True
+    return web.json_response(response)
+
+
+async def _handle_speak(request):
+    body = await request.json()
+    if type(body) is not dict:
+        raise ValueError("Request body must be a JSON object")
+    device, text = body.get("device_id"), body.get("text")
+    request_token = body.get("lease_id")
+    connection = connections.get(device) if isinstance(device, str) else None
+    if (connection is None or lease_stopping or not muted(device)
+            or not isinstance(request_token, str)
+            or request_token != lease_token):
+        raise RuntimeError("No active matching coordinated session for this robot")
+    if coordinated_speech_preempted():
+        raise RuntimeError("Coordinated session interrupted by human speech")
+    if not isinstance(text, str) or not 1 <= len(text) <= 2000:
+        raise ValueError("Speech text must be 1..2000 characters")
+    audio = wav_audio(body.get("wav_base64"))
+    # Snapshot before the potentially long speaker queue and Opus encoding.
+    # Never clear a more recent interrupt by beginning an obsolete request.
+    generation = interrupt_generation.get(device, 0)
+    async with speaker_lock:
+        if (lease_stopping or not muted(device) or connections.get(device) is not connection
+                or coordinated_speech_preempted()
+                or request_token != lease_token
+                or generation != interrupt_generation.get(device, 0)):
+            raise RuntimeError("Coordinated session stopped, interrupted or robot disconnected")
+        async with asyncio.timeout(40):
+            frames = await encode_opus_owned(audio)
             if (lease_stopping or not muted(device) or connections.get(device) is not connection
                     or coordinated_speech_preempted()
-                or request_token != lease_token
+                    or request_token != lease_token
                     or generation != interrupt_generation.get(device, 0)):
-                raise RuntimeError("Coordinated session stopped, interrupted or robot disconnected")
-            async with asyncio.timeout(40):
-                frames = await encode_opus_owned(audio)
-                if (lease_stopping or not muted(device) or connections.get(device) is not connection
-                        or coordinated_speech_preempted()
-                        or request_token != lease_token
-                        or generation != interrupt_generation.get(device, 0)):
-                    raise RuntimeError(
-                        "Coordinated session stopped, interrupted or robot disconnected"
-                    )
-                if lease_passive:
-                    await transmit(connection, text, frames, passive=True)
-                else:
-                    await transmit(connection, text, frames)
-        return web.json_response({
-            "device_id": device, "transmitted": True,
-            "physical_playback_verified": False,
-        })
-
-    async def interrupt(request):
-        """Immediate authenticated head DMA flush without awaiting speaker_lock.
-
-        Only the specified registered device is canceled. The generation bump
-        fences previously queued, encoding and transmitting requests. A returned
-        result acknowledges the request to flush, not audible completion.
-        """
-        body = await request.json()
-        device = body.get("device_id") if isinstance(body, dict) else None
-        revoke = body.get("revoke_initiative", False) if isinstance(body, dict) else False
-        monitor_lost = body.get("monitor_unavailable", False) if isinstance(body, dict) else False
-        if type(revoke) is not bool or type(monitor_lost) is not bool or (revoke and monitor_lost):
-            raise ValueError("Exactly one valid operator or monitor interruption reason required")
-        if not isinstance(device, str) or device not in device_map().values():
-            raise ValueError("Known device_id required")
-        connection = connections.get(device)
-        if connection is None:
-            raise RuntimeError("Robot is offline")
-        interrupt_generation[device] = interrupt_generation.get(device, 0) + 1
-        connection.client_abort = True
-        # A normal VAD barge cancels just this response generation. An
-        # operator explicitly revokes future unsolicited initiative. These
-        # intents must never share a hidden quiet-mode side effect.
-        stopped_native = False
-        native = None
-        try:
-            native = _native_adapter()
-            if native is not None:
-                action = getattr(
-                    native,
-                    "suspend_proactive_for_operator" if revoke else
-                    "suspend_proactive_for_monitor_loss" if monitor_lost else
-                    "on_barge",
-                    None,
+                raise RuntimeError(
+                    "Coordinated session stopped, interrupted or robot disconnected"
                 )
-                if callable(action):
-                    stopped_native = await action(connection) is True
-        except Exception as exc:
-            # An unavailable native module, broken model connection or
-            # failed remote cancel is NEVER allowed to suppress the physical
-            # XIAO STOP fallback. Sending STOP twice is safer than sending
-            # none; its decoder flush is an idempotent safety action.
-            _log_optional_failure("operator_interrupt", exc)
-            stopped_native = False
-        if not stopped_native:
-            # A Mac Opus packet can still be in flight when the native model
-            # session is absent. Use its shared physical device lock before
-            # requesting DMA flush, not an unordered direct WebSocket STOP.
-            await _send_urgent_flush_stop(connection, native)
-        return web.json_response({
-            "interrupted": True,
-            "device_id": device,
-            "head_flush_requested": True,
-            "head_flush_acknowledged": False,
-            "audible_stop_verified": False,
-        })
+            if lease_passive:
+                await transmit(connection, text, frames, passive=True)
+            else:
+                await transmit(connection, text, frames)
+    return web.json_response({
+        "device_id": device, "transmitted": True,
+        "physical_playback_verified": False,
+    })
 
-    async def voice_readiness(request):
-        """Read the actual connected Xiaozhi session, not a stored configuration.
 
-        The server cannot verify analog acoustic AEC performance or audible
-        cancellation. Preserve these false flags until measured WAV trials.
-        """
-        device = request.query.get("device_id")
-        if device not in device_map().values():
-            raise ValueError("Known device_id required")
-        conn = connections.get(device)
-        connected = conn is not None
-        mode = getattr(conn, "client_listen_mode", None) if connected else None
-        if mode not in ("auto", "manual", "realtime"):
-            mode = None
-        return web.json_response({
-            "device_id": device,
-            "connected": connected,
-            "reported_listen_mode": mode,
-            "realtime_audio_path_available": connected and mode == "realtime",
-            "speaking": bool(getattr(conn, "client_is_speaking", False)) if connected else False,
-            "device_aec_measured": False,
-            "microphone_double_talk_measured": False,
-            "audible_flush_measured": False,
-            "natural_barge_in_certified": False,
-            "native_omni": (
-                native.status(device) if (native := _native_adapter()) is not None
-                else {"native_backend_connected": False,
-                      "head_audio_playback_acknowledged": False}
-            ),
-        })
+async def _handle_interrupt(request):
+    """Immediate authenticated head DMA flush without awaiting speaker_lock.
 
-    async def voice_events(request):
-        """Replay actual interruption metadata without raw voice or model text."""
-        raw = request.query.get("after", "0")
-        if not raw.isascii() or not raw.isdecimal() or len(raw) > 19:
-            raise ValueError("Invalid voice event cursor")
-        after = int(raw)
-        if after > 0x7fffffffffffffff:
-            raise ValueError("Voice event cursor out of range")
-        if request.query.get("bootstrap") == "1":
-            return web.json_response({
-                "cursor": voice_event_cursor, "events": [],
-                "reset": False, "lost": False,
-                "active_human_robots": active_idle_speech_robots(),
-                "voice_turn_generations": current_voice_turn_generations(),
-            })
-        if after > voice_event_cursor:
-            return web.json_response({
-                "cursor": voice_event_cursor, "events": [],
-                "reset": True, "lost": False,
-                "active_human_robots": active_idle_speech_robots(),
-                "voice_turn_generations": current_voice_turn_generations(),
-            })
-        earliest = voice_event_history[0]["seq"] if voice_event_history else voice_event_cursor + 1
+    Only the specified registered device is canceled. The generation bump
+    fences previously queued, encoding and transmitting requests. A returned
+    result acknowledges the request to flush, not queue drain or audible stop.
+    """
+    body = await request.json()
+    device = body.get("device_id") if isinstance(body, dict) else None
+    revoke = body.get("revoke_initiative", False) if isinstance(body, dict) else False
+    monitor_lost = body.get("monitor_unavailable", False) if isinstance(body, dict) else False
+    if type(revoke) is not bool or type(monitor_lost) is not bool or (revoke and monitor_lost):
+        raise ValueError("Exactly one valid operator or monitor interruption reason required")
+    if not isinstance(device, str) or device not in device_map().values():
+        raise ValueError("Known device_id required")
+    connection = connections.get(device)
+    if connection is None:
+        raise RuntimeError("Robot is offline")
+    interrupt_generation[device] = interrupt_generation.get(device, 0) + 1
+    connection.client_abort = True
+    # A normal VAD barge cancels just this response generation. An
+    # operator explicitly revokes future unsolicited initiative. These
+    # intents must never share a hidden quiet-mode side effect.
+    stopped_native = False
+    native = None
+    try:
+        native = _native_adapter()
+        if native is not None:
+            action = getattr(
+                native,
+                "suspend_proactive_for_operator" if revoke else
+                "suspend_proactive_for_monitor_loss" if monitor_lost else
+                "on_barge",
+                None,
+            )
+            if callable(action):
+                stopped_native = await action(connection) is True
+    except Exception as exc:
+        # An unavailable native module, broken model connection or
+        # failed remote cancel is NEVER allowed to suppress the physical
+        # XIAO STOP fallback. Sending STOP twice is safer than sending
+        # none; its decoder flush is an idempotent safety action.
+        _log_optional_failure("operator_interrupt", exc)
+        stopped_native = False
+    if not stopped_native:
+        # A Mac Opus packet can still be in flight when the native model
+        # session is absent. Use its shared physical device lock before
+        # requesting DMA flush, not an unordered direct WebSocket STOP.
+        await _send_urgent_flush_stop(connection, native)
+    return web.json_response({
+        "interrupted": True,
+        "device_id": device,
+        "head_flush_requested": True,
+        "head_flush_acknowledged": False,
+        "head_queue_drained": False,
+        "flush_generation": interrupt_generation[device],
+        "audible_stop_verified": False,
+    })
+
+
+async def _handle_voice_readiness(request):
+    """Read the actual connected Xiaozhi session, not a stored configuration.
+
+    The server cannot verify analog acoustic AEC performance or audible
+    cancellation. Preserve these false flags until measured WAV trials.
+    """
+    device = request.query.get("device_id")
+    if device not in device_map().values():
+        raise ValueError("Known device_id required")
+    conn = connections.get(device)
+    connected = conn is not None
+    mode = getattr(conn, "client_listen_mode", None) if connected else None
+    if mode not in ("auto", "manual", "realtime"):
+        mode = None
+    native_info = (
+        native.status(device) if (native := _native_adapter()) is not None
+        else {
+            "native_backend_connected": False,
+            "head_audio_playback_acknowledged": False,
+            "native_voice_identity_qualified": False,
+            "per_pet_voice_selector_wired": False,
+        }
+    )
+    return web.json_response({
+        "device_id": device,
+        "connected": connected,
+        "reported_listen_mode": mode,
+        "realtime_audio_path_available": connected and mode == "realtime",
+        "speaking": bool(getattr(conn, "client_is_speaking", False)) if connected else False,
+        "device_aec_measured": False,
+        "microphone_double_talk_measured": False,
+        "audible_flush_measured": False,
+        "natural_barge_in_certified": False,
+        "native_omni": native_info,
+    })
+
+
+async def _handle_voice_events(request):
+    """Replay actual interruption metadata without raw voice or model text."""
+    raw = request.query.get("after", "0")
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 19:
+        raise ValueError("Invalid voice event cursor")
+    after = int(raw)
+    if after > 0x7fffffffffffffff:
+        raise ValueError("Voice event cursor out of range")
+    if request.query.get("bootstrap") == "1":
         return web.json_response({
-            "cursor": voice_event_cursor,
-            "events": [item for item in voice_event_history if item["seq"] > after],
-            "reset": False, "lost": after < earliest - 1,
+            "cursor": voice_event_cursor, "events": [],
+            "reset": False, "lost": False,
             "active_human_robots": active_idle_speech_robots(),
             "voice_turn_generations": current_voice_turn_generations(),
         })
+    if after > voice_event_cursor:
+        return web.json_response({
+            "cursor": voice_event_cursor, "events": [],
+            "reset": True, "lost": False,
+            "active_human_robots": active_idle_speech_robots(),
+            "voice_turn_generations": current_voice_turn_generations(),
+        })
+    earliest = voice_event_history[0]["seq"] if voice_event_history else voice_event_cursor + 1
+    return web.json_response({
+        "cursor": voice_event_cursor,
+        "events": [item for item in voice_event_history if item["seq"] > after],
+        "reset": False, "lost": after < earliest - 1,
+        "active_human_robots": active_idle_speech_robots(),
+        "voice_turn_generations": current_voice_turn_generations(),
+    })
 
-    app.router.add_get("/events", voice_events)
-    app.router.add_post("/session", session)
-    app.router.add_post("/speak", speak)
-    app.router.add_post("/interrupt", interrupt)
-    app.router.add_get("/voice-readiness", voice_readiness)
+
+def create_app():
+    token = os.environ.get("DESK_ROBOT_SPEECH_TOKEN", "")
+    if len(token) < 24 or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+        raise ValueError("Set private DESK_ROBOT_SPEECH_TOKEN to a valid ASCII bearer token")
+    expected_digest = hashlib.sha256(token.encode("ascii")).digest()
+    device_map()
+    app = web.Application(
+        middlewares=[_build_auth_middleware(expected_digest)],
+        client_max_size=5_700_000,
+    )
+    app.router.add_get("/events", _handle_voice_events)
+    app.router.add_post("/session", _handle_session)
+    app.router.add_post("/speak", _handle_speak)
+    app.router.add_post("/interrupt", _handle_interrupt)
+    app.router.add_get("/voice-readiness", _handle_voice_readiness)
     return app
 
 

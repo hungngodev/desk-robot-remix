@@ -379,8 +379,16 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         permission for model-initiated physical speaker output.
         """
         pet = getattr(app.state.runtime, "pet", None)
-        states = getattr(pet, "states", None)
-        state = states.get(robot_id) if isinstance(states, Mapping) else None
+        state = None
+        snap_fn = getattr(pet, "state_snapshot", None)
+        if callable(snap_fn):
+            try:
+                state = snap_fn(robot_id)
+            except KeyError:
+                state = None
+        else:
+            states = getattr(pet, "states", None)
+            state = states.get(robot_id) if isinstance(states, Mapping) else None
         ready = (settings.mode != "hardware"
                  or getattr(pet, "voice_monitor_ready", False) is True)
         if state is None:
@@ -391,7 +399,11 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             # output; pause/quiet remain separate operator-owned settings.
             "voice_monitor_ready": ready,
             "pet_autonomy_enabled": state.enabled is True and ready,
-            "pet_quiet": state.quiet is True or quiet_hours_active(settings.pet_quiet_hours),
+            "pet_quiet": (
+                state.quiet is True
+                or getattr(state, "deep_focus", False) is True
+                or quiet_hours_active(settings.pet_quiet_hours)
+            ),
         }
 
     register_robot_status_routes(

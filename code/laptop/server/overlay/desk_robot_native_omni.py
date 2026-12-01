@@ -229,6 +229,8 @@ def status(device: str) -> dict:
         "native_tool_speech_errors": s.native_tool_speech_errors,
         "tool_audio_playback_acknowledged": False,
         "tool_results_ingested_by_native_duplex_kv": False,
+        "native_voice_identity_qualified": False,
+        "per_pet_voice_selector_wired": False,
         "transcript_memory_enabled": s._transcript_memory_enabled,
         "model_pcm_chunks_received": s.model_chunks,
         # Latest observed local spans, not acoustic or model-internal timings.
