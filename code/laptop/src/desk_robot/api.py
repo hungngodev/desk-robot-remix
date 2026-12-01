@@ -98,6 +98,17 @@ class QuietRequest(BaseModel):
     quiet: bool
 
 
+class DeepFocusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    active: bool
+
+
+class SoundEventRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["sound_clap", "whistle"]
+    description: str = Field(default="", max_length=160)
+
+
 class PeerShareRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     to_robot: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,40}$")
@@ -621,6 +632,40 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             )
             return result
         return await app.state.runtime.pet.set_quiet(robot_id, False)
+
+    @app.post("/v1/pet/{robot_id}/deep-focus", dependencies=[Depends(operator)])
+    async def pet_deep_focus(robot_id: str, request: DeepFocusRequest):
+        coordinator().robot(robot_id)
+        if request.active:
+            pet_res, audio_res = await asyncio.gather(
+                _bounded_cleanup(
+                    app.state.runtime.pet.interrupt(robot_id),
+                    seconds=_PET_SHUTDOWN_TIMEOUT_S,
+                    message="Pet interrupt timeout during deep-focus",
+                ),
+                stop_native_pet_speech(robot_id),
+                return_exceptions=True,
+            )
+            for outcome in (pet_res, audio_res):
+                if isinstance(outcome, BaseException):
+                    raise outcome
+        return await app.state.runtime.pet.set_deep_focus(robot_id, request.active)
+
+    @app.post("/v1/pet/{robot_id}/sound-event", dependencies=[Depends(authorize)])
+    async def pet_sound_event(robot_id: str, request: SoundEventRequest):
+        coordinator().robot(robot_id)
+        if "\x00" in request.description:
+            raise HTTPException(400, "Invalid sound event description")
+        desc = " ".join(request.description.split()) or f"{request.kind} detected"
+        admitted = await app.state.runtime.pet.observe_sound_event(
+            robot_id, request.kind, description=desc,
+        )
+        return {
+            "robot_id": robot_id,
+            "kind": request.kind,
+            "admitted": bool(admitted),
+            "safety_latch_cleared": False,
+        }
 
     register_memory_routes(app, settings, operator=operator)
 

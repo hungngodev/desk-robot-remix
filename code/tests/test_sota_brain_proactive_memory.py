@@ -1,0 +1,431 @@
+"""Regressions for SOTA proactive brain, tool orchestration, and memory recall."""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from desk_robot.api import create_app
+from desk_robot.config import load_settings
+from desk_robot.conversation import Conversation, OllamaChat
+from desk_robot.memory import CoreFact, MemoryStore, match_curated_fact
+from desk_robot.multimodal import CameraFrameHub
+from desk_robot.object_search import SearchViewpoint
+from desk_robot.object_targets import ObjectEvidence
+from desk_robot.pet import PetController
+from desk_robot.route_planner import SafetyEnvelope
+from desk_robot.simulator import (
+    SimulatedChat,
+    SimulatedHead,
+    SimulatedScene,
+    SimulatedSpeaker,
+)
+from desk_robot.spatial_grid import RangeCellBatch
+from desk_robot.spatial_runtime import SpatialRuntime
+from desk_robot.vision import SceneChange
+from fastapi.testclient import TestClient
+
+
+def _sample_native_module(monkeypatch):
+    import asyncio
+    import importlib.util
+
+    fake_bridge = SimpleNamespace(
+        connections={},
+        robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
+        lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
+        speaker_lock=asyncio.Lock(),
+        human_speech_active=lambda: False,
+    )
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", fake_bridge)
+    monkeypatch.syspath_prepend(str(root / "laptop/server/overlay"))
+    spec = importlib.util.spec_from_file_location(
+        "desk_robot_native_omni",
+        root / "laptop/server/overlay/desk_robot_native_omni.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "desk_robot_native_omni", mod)
+    spec.loader.exec_module(mod)
+    return mod, fake_bridge
+
+
+async def test_ollama_proactive_decision_scopes_tools_and_blocks_second_inspect():
+    captured: list[dict] = []
+    mode = "inspect_mem"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        if mode == "inspect_mem":
+            reply = {"action": "inspect", "text": "", "tool": "memory_recall", "mood": "none"}
+        elif mode == "double_inspect":
+            reply = {"action": "inspect", "text": "", "tool": "status"}
+        else:
+            reply = {"action": "silence", "text": "", "tool": "none"}
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    cfg = SimpleNamespace(ollama_url="http://ollama.local:11434", ollama_model="local")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        chat = OllamaChat(cfg, client)
+        mode = "silence"
+        await chat.proactive_decision([{"role": "user", "content": "Default tools"}])
+        assert captured[0]["format"]["properties"]["tool"]["enum"] == [
+            "none", "status", "aux_status",
+        ]
+
+        mode = "inspect_mem"
+        dec = await chat.proactive_decision(
+            [{"role": "user", "content": "Extended tools"}],
+            tools=("status", "aux_status", "memory_recall", "pickup_status", "spatial_recall"),
+        )
+        assert dec["tool"] == "memory_recall"
+        assert "memory_recall" in captured[1]["format"]["properties"]["tool"]["enum"]
+
+        mode = "double_inspect"
+        with pytest.raises(RuntimeError, match="Invalid proactive model decision"):
+            await chat.proactive_decision([{"role": "user", "content": "Post-inspect"}], tools=())
+        assert captured[2]["format"]["properties"]["action"]["enum"] == ["silence", "speak"]
+        assert captured[2]["format"]["properties"]["tool"]["enum"] == ["none"]
+
+
+async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, tmp_path):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.voice_vision_tools_enabled = True
+    ids = [r.id for r in settings.robots]
+    r0 = ids[0]
+    memory = MemoryStore(tmp_path / "private", ids)
+    memory.set_core_fact(r0, "favorite_color", "cobalt blue")
+    memory.remember(
+        r0, "ev_mug_1", "Saw a ceramic mug near the keyboard",
+        kind="object", source_robot=r0, witnessed=True, confidence=0.8,
+    )
+    spatial = SpatialRuntime(settings, memory)
+    spatial.states[r0].origin_id = "orig-1"
+    spatial.states[r0].observations.append(ObjectEvidence(
+        robot_id=r0, label="key", source="camera_seen", seen_at_wall_s=100.0,
+        origin_id="orig-1", floor_mm=(120, 45), projection_qualified=True, confidence=0.92,
+    ))
+    hub = CameraFrameHub(ids)
+    heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+    calls: list[tuple[str, tuple[str, ...] | None]] = []
+    step_tools = ["memory_recall", "pickup_status", "spatial_recall"]
+    current_tool = step_tools[0]
+
+    class SmartChat:
+        async def proactive_decision(self, history, *, tools=None):
+            calls.append((history[0]["content"], tools))
+            if tools == ():
+                return {"action": "speak", "text": "Noted from read-only recall.", "tool": "none"}
+            return {"action": "inspect", "text": "", "tool": current_tool}
+
+        async def reply(self, history):
+            return "fallback"
+
+    conv = Conversation(settings, SmartChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, heads, conv, memory, SimulatedScene())
+    pet.multimodal = SimpleNamespace(hub=hub)
+    pet.spatial = spatial
+    pet.coordinator_jobs = {
+        "job-1": SimpleNamespace(
+            id="job-pickup-1", robot_id=r0, kind="pickup",
+            state="failed", events=("started", "object_lost:slip"),
+        ),
+    }
+    pet.set_voice_monitor_ready(True)
+    pet.states[r0].enabled = True
+    ctx = SimpleNamespace(recent="", core="", interaction="")
+    try:
+        for tool in step_tools:
+            current_tool = tool
+            out = await pet._generate_proactive_line(
+                r0, SceneChange("touch_tap", "What happened with key mug color?", 1.0), ctx,
+                offered_at=time.monotonic(), model_context_permitted=lambda: True,
+            )
+            assert out == "Noted from read-only recall."
+        # First call receives all 5 tools; second call enforces empty tool list.
+        assert calls[0][1] == (
+            "status", "aux_status", "memory_recall", "pickup_status", "spatial_recall",
+        )
+        assert calls[1][1] == ()
+        # pickup_status populates hub tool_history; memory_recall and spatial_recall never do.
+        tool_kinds = [item["kind"] for item in hub.recent_tool_context(r0, time.monotonic())]
+        assert "pickup_status" in tool_kinds
+        assert "memory_recall" not in tool_kinds
+        assert "spatial_recall" not in tool_kinds
+
+        # Consent revocation mid-read aborts memory_recall cleanly.
+        orig_core = memory.core_facts
+
+        def revoke_during_core(*args, **kwargs):
+            settings.voice_memory_tools_enabled = False
+            return orig_core(*args, **kwargs)
+
+        memory.core_facts = revoke_during_core
+        current_tool = "memory_recall"
+        aborted = await pet._generate_proactive_line(
+            r0, SceneChange("touch_tap", "Tell me about favorite color", 1.0), ctx,
+            offered_at=time.monotonic(), model_context_permitted=lambda: True,
+        )
+        assert aborted is None
+        assert pet.states[r0].last_initiative_suppression == "read_only_tool_unavailable"
+    finally:
+        await pet.close()
+
+
+async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp_path):
+    r0 = settings.robots[0].id
+    memory = MemoryStore(tmp_path / "private", [r.id for r in settings.robots])
+    conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+
+    class LoopChat:
+        async def proactive_decision(self, _history):
+            return {"action": "inspect", "text": "", "tool": "status"}
+
+    conv.chat = LoopChat()
+    pet = PetController(settings, {r0: SimulatedHead(r0)}, conv, memory, SimulatedScene())
+    pet.states[r0].enabled = True
+    fallback_ran = []
+
+    async def fallback():
+        fallback_ran.append("person_detected")
+
+    try:
+        out = await pet._generate_proactive_line(
+            r0, SceneChange("person", "Someone walked up", 0.95),
+            SimpleNamespace(recent="", core="", interaction=""),
+            offered_at=time.monotonic(), model_context_permitted=lambda: True,
+            person_cue_fallback=fallback,
+        )
+        assert out is None
+        assert fallback_ran == ["person_detected"]
+        assert pet.states[r0].last_initiative_suppression == "proactive_tool_loop_rejected"
+    finally:
+        await pet.close()
+
+
+def test_mmr_diversity_search_and_curated_fact_matching(tmp_path):
+    store = MemoryStore(tmp_path / "private", ["robot-01"])
+    for idx in range(4):
+        store.remember(
+            "robot-01", f"ev_dup_{idx}",
+            f"Red key sits on desk mat corner number {idx}",
+            kind="key", source_robot="robot-01", witnessed=True, confidence=0.9,
+        )
+    store.remember(
+        "robot-01", "ev_distinct",
+        "Owner moved the red key into the blue ceramic bowl",
+        kind="key", source_robot="robot-01", witnessed=True, confidence=0.85,
+    )
+    results = store.search("robot-01", "red key", limit=2)
+    assert len(results) == 2
+    assert results[1].event_id == "ev_distinct"
+
+    facts = [
+        CoreFact("robot-01", "favorite_color", "navy blue", 1.0),
+        CoreFact("robot-01", "favorite_game", "chess", 1.0),
+    ]
+    assert match_curated_fact(facts, "What color do I like?") == facts[0]
+    assert match_curated_fact(facts, "Do you remember chess?") == facts[1]
+    assert match_curated_fact(facts, "Do you remember my favorite snack?") is None
+
+
+async def test_native_omni_memory_tools_work_without_live_camera_consent(monkeypatch):
+    mod, bridge = _sample_native_module(monkeypatch)
+    sent = []
+
+    class Socket:
+        async def send(self, packet):
+            sent.append(packet)
+
+    conn = SimpleNamespace(
+        device_id="mac-01", client_listen_mode="realtime",
+        conn_from_mqtt_gateway=False, websocket=Socket(), session_id="sess-nv",
+    )
+    bridge.connections["mac-01"] = conn
+    session = mod.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    session._memory_tools_enabled = True
+    session._live_transcript_enabled = False
+
+    assert session._queue_readonly_tool({
+        "item_id": "item-look", "transcript": "Look at my desk",
+    }) is False
+    assert session._readonly_queue.empty()
+
+    assert session._queue_readonly_tool({
+        "item_id": "item-mem", "transcript": "Do you remember my favorite color?",
+    }) is True
+    queued_route, _, _, _ = session._readonly_queue.get_nowait()
+    assert queued_route == "voice-context"
+
+    called_routes: list[str] = []
+
+    async def fake_call(_conn, route, _payload):
+        called_routes.append(route)
+        return {
+            "robot_id": "robot-01",
+            "source": "existing_mac_ollama_readonly_route_selection",
+            "untrusted_model_selection": True,
+            "model_can_arm_motors": False,
+            "tools": [{"route": "look", "payload": {"question": "Look"}}],
+        }
+
+    monkeypatch.setitem(
+        sys.modules, "plugins_func.functions.desk_robot_tools", SimpleNamespace(call=fake_call),
+    )
+    facts = await session._run_readonly_batch([
+        ("plan-readonly", {"transcript": "What did we check?"}, session._generation, 0),
+    ])
+    assert facts == []
+    assert called_routes == ["plan-readonly"]
+    assert session._readonly_queue.empty()
+
+
+def test_spatial_runtime_rejects_backward_search_clock(settings, tmp_path):
+    memory = MemoryStore(tmp_path / "private", [r.id for r in settings.robots])
+    spatial = SpatialRuntime(settings, memory, max_search_attempts=3, search_cooldown_us=30_000_000)
+    r0 = settings.robots[0].id
+    base_us = spatial.now_us()
+    spatial.bind_qualified_grid(
+        r0,
+        body_boot=7,
+        origin_id="11",
+        anchor_id="tag-1",
+        calibration_id="cal-1",
+        camera_boot=21,
+        width=8,
+        height=8,
+        envelope=SafetyEnvelope(
+            footprint_radius_mm=3,
+            localization_error_mm=2,
+            stopping_margin_mm=2,
+            swept_turn_radius_mm=15,
+            geometry_qualified=True,
+        ),
+        ttl_us=5_000_000,
+        anchored=True,
+    )
+    st = spatial.state(r0)
+    cells = tuple((x, y) for y in range(8) for x in range(8))
+    spatial.record_range_batch(
+        r0,
+        RangeCellBatch(
+            robot_id=r0, body_boot=7, origin_id=st.origin_id, epoch=st.epoch,
+            calibration_id="cal-1", kind="floor_supported", lane=0, sequence=1,
+            sample_us=100_000, received_us=base_us, geometry_qualified=True, cells=cells,
+        ),
+        now_us=base_us,
+    )
+    spatial.record_range_batch(
+        r0,
+        RangeCellBatch(
+            robot_id=r0, body_boot=7, origin_id=st.origin_id, epoch=st.epoch,
+            calibration_id="cal-1", kind="obstacle_clear", lane=4, sequence=1,
+            sample_us=100_000, received_us=base_us, geometry_qualified=True, cells=cells,
+        ),
+        now_us=base_us,
+    )
+    spatial.register_viewpoint(
+        r0,
+        SearchViewpoint(
+            robot_id=r0, origin_id=st.origin_id, epoch=st.epoch,
+            anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+            viewpoint_id="vp-1", cell=(4, 2), heading=0, priority=1,
+            previously_reachable=True, inspected_in_request=False,
+        ),
+    )
+    spatial.record_object_sighting(
+        r0,
+        ObjectEvidence(
+            robot_id=r0, label="keys", source="camera_seen",
+            seen_at_wall_s=time.time() - 5.0, receipt_us=base_us - 4_000_000,
+            captured_us=base_us - 4_000_000, origin_id=st.origin_id, epoch=st.epoch,
+            anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+            camera_boot=st.camera_boot, host_boot_id=spatial.host_boot_id,
+            camera_grant=settings.camera_consent_generation, frame_seq=1,
+            floor_mm=(160, 80), projection_qualified=True, confidence=0.92,
+        ),
+    )
+
+    first_us = spatial.now_us()
+    route, _, search = spatial.plan_navigation(
+        r0, start=(2, 2), heading=0, label="keys", now_us=first_us,
+    )
+    assert route.status == "planned"
+    assert search is not None and search.status == "viewpoint_proposal"
+    second_us = spatial.now_us()
+    route2, _, _ = spatial.plan_navigation(
+        r0, start=(2, 2), heading=0, label="keys", now_us=second_us,
+    )
+    assert route2.status == "planned"
+    # Backward timestamp < last_us must fail closed as invalid_navigation_clock.
+    route3, _, search3 = spatial.plan_navigation(
+        r0, start=(2, 2), heading=0, label="keys", now_us=second_us - 1,
+    )
+    assert route3.status == "rejected"
+    assert route3.reason == "invalid_navigation_clock"
+    assert search3 is None
+
+
+def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
+    cfg = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    cfg.memory_dir = tmp_path / "private"
+    r0 = cfg.robots[0].id
+    op = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    tool = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+
+    with TestClient(create_app(cfg)) as client:
+        pet = client.app.state.runtime.pet
+        pet.states[r0].enabled = True
+        pet.states[r0].last_safety_fault = "cliff_detected"
+
+        # Tool token cannot toggle operator-only deep-focus.
+        assert client.post(
+            f"/v1/pet/{r0}/deep-focus", headers=tool, json={"active": True},
+        ).status_code == 403
+
+        focus = client.post(
+            f"/v1/pet/{r0}/deep-focus", headers=op, json={"active": True},
+        )
+        assert focus.status_code == 200
+        assert focus.json()["deep_focus"] is True
+        assert focus.json()["deep_focus_detector_qualified"] is False
+
+        client.post(f"/v1/pet/{r0}/deep-focus", headers=op, json={"active": False})
+
+        bad_desc = client.post(
+            f"/v1/pet/{r0}/sound-event", headers=tool,
+            json={"kind": "sound_clap", "description": "bad\x00clap"},
+        )
+        assert bad_desc.status_code == 400
+
+        s1 = client.post(
+            f"/v1/pet/{r0}/sound-event", headers=tool,
+            json={"kind": "sound_clap", "description": "Sharp clap nearby"},
+        )
+        assert s1.status_code == 200
+        assert s1.json()["safety_latch_cleared"] is False
+        assert pet.states[r0].last_safety_fault == "cliff_detected"
+
+        # Third repeated sound habituates rather than spamming speech.
+        client.post(
+            f"/v1/pet/{r0}/sound-event", headers=tool,
+            json={"kind": "sound_clap", "description": "Clap 2"},
+        )
+        s3 = client.post(
+            f"/v1/pet/{r0}/sound-event", headers=tool,
+            json={"kind": "sound_clap", "description": "Clap 3"},
+        )
+        assert s3.status_code == 200
+        assert s3.json()["admitted"] is False
+        assert pet.states[r0].last_initiative_suppression == "repetitive_sound_event"
+        assert pet.states[r0].last_safety_fault == "cliff_detected"

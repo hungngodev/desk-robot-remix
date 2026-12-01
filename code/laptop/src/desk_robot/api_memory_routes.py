@@ -27,6 +27,7 @@ from .memory import (
     CoreMemoryMutationSuperseded,
     EpisodeMemoryMutationSuperseded,
     Memory,
+    match_curated_fact,
 )
 
 _logger = logging.getLogger(__name__)
@@ -65,18 +66,7 @@ def _matching_curated_fact(core: list, query: str | None):
     The JSON endpoint still returns all authorized facts. The short spoken
     receipt must not promote an unrelated preference into a topical answer.
     """
-    if not core:
-        return None
-    if query is None:
-        return core[0]
-    words = " " + " ".join(
-        "".join(char if char.isalnum() else " " for char in query.casefold()).split()
-    ) + " "
-    return next(
-        (fact for fact in core
-         if " " + fact.slot.replace("_", " ") + " " in words),
-        None,
-    )
+    return match_curated_fact(core, query)
 
 
 def _create_memory_mutation_runner(settings: Settings):

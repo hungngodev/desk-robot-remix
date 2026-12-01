@@ -384,6 +384,20 @@ class SpatialRuntime:
             memory_allowed=memory_allowed,
         )
 
+    @staticmethod
+    def _check_search_attempt_budget(
+        state: RobotSpatialState, target_key: str, current_us: int, cooldown_us: int,
+        max_attempts: int,
+    ) -> tuple[int, str | None]:
+        prior_count, last_us = state.search_attempts.get(target_key, (0, 0))
+        if prior_count > 0 and current_us < last_us:
+            return prior_count, "invalid_navigation_clock"
+        if prior_count > 0 and current_us - last_us >= cooldown_us:
+            prior_count = 0
+        if prior_count >= max_attempts:
+            return prior_count, "search_cooldown_active"
+        return prior_count, None
+
     def plan_navigation(
         self,
         robot_id: str,
@@ -472,18 +486,15 @@ class SpatialRuntime:
                             target_res,
                             None,
                         )
-                    prior_count, last_us = state.search_attempts.get(target_key, (0, 0))
-                    if prior_count > 0 and current_us - last_us >= self.search_cooldown_us:
-                        prior_count = 0
-                    if (
-                        prior_count >= self.max_search_attempts
-                        and 0 <= current_us - last_us < self.search_cooldown_us
-                    ):
-                        return (
-                            RouteResult("rejected", "search_cooldown_active"),
-                            target_res,
-                            None,
-                        )
+                    prior_count, reject_reason = self._check_search_attempt_budget(
+                        state,
+                        target_key,
+                        current_us,
+                        self.search_cooldown_us,
+                        self.max_search_attempts,
+                    )
+                    if reject_reason is not None:
+                        return RouteResult("rejected", reject_reason), target_res, None
                     route_req = RouteRequest(
                         robot_id=robot_id,
                         origin_id=state.origin_id,
