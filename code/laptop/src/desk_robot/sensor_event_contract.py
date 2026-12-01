@@ -10,11 +10,14 @@ from __future__ import annotations
 import math
 from typing import Literal, TypedDict, TypeGuard
 
+SOUND_EVENT_KINDS = frozenset({"sound_clap", "whistle"})
+
 PHYSICAL_INITIATIVE_KINDS = frozenset({
     "touch", "touch_tap", "touch_double", "touch_hold", "petting_zone",
     "squeeze", "hand_wave", "nose_twist", "nearby_object", "battery_low",
     "magnet", "pir", "bumper", "handling_tilt", "handling_shake",
     "side_object", "paw_contact", "ambient_shift", "nfc_tag",
+    "sound_clap", "whistle",
 })
 
 DIRECT_INTERACTION_KINDS = frozenset({
@@ -27,6 +30,8 @@ DIRECT_INTERACTION_KINDS = frozenset({
 TRIGGERS = PHYSICAL_INITIATIVE_KINDS | {"human_voice", "safety_fault", "stable_putdown"}
 
 assert DIRECT_INTERACTION_KINDS <= PHYSICAL_INITIATIVE_KINDS
+assert SOUND_EVENT_KINDS <= PHYSICAL_INITIATIVE_KINDS
+assert SOUND_EVENT_KINDS.isdisjoint(DIRECT_INTERACTION_KINDS)
 assert PHYSICAL_INITIATIVE_KINDS <= TRIGGERS
 
 TOUCH_EVENT_KINDS = frozenset({"touch", "touch_tap", "touch_double", "touch_hold"})

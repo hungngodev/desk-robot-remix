@@ -1783,3 +1783,133 @@ async def test_hardware_object_search_rejects_before_any_viewpoint_drive(setting
         assert not any(cmd.startswith("drive ") for cmd in head.commands)
     finally:
         await rt.close()
+
+
+async def test_spatial_runtime_enforces_per_target_search_attempt_budget_and_cooldown(
+    settings, tmp_path, monkeypatch,
+):
+    """PR #17 #4725160533: owner-level search budget caps repeated proposals while hint stays fresh."""
+    from desk_robot.runtime import Runtime
+
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    rt = Runtime(settings)
+    head = SpatialHead("robot-01")
+    try:
+        base_us = rt.spatial.now_us()
+        clock = [base_us]
+        monkeypatch.setattr(rt.spatial, "now_us", lambda: clock[0])
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        st = rt.spatial.state("robot-01")
+        rt.spatial.register_viewpoint(
+            "robot-01",
+            SearchViewpoint(
+                robot_id="robot-01",
+                origin_id=st.origin_id,
+                epoch=st.epoch,
+                anchor_id=st.anchor_id,
+                calibration_id=st.calibration_id,
+                viewpoint_id="vp-keys-1",
+                cell=(4, 2),
+                heading=0,
+                priority=1,
+                previously_reachable=True,
+                inspected_in_request=False,
+            ),
+        )
+        # Seed fresh historical hints (older than live sighting, younger than 30s hint cap).
+        for seq, target_label in ((1, "keys"), (2, "candy")):
+            assert rt.spatial.record_object_sighting(
+                "robot-01",
+                ObjectEvidence(
+                    robot_id="robot-01",
+                    label=target_label,
+                    source="camera_seen",
+                    seen_at_wall_s=time.time() - 5.0,
+                    receipt_us=base_us - 4_000_000,
+                    captured_us=base_us - 4_000_000,
+                    origin_id=st.origin_id,
+                    epoch=st.epoch,
+                    anchor_id=st.anchor_id,
+                    calibration_id=st.calibration_id,
+                    camera_boot=st.camera_boot,
+                    host_boot_id=rt.spatial.host_boot_id,
+                    camera_grant=settings.camera_consent_generation,
+                    frame_seq=seq,
+                    floor_mm=(160, 80),
+                    projection_qualified=True,
+                    confidence=0.92,
+                ),
+            )
+
+        assert rt.spatial.max_search_attempts == 3
+        assert rt.spatial.search_cooldown_us == 30_000_000
+        # Use a 2s cooldown window in this test so the 30s object hint stays fresh across expiry.
+        rt.spatial.search_cooldown_us = 2_000_000
+
+        # Up to default 3 attempts are proposed; 4th within cooldown is rejected.
+        for idx in range(3):
+            clock[0] = base_us + idx * 100_000
+            route, target, search = rt.spatial.plan_navigation(
+                "robot-01", start=(2, 2), heading=0, label="keys",
+                now_us=clock[0],
+            )
+            assert route.status == "planned"
+            assert search is not None and search.status == "viewpoint_proposal"
+            assert target is not None
+
+        clock[0] = base_us + 500_000
+        blocked, _, blocked_search = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="keys",
+            now_us=clock[0],
+        )
+        assert blocked.status == "rejected"
+        assert blocked.reason == "search_cooldown_active"
+        assert blocked_search is None
+
+        # A distinct target label retains its own independent attempt budget.
+        clock[0] = base_us + 600_000
+        other_route, _, other_search = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="candy",
+            now_us=clock[0],
+        )
+        assert other_route.status == "planned"
+        assert other_search is not None and other_search.status == "viewpoint_proposal"
+
+        # After cooldown elapses (with fresh grid range batch), search resumes.
+        delta_us = 2_500_000
+        clock[0] = base_us + delta_us
+        after_cooldown_us = clock[0]
+        cells = tuple((x, y) for y in range(8) for x in range(8))
+        rt.spatial.record_range_batch(
+            "robot-01",
+            RangeCellBatch(
+                robot_id="robot-01", body_boot=head.body_boot, origin_id=st.origin_id,
+                epoch=st.epoch, calibration_id=st.calibration_id, kind="floor_supported",
+                lane=0, sequence=2, sample_us=100_000 + delta_us,
+                received_us=after_cooldown_us, geometry_qualified=True, cells=cells,
+            ),
+            now_us=after_cooldown_us,
+        )
+        rt.spatial.record_range_batch(
+            "robot-01",
+            RangeCellBatch(
+                robot_id="robot-01", body_boot=head.body_boot, origin_id=st.origin_id,
+                epoch=st.epoch, calibration_id=st.calibration_id, kind="obstacle_clear",
+                lane=4, sequence=2, sample_us=100_000 + delta_us,
+                received_us=after_cooldown_us, geometry_qualified=True, cells=cells,
+            ),
+            now_us=after_cooldown_us,
+        )
+        resumed, _, resumed_search = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="keys",
+            now_us=after_cooldown_us,
+        )
+        assert resumed.status == "planned"
+        assert resumed_search is not None and resumed_search.status == "viewpoint_proposal"
+
+        # Rebinding or invalidating resets attempt counters immediately.
+        rt.spatial.invalidate_robot("robot-01", reason="pickup")
+        assert rt.spatial.state("robot-01").search_attempts == {}
+    finally:
+        await rt.close()

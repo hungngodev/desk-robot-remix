@@ -67,8 +67,14 @@ class MockBridge:
             assert payload["device_id"] == self.robot.device_id
             self.interrupts.append(payload)
             return httpx.Response(200, json={
-                "device_id": self.robot.device_id, "interrupted": True,
+                "device_id": self.robot.device_id,
+                "interrupted": True,
                 "head_flush_requested": True,
+                "head_flush_acknowledged": True,
+                "head_queue_drained": True,
+                "queued_pcm_samples": 0,
+                "flush_generation": 0,
+                "audible_stop_verified": False,
             })
         assert request.url.path == "/api/command"
         assert request.headers["Authorization"] == (
@@ -115,6 +121,7 @@ async def test_real_hardware_runtime_usb_voice_and_stop_lifecycle(settings, toke
 
     async with app.router.lifespan_context(app):
         runtime = app.state.runtime
+        assert runtime.conversation.speaker.supports_head_drain_receipt is True
         assert runtime.pet.multimodal is runtime.multimodal
         assert runtime.coordinator.multimodal is runtime.multimodal
         voice_task, room_task = runtime._voice_task, runtime._room_task

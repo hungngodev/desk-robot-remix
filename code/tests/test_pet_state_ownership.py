@@ -354,3 +354,65 @@ def _cap_aux_packet(robot_id: str, boot_id: int) -> dict:
     pkt["force"]["boot_id"] = boot_id
     pkt["proximity"]["boot_id"] = boot_id
     return pkt
+
+
+async def test_pet_state_snapshots_are_immutable_and_feed_api_policy(
+    tmp_path, monkeypatch,
+):
+    """DRX-927: callers receive frozen PetStateSnapshot views that cannot mutate state."""
+    from dataclasses import FrozenInstanceError
+
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.pet import PetStateSnapshot
+    from desk_robot.runtime import Runtime
+    from fastapi.testclient import TestClient
+
+    pet = _controller(tmp_path / "snap")
+    try:
+        snap = pet.state_snapshot("robot-01")
+        all_snaps = pet.state_snapshots()
+        assert isinstance(snap, PetStateSnapshot)
+        assert snap.robot_id == "robot-01"
+        assert snap.enabled is False
+        assert snap.quiet is False
+        assert snap.deep_focus is False
+        assert all_snaps["robot-01"] == snap
+        with pytest.raises(FrozenInstanceError):
+            snap.enabled = True
+        with pytest.raises(TypeError):
+            all_snaps["robot-01"] = snap
+
+        await pet.set_deep_focus("robot-01", True)
+        # Prior snapshot stays isolated from later controller transitions.
+        assert snap.deep_focus is False
+        assert pet.state_snapshot("robot-01").deep_focus is True
+    finally:
+        await pet.close()
+
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "o" * 32)
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "v" * 32)
+    settings = load_settings(
+        Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
+    )
+    settings.memory_dir = tmp_path / "api_mem"
+    settings.trials_file = tmp_path / "api_trials.jsonl"
+    settings.voice_memory_tools_enabled = True
+    runtime = Runtime(settings)
+    runtime.multimodal = MultimodalOrchestrator(
+        settings, runtime.pet.heads, SimulatedScene(), runtime.pet._vision_lock,
+    )
+    app = create_app(settings, runtime=runtime)
+    with TestClient(app) as client:
+        headers = {"Authorization": "Bearer " + "v" * 32}
+        runtime.pet.voice_monitor_ready = True
+        runtime.pet.states["robot-01"].enabled = True
+        before = client.get("/v1/pet/robot-01/interaction-context", headers=headers)
+        assert before.status_code == 200
+        assert before.json()["pet_autonomy_enabled"] is True
+        assert before.json()["pet_quiet"] is False
+
+        await runtime.pet.set_deep_focus("robot-01", True)
+        during = client.get("/v1/pet/robot-01/interaction-context", headers=headers)
+        assert during.status_code == 200
+        assert during.json()["pet_quiet"] is True

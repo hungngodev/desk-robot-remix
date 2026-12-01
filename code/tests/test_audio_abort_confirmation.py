@@ -567,3 +567,135 @@ async def test_kokoro_adapter_generation_bound_head_drain_over_http_transport(
             "fresh turn after drain",
             permission_check=lambda: True,
         ) is True
+
+
+async def test_production_runtime_hardware_enforces_head_drain_receipt_before_successor_grant(
+    settings, tmp_path, monkeypatch,
+):
+    """DRX-010: hardware Runtime() sets require_head_drain_receipt=True by default."""
+    monkeypatch.setenv(settings.speech_bridge_token_env, "z" * 32)
+    settings.mode = "hardware"
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    for robot in settings.robots:
+        robot.device_id = "head-" + robot.id
+
+    queued_pcm = {"head-robot-01": 0, "head-robot-02": 0}
+    interrupt_mode = "disabled_drain"
+    fail_speak = True
+    interrupt_calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/v1/audio/speech"):
+            return httpx.Response(200, content=b"RIFF" + b"\x00" * 64)
+        body = json.loads(request.read())
+        if url.endswith("/session"):
+            enabled = body["enabled"]
+            return httpx.Response(200, json={
+                "device_ids": sorted(body["device_ids"]),
+                "enabled": enabled,
+                "expires_in_seconds": 30 if enabled else 0,
+                "lease_id": body["lease_id"],
+                **({"passive": True} if body.get("passive") else {}),
+            })
+        if url.endswith("/speak"):
+            queued_pcm[body["device_id"]] = 2400
+            if fail_speak:
+                raise httpx.ReadError("stream interrupted during active speech", request=request)
+            return httpx.Response(200, json={
+                "device_id": body["device_id"],
+                "transmitted": True,
+                "physical_playback_verified": False,
+            })
+        if url.endswith("/interrupt"):
+            dev = body["device_id"]
+            interrupt_calls.append(dev)
+            if interrupt_mode == "timeout":
+                raise httpx.TimeoutException("head drain receipt stalled")
+            if interrupt_mode == "disabled_drain":
+                return httpx.Response(200, json={
+                    "device_id": dev,
+                    "interrupted": True,
+                    "head_flush_requested": True,
+                    "head_flush_acknowledged": False,
+                    "head_queue_drained": False,
+                    "queued_pcm_samples": queued_pcm[dev],
+                    "flush_generation": 1 if dev == "head-robot-01" else 0,
+                    "audible_stop_verified": False,
+                })
+            if interrupt_mode == "stale_generation":
+                return httpx.Response(200, json={
+                    "device_id": dev,
+                    "interrupted": True,
+                    "head_flush_requested": True,
+                    "head_flush_acknowledged": True,
+                    "head_queue_drained": True,
+                    "queued_pcm_samples": 0,
+                    "flush_generation": 0,
+                    "audible_stop_verified": False,
+                })
+            if interrupt_mode == "wrong_device":
+                return httpx.Response(200, json={
+                    "device_id": "wrong-head-99",
+                    "interrupted": True,
+                    "head_flush_requested": True,
+                    "head_flush_acknowledged": True,
+                    "head_queue_drained": True,
+                    "queued_pcm_samples": 0,
+                    "flush_generation": 1 if dev == "head-robot-01" else 0,
+                    "audible_stop_verified": False,
+                })
+            queued_pcm[dev] = 0
+            return httpx.Response(200, json={
+                "device_id": dev,
+                "interrupted": True,
+                "head_flush_requested": True,
+                "head_flush_acknowledged": True,
+                "head_queue_drained": True,
+                "queued_pcm_samples": 0,
+                "flush_generation": 1 if dev == "head-robot-01" else 0,
+                "audible_stop_verified": False,
+            })
+        raise AssertionError(f"Unexpected URL {url}")
+
+    runtime = Runtime(settings)
+    assert runtime.conversation.speaker.supports_head_drain_receipt is True
+    await runtime.client.aclose()
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    runtime.client = mock_client
+    runtime.conversation.speaker.client = mock_client
+    try:
+        with pytest.raises(httpx.ReadError):
+            await runtime.conversation.say_proactive(
+                settings.robot("robot-01"),
+                "hello from production runtime",
+                permission_check=lambda: True,
+            )
+        assert queued_pcm["head-robot-01"] == 2400
+        assert runtime.conversation.speaker_stop_unconfirmed is True
+
+        for bad_mode in ("disabled_drain", "timeout", "stale_generation", "wrong_device"):
+            interrupt_mode = bad_mode
+            with pytest.raises(RuntimeError, match="recovery STOP unconfirmed"):
+                await runtime.conversation.stop()
+            assert runtime.conversation.speaker_stop_unconfirmed is True
+            assert queued_pcm["head-robot-01"] == 2400
+            with pytest.raises(RuntimeError, match="STOP unconfirmed"):
+                await runtime.conversation.run(["robot-01", "robot-02"], "blocked", 2)
+
+        interrupt_mode = "ok"
+        await runtime.conversation.stop()
+        assert runtime.conversation.speaker_stop_unconfirmed is False
+        assert queued_pcm == {"head-robot-01": 0, "head-robot-02": 0}
+        assert interrupt_calls[-2:] == ["head-robot-01", "head-robot-02"]
+        fail_speak = False
+        assert await runtime.conversation.say_proactive(
+            settings.robot("robot-01"),
+            "fresh turn after production drain",
+            permission_check=lambda: True,
+        ) is True
+        assert runtime.pet.status("robot-01")["physical_audio_interruption_verified"] is False
+    finally:
+        interrupt_mode = "ok"
+        await mock_client.aclose()

@@ -128,7 +128,9 @@ def _wire_fields(wire: dict, section: str, fields: str, expected_type: type) -> 
 
 def test_sensor_event_registry_has_explicit_wire_sources(body_wire_objects):
     # Event labels are Mac classifications, not strings sent by the WROOM.
-    # Human voice is owned by Xiaozhi, not the body telemetry protocol.
+    # Human voice and external sound events are owned by Mac audio, not body telemetry.
+    from desk_robot.sensor_event_contract import SOUND_EVENT_KINDS
+
     sources = {
         "touch": "status.touch", "touch_tap": "status.touch",
         "touch_double": "status.touch", "touch_hold": "status.touch",
@@ -142,7 +144,7 @@ def test_sensor_event_registry_has_explicit_wire_sources(body_wire_objects):
         "paw_contact": "aux.pulse", "ambient_shift": "aux.climate",
         "nfc_tag": "aux.nfc",
     }
-    assert set(sources) == TRIGGERS - {"human_voice"}
+    assert set(sources) == TRIGGERS - {"human_voice"} - SOUND_EVENT_KINDS
     for source in sources.values():
         command, section = source.split(".")
         assert isinstance(body_wire_objects[command][section], dict)
@@ -299,3 +301,15 @@ def test_lift_fresh_valid_evidence(mask, ages, imu_age, elapsed, expected):
 ])
 def test_fuel_age_boundary(age, elapsed, expected):
     assert fuel_sample_is_fresh(age, elapsed) is expected
+
+
+def test_sound_event_kinds_are_passive_physical_triggers():
+    from desk_robot.sensor_event_contract import (
+        DIRECT_INTERACTION_KINDS,
+        PHYSICAL_INITIATIVE_KINDS,
+        SOUND_EVENT_KINDS,
+    )
+
+    assert SOUND_EVENT_KINDS == frozenset({"sound_clap", "whistle"})
+    assert SOUND_EVENT_KINDS <= PHYSICAL_INITIATIVE_KINDS <= TRIGGERS
+    assert SOUND_EVENT_KINDS.isdisjoint(DIRECT_INTERACTION_KINDS)

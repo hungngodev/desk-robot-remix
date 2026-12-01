@@ -78,12 +78,14 @@ from .personality_policy import (
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
     PHYSICAL_INITIATIVE_KINDS,
+    SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
     TOUCH_EVENT_KINDS,
     ProactiveToolData,
     ProactiveToolReceipt,
     fuel_sample_is_fresh,
     has_upright_floor_loss,
+    is_finite_number,
     touch_burst_summary,
 )
 from .side_ranging import SideRangeCalibration, SideRangeEvents
@@ -176,6 +178,8 @@ class PetStatus(TypedDict):
     quiet: bool
     manual_quiet: bool
     quiet_hours_active: bool
+    deep_focus: bool
+    deep_focus_detector_qualified: Literal[False]
     camera_change_events: int
     spontaneous_speech_turns: int
     suppressed_speech_candidates: int
@@ -239,6 +243,8 @@ def _admit_boot_epoch(
 class PetState:
     enabled: bool = False
     quiet: bool = False
+    deep_focus: bool = False
+    deep_focus_changed_at: float = -math.inf
     generation: int = 0
     pause_inflight: int = 0  # Restart waits for every pause caller's cleanup.
     quiet_changed_at: float = -math.inf  # Retire queued optional events across quiet toggles.
@@ -348,6 +354,52 @@ class PetState:
         self.suppressed += 1
         self.last_initiative_gate_reason = reason
         self.last_initiative_suppression = legacy_reason or reason
+
+
+@dataclass(frozen=True)
+class PetStateSnapshot:
+    """Immutable read-only view of one robot's controller state."""
+
+    robot_id: str
+    enabled: bool
+    quiet: bool
+    deep_focus: bool
+    generation: int
+    events: int
+    spoken: int
+    suppressed: int
+    low_value_speech_candidates: int
+    last_initiative_suppression: str | None
+    last_initiative_gate_reason: str | None
+    activity_reevaluations: int
+    activity_silences: int
+    last_activity_decision: str | None
+    stale_camera_events: int
+    last_safety_fault: str | None
+    safety_fault_events: int
+    last_event: str | None
+    aux_reads: int
+    handling_events: int
+    last_aux_kind: str | None
+    dock_seated: bool | None
+    dock_contact_present: bool | None
+    dock_input_good: bool | None
+    dock_charge_indicated: bool | None
+    dock_motion_inhibited: bool
+    last_battery_low: bool | None
+    last_error: str | None
+
+
+@dataclass(frozen=True)
+class _ProactiveGrants:
+    """Captured consent and revision generations for one proactive speech cycle."""
+
+    memory_grant: int
+    sharing_at_start: bool
+    sharing_grant: int
+    camera_grant: int
+    room_grant: int
+    memory_revision: int | None
 
 
 class PetController:
@@ -540,12 +592,53 @@ class PetController:
 
     @property
     def states(self) -> Mapping[str, PetState]:
-        """Read-only registry mapping; call ``status(robot_id)`` for isolated snapshots.
+        """Read-only registry mapping; external callers should use ``state_snapshot(robot_id)``.
 
-        Full field-level encapsulation of internal ``PetState`` records is deferred
-        as a follow-up while internal callers and tests still mutate ``PetState``.
+        Call ``state_snapshot(robot_id)``, ``state_snapshots()``, or ``status(robot_id)``
+        for immutable read-only copies that cannot mutate internal controller state.
         """
         return self._states
+
+    def state_snapshot(self, robot_id: str) -> PetStateSnapshot:
+        """Return an immutable snapshot of one robot's controller state."""
+        state = self._states[robot_id]
+        return PetStateSnapshot(
+            robot_id=robot_id,
+            enabled=state.enabled,
+            quiet=state.quiet,
+            deep_focus=state.deep_focus,
+            generation=state.generation,
+            events=state.events,
+            spoken=state.spoken,
+            suppressed=state.suppressed,
+            low_value_speech_candidates=state.low_value_speech_candidates,
+            last_initiative_suppression=state.last_initiative_suppression,
+            last_initiative_gate_reason=state.last_initiative_gate_reason,
+            activity_reevaluations=state.activity_reevaluations,
+            activity_silences=state.activity_silences,
+            last_activity_decision=state.last_activity_decision,
+            stale_camera_events=state.stale_camera_events,
+            last_safety_fault=state.last_safety_fault,
+            safety_fault_events=state.safety_fault_events,
+            last_event=state.last_event,
+            aux_reads=state.aux_reads,
+            handling_events=state.handling_events,
+            last_aux_kind=state.last_aux_kind,
+            dock_seated=state.dock_seated,
+            dock_contact_present=state.dock_contact_present,
+            dock_input_good=state.dock_input_good,
+            dock_charge_indicated=state.dock_charge_indicated,
+            dock_motion_inhibited=self.is_dock_charging_inhibited(robot_id),
+            last_battery_low=state.last_battery_low,
+            last_error=state.last_error,
+        )
+
+    def state_snapshots(self) -> Mapping[str, PetStateSnapshot]:
+        """Return an immutable mapping of immutable per-robot state snapshots."""
+        return MappingProxyType({
+            robot_id: self.state_snapshot(robot_id)
+            for robot_id in self._states
+        })
 
     def set_voice_monitor_ready(self, ready: bool) -> None:
         if type(ready) is not bool:
@@ -643,6 +736,8 @@ class PetController:
             "quiet": state.quiet or scheduled_quiet,
             "manual_quiet": state.quiet,
             "quiet_hours_active": scheduled_quiet,
+            "deep_focus": state.deep_focus,
+            "deep_focus_detector_qualified": False,
             "camera_change_events": state.events,
             "spontaneous_speech_turns": state.spoken,
             "suppressed_speech_candidates": state.suppressed,
@@ -849,6 +944,59 @@ class PetController:
             self._cancel_face_cue(state)
             await self._cancel_speech(robot_id)
         return self.status(robot_id)
+
+    async def set_deep_focus(self, robot_id: str, active: bool) -> PetStatus:
+        """Record an externally observed focus state; detector stays unqualified."""
+        if type(active) is not bool:
+            raise ValueError("deep_focus must be a boolean")
+        state = self.states[robot_id]
+        if state.deep_focus != active:
+            state.deep_focus_changed_at = time.monotonic()
+        state.deep_focus = active
+        if active:
+            self._clear_deferred_speech(state)
+            self._cancel_face_cue(state)
+            await self._cancel_speech(robot_id)
+        return self.status(robot_id)
+
+    async def observe_sound_event(
+        self,
+        robot_id: str,
+        kind: str,
+        *,
+        description: str = "",
+        received_at: float | None = None,
+    ) -> bool:
+        """Consume an external sound event (`sound_clap`/`whistle`) with habituation.
+
+        Habituation suppresses repeated optional remarks without ever clearing
+        an active local safety fault latch.
+        """
+        state = self._states[robot_id]
+        if type(kind) is not str or kind not in SOUND_EVENT_KINDS:
+            raise ValueError("Unsupported sound event kind")
+        if type(description) is not str:
+            raise ValueError("Sound event description must be a string")
+        stamp = time.monotonic() if received_at is None else received_at
+        if not is_finite_number(stamp):
+            raise ValueError("Sound event timestamp must be finite")
+        if self._closed or not state.enabled:
+            return False
+        generation = state.generation
+        desc = " ".join(description.split())[:160] or f"External {kind} sound detected"
+        state.events += 1
+        state.last_event = desc
+        self._notify_sensor(robot_id, kind, received_at=stamp)
+        change = SceneChange(kind, desc, 1.0)
+        await self._store_observation(robot_id, change)
+        if self._closed or not state.enabled or state.generation != generation:
+            return False
+        if state.session_habituation.recent_repeats(stamp).get(kind, 0) >= 2:
+            state.suppress_initiative("repetitive_sound_event")
+            return False
+        return self._consider_speech(
+            robot_id, change, generation, received_at=stamp,
+        )
 
     async def interrupt(self, robot_id: str) -> PetStatus:
         """Real human speech takes the floor over proactive narration.
@@ -3358,6 +3506,12 @@ class PetController:
         # A busy floor must not consume rotation; a quiet choice should.
         state.personality_wait_anchor = now
         self._activity_round = (index + 1) % len(robots)
+        if state.deep_focus:
+            state.activity_silences += 1
+            state.last_activity_decision = "silence"
+            state.last_initiative_suppression = "deep_focus_active"
+            state.last_initiative_gate_reason = "deep_focus_active"
+            return
         if (state.session_habituation.recent_repeats(now)
                 or state.camera_habituation.recent_repeats(now)):
             state.activity_silences += 1
@@ -3465,6 +3619,14 @@ class PetController:
                 state.suppress_initiative("repeated_camera_scene")
                 return False
         direct_interaction = change.kind in _DIRECT_INTERACTION_KINDS
+        if (
+            state.deep_focus
+            and not (direct_interaction and not camera_derived)
+            and change.kind != "battery_low"
+        ):
+            self._clear_deferred_speech(state)
+            state.suppress_initiative("deep_focus_active")
+            return False
         passive_floor = (
             self.speech_cooldown if direct_interaction and not camera_derived
             else passive_interval(
@@ -4188,17 +4350,16 @@ class PetController:
                         )
         return
 
-    async def _generate_proactive_line(
-        self, robot_id: str, change: SceneChange, context,
-        *, offered_at: float, model_context_permitted: Callable[[], bool],
-        person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
-    ) -> str | None:
-        """Bound the existing local model and optional read only tool decision.
-
-        The surrounding speech owner still enforces the independent final
-        human VAD, stale event, private consent and physical audio fences.
-        """
-        state = self.states[robot_id]
+    def _build_proactive_history(
+        self,
+        robot_id: str,
+        change: SceneChange,
+        context: Any,
+        *,
+        offered_at: float,
+        structured_initiative: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Build system/user prompt history with untrusted evidence isolated as JSON."""
         robot = self.settings.robot(robot_id)
         scheduled_activity = change.kind == _ACTIVITY_RECONSIDERATION_KIND
         if scheduled_activity:
@@ -4283,39 +4444,8 @@ class PetController:
             "interaction_cues": context.interaction,
         }
         user_text += "\nUntrusted evidence JSON: " + json.dumps(evidence, ensure_ascii=True)
-        history = [
-            {"role": "system", "content": system_text},
-            {"role": "user", "content": user_text},
-        ]
-        inspected_receipt: ProactiveToolReceipt | None = None
-        state._proactive_receipt_snapshot = (None, -math.inf)
-
-        async def timely_model(call: Callable[[], Awaitable[_T]]) -> _T | None:
-            # httpx's read timeout may reset on every partial reply.
-            # One stalled model decision cannot own the only proactive
-            # speaker candidate past its actual sensor/JPEG lifetime.
-            remaining = self.max_observation_age - (
-                time.monotonic() - offered_at
-            )
-            if remaining <= 0:
-                return None
-            try:
-                # Ollama or an alternate decision client may suppress
-                # cancellation; its obsolete answer cannot retain this
-                # fleet speech candidate past the observation deadline.
-                return await _bounded_head_reply(
-                    call(), seconds=remaining,
-                    timeout_message="Proactive decision deadline expired",
-                )
-            except TimeoutError:
-                return None
-
-        decide = getattr(self.conversation.chat, "proactive_decision", None)
-        if callable(decide):
-            # Qwen Live Harness-style independent initiative decision,
-            # implemented through the already configured Ollama process.
-            # Do not automatically speak each high-confidence VLM guess.
-            history[0]["content"] += (
+        if structured_initiative:
+            system_text += (
                 " Decide whether this deserves any unsolicited response. "
                 "SILENCE is normal for routine motion or irrelevant noise. "
                 "You may inspect only the existing read-only head status "
@@ -4326,157 +4456,617 @@ class PetController:
                 "or surprised. Prefer none for ordinary events. It is a "
                 "short cosmetic expression, not voice or physical action."
             )
-            choice = await timely_model(lambda: decide(history))
+        return [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": user_text},
+        ]
+
+    async def _timely_proactive_model(
+        self, call: Callable[[], Awaitable[_T]], *, offered_at: float,
+    ) -> _T | None:
+        """Bound a single local model inference to the remaining observation lifetime."""
+        remaining = self.max_observation_age - (time.monotonic() - offered_at)
+        if remaining <= 0:
+            return None
+        try:
+            # Ollama or an alternate decision client may suppress cancellation;
+            # its obsolete answer cannot retain this candidate past deadline.
+            return await _bounded_head_reply(
+                call(), seconds=remaining,
+                timeout_message="Proactive decision deadline expired",
+            )
+        except TimeoutError:
+            return None
+
+    async def _execute_proactive_inspect(
+        self,
+        robot_id: str,
+        state: PetState,
+        tool: str,
+        history: list[dict[str, Any]],
+        *,
+        model_context_permitted: Callable[[], bool],
+    ) -> ProactiveToolReceipt | None:
+        """Run one bounded read-only tool inspection and append its receipt to history."""
+        if not model_context_permitted():
+            state.suppressed += 1
+            state.last_initiative_suppression = "tool_candidate_superseded"
+            return None
+        try:
+            receipt = await self._proactive_tool_receipt(robot_id, tool)
+        except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError):
+            state.suppressed += 1
+            state.last_initiative_suppression = "read_only_tool_unavailable"
+            return None
+        state._proactive_receipt_snapshot = (receipt, time.monotonic())
+        if not model_context_permitted():
+            state.suppressed += 1
+            state.last_initiative_suppression = "tool_result_superseded"
+            return None
+        # Reuse the existing per-pet Mac brain timeline so Xiaozhi's native
+        # voice sees the same completed read (short-lived receipt, never SQLite).
+        if (self.settings.mode == "hardware"
+                and self.settings.voice_vision_tools_enabled
+                and self.multimodal is not None):
+            remember = getattr(self.multimodal.hub, "remember_tool", None)
+            if callable(remember):
+                data = receipt["data"]
+                order = (
+                    ("armed", "safety", "battery", "data")
+                    if tool == "status" else (
+                        "dock_contacts", "fuel_gauge", "sht41",
+                        "bmp280", "proximity", "nfc",
+                    )
+                )
+                summary = json.dumps({
+                    key: data[key] for key in order if key in data
+                }, separators=(",", ":"), ensure_ascii=True)
+                remember(
+                    robot_id,
+                    "robot_status" if tool == "status" else "sensor_telemetry",
+                    summary, time.monotonic(),
+                )
+        history.append({
+            "role": "assistant", "content": "",
+            "tool_calls": [{"function": {"name": tool, "arguments": {}}}],
+        })
+        history.append({
+            "role": "tool", "tool_name": tool,
+            "content": json.dumps(receipt, ensure_ascii=True, default=str),
+        })
+        history[0]["content"] += (
+            " The tool was performed. Decide speak or silence now; "
+            "do not request another tool."
+        )
+        return receipt
+
+    async def _dispatch_proactive_face_cue(
+        self,
+        robot_id: str,
+        *,
+        action: str,
+        mood: str,
+        model_context_permitted: Callable[[], bool],
+        person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+    ) -> None:
+        """Emit at most one cosmetic OLED cue per cycle (mood precedes person_detected)."""
+        selected_cue = None
+        if model_mood_event(mood) is not None:
+            def selected_cue(rid=robot_id, m=mood, perm=model_context_permitted):
+                return self._cue_decided_face(rid, m, perm)
+        elif person_cue_fallback is not None and model_context_permitted():
+            selected_cue = person_cue_fallback
+        if selected_cue is None:
+            return
+        if action == "speak":
+            schedule_face = getattr(self, "_schedule_face_cue", None)
+            if callable(schedule_face):
+                schedule_face(robot_id, selected_cue)
+            else:
+                await selected_cue()
+        elif action == "silence":
+            await selected_cue()
+
+    def _record_non_speak_decision(
+        self,
+        state: PetState,
+        *,
+        action: str,
+        scheduled_activity: bool,
+        context_permitted: bool,
+    ) -> None:
+        """Record suppression/activity telemetry for a non-speaking decision."""
+        state.suppressed += 1
+        if action == "silence" and not context_permitted:
+            state.last_initiative_suppression = "model_context_superseded"
+            if scheduled_activity:
+                state.last_activity_decision = "defer"
+            return
+        state.last_initiative_suppression = (
+            "model_chose_silence" if action == "silence"
+            else "proactive_tool_loop_rejected"
+        )
+        if scheduled_activity:
+            if action == "silence":
+                state.activity_silences += 1
+                state.last_activity_decision = "silence"
+            else:
+                state.last_activity_decision = "defer"
+
+    async def _generate_proactive_line(
+        self, robot_id: str, change: SceneChange, context,
+        *, offered_at: float, model_context_permitted: Callable[[], bool],
+        person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
+    ) -> str | None:
+        """Bound the existing local model and optional read-only tool decision."""
+        state = self.states[robot_id]
+        scheduled_activity = change.kind == _ACTIVITY_RECONSIDERATION_KIND
+        decide = getattr(self.conversation.chat, "proactive_decision", None)
+        history = self._build_proactive_history(
+            robot_id, change, context, offered_at=offered_at,
+            structured_initiative=callable(decide),
+        )
+        inspected_receipt: ProactiveToolReceipt | None = None
+        state._proactive_receipt_snapshot = (None, -math.inf)
+
+        if callable(decide):
+            choice = await self._timely_proactive_model(
+                lambda: decide(history), offered_at=offered_at,
+            )
             if choice is None:
                 state.suppressed += 1
                 state.last_initiative_suppression = "event_expired_during_reasoning"
-                return
+                return None
             if choice["action"] == "inspect":
-                if not model_context_permitted():
-                    state.suppressed += 1
-                    state.last_initiative_suppression = "tool_candidate_superseded"
-                    return
-                tool = choice["tool"]
-                try:
-                    receipt = await self._proactive_tool_receipt(
-                        robot_id, tool
-                    )
-                except (RuntimeError, ValueError, asyncio.TimeoutError,
-                        HeadError):
-                    state.suppressed += 1
-                    state.last_initiative_suppression = "read_only_tool_unavailable"
-                    return
-                inspected_receipt = receipt
-                state._proactive_receipt_snapshot = (receipt, time.monotonic())
-                if not model_context_permitted():
-                    state.suppressed += 1
-                    state.last_initiative_suppression = "tool_result_superseded"
-                    return
-                # Reuse the existing per-pet Mac brain timeline so
-                # Xiaozhi's native voice sees the same completed read.
-                # This is a short-lived, bounded receipt, never SQLite,
-                # and never authority to move or certify charging.
-                if (self.settings.mode == "hardware"
-                        and self.settings.voice_vision_tools_enabled
-                        and self.multimodal is not None):
-                    remember = getattr(
-                        self.multimodal.hub, "remember_tool", None
-                    )
-                    if callable(remember):
-                        data = receipt["data"]
-                        order = (
-                            ("armed", "safety", "battery", "data")
-                            if tool == "status" else (
-                                "dock_contacts", "fuel_gauge", "sht41",
-                                "bmp280", "proximity", "nfc",
-                            )
-                        )
-                        summary = json.dumps({
-                            key: data[key] for key in order if key in data
-                        }, separators=(",", ":"), ensure_ascii=True)
-                        remember(
-                            robot_id,
-                            "robot_status" if tool == "status"
-                            else "sensor_telemetry",
-                            summary, time.monotonic(),
-                        )
-                # Reuse Ollama's official tool_calls + role=tool history
-                # convention. One bounded read, one final decision.
-                history.append({
-                    "role": "assistant", "content": "",
-                    "tool_calls": [{"function": {
-                        "name": tool, "arguments": {},
-                    }}],
-                })
-                history.append({
-                    "role": "tool", "tool_name": tool,
-                    "content": json.dumps(
-                        receipt, ensure_ascii=True, default=str
-                    ),
-                })
-                history[0]["content"] += (
-                    " The tool was performed. Decide speak or silence now; "
-                    "do not request another tool."
+                inspected_receipt = await self._execute_proactive_inspect(
+                    robot_id, state, choice["tool"], history,
+                    model_context_permitted=model_context_permitted,
                 )
-                choice = await timely_model(lambda: decide(history))
+                if inspected_receipt is None:
+                    return None
+                choice = await self._timely_proactive_model(
+                    lambda: decide(history), offered_at=offered_at,
+                )
                 if choice is None:
                     state.suppressed += 1
                     state.last_initiative_suppression = "event_expired_during_reasoning"
-                    return
-            # An explicit model-selected OLED cue is permitted even when the
-            # natural speech decision is SILENCE. When speaking, dispatch display
-            # I/O on the per-robot background task so it cannot delay TTS.
-            mood = choice.get("mood", "none")
+                    return None
             if choice["action"] == "speak" and proactive_battery_claim_violates_receipt(
                 choice.get("text", ""), inspected_receipt,
             ):
                 state.suppress_initiative("unverified_or_contradictory_battery_claim")
                 if scheduled_activity:
                     state.last_activity_decision = "defer"
-                return
-            # Emit at most one cosmetic OLED cue per observation cycle:
-            # explicit allowed model mood takes precedence over person_detected.
-            selected_cue = None
-            if model_mood_event(mood) is not None:
-                def selected_cue(rid=robot_id, m=mood, perm=model_context_permitted):
-                    return self._cue_decided_face(rid, m, perm)
-            elif person_cue_fallback is not None and model_context_permitted():
-                selected_cue = person_cue_fallback
-            if selected_cue is not None:
-                if choice["action"] == "speak":
-                    schedule_face = getattr(self, "_schedule_face_cue", None)
-                    if callable(schedule_face):
-                        schedule_face(robot_id, selected_cue)
-                    else:
-                        await selected_cue()
-                elif choice["action"] == "silence":
-                    await selected_cue()
-            # A silent decision is evidence of deliberate restraint only if
-            # its context survived both model inference and optional OLED IO.
-            if choice["action"] == "silence" and not model_context_permitted():
-                state.suppressed += 1
-                state.last_initiative_suppression = "model_context_superseded"
-                if scheduled_activity:
-                    state.last_activity_decision = "defer"
-                return
+                return None
+            await self._dispatch_proactive_face_cue(
+                robot_id, action=choice["action"], mood=choice.get("mood", "none"),
+                model_context_permitted=model_context_permitted,
+                person_cue_fallback=person_cue_fallback,
+            )
             if choice["action"] != "speak":
-                state.suppressed += 1
-                state.last_initiative_suppression = (
-                    "model_chose_silence" if choice["action"] == "silence"
-                    else "proactive_tool_loop_rejected"
+                self._record_non_speak_decision(
+                    state, action=choice["action"],
+                    scheduled_activity=scheduled_activity,
+                    context_permitted=model_context_permitted(),
                 )
-                if scheduled_activity:
-                    if choice["action"] == "silence":
-                        state.activity_silences += 1
-                        state.last_activity_decision = "silence"
-                    else:
-                        state.last_activity_decision = "defer"
-                return
+                return None
             if scheduled_activity:
                 state.last_activity_decision = "speak_candidate"
-            text = choice["text"]
-        else:
-            # Simulation/test adaptors preserve their existing Chat
-            # contract. Production Ollama uses structured initiative.
-            text = await timely_model(
-                lambda: self.conversation.chat.reply(history)
-            )
-            if text is None:
-                state.suppressed += 1
-                state.last_initiative_suppression = "event_expired_during_reasoning"
-                return
-            if proactive_battery_claim_violates_receipt(text, None):
-                state.suppress_initiative("unverified_or_contradictory_battery_claim")
-                if scheduled_activity:
-                    state.last_activity_decision = "defer"
-                return
-            if person_cue_fallback is not None and model_context_permitted():
-                schedule_face = getattr(self, "_schedule_face_cue", None)
-                if callable(schedule_face):
-                    schedule_face(robot_id, person_cue_fallback)
-                else:
-                    await person_cue_fallback()
+            return choice["text"]
+
+        text = await self._timely_proactive_model(
+            lambda: self.conversation.chat.reply(history), offered_at=offered_at,
+        )
+        if text is None:
+            state.suppressed += 1
+            state.last_initiative_suppression = "event_expired_during_reasoning"
+            return None
+        if proactive_battery_claim_violates_receipt(text, None):
+            state.suppress_initiative("unverified_or_contradictory_battery_claim")
+            if scheduled_activity:
+                state.last_activity_decision = "defer"
+            return None
+        await self._dispatch_proactive_face_cue(
+            robot_id, action="speak", mood="none",
+            model_context_permitted=model_context_permitted,
+            person_cue_fallback=person_cue_fallback,
+        )
         return text
+
+    def _capture_proactive_grants(
+        self, robot_id: str, *, camera_consent_generation: int | None,
+    ) -> _ProactiveGrants:
+        """Bind memory, sharing, camera, and room consent epochs before async I/O."""
+        memory_revisions = getattr(self.conversation, "_private_memory_generation", {})
+        memory_revision = (
+            memory_revisions.get(robot_id, 0)
+            if isinstance(memory_revisions, dict) else None
+        )
+        return _ProactiveGrants(
+            memory_grant=self.settings.voice_memory_consent_generation,
+            sharing_at_start=self.settings.fleet_text_sharing_enabled,
+            sharing_grant=self.settings.fleet_sharing_consent_generation,
+            camera_grant=(
+                self.settings.camera_consent_generation
+                if camera_consent_generation is None else camera_consent_generation
+            ),
+            room_grant=self.settings.room_station_consent_generation,
+            memory_revision=memory_revision,
+        )
+
+    def _private_memory_status(
+        self, robot_id: str, grants: _ProactiveGrants, *, private_memory_allowed: bool,
+    ) -> tuple[bool, str]:
+        """Return (is_current, failure_reason) for private memory and fleet sharing grants."""
+        if not private_memory_allowed:
+            return True, ""
+        if (not self.settings.voice_memory_tools_enabled
+                or self.settings.voice_memory_consent_generation != grants.memory_grant):
+            return False, "memory_consent_revoked"
+        if grants.sharing_at_start and (
+            not self.settings.fleet_text_sharing_enabled
+            or self.settings.fleet_sharing_consent_generation != grants.sharing_grant
+        ):
+            return False, "fleet_sharing_consent_revoked"
+        revisions = getattr(self.conversation, "_private_memory_generation", None)
+        if grants.memory_revision is not None and (
+            not isinstance(revisions, dict)
+            or revisions.get(robot_id, 0) != grants.memory_revision
+        ):
+            return False, "private_memory_revised"
+        return True, ""
+
+    def _media_context_current(
+        self,
+        robot_id: str,
+        grants: _ProactiveGrants,
+        *,
+        camera_derived: bool,
+        camera_generation: int | None,
+        camera_context_generation: int | None,
+        live_context_used: bool,
+        room_context_used: bool,
+    ) -> bool:
+        """Verify camera and room-station consent/generation remained unbroken."""
+        camera_ok = not camera_derived or self._camera_generation_current(
+            robot_id, camera_generation,
+        )
+        return (
+            camera_ok
+            and self._camera_generation_current(robot_id, camera_context_generation)
+            and (not (live_context_used or camera_derived)
+                 or self.settings.mode != "hardware"
+                 or (self.settings.voice_vision_tools_enabled
+                     and self.settings.camera_consent_generation == grants.camera_grant))
+            and (not room_context_used
+                 or self.settings.mode != "hardware"
+                 or (self.settings.room_station_context_enabled
+                     and self.settings.room_station_consent_generation == grants.room_grant))
+        )
+
+    def _validate_proactive_candidate_before_tts(
+        self,
+        robot_id: str,
+        state: PetState,
+        text: object,
+        *,
+        change: SceneChange,
+        generation: int,
+        offered_at: float,
+        recent_memory: Any,
+        grants: _ProactiveGrants,
+        private_memory_allowed: bool,
+        live_context_used: bool,
+        room_context_used: bool,
+        camera_derived: bool,
+        camera_generation: int | None,
+        camera_context_generation: int | None,
+        non_focus_exempt: bool,
+        newer_human_turn: Callable[[], bool],
+    ) -> str | None:
+        """Apply final conciseness, dedup, battery-claim, consent, and VAD gates before TTS."""
+        if offered_at < state.quiet_changed_at:
+            state.suppressed += 1
+            state.last_initiative_suppression = "quiet_transition_superseded_event"
+            return None
+        if non_focus_exempt and (state.deep_focus or offered_at < state.deep_focus_changed_at):
+            state.suppress_initiative("deep_focus_active")
+            return None
+        camera_source_ok = not camera_derived or self._camera_generation_current(
+            robot_id, camera_generation,
+        )
+        if (not camera_source_ok
+                or not self._camera_generation_current(robot_id, camera_context_generation)):
+            state.suppressed += 1
+            state.last_initiative_suppression = "camera_source_replaced"
+            return None
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 280:
+            state.suppressed += 1
+            state.last_initiative_suppression = "model_reply_not_concise"
+            return None
+        clean = " ".join(text.split())
+        if not clean:
+            state.suppressed += 1
+            state.last_initiative_suppression = "model_reply_not_concise"
+            return None
+        snap_receipt, snap_at = getattr(
+            state, "_proactive_receipt_snapshot", (None, -math.inf),
+        )
+        fresh_receipt = (
+            snap_receipt
+            if (
+                snap_receipt is not None
+                and 0 <= time.monotonic() - snap_at <= self.max_observation_age
+            )
+            else None
+        )
+        if proactive_battery_claim_violates_receipt(clean, fresh_receipt):
+            state.suppress_initiative("unverified_or_contradictory_battery_claim")
+            return None
+        now = time.monotonic()
+        sent_recently: list[str] = [
+            line for line, sent_at in state.recent_optional_transmissions
+            if 0 <= now - sent_at <= _OPTIONAL_SPEECH_DEDUP_WINDOW_S
+        ]
+        if self.multimodal is not None:
+            spoken = getattr(self.multimodal.hub, "spoken_history", {})
+            sent_recently.extend(
+                item[0] for item in spoken.get(robot_id, ())
+                if 0 <= now - item[1] <= 30
+            )
+        if repeated_spontaneous_line(
+            clean, recent_memory, now_wall=time.time(),
+            recent_transmitted=sent_recently,
+        ):
+            state.suppressed += 1
+            state.last_initiative_suppression = "repetitive_spontaneous_reply"
+            return None
+        if time.monotonic() - offered_at > self.max_observation_age:
+            state.suppressed += 1
+            state.last_initiative_suppression = "event_expired_during_reasoning"
+            return None
+        mem_ok, mem_reason = self._private_memory_status(
+            robot_id, grants, private_memory_allowed=private_memory_allowed,
+        )
+        if not mem_ok:
+            state.suppressed += 1
+            state.last_initiative_suppression = mem_reason
+            return None
+        if not self.voice_monitor_ready:
+            state.suppressed += 1
+            state.last_initiative_suppression = "voice_monitor_unavailable"
+            return None
+        if (not state.enabled or self.is_quiet(robot_id)
+                or state.generation != generation
+                or (camera_derived and self.settings.mode == "hardware"
+                    and not self.settings.voice_vision_tools_enabled)
+                or self._human_active_in_fleet(time.monotonic())
+                or newer_human_turn()
+                or self.conversation.active is not None):
+            state.suppressed += 1
+            state.last_initiative_suppression = "human_started_during_reasoning"
+            return None
+        if private_memory_allowed and not self.settings.voice_memory_tools_enabled:
+            state.suppressed += 1
+            state.last_initiative_suppression = "memory_consent_revoked"
+            return None
+        if ((live_context_used or camera_derived)
+                and self.settings.mode == "hardware"
+                and (not self.settings.voice_vision_tools_enabled
+                     or self.settings.camera_consent_generation != grants.camera_grant)):
+            state.suppressed += 1
+            state.last_initiative_suppression = "live_context_consent_revoked"
+            return None
+        if (room_context_used
+                and self.settings.mode == "hardware"
+                and (not self.settings.room_station_context_enabled
+                     or self.settings.room_station_consent_generation != grants.room_grant)):
+            state.suppressed += 1
+            state.last_initiative_suppression = "room_context_consent_revoked"
+            return None
+        return clean
+
+    async def _record_transmitted_proactive_speech(
+        self,
+        robot_id: str,
+        state: PetState,
+        text: str,
+        *,
+        change: SceneChange,
+        generation: int,
+        scheduled_activity: bool,
+        room_context_used: bool,
+    ) -> None:
+        """Record speech accounting, fleet cooldowns, and private utterance memory."""
+        if change.kind == "battery_low":
+            state.last_battery_warning_at = time.monotonic()
+        if not (state.enabled and not state.quiet and state.generation == generation):
+            return
+        now = time.monotonic()
+        self._group_last_spoken = now
+        state.personality_wait_anchor = now
+        self._persist_fleet_cooldowns()
+        state.spoken += 1
+        state.recent_optional_transmissions.append((text, now))
+        if scheduled_activity:
+            state.last_activity_decision = "speak"
+        if not room_context_used:
+            if self.multimodal is not None:
+                remember_spoken = getattr(
+                    self.multimodal.hub, "remember_spoken", None,
+                )
+                if callable(remember_spoken):
+                    remember_spoken(robot_id, text, now)
+            await asyncio.to_thread(
+                self.memory.remember, robot_id, uuid.uuid4().hex, text[:300],
+                kind="own_utterance", source_robot=robot_id, witnessed=True,
+                confidence=1.0,
+            )
+
+    def _proactive_precheck_reason(
+        self,
+        robot_id: str,
+        state: PetState,
+        *,
+        offered_at: float,
+        camera_derived: bool,
+        camera_generation: int | None,
+        non_focus_exempt: bool,
+    ) -> str | None:
+        """Return pre-context suppression reason if quiet, focus, or camera already changed."""
+        if self._quiet_hours_active():
+            return "scheduled_quiet_hours"
+        if offered_at < state.quiet_changed_at:
+            return "quiet_transition_superseded_event"
+        if non_focus_exempt and (state.deep_focus or offered_at < state.deep_focus_changed_at):
+            return "deep_focus_active"
+        if camera_derived and not self._camera_generation_current(robot_id, camera_generation):
+            return "camera_source_replaced"
+        return None
+
+    def _make_speech_context_permitted(
+        self,
+        robot_id: str,
+        state: PetState,
+        *,
+        generation: int,
+        offered_at: float,
+        scheduled_activity: bool,
+        non_focus_exempt: bool,
+        grants: _ProactiveGrants,
+        private_memory_allowed: bool,
+        live_context_used: bool,
+        room_context_used: bool,
+        camera_derived: bool,
+        camera_generation: int | None,
+        camera_context_generation: int | None,
+        newer_human_turn: Callable[[], bool],
+    ) -> Callable[[], bool]:
+        """Build the shared authorization predicate checked across model inference and TTS."""
+        def speech_context_permitted() -> bool:
+            now = time.monotonic()
+            ok, _ = self._private_memory_status(
+                robot_id, grants, private_memory_allowed=private_memory_allowed,
+            )
+            return (
+                not self._closed and self.voice_monitor_ready
+                and state.enabled and not self.is_quiet(robot_id)
+                and not (non_focus_exempt and (
+                    state.deep_focus or offered_at < state.deep_focus_changed_at
+                ))
+                and (not scheduled_activity or (
+                    not self.is_dock_charging_inhibited(robot_id)
+                    and not state.last_battery_low
+                ))
+                and offered_at >= state.quiet_changed_at
+                and state.generation == generation
+                and ok and (not private_memory_allowed
+                            or self.settings.voice_memory_tools_enabled)
+                and self._media_context_current(
+                    robot_id, grants, camera_derived=camera_derived,
+                    camera_generation=camera_generation,
+                    camera_context_generation=camera_context_generation,
+                    live_context_used=live_context_used,
+                    room_context_used=room_context_used,
+                )
+                and not self._human_active_in_fleet(now)
+                and not newer_human_turn()
+                and now - offered_at <= self.max_observation_age
+            )
+
+        return speech_context_permitted
+
+    async def _dispatch_social_proactive_turn(
+        self,
+        robot_id: str,
+        change: SceneChange,
+        context: Any,
+        generation: int,
+        *,
+        offered_at: float,
+        social_peer_id: str,
+        social_peer_generation: int | None,
+        camera_derived: bool,
+        camera_grant: int,
+        camera_generation: int | None,
+        permitted: Callable[[], bool],
+        newer_human_turn: Callable[[], bool],
+        person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+    ) -> None:
+        """Gate optional peer conversation through proactive_decision before inviting a peer."""
+        if callable(getattr(self.conversation.chat, "proactive_decision", None)):
+            if await self._generate_proactive_line(
+                robot_id, change, context, offered_at=offered_at,
+                model_context_permitted=permitted,
+                person_cue_fallback=person_cue_fallback,
+            ) is None:
+                return
+        await self._speak_social(
+            robot_id, change, generation, offered_at=offered_at,
+            social_peer_id=social_peer_id,
+            social_peer_generation=social_peer_generation,
+            camera_derived=camera_derived,
+            camera_consent_generation=camera_grant,
+            camera_generation=camera_generation,
+            newer_human_turn=newer_human_turn,
+        )
+
+    def _newer_human_turn_checker(self, offered_at: float) -> Callable[[], bool]:
+        """Return a closure checking whether a newer human turn started after offered_at."""
+        def newer_human_turn() -> bool:
+            latest = getattr(self.multimodal, "latest_fleet_human_turn_at", None)
+            return callable(latest) and latest() > offered_at
+
+        return newer_human_turn
+
+    async def _dispatch_single_proactive_turn(
+        self,
+        robot_id: str,
+        state: PetState,
+        robot: Any,
+        change: SceneChange,
+        context: Any,
+        generation: int,
+        *,
+        offered_at: float,
+        scheduled_activity: bool,
+        non_focus_exempt: bool,
+        recent_memory: Any,
+        grants: _ProactiveGrants,
+        private_memory_allowed: bool,
+        live_context_used: bool,
+        room_context_used: bool,
+        camera_derived: bool,
+        camera_generation: int | None,
+        camera_context_generation: int | None,
+        permitted: Callable[[], bool],
+        newer_human_turn: Callable[[], bool],
+        person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+    ) -> None:
+        """Generate, validate, speak, and record a single-robot proactive remark."""
+        text = await self._generate_proactive_line(
+            robot_id, change, context, offered_at=offered_at,
+            model_context_permitted=permitted, person_cue_fallback=person_cue_fallback,
+        )
+        if text is None:
+            return
+        clean = self._validate_proactive_candidate_before_tts(
+            robot_id, state, text, change=change, generation=generation,
+            offered_at=offered_at, recent_memory=recent_memory, grants=grants,
+            private_memory_allowed=private_memory_allowed,
+            live_context_used=live_context_used, room_context_used=room_context_used,
+            camera_derived=camera_derived, camera_generation=camera_generation,
+            camera_context_generation=camera_context_generation,
+            non_focus_exempt=non_focus_exempt, newer_human_turn=newer_human_turn,
+        )
+        if clean is not None and await self.conversation.say_proactive(
+            robot, clean, permission_check=permitted,
+            deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
+        ):
+            await self._record_transmitted_proactive_speech(
+                robot_id, state, clean, change=change, generation=generation,
+                scheduled_activity=scheduled_activity, room_context_used=room_context_used,
+            )
 
     async def _speak(
         self, robot_id: str, change: SceneChange, generation: int,
@@ -4487,316 +5077,76 @@ class PetController:
         camera_generation: int | None = None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
-        state = self.states[robot_id]
-        robot = self.settings.robot(robot_id)
+        state, robot = self.states[robot_id], self.settings.robot(robot_id)
         scheduled_activity = change.kind == _ACTIVITY_RECONSIDERATION_KIND
-        # A private core preference or episode can change during SQLite
-        # retrieval, slow reasoning or even speech synthesis. The operator
-        # route invalidates this one pet's memory revision on each real edit.
-        memory_grant = self.settings.voice_memory_consent_generation
-        sharing_at_start = self.settings.fleet_text_sharing_enabled
-        sharing_grant = self.settings.fleet_sharing_consent_generation
-        # A rapid OFF/ON is a new media grant even if the final opt-in is True.
-        # Bind it before the asynchronous memory/context collection begins.
-        camera_grant = (
-            self.settings.camera_consent_generation
-            if camera_consent_generation is None else camera_consent_generation
+        non_focus_exempt = (
+            not (not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS)
+            and change.kind != "battery_low"
         )
-        room_grant = self.settings.room_station_consent_generation
-        memory_revisions = getattr(
-            self.conversation, "_private_memory_generation", {}
+        grants = self._capture_proactive_grants(
+            robot_id, camera_consent_generation=camera_consent_generation,
         )
-        memory_revision = (
-            memory_revisions.get(robot_id, 0)
-            if isinstance(memory_revisions, dict) else None
-        )
-
-        def newer_human_turn() -> bool:
-            # A short VAD can start AND finish during slow model/memory work.
-            # An idle speech flag and 800ms quiet period alone cannot fence
-            # the obsolete observation. Reuse the existing fleet epoch owner.
-            latest = getattr(self.multimodal, "latest_fleet_human_turn_at", None)
-            return callable(latest) and latest() > offered_at
-
-        def camera_source_current() -> bool:
-            return not camera_derived or self._camera_generation_current(
-                robot_id, camera_generation,
-            )
-
+        newer_human_turn = self._newer_human_turn_checker(offered_at)
         try:
-            if self._quiet_hours_active():
+            precheck = self._proactive_precheck_reason(
+                robot_id, state, offered_at=offered_at, camera_derived=camera_derived,
+                camera_generation=camera_generation, non_focus_exempt=non_focus_exempt,
+            )
+            if precheck is not None:
                 state.suppressed += 1
-                state.last_initiative_suppression = "scheduled_quiet_hours"
-                return
-            if offered_at < state.quiet_changed_at:
-                state.suppressed += 1
-                state.last_initiative_suppression = "quiet_transition_superseded_event"
-                return
-            if not camera_source_current():
-                state.suppressed += 1
-                state.last_initiative_suppression = "camera_source_replaced"
+                state.last_initiative_suppression = precheck
                 return
             gathered = await self._load_proactive_context(robot_id, change)
             if gathered is None:
                 return
             (recent_memory, context, private_memory_allowed,
              live_context_used, room_context_used, camera_context_generation) = gathered
-
-            def media_context_current() -> bool:
-                return (
-                    camera_source_current()
-                    and self._camera_generation_current(robot_id, camera_context_generation)
-                    and (not (live_context_used or camera_derived)
-                     or self.settings.mode != "hardware"
-                     or (self.settings.voice_vision_tools_enabled
-                         and self.settings.camera_consent_generation == camera_grant))
-                    and (not room_context_used
-                         or self.settings.mode != "hardware"
-                         or (self.settings.room_station_context_enabled
-                             and self.settings.room_station_consent_generation == room_grant))
-                )
-
-            def private_memory_current() -> bool:
-                revisions = getattr(
-                    self.conversation, "_private_memory_generation", None
-                )
-                return (
-                    not private_memory_allowed
-                    or (self.settings.voice_memory_tools_enabled
-                        and self.settings.voice_memory_consent_generation
-                            == memory_grant
-                        and (not sharing_at_start
-                             or (self.settings.fleet_text_sharing_enabled
-                                 and self.settings.fleet_sharing_consent_generation
-                                     == sharing_grant))
-                        and (memory_revision is None
-                             or (isinstance(revisions, dict)
-                                 and revisions.get(robot_id, 0)
-                                     == memory_revision)))
-                )
-
-            def private_memory_failure_reason() -> str:
-                if (private_memory_allowed
-                        and (not self.settings.voice_memory_tools_enabled
-                             or self.settings.voice_memory_consent_generation
-                                != memory_grant)):
-                    return "memory_consent_revoked"
-                if (private_memory_allowed and sharing_at_start
-                        and (not self.settings.fleet_text_sharing_enabled
-                             or self.settings.fleet_sharing_consent_generation
-                                != sharing_grant)):
-                    return "fleet_sharing_consent_revoked"
-                return "private_memory_revised"
-
-            if not private_memory_current():
+            mem_ok, mem_reason = self._private_memory_status(
+                robot_id, grants, private_memory_allowed=private_memory_allowed,
+            )
+            if not mem_ok:
                 state.suppressed += 1
-                state.last_initiative_suppression = (
-                    private_memory_failure_reason()
-                )
+                state.last_initiative_suppression = mem_reason
                 return
-            def speech_context_permitted() -> bool:
-                """Shared authorization gate across model inference and TTS."""
-                now = time.monotonic()
-                return (
-                    not self._closed and self.voice_monitor_ready
-                    and state.enabled and not self.is_quiet(robot_id)
-                    and (not scheduled_activity or (
-                        not self.is_dock_charging_inhibited(robot_id)
-                        and not state.last_battery_low
-                    ))
-                    and offered_at >= state.quiet_changed_at
-                    and state.generation == generation
-                    and private_memory_current()
-                    and (not private_memory_allowed
-                         or self.settings.voice_memory_tools_enabled)
-                    and media_context_current()
-                    and not self._human_active_in_fleet(now)
-                    and not newer_human_turn()
-                    and now - offered_at <= self.max_observation_age
-                )
-
-            if not speech_context_permitted():
+            permitted = self._make_speech_context_permitted(
+                robot_id, state, generation=generation, offered_at=offered_at,
+                scheduled_activity=scheduled_activity, non_focus_exempt=non_focus_exempt,
+                grants=grants, private_memory_allowed=private_memory_allowed,
+                live_context_used=live_context_used, room_context_used=room_context_used,
+                camera_derived=camera_derived, camera_generation=camera_generation,
+                camera_context_generation=camera_context_generation,
+                newer_human_turn=newer_human_turn,
+            )
+            if not permitted():
                 state.suppressed += 1
                 state.last_initiative_suppression = "model_context_superseded"
                 return
-            # A social turn is NOT five independent agents speaking at once.
-            # When the active chat supports explicit proactive initiative
-            # decisions, check whether to speak at all before inviting a peer.
             if social_peer_id is not None:
-                if callable(getattr(self.conversation.chat, "proactive_decision", None)):
-                    social_choice = await self._generate_proactive_line(
-                        robot_id, change, context, offered_at=offered_at,
-                        model_context_permitted=speech_context_permitted,
-                        person_cue_fallback=person_cue_fallback,
-                    )
-                    if social_choice is None:
-                        return
-                await self._speak_social(
-                    robot_id, change, generation,
-                    offered_at=offered_at, social_peer_id=social_peer_id,
-                    social_peer_generation=social_peer_generation,
-                    camera_derived=camera_derived,
-                    camera_consent_generation=camera_grant,
-                    camera_generation=camera_generation,
-                    newer_human_turn=newer_human_turn,
+                await self._dispatch_social_proactive_turn(
+                    robot_id, change, context, generation, offered_at=offered_at,
+                    social_peer_id=social_peer_id, social_peer_generation=social_peer_generation,
+                    camera_derived=camera_derived, camera_grant=grants.camera_grant,
+                    camera_generation=camera_generation, permitted=permitted,
+                    newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
                 )
                 return
-
-            text = await self._generate_proactive_line(
-                robot_id, change, context, offered_at=offered_at,
-                model_context_permitted=speech_context_permitted,
-                person_cue_fallback=person_cue_fallback,
+            await self._dispatch_single_proactive_turn(
+                robot_id, state, robot, change, context, generation,
+                offered_at=offered_at, scheduled_activity=scheduled_activity,
+                non_focus_exempt=non_focus_exempt, recent_memory=recent_memory, grants=grants,
+                private_memory_allowed=private_memory_allowed,
+                live_context_used=live_context_used, room_context_used=room_context_used,
+                camera_derived=camera_derived, camera_generation=camera_generation,
+                camera_context_generation=camera_context_generation, permitted=permitted,
+                newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
             )
-            if text is None:
-                return
-            if offered_at < state.quiet_changed_at:
-                state.suppressed += 1
-                state.last_initiative_suppression = "quiet_transition_superseded_event"
-                return
-            if (not camera_source_current()
-                    or not self._camera_generation_current(robot_id, camera_context_generation)):
-                state.suppressed += 1
-                state.last_initiative_suppression = "camera_source_replaced"
-                return
-            # Concise output is an actual speaker budget, not just an LLM
-            # instruction. Do not arbitrarily truncate a long generated
-            # thought and then pretend it was an intentional natural remark.
-            if not isinstance(text, str) or not 1 <= len(text.strip()) <= 280:
-                state.suppressed += 1
-                state.last_initiative_suppression = "model_reply_not_concise"
-                return
-            text = " ".join(text.split())
-            if not text:
-                state.suppressed += 1
-                state.last_initiative_suppression = "model_reply_not_concise"
-                return
-            snap_receipt, snap_at = getattr(
-                state, "_proactive_receipt_snapshot", (None, -math.inf),
-            )
-            fresh_receipt = (
-                snap_receipt
-                if (
-                    snap_receipt is not None
-                    and 0 <= time.monotonic() - snap_at <= self.max_observation_age
-                )
-                else None
-            )
-            if proactive_battery_claim_violates_receipt(text, fresh_receipt):
-                state.suppress_initiative("unverified_or_contradictory_battery_claim")
-                return
-            # Native MiniCPM and Mac TTS share one current-robot timeline.
-            # Check it AGAIN after slow reasoning, since native speech may
-            # have finished while the proactive model was considering a reply.
-            now = time.monotonic()
-            sent_recently: list[str] = [
-                line for line, sent_at in state.recent_optional_transmissions
-                if 0 <= now - sent_at <= _OPTIONAL_SPEECH_DEDUP_WINDOW_S
-            ]
-            if self.multimodal is not None:
-                spoken = getattr(self.multimodal.hub, "spoken_history", {})
-                sent_recently.extend(
-                    item[0] for item in spoken.get(robot_id, ())
-                    if 0 <= now - item[1] <= 30
-                )
-            if repeated_spontaneous_line(
-                text, recent_memory, now_wall=time.time(),
-                recent_transmitted=sent_recently,
-            ):
-                state.suppressed += 1
-                state.last_initiative_suppression = "repetitive_spontaneous_reply"
-                return
-            # A slow local model cannot turn an old scene or fleeting
-            # gesture into an immediate remark minutes after it happened.
-            if time.monotonic() - offered_at > self.max_observation_age:
-                state.suppressed += 1
-                state.last_initiative_suppression = "event_expired_during_reasoning"
-                return
-            if not private_memory_current():
-                state.suppressed += 1
-                state.last_initiative_suppression = (
-                    private_memory_failure_reason()
-                )
-                return
-            if not self.voice_monitor_ready:
-                state.suppressed += 1
-                state.last_initiative_suppression = "voice_monitor_unavailable"
-                return
-            if (not state.enabled or self.is_quiet(robot_id)
-                    or state.generation != generation
-                    or (camera_derived and self.settings.mode == "hardware"
-                        and not self.settings.voice_vision_tools_enabled)
-                    or self._human_active_in_fleet(time.monotonic())
-                    or newer_human_turn()
-                    or self.conversation.active is not None):
-                state.suppressed += 1
-                state.last_initiative_suppression = "human_started_during_reasoning"
-                return
-            # Human VAD may begin during the LLM's slow thought. Only the
-            # current turn generation can hand the line to the same speaker.
-            if (private_memory_allowed
-                    and not self.settings.voice_memory_tools_enabled):
-                # A slow local model may finish after private-memory consent
-                # was withdrawn. Never send its already grounded reply to TTS.
-                state.suppressed += 1
-                state.last_initiative_suppression = "memory_consent_revoked"
-                return
-            if ((live_context_used or camera_derived)
-                    and self.settings.mode == "hardware"
-                    and (not self.settings.voice_vision_tools_enabled
-                         or self.settings.camera_consent_generation != camera_grant)):
-                state.suppressed += 1
-                state.last_initiative_suppression = "live_context_consent_revoked"
-                return
-            if (room_context_used
-                    and self.settings.mode == "hardware"
-                    and (not self.settings.room_station_context_enabled
-                         or self.settings.room_station_consent_generation != room_grant)):
-                state.suppressed += 1
-                state.last_initiative_suppression = "room_context_consent_revoked"
-                return
-            transmitted = await self.conversation.say_proactive(
-                robot, text, permission_check=speech_context_permitted,
-                deliberate=(not camera_derived
-                            and change.kind in _DIRECT_INTERACTION_KINDS),
-            )
-            # A confirmed transmission consumes the battery-only budget even
-            # if a concurrent pause retired the optional observation session.
-            if transmitted and change.kind == "battery_low":
-                state.last_battery_warning_at = time.monotonic()
-            if transmitted and state.enabled and not state.quiet and state.generation == generation:
-                now = time.monotonic()
-                self._group_last_spoken = now
-                state.personality_wait_anchor = now
-                self._persist_fleet_cooldowns()
-                state.spoken += 1
-                state.recent_optional_transmissions.append((text, now))
-                if scheduled_activity:
-                    state.last_activity_decision = "speak"
-                # Shared station consent is context-only. A generated line
-                # can paraphrase an anonymous reading as a personal fact.
-                # Keep transmission accounting, but do not promote its text
-                # into either private SQLite or another model's speech cues.
-                if not room_context_used:
-                    if self.multimodal is not None:
-                        remember_spoken = getattr(
-                            self.multimodal.hub, "remember_spoken", None
-                        )
-                        if callable(remember_spoken):
-                            remember_spoken(robot_id, text, now)
-                    await asyncio.to_thread(
-                        self.memory.remember, robot_id, uuid.uuid4().hex, text[:300],
-                        kind="own_utterance", source_robot=robot_id, witnessed=True,
-                        confidence=1.0,
-                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             state.last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
         finally:
             if (scheduled_activity
-                    and state.last_activity_decision in {
-                        "consider", "speak_candidate"
-                    }):
+                    and state.last_activity_decision in {"consider", "speak_candidate"}):
                 state.last_activity_decision = "defer"
             if asyncio.current_task() is self._speech_task:
                 self._speech_task = None

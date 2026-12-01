@@ -4676,3 +4676,63 @@ async def test_realtime_mode_without_measured_aec_keeps_duplex_suppressed(bridge
     speaker.device_aec_measured = True
     assert bridge.duplex_available(speaker)
     assert not bridge.suppress_message(speaker, b"qualified realtime audio")
+
+
+async def test_create_app_uses_module_handlers_isolates_tokens_and_reports_drain_honesty(
+    bridge, monkeypatch,
+):
+    """DRX-1228: extracted handlers keep max size, per-app token digests, and honest flags."""
+    device = conn("mac-01")
+    sent_frames: list[str] = []
+
+    async def fake_send(msg):
+        sent_frames.append(msg)
+
+    device.session_id = "sess-01"
+    device.websocket = SimpleNamespace(send=fake_send)
+    bridge.register(device)
+
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "a" * 32)
+    app_one = bridge.create_app()
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "b" * 32)
+    app_two = bridge.create_app()
+
+    assert app_one._client_max_size == 5_700_000
+    assert app_two._client_max_size == 5_700_000
+    routes = {
+        (route.method, route.resource.canonical): route.handler
+        for route in app_one.router.routes()
+    }
+    assert routes[("GET", "/events")] is bridge._handle_voice_events
+    assert routes[("POST", "/session")] is bridge._handle_session
+    assert routes[("POST", "/speak")] is bridge._handle_speak
+    assert routes[("POST", "/interrupt")] is bridge._handle_interrupt
+    assert routes[("GET", "/voice-readiness")] is bridge._handle_voice_readiness
+
+    headers_one = {"Authorization": "Bearer " + "a" * 32}
+    headers_two = {"Authorization": "Bearer " + "b" * 32}
+
+    async with TestClient(TestServer(app_one)) as c1, TestClient(TestServer(app_two)) as c2:
+        resp_one = await c1.get("/voice-readiness?device_id=mac-01", headers=headers_two)
+        resp_two = await c2.get("/voice-readiness?device_id=mac-01", headers=headers_one)
+        assert resp_one.status == 401
+        assert resp_two.status == 401
+
+        readiness = await c1.get("/voice-readiness?device_id=mac-01", headers=headers_one)
+        assert readiness.status == 200
+        readiness_body = await readiness.json()
+        assert readiness_body["native_omni"]["native_voice_identity_qualified"] is False
+        assert readiness_body["native_omni"]["per_pet_voice_selector_wired"] is False
+
+        interrupted = await c2.post(
+            "/interrupt", headers=headers_two, json={"device_id": "mac-01"},
+        )
+        assert interrupted.status == 200
+        int_body = await interrupted.json()
+        assert int_body["interrupted"] is True
+        assert int_body["head_flush_requested"] is True
+        assert int_body["head_flush_acknowledged"] is False
+        assert int_body["head_queue_drained"] is False
+        assert int_body["flush_generation"] == bridge.interrupt_generation["mac-01"]
+        assert int_body["audible_stop_verified"] is False
+        assert len(sent_frames) >= 1

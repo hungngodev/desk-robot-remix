@@ -81,7 +81,9 @@ class Runtime:
                 expected_sha256=getattr(settings, "vision_weights_sha256", None),
             )
             chat = OllamaChat(settings, self.client)
-            speaker = KokoroHeadSpeaker(settings, self.client)
+            speaker = KokoroHeadSpeaker(
+                settings, self.client, require_head_drain_receipt=True,
+            )
             scene = OllamaScene(self.client, url=settings.ollama_url, model=settings.vision_model)
         self.memory = (
             memory if memory is not None

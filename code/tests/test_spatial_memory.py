@@ -566,3 +566,116 @@ def test_corrupt_episode_clock_cannot_authorize_spatial_evidence(
     assert not spatial.attach(robots[0], "same-event", evidence(when))
     peer = spatial.last_seen(robots[1], "flat_key", now=1.0)
     assert peer is not None and peer.evidence == evidence(when)
+
+
+def test_anchored_landmark_lifecycle_expiry_reanchor_delayed_callback_and_restart(tmp_path):
+    """DRX-1309: anchored landmark lifecycle stays separate from non-navigational odom."""
+    from desk_robot.spatial_memory import QualifiedAnchorReceipt
+
+    root = tmp_path / "private"
+    db = MemoryStore(root, ["robot-01"])
+    spatial = SpatialMemory(db)
+    when = time.time() - 5.0
+
+    # Odometry path remains strictly odom-only and non-navigational.
+    assert remember(db, "robot-01", "ev-odom", when, identity=(11, 4, 900_000))
+    odom_ev = evidence(when)
+    assert spatial.attach("robot-01", "ev-odom", odom_ev)
+    assert spatial.last_seen("robot-01", "flat_key", now=when + 1.0).status == "pending_localization"
+    assert spatial.last_anchored_seen("robot-01", "flat_key", now=when + 1.0) is None
+
+    anchored_ev = replace(
+        odom_ev, frame="map", anchor_id="tag-desk-a",
+        camera_seq=5, camera_complete_us=910_000, observed_at=when + 0.5,
+    )
+    assert remember(db, "robot-01", "ev-map-1", when + 0.5, identity=(11, 5, 910_000))
+
+    # Standard attach() still refuses map-anchored writes.
+    with pytest.raises(ValueError, match="Unverified map anchoring not accepted"):
+        spatial.attach("robot-01", "ev-map-1", anchored_ev)
+
+    # Unqualified or mismatched anchor receipts must fail closed.
+    bad_unverified = QualifiedAnchorReceipt(
+        anchor_id="tag-desk-a", body_boot=7, origin_id="odom-1", camera_boot=11,
+        calibration_id="cal-a", pose_seq=10, camera_seq=5, stationary_verified=False,
+    )
+    with pytest.raises(ValueError, match="Qualified stationary anchor receipt required"):
+        spatial.attach_anchored("robot-01", "ev-map-1", anchored_ev, bad_unverified)
+
+    good_receipt = replace(bad_unverified, stationary_verified=True)
+    # Delayed callback from a superseded origin is rejected before writing.
+    assert spatial.attach_anchored(
+        "robot-01", "ev-map-1", anchored_ev, good_receipt,
+        current_origin=(8, "odom-2"),
+    ) is False
+    assert spatial.last_anchored_seen("robot-01", "flat_key", now=when + 0.6) is None
+
+    # Valid current-origin stationary receipt persists across live -> historical -> stale.
+    assert spatial.attach_anchored(
+        "robot-01", "ev-map-1", anchored_ev, good_receipt,
+        current_origin=(7, "odom-1"),
+    ) is True
+    live = spatial.last_anchored_seen(
+        "robot-01", "flat_key", now=when + 0.6,
+        current_origin=(7, "odom-1"), current_anchor_id="tag-desk-a",
+        current_camera=(11, 5, 910_000), landmark_ttl_s=60.0,
+    )
+    assert live is not None and live.status == "live" and live.event_id == "ev-map-1"
+
+    hist = spatial.last_anchored_seen(
+        "robot-01", "flat_key", now=when + 5.0,
+        current_origin=(7, "odom-1"), current_anchor_id="tag-desk-a",
+        landmark_ttl_s=60.0,
+    )
+    assert hist is not None and hist.status == "historical"
+
+    stale = spatial.last_anchored_seen(
+        "robot-01", "flat_key", now=when + 65.0,
+        current_origin=(7, "odom-1"), current_anchor_id="tag-desk-a",
+        landmark_ttl_s=60.0,
+    )
+    assert stale is not None and stale.status == "stale"
+
+    # Moved start / re-anchor invalidates prior landmark until revalidated.
+    moved = spatial.last_anchored_seen(
+        "robot-01", "flat_key", now=when + 2.0,
+        current_origin=(7, "odom-1"), current_anchor_id="tag-desk-b",
+        landmark_ttl_s=60.0,
+    )
+    assert moved is not None and moved.status == "invalid_origin"
+    origin_reset = spatial.last_anchored_seen(
+        "robot-01", "flat_key", now=when + 2.0,
+        current_origin=(8, "odom-2"), current_anchor_id="tag-desk-a",
+        landmark_ttl_s=60.0,
+    )
+    assert origin_reset is not None and origin_reset.status == "invalid_origin"
+
+    # Revalidate under the new anchor & verify persistence across SQLite restart.
+    reval_when = when + 2.0
+    reval_ev = replace(
+        anchored_ev, observed_at=reval_when, body_boot=8, origin_id="odom-2",
+        anchor_id="tag-desk-b", camera_seq=6, camera_complete_us=920_000, x_mm=180,
+    )
+    reval_receipt = QualifiedAnchorReceipt(
+        anchor_id="tag-desk-b", body_boot=8, origin_id="odom-2", camera_boot=11,
+        calibration_id="cal-a", pose_seq=10, camera_seq=6, stationary_verified=True,
+    )
+    assert remember(db, "robot-01", "ev-map-2", reval_when, identity=(11, 6, 920_000))
+    assert spatial.attach_anchored(
+        "robot-01", "ev-map-2", reval_ev, reval_receipt, current_origin=(8, "odom-2"),
+    ) is True
+
+    restarted = SpatialMemory(MemoryStore(root, ["robot-01"]))
+    after_restart = restarted.last_anchored_seen(
+        "robot-01", "flat_key", now=reval_when + 1.0,
+        current_origin=(8, "odom-2"), current_anchor_id="tag-desk-b",
+        landmark_ttl_s=60.0,
+    )
+    assert after_restart is not None
+    assert after_restart.event_id == "ev-map-2"
+    assert after_restart.status == "historical"
+    assert after_restart.evidence.x_mm == 180
+    # Odometry query still never leaks map-anchored rows.
+    odom_after = restarted.last_seen("robot-01", "flat_key", now=reval_when + 1.0)
+    assert odom_after is not None and odom_after.event_id == "ev-odom"
+    assert odom_after.status == "pending_localization"

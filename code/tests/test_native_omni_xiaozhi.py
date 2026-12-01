@@ -10821,3 +10821,71 @@ async def test_native_asr_queue_drops_on_disconnect_and_generation_rollover(nati
         session2.closed = True
         worker2.cancel()
         await asyncio.gather(worker2, return_exceptions=True)
+
+
+async def test_native_omni_sessions_isolate_pets_and_keep_voice_identity_unqualified(
+    native, monkeypatch,
+):
+    """DRX-322: per-pet sessions isolate wires/personas/queues without faking voice ID."""
+    module, fake_bridge = native
+    monkeypatch.setattr(
+        fake_bridge,
+        "robot_for_device",
+        lambda dev: {"mac-01": "robot-01", "mac-02": "robot-02"}.get(dev),
+    )
+
+    conn1, _ = connection()
+    conn1.device_id = "mac-01"
+    conn1.session_id = "sess-01"
+    conn2, _ = connection()
+    conn2.device_id = "mac-02"
+    conn2.session_id = "sess-02"
+    fake_bridge.connections["mac-01"] = conn1
+    fake_bridge.connections["mac-02"] = conn2
+
+    try:
+        s1 = module.NativeOmniSession(
+            conn1, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+            model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+        )
+        s2 = module.NativeOmniSession(
+            conn2, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+            model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+        )
+        s1._voice_persona = "warm storyteller persona"
+        s2._voice_persona = "concise analytical persona"
+        s1.incoming.put_nowait(module.MicFrame(b"\x01\x00" * 160, True, 1.0))
+        s1.last_error = "ws_disconnected"
+
+        module._sessions["mac-01"] = s1
+        module._sessions["mac-02"] = s2
+        assert s1.wire is not s2.wire
+        assert s1._voice_persona != s2._voice_persona
+        assert s1.incoming.qsize() == 1
+        assert s2.incoming.qsize() == 0
+        assert s2.last_error is None
+
+        # Reconnecting robot-01 keeps its own session state isolated from robot-02.
+        conn1_retry, _ = connection()
+        conn1_retry.device_id = "mac-01"
+        conn1_retry.session_id = "sess-01-reconnected"
+        fake_bridge.connections["mac-01"] = conn1_retry
+        s1_retry = module.NativeOmniSession(
+            conn1_retry, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+            model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+        )
+        module._sessions["mac-01"] = s1_retry
+        assert module._sessions["mac-02"] is s2
+        assert s2.last_error is None
+
+        for dev in ("mac-01", "mac-02"):
+            st = module.status(dev)
+            assert st["native_voice_identity_qualified"] is False
+            assert st["per_pet_voice_selector_wired"] is False
+            assert st["head_audio_playback_acknowledged"] is False
+            assert st["tool_audio_playback_acknowledged"] is False
+    finally:
+        module._sessions.pop("mac-01", None)
+        module._sessions.pop("mac-02", None)
+        fake_bridge.connections.pop("mac-01", None)
+        fake_bridge.connections.pop("mac-02", None)
