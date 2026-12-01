@@ -4602,30 +4602,30 @@ class PetController:
         state = self.states[robot_id]
         scheduled_activity = change.kind == _ACTIVITY_RECONSIDERATION_KIND
         decide = getattr(self.conversation.chat, "proactive_decision", None)
-        history = self._build_proactive_history(
-            robot_id, change, context, offered_at=offered_at,
+        history = PetController._build_proactive_history(
+            self, robot_id, change, context, offered_at=offered_at,
             structured_initiative=callable(decide),
         )
         inspected_receipt: ProactiveToolReceipt | None = None
         state._proactive_receipt_snapshot = (None, -math.inf)
 
         if callable(decide):
-            choice = await self._timely_proactive_model(
-                lambda: decide(history), offered_at=offered_at,
+            choice = await PetController._timely_proactive_model(
+                self, lambda: decide(history), offered_at=offered_at,
             )
             if choice is None:
                 state.suppressed += 1
                 state.last_initiative_suppression = "event_expired_during_reasoning"
                 return None
             if choice["action"] == "inspect":
-                inspected_receipt = await self._execute_proactive_inspect(
-                    robot_id, state, choice["tool"], history,
+                inspected_receipt = await PetController._execute_proactive_inspect(
+                    self, robot_id, state, choice["tool"], history,
                     model_context_permitted=model_context_permitted,
                 )
                 if inspected_receipt is None:
                     return None
-                choice = await self._timely_proactive_model(
-                    lambda: decide(history), offered_at=offered_at,
+                choice = await PetController._timely_proactive_model(
+                    self, lambda: decide(history), offered_at=offered_at,
                 )
                 if choice is None:
                     state.suppressed += 1
@@ -4638,14 +4638,14 @@ class PetController:
                 if scheduled_activity:
                     state.last_activity_decision = "defer"
                 return None
-            await self._dispatch_proactive_face_cue(
-                robot_id, action=choice["action"], mood=choice.get("mood", "none"),
+            await PetController._dispatch_proactive_face_cue(
+                self, robot_id, action=choice["action"], mood=choice.get("mood", "none"),
                 model_context_permitted=model_context_permitted,
                 person_cue_fallback=person_cue_fallback,
             )
             if choice["action"] != "speak":
-                self._record_non_speak_decision(
-                    state, action=choice["action"],
+                PetController._record_non_speak_decision(
+                    self, state, action=choice["action"],
                     scheduled_activity=scheduled_activity,
                     context_permitted=model_context_permitted(),
                 )
@@ -4654,8 +4654,8 @@ class PetController:
                 state.last_activity_decision = "speak_candidate"
             return choice["text"]
 
-        text = await self._timely_proactive_model(
-            lambda: self.conversation.chat.reply(history), offered_at=offered_at,
+        text = await PetController._timely_proactive_model(
+            self, lambda: self.conversation.chat.reply(history), offered_at=offered_at,
         )
         if text is None:
             state.suppressed += 1
@@ -4666,8 +4666,8 @@ class PetController:
             if scheduled_activity:
                 state.last_activity_decision = "defer"
             return None
-        await self._dispatch_proactive_face_cue(
-            robot_id, action="speak", mood="none",
+        await PetController._dispatch_proactive_face_cue(
+            self, robot_id, action="speak", mood="none",
             model_context_permitted=model_context_permitted,
             person_cue_fallback=person_cue_fallback,
         )
@@ -4825,8 +4825,8 @@ class PetController:
             state.suppressed += 1
             state.last_initiative_suppression = "event_expired_during_reasoning"
             return None
-        mem_ok, mem_reason = self._private_memory_status(
-            robot_id, grants, private_memory_allowed=private_memory_allowed,
+        mem_ok, mem_reason = PetController._private_memory_status(
+            self, robot_id, grants, private_memory_allowed=private_memory_allowed,
         )
         if not mem_ok:
             state.suppressed += 1
@@ -4945,8 +4945,8 @@ class PetController:
         """Build the shared authorization predicate checked across model inference and TTS."""
         def speech_context_permitted() -> bool:
             now = time.monotonic()
-            ok, _ = self._private_memory_status(
-                robot_id, grants, private_memory_allowed=private_memory_allowed,
+            ok, _ = PetController._private_memory_status(
+                self, robot_id, grants, private_memory_allowed=private_memory_allowed,
             )
             return (
                 not self._closed and self.voice_monitor_ready
@@ -4962,8 +4962,8 @@ class PetController:
                 and state.generation == generation
                 and ok and (not private_memory_allowed
                             or self.settings.voice_memory_tools_enabled)
-                and self._media_context_current(
-                    robot_id, grants, camera_derived=camera_derived,
+                and PetController._media_context_current(
+                    self, robot_id, grants, camera_derived=camera_derived,
                     camera_generation=camera_generation,
                     camera_context_generation=camera_context_generation,
                     live_context_used=live_context_used,
@@ -5050,8 +5050,8 @@ class PetController:
         )
         if text is None:
             return
-        clean = self._validate_proactive_candidate_before_tts(
-            robot_id, state, text, change=change, generation=generation,
+        clean = PetController._validate_proactive_candidate_before_tts(
+            self, robot_id, state, text, change=change, generation=generation,
             offered_at=offered_at, recent_memory=recent_memory, grants=grants,
             private_memory_allowed=private_memory_allowed,
             live_context_used=live_context_used, room_context_used=room_context_used,
@@ -5063,8 +5063,8 @@ class PetController:
             robot, clean, permission_check=permitted,
             deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
         ):
-            await self._record_transmitted_proactive_speech(
-                robot_id, state, clean, change=change, generation=generation,
+            await PetController._record_transmitted_proactive_speech(
+                self, robot_id, state, clean, change=change, generation=generation,
                 scheduled_activity=scheduled_activity, room_context_used=room_context_used,
             )
 
@@ -5083,13 +5083,13 @@ class PetController:
             not (not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS)
             and change.kind != "battery_low"
         )
-        grants = self._capture_proactive_grants(
-            robot_id, camera_consent_generation=camera_consent_generation,
+        grants = PetController._capture_proactive_grants(
+            self, robot_id, camera_consent_generation=camera_consent_generation,
         )
-        newer_human_turn = self._newer_human_turn_checker(offered_at)
+        newer_human_turn = PetController._newer_human_turn_checker(self, offered_at)
         try:
-            precheck = self._proactive_precheck_reason(
-                robot_id, state, offered_at=offered_at, camera_derived=camera_derived,
+            precheck = PetController._proactive_precheck_reason(
+                self, robot_id, state, offered_at=offered_at, camera_derived=camera_derived,
                 camera_generation=camera_generation, non_focus_exempt=non_focus_exempt,
             )
             if precheck is not None:
@@ -5101,15 +5101,15 @@ class PetController:
                 return
             (recent_memory, context, private_memory_allowed,
              live_context_used, room_context_used, camera_context_generation) = gathered
-            mem_ok, mem_reason = self._private_memory_status(
-                robot_id, grants, private_memory_allowed=private_memory_allowed,
+            mem_ok, mem_reason = PetController._private_memory_status(
+                self, robot_id, grants, private_memory_allowed=private_memory_allowed,
             )
             if not mem_ok:
                 state.suppressed += 1
                 state.last_initiative_suppression = mem_reason
                 return
-            permitted = self._make_speech_context_permitted(
-                robot_id, state, generation=generation, offered_at=offered_at,
+            permitted = PetController._make_speech_context_permitted(
+                self, robot_id, state, generation=generation, offered_at=offered_at,
                 scheduled_activity=scheduled_activity, non_focus_exempt=non_focus_exempt,
                 grants=grants, private_memory_allowed=private_memory_allowed,
                 live_context_used=live_context_used, room_context_used=room_context_used,
@@ -5122,16 +5122,16 @@ class PetController:
                 state.last_initiative_suppression = "model_context_superseded"
                 return
             if social_peer_id is not None:
-                await self._dispatch_social_proactive_turn(
-                    robot_id, change, context, generation, offered_at=offered_at,
+                await PetController._dispatch_social_proactive_turn(
+                    self, robot_id, change, context, generation, offered_at=offered_at,
                     social_peer_id=social_peer_id, social_peer_generation=social_peer_generation,
                     camera_derived=camera_derived, camera_grant=grants.camera_grant,
                     camera_generation=camera_generation, permitted=permitted,
                     newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
                 )
                 return
-            await self._dispatch_single_proactive_turn(
-                robot_id, state, robot, change, context, generation,
+            await PetController._dispatch_single_proactive_turn(
+                self, robot_id, state, robot, change, context, generation,
                 offered_at=offered_at, scheduled_activity=scheduled_activity,
                 non_focus_exempt=non_focus_exempt, recent_memory=recent_memory, grants=grants,
                 private_memory_allowed=private_memory_allowed,
