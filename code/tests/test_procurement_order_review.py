@@ -53,6 +53,50 @@ def test_approved_owned_stepper_choice_does_not_order_second_drivetrain():
     assert result["strict_physical_release_approved"] is False
 
 
+def test_all_ordering_roles_reuse_canonical_source_and_verification_owners():
+    source = plan()
+    report = release.generate(source)
+    projection = release.first_robot_projection(report)
+    owners = {row["id"]: row for row in
+              projection["roles"] + projection["linked_decisions"]}
+    result = release.first_robot_order_review(source, report)
+    for row in result["roles"] + result["linked_decisions"]:
+        owner = owners[row["id"]]
+        for field in ("implementation_source", "implementation_test", "implementation_state"):
+            assert row[field] == owner[field]
+        assert row["tests_executed_by_order_generator"] is False
+    passive = next(row for row in result["roles"] if row["id"] == "haptic_driver")
+    assert passive["implementation_source_is_code"] is False
+    rendered = release.render_first_robot_order_review(result)
+    for row in result["roles"] + result["linked_decisions"]:
+        assert f"(../../{row['implementation_source']})" in rendered
+        assert f"(../../{row['implementation_test']})" in rendered
+    assert result["complete_robot_purchase_approved"] is False
+
+
+@pytest.mark.parametrize("bad", [None, "", "../outside.md", "/tmp/outside.md",
+                                  "code/nonexistent-order-driver.py"])
+@pytest.mark.parametrize("field", ["implementation_source", "implementation_test"])
+def test_order_review_rejects_missing_or_unsafe_source_owner(monkeypatch, bad, field):
+    source = plan()
+    report = release.generate(source)
+    projection = release.first_robot_projection(report)
+    projection["roles"][0][field] = bad
+    monkeypatch.setattr(release, "first_robot_projection", lambda _report: projection)
+    with pytest.raises(ValueError, match="ordering source reference"):
+        release.first_robot_order_review(source, report)
+
+
+def test_order_review_requires_classification_for_linked_assembly(monkeypatch):
+    source = plan()
+    report = release.generate(source)
+    projection = release.first_robot_projection(report)
+    projection["linked_decisions"][0]["implementation_state"] = ""
+    monkeypatch.setattr(release, "first_robot_projection", lambda _report: projection)
+    with pytest.raises(ValueError, match="implementation classification"):
+        release.first_robot_order_review(source, report)
+
+
 def test_published_spec_and_listing_quote_can_be_reviewed_before_calibration():
     result = review()
     roles = {row["id"]: row for row in result["roles"]}

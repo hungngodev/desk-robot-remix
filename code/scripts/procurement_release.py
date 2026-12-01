@@ -1030,6 +1030,27 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
                           "parent_cost_role_key": by_id[parent]["cost_role_key"],
                           "additional_purchase_quantity": quantity,
                           "cost_role_key": by_id[parent]["cost_role_key"] + ":" + ident})
+    # Reuse the existing source-ownership projection; never maintain a second
+    # hand-written mapping of purchases to drivers, wiring or mechanical work.
+    projection = first_robot_projection(report)
+    owners = {row["id"]: row for row in
+              [*projection["roles"], *projection["linked_decisions"]]}
+    for row in [*roles, *decisions]:
+        owner = owners.get(row["id"], {})
+        for field in ("implementation_source", "implementation_test"):
+            path = owner.get(field)
+            if (not isinstance(path, str) or not path
+                    or Path(path).is_absolute() or ".." in Path(path).parts
+                    or not (ROOT / path).is_file()
+                    or ROOT.resolve() not in (ROOT / path).resolve().parents):
+                raise ValueError("Missing or unsafe ordering source reference: " + row["id"])
+            row[field] = path
+        state = owner.get("implementation_state")
+        if not isinstance(state, str) or not state.strip():
+            raise ValueError("Missing ordering implementation classification: " + row["id"])
+        row["implementation_state"] = state
+        row["implementation_source_is_code"] = row["implementation_source"].startswith("code/")
+        row["tests_executed_by_order_generator"] = False
     lines = []
     for row in [*roles, *decisions]:
         quantity = row.get("additional_purchase_quantity", row.get(
@@ -1121,6 +1142,13 @@ def render_first_robot_order_review(review: dict) -> str:
                       "Reconfirm the actual variant, quantity and checkout total.", ""]
         if row.get("published_compatibility"):
             lines += [row["published_compatibility"], ""]
+        for field, label in (("implementation_source", "Source owner"),
+                             ("implementation_test", "Verification source")):
+            path = row[field]
+            lines += [f"- {label}: [{path}](../../{path})"]
+        lines += [f"- Source classification: `{row['implementation_state']}`. "
+                  "These are source references; this generator does not run tests "
+                  "or qualify the received part."]
         lines += [f"- [Compatibility source {index}]({url})"
                   for index, url in enumerate(row.get("spec_sources", []), 1)]
         lines += ["- Sourcing: " + text for text in row["sourcing_blockers"]]
