@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <vector>
 
 // Narrow host fake for real BerryImu.cpp compiled under ARDUINO=1.
@@ -26,7 +27,18 @@ class TwoWire {
   // Devices are absent until explicitly attached by a fixture. Disconnecting
   // preserves the simulated register contents for recovery tests.
   void set_connected(std::uint8_t address, bool connected) {
+    if (connected) (void)registers_for(address);
     connected_[address] = connected;
+  }
+
+  // Preserve the legacy fixture banks for the first address in each group.
+  // Additional devices have independent state, including read-to-clear IRQs.
+  std::array<std::uint8_t, 256>& registers_for(std::uint8_t address) {
+    auto& owner = address < 0x20 ? extra_owner_ : primary_owner_;
+    if (owner < 0) owner = address;
+    if (owner == address)
+      return address < 0x20 ? extra_registers : registers;
+    return additional_registers_[address];
   }
 
   void beginTransmission(std::uint8_t address) {
@@ -56,7 +68,7 @@ class TwoWire {
     if (bytes_.size() != 2) return 4;
     writes.push_back({address_, bytes_[0], bytes_[1]});
     if (static_cast<int>(bytes_[0]) != ignore_write_reg)
-      bank(address_)[bytes_[0]] = bytes_[1];
+      registers_for(address_)[bytes_[0]] = bytes_[1];
     return 0;
   }
   std::size_t requestFrom(std::uint8_t address, std::size_t count,
@@ -77,7 +89,7 @@ class TwoWire {
         static_cast<int>(read_register) == reject_read_reg) return 0;
     remaining_ = static_cast<int>(read_register) == partial_read_reg
         ? count - 1U : count;
-    auto& values = bank(read_address_);
+    auto& values = registers_for(read_address_);
     for (std::size_t i = 0; i < remaining_; ++i) {
       const auto reg = static_cast<std::uint8_t>(read_register + i);
       rx_buffer_[i] = values[reg];
@@ -102,9 +114,9 @@ class TwoWire {
   }
 
  private:
-  std::array<std::uint8_t, 256>& bank(std::uint8_t address) {
-    return address < 0x20 ? extra_registers : registers;
-  }
+  int primary_owner_ = -1;
+  int extra_owner_ = -1;
+  std::map<std::uint8_t, std::array<std::uint8_t, 256>> additional_registers_;
   std::array<bool, 256> connected_{};
   std::uint8_t address_ = 0;
   std::uint8_t read_address_ = 0;
