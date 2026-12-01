@@ -136,7 +136,10 @@ def test_lan_address_keeps_authenticated_head_configuration(configure, monkeypat
 @pytest.fixture
 def provisioning(configure, monkeypatch, tmp_path):
     (tmp_path / "config").mkdir()
-    (tmp_path / "config/xiaozhi.local.example.yaml").write_text("server: {}\n")
+    (tmp_path / "config/xiaozhi.local.example.yaml").write_text(
+        "read_config_from_api: false\nserver:\n  auth:\n    enabled: true\n"
+        "    allowed_devices: []\n"
+    )
     target = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
     target.parent.parent.mkdir(parents=True)
     monkeypatch.setattr(configure, "ROOT", tmp_path)
