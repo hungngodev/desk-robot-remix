@@ -797,27 +797,43 @@ static void both_receivers_and_coils_respect_stop() {
 }
 
 static void drive_expiry_stops_coils_even_with_keepalive() {
-  desk_robot::CliffGuard guard;
-  guard.configure(config());
-  fresh(guard, 0);
-  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
-  desk_robot::StepperDrive motor;
-  send(body, "rearm", 0, true);
-  send(body, "arm", 0);
-  send(body, "drive 40 40 50", 0);
-  // At t=0 the initial calibration sweep has already provided sensor
-  // conversions. Replaying those same timestamps is now correctly rejected
-  // as a duplicate, so only advance truly fresh sweeps from t=1 onward.
-  for (std::uint32_t ms = 1; ms < 50; ++ms) {
-    fresh(guard, ms);
-    body.tick(ms);
-    motor.update(ms * 1000, body.state().left, body.state().armed);
+  for (const std::uint32_t duration : {50U, 250U}) {
+    desk_robot::CliffGuard guard;
+    guard.configure(config());
+    fresh(guard, 0);
+    desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
+    desk_robot::StepperDrive motor;
+    CHECK(send(body, "rearm", 0, true) == "OK rearm");
+    CHECK(send(body, "arm", 0) == "OK arm");
+    CHECK(send(body, "drive 40 40 " + std::to_string(duration), 0).find("OK drive") == 0);
+    // Only advance genuinely new safety sweeps. One keepalive at 100 ms
+    // puts the 250 ms permit ahead of the separate 200 ms communication
+    // timeout; the original short-permit case keeps its 49 ms keepalive.
+    for (std::uint32_t ms = 1; ms < duration; ++ms) {
+      fresh(guard, ms);
+      if (ms == (duration == 250U ? 100U : 49U))
+        CHECK(send(body, "keepalive", ms) == "OK keepalive");
+      body.tick(ms);
+      motor.update(ms * 1000, body.state().left, body.state().armed);
+    }
+    CHECK(body.state().armed && body.state().left == 40 && body.state().right == 40);
+    CHECK(body.drive_remaining(duration - 1U) == 1U);
+    CHECK(motor.mask() != 0);
+    fresh(guard, duration);
+    body.tick(duration);
+    CHECK(body.state().armed && body.state().left == 0 && body.state().right == 0);
+    CHECK(body.drive_remaining(duration) == 0U);
+    CHECK(motor.update(duration * 1000, body.state().left, body.state().armed) == 0);
+    // Communication recovery cannot extend or restart the expired drive.
+    for (std::uint32_t ms = duration + 1U; ms <= duration + 5U; ++ms) {
+      fresh(guard, ms);
+      CHECK(send(body, "keepalive", ms) == "OK keepalive");
+      body.tick(ms);
+      CHECK(body.state().left == 0 && body.state().right == 0);
+      CHECK(body.drive_remaining(ms) == 0U);
+      CHECK(motor.update(ms * 1000, body.state().left, body.state().armed) == 0);
+    }
   }
-  CHECK(motor.mask() != 0);
-  send(body, "keepalive", 49);
-  body.tick(50);
-  CHECK(body.state().armed && body.state().left == 0);
-  CHECK(motor.update(50000, body.state().left, body.state().armed) == 0);
 }
 
 static void measured_local_calibration_is_atomic_and_never_arms() {
