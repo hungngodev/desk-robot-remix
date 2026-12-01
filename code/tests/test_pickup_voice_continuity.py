@@ -140,8 +140,7 @@ async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
     fleet, tmp_path, monkeypatch, failed_kind,
 ):
     """Exercise actual body dispatch, handling, speaker abort and attention together."""
-    fleet.mode = "hardware"
-    fleet.pet_quiet_hours = None
+    fleet = fleet.model_copy(update={"mode": "hardware", "pet_quiet_hours": None})
     robot = fleet.robot("robot-01")
     robot.handling_interactions_qualified = True
     robot.handling_thresholds_calibrated = True
