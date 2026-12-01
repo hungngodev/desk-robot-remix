@@ -50,17 +50,17 @@ and [Broadcom APDS-9960 product documentation](https://www.broadcom.com/products
 
 ### GitHub findings were acted on
 
-**41 specific PR review threads** have evidence replies and were resolved in
+**42 specific PR review threads** have evidence replies and were resolved in
 this follow-through. This includes the newly implemented camera gate, host,
 simulator and station fixes, and recovered calibration, touch, slip-detection,
 receipt-ordering and motion-generation changes whose production paths and
 regressions now close their original findings. A closure is not a claim that
-all 41 fixes were newly invented here, nor that every other thread is closed.
+all 42 fixes were newly invented here, nor that every other thread is closed.
 The following links are the posted evidence, rather than a private read-only
 review count:
 
 <details>
-<summary>41 posted review resolutions</summary>
+<summary>42 posted review resolutions</summary>
 
 - [Finding 4703539036](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744781041)
 - [Finding 4706002981](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747327543)
@@ -87,6 +87,7 @@ review count:
 - [Finding 4730498881](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744784539)
 - [Finding 4730507495](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747328273)
 - [Finding 4730543852](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4744785151)
+- [Finding 4730601545](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747440490)
 - [Finding 4730661970](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747328533)
 - [Finding 4730677248](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747328808)
 - [Finding 4730696859](https://github.com/hungngodev/desk-robot-remix/pull/17#discussion_r4747329101)
@@ -198,6 +199,33 @@ Two further focused commits are ready for their own published checks:
   The **257** relevant procurement/inventory cases passed in 3.40 seconds.
   Quantities, partial prices, strict release gates and the source-of-truth
   ownership register are unchanged.
+
+### Pack ordering eligibility is now a separate decision
+
+`c150893b62ca494079a1806af4a4af8402f0b91d` passed all five jobs in
+[run 46542842967](https://github.com/hungngodev/desk-robot-remix/actions/runs/46542842967).
+The maximum-permit review was then resolved with its posted evidence, bringing
+the current linked count to **42**.
+
+`822c3b5c` separates the vendor pack screen's ordering-specification decision
+from installed power qualification. `pack_purchase_eligible_from_published_specs`
+can be true when a complete protected pack fits the declared cavity and load,
+has adequate published pack/connector/lead current ratings and the specified
+10k NTC, and has an exact terminal map matching the selected harness.
+`pack_purchase_spec_blockers` names missing or inadequate specifications.
+Physical blockers remain in their own list; neither the installed power-path
+qualification nor checkout/budget approval can become true through this screen.
+The legacy whole-power-path flag remains false rather than being reused as a
+pack-only verdict. The existing CAD envelope and power-sizing math are reused.
+
+The **415** focused pack, supply, integrated 1S, inspection and ordering cases
+passed in 0.88 seconds. The explicit positive unit/CLI fixture is synthetic;
+negative cases cover missing ratings, insufficient current, protection/NTC,
+missing/mismatched pin roles and invalid or nonfitting dimensions. No real pack
+or charger was newly selected, and no price, stock or physical result was invented.
+The [power guide](../hardware/one-robot-power-gate.md) now explains which ordering
+facts are still missing without treating prior physical trials as a universal
+prerequisite to selecting every pack. This follow-up needs its own remote run.
 
 ### Complete shopping decision still requires exact inputs
 
