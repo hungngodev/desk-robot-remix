@@ -4,8 +4,14 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from .observation_policy import receipt_age_is_current
+from .personality_policy import (
+    PersonalityProfile,
+    fleet_speech_elapsed,
+    profile_waits_beyond_fleet_floor,
+)
 
 
 def _valid_clock_value(value: object) -> bool:
@@ -194,3 +200,121 @@ def event_window_has_capacity(
         ]:
             del entries[expired]
     return key in entries or len(entries) < _EVENT_WINDOW_CAPACITY
+
+
+@dataclass(frozen=True)
+class ActivityLocalVetoInput:
+    """Immutable snapshot evaluated for deterministic activity reconsideration."""
+
+    now: float
+    group_last_spoken: float
+    personality_wait_anchor: float | None
+    personality_profile: PersonalityProfile
+    speech_cooldown: float
+    local_quiet: bool
+    scheduled_quiet: bool
+    dock_charging_inhibited: bool | Callable[[], bool]
+    last_battery_low: bool | None
+
+
+@dataclass(frozen=True)
+class ActivityLocalVetoResult:
+    """First matching local veto reason and synchronous anchor update."""
+
+    reason: str | None
+    personality_wait_anchor: float | None
+
+
+def evaluate_activity_local_veto(
+    inputs: ActivityLocalVetoInput,
+) -> ActivityLocalVetoResult:
+    """Pure ordered local activity veto matching PetController lazy evaluation."""
+    elapsed = fleet_speech_elapsed(inputs.now, inputs.group_last_spoken)
+    anchor = inputs.personality_wait_anchor
+    if (
+        anchor is not None
+        and math.isfinite(inputs.group_last_spoken)
+        and inputs.group_last_spoken < anchor
+    ):
+        anchor = inputs.group_last_spoken
+    wait_elapsed = (
+        fleet_speech_elapsed(inputs.now, anchor)
+        if anchor is not None else None
+    )
+
+    def _dock_blocked() -> bool:
+        probe = inputs.dock_charging_inhibited
+        return bool(probe() if callable(probe) else probe)
+
+    def _personality_wait() -> bool:
+        nonlocal anchor
+        waits = profile_waits_beyond_fleet_floor(
+            inputs.personality_profile,
+            elapsed=elapsed, base=inputs.speech_cooldown,
+            wait_elapsed=wait_elapsed,
+        )
+        if waits and anchor is None and math.isfinite(inputs.group_last_spoken):
+            anchor = inputs.group_last_spoken
+        return waits
+
+    reason = first_initiative_veto(
+        *quiet_veto_rules(
+            local_quiet=bool(inputs.local_quiet),
+            scheduled_quiet=bool(inputs.scheduled_quiet),
+        ),
+        ("dock_charging_inhibited", _dock_blocked),
+        ("battery_low", lambda: bool(inputs.last_battery_low)),
+        ("invalid_fleet_speech_clock", lambda: elapsed is None),
+        ("personality_cooldown", _personality_wait),
+    )
+    return ActivityLocalVetoResult(reason=reason, personality_wait_anchor=anchor)
+
+
+_OSCILLATION_VERBS = frozenset({
+    "moved", "moving", "swaying", "swayed", "shifting", "shifted",
+    "fluttering", "fluttered", "waving", "waved", "rustling", "rustled",
+})
+_STATE_CHANGE_GUARDS = frozenset({
+    "not", "no", "never", "left", "right",
+    "vanished", "disappeared", "removed", "picked", "dropped", "fell",
+    "approached",
+})
+
+
+def visual_episode_identity(
+    kind: str,
+    description: str,
+    *,
+    source_epoch: str = "",
+    region_key: str = "",
+) -> str:
+    """Conservative visual episode key scoping recurring paraphrases to one epoch+region."""
+    normalized = " ".join(description.casefold().split())
+    if not normalized.isascii():
+        return f"{source_epoch}|{region_key}|{kind}|{normalized}"
+    canonical = re.sub(
+        r"\b(?:by|beside|next\s+to|close\s+to|adjacent\s+to)\b", "near", normalized,
+    )
+    words = re.findall(r"[a-z0-9]+", canonical)
+    has_state_guard = any(w in _STATE_CHANGE_GUARDS for w in words)
+    content: list[str] = []
+    for word in words:
+        if word in _CAMERA_SCENE_FILLER:
+            continue
+        if (
+            not has_state_guard
+            and len(word) >= 5
+            and word.endswith("s")
+            and not word.endswith(("ss", "us", "is"))
+        ):
+            word = word[:-1]
+        if not has_state_guard and word in _OSCILLATION_VERBS:
+            word = "oscillated"
+        content.append(word)
+    if len(content) < 2:
+        sig = normalized
+    elif any(word in _CAMERA_SCENE_ORDER_SENSITIVE for word in words):
+        sig = " ".join(content)
+    else:
+        sig = " ".join(sorted(content))
+    return f"{source_epoch}|{region_key}|{kind}|{sig}"

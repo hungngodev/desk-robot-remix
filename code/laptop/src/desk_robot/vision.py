@@ -18,6 +18,39 @@ from PIL import Image
 
 from .scene_motion import consistent_change_mask, registered_scene_change_mask, scene_change_mask
 
+_MAX_RECURRING_REGIONS = 64
+
+
+def _mask_region_and_polarity(mask: bytes) -> tuple[str, int, int]:
+    """Compute coarse 4x3 active tile key, dominant polarity (1/2/3), and changed mass."""
+    active_cells: list[str] = []
+    bright = 0
+    dark = 0
+    for ty in range(3):
+        for tx in range(4):
+            cell_hits = 0
+            for y in range(ty * 16, (ty + 1) * 16):
+                row_offset = y * 64 + tx * 16
+                for px in mask[row_offset:row_offset + 16]:
+                    if px == 1:
+                        bright += 1
+                        cell_hits += 1
+                    elif px == 2:
+                        dark += 1
+                        cell_hits += 1
+            if cell_hits >= 4:
+                active_cells.append(f"{tx}:{ty}")
+    mass = bright + dark
+    if not active_cells and mass > 0:
+        active_cells.append("sparse")
+    if bright > dark * 2:
+        polarity = 1
+    elif dark > bright * 2:
+        polarity = 2
+    else:
+        polarity = 3
+    return ",".join(active_cells[:6]), polarity, mass
+
 
 def valid_visual_text(value: object, min_chars: int, max_chars: int) -> TypeGuard[str]:
     """Require bounded, encodable text before it crosses a model or speech boundary."""
@@ -241,6 +274,9 @@ class VisualChangeGate:
         self._pixel_baseline: bytes | None = None
         self._candidate_mask: bytes | None = None
         self._hits = 0
+        self._recurring_regions: dict[str, tuple[int, int, set[int]]] = {}
+        self.last_region_key: str = ""
+        self.last_is_recurring_nuisance: bool = False
 
     def reset(self) -> None:
         """Forget visual JPEG/pixel baseline without changing measured thresholds.
@@ -252,6 +288,31 @@ class VisualChangeGate:
         self._pixel_baseline = None
         self._candidate_mask = None
         self._hits = 0
+        self._recurring_regions.clear()
+        self.last_region_key = ""
+        self.last_is_recurring_nuisance = False
+
+    def _record_confirmed_region(self, mask: bytes) -> None:
+        region_key, polarity, mass = _mask_region_and_polarity(mask)
+        self.last_region_key = region_key
+        prev = self._recurring_regions.pop(region_key, None)
+        if prev is None:
+            if len(self._recurring_regions) >= _MAX_RECURRING_REGIONS:
+                oldest = next(iter(self._recurring_regions))
+                del self._recurring_regions[oldest]
+            self._recurring_regions[region_key] = (1, mass, {polarity})
+            self.last_is_recurring_nuisance = False
+            return
+        hits, prev_mass, polarities = prev
+        mass_similar = abs(mass - prev_mass) <= max(12, int(0.30 * max(prev_mass, 1)))
+        if not mass_similar:
+            self._recurring_regions[region_key] = (1, mass, {polarity})
+            self.last_is_recurring_nuisance = False
+            return
+        polarities.add(polarity)
+        hits += 1
+        self._recurring_regions[region_key] = (hits, mass, polarities)
+        self.last_is_recurring_nuisance = hits >= 3 and len(polarities) >= 2
 
     @staticmethod
     def _reduced(jpeg: bytes) -> bytes:
@@ -314,6 +375,7 @@ class VisualChangeGate:
         self._hits += 1
         if self._hits < self.confirmations:
             return None
+        self._record_confirmed_region(mask)
         baseline = self._baseline
         self._pixel_baseline, self._baseline, self._hits = current, jpeg, 0
         self._candidate_mask = None

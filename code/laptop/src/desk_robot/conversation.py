@@ -939,19 +939,26 @@ class Conversation:
         live_media_allowed = (
             self.settings.mode != "hardware" or self.settings.voice_vision_tools_enabled
         )
-        read_timeline = getattr(
-            getattr(self.multimodal, "hub", None), "interaction_timeline", None,
-        )
+        hub = getattr(self.multimodal, "hub", None)
+        atomic_read = getattr(hub, "interaction_timeline_with_room_stamp", None)
+        read_timeline = getattr(hub, "interaction_timeline", None)
+        atomic_stamp: tuple[float, int] | None = None
+        used_atomic = False
         # Optional context failure must not strand the speaker lease.
         try:
-            raw = (
-                read_timeline(
-                    robot_id, time.monotonic(),
-                    limit=remaining if live_media_allowed else 16,
-                ) if callable(read_timeline) else []
-            )
+            read_limit = remaining if live_media_allowed else 16
+            if callable(atomic_read):
+                raw, atomic_stamp = atomic_read(
+                    robot_id, time.monotonic(), limit=read_limit,
+                )
+                used_atomic = True
+            elif callable(read_timeline):
+                raw = read_timeline(robot_id, time.monotonic(), limit=read_limit)
+            else:
+                raw = []
         except Exception:
             raw = []
+            atomic_stamp = None
         if live_media_allowed:
             timeline = raw
             # Record admission even if consent changes during the hub read.
@@ -964,15 +971,20 @@ class Conversation:
         if not self.settings.room_station_context_enabled:
             timeline = [item for item in timeline if item.get("channel") != "room_station"]
         elif any(item.get("channel") == "room_station" for item in timeline):
-            hub = getattr(self.multimodal, "hub", None)
-            stamp = getattr(hub, "admitted_room_stamp", None)
-            if callable(stamp) and (info := stamp()) is not None:
+            info = atomic_stamp
+            if not used_atomic:
+                stamp = getattr(hub, "admitted_room_stamp", None)
+                info = stamp() if callable(stamp) else None
+            if info is not None:
                 received_at, conn_epoch = info
                 consent.admit_room(
                     received_at=received_at, connection_epoch=conn_epoch,
                 )
             else:
-                consent.admit_room()
+                # Never admit unscoped room context after disconnect/regrant race.
+                timeline = [
+                    item for item in timeline if item.get("channel") != "room_station"
+                ]
         return timeline
 
     def _group_live_cues(
