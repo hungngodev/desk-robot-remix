@@ -129,10 +129,16 @@ async def measure(head, robot_id: str, *, seconds: float = 15,
     while clock() < deadline and phase != "complete":
         try:
             remaining = deadline - clock()
+            if remaining <= 0:
+                break
             sample = await asyncio.wait_for(
                 head.audio_reference_status(),
-                timeout=min(1.0, max(0.05, remaining)),
+                timeout=min(1.0, remaining),
             )
+            now = clock()
+            if now >= deadline:
+                errors.append("Sense privacy receipt arrived at or after trial deadline")
+                break
             if not _valid(sample, robot_id):
                 raise ValueError("Untrusted Sense privacy receipt")
             if previous is not None:
@@ -152,7 +158,6 @@ async def measure(head, robot_id: str, *, seconds: float = 15,
                 if sample["microphone_privacy_epoch"] != expected_epoch:
                     errors.append("Unobserved or inconsistent BOOT privacy transition")
                     break
-            now = clock()
             accepted += 1
             if first is None:
                 first = sample

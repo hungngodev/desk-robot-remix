@@ -6,7 +6,7 @@ import sqlite3
 import time
 from io import BytesIO
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, create_autospec
 
 import pytest
 from desk_robot.api import create_app
@@ -155,7 +155,8 @@ def test_social_autonomy_revoke_and_regrant_cannot_revive_queued_speech():
         seen_permission.append(permission_check())
         return []
 
-    pet.conversation = SimpleNamespace(run=fake_run)
+    pet.conversation = create_autospec(Conversation, instance=True, spec_set=True)
+    pet.conversation.run.side_effect = fake_run
     pet.memory = None
     asyncio.run(pet._speak_social(
         settings.robots[0].id, SceneChange("key", "A brass key appeared", 0.9), 1,
@@ -164,6 +165,12 @@ def test_social_autonomy_revoke_and_regrant_cannot_revive_queued_speech():
         camera_derived=False, newer_human_turn=lambda: False,
     ))
     assert seen_permission == [True, False]
+    pet.conversation.run.assert_awaited_once()
+    call = pet.conversation.run.await_args
+    assert call.args[0] == [r.id for r in settings.robots]
+    assert call.kwargs["utterances"] == 2
+    assert call.kwargs["origin"] == "autonomous_social"
+    assert callable(call.kwargs["segment_sent"])
 
 
 def test_low_battery_and_dock_inhibit_veto_scheduled_activity_and_speech():
@@ -183,8 +190,18 @@ def test_low_battery_and_dock_inhibit_veto_scheduled_activity_and_speech():
     }
     pet.is_quiet = lambda _rid: False
     assert pet._activity_local_veto(robot_id, 100.0) == "battery_low"
-    pet._states[robot_id].last_battery_low = False
+    state = pet._states[robot_id]
+    state.dock_guard.inhibited = True
+    assert pet._activity_local_veto(robot_id, 100.0) == "dock_charging_inhibited"
+    state.last_battery_low = False
+    assert pet._activity_local_veto(robot_id, 100.0) == "dock_charging_inhibited"
+    state.dock_guard.inhibited = False
     assert pet._activity_local_veto(robot_id, 100.0) is None
+    for flag in ("dock_seated", "dock_contact_present", "dock_input_good", "dock_charge_indicated"):
+        setattr(state, flag, True)
+        assert pet._activity_local_veto(robot_id, 100.0) == "dock_charging_inhibited", flag
+        setattr(state, flag, False)
+        assert pet._activity_local_veto(robot_id, 100.0) is None
 
 
 @pytest.mark.asyncio
@@ -532,6 +549,7 @@ async def test_camera_off_on_blocks_regranted_vlm_overlap_until_revoked_call_exi
     entered_first = asyncio.Event()
     cancelled_first = asyncio.Event()
     release_first = asyncio.Event()
+    first_exited = asyncio.Event()
     active_calls = 0
     max_concurrent = 0
 
@@ -552,6 +570,8 @@ async def test_camera_off_on_blocks_regranted_vlm_overlap_until_revoked_call_exi
                 return "fresh authorized answer"
             finally:
                 active_calls -= 1
+                if question == "First question":
+                    first_exited.set()
 
     robot_id = settings.robots[0].id
     heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
@@ -581,7 +601,9 @@ async def test_camera_off_on_blocks_regranted_vlm_overlap_until_revoked_call_exi
 
         # Once the pre-revocation call settles locally, a newly authorized query succeeds.
         release_first.set()
-        await asyncio.sleep(0.02)
+        await asyncio.wait_for(first_exited.wait(), timeout=1.0)
+        assert active_calls == 0
+        assert orch.hub.recent_tool_context(robot_id, time.monotonic()) == []
         result = await orch.look(robot_id, "Third question after settlement")
         assert result["answer"] == "fresh authorized answer"
         assert max_concurrent == 1
