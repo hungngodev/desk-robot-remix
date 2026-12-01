@@ -685,7 +685,9 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         return visual.status(robot_id)
 
     @app.post("/v1/pet/{robot_id}/look", dependencies=[Depends(authorize)])
-    async def vision_question(robot_id: str, request: VisionQuestion):
+    async def vision_question(
+        robot_id: str, request: VisionQuestion, http_request: Request,
+    ):
         """One authenticated real camera plus local VLM tool invocation.
 
         This endpoint has no body movement or charger permission. Tool token
@@ -695,8 +697,28 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         visual = getattr(app.state.runtime, "multimodal", None)
         if visual is None:
             raise OperationError("No physically connected multimodal vision runtime")
+        marked_receipt = http_request.headers.get("x-desk-robot-tool-receipt") == "1"
+        if marked_receipt:
+            owner = requested_tool_context(http_request, robot_id)
+            current_tool_context(owner, robot_id, "Voice visual tool receipt missing or superseded")
+
+            def turn_is_current() -> bool:
+                try:
+                    current_tool_context(owner, robot_id, "Voice visual tool superseded")
+                except HTTPException:
+                    return False
+                return True
+
         try:
-            return await visual.look(robot_id, request.question)
+            if not marked_receipt:
+                return await visual.look(robot_id, request.question)
+            # The owner must remain valid inside the VLM path, before it
+            # publishes a visual receipt, not just after the HTTP response.
+            answer = await visual.look(
+                robot_id, request.question, turn_is_current=turn_is_current,
+            )
+            current_tool_context(owner, robot_id, "Voice visual tool superseded")
+            return answer
         except RuntimeError as exc:
             # A newer human utterance can cancel a slow previous visual
             # answer. Return an explicit conflict, never old model text.

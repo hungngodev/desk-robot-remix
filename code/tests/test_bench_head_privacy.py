@@ -309,3 +309,28 @@ async def test_privacy_cycle_requires_observed_full_muted_interval():
     assert not report["software_boot_privacy_cycle_observed"]
     assert report["errors"] == ["Muted interval was too short"]
     assert len(notices) == 1
+
+
+@pytest.mark.parametrize("receipt_time, expected", [(0.409, True), (0.41, False), (0.42, False)])
+async def test_privacy_cycle_receipt_deadline(receipt_time, expected):
+    timer = Clock()
+
+    class DelayedHead(Head):
+        async def audio_reference_status(self):
+            row = await super().audio_reference_status()
+            if self.calls == len(CYCLE):
+                timer.now = receipt_time
+            return row
+
+    report = await bench.measure(
+        DelayedHead(CYCLE), "robot-01", seconds=0.41, poll_period_s=0.05,
+        hold_min_s=0.18, quiet_grace_s=0.04, clock=timer, sleeper=timer.sleep,
+    )
+    assert report["software_boot_privacy_cycle_observed"] is expected
+    assert report["post_unmute_microphone_reads_resumed"] is expected
+    assert report["polls_accepted"] == (9 if expected else 8)
+    assert report["physical_audio_privacy_qualified"] is False
+    assert report["actual_network_audio_cutoff_verified"] is False
+    if not expected:
+        assert report["last_phase"] == "await_resume"
+        assert "Sense privacy receipt arrived at or after trial deadline" in report["errors"]

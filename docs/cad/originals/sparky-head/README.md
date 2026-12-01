@@ -28,9 +28,14 @@ For our use: measure an insert for the owned 0.96-inch OLED in the source 1.3-in
 window; Sense/camera/audio mount and clearance; microphone path; camera aperture
 and angle; small rover mount and retention. The front LED hole is not a verified
 camera mount. Keep the original main shell shape; no whole-case scaling. The
-source's battery base and raw-LiPo circuit are **not** our power-bank architecture,
-and its full magnet set is not automatically in our BOM. A small retaining mount
-must be designed and priced before the print manifest is final.
+source's battery base and raw-LiPo circuit are historical reference geometry,
+not the selected protected 1S power system. The old USB power-bank design is
+historical. Follow the [protected power circuit](../../../hardware/2026-11-17-one-pet-protected-power-circuit.md)
+and record actual pack, connector and enclosure measurements in the
+[Fusion measurement sheet](../../FUSION_MEASUREMENT_SHEET.md); nominal source
+dimensions are not permission to reuse the source battery envelope. The full
+magnet set is not automatically in our BOM. A small retaining mount must be
+designed and priced before the print manifest is final.
 
 No geometry repaired, modified, sliced or physically verified. Read the
 [product definition](../../../product-definition.md) before printing.

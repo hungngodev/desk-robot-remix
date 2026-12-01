@@ -103,8 +103,10 @@ async def _inspect_frame(http: httpx.AsyncClient, robot_id: str) -> tuple[int, i
     frame.raise_for_status()
     jpeg = frame.content
     headers = frame.headers
+    content_type = headers.get("content-type", "").partition(";")[0].strip().lower()
     if (headers.get("x-desk-robot-id") != robot_id
-            or not headers.get("content-type", "").startswith("image/jpeg")
+            or len(headers.get_list("content-type")) != 1
+            or content_type != "image/jpeg"
             or not 10 <= len(jpeg) <= 1_000_000
             or not jpeg.startswith(b"\xff\xd8")
             or not jpeg.endswith(b"\xff\xd9")):
