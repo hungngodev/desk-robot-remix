@@ -81,3 +81,49 @@ def test_launcher_accepts_unprovisioned_sibling(launcher, unmapped):
     assert launcher.fleet_device_and_voice_maps(robots) == (
         {"robot-01": "head-01"}, {"robot-01": "af_heart"},
     )
+
+
+@pytest.mark.parametrize("bad_id", ["", " ", "../robot", "robot/01", "robot 01", "robot.01"])
+def test_launcher_rejects_invalid_private_robot_ids(launcher, bad_id):
+    robots = [{"id": bad_id, "device_id": "head-01", "voice": "af_heart"}]
+    with pytest.raises(ValueError, match="Provisioned robot needs an ID, device and Kokoro voice"):
+        launcher.fleet_device_and_voice_maps(robots)
+
+
+def test_launcher_rejects_case_colliding_robot_ids(launcher):
+    robots = [
+        {"id": "Robot-01", "device_id": "head-01", "voice": "af_heart"},
+        {"id": "robot-01", "device_id": "head-02", "voice": "af_bella"},
+    ]
+    with pytest.raises(ValueError, match="Xiaozhi device and robot identities must be unique"):
+        launcher.fleet_device_and_voice_maps(robots)
+
+
+@pytest.mark.parametrize(
+    ("first_device", "second_device"),
+    [
+        ("AA:BB:CC:DD:EE:FF", "aa:bb:cc:dd:ee:ff"),
+        ("aa:bb:cc:dd:ee:ff", "AA-BB-CC-DD-EE-FF"),
+        ("aa:bb:cc:dd:ee:ff", " aabbccddeeff "),
+        ("Head-01", " head-01 "),
+    ],
+)
+def test_launcher_rejects_normalized_device_collisions(launcher, first_device, second_device):
+    robots = [
+        {"id": "robot-01", "device_id": first_device, "voice": "af_heart"},
+        {"id": "robot-02", "device_id": second_device, "voice": "af_bella"},
+    ]
+    with pytest.raises(ValueError, match="Xiaozhi device and robot identities must be unique"):
+        launcher.fleet_device_and_voice_maps(robots)
+
+
+def test_launcher_preserves_exact_routing_ids_and_unprovisioned_siblings(launcher):
+    robots = [
+        {"id": "Desk_Bot-01", "device_id": "AA:BB:CC:11:22:33", "voice": "af_heart"},
+        {"id": "Desk_Bot-02", "device_id": "", "voice": "af_bella"},
+        {"id": "Desk_Bot-03", "device_id": "  Head_Mac-03  ", "voice": "am_adam"},
+    ]
+    assert launcher.fleet_device_and_voice_maps(robots) == (
+        {"Desk_Bot-01": "AA:BB:CC:11:22:33", "Desk_Bot-03": "  Head_Mac-03  "},
+        {"Desk_Bot-01": "af_heart", "Desk_Bot-03": "am_adam"},
+    )

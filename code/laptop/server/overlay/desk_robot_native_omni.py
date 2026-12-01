@@ -461,6 +461,8 @@ class NativeOmniSession:
         # Distinct from operator quiet: a lost fleet VAD channel cannot
         # permit even a direct native reply until Mac health is restored.
         self._monitor_lost = False
+        # Monotonic policy-epoch fence separating context grants from preemption.
+        self._policy_revision = 0
         self._last_human_speech_at = float("-inf")
         # A quiet or paused pet gets at most one reply per verified local
         # human VAD turn. Audio packet receipt is not a speech permit.
@@ -589,6 +591,7 @@ class NativeOmniSession:
         self.last_error = reason[:140]
         self.closed = True
         self._mac_context_verified = False
+        self._policy_revision += 1
         clear_preroll_for_device(self.device, "session_failed")
         task = self.started
         # Cancelling before run enters skips its finally altogether, leaving
@@ -1119,7 +1122,9 @@ class NativeOmniSession:
             delay = 1.5 - (time.monotonic() - self._context_last_sync_at)
             if delay > 0:
                 await asyncio.sleep(delay)
-            epoch, video_turn = self._generation, self._video_turn
+            epoch, video_turn, policy_rev = (
+                self._generation, self._video_turn, self._policy_revision,
+            )
             try:
                 async with http.get(
                     address,
@@ -1156,18 +1161,39 @@ class NativeOmniSession:
                         or type(data.get("voice_monitor_ready")) is not bool):
                     self.native_context_errors += 1
                     continue
-                self._last_authenticated_mac_at = time.monotonic()
+                stale_policy = (
+                    self.closed
+                    or not self.connected
+                    or self._generation != epoch
+                    or self._video_turn != video_turn
+                    or self._policy_revision != policy_rev
+                )
                 old_quiet = self._pet_quiet
                 old_monitor_lost = self._monitor_lost
                 old_autonomy = self._pet_autonomy_enabled
                 # Older read-only test adapters may omit policy, but that
                 # omission can NEVER grant speech permission.
-                self._pet_quiet = data.get("pet_quiet", True)
-                self._monitor_lost = not data["voice_monitor_ready"]
-                self._pet_autonomy_enabled = (
+                new_quiet = data.get("pet_quiet", True)
+                new_monitor_lost = not data["voice_monitor_ready"]
+                new_autonomy = (
                     data.get("pet_autonomy_enabled", False)
-                    and not self._monitor_lost
+                    and not new_monitor_lost
                 )
+                if stale_policy:
+                    # Superseded responses may still fail closed if restrictive,
+                    # but must never restore quiet/autonomy/monitor permission.
+                    if new_monitor_lost:
+                        self._monitor_lost = True
+                        self._pet_autonomy_enabled = False
+                    if new_quiet:
+                        self._pet_quiet = True
+                    if not new_autonomy:
+                        self._pet_autonomy_enabled = False
+                else:
+                    self._last_authenticated_mac_at = time.monotonic()
+                    self._pet_quiet = new_quiet
+                    self._monitor_lost = new_monitor_lost
+                    self._pet_autonomy_enabled = new_autonomy
                 # Model instruction updates may be impossible; the audio
                 # permissions must still change in the existing Python
                 # speaker, independent of Stage 0 KV support.
@@ -1196,10 +1222,7 @@ class NativeOmniSession:
                     enabled=data["memory_tools_enabled"],
                 ):
                     return
-                if (self.closed or not self.connected
-                        or self._generation != epoch
-                        or self._video_turn != video_turn
-                        or self._user_was_talking):
+                if stale_policy or self._user_was_talking:
                     # We still checked the Mac's permission during speech,
                     # but cannot rewrite model instructions mid-utterance.
                     continue
@@ -1375,6 +1398,7 @@ class NativeOmniSession:
                 # preparing a tool answer. The periodic context refresh is
                 # too slow to authorize the resulting physical speaker.
                 self._monitor_lost = True
+                self._policy_revision += 1
                 self.fail("Mac live voice monitor unavailable for tool speech")
                 return ""
             # A completed memory lookup may outlive permission revocation.
@@ -2905,6 +2929,7 @@ class NativeOmniSession:
     async def _invalidate_head_first(self, *, force_flush: bool = False) -> tuple[dict, ...]:
         """Local audio generation, queued PCM and actual head flush first."""
         self._generation += 1
+        self._policy_revision += 1
         self._clear_head_playback()
         self._direct_reply_available = False
         self._direct_reply_active = False
@@ -3074,6 +3099,7 @@ class NativeOmniSession:
         self.closed = True
         self._mac_context_verified = False
         self._generation += 1
+        self._policy_revision += 1
         self._clear_obsolete_tool_turn()
         workers = self._request_worker_cancellation()
         # This native session can exit while Mac proactive speech owns
@@ -3819,6 +3845,7 @@ async def suspend_proactive_for_monitor_loss(conn) -> bool:
     if session is not None and session.conn is conn and not session.closed:
         session._monitor_lost = True
         session._pet_autonomy_enabled = False
+        session._policy_revision += 1
         await session.barge()
         return True
     return False
@@ -3836,6 +3863,7 @@ async def suspend_proactive_for_operator(conn) -> bool:
         return False
     session._pet_autonomy_enabled = False
     session._pet_quiet = True
+    session._policy_revision += 1
     await session.barge()
     return True
 

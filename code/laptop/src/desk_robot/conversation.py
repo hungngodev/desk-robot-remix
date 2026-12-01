@@ -26,6 +26,11 @@ from .fleet_dialogue_budget import RollingGroupBudget, group_utterance_limit
 from .memory import MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryWriteBackpressure, optional_memory_writer
 from .proactive_brain import PROACTIVE_DEFAULT_TOOLS, PROACTIVE_EXTENDED_TOOLS
+from .sleep_clock import (
+    continuous_monotonic,
+    is_valid_clock_sample,
+    validate_elapsed_with_sleep,
+)
 from .streamed_ollama import ollama_speech_segments
 
 _SPEAKER_ABORT_TIMEOUT_S = 2.0
@@ -1026,10 +1031,15 @@ class Conversation:
             raise RuntimeError("Scheduled quiet hours block autonomous group conversation")
         if type(topic) is not str or not topic.strip() or len(topic) > 500:
             raise ValueError("Group topic must contain 1..500 characters")
-        # One monotonic budget includes private context preparation, lease
-        # acquisition and all turns. Never renew it after slow SQLite reads.
+        # One monotonic+suspend budget includes private context preparation, lease
+        # acquisition and all turns. Never renew it after slow SQLite reads or sleep.
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + _GROUP_ACTIVITY_TIMEOUT_S
+        started_loop = loop.time()
+        started_mono = time.monotonic()
+        started_cont = continuous_monotonic()
+        if not (is_valid_clock_sample(started_mono) and is_valid_clock_sample(started_cont)):
+            raise TimeoutError("Group activity deadline exceeded")
+        deadline = started_loop + _GROUP_ACTIVITY_TIMEOUT_S
         stop_generation = self.stop_generation
         if self.speaker_stop_unconfirmed:
             raise RuntimeError("Xiaozhi speaker STOP unconfirmed; recovery required")
@@ -1052,6 +1062,30 @@ class Conversation:
             for robot in robots
         }
 
+        def remaining_budget_s() -> tuple[float | None, float]:
+            now_loop = loop.time()
+            loop_elapsed = now_loop - started_loop
+            if not math.isfinite(loop_elapsed) or loop_elapsed < 0:
+                return None, 0.0
+            elapsed, reason = validate_elapsed_with_sleep(
+                started_mono, started_cont,
+                now_monotonic=time.monotonic(),
+                now_continuous=continuous_monotonic(),
+            )
+            if reason is not None or elapsed is None:
+                return None, 0.0
+            used = max(elapsed, loop_elapsed)
+            sleep_drift = max(0.0, elapsed - loop_elapsed - 0.05)
+            return max(0.0, _GROUP_ACTIVITY_TIMEOUT_S - used), sleep_drift
+
+        def effective_timeout_deadline() -> float:
+            remaining, sleep_drift = remaining_budget_s()
+            if remaining is None or remaining <= 0:
+                raise TimeoutError("Group activity deadline exceeded")
+            if sleep_drift > 0:
+                return min(deadline, loop.time() + remaining)
+            return deadline
+
         def private_memory_current() -> bool:
             return not memory_context_at_start or all(
                 self._private_memory_generation.get(robot.id, 0)
@@ -1059,6 +1093,7 @@ class Conversation:
             )
 
         def consent_still_valid() -> bool:
+            remaining, _ = remaining_budget_s()
             hub = getattr(self.multimodal, "hub", None)
             room_epoch = (
                 getattr(hub, "_room_connection_epoch", None)
@@ -1066,7 +1101,7 @@ class Conversation:
             )
             return (
                 self.stop_generation == stop_generation
-                and loop.time() < deadline
+                and remaining is not None and remaining > 0
                 and (origin != "autonomous_social"
                      or (not quiet_hours_active(self.settings.pet_quiet_hours)
                          and consent.allows_autonomous_social(
@@ -1097,6 +1132,7 @@ class Conversation:
                     turn_claimed = True
                 last_audio_robot = robot
 
+            effective_timeout_deadline()
             await self._say_with_permission(
                 robot, text, consent_still_valid,
                 transmission_started=mark_transmission,
@@ -1168,7 +1204,7 @@ class Conversation:
                         asyncio.to_thread(self._persona_with_memory, robot)
                         for robot in robots
                     )),
-                    timeout=min(5.0, max(0.0, deadline - loop.time())),
+                    timeout=min(5.0, (remaining_budget_s()[0] or 0.0)),
                 )
             # Topic-specific memory is separate from the last six memories.
             # If the group starts talking about a key after many unrelated
@@ -1183,7 +1219,7 @@ class Conversation:
                         )
                         for robot in robots
                     )),
-                    timeout=min(5.0, max(0.0, deadline - loop.time())),
+                    timeout=min(5.0, (remaining_budget_s()[0] or 0.0)),
                 )
 
             def topic_prompt() -> str:
@@ -1230,11 +1266,10 @@ class Conversation:
                     robots, personas, topical, strict=True
                 )
             }
-            if loop.time() >= deadline:
-                raise TimeoutError("Group activity deadline exceeded")
+            timeout_at_deadline = effective_timeout_deadline()
             if not consent_still_valid():
                 raise RuntimeError("Group conversation consent revoked")
-            async with asyncio.timeout_at(deadline):
+            async with asyncio.timeout_at(timeout_at_deadline):
                 async with self.session_lock, self._confirmed_speaker_session(robots):
                     reply_stream = None
                     try:
@@ -1291,6 +1326,7 @@ class Conversation:
                                     # session. No detached TTS tasks outlive it.
                                     reply_stream = stream_reply(turn_history)
                                     async for segment in reply_stream:
+                                        effective_timeout_deadline()
                                         if not consent_still_valid():
                                             raise RuntimeError(
                                                 "Group conversation consent revoked"
@@ -1316,6 +1352,7 @@ class Conversation:
                                     text = await self.chat.reply(
                                         turn_history
                                     )
+                                    effective_timeout_deadline()
                                     if not consent_still_valid():
                                         raise RuntimeError(
                                             "Group conversation consent revoked"

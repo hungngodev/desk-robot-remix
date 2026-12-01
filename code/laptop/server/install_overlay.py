@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -449,37 +450,42 @@ def verify_installed_overlay(upstream: Path, output: Path) -> None:
         raise ValueError("Cannot verify installed pinned server build") from exc
 
 
-def install(upstream: Path, output: Path):
-    verify_upstream(upstream)
-    changes = files(upstream / "main/xiaozhi-server")
-    marker = checked_path(output, ".desk-robot-server-overlay.json")
-    root = checked_path(output, "main/xiaozhi-server")
-    manifest = {}
-    if output.exists():
-        current = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=output, text=True,
-        ).strip()
-        if current != PIN or not marker.is_file():
-            raise ValueError("Existing output is not this pinned managed build")
-        manifest = json.loads(marker.read_text())
-        if not isinstance(manifest, dict) or not manifest:
-            raise ValueError("Invalid managed overlay manifest")
-        for name, checksum in manifest.items():
-            path = checked_path(root, name)
-            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
-                raise ValueError(f"Preserve changed overlaid file before refresh: {name}")
-    else:
-        output.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["git", "clone", "--no-hardlinks", str(upstream.resolve()), str(output.resolve())],
-            check=True,
-        )
-        subprocess.run(["git", "checkout", "--detach", PIN], cwd=output, check=True)
-    # Validate every destination before changing any managed source, including
-    # new paths absent from an older manifest.
-    root = checked_path(output, "main/xiaozhi-server")
-    destinations = {name: checked_path(root, name) for name in changes}
+def _check_ancestor_dirs(
+    path: Path,
+    stop_at: Path,
+    label: str,
+    *,
+    reject_symlinks: bool = True,
+) -> None:
+    """Reject any blocking non-directory (and optionally symlink) ancestor."""
+    cur = path.parent
+    while cur != stop_at and cur != cur.parent:
+        if (reject_symlinks and cur.is_symlink()) or (
+            cur.exists() and not cur.is_dir()
+        ):
+            raise ValueError(f"Preserve conflicting overlay ancestor before refresh: {label}")
+        cur = cur.parent
+
+
+def _preflight_overlay_targets(
+    upstream: Path,
+    output: Path,
+    root: Path,
+    marker: Path,
+    destinations: dict[str, Path],
+    manifest: dict[str, object],
+) -> None:
+    """Validate every target path and existing ancestor before any overlay write."""
+    if output.is_symlink() or (output.exists() and not output.is_dir()):
+        raise ValueError("Existing output is not a valid directory")
+    if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+        raise ValueError("Invalid managed overlay manifest")
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ValueError("Existing server root is not a valid directory")
     for name, path in destinations.items():
+        _check_ancestor_dirs(path, output, name)
+        if path.is_symlink() or (path.exists() and path.is_dir()):
+            raise ValueError(f"Preserve conflicting overlay destination before refresh: {name}")
         if name in manifest or not path.exists():
             continue
         # A newly managed path can replace only pristine pinned upstream data.
@@ -493,14 +499,75 @@ def install(upstream: Path, output: Path):
             raise ValueError(f"Preserve unmanaged overlay file before refresh: {name}") from exc
         if not path.is_file() or path.read_bytes() != original:
             raise ValueError(f"Preserve unmanaged overlay file before refresh: {name}")
-    for name, source in changes.items():
-        path = destinations[name]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source)
-    manifest = {
-        name: hashlib.sha256(source.encode()).hexdigest() for name, source in changes.items()
-    }
-    marker.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def install(upstream: Path, output: Path):
+    verify_upstream(upstream)
+    changes = files(upstream / "main/xiaozhi-server")
+    if output.is_symlink() or (output.exists() and not output.is_dir()):
+        raise ValueError("Existing output is not a valid directory")
+    _check_ancestor_dirs(
+        output,
+        Path(output.anchor) if output.anchor else Path("."),
+        output.name,
+        reject_symlinks=False,
+    )
+    marker = checked_path(output, ".desk-robot-server-overlay.json")
+    root = checked_path(output, "main/xiaozhi-server")
+    manifest: dict[str, object] = {}
+    created_output = False
+    if output.exists():
+        if marker.is_symlink() or not marker.is_file():
+            raise ValueError("Existing output is not this pinned managed build")
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("Existing output is not this pinned managed build")
+        current = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=output, text=True,
+        ).strip()
+        if current != PIN:
+            raise ValueError("Existing output is not this pinned managed build")
+        manifest = json.loads(marker.read_text())
+        if not isinstance(manifest, dict) or not manifest:
+            raise ValueError("Invalid managed overlay manifest")
+        for name, checksum in manifest.items():
+            path = checked_path(root, name)
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or hashlib.sha256(path.read_bytes()).hexdigest() != checksum
+            ):
+                raise ValueError(f"Preserve changed overlaid file before refresh: {name}")
+    else:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        created_output = True
+        try:
+            subprocess.run(
+                ["git", "clone", "--no-hardlinks", str(upstream.resolve()), str(output.resolve())],
+                check=True,
+            )
+            subprocess.run(["git", "checkout", "--detach", PIN], cwd=output, check=True)
+        except Exception:
+            if created_output and output.exists():
+                shutil.rmtree(output, ignore_errors=True)
+            raise
+    try:
+        # Validate every destination and ancestor before changing any managed file,
+        # including new paths absent from an older manifest.
+        root = checked_path(output, "main/xiaozhi-server")
+        destinations = {name: checked_path(root, name) for name in changes}
+        _preflight_overlay_targets(upstream, output, root, marker, destinations, manifest)
+        for name, source in changes.items():
+            path = destinations[name]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+        manifest = {
+            name: hashlib.sha256(source.encode()).hexdigest() for name, source in changes.items()
+        }
+        marker.write_text(json.dumps(manifest, indent=2) + "\n")
+    except Exception:
+        if created_output and output.exists():
+            shutil.rmtree(output, ignore_errors=True)
+        raise
     print(f"Installed server adapter in {root}")
 
 

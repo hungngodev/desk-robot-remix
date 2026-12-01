@@ -15,14 +15,23 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # Standalone launcher uses Xiaozhi's interpreter, not the Mac package venv.
 sys.path.insert(0, str(ROOT / "laptop/src"))
-from desk_robot.private_files import read_private_env, read_private_text  # noqa: E402
+from desk_robot.fleet_identity import (  # noqa: E402
+    device_identity_key,
+    valid_unique_robot_ids,
+)
+from desk_robot.private_files import (  # noqa: E402
+    is_private_robot_id,
+    read_private_env,
+    read_private_text,
+)
 from desk_robot.realtime_omni_protocol import coordinator_base_url  # noqa: E402
 
 
 def fleet_device_and_voice_maps(robots: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
     """Bind each native voice to a trusted configured Xiaozhi device."""
-    devices = {}
-    voices = {}
+    devices: dict[str, str] = {}
+    voices: dict[str, str] = {}
+    seen_device_keys: set[str] = set()
     for robot in robots:
         if not isinstance(robot, dict):
             raise ValueError("Each fleet robot needs an object config")
@@ -31,16 +40,19 @@ def fleet_device_and_voice_maps(robots: list[dict]) -> tuple[dict[str, str], dic
             continue  # Unprovisioned siblings do not own a live voice.
         robot_id = robot.get("id")
         voice = robot.get("voice")
-        if (not isinstance(robot_id, str) or not robot_id
+        if (not is_private_robot_id(robot_id)
                 or not isinstance(device, str) or not device.strip()
                 or not isinstance(voice, str)
                 or re.fullmatch(r"[a-z]{2}_[a-z][a-z0-9_]{0,31}", voice) is None):
             raise ValueError("Provisioned robot needs an ID, device and Kokoro voice")
-        if (robot_id.casefold() in {key.casefold() for key in devices}
-                or device.casefold() in {value.casefold() for value in devices.values()}):
+        assert isinstance(robot_id, str)
+        device_key = device_identity_key(device)
+        if (not valid_unique_robot_ids([*devices.keys(), robot_id])
+                or device_key in seen_device_keys):
             raise ValueError("Xiaozhi device and robot identities must be unique")
         if voice in voices.values():
             raise ValueError("Provisioned Xiaozhi fleet voices must be distinct")
+        seen_device_keys.add(device_key)
         devices[robot_id] = device
         voices[robot_id] = voice
     if not devices:

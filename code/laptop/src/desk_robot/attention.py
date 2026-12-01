@@ -20,22 +20,57 @@ from .sensor_event_contract import (
     touch_burst_representative,
     touch_burst_summary,
 )
+from .sleep_clock import (
+    continuous_monotonic,
+    is_valid_clock_sample,
+    validate_elapsed_with_sleep,
+)
 
 
 def _clock(value: float) -> None:
-    if type(value) not in (int, float):
+    if not is_valid_clock_sample(value):
         raise ValueError("Attention timestamp must be finite and monotonic")
     # Every ledger event is a LOCAL Mac monotonic receipt, never a device
     # timestamp. A forged future start would prevent genuine later VAD/ASR
     # and speaker receipts from advancing the current conversational state.
     # Huge integers must be rejected rather than escaping as OverflowError.
-    try:
-        seconds = float(value)
-    except OverflowError as exc:
-        raise ValueError("Attention timestamp must be finite and monotonic") from exc
-    if (not math.isfinite(seconds) or seconds < 0
-            or seconds > time.monotonic() + 1):
+    if float(value) > time.monotonic() + 1:
         raise ValueError("Attention timestamp must be finite and monotonic")
+
+
+def _within_window(
+    start_at: float,
+    start_cont_at: float | None,
+    now_at: float,
+    now_cont_at: float | None,
+    max_age: float,
+) -> bool:
+    """Return True when start..now fits within max_age across awake & suspend clocks."""
+    elapsed, reason = validate_elapsed_with_sleep(
+        start_at,
+        start_cont_at if now_cont_at is not None else None,
+        now_monotonic=now_at,
+        now_continuous=now_cont_at,
+    )
+    return reason is None and elapsed is not None and elapsed <= max_age
+
+
+def _age_seconds(
+    start_at: float,
+    start_cont_at: float | None,
+    now_at: float,
+    now_cont_at: float | None,
+) -> float:
+    """Return suspend-inclusive non-negative age in seconds."""
+    elapsed, reason = validate_elapsed_with_sleep(
+        start_at,
+        start_cont_at if now_cont_at is not None else None,
+        now_monotonic=now_at,
+        now_continuous=now_cont_at,
+    )
+    if reason is not None or elapsed is None:
+        return math.inf
+    return elapsed
 
 
 def _text(value: str, max_length: int) -> str:
@@ -89,6 +124,15 @@ class _Attention:
     )
     sensor_details: dict[str, str] = field(default_factory=dict)
     touch_burst: dict | None = None
+    topic_started_cont_at: float | None = None
+    topic_updated_cont_at: float | None = None
+    prior_operator_cont_at: float | None = None
+    asr_cont_at: float | None = None
+    sent_cont_at: float | None = None
+    interrupted_asr_cont_at: float | None = None
+    sensor_edge_cont_at: dict[tuple[str, float, int], float] = field(
+        default_factory=dict
+    )
 
 
 class AttentionLedger:
@@ -110,9 +154,13 @@ class AttentionLedger:
     def begin_topic(
         self, robot_id: str, topic: str, at: float, *,
         origin: str = "operator",
+        continuous_at: float | None = None,
     ) -> int:
         """Record a real Mac Conversation.run topic, never a motion command."""
         _clock(at)
+        cont_now = continuous_monotonic() if continuous_at is None else continuous_at
+        if continuous_at is not None and not is_valid_clock_sample(cont_now):
+            raise ValueError("Attention timestamp must be finite and monotonic")
         if type(origin) is not str or origin not in {"operator", "autonomous_social"}:
             raise ValueError("Unsupported conversation origin")
         cleaned = _text(topic, 100)
@@ -132,13 +180,18 @@ class AttentionLedger:
             if (state.topic_origin == "operator"
                     and state.topic_state in {"completed", "interrupted"}
                     and state.topic
-                    and 0 <= at - state.topic_updated_at <= 120):
+                    and _within_window(
+                        state.topic_updated_at, state.topic_updated_cont_at,
+                        at, cont_now, 120.0,
+                    )):
                 state.prior_operator_topic = state.topic
                 state.prior_operator_at = state.topic_updated_at
+                state.prior_operator_cont_at = state.topic_updated_cont_at
                 state.prior_operator_state = state.topic_state
         else:
             state.prior_operator_topic = ""
             state.prior_operator_at = -math.inf
+            state.prior_operator_cont_at = None
             state.prior_operator_state = ""
             # A fresh operator topic is not a handling interruption. Retire
             # any prior interrupted resumption fragment and any stale ASR from
@@ -147,19 +200,24 @@ class AttentionLedger:
             # triggering utterance.
             had_interrupted_asr = state.interrupted_asr is not None
             state.interrupted_asr = None
+            state.interrupted_asr_cont_at = None
             state.pending_interrupted_asr = None
             if had_interrupted_asr or state.asr_at < state.topic_started_at:
                 state.asr = ""
+                state.asr_cont_at = None
                 state.asr_consent_generation = None
                 state.last_heard_id = None
             state.asr_order_at = max(state.asr_order_at, at)
             state.sent = ""
+            state.sent_cont_at = None
         state.generation += 1
         state.topic = cleaned
         state.topic_origin = origin
         state.topic_state = "active"
         state.topic_started_at = at
         state.topic_updated_at = at
+        state.topic_started_cont_at = cont_now
+        state.topic_updated_cont_at = cont_now
         # Recent safety and handling observations remain useful when the
         # next human question is "why did you stop?". Carry only factual
         # historical evidence, not routine contacts or source task authority.
@@ -168,10 +226,16 @@ class AttentionLedger:
         carry = [
             edge for edge in state.sensor_edges
             if edge[0] in {"safety_fault", "handling_tilt", "handling_shake"}
-            and 0 <= at - edge[1] <= 120
+            and _within_window(
+                edge[1], state.sensor_edge_cont_at.get(edge), at, cont_now, 120.0,
+            )
         ]
         state.sensor_edges.clear()
         state.sensor_edges.extend(carry)
+        state.sensor_edge_cont_at = {
+            edge: state.sensor_edge_cont_at[edge]
+            for edge in carry if edge in state.sensor_edge_cont_at
+        }
         # Details share the lifetime of their corresponding retained edge.
         state.sensor_details = {
             kind: state.sensor_details[kind]
@@ -180,9 +244,13 @@ class AttentionLedger:
         return state.generation
 
     def finish_topic(
-        self, robot_id: str, generation: int, at: float, *, interrupted: bool
+        self, robot_id: str, generation: int, at: float, *, interrupted: bool,
+        continuous_at: float | None = None,
     ) -> bool:
         _clock(at)
+        cont_now = continuous_monotonic() if continuous_at is None else continuous_at
+        if continuous_at is not None and not is_valid_clock_sample(cont_now):
+            raise ValueError("Attention timestamp must be finite and monotonic")
         if type(interrupted) is not bool:
             raise ValueError("Topic interruption status must be boolean")
         state = self._state(robot_id)
@@ -193,6 +261,7 @@ class AttentionLedger:
             return False
         state.topic_state = "interrupted" if interrupted else "completed"
         state.topic_updated_at = at
+        state.topic_updated_cont_at = cont_now
         return True
 
     def heard_is_current(self, robot_id: str, at: float) -> bool:
@@ -208,8 +277,12 @@ class AttentionLedger:
         *,
         source_turn_gen: int | None = None,
         bridge_session_id: str | None = None,
+        continuous_at: float | None = None,
     ) -> None:
         _clock(at)
+        cont_now = continuous_monotonic() if continuous_at is None else continuous_at
+        if continuous_at is not None and not is_valid_clock_sample(cont_now):
+            raise ValueError("Attention timestamp must be finite and monotonic")
         state = self._state(robot_id)
         if source_turn_gen is not None and state.voice_turn_gen is not None:
             prior_session, prior_gen = state.voice_turn_gen
@@ -221,8 +294,11 @@ class AttentionLedger:
         if at <= max(state.voice_at, state.cleared_at):
             return
         state.interrupted_asr = None
+        state.interrupted_asr_cont_at = None
         if (state.asr and state.last_heard_id is not None
-                and 0 <= at - state.asr_at <= 90
+                and _within_window(
+                    state.asr_at, state.asr_cont_at, at, cont_now, 90.0,
+                )
                 and any(
                     max(state.voice_at, state.asr_at - 90) <= stamp <= at
                     and _is_handling_interrupt(kind, state.sensor_details.get(kind))
@@ -231,9 +307,12 @@ class AttentionLedger:
             state.interrupted_asr = (
                 state.last_heard_id, state.asr, state.asr_at, state.asr_consent_generation,
             )
+            state.interrupted_asr_cont_at = state.asr_cont_at
             state.pending_interrupted_asr = None
         elif (state.asr and state.last_heard_id is not None
-              and 0 <= at - state.asr_at <= 90):
+              and _within_window(
+                  state.asr_at, state.asr_cont_at, at, cont_now, 90.0,
+              )):
             state.pending_interrupted_asr = (
                 state.last_heard_id, state.asr, state.asr_at,
                 state.asr_consent_generation, at,
@@ -250,6 +329,7 @@ class AttentionLedger:
         # labelled as the current task during that silence.
         if state.asr_at < at:
             state.asr = ""
+            state.asr_cont_at = None
             state.asr_consent_generation = None
             state.last_heard_id = None
 
@@ -282,9 +362,13 @@ class AttentionLedger:
     def heard(
         self, robot_id: str, event_id: str, transcript: str, at: float, *,
         consent_generation: int | None = None,
+        continuous_at: float | None = None,
     ) -> bool:
         """An authenticated model ASR receipt is not an operator instruction."""
         _clock(at)
+        cont_now = continuous_monotonic() if continuous_at is None else continuous_at
+        if continuous_at is not None and not is_valid_clock_sample(cont_now):
+            raise ValueError("Attention timestamp must be finite and monotonic")
         state = self._state(robot_id)
         if (not isinstance(event_id, str)
                 or re.fullmatch(r"omni_[0-9a-f]{12}_[0-9a-f]{20}", event_id) is None):
@@ -302,6 +386,7 @@ class AttentionLedger:
         state.heard_ids.append(event_id)
         state.asr = cleaned
         state.asr_at = at
+        state.asr_cont_at = cont_now
         state.asr_order_at = at
         state.asr_consent_generation = consent_generation
         state.last_heard_id = event_id
@@ -314,24 +399,33 @@ class AttentionLedger:
             return False
         if state.interrupted_asr is not None and state.interrupted_asr[0] == event_id:
             state.interrupted_asr = None
+            state.interrupted_asr_cont_at = None
             return True
         if (state.pending_interrupted_asr is not None
                 and state.pending_interrupted_asr[0] == event_id):
             if state.asr_at == state.pending_interrupted_asr[2]:
                 state.asr_at = -math.inf
+                state.asr_cont_at = None
             state.pending_interrupted_asr = None
             return True
         if state.last_heard_id != event_id:
             return False
         state.asr = ""
         state.asr_at = -math.inf
+        state.asr_cont_at = None
         state.asr_consent_generation = None
         state.last_heard_id = None
         return True
 
-    def sent(self, robot_id: str, text: str, at: float) -> bool:
+    def sent(
+        self, robot_id: str, text: str, at: float, *,
+        continuous_at: float | None = None,
+    ) -> bool:
         """Only *transmitted* model text, never physical playback confirmation."""
         _clock(at)
+        cont_now = continuous_monotonic() if continuous_at is None else continuous_at
+        if continuous_at is not None and not is_valid_clock_sample(cont_now):
+            raise ValueError("Attention timestamp must be finite and monotonic")
         state = self._state(robot_id)
         # Late previous-topic events cannot enter the new generation.
         if (state.topic_state == "active" and at < state.topic_updated_at):
@@ -343,13 +437,18 @@ class AttentionLedger:
         if not cleaned:
             return False
         state.sent, state.sent_at = cleaned, at
+        state.sent_cont_at = cont_now
         return True
 
     def sensor(
         self, robot_id: str, kind: str, at: float, *, detail: str | None = None,
+        continuous_at: float | None = None,
     ) -> bool:
         """Preserve independent physical evidence during a dialogue or activity."""
         _clock(at)
+        cont_now = continuous_monotonic() if continuous_at is None else continuous_at
+        if continuous_at is not None and not is_valid_clock_sample(cont_now):
+            raise ValueError("Attention timestamp must be finite and monotonic")
         state = self._state(robot_id)
         if at <= state.cleared_at:
             return False
@@ -375,7 +474,14 @@ class AttentionLedger:
         )
         if (state.topic_state != "active"
                 and not reconciles_pending
-                and not 0 <= at - max(state.asr_at, state.sent_at) <= 120):
+                and not _within_window(
+                    max(state.asr_at, state.sent_at),
+                    (
+                        state.asr_cont_at
+                        if state.asr_at >= state.sent_at else state.sent_cont_at
+                    ),
+                    at, cont_now, 120.0,
+                )):
             return False
         if not reconciles_pending and state.sensor_edges and at < state.sensor_edges[-1][1]:
             return False
@@ -394,7 +500,10 @@ class AttentionLedger:
                 old_edge = (old_kind, old_last, state.generation)
                 if old_edge in state.sensor_edges:
                     state.sensor_edges.remove(old_edge)
-                state.sensor_edges.append((burst["kind"], at, state.generation))
+                state.sensor_edge_cont_at.pop(old_edge, None)
+                new_edge = (burst["kind"], at, state.generation)
+                state.sensor_edges.append(new_edge)
+                state.sensor_edge_cont_at[new_edge] = cont_now
                 state.sensor_details.pop(old_kind, None)
                 if detail is not None:
                     state.sensor_details[burst["kind"]] = detail
@@ -422,6 +531,7 @@ class AttentionLedger:
         # handling or local safety cue during a longer conversation.
         if previous is not None:
             state.sensor_edges.remove(previous)
+            state.sensor_edge_cont_at.pop(previous, None)
         if len(state.sensor_edges) == state.sensor_edges.maxlen:
             protected = {"safety_fault", "handling_tilt", "handling_shake", "side_object"}
             victim = next(
@@ -429,6 +539,7 @@ class AttentionLedger:
                 state.sensor_edges[0],
             )
             state.sensor_edges.remove(victim)
+            state.sensor_edge_cont_at.pop(victim, None)
             state.sensor_details.pop(victim[0], None)
         edge = (kind, at, state.generation)
         if reconciles_pending and state.sensor_edges and at < state.sensor_edges[-1][1]:
@@ -440,12 +551,14 @@ class AttentionLedger:
                 state.sensor_edges.extend(ordered)
         else:
             state.sensor_edges.append(edge)
+        state.sensor_edge_cont_at[edge] = cont_now
         if detail is not None:
             state.sensor_details[kind] = detail
         else:
             state.sensor_details.pop(kind, None)
         if reconciles_pending:
             state.interrupted_asr = (pending[0], pending[1], pending[2], pending[3])
+            state.interrupted_asr_cont_at = state.asr_cont_at
             state.pending_interrupted_asr = None
         return True
 
@@ -453,9 +566,13 @@ class AttentionLedger:
         self, robot_id: str, now: float, *,
         live_consent_enabled: bool = True,
         live_consent_generation: int | None = None,
+        now_continuous: float | None = None,
     ) -> list[dict]:
         """One optional, source-labelled context cue with a fixed output cap."""
         _clock(now)
+        cont_now = continuous_monotonic() if now_continuous is None else now_continuous
+        if now_continuous is not None and not is_valid_clock_sample(cont_now):
+            raise ValueError("Attention timestamp must be finite and monotonic")
         state = self._state(robot_id)
         pieces: list[str] = []
         # The accepted model transcript belongs to a newer authenticated
@@ -467,7 +584,9 @@ class AttentionLedger:
                  or state.asr_consent_generation == live_consent_generation)
         )
         newer_asr = (
-            asr_permitted and bool(state.asr) and 0 <= now - state.asr_at <= 90
+            asr_permitted
+            and bool(state.asr)
+            and _within_window(state.asr_at, state.asr_cont_at, now, cont_now, 90.0)
             and state.asr_at > state.topic_updated_at
             and state.asr_at >= state.voice_at
         )
@@ -478,7 +597,10 @@ class AttentionLedger:
             )
         if state.interrupted_asr is not None:
             _, fragment, stamp, grant = state.interrupted_asr
-            if (live_consent_enabled is True and 0 <= now - stamp <= 90
+            if (live_consent_enabled is True
+                    and _within_window(
+                        stamp, state.interrupted_asr_cont_at, now, cont_now, 90.0,
+                    )
                     and (live_consent_generation is None or grant == live_consent_generation)):
                 pieces.append("Earlier ASR (uncertain context): " + fragment[:40])
         # A voluntary social topic has lower conversational priority than
@@ -486,7 +608,10 @@ class AttentionLedger:
         # as attributed past context, never an active instruction or permit.
         if (state.topic_origin == "autonomous_social"
                 and state.prior_operator_topic
-                and 0 <= now - state.prior_operator_at <= 120):
+                and _within_window(
+                    state.prior_operator_at, state.prior_operator_cont_at,
+                    now, cont_now, 120.0,
+                )):
             pieces.append(
                 "Earlier " + state.prior_operator_state
                 + " operator topic (historical, no motion authority): "
@@ -494,7 +619,10 @@ class AttentionLedger:
             )
         if (state.topic and
                 (state.topic_state == "active" or
-                 0 <= now - state.topic_updated_at <= 120)):
+                 _within_window(
+                     state.topic_updated_at, state.topic_updated_cont_at,
+                     now, cont_now, 120.0,
+                 ))):
             label = (
                 "Ongoing conversation topic"
                 if state.topic_state == "active" and not newer_asr
@@ -507,7 +635,8 @@ class AttentionLedger:
             )
             pieces.append(f"{label} ({qualifier}): {state.topic[:72]}")
         elif (asr_permitted and state.asr
-              and 0 <= now - state.asr_at <= 90 and not newer_asr):
+              and _within_window(state.asr_at, state.asr_cont_at, now, cont_now, 90.0)
+              and not newer_asr):
             pieces.append(
                 "Earlier uncertain ASR words (not verified command): "
                 + state.asr[:66]
@@ -515,8 +644,12 @@ class AttentionLedger:
         # Don't promote a remembered handling event to present sensor status.
         safety_piece: str | None = None
         events = [
-            (kind, at) for kind, at, generation in state.sensor_edges
-            if 0 <= now - at <= 120 and (
+            (kind, at, generation) for kind, at, generation in state.sensor_edges
+            if _within_window(
+                at, state.sensor_edge_cont_at.get((kind, at, generation)),
+                now, cont_now, 120.0,
+            )
+            and (
                 generation == state.generation
                 or (generation < state.generation and kind in {
                     "safety_fault", "handling_tilt", "handling_shake"
@@ -524,12 +657,16 @@ class AttentionLedger:
             )
         ]
         if events:
-            kind, stamp = next(
-                ((kind, stamp) for kind, stamp in reversed(events)
-                 if kind == "safety_fault"), events[-1]
+            kind, stamp, gen = next(
+                ((k, s, g) for k, s, g in reversed(events)
+                 if k == "safety_fault"), events[-1]
             )
             detail = state.sensor_details.get(kind)
             burst = state.touch_burst
+            edge_age_s = int(_age_seconds(
+                stamp, state.sensor_edge_cont_at.get((kind, stamp, gen)),
+                now, cont_now,
+            ))
             if (
                 kind in TOUCH_EVENT_KINDS
                 and burst is not None
@@ -539,10 +676,10 @@ class AttentionLedger:
                 summary = touch_burst_summary(burst["counts"])
                 description = (
                     f"WROOM {kind} burst ({summary[:48]}) "
-                    f"{int(now - burst['first_at'])}..{int(now - stamp)}s ago"
+                    f"{int(now - burst['first_at'])}..{edge_age_s}s ago"
                 )
             else:
-                description = f"WROOM {kind} edge {int(now - stamp)}s ago"
+                description = f"WROOM {kind} edge {edge_age_s}s ago"
             if kind == "safety_fault" and detail == "floor_out_of_range_upright_lift":
                 description += " (floor out of range; possible lift, not confirmed)"
             elif detail:
@@ -550,13 +687,13 @@ class AttentionLedger:
             # Preserve a handling cue over a flood of routine touch, but
             # never infer a scripted emotion or a physical command from it.
             another = next(
-                ((name, observed) for name, observed in reversed(events)
+                ((name, observed, g) for name, observed, g in reversed(events)
                  if name in {"handling_tilt", "handling_shake"} and name != kind),
                 None,
             )
             if another is None:
                 another = next(
-                    ((name, observed) for name, observed in reversed(events)
+                    ((name, observed, g) for name, observed, g in reversed(events)
                      if name != kind), None
                 )
             if another is not None:
@@ -568,14 +705,20 @@ class AttentionLedger:
                     and sum(burst["counts"].values()) > 1
                 ):
                     extra = f" ({sum(burst['counts'].values())}x)"
+                another_age_s = int(_age_seconds(
+                    another[1], state.sensor_edge_cont_at.get(another),
+                    now, cont_now,
+                ))
                 description += (
-                    f"; also {another[0]}{extra} {int(now - another[1])}s ago"
+                    f"; also {another[0]}{extra} {another_age_s}s ago"
                 )
             event_piece = description + " (historical, not current telemetry)"
             pieces.append(event_piece)
             if kind == "safety_fault":
                 safety_piece = event_piece
-        if state.sent and 0 <= now - state.sent_at <= 45:
+        if state.sent and _within_window(
+            state.sent_at, state.sent_cont_at, now, cont_now, 45.0,
+        ):
             pieces.append(
                 "Earlier speech transmitted, playback unverified: "
                 + state.sent[:45]

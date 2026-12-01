@@ -120,3 +120,96 @@ def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_pa
     installed.write_bytes(expected)
     with pytest.raises(ValueError, match="Server overlay file differs before launch"):
         module.verify_installed_overlay(upstream, output)
+
+
+def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object, Path]:
+    module, overlay = installer
+    expected = (ROOT / "laptop/src/desk_robot/realtime_omni_protocol.py").read_bytes()
+    canonical = overlay.parent.parent / "src/desk_robot/realtime_omni_protocol.py"
+    canonical.parent.mkdir(parents=True)
+    canonical.write_bytes(expected)
+    monkeypatch.setattr(module, "once", lambda source, old, new: source)
+    upstream = tmp_path / "upstream"
+    root = upstream / "main/xiaozhi-server"
+    for name in (
+        "core/connection.py",
+        "core/websocket_server.py",
+        "core/handle/receiveAudioHandle.py",
+        "app.py",
+        "core/providers/tools/server_plugins/plugin_executor.py",
+        "core/providers/tools/unified_tool_handler.py",
+        "core/handle/intentHandler.py",
+    ):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# unrelated upstream fixture\n")
+    subprocess.run(["git", "init", "-q"], cwd=upstream, check=True)
+    subprocess.run(["git", "add", "."], cwd=upstream, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Overlay Test", "-c", "user.email=test@example.invalid",
+         "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture"],
+        cwd=upstream, check=True,
+    )
+    pin = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=upstream, text=True).strip()
+    monkeypatch.setattr(module, "PIN", pin)
+    return module, upstream
+
+
+def test_install_preflight_blocks_conflicting_ancestor_on_first_install(
+    installer, tmp_path, monkeypatch,
+):
+    module, upstream = _setup_overlay_repo(tmp_path, installer, monkeypatch)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("keep")
+    with pytest.raises(ValueError, match="Preserve conflicting overlay ancestor"):
+        module.install(upstream, blocker / "out")
+    assert blocker.read_text() == "keep"
+
+    # Preflight failure inside a newly cloned overlay must leave no partial install.
+    output = tmp_path / "fresh_out"
+    original_files = module.files
+
+    def files_with_conflict(root_path: Path) -> dict[str, str]:
+        result = original_files(root_path)
+        result["app.py/nested_helper.py"] = "# conflict\n"
+        return result
+
+    monkeypatch.setattr(module, "files", files_with_conflict)
+    with pytest.raises(ValueError, match="Preserve conflicting overlay ancestor"):
+        module.install(upstream, output)
+    assert not output.exists()
+
+
+def test_install_preflight_blocks_conflicting_ancestor_on_refresh_preserves_files(
+    installer, tmp_path, monkeypatch,
+):
+    module, upstream = _setup_overlay_repo(tmp_path, installer, monkeypatch)
+    output = tmp_path / "installed"
+    module.install(upstream, output)
+
+    marker = output / ".desk-robot-server-overlay.json"
+    server_root = output / "main/xiaozhi-server"
+    snapshot_manifest = marker.read_bytes()
+    snapshot_files = {
+        name: (server_root / name).read_bytes()
+        for name in json.loads(marker.read_text())
+    }
+    blocking_file = server_root / "plugins_func/blocked_parent"
+    blocking_file.parent.mkdir(parents=True, exist_ok=True)
+    blocking_file.write_bytes(b"unmanaged-blocker")
+
+    original_files = module.files
+
+    def refreshed_files(root_path: Path) -> dict[str, str]:
+        updated = {k: v + "\n# updated\n" for k, v in original_files(root_path).items()}
+        updated["plugins_func/blocked_parent/new_module.py"] = "# should not write\n"
+        return updated
+
+    monkeypatch.setattr(module, "files", refreshed_files)
+    with pytest.raises(ValueError, match="Preserve conflicting overlay ancestor"):
+        module.install(upstream, output)
+
+    assert marker.read_bytes() == snapshot_manifest
+    assert blocking_file.read_bytes() == b"unmanaged-blocker"
+    for name, before_bytes in snapshot_files.items():
+        assert (server_root / name).read_bytes() == before_bytes

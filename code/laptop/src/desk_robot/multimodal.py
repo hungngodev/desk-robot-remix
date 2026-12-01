@@ -43,7 +43,11 @@ from .sensor_event_contract import (  # public names
     is_finite_number,
     touch_burst_representative,
 )
-from .sleep_clock import continuous_monotonic
+from .sleep_clock import (
+    continuous_monotonic,
+    is_valid_clock_sample,
+    validate_elapsed_with_sleep,
+)
 from .vision import OllamaScene, valid_visual_text
 from .vision_admission import (
     FrameAdmissionDropped,
@@ -69,9 +73,24 @@ TEMPORAL_WORDS = re.compile(
 _finite = is_finite_number
 
 
-def _frame_is_fresh(received_at: float, now: float, max_age: float) -> bool:
-    """Compare Mac receipt age, never device exposure time."""
-    return _finite(received_at) and 0 <= now - received_at <= max_age
+def _frame_is_fresh(
+    received_at: float,
+    now: float,
+    max_age: float,
+    *,
+    received_continuous_at: float | None = None,
+    now_continuous: float | None = None,
+) -> bool:
+    """Compare Mac receipt age across awake and suspend clocks, never device exposure."""
+    if not is_valid_clock_sample(max_age):
+        return False
+    elapsed, reason = validate_elapsed_with_sleep(
+        received_at,
+        received_continuous_at,
+        now_monotonic=now,
+        now_continuous=now_continuous,
+    )
+    return reason is None and elapsed is not None and elapsed <= float(max_age)
 
 
 def _admissible_mac_event_clock(value: float) -> bool:
@@ -579,7 +598,9 @@ class CameraFrameHub:
                        received_at: float, *, source: str,
                        generation: int | None = None,
                        trigger_kind: str | None = None,
-                       source_identity: tuple[int, int, int] | None = None
+                       source_identity: tuple[int, int, int] | None = None,
+                       received_continuous_at: float | None = None,
+                       received_wall_at: float | None = None,
                        ) -> CameraEvidence:
         """Commit preprocessed media on its single event-loop owner.
 
@@ -608,6 +629,19 @@ class CameraFrameHub:
             raise ValueError("Invalid device camera completion identity")
         reduced, gray, _ = prepared
         _validate_prepared_raster(reduced, gray)
+        cont_stamp = (
+            continuous_monotonic()
+            if received_continuous_at is None else received_continuous_at
+        )
+        if not is_valid_clock_sample(cont_stamp):
+            raise ValueError("Invalid continuous camera receipt clock")
+        wall_clock = getattr(time, "time", None)
+        wall_stamp = (
+            (wall_clock() if callable(wall_clock) else None)
+            if received_wall_at is None else received_wall_at
+        )
+        if wall_stamp is not None and not is_valid_clock_sample(wall_stamp):
+            raise ValueError("Invalid wall camera receipt clock")
         prev = self.previous_gray.get(robot_id)
         motion = change_fraction(prev, gray) if prev is not None else 0.0
         self.previous_gray[robot_id] = gray
@@ -618,24 +652,36 @@ class CameraFrameHub:
         )
         self.last_capture[robot_id] = received_at
         self.urgent[robot_id] = False
-        wall_clock = getattr(time, "time", None)
         evidence = CameraEvidence(
             reduced, received_at, motion, source,
             trigger_kind, source_identity,
-            received_continuous_at=continuous_monotonic(),
-            received_wall_at=wall_clock() if callable(wall_clock) else None,
+            received_continuous_at=cont_stamp,
+            received_wall_at=wall_stamp,
         )
         self.frames[robot_id].append(evidence)
         return evidence
 
-    def selected(self, robot_id: str, question: str, now: float
-                 ) -> list[CameraEvidence]:
+    def selected(
+        self,
+        robot_id: str,
+        question: str,
+        now: float,
+        *,
+        now_continuous: float | None = None,
+    ) -> list[CameraEvidence]:
         self._check(robot_id)
         if not _finite(now):
             raise ValueError("Invalid clock")
+        cont_now = continuous_monotonic() if now_continuous is None else now_continuous
         fresh = [
             item for item in self.frames[robot_id]
-            if _frame_is_fresh(item.received_at, now, _VISUAL_FRAME_MAX_AGE_S)
+            if _frame_is_fresh(
+                item.received_at,
+                now,
+                _VISUAL_FRAME_MAX_AGE_S,
+                received_continuous_at=getattr(item, "received_continuous_at", None),
+                now_continuous=cont_now,
+            )
         ]
         if not fresh:
             return []
@@ -1286,6 +1332,7 @@ class MultimodalOrchestrator:
         self._turn_epoch = {r.id: 0 for r in settings.robots}
         self._voice_turn_at = {r.id: -math.inf for r in settings.robots}
         self._last_fleet_human_turn_at = -math.inf
+        self._fleet_human_turn_generation = 0
         self._question_epoch = {r.id: 0 for r in settings.robots}
         # Only a fresh authenticated VAD snapshot may restart a sampler
         # cancelled during a server event gap, never an arbitrary timer.
@@ -1559,7 +1606,10 @@ class MultimodalOrchestrator:
                 async with aclosing(head.stream_frames()) as stream:
                     async for jpeg, received in stream:
                         # HttpHead validated the frame's device source header.
-                        # Snapshot its clock before Pillow yields the loop.
+                        # Snapshot its clocks before Pillow yields the loop.
+                        received_cont = continuous_monotonic()
+                        wall_clock = getattr(time, "time", None)
+                        received_wall = wall_clock() if callable(wall_clock) else None
                         source_identity = getattr(head, "_last_camera", None)
                         if self._closed or not self._camera_grant_valid(robot_id, camera_grant):
                             return
@@ -1575,7 +1625,11 @@ class MultimodalOrchestrator:
                         # Validate before storing the sampler cursor: a future
                         # timestamp would otherwise suppress every later real
                         # frame, while NaN would disable cadence filtering.
-                        if (not _frame_is_fresh(received, now, _VISUAL_FRAME_MAX_AGE_S)
+                        if (not _frame_is_fresh(
+                            received, now, _VISUAL_FRAME_MAX_AGE_S,
+                            received_continuous_at=received_cont,
+                            now_continuous=received_cont,
+                        )
                                 or received <= self._last_stream_sample[robot_id]):
                             metrics["stream_frames_skipped"] += 1
                             continue
@@ -1647,7 +1701,11 @@ class MultimodalOrchestrator:
                         # frame's one-second live-video freshness window.
                         # Do not revive an obsolete scene, even if its receipt
                         # was valid before the asynchronous decode began.
-                        if not _frame_is_fresh(received, time.monotonic(), 1.0):
+                        if not _frame_is_fresh(
+                            received, time.monotonic(), 1.0,
+                            received_continuous_at=received_cont,
+                            now_continuous=continuous_monotonic(),
+                        ):
                             metrics["stream_frames_skipped"] += 1
                             continue
                         if (self._closed or turn != self._turn_epoch[robot_id]
@@ -1686,6 +1744,8 @@ class MultimodalOrchestrator:
                                 robot_id, prepared, received, source=source,
                                 generation=generation,
                                 source_identity=source_identity,
+                                received_continuous_at=received_cont,
+                                received_wall_at=received_wall,
                             )
                         except (RuntimeError, ValueError):
                             metrics["stream_frames_skipped"] += 1
@@ -1878,6 +1938,7 @@ class MultimodalOrchestrator:
         now = time.monotonic()
         self._voice_turn_at[robot_id] = now
         self._last_fleet_human_turn_at = now
+        self._fleet_human_turn_generation += 1
         if end_expected:
             self.hub.notify(robot_id, "human_voice", now)
         else:
@@ -2193,8 +2254,15 @@ class MultimodalOrchestrator:
                 if recent:
                     frame = recent[-1]
                     now = time.monotonic()
+                    now_cont = continuous_monotonic()
                     if (frame.source in ("speech", "voice_question")
-                            and _frame_is_fresh(frame.received_at, now, reuse_if_recent_s)
+                            and _frame_is_fresh(
+                                frame.received_at, now, reuse_if_recent_s,
+                                received_continuous_at=getattr(
+                                    frame, "received_continuous_at", None
+                                ),
+                                now_continuous=now_cont,
+                            )
                             and frame.received_at >= self._voice_turn_at[robot_id]):
                         metrics["native_speech_camera_reuses"] += 1
                         return frame
@@ -2210,6 +2278,9 @@ class MultimodalOrchestrator:
                 jpeg, received, source_identity = await self._head_snapshot(
                     robot_id, source=source
                 )
+                received_cont = continuous_monotonic()
+                wall_clock = getattr(time, "time", None)
+                received_wall = wall_clock() if callable(wall_clock) else None
                 if self._closed:
                     raise RuntimeError("Multimodal orchestrator closed")
                 prepared = await self._prepare_bounded(
@@ -2255,7 +2326,11 @@ class MultimodalOrchestrator:
                     )
                 # Apply the same receipt-age limit as the continuous stream.
                 # A blocked JPEG worker must not revive a stale snapshot.
-                if not _frame_is_fresh(received, time.monotonic(), 1.0):
+                if not _frame_is_fresh(
+                    received, time.monotonic(), 1.0,
+                    received_continuous_at=received_cont,
+                    now_continuous=continuous_monotonic(),
+                ):
                     raise RuntimeError("Camera snapshot expired during preprocessing")
                 self._sync_camera_boot(robot_id)
                 current_identity = getattr(self.heads[robot_id], "_last_camera", None)
@@ -2279,6 +2354,8 @@ class MultimodalOrchestrator:
                         robot_id, prepared, received, source=source,
                         generation=generation, trigger_kind=trigger_kind,
                         source_identity=source_identity,
+                        received_continuous_at=received_cont,
+                        received_wall_at=received_wall,
                     )
                 metrics["camera_successes"] += 1
                 metrics["camera_latency_last_ms"] = round(
@@ -2301,6 +2378,10 @@ class MultimodalOrchestrator:
         """When the last authenticated human started speaking to ANY pet."""
         return self._last_fleet_human_turn_at
 
+    def latest_fleet_human_turn_generation(self) -> int:
+        """Monotonic fleet generation advancing on every authenticated human turn."""
+        return self._fleet_human_turn_generation
+
     async def native_frame(self, robot_id: str) -> CameraEvidence:
         """Share the actual VAD JPEG under the same physical camera lock.
 
@@ -2311,7 +2392,11 @@ class MultimodalOrchestrator:
             robot_id, source="speech", reuse_if_recent_s=0.65
         )
 
-    async def offer_proactive(self, robot_id: str, jpeg: bytes, now: float) -> None:
+    async def offer_proactive(
+        self, robot_id: str, jpeg: bytes, now: float, *,
+        received_continuous_at: float | None = None,
+        received_wall_at: float | None = None,
+    ) -> None:
         # Pet snapshots share the same authenticated head.capture_lock. Only
         # CPU preprocessing runs off-thread. Never publish late paused frames.
         self.hub._check(robot_id)
@@ -2319,7 +2404,20 @@ class MultimodalOrchestrator:
         # An external JPEG is not consent: mirror the continuous Sense stream.
         if not self._camera_grant_valid(robot_id, camera_grant):
             return
-        if not _frame_is_fresh(now, time.monotonic(), 1.0):
+        now_cont = (
+            continuous_monotonic()
+            if received_continuous_at is None else received_continuous_at
+        )
+        wall_clock = getattr(time, "time", None)
+        now_wall = (
+            (wall_clock() if callable(wall_clock) else None)
+            if received_wall_at is None else received_wall_at
+        )
+        if not _frame_is_fresh(
+            now, time.monotonic(), 1.0,
+            received_continuous_at=now_cont,
+            now_continuous=continuous_monotonic(),
+        ):
             return
         generation = self.hub._generation[robot_id]
         turn = self._turn_epoch[robot_id]
@@ -2343,7 +2441,11 @@ class MultimodalOrchestrator:
         if not self._camera_grant_valid(robot_id, camera_grant):
             # An old JPEG cannot enter the regranted scene after Pillow.
             return
-        if not _frame_is_fresh(now, time.monotonic(), 1.0):
+        if not _frame_is_fresh(
+            now, time.monotonic(), 1.0,
+            received_continuous_at=now_cont,
+            now_continuous=continuous_monotonic(),
+        ):
             return
         if (self._any_human_active(time.monotonic())
                 or self._turn_epoch[robot_id] != turn
@@ -2355,6 +2457,8 @@ class MultimodalOrchestrator:
         self.hub.offer_prepared(
             robot_id, prepared, now, source="proactive",
             generation=generation,
+            received_continuous_at=now_cont,
+            received_wall_at=now_wall,
         )
 
     def _validate_look(self, robot_id: str, question: str) -> int | None:
@@ -2424,7 +2528,13 @@ class MultimodalOrchestrator:
         self._sync_camera_boot(robot_id)
         last = self.hub.frames[robot_id]
         if (not last
-                or time.monotonic() - last[-1].received_at > 0.6
+                or not _frame_is_fresh(
+                    last[-1].received_at, time.monotonic(), 0.6,
+                    received_continuous_at=getattr(
+                        last[-1], "received_continuous_at", None
+                    ),
+                    now_continuous=continuous_monotonic(),
+                )
                 or last[-1].received_at < self._voice_turn_at[robot_id]):
             # A recent pre-VAD idle frame is NOT evidence captured during
             # the current spoken visual question. Still retain earlier
@@ -2439,9 +2549,21 @@ class MultimodalOrchestrator:
         return chosen
 
     @staticmethod
-    def _look_frames_fresh(chosen: list[CameraEvidence], now: float) -> bool:
+    def _look_frames_fresh(
+        chosen: list[CameraEvidence],
+        now: float,
+        *,
+        now_continuous: float | None = None,
+    ) -> bool:
+        cont_now = continuous_monotonic() if now_continuous is None else now_continuous
         return all(
-            _frame_is_fresh(frame.received_at, now, _VISUAL_FRAME_MAX_AGE_S)
+            _frame_is_fresh(
+                frame.received_at,
+                now,
+                _VISUAL_FRAME_MAX_AGE_S,
+                received_continuous_at=getattr(frame, "received_continuous_at", None),
+                now_continuous=cont_now,
+            )
             for frame in chosen
         )
 
@@ -2465,16 +2587,26 @@ class MultimodalOrchestrator:
         # source exposure. Do not let a 45 second provider request
         # claim a scene is still current or delay new user turns.
         model_started = time.monotonic()
+        model_started_cont = continuous_monotonic()
         # Both images of a temporal comparison must still be fresh.
-        if not self._look_frames_fresh(chosen, model_started):
+        if not self._look_frames_fresh(
+            chosen, model_started, now_continuous=model_started_cont,
+        ):
             raise RuntimeError("Camera observation expired while queued")
-        # The oldest selected image limits the whole inference budget.
-        # A provider timeout is not permission to describe expired JPEGs.
-        remaining = min(
-            self._vision_timeout_s,
-            min(frame.received_at + _VISUAL_FRAME_MAX_AGE_S for frame in chosen)
-            - model_started,
-        )
+        # The oldest selected image limits the whole inference budget across
+        # both awake and suspend clocks.
+        frame_budgets: list[float] = []
+        for frame in chosen:
+            elapsed, reason = validate_elapsed_with_sleep(
+                frame.received_at,
+                getattr(frame, "received_continuous_at", None),
+                now_monotonic=model_started,
+                now_continuous=model_started_cont,
+            )
+            if reason is not None or elapsed is None:
+                raise RuntimeError("Camera observation expired while queued")
+            frame_budgets.append(_VISUAL_FRAME_MAX_AGE_S - elapsed)
+        remaining = min(self._vision_timeout_s, *frame_budgets)
         if remaining <= 0:
             raise RuntimeError("Camera observation expired while queued")
         return model_started, remaining
@@ -2486,11 +2618,12 @@ class MultimodalOrchestrator:
     ) -> bool:
         self._sync_camera_boot(robot_id)
         now = time.monotonic()
+        cont_now = continuous_monotonic()
         return (
             current_turn()
             and self._camera_grant_valid(robot_id, camera_consent_generation)
             and camera_generation == self.hub._generation[robot_id]
-            and self._look_frames_fresh(chosen, now)
+            and self._look_frames_fresh(chosen, now, now_continuous=cont_now)
         )
 
     async def _infer_look_answer(
@@ -2560,7 +2693,9 @@ class MultimodalOrchestrator:
         if camera_generation != self.hub._generation[robot_id]:
             raise RuntimeError("Camera evidence invalidated during visual analysis")
         completed_at = time.monotonic()
-        if not self._look_frames_fresh(chosen, completed_at):
+        if not self._look_frames_fresh(
+            chosen, completed_at, now_continuous=continuous_monotonic(),
+        ):
             raise RuntimeError("Camera observation expired during visual analysis")
         return completed_at
 
