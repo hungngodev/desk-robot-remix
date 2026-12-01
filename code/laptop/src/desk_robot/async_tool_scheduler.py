@@ -1,0 +1,407 @@
+"""Scoped async read-only tool scheduler and observation plan validation.
+
+Separates tool execution lifecycle from grounded speech delivery while keeping
+P0 physical safety and P1 human voice interruptions non-preemptible.
+"""
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from collections import deque
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+ToolExecutionState = Literal[
+    "queued", "running", "succeeded", "failed", "cancelled", "timed_out"
+]
+DeliveryPolicy = Literal["SILENT", "WHEN_IDLE", "INTERRUPT"]
+
+_ALLOWED_READONLY_ROUTES = frozenset({
+    "look",
+    "status",
+    "power-status",
+    "aux-status",
+    "latest-pickup",
+    "interaction-context",
+    "voice-context",
+})
+
+
+def _valid_monotonic(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0.0
+
+
+@dataclass(frozen=True)
+class AsyncToolLease:
+    """Immutable turn, consent, deadline and delivery lease for one tool call."""
+
+    tool_call_id: str
+    route: str
+    robot_id: str
+    connection_id: str
+    turn_gen: int
+    consent_epoch: int
+    delivery_policy: DeliveryPolicy
+    created_at: float
+    deadline_at: float
+    coordinator_owned: bool = False
+
+
+@dataclass(frozen=True)
+class ProgressAckPolicy:
+    """Context-sensitive acknowledgement and bounded progress updates (no timer spam)."""
+
+    ack_delay_s: float = 0.85
+    progress_delay_s: float = 5.0
+    max_progress_updates: int = 1
+
+    def should_emit_ack(
+        self,
+        *,
+        now: float,
+        lease: AsyncToolLease,
+        human_speaking: bool,
+        quiet: bool,
+        consent_valid: bool,
+        completed: bool,
+        already_acked: bool,
+    ) -> bool:
+        if (
+            not _valid_monotonic(now)
+            or human_speaking
+            or quiet
+            or not consent_valid
+            or completed
+            or already_acked
+            or now > lease.deadline_at
+        ):
+            return False
+        return now - lease.created_at >= self.ack_delay_s
+
+    def should_emit_progress(
+        self,
+        *,
+        now: float,
+        lease: AsyncToolLease,
+        stage_changed: bool,
+        updates_sent: int,
+        human_speaking: bool,
+        quiet: bool,
+        consent_valid: bool,
+        completed: bool,
+    ) -> bool:
+        if (
+            not stage_changed
+            or updates_sent >= self.max_progress_updates
+            or not _valid_monotonic(now)
+            or human_speaking
+            or quiet
+            or not consent_valid
+            or completed
+            or now > lease.deadline_at
+        ):
+            return False
+        return now - lease.created_at >= self.progress_delay_s
+
+    @staticmethod
+    def heartbeat(lease: AsyncToolLease, stage: str, *, now: float) -> dict[str, object]:
+        """Internal telemetry heartbeat; never extends or renews deadline_at."""
+        age = max(0.0, now - lease.created_at) if _valid_monotonic(now) else 0.0
+        return {
+            "tool_call_id": lease.tool_call_id,
+            "stage": stage,
+            "age_s": round(age, 3),
+            "deadline_at": lease.deadline_at,
+        }
+
+
+@dataclass
+class _TrackedToolWork:
+    lease: AsyncToolLease
+    state: ToolExecutionState
+    dedup_key: tuple[str, int, str, str]
+    task: asyncio.Task[object] | None = None
+    result: object = None
+    error: str | None = None
+    exited: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+class AsyncToolScheduler:
+    """Bounded per-robot/fleet async tool tracker with real exit observation."""
+
+    MAX_RETAINED_RETIRED = 128
+
+    def __init__(
+        self,
+        *,
+        max_per_robot: int = 3,
+        max_fleet: int = 6,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_per_robot < 1 or max_fleet < max_per_robot:
+            raise ValueError("Invalid async tool concurrency bounds")
+        self.max_per_robot = max_per_robot
+        self.max_fleet = max_fleet
+        self._clock = clock
+        self._items: dict[str, _TrackedToolWork] = {}
+        self._order: deque[str] = deque()
+
+    def _active_items(self) -> list[_TrackedToolWork]:
+        return [
+            item
+            for item in self._items.values()
+            if item.state in ("queued", "running")
+        ]
+
+    def _prune_retired(self) -> None:
+        while len(self._items) > self.MAX_RETAINED_RETIRED and self._order:
+            candidate = self._order[0]
+            item = self._items.get(candidate)
+            if item is None:
+                self._order.popleft()
+                continue
+            if item.state in ("queued", "running") or not item.exited.is_set():
+                break
+            self._order.popleft()
+            self._items.pop(candidate, None)
+
+    def admit(
+        self,
+        lease: AsyncToolLease,
+        factory: Callable[[], Coroutine[Any, Any, object]],
+        *,
+        request_signature: str | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Admit a bounded turn-scoped read or coordinator tool work item."""
+        check_now = self._clock() if now is None else now
+        if (
+            not isinstance(lease.tool_call_id, str)
+            or not lease.tool_call_id
+            or lease.route not in _ALLOWED_READONLY_ROUTES
+            or not lease.robot_id
+            or not lease.connection_id
+            or lease.turn_gen < 0
+            or lease.consent_epoch < 0
+            or not _valid_monotonic(lease.created_at)
+            or not _valid_monotonic(lease.deadline_at)
+            or not _valid_monotonic(check_now)
+            or lease.deadline_at <= check_now
+        ):
+            raise ValueError("Invalid async tool lease")
+
+        sig = request_signature or lease.tool_call_id
+        dedup_key = (lease.robot_id, lease.turn_gen, lease.route, sig)
+        for existing_id, existing in self._items.items():
+            if existing_id == lease.tool_call_id or (
+                existing.state in ("queued", "running")
+                and existing.dedup_key == dedup_key
+            ):
+                return existing_id
+
+        active = self._active_items()
+        robot_active = sum(1 for item in active if item.lease.robot_id == lease.robot_id)
+        if robot_active >= self.max_per_robot or len(active) >= self.max_fleet:
+            raise RuntimeError("Async tool scheduler capacity reached")
+
+        self._prune_retired()
+        item = _TrackedToolWork(lease=lease, state="queued", dedup_key=dedup_key)
+        self._items[lease.tool_call_id] = item
+        self._order.append(lease.tool_call_id)
+
+        async def _runner() -> None:
+            item.state = "running"
+            try:
+                remaining = max(0.0, lease.deadline_at - self._clock())
+                coro = factory()
+                try:
+                    item.result = await asyncio.wait_for(coro, timeout=remaining)
+                except asyncio.TimeoutError:
+                    item.state = "timed_out"
+                    item.error = "deadline_exceeded"
+                except asyncio.CancelledError:
+                    item.state = "cancelled"
+                    raise
+                except Exception as exc:
+                    item.state = "failed"
+                    item.error = type(exc).__name__
+                else:
+                    item.state = "succeeded"
+            finally:
+                item.exited.set()
+
+        task = asyncio.create_task(_runner())
+        item.task = task
+        return lease.tool_call_id
+
+    def state(self, tool_call_id: str) -> ToolExecutionState | None:
+        item = self._items.get(tool_call_id)
+        return item.state if item is not None else None
+
+    def result(self, tool_call_id: str) -> object | None:
+        item = self._items.get(tool_call_id)
+        if item is None or item.state != "succeeded":
+            return None
+        return item.result
+
+    def cancel_turn(
+        self,
+        robot_id: str,
+        *,
+        older_than_or_equal_turn: int,
+        include_coordinator_jobs: bool = False,
+    ) -> list[str]:
+        """Cancel turn-scoped work; coordinator jobs survive unless requested."""
+        cancelled: list[str] = []
+        for tool_id, item in self._items.items():
+            if (
+                item.lease.robot_id == robot_id
+                and item.lease.turn_gen <= older_than_or_equal_turn
+                and (include_coordinator_jobs or not item.lease.coordinator_owned)
+                and item.task is not None
+                and not item.task.done()
+            ):
+                item.task.cancel()
+                cancelled.append(tool_id)
+        return cancelled
+
+    def p0_preempt_robot(self, robot_id: str) -> list[str]:
+        """Immediately cancel optional turn reads on P0 safety preemption."""
+        cancelled: list[str] = []
+        for tool_id, item in self._items.items():
+            if (
+                item.lease.robot_id == robot_id
+                and not item.lease.coordinator_owned
+                and item.task is not None
+                and not item.task.done()
+            ):
+                item.task.cancel()
+                cancelled.append(tool_id)
+        return cancelled
+
+    async def await_retired(self, tool_call_id: str, *, timeout: float = 1.0) -> bool:
+        """Observe actual task exit rather than treating cancel() as termination."""
+        item = self._items.get(tool_call_id)
+        if item is None:
+            return True
+        if item.exited.is_set():
+            return True
+        try:
+            await asyncio.wait_for(item.exited.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            return False
+        return item.exited.is_set()
+
+    def can_publish_context(
+        self,
+        tool_call_id: str,
+        *,
+        now: float,
+        current_turn_gen: int,
+        current_connection_id: str,
+        current_consent_epoch: int,
+    ) -> bool:
+        item = self._items.get(tool_call_id)
+        if item is None or item.state != "succeeded" or not _valid_monotonic(now):
+            return False
+        lease = item.lease
+        return (
+            now <= lease.deadline_at
+            and lease.turn_gen == current_turn_gen
+            and lease.connection_id == current_connection_id
+            and lease.consent_epoch == current_consent_epoch
+        )
+
+    def can_speak_result(
+        self,
+        tool_call_id: str,
+        *,
+        now: float,
+        current_turn_gen: int,
+        current_connection_id: str,
+        current_consent_epoch: int,
+        human_speaking: bool,
+        floor_idle: bool,
+        safety_stop_active: bool,
+    ) -> bool:
+        """Delivery gate: SILENT never speaks, INTERRUPT never overrides P0 or VAD."""
+        if human_speaking or safety_stop_active:
+            return False
+        if not self.can_publish_context(
+            tool_call_id,
+            now=now,
+            current_turn_gen=current_turn_gen,
+            current_connection_id=current_connection_id,
+            current_consent_epoch=current_consent_epoch,
+        ):
+            return False
+        lease = self._items[tool_call_id].lease
+        if lease.delivery_policy == "SILENT":
+            return False
+        if lease.delivery_policy == "WHEN_IDLE":
+            return floor_idle
+        return True
+
+
+@dataclass(frozen=True)
+class ValidatedObservationPlan:
+    """Strictly validated read-only observation selection with capacity telemetry."""
+
+    routes: tuple[str, ...]
+    capacity_exceeded: bool
+    rejected_routes: tuple[str, ...]
+    deduped_routes: tuple[str, ...]
+
+
+def validate_readonly_observation_plan(
+    choices: object,
+    *,
+    recall_only: bool,
+    intents: Mapping[str, bool],
+    camera_enabled: bool,
+    memory_allowed: bool,
+    max_routes: int = 3,
+) -> ValidatedObservationPlan:
+    """Filter untrusted planner route proposals against explicit turn grants."""
+    if type(max_routes) is not int or not 1 <= max_routes <= 8:
+        raise ValueError("Invalid observation plan max_routes")
+    picked: list[str] = []
+    rejected: list[str] = []
+    deduped: list[str] = []
+    capacity_exceeded = False
+    for item in choices[:8] if isinstance(choices, list) else []:
+        raw_route = item.get("route") if isinstance(item, dict) else None
+        route = raw_route
+        if route == "status" and intents.get("power-status") and not intents.get("status"):
+            route = "power-status"
+        if not isinstance(route, str) or route not in _ALLOWED_READONLY_ROUTES:
+            if isinstance(raw_route, str):
+                rejected.append(raw_route)
+            continue
+        if route in picked:
+            deduped.append(route)
+            continue
+        if not intents.get(route, False):
+            rejected.append(route)
+            continue
+        if recall_only and route != "voice-context":
+            rejected.append(route)
+            continue
+        if route == "look" and not camera_enabled:
+            rejected.append(route)
+            continue
+        if route == "voice-context" and not memory_allowed:
+            rejected.append(route)
+            continue
+        if len(picked) >= max_routes:
+            capacity_exceeded = True
+            continue
+        picked.append(route)
+    return ValidatedObservationPlan(
+        routes=tuple(picked),
+        capacity_exceeded=capacity_exceeded,
+        rejected_routes=tuple(rejected),
+        deduped_routes=tuple(deduped),
+    )

@@ -42,7 +42,7 @@ delivered cap, physical HOLD, or license requirements.
 
 ### Mac package
 
-All 77 direct Python modules, including the package initializer.
+All 78 direct Python modules, including the package initializer.
 API and policy helpers are part of the same runtime, not additional services.
 
 | File | Responsibility |
@@ -58,6 +58,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [api_readonly_planner.py](../code/laptop/src/desk_robot/api_readonly_planner.py) | Bounded read-only voice tool selection |
 | [api_robot_status.py](../code/laptop/src/desk_robot/api_robot_status.py) | Robot inventory and source-preserving telemetry routes |
 | [api_spatial_pose.py](../code/laptop/src/desk_robot/api_spatial_pose.py) | Operator pose diagnostics and spatial route registration |
+| [async_tool_scheduler.py](../code/laptop/src/desk_robot/async_tool_scheduler.py) | Scoped async read-only tool scheduler and observation plan validation |
 | [attention.py](../code/laptop/src/desk_robot/attention.py) | Volatile conversational attention ledger |
 | [aux.py](../code/laptop/src/desk_robot/aux.py) | Read-only optional sensor telemetry validation |
 | [brain_arbiter.py](../code/laptop/src/desk_robot/brain_arbiter.py) | Orthogonal brain arbitration, interruptibility, bid backoff and claim grants |

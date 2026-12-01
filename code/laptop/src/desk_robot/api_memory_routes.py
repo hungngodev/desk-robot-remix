@@ -74,6 +74,7 @@ def _create_memory_mutation_runner(settings: Settings):
     # One lock per actual robot keeps different pets independent while a
     # blocked SQLite BEGIN IMMEDIATE stays OFF the Mac audio event loop.
     reservation_locks = {robot.id: asyncio.Lock() for robot in settings.robots}
+    in_flight_robots: dict[str, int] = {robot.id: 0 for robot in settings.robots}
 
     # One owned task spans reservation, mutation and prompt invalidation.
     # A disconnected request must not leave a committed reservation without
@@ -83,14 +84,23 @@ def _create_memory_mutation_runner(settings: Settings):
     async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
                              always_invalidate=False):
         async def owned_mutation():
-            async with reservation_locks[robot_id]:
-                generation = await asyncio.to_thread(reserve, robot_id, *args)
-            changed = await asyncio.to_thread(
-                mutate, robot_id, *args, mutation_generation=generation,
-            )
-            if changed or always_invalidate:
-                invalidate()
-            return changed
+            entered = False
+            try:
+                async with reservation_locks[robot_id]:
+                    generation = await asyncio.to_thread(reserve, robot_id, *args)
+                    in_flight_robots[robot_id] = in_flight_robots.get(robot_id, 0) + 1
+                    entered = True
+                changed = await asyncio.to_thread(
+                    mutate, robot_id, *args, mutation_generation=generation,
+                )
+                if changed or always_invalidate:
+                    invalidate()
+                return changed
+            finally:
+                if entered:
+                    in_flight_robots[robot_id] = max(
+                        0, in_flight_robots.get(robot_id, 1) - 1
+                    )
 
         worker = asyncio.create_task(owned_mutation())
         pending_mutations.add(worker)
@@ -111,6 +121,18 @@ def _create_memory_mutation_runner(settings: Settings):
             worker.add_done_callback(report_detached_failure)
             raise
 
+    def has_pending(robot_id: str | None = None) -> bool:
+        if robot_id is not None:
+            return in_flight_robots.get(robot_id, 0) > 0
+        return bool(pending_mutations) or any(v > 0 for v in in_flight_robots.values())
+
+    async def drain_pending() -> None:
+        while pending_mutations:
+            snapshot = tuple(pending_mutations)
+            await asyncio.gather(*snapshot, return_exceptions=True)
+
+    apply_mutation.has_pending = has_pending
+    apply_mutation.drain_pending = drain_pending
     return apply_mutation
 
 
@@ -294,6 +316,17 @@ def register_memory_routes(
     app: FastAPI, settings: Settings, *, operator,
 ) -> None:
     apply_mutation = _create_memory_mutation_runner(settings)
+    has_pending = apply_mutation.has_pending
+    drain_pending = apply_mutation.drain_pending
+    app.state._has_pending_memory_mutations = has_pending
+    app.state._drain_operator_memory_mutations = drain_pending
+    runtime = getattr(app.state, "runtime", None)
+    if runtime is not None:
+        try:
+            runtime._has_pending_memory_mutations = has_pending
+            runtime._drain_operator_memory_mutations = drain_pending
+        except Exception:
+            pass
     _register_memory_read_routes(app, settings, operator)
     _register_core_memory_routes(app, settings, operator, apply_mutation)
     _register_episode_memory_routes(app, settings, operator, apply_mutation)
@@ -314,6 +347,12 @@ def _admit_voice_context(app, settings, request, robot_id, requested_tool_contex
     require_configured_robot(settings, robot_id)
     if not settings.voice_memory_tools_enabled:
         raise HTTPException(403, "Opt in to voice memory retrieval first")
+    has_pending = (
+        getattr(app.state, "_has_pending_memory_mutations", None)
+        or getattr(getattr(app.state, "runtime", None), "_has_pending_memory_mutations", None)
+    )
+    if callable(has_pending) and has_pending(robot_id):
+        raise HTTPException(409, "Private memory mutation in progress")
     memory_consent_generation = settings.voice_memory_consent_generation
     sharing_at_start = settings.fleet_text_sharing_enabled
     sharing_generation = settings.fleet_sharing_consent_generation
@@ -445,6 +484,12 @@ def _validate_voice_revision(
     app, robot_id, conversation, memory_revision, owner, current_tool_context,
 ):
     # A current voice turn alone cannot certify private facts survived an operator edit.
+    has_pending = (
+        getattr(app.state, "_has_pending_memory_mutations", None)
+        or getattr(getattr(app.state, "runtime", None), "_has_pending_memory_mutations", None)
+    )
+    if callable(has_pending) and has_pending(robot_id):
+        raise HTTPException(409, "Private memory mutation in progress")
     current_conv = getattr(app.state.runtime, "conversation", None)
     current_revisions = getattr(current_conv, "_private_memory_generation", None)
     if (current_conv is not conversation
@@ -537,6 +582,18 @@ def register_voice_context_route(
         core = await asyncio.to_thread(
             app.state.runtime.memory.core_facts, robot_id, limit=8
         )
+        core_for_match = core
+        if (
+            query is not None
+            and _matching_curated_fact(core, query) is None
+            and (
+                len(core) >= 8
+                or hasattr(app.state.runtime.memory, "consolidate_semantic_fact")
+            )
+        ):
+            core_for_match = await asyncio.to_thread(
+                app.state.runtime.memory.core_facts, robot_id, limit=24
+            )
         cues = _collect_voice_cues(app, robot_id, grant.vision_at_start)
         records = _validate_voice_memory_consent(settings, grant, robot_id, records)
         cues = _filter_voice_cues(settings, grant, cues)
@@ -544,8 +601,8 @@ def register_voice_context_route(
             app, robot_id, conversation, memory_revision, owner, current_tool_context,
         )
         curated = _publish_voice_recall(
-            owner, robot_id, core, records, query, remember_tool_context,
+            owner, robot_id, core_for_match, records, query, remember_tool_context,
         )
         return _voice_context_payload(
-            robot_id, memory_revision, core, curated, records, query, cues,
+            robot_id, memory_revision, core[:8], curated, records, query, cues,
         )
