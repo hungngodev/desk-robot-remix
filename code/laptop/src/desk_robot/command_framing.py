@@ -23,7 +23,10 @@ def validate_command(command: str) -> str:
         raise ValueError("Invalid command")
     tokens = command.split(" ")
     op = tokens[0]
-    if op in {"ping", "status", "arm", "disarm", "stop", "halt", "keepalive"} and len(tokens) == 1:
+    # Status returns structured JSON, not a textual command acknowledgement.
+    if op == "status" and len(tokens) == 1:
+        raise ValueError("Use the dedicated status read")
+    if op in {"ping", "arm", "disarm", "stop", "halt", "keepalive"} and len(tokens) == 1:
         return op
     if op == "drive" and len(tokens) in (3, 4):
         values = tokens[1:]

@@ -2251,11 +2251,11 @@ async def test_manual_command_rejection_precedes_permit_consumption_and_dispatch
         for command in (
             "drive 41 0 100", "drive 0 0 251", "drive 0 0 0",
             "drive 0 0 nan", "drive 0  0 100", "drive 0 0 100\narm",
-            "lift 59", "grip 121", "rearm", "stop extra",
+            "lift 59", "grip 121", "rearm", "stop extra", "status",
         ):
             with pytest.raises(ValueError):
                 c.manual("robot-01", command)
-        for command in ("arm", "keepalive", "stop", "halt", "disarm", "ping", "status"):
+        for command in ("arm", "keepalive", "stop", "halt", "disarm", "ping"):
             with pytest.raises(OperationError, match="Manual movement requires"):
                 c.manual("robot-01", command)
         assert head.commands == []

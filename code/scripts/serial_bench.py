@@ -311,7 +311,11 @@ def inspect_status(status: dict) -> dict:
 def transact_serial(port, command: str, *, receipt: dict | None = None) -> dict | str:
     """One bounded USB request; never accept a partial or short-written frame."""
     # Validate the complete command BEFORE writing any bytes to the body.
-    expected = "OK rearm" if command == "rearm" else expected_ack(command)
+    expected = (
+        None if command == "status"
+        else "OK rearm" if command == "rearm"
+        else expected_ack(command)
+    )
     request = (command + "\n").encode("ascii")
     started_at = time.monotonic()
     if port.write(request) != len(request):
