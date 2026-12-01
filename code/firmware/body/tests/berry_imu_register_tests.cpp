@@ -320,8 +320,46 @@ static void check_header_freshness_boundaries() {
   }
 }
 
+static void check_wire_address_isolation() {
+  for (const auto first : {0x68, 0x69, 0x1c, 0x1d}) {
+    const std::uint8_t a = static_cast<std::uint8_t>(first);
+    const std::uint8_t b = a == 0x68 ? 0x69 : a == 0x69 ? 0x68 :
+                           a == 0x1c ? 0x1d : 0x1c;
+    TwoWire wire;
+    wire.set_connected(a, true);
+    wire.set_connected(b, true);
+    auto& legacy = a < 0x20 ? wire.extra_registers : wire.registers;
+    legacy[0x20] = 0x12;
+    const auto read = [](TwoWire& bus, std::uint8_t address, std::uint8_t reg) {
+      bus.beginTransmission(address);
+      CHECK(bus.write(reg) == 1 && bus.endTransmission(false) == 0);
+      CHECK(bus.requestFrom(address, 1) == 1);
+      return bus.read();
+    };
+    CHECK(read(wire, b, 0x20) == 0);
+    wire.beginTransmission(b);
+    CHECK(wire.write(0x20) == 1 && wire.write(0x34) == 1);
+    CHECK(wire.endTransmission() == 0);
+    CHECK(read(wire, a, 0x20) == 0x12);
+    CHECK(read(wire, b, 0x20) == 0x34);
+    wire.set_connected(a, false);
+    CHECK(read(wire, b, 0x20) == 0x34);
+    wire.set_connected(a, true);
+    CHECK(read(wire, a, 0x20) == 0x12);
+    if (a >= 0x68) {
+      wire.registers_for(a)[0x3a] = 0x80;
+      wire.registers_for(b)[0x3a] = 0x10;
+      CHECK(read(wire, b, 0x3a) == 0x10);
+      CHECK(read(wire, a, 0x3a) == 0x80);
+      CHECK(read(wire, b, 0x3a) == 0);
+      CHECK(read(wire, a, 0x3a) == 0);
+    }
+  }
+}
+
 int main() {
   try {
+    check_wire_address_isolation();
     check_header_freshness_boundaries();
     check_unconfigured_wire();
     check_identity_reinitialization();
