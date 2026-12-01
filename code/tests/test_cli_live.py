@@ -21,7 +21,7 @@ def configured(*, motor_backend="stepper_28byj48"):
 
 def simulated_mac(*, wrong_head=False, old_frame=False,
                   raw_context=False, invalid_tool=False,
-                  backend="stepper_28byj48"):
+                  backend="stepper_28byj48", frame_content_types=("image/jpeg",)):
     seen = []
 
     def respond(request):
@@ -52,13 +52,13 @@ def simulated_mac(*, wrong_head=False, old_frame=False,
         if path.endswith("/omni-frame"):
             return httpx.Response(
                 200, content=b"\xff\xd8" + b"real-jpeg-test" + b"\xff\xd9",
-                headers={
-                    "content-type": "image/jpeg",
-                    "x-desk-robot-id": "robot-01",
-                    "x-desk-camera-age-ms": "1600" if old_frame else "150",
-                    "x-desk-camera-receipt-us": "100001",
-                    "x-desk-frame-motion-ppm": "1000",
-                },
+                headers=[
+                    *(("content-type", value) for value in frame_content_types),
+                    ("x-desk-robot-id", "robot-01"),
+                    ("x-desk-camera-age-ms", "1600" if old_frame else "150"),
+                    ("x-desk-camera-receipt-us", "100001"),
+                    ("x-desk-frame-motion-ppm", "1000"),
+                ],
             )
         if path.endswith("/interaction-context"):
             return httpx.Response(200, json={
@@ -131,6 +131,45 @@ async def test_live_doctor_fails_closed_on_mismatched_real_evidence(
         ("POST", "/v1/pet/robot-01/look"),
     ]
     assert calls == expected[:requests_allowed]
+
+
+@pytest.mark.parametrize(
+    ("content_types", "accepted"),
+    [
+        (("image/jpeg",), True),
+        (("Image/JPEG",), True),
+        (("image/jpeg; x-example=1",), True),
+        (("image/jpeg-other",), False),
+        (("image/jpeg", "image/png"), False),
+        ((), False),
+        (("image/png",), False),
+    ],
+)
+async def test_live_doctor_validates_frame_media_type(content_types, accepted):
+    transport, calls = simulated_mac(frame_content_types=content_types)
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8765", transport=transport,
+    ) as client:
+        if accepted:
+            result = await inspect_live_media(
+                configured(), "robot-01", look=True, client=client,
+            )
+            assert result["xiao_jpeg_received"] is True
+            assert result["live_tool_tested"] is True
+            assert result["motor_armed_or_charging_verified"] is False
+        else:
+            with pytest.raises(ValueError, match="JPEG identity or format invalid"):
+                await inspect_live_media(
+                    configured(), "robot-01", look=True, client=client,
+                )
+    expected = [
+        ("GET", "/v1/robots/robot-01/status"),
+        ("GET", "/v1/pet/robot-01/vision-status"),
+        ("GET", "/v1/pet/robot-01/omni-frame"),
+        ("GET", "/v1/pet/robot-01/interaction-context"),
+        ("POST", "/v1/pet/robot-01/look"),
+    ]
+    assert calls == (expected if accepted else expected[:3])
 
 
 async def test_live_doctor_owned_client_ignores_proxy_environment(monkeypatch):
