@@ -25,10 +25,12 @@ from .object_targets import (
 )
 from .route_planner import GridSnapshot, RouteRequest, RouteResult, SafetyEnvelope, plan_route
 from .sensor_event_contract import is_finite_number
+from .spatial_bracket import StationaryBracket, validate_stationary_bracket
 from .spatial_frames import FrameError, PlanarTransform, odom_base_transform, wrap_yaw_rad
 from .spatial_grid import CELL_MM, GridEvidenceError, RangeCellBatch, SpatialGrid
 from .spatial_memory import SpatialEvidence, SpatialMemory, SpatialSighting
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
+from .spatial_projection import FloorProjectionCalibration, ProjectedFloorPoint
 from .vision import Vision
 
 DEFAULT_MAX_TARGET_SEARCH_ATTEMPTS = 3
@@ -55,6 +57,7 @@ class RobotSpatialState:
     anchored_cliff_borders: dict[tuple[str, str, int, int], set[tuple[int, int]]] = field(
         default_factory=dict,
     )
+    floor_projection: FloorProjectionCalibration | None = None
     invalidated_reason: str | None = "unanchored"
 
 
@@ -328,6 +331,112 @@ class SpatialRuntime:
             vp for vp in state.viewpoints if vp.viewpoint_id != viewpoint.viewpoint_id
         ][-31:]
         state.viewpoints.append(viewpoint)
+
+    def bind_floor_projection(
+        self, robot_id: str, calibration: FloorProjectionCalibration,
+    ) -> None:
+        """Bind a bounded pinhole + mount floor calibration for one robot."""
+        state = self.states[robot_id]
+        if not isinstance(calibration, FloorProjectionCalibration):
+            raise ValueError("Invalid floor projection calibration")
+        if self.settings.mode == "hardware" and not calibration.measured:
+            raise ValueError("Hardware floor projection requires measured calibration")
+        state.floor_projection = calibration
+
+    def project_stationary_sighting(
+        self,
+        robot_id: str,
+        *,
+        label: str,
+        confidence: float,
+        u_px: float,
+        v_px: float,
+        image_width: int,
+        image_height: int,
+        camera_sensor_pid: str,
+        before: PoseReceipt,
+        after: PoseReceipt,
+        previous_camera: tuple[int, int, int],
+        camera: tuple[int, int, int],
+        camera_received_at: float,
+        stream_generation_before: int = 1,
+        stream_generation_after: int = 1,
+        motion_epoch_before: int = 1,
+        motion_epoch_after: int = 1,
+        disarmed_before: bool = True,
+        disarmed_after: bool = True,
+        now: float | None = None,
+        max_optical_lag_s: float = 0.10,
+        max_body_lag_s: float = 0.15,
+        seen_at_wall_s: float | None = None,
+    ) -> tuple[StationaryBracket, ProjectedFloorPoint, ObjectEvidence]:
+        """Validate a stationary capture bracket and project a pixel into anchored map mm."""
+        state = self.states[robot_id]
+        if (
+            self.settings.mode == "hardware"
+            and getattr(self.settings, "strict_physical_release_approved", False) is not True
+        ):
+            raise ValueError(
+                "Hardware stationary sighting projection remains gated until physical qualification"
+            )
+        if state.grid is None or not state.grid.anchored or state.map_to_odom is None:
+            raise ValueError("Anchored spatial map_to_odom required")
+        calibration = state.floor_projection
+        if calibration is None:
+            raise ValueError("Floor projection calibration not bound")
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("Object label required")
+        if not is_finite_number(confidence) or not 0.0 <= confidence <= 1.0:
+            raise ValueError("Object confidence must be finite in [0, 1]")
+        bracket = validate_stationary_bracket(
+            fence=state.pose_fence,
+            before=before,
+            after=after,
+            previous_camera=previous_camera,
+            camera=camera,
+            camera_received_at=camera_received_at,
+            stream_generation_before=stream_generation_before,
+            stream_generation_after=stream_generation_after,
+            motion_epoch_before=motion_epoch_before,
+            motion_epoch_after=motion_epoch_after,
+            disarmed_before=disarmed_before,
+            disarmed_after=disarmed_after,
+            now=time.monotonic() if now is None else now,
+            max_optical_lag_s=max_optical_lag_s,
+            max_body_lag_s=max_body_lag_s,
+        )
+        projected = calibration.project(
+            u_px,
+            v_px,
+            image_width=image_width,
+            image_height=image_height,
+            camera_sensor_pid=camera_sensor_pid,
+        )
+        map_base = state.map_to_odom.compose(bracket.odom_base)
+        x_map_mm, y_map_mm = map_base.point(projected.x_mm, projected.y_mm)
+        mid_us = int(
+            round(((bracket.earliest_image_at + bracket.latest_image_at) / 2.0) * 1_000_000)
+        )
+        evidence = ObjectEvidence(
+            robot_id=robot_id,
+            label=label.strip(),
+            source="camera_seen",
+            seen_at_wall_s=time.time() if seen_at_wall_s is None else seen_at_wall_s,
+            receipt_us=int(round(camera_received_at * 1_000_000)),
+            origin_id=state.origin_id,
+            epoch=state.epoch,
+            anchor_id=state.anchor_id,
+            calibration_id=calibration.calibration_id,
+            camera_boot=camera[0],
+            host_boot_id=self.host_boot_id,
+            camera_grant=getattr(self.settings, "camera_consent_generation", 0),
+            frame_seq=camera[1],
+            floor_mm=(round(x_map_mm), round(y_map_mm)),
+            projection_qualified=bool(calibration.measured),
+            confidence=float(confidence),
+            captured_us=mid_us,
+        )
+        return bracket, projected, evidence
 
     def record_object_sighting(
         self,

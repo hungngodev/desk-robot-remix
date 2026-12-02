@@ -8,12 +8,14 @@ import time
 
 import httpx
 
+from .async_tool_scheduler import AsyncToolScheduler
 from .attention import AttentionLedger
 from .config import Settings, secret
 from .controller import Coordinator
 from .conversation import Conversation, KokoroHeadSpeaker, OllamaChat
 from .live_voice_events import VoiceEventListener
 from .memory import MemoryStore
+from .memory_worker import MemoryAdmissionController
 from .multimodal import MultimodalOrchestrator
 from .operations import bounded_head_reply as _bounded_head_reply
 from .pet import PetController
@@ -90,13 +92,21 @@ class Runtime:
             else MemoryStore(settings.memory_dir, [r.id for r in settings.robots])
         )
         self.attention = AttentionLedger([r.id for r in settings.robots])
+        self.tool_scheduler = AsyncToolScheduler()
+        self.memory_admission = MemoryAdmissionController(
+            optional_workers=8, per_robot_optional_limit=4,
+        )
         self.coordinator = Coordinator(settings, heads, vision)
+        self.coordinator.on_robot_stop = self.tool_scheduler.p0_preempt_robot
         if callable(getattr(settings, "register_camera_revocation", None)):
             # Settings keeps only a weak reference. Retain the actual callback
             # object for this runtime's lifetime, including rapid OFF/ON edges.
             self._camera_revocation_callback = self._camera_permission_revoked
             settings.register_camera_revocation(self._camera_revocation_callback)
-        self.conversation = Conversation(settings, chat, speaker, memory=self.memory)
+        self.conversation = Conversation(
+            settings, chat, speaker, memory=self.memory,
+            memory_admission=self.memory_admission,
+        )
         self.conversation.coordinator_jobs = self.coordinator.jobs
         self.conversation.host_stop_state = self.coordinator.host_stop_state
         self.conversation.attention = self.attention
@@ -1159,6 +1169,13 @@ class Runtime:
             except Exception as exc:
                 errors.append(exc)
         await step("WROOM motion", self.coordinator.close, 4.0)
+        tool_scheduler = getattr(self, "tool_scheduler", None)
+        if tool_scheduler is not None:
+            for robot in self.settings.robots:
+                try:
+                    tool_scheduler.p0_preempt_robot(robot.id)
+                except Exception as exc:
+                    errors.append(exc)
         spatial = getattr(self, "spatial", None)
         if spatial is not None:
             for robot in self.settings.robots:
@@ -1274,17 +1291,26 @@ class Runtime:
         # Audio STOP must never wait on SQLite. Drain only at runtime
         # shutdown, after speech and the optional memory producers stop.
         from .memory_worker import optional_memory_writer
+        mem_admission = getattr(self, "memory_admission", None)
         op_drain = getattr(self, "_drain_operator_memory_mutations", None)
         has_op_pending = getattr(self, "_has_pending_memory_mutations", None)
 
         async def _drain_all_memory_writes() -> None:
             await optional_memory_writer.drain()
-            if callable(op_drain):
+            if mem_admission is not None:
+                settled = await mem_admission.seal_and_drain(
+                    extra_drain=op_drain if callable(op_drain) else None,
+                )
+                if settled:
+                    await asyncio.to_thread(mem_admission.close)
+            elif callable(op_drain):
                 await op_drain()
 
         def _any_memory_pending() -> bool:
-            return optional_memory_writer.has_pending() or (
-                callable(has_op_pending) and bool(has_op_pending())
+            return (
+                optional_memory_writer.has_pending()
+                or (mem_admission is not None and mem_admission.has_pending())
+                or (callable(has_op_pending) and bool(has_op_pending()))
             )
 
         memory_drain = getattr(self, "_unsettled_memory_drain", None)

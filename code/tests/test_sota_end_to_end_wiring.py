@@ -1,0 +1,572 @@
+"""End-to-end integration tests verifying all five SOTA subsystems run on live paths."""
+from __future__ import annotations
+
+import ast
+import asyncio
+import importlib.util
+import sys
+import time
+import types
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from desk_robot.api import create_app
+from desk_robot.async_tool_scheduler import AsyncToolLease
+from desk_robot.brain_arbiter import (
+    EvidenceClaimGrant,
+    ReceptivitySnapshot,
+    claim_grant_allows,
+)
+from desk_robot.conversation import Conversation
+from desk_robot.dock_vision import DockCameraCalibration
+from desk_robot.memory import MemoryStore
+from desk_robot.pet import PetController
+from desk_robot.route_planner import SafetyEnvelope
+from desk_robot.runtime import Runtime
+from desk_robot.simulator import SimulatedSpeaker
+from desk_robot.spatial_bracket import BracketError
+from desk_robot.spatial_frames import PlanarTransform, map_odom_transform
+from desk_robot.spatial_projection import FloorProjectionCalibration
+from desk_robot.spatial_runtime import SpatialRuntime
+from desk_robot.vision import SceneChange
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_bridge(monkeypatch):
+    spec = importlib.util.spec_from_file_location(
+        "test_e2e_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    core = types.ModuleType("core")
+    core.__path__ = []
+    utils = types.ModuleType("core.utils")
+    utils.__path__ = []
+    dialogue = types.ModuleType("core.utils.dialogue")
+
+    class Message:
+        def __init__(self, role, content=None, uniq_id=None, tool_calls=None, tool_call_id=None):
+            self.role = role
+            self.content = content
+            self.uniq_id = uniq_id
+            self.tool_calls = tool_calls
+            self.tool_call_id = tool_call_id
+
+    dialogue.Message = Message
+    monkeypatch.setitem(sys.modules, "core", core)
+    monkeypatch.setitem(sys.modules, "core.utils", utils)
+    monkeypatch.setitem(sys.modules, "core.utils.dialogue", dialogue)
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)
+    monkeypatch.setenv(
+        "DESK_ROBOT_DEVICE_MAP", '{"robot-01": "mac-01", "robot-02": "mac-02"}'
+    )
+    spec.loader.exec_module(module)
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", module)
+    return module
+
+
+def _load_native(monkeypatch, bridge=None):
+    if bridge is None:
+        bridge = SimpleNamespace(
+            connections={},
+            robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
+            lease_stopping=False,
+            lease_ids=frozenset(),
+            lease_until=0.0,
+            speaker_lock=asyncio.Lock(),
+            human_speech_active=lambda: False,
+            voice_turn_generation={"mac-01": 1},
+            BRIDGE_SESSION_ID="bridge_s1",
+        )
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
+    spec = importlib.util.spec_from_file_location(
+        "desk_robot_native_omni_e2e",
+        ROOT / "laptop/server/overlay/desk_robot_native_omni.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    return module, bridge
+
+
+@pytest.mark.asyncio
+async def test_memory_admission_wired_through_runtime_conversation_and_api(fleet, tokens):
+    rt = await Runtime.create(fleet)
+    try:
+        app = create_app(fleet, runtime=rt)
+        async with app.router.lifespan_context(app):
+            r1 = fleet.robot("robot-01")
+            r2 = fleet.robot("robot-02")
+            await rt.conversation._persist_spoken_turn(
+                r1, "Look, a brass key on the desk!", [r1, r2],
+            )
+            assert rt.memory_admission.metrics()["admitted_optional_count"] == 2
+            assert any("brass key" in entry.summary for entry in rt.memory.recent("robot-01"))
+            assert any("brass key" in entry.summary for entry in rt.memory.recent("robot-02"))
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                res = await client.put(
+                    "/v1/pet/robot-01/core-memory/favorite_snack",
+                    json={"value": "espresso beans"},
+                    headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+                )
+                assert res.status_code == 200
+                assert res.json()["changed"] is True
+            assert rt.memory_admission.metrics()["committed_required_count"] >= 1
+            assert any(
+                fact.slot == "favorite_snack" and fact.value == "espresso beans"
+                for fact in rt.memory.core_facts("robot-01")
+            )
+    finally:
+        if not rt._closed:
+            await rt.close()
+    assert rt.memory_admission.metrics()["sealed"] is True
+    assert rt.process_shutdown_confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_async_tool_scheduler_wired_in_runtime_stop_and_native_omni_batch(
+    fleet, monkeypatch, tokens
+):
+    rt = await Runtime.create(fleet)
+    try:
+        started = asyncio.Event()
+
+        async def blocked_read():
+            started.set()
+            await asyncio.sleep(10.0)
+            return {"robot_id": "robot-01"}
+
+        now = time.monotonic()
+        lease_r1 = AsyncToolLease(
+            tool_call_id="r1-stop-test",
+            route="status",
+            robot_id="robot-01",
+            connection_id="c1",
+            turn_gen=1,
+            consent_epoch=0,
+            delivery_policy="WHEN_IDLE",
+            created_at=now,
+            deadline_at=now + 10.0,
+        )
+        lease_r2 = AsyncToolLease(
+            tool_call_id="r2-unaffected",
+            route="status",
+            robot_id="robot-02",
+            connection_id="c2",
+            turn_gen=1,
+            consent_epoch=0,
+            delivery_policy="WHEN_IDLE",
+            created_at=now,
+            deadline_at=now + 10.0,
+        )
+        rt.tool_scheduler.admit(lease_r1, blocked_read, now=now)
+        rt.tool_scheduler.admit(lease_r2, lambda: asyncio.sleep(10.0), now=now)
+        await started.wait()
+
+        # Coordinator P0 stop on robot-01 preempts only robot-01 read-only leases.
+        await rt.coordinator.stop("robot-01")
+        assert await rt.tool_scheduler.await_retired("r1-stop-test", timeout=1.0) is True
+        assert rt.tool_scheduler.state("r1-stop-test") == "cancelled"
+        assert rt.tool_scheduler.state("r2-unaffected") == "running"
+    finally:
+        await rt.close()
+
+    # Overlay _run_readonly_batch routes allowed reads via AsyncToolScheduler.
+    native, bridge = _load_native(monkeypatch)
+    plugins_pkg = types.ModuleType("plugins_func")
+    plugins_pkg.__path__ = []
+    funcs_pkg = types.ModuleType("plugins_func.functions")
+    funcs_pkg.__path__ = []
+    tools_mod = types.ModuleType("plugins_func.functions.desk_robot_tools")
+
+    slow_entered = asyncio.Event()
+
+    async def fake_call(conn, route, payload):
+        _ = conn, payload
+        if route == "status":
+            return {
+                "robot_id": "robot-01",
+                "backend": "stepper_28byj48",
+                "armed": False,
+                "safety": {"ready": True, "fault": "none"},
+                "ranges": {"valid_mask": 0, "mm": [0] * 5, "age_ms": [0] * 5},
+                "motor_authorized": False,
+            }
+        slow_entered.set()
+        await asyncio.sleep(10.0)
+        return {"robot_id": "robot-01", "motor_authorized": False}
+
+    tools_mod.call = fake_call
+    monkeypatch.setitem(sys.modules, "plugins_func", plugins_pkg)
+    monkeypatch.setitem(sys.modules, "plugins_func.functions", funcs_pkg)
+    monkeypatch.setitem(sys.modules, "plugins_func.functions.desk_robot_tools", tools_mod)
+
+    sent_ws: list[str] = []
+
+    class FakeWs:
+        async def send(self, msg):
+            sent_ws.append(msg)
+
+    conn = SimpleNamespace(
+        device_id="mac-01",
+        session_id="sess-e2e-1",
+        client_listen_mode="realtime",
+        conn_from_mqtt_gateway=False,
+        client_is_speaking=False,
+        websocket=FakeWs(),
+    )
+    bridge.connections["mac-01"] = conn
+    session = native.NativeOmniSession(
+        conn, url="ws://127.0.0.1:9001/v1/realtime?duplex=1", model="openbmb/MiniCPM-o-4_5",
+        token=tokens["DESK_ROBOT_TOOL_TOKEN"],
+    )
+    session.connected = True
+    native._sessions["mac-01"] = session
+
+    facts = await session._run_readonly_batch([("status", {}, 0, 0)])
+    assert len(facts) == 1
+    assert session.native_readonly_tools_completed == 1
+    assert session._tool_scheduler.state("robot-01:0:0:1:status") == "succeeded"
+
+    slow_task = asyncio.create_task(session._run_readonly_batch([("power-status", {}, 0, 0)]))
+    await slow_entered.wait()
+    assert await native.suspend_proactive_for_operator(conn) is True
+    assert session._pet_quiet is True
+    await asyncio.wait_for(slow_task, timeout=1.0)
+    assert session._tool_scheduler.state("robot-01:0:0:2:power-status") == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_duplex_arbiter_and_stop_latency_wired_in_overlay_and_bridge(monkeypatch, tokens):
+    bridge = _load_bridge(monkeypatch)
+    native, _ = _load_native(monkeypatch, bridge=bridge)
+
+    sent_ws: list[str] = []
+    fail_send = [False]
+
+    class FakeWs:
+        async def send(self, msg):
+            if fail_send[0]:
+                raise OSError("socket disconnected")
+            sent_ws.append(msg)
+
+    conn = SimpleNamespace(
+        device_id="mac-01",
+        session_id="sess-e2e-2",
+        client_listen_mode="realtime",
+        conn_from_mqtt_gateway=False,
+        client_is_speaking=True,
+        websocket=FakeWs(),
+    )
+    bridge.connections["mac-01"] = conn
+    session = native.NativeOmniSession(
+        conn, url="ws://127.0.0.1:9001/v1/realtime?duplex=1", model="openbmb/MiniCPM-o-4_5",
+        token=tokens["DESK_ROBOT_TOOL_TOKEN"],
+    )
+    native._sessions["mac-01"] = session
+
+    # Overlap pauses unsolicited P3 until barge resolves it.
+    assert session.note_voice_overlap() == "pending_overlap"
+    assert native.passive_speech_allowed("robot-01") is False
+    await session.barge()
+    assert native.passive_speech_allowed("robot-01") is True
+    st = native.status("mac-01")
+    assert st["stop_traces_recorded"] >= 1
+    assert st["stop_unconfirmed_deliveries"] == 0
+
+    fail_send[0] = True
+    with pytest.raises(OSError):
+        await native.flush_head(session, force=True)
+    st_fail = native.status("mac-01")
+    assert st_fail["stop_unconfirmed_deliveries"] == 1
+
+    fail_send[0] = False
+    await bridge._send_urgent_flush_stop(conn, None)
+    assert bridge._bridge_stop_latency_recorder.total_recorded >= 1
+    assert bridge._bridge_stop_latency_recorder.recent()[-1].confirmed_delivery is True
+
+
+@pytest.mark.asyncio
+async def test_brain_arbiter_regions_receptivity_and_turn_lease_wired_in_pet(fleet, tmp_path):
+    entered_gen = asyncio.Event()
+    release_gen = asyncio.Event()
+
+    class ControllableChat:
+        async def proactive_decision(self, _history):
+            entered_gen.set()
+            await release_gen.wait()
+            return {
+                "action": "speak",
+                "text": "I spotted a shiny cup on the desk.",
+                "mood": "none",
+                "tool": "none",
+            }
+
+        async def reply(self, _history):
+            return "Nice mug!"
+
+    memory = MemoryStore(tmp_path / "pet-mem", [r.id for r in fleet.robots])
+    speaker = SimulatedSpeaker()
+    pet = PetController(
+        fleet, {}, Conversation(fleet, ControllableChat(), speaker, memory=memory),
+        memory, SimpleNamespace(), speech_cooldown=0.0, interaction_cooldown=0.0,
+    )
+    try:
+        pet.voice_monitor_ready = True
+        pet.states["robot-01"].enabled = True
+        pet.states["robot-01"].generation = 3
+
+        assert pet.brain_region_snapshot("robot-01").allows_proactive_output() is True
+
+        now = time.monotonic()
+        busy_snap = ReceptivitySnapshot(
+            source_id="focus-sensor",
+            observed_at=now - 1.0,
+            expires_at=now + 30.0,
+            consent_epoch=fleet.camera_consent_generation,
+            connection_epoch=3,
+            deep_focus=True,
+            uncertainty=0.1,
+            reason="deep_focus_active",
+        )
+        pet.update_receptivity("robot-01", busy_snap)
+        assert pet.brain_region_snapshot("robot-01", now=now).allows_proactive_output() is False
+        assert pet._consider_speech(
+            "robot-01", SceneChange("scene", "Desk chair moved", 0.99), 3,
+        ) is False
+        assert pet.states["robot-01"].last_initiative_gate_reason == "deep_focus_active"
+
+        # Direct touch bypasses optional receptivity; generation bump revokes lease.
+        assert pet._consider_speech(
+            "robot-01", SceneChange("touch", "Touched on the head", 1.0), 3,
+        ) is True
+        await asyncio.wait_for(entered_gen.wait(), timeout=2.0)
+        pet.states["robot-01"].generation = 4
+        release_gen.set()
+        if pet._speech_task is not None:
+            await asyncio.wait_for(pet._speech_task, timeout=2.0)
+        assert speaker.spoken == []
+
+        grant = EvidenceClaimGrant(
+            robot_id="robot-01",
+            evidence_id="ev-1",
+            kind="status",
+            source_boot=1,
+            acquisition_id=4,
+            acquired_at=now,
+            field_expires_at=now + 5.0,
+            consent_epoch=fleet.camera_consent_generation,
+            logical_turn_id=4,
+            qualified=True,
+            measured_fields={"percent": 82},
+        )
+        assert claim_grant_allows(
+            grant, robot_id="robot-01", now=now + 1.0,
+            consent_epoch=fleet.camera_consent_generation, logical_turn_id=4,
+        ) is True
+    finally:
+        await pet.close()
+
+
+def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings, tmp_path):
+    store = MemoryStore(tmp_path / "spatial-mem", ["robot-01"])
+    spatial = SpatialRuntime(settings, store)
+    fence = spatial.state("robot-01").pose_fence
+    t0 = 1000.0
+    before = fence.observe(
+        {
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid",
+            "body_boot": 5, "origin": 9, "head_boot": 17,
+            "seq": 1, "sample_us": 100_000,
+            "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+        },
+        t0,
+        request_started_at=t0 - 0.01,
+    )
+    after = fence.observe(
+        {
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid",
+            "body_boot": 5, "origin": 9, "head_boot": 17,
+            "seq": 2, "sample_us": 380_000,
+            "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+        },
+        t0 + 0.28,
+        request_started_at=t0 + 0.27,
+    )
+    env = SafetyEnvelope(3, 2, 2, 15, True)
+    map_to_odom = map_odom_transform(
+        PlanarTransform("map", "base_link", 40.0, 20.0, 0.0),
+        PlanarTransform("odom", "base_link", 0.0, 0.0, 0.0),
+    )
+    spatial.bind_qualified_grid(
+        "robot-01", body_boot=5, origin_id="9", anchor_id="tag-1",
+        calibration_id="sample-cal-1", camera_boot=17, width=8, height=8,
+        envelope=env, ttl_us=5_000_000, anchored=True, map_to_odom=map_to_odom,
+    )
+    lens = DockCameraCalibration(
+        fx=400, fy=400, cx=320, cy=240, tag_side_mm=50, marker_id=4,
+        distortion_coeffs=(0.0, 0.0, 0.0, 0.0, 0.0),
+        image_width_px=640, image_height_px=480,
+        camera_sensor_pid="OV5640", mount_lateral_offset_mm=0,
+        mount_yaw_deg=0,
+    )
+    cal = FloorProjectionCalibration(
+        lens=lens, calibration_id="sample-cal-1", camera_height_mm=100,
+        camera_forward_offset_mm=0, pitch_down_deg=30,
+        valid_pixel_roi=(0, 0, 640, 480), valid_forward_mm=(-1000, 1000),
+        valid_lateral_mm=(-1000, 1000), uncertainty_mm=10, measured=True,
+    )
+    spatial.bind_floor_projection("robot-01", cal)
+    bracket, projected, evidence = spatial.project_stationary_sighting(
+        "robot-01",
+        label="keys",
+        confidence=0.92,
+        u_px=320,
+        v_px=240,
+        image_width=640,
+        image_height=480,
+        camera_sensor_pid="OV5640",
+        before=before,
+        after=after,
+        previous_camera=(17, 1, 100),
+        camera=(17, 2, 200),
+        camera_received_at=t0 + 0.11,
+        now=t0 + 0.28,
+    )
+    assert bracket.camera_identity == (17, 2, 200)
+    assert projected.x_mm == pytest.approx(173.205, abs=0.05)
+    assert evidence.floor_mm == (213, 20)
+    assert spatial.record_object_sighting("robot-01", evidence) is True
+
+    # Moving pose between bracket endpoints must fail closed.
+    moved = fence.observe(
+        {
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid",
+            "body_boot": 5, "origin": 9, "head_boot": 17,
+            "seq": 3, "sample_us": 420_000,
+            "x_mm": 12, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+        },
+        t0 + 0.32,
+        request_started_at=t0 + 0.31,
+    )
+    with pytest.raises(BracketError):
+        spatial.project_stationary_sighting(
+            "robot-01",
+            label="keys",
+            confidence=0.92,
+            u_px=320,
+            v_px=240,
+            image_width=640,
+            image_height=480,
+            camera_sensor_pid="OV5640",
+            before=after,
+            after=moved,
+            previous_camera=(17, 2, 200),
+            camera=(17, 3, 300),
+            camera_received_at=t0 + 0.29,
+            now=t0 + 0.32,
+        )
+
+    # Hardware mode keeps stationary projection fail-closed until physical release approval.
+    hw_settings = SimpleNamespace(
+        mode="hardware",
+        robots=[SimpleNamespace(id="robot-01")],
+        camera_consent_generation=1,
+        voice_vision_tools_enabled=True,
+        voice_memory_tools_enabled=True,
+        strict_physical_release_approved=False,
+    )
+    hw_spatial = SpatialRuntime(hw_settings, store)
+    unmeasured_cal = FloorProjectionCalibration(
+        lens=lens, calibration_id="unmeasured-cal", camera_height_mm=100,
+        camera_forward_offset_mm=0, pitch_down_deg=30,
+        valid_pixel_roi=(0, 0, 640, 480), valid_forward_mm=(-1000, 1000),
+        valid_lateral_mm=(-1000, 1000), uncertainty_mm=10, measured=False,
+    )
+    with pytest.raises(ValueError, match="measured calibration"):
+        hw_spatial.bind_floor_projection("robot-01", unmeasured_cal)
+    hw_spatial.bind_floor_projection("robot-01", cal)
+    with pytest.raises(ValueError, match="physical qualification"):
+        hw_spatial.project_stationary_sighting(
+            "robot-01",
+            label="keys",
+            confidence=0.92,
+            u_px=320,
+            v_px=240,
+            image_width=640,
+            image_height=480,
+            camera_sensor_pid="OV5640",
+            before=before,
+            after=after,
+            previous_camera=(17, 1, 100),
+            camera=(17, 2, 200),
+            camera_received_at=t0 + 0.11,
+            now=t0 + 0.28,
+        )
+
+
+def test_ast_zero_unwired_sota_subsystems():
+    """Guard against SOTA subsystems regressing back to zero production callers."""
+    prod_dirs = [ROOT / "laptop/src/desk_robot", ROOT / "laptop/server/overlay"]
+    refs_by_file: dict[Path, set[str]] = {}
+    for directory in prod_dirs:
+        for path in directory.glob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            names: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    names.add(node.id)
+                elif isinstance(node, ast.Attribute):
+                    names.add(node.attr)
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        names.add(alias.name)
+            refs_by_file[path.resolve()] = names
+
+    required_symbols = {
+        "MemoryAdmissionController": ROOT / "laptop/src/desk_robot/memory_worker.py",
+        "AsyncToolScheduler": ROOT / "laptop/src/desk_robot/async_tool_scheduler.py",
+        "AsyncToolLease": ROOT / "laptop/src/desk_robot/async_tool_scheduler.py",
+        "ProgressAckPolicy": ROOT / "laptop/src/desk_robot/async_tool_scheduler.py",
+        "validate_readonly_observation_plan": (
+            ROOT / "laptop/src/desk_robot/async_tool_scheduler.py"
+        ),
+        "OverlapDecisionArbiter": ROOT / "laptop/src/desk_robot/duplex_turn_arbiter.py",
+        "OverlapKey": ROOT / "laptop/src/desk_robot/duplex_turn_arbiter.py",
+        "StopLatencyRecorder": ROOT / "laptop/src/desk_robot/duplex_turn_arbiter.py",
+        "StopLatencyTrace": ROOT / "laptop/src/desk_robot/duplex_turn_arbiter.py",
+        "MicPreRollBuffer": ROOT / "laptop/src/desk_robot/duplex_turn_arbiter.py",
+        "BrainRegionSnapshot": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "ScopedTurnLease": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "ReceptivitySnapshot": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "evaluate_receptivity": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "claim_grant_allows": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "ProactiveBidTracker": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "EvidenceClaimGrant": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "qualitative_claim_violates_grant": ROOT / "laptop/src/desk_robot/brain_arbiter.py",
+        "validate_stationary_bracket": ROOT / "laptop/src/desk_robot/spatial_bracket.py",
+        "FloorProjectionCalibration": ROOT / "laptop/src/desk_robot/spatial_projection.py",
+    }
+    missing = [
+        symbol
+        for symbol, def_path in required_symbols.items()
+        if not any(
+            symbol in names
+            for path, names in refs_by_file.items()
+            if path != def_path.resolve()
+        )
+    ]
+    assert missing == [], f"Unwired SOTA symbols with zero production callers: {missing}"

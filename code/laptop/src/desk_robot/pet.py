@@ -38,8 +38,13 @@ from typing import (
 
 from .aux import NoseDialGate, _aux_boot_epoch, _fresh_aux_acquisition, validate_aux
 from .brain_arbiter import (
+    BrainRegionSnapshot,
     EvidenceClaimGrant,
     ProactiveBidTracker,
+    ReceptivitySnapshot,
+    ScopedTurnLease,
+    claim_grant_allows,
+    evaluate_receptivity,
     qualitative_claim_violates_grant,
 )
 from .brain_context import (
@@ -382,6 +387,7 @@ class PetState:
     _proactive_receipt_continuous_at: float | None = field(default=None, repr=False)
     touch_task: asyncio.Task[None] | None = field(default=None, repr=False)
     gate: VisualChangeGate = field(default_factory=VisualChangeGate, repr=False)
+    receptivity_snapshot: ReceptivitySnapshot | None = field(default=None, repr=False)
 
 
     def suppress_initiative(self, reason: str, *, legacy_reason: str | None = None) -> None:
@@ -775,6 +781,87 @@ class PetController:
         if task is not None and not task.done() and not task.cancelling():
             task.cancel()
 
+    def update_receptivity(
+        self, robot_id: str, snapshot: ReceptivitySnapshot | None,
+    ) -> None:
+        """Store bounded task-receptivity evidence for optional P3 speech arbitration."""
+        if snapshot is not None and not isinstance(snapshot, ReceptivitySnapshot):
+            raise ValueError("Invalid receptivity snapshot")
+        self._states[robot_id].receptivity_snapshot = snapshot
+
+    def brain_region_snapshot(
+        self, robot_id: str, *, now: float | None = None,
+    ) -> BrainRegionSnapshot:
+        """Return orthogonal lifecycle, floor, speaker, and vision arbitration state."""
+        ts = time.monotonic() if now is None else now
+        state = self._states[robot_id]
+        lifecycle = (
+            "closed" if self._closed else ("running" if state.enabled else "paused")
+        )
+        scheduled_quiet = self._quiet_hours_active()
+        quiet = bool(self.is_quiet(robot_id) or scheduled_quiet)
+        human_active = self._human_active_in_fleet(ts)
+        if state.receptivity_snapshot is not None:
+            rec_ok, _ = evaluate_receptivity(
+                state.receptivity_snapshot,
+                now=ts,
+                current_consent_epoch=int(
+                    getattr(self.settings, "camera_consent_generation", 0)
+                ),
+                current_connection_epoch=state.generation,
+                manual_quiet=getattr(state, "quiet", False),
+                scheduled_quiet=scheduled_quiet,
+                human_vad_active=human_active,
+            )
+            deep_focus = bool(
+                state.deep_focus or (not rec_ok and not quiet and not human_active)
+            )
+        else:
+            deep_focus = bool(state.deep_focus)
+        consent_epochs = (
+            ("camera", int(getattr(self.settings, "camera_consent_generation", 0))),
+            ("memory", int(getattr(self.settings, "voice_memory_consent_generation", 0))),
+            ("sharing", int(getattr(self.settings, "fleet_sharing_consent_generation", 0))),
+        )
+        fleet_human_floor = (
+            "unknown"
+            if not self.voice_monitor_ready
+            else ("active" if human_active else "idle")
+        )
+        active_conv = self.conversation.active
+        speaker_unconfirmed = bool(
+            getattr(self.conversation, "speaker_stop_unconfirmed", False)
+        )
+        speaker_busy = (
+            (active_conv is not None and not active_conv.done())
+            or (self._speech_task is not None and not self._speech_task.done())
+        )
+        speaker_resource = (
+            "stop_unconfirmed"
+            if speaker_unconfirmed
+            else ("transmitting" if speaker_busy else "idle")
+        )
+        vision_inflight = self._vision_inflight
+        vision_resource = (
+            "direct"
+            if self._direct_vision_requests > 0
+            else (
+                "background"
+                if (vision_inflight is not None and not vision_inflight.done())
+                else "idle"
+            )
+        )
+        return BrainRegionSnapshot(
+            robot_id=robot_id,
+            lifecycle=lifecycle,
+            quiet=quiet,
+            deep_focus=deep_focus,
+            consent_epochs=consent_epochs,
+            fleet_human_floor=fleet_human_floor,
+            speaker_resource=speaker_resource,
+            vision_resource=vision_resource,
+        )
+
     @property
     def states(self) -> Mapping[str, PetState]:
         """Read-only registry mapping; external callers should use ``state_snapshot(robot_id)``.
@@ -1002,6 +1089,7 @@ class PetController:
             raise RuntimeError("Previous pet task still shutting down")
         state.generation += 1
         state.gate = VisualChangeGate()  # never promote a pre-reconnect frame
+        state.receptivity_snapshot = None
         state.last_scene_frame_at = None
         state.last_hub_generation = None
         state.personality_wait_anchor = None
@@ -3981,6 +4069,22 @@ class PetController:
             state.suppress_initiative("deep_focus_active")
             return False
         if not (direct_interaction and not camera_derived) and change.kind != "battery_low":
+            if state.receptivity_snapshot is not None:
+                rec_ok, rec_reason = evaluate_receptivity(
+                    state.receptivity_snapshot,
+                    now=now,
+                    current_consent_epoch=int(
+                        getattr(self.settings, "camera_consent_generation", 0)
+                    ),
+                    current_connection_epoch=state.generation,
+                    manual_quiet=getattr(state, "quiet", False),
+                    scheduled_quiet=scheduled_quiet,
+                    human_vad_active=self._human_active_in_fleet(now),
+                )
+                if not rec_ok:
+                    self._clear_deferred_speech(state)
+                    state.suppress_initiative(rec_reason)
+                    return False
             bid_backoff = self.proactive_bids.blocked_reason(robot_id, change.kind, now)
             if bid_backoff is not None:
                 state.suppress_initiative(bid_backoff)
@@ -4047,6 +4151,13 @@ class PetController:
                     generation=generation,
                     record_errors=False,
                 )
+            return False
+        if (
+            not (direct_interaction and not camera_derived)
+            and change.kind != "battery_low"
+            and not self.brain_region_snapshot(robot_id, now=now).allows_proactive_output()
+        ):
+            state.suppress_initiative("brain_region_proactive_blocked")
             return False
         self._admitted_event_kinds[event_key] = now
         if habituation_key is not None:
@@ -5321,6 +5432,17 @@ class PetController:
             self, robot_id, state, change=change, generation=generation,
             offered_at=offered_at, fresh_receipt=fresh_receipt, now=now,
         )
+        if (
+            claim_grant is not None
+            and not claim_grant_allows(
+                claim_grant,
+                robot_id=robot_id,
+                now=now,
+                consent_epoch=self.settings.camera_consent_generation,
+                logical_turn_id=generation,
+            )
+        ):
+            claim_grant = None
         if qualitative_claim_violates_grant(
             clean, claim_grant, now=now, robot_id=robot_id,
             consent_epoch=self.settings.camera_consent_generation,
@@ -5445,6 +5567,21 @@ class PetController:
             return "quiet_transition_superseded_event"
         if non_focus_exempt and (state.deep_focus or offered_at < state.deep_focus_changed_at):
             return "deep_focus_active"
+        if non_focus_exempt and state.receptivity_snapshot is not None:
+            now = time.monotonic()
+            rec_ok, rec_reason = evaluate_receptivity(
+                state.receptivity_snapshot,
+                now=now,
+                current_consent_epoch=int(
+                    getattr(self.settings, "camera_consent_generation", 0)
+                ),
+                current_connection_epoch=state.generation,
+                manual_quiet=getattr(state, "quiet", False),
+                scheduled_quiet=self._quiet_hours_active(),
+                human_vad_active=self._human_active_in_fleet(now),
+            )
+            if not rec_ok:
+                return rec_reason
         if camera_derived and not self._camera_generation_current(robot_id, camera_generation):
             return "camera_source_replaced"
         return None
@@ -5470,6 +5607,35 @@ class PetController:
         change_kind: str = "",
     ) -> Callable[[], bool]:
         """Build the shared authorization predicate checked across model inference and TTS."""
+        def _consent_rev() -> int:
+            if self.settings.mode != "hardware":
+                return 0
+            cam = (
+                int(getattr(self.settings, "camera_consent_generation", 0))
+                if (camera_derived or live_context_used) else 0
+            )
+            room = (
+                int(getattr(self.settings, "room_station_consent_generation", 0))
+                if room_context_used else 0
+            )
+            return (cam << 16) ^ room
+
+        def _focus_epoch() -> int:
+            return 1 if (non_focus_exempt and state.deep_focus) else 0
+
+        turn_lease = ScopedTurnLease(
+            robot_id=robot_id,
+            session_id=f"pet:{robot_id}:{generation}",
+            owner_id="pet_controller",
+            source_turn_gen=generation,
+            logical_turn_id=f"{robot_id}:{generation}:{change_kind}",
+            consent_revision=_consent_rev(),
+            focus_epoch=_focus_epoch(),
+            issued_at=offered_at,
+            deadline_at=offered_at + self.max_observation_age,
+            priority="P3",
+        )
+
         def speech_context_permitted() -> bool:
             now = time.monotonic()
             cont_now = continuous_monotonic()
@@ -5483,6 +5649,14 @@ class PetController:
             return (
                 not self._closed and self.voice_monitor_ready
                 and state.enabled and not self.is_quiet(robot_id)
+                and turn_lease.is_valid(
+                    now,
+                    current_session_id=f"pet:{robot_id}:{state.generation}",
+                    current_turn_gen=state.generation,
+                    current_consent_revision=_consent_rev(),
+                    current_focus_epoch=_focus_epoch(),
+                    current_robot_id=robot_id,
+                )
                 and not (non_focus_exempt and (
                     state.deep_focus or offered_at < state.deep_focus_changed_at
                     or self.proactive_bids.blocked_reason(robot_id, change_kind, now) is not None

@@ -29,6 +29,7 @@ from .memory import (
     Memory,
     match_curated_fact,
 )
+from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
 _logger = logging.getLogger(__name__)
 
@@ -69,7 +70,7 @@ def _matching_curated_fact(core: list, query: str | None):
     return match_curated_fact(core, query)
 
 
-def _create_memory_mutation_runner(settings: Settings):
+def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None):
     # Serialize only the admission order, not the potentially slow writes.
     # One lock per actual robot keeps different pets independent while a
     # blocked SQLite BEGIN IMMEDIATE stays OFF the Mac audio event loop.
@@ -80,9 +81,14 @@ def _create_memory_mutation_runner(settings: Settings):
     # A disconnected request must not leave a committed reservation without
     # its corresponding privacy edit. Keep a strong reference until completion.
     pending_mutations: set[asyncio.Task] = set()
+    mutation_seq = 0
 
     async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
                              always_invalidate=False):
+        nonlocal mutation_seq
+        mutation_seq += 1
+        req_seq = mutation_seq
+
         async def owned_mutation():
             entered = False
             try:
@@ -90,9 +96,39 @@ def _create_memory_mutation_runner(settings: Settings):
                     generation = await asyncio.to_thread(reserve, robot_id, *args)
                     in_flight_robots[robot_id] = in_flight_robots.get(robot_id, 0) + 1
                     entered = True
-                changed = await asyncio.to_thread(
-                    mutate, robot_id, *args, mutation_generation=generation,
-                )
+                admission = admission_getter() if callable(admission_getter) else None
+                if isinstance(admission, MemoryAdmissionController):
+                    outcome: list[object] = []
+                    failure: list[BaseException] = []
+
+                    def _run_required_mutation() -> None:
+                        try:
+                            outcome.append(
+                                mutate(robot_id, *args, mutation_generation=generation)
+                            )
+                        except BaseException as exc:
+                            failure.append(exc)
+                            raise
+
+                    try:
+                        receipt = await admission.submit_required(
+                            request_id=f"op:{robot_id}:{req_seq}:{generation}",
+                            robot_id=robot_id,
+                            write=_run_required_mutation,
+                        )
+                    except MemoryWriteBackpressure as exc:
+                        raise HTTPException(503, str(exc)) from exc
+                    if failure:
+                        raise failure[0]
+                    if not receipt.committed:
+                        raise RuntimeError(
+                            receipt.error or "Required operator memory mutation failed"
+                        )
+                    changed = outcome[0]
+                else:
+                    changed = await asyncio.to_thread(
+                        mutate, robot_id, *args, mutation_generation=generation,
+                    )
                 if changed or always_invalidate:
                     invalidate()
                 return changed
@@ -315,7 +351,12 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
 def register_memory_routes(
     app: FastAPI, settings: Settings, *, operator,
 ) -> None:
-    apply_mutation = _create_memory_mutation_runner(settings)
+    apply_mutation = _create_memory_mutation_runner(
+        settings,
+        admission_getter=lambda: getattr(
+            getattr(app.state, "runtime", None), "memory_admission", None,
+        ),
+    )
     has_pending = apply_mutation.has_pending
     drain_pending = apply_mutation.drain_pending
     app.state._has_pending_memory_mutations = has_pending

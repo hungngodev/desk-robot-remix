@@ -159,6 +159,7 @@ class MemoryAdmissionController:
         self._required_receipts: dict[tuple[str, str], MemoryCommitReceipt] = {}
         self._required_futures: dict[tuple[str, str], asyncio.Future[MemoryCommitReceipt]] = {}
         self.dropped_optional_counts: dict[str, int] = {}
+        self.admitted_optional_count = 0
         self.coalesced_optional_count = 0
         self.committed_required_count = 0
 
@@ -173,6 +174,7 @@ class MemoryAdmissionController:
                 "sealed": self._sealed,
                 "pending_count": sum(1 for fut in self._pending_futures if not fut.done()),
                 "dropped_optional_counts": dict(self.dropped_optional_counts),
+                "admitted_optional_count": self.admitted_optional_count,
                 "coalesced_optional_count": self.coalesced_optional_count,
                 "committed_required_count": self.committed_required_count,
             }
@@ -258,6 +260,7 @@ class MemoryAdmissionController:
             with self._lock:
                 future = self._optional_executor.submit(copy_context().run, _run_optional)
                 self._pending_futures.add(future)
+                self.admitted_optional_count += 1
         except BaseException:
             with self._lock:
                 self._optional_in_flight[robot_id] = max(
@@ -367,6 +370,15 @@ class MemoryAdmissionController:
         future.add_done_callback(_retire_required)
         return await asyncio.shield(wait_fut)
 
+    async def drain(self) -> None:
+        """Wait for currently pending admitted writes without sealing future work."""
+        while True:
+            with self._lock:
+                pending = tuple(self._pending_futures)
+            if not pending:
+                return
+            await asyncio.wait([OptionalMemoryWriter._observe(f) for f in pending])
+
     async def seal_and_drain(
         self,
         *,
@@ -378,12 +390,7 @@ class MemoryAdmissionController:
             self._sealed = True
 
         async def _drain_all() -> None:
-            while True:
-                with self._lock:
-                    pending = tuple(self._pending_futures)
-                if not pending:
-                    break
-                await asyncio.wait([OptionalMemoryWriter._observe(f) for f in pending])
+            await self.drain()
             if extra_drain is not None:
                 await extra_drain()
 
@@ -399,3 +406,6 @@ class MemoryAdmissionController:
     def close(self) -> None:
         self._optional_executor.shutdown(wait=True)
         self._required_executor.shutdown(wait=True)
+
+
+_DEFAULT_OPTIONAL_MEMORY_WRITER = optional_memory_writer
