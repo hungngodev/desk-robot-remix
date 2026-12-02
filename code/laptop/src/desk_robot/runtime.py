@@ -93,7 +93,9 @@ class Runtime:
         )
         self.attention = AttentionLedger([r.id for r in settings.robots])
         self.tool_scheduler = AsyncToolScheduler()
-        self.memory_admission = MemoryAdmissionController()
+        self.memory_admission = MemoryAdmissionController(
+            optional_workers=8, per_robot_optional_limit=4,
+        )
         self.coordinator = Coordinator(settings, heads, vision)
         self.coordinator.on_robot_stop = self.tool_scheduler.p0_preempt_robot
         if callable(getattr(settings, "register_camera_revocation", None)):

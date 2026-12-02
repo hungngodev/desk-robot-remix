@@ -499,7 +499,11 @@ class Conversation:
         self.memory = memory
         self._owns_memory_admission = memory_admission is None
         self.memory_admission = (
-            memory_admission if memory_admission is not None else MemoryAdmissionController()
+            memory_admission
+            if memory_admission is not None
+            else MemoryAdmissionController(
+                optional_workers=8, per_robot_optional_limit=4,
+            )
         )
         self.speaker_lock = asyncio.Lock()
         self.session_lock = asyncio.Lock()  # One owned device-audio session across group and pet.
