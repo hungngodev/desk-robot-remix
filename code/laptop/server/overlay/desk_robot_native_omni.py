@@ -72,9 +72,30 @@ except ModuleNotFoundError:
     )
 
 try:
-    from desk_robot.duplex_turn_arbiter import MicPreRollBuffer
+    from desk_robot.async_tool_scheduler import (
+        AsyncToolLease,
+        AsyncToolScheduler,
+        ProgressAckPolicy,
+    )
+except ModuleNotFoundError:
+    AsyncToolLease = None
+    AsyncToolScheduler = None
+    ProgressAckPolicy = None
+
+try:
+    from desk_robot.duplex_turn_arbiter import (
+        MicPreRollBuffer,
+        OverlapDecisionArbiter,
+        OverlapKey,
+        StopLatencyRecorder,
+        StopLatencyTrace,
+    )
 except ModuleNotFoundError:
     MicPreRollBuffer = None
+    OverlapDecisionArbiter = None
+    OverlapKey = None
+    StopLatencyRecorder = None
+    StopLatencyTrace = None
 
 
 def _pet_coordinator_url(robot: str, route: str) -> str:
@@ -112,10 +133,22 @@ _retry_after: dict[str, float] = {}
 # One unsolicited START across all native pets consumes the fleet budget.
 _PASSIVE_SPEECH_COOLDOWN_S = 120.0
 _last_passive_speech_started_at = float("-inf")
+_stop_latency_recorder = (
+    StopLatencyRecorder() if StopLatencyRecorder is not None else None
+)
+_overlap_arbiter = (
+    OverlapDecisionArbiter() if OverlapDecisionArbiter is not None else None
+)
 
 
-def passive_speech_allowed() -> bool:
+def passive_speech_allowed(robot_id: str | None = None) -> bool:
     """One fleet budget shared by native and Mac initiated passive speech."""
+    if (
+        robot_id is not None
+        and _overlap_arbiter is not None
+        and _overlap_arbiter.suppress_unsolicited_p3(robot_id, now=time.monotonic())
+    ):
+        return False
     return (
         time.monotonic() - _last_passive_speech_started_at
         >= _PASSIVE_SPEECH_COOLDOWN_S
@@ -273,7 +306,15 @@ def status(device: str) -> dict:
                 "head_audio_i2s_committed_ms": 0,
                 "audio_video_latency_physically_measured": False,
                 "native_tool_calls_supported": False,
-                "live_transcript_context_enabled": False}
+                "live_transcript_context_enabled": False,
+                "stop_traces_recorded": (
+                    _stop_latency_recorder.total_recorded
+                    if _stop_latency_recorder is not None else 0
+                ),
+                "stop_unconfirmed_deliveries": (
+                    _stop_latency_recorder.unconfirmed_deliveries
+                    if _stop_latency_recorder is not None else 0
+                )}
     committed_ms = (
         s._head_i2s_prefix.committed_ms
         if s._head_playback_current(s._generation) else 0
@@ -341,6 +382,14 @@ def status(device: str) -> dict:
         # Latest observed local spans, not acoustic or model-internal timings.
         "voice_stage_latency_ms": dict(s._voice_timing.samples),
         "model_opus_packets_sent_to_head": s.head_packets,
+        "stop_traces_recorded": (
+            _stop_latency_recorder.total_recorded
+            if _stop_latency_recorder is not None else 0
+        ),
+        "stop_unconfirmed_deliveries": (
+            _stop_latency_recorder.unconfirmed_deliveries
+            if _stop_latency_recorder is not None else 0
+        ),
         "last_error": s.last_error,
     }
 
@@ -516,6 +565,16 @@ class NativeOmniSession:
         # user question while the model speaks only the first results.
         self._readonly_capacity_exceeded: tuple[int, int] | None = None
         self._readonly_inflight: asyncio.Task | None = None
+        self._tool_scheduler = (
+            AsyncToolScheduler(max_per_robot=3, max_fleet=6)
+            if AsyncToolScheduler is not None else None
+        )
+        self._tool_ack_policy = (
+            ProgressAckPolicy() if ProgressAckPolicy is not None else None
+        )
+        self._tool_call_seq = 0
+        self._last_tool_ack_eligible = False
+        self._active_overlap_key = None
         self.native_readonly_tools_completed = 0
         self.native_readonly_tools_dropped = 0
         self._tool_speech_turn: tuple[int, int] | None = None
@@ -583,6 +642,37 @@ class NativeOmniSession:
             # that the model heard the complete utterance.
             self.fail("Microphone backlog overflow; native stream stopped")
 
+    def note_voice_overlap(
+        self,
+        *,
+        onset_at: float | None = None,
+        candidate_generation: int | None = None,
+    ) -> str | None:
+        if _overlap_arbiter is None or OverlapKey is None:
+            return None
+        ts = time.monotonic() if onset_at is None else onset_at
+        cand_gen = (
+            self._input_generation
+            if candidate_generation is None
+            else candidate_generation
+        )
+        key = OverlapKey(
+            connection_id=str(getattr(self, "_head_session_id", None) or id(self)),
+            robot_id=self.robot,
+            output_generation=self._generation,
+            candidate_generation=cand_gen,
+        )
+        self._active_overlap_key = key
+        return _overlap_arbiter.begin_overlap(key, now=ts)
+
+    def _clear_overlap_state(self, *, invalidate_connection: bool = False) -> None:
+        if _overlap_arbiter is not None and invalidate_connection:
+            _overlap_arbiter.invalidate_connection(
+                str(getattr(self, "_head_session_id", None) or id(self)),
+                robot_id=self.robot,
+            )
+        self._active_overlap_key = None
+
     def fail(self, reason: str) -> None:
         # Failure is a one-way transition. Repeated notifications must not
         # interrupt the worker drain and physical STOP in run's finally.
@@ -592,6 +682,10 @@ class NativeOmniSession:
         self.closed = True
         self._mac_context_verified = False
         self._policy_revision += 1
+        scheduler = getattr(self, "_tool_scheduler", None)
+        if scheduler is not None:
+            scheduler.p0_preempt_robot(self.robot)
+        self._clear_overlap_state(invalidate_connection=True)
         clear_preroll_for_device(self.device, "session_failed")
         task = self.started
         # Cancelling before run enters skips its finally altogether, leaving
@@ -1795,20 +1889,6 @@ class NativeOmniSession:
         """
         from plugins_func.functions.desk_robot_tools import call
 
-        async def invoke(index: int, route: str, payload: dict):
-            try:
-                result = await asyncio.wait_for(
-                    call(self.conn, route, payload), timeout=24,
-                )
-            except asyncio.CancelledError:
-                if asyncio.current_task().cancelling():
-                    raise
-                return index, route, None, True
-            except Exception:
-                # The route was attempted but produced no trustworthy fact.
-                # Keep this distinct from foreign/malformed HTTP 200 data.
-                return index, route, None, True
-            return index, route, result, False
         if not entries:
             return []
         epoch, request_turn = entries[0][2:]
@@ -1822,6 +1902,82 @@ class NativeOmniSession:
         if not (self._memory_tools_enabled and not self._live_transcript_enabled):
             allowed |= {"look", "interaction-context"}
         batch_routes = allowed | {"plan-readonly"}
+
+        async def invoke(index: int, route: str, payload: dict):
+            scheduler = getattr(self, "_tool_scheduler", None)
+            if (
+                scheduler is not None
+                and AsyncToolLease is not None
+                and route in allowed
+            ):
+                self._tool_call_seq += 1
+                seq = self._tool_call_seq
+                created_at = time.monotonic()
+                conn_id = str(getattr(self, "_head_session_id", None) or id(self))
+                lease = AsyncToolLease(
+                    tool_call_id=f"{self.robot}:{epoch}:{request_turn}:{seq}:{route}",
+                    route=route,
+                    robot_id=self.robot,
+                    connection_id=conn_id,
+                    turn_gen=request_turn,
+                    consent_epoch=0,
+                    delivery_policy="WHEN_IDLE",
+                    created_at=created_at,
+                    deadline_at=created_at + 24.0,
+                )
+                try:
+                    admitted_id = scheduler.admit(
+                        lease,
+                        lambda r=route, p=payload: call(self.conn, r, p),
+                        request_signature=f"{seq}:{index}:{route}",
+                        now=created_at,
+                    )
+                except Exception:
+                    return index, route, None, True
+                try:
+                    retired = await scheduler.await_retired(admitted_id, timeout=24.5)
+                except asyncio.CancelledError:
+                    scheduler.cancel_turn(
+                        self.robot, older_than_or_equal_turn=request_turn,
+                    )
+                    if asyncio.current_task().cancelling():
+                        raise
+                    return index, route, None, True
+                ack_policy = getattr(self, "_tool_ack_policy", None)
+                if ack_policy is not None:
+                    self._last_tool_ack_eligible = ack_policy.should_emit_ack(
+                        now=time.monotonic(),
+                        lease=lease,
+                        human_speaking=bool(self._user_was_talking),
+                        quiet=bool(self._pet_quiet),
+                        consent_valid=True,
+                        completed=retired,
+                        already_acked=False,
+                    )
+                if not retired or scheduler.state(admitted_id) != "succeeded":
+                    return index, route, None, True
+                if not scheduler.can_publish_context(
+                    admitted_id,
+                    now=time.monotonic(),
+                    current_turn_gen=self._readonly_turn,
+                    current_connection_id=conn_id,
+                    current_consent_epoch=0,
+                ):
+                    return index, route, None, True
+                return index, route, scheduler.result(admitted_id), False
+            try:
+                result = await asyncio.wait_for(
+                    call(self.conn, route, payload), timeout=24,
+                )
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                return index, route, None, True
+            except Exception:
+                # The route was attempted but produced no trustworthy fact.
+                # Keep this distinct from foreign/malformed HTTP 200 data.
+                return index, route, None, True
+            return index, route, result, False
         # Defense in depth at the last boundary before the shared tool bridge.
         # A rejected queue item must not become a model-visible observation.
         accepted = []
@@ -2293,6 +2449,8 @@ class NativeOmniSession:
                 self._last_human_speech_at = time.monotonic()
                 self._user_was_talking = True
                 if not was_talking:
+                    if getattr(self.conn, "client_is_speaking", False):
+                        self.note_voice_overlap(onset_at=self._last_human_speech_at)
                     self._direct_reply_available = True
                     # No image from the preceding spoken turn may be sent
                     # with this voice. Wake the camera without HTTP in VAD.
@@ -2301,6 +2459,12 @@ class NativeOmniSession:
                         self._video_turn_started_us, time.monotonic_ns() // 1000
                     )
                     self._readonly_turn += 1
+                    scheduler = getattr(self, "_tool_scheduler", None)
+                    if scheduler is not None:
+                        scheduler.cancel_turn(
+                            self.robot,
+                            older_than_or_equal_turn=self._readonly_turn - 1,
+                        )
                     self._input_generation += 1
                     self._clear_obsolete_tool_turn()
                     self.latest_jpeg = None
@@ -2444,6 +2608,17 @@ class NativeOmniSession:
                     raw_heard = event.get("transcript")
                     if isinstance(raw_heard, str) and "\x00" not in raw_heard:
                         self._last_human_transcript = " ".join(raw_heard.split())[:180]
+                    overlap_key = getattr(self, "_active_overlap_key", None)
+                    if overlap_key is not None and _overlap_arbiter is not None:
+                        _overlap_arbiter.resolve(
+                            overlap_key,
+                            now=time.monotonic(),
+                            transcript=self._last_human_transcript,
+                            robot_speaking=bool(
+                                getattr(self.conn, "client_is_speaking", False)
+                            ),
+                        )
+                        self._active_overlap_key = None
                     self._accept_heard_transcript(event)
                     if self._queue_readonly_tool(event):
                         self._voice_timing.intent(
@@ -2934,6 +3109,11 @@ class NativeOmniSession:
         self._direct_reply_available = False
         self._direct_reply_active = False
         self._readonly_turn += 1
+        scheduler = getattr(self, "_tool_scheduler", None)
+        if scheduler is not None:
+            scheduler.cancel_turn(
+                self.robot, older_than_or_equal_turn=self._readonly_turn - 1,
+            )
         self._input_generation += 1
         self._clear_obsolete_tool_turn()
         # A barge-in invalidates both obsolete robot audio and visual
@@ -2980,6 +3160,20 @@ class NativeOmniSession:
     async def barge(self) -> None:
         """The actual XIAO gets its flush before remote model cancellation."""
         # A false host speaking flag is not proof that the head has drained.
+        overlap_key = getattr(self, "_active_overlap_key", None)
+        if overlap_key is not None and _overlap_arbiter is not None:
+            _overlap_arbiter.resolve(
+                overlap_key,
+                now=time.monotonic(),
+                transcript="stop",
+                robot_speaking=bool(getattr(self.conn, "client_is_speaking", False)),
+            )
+            self._active_overlap_key = None
+        scheduler = getattr(self, "_tool_scheduler", None)
+        if scheduler is not None:
+            scheduler.cancel_turn(
+                self.robot, older_than_or_equal_turn=self._readonly_turn,
+            )
         events = await self._invalidate_head_first(force_flush=True)
         await self._cancel_remote(events)
 
@@ -3101,6 +3295,10 @@ class NativeOmniSession:
         self._generation += 1
         self._policy_revision += 1
         self._clear_obsolete_tool_turn()
+        scheduler = getattr(self, "_tool_scheduler", None)
+        if scheduler is not None:
+            scheduler.p0_preempt_robot(self.robot)
+        self._clear_overlap_state(invalidate_connection=True)
         workers = self._request_worker_cancellation()
         # This native session can exit while Mac proactive speech owns
         # the SAME authenticated decoder. Native teardown must not call
@@ -3379,7 +3577,9 @@ async def begin_external_speech(conn, *, passive: bool = False) -> bool:
                          or (session._readonly_inflight is not None
                              and not session._readonly_inflight.done())))):
             return False
-        if passive and not passive_speech_allowed():
+        if passive and not passive_speech_allowed(
+            session.robot if session is not None else None
+        ):
             return False
         _external_speaker_owner = conn.device_id
         _external_speaker_connection = conn
@@ -3469,7 +3669,7 @@ async def claim_speaker(
                     or (bridge.lease_ids and time.monotonic() < bridge.lease_until)):
                 return False
             # An ineligible passive candidate must not interrupt an active peer.
-            if passive and not passive_speech_allowed():
+            if passive and not passive_speech_allowed(session.robot):
                 return False
             other_id = _output_owner
             previous = (
@@ -3508,7 +3708,7 @@ async def claim_speaker(
                 # The old STOP may fail while we awaited its flush.
                 # Never grant another pet a decoder with uncertain state.
                 return False
-            if passive and not passive_speech_allowed():
+            if passive and not passive_speech_allowed(session.robot):
                 return False
             _output_owner = session.device
             return True
@@ -3520,6 +3720,12 @@ async def flush_head(session: NativeOmniSession, *, force: bool = False) -> None
     if not force and not session.conn.client_is_speaking:
         return
     import desk_robot_bridge as bridge
+    onset_at = time.monotonic()
+    turn_gen = session._readonly_turn
+    playback_gen = session._generation
+    conn_id = str(getattr(session, "_head_session_id", None) or id(session))
+    confirmed = False
+    sent_at: float | None = None
     try:
         async def stop_under_device_lock():
             async with session._device_send_lock:
@@ -3538,6 +3744,8 @@ async def flush_head(session: NativeOmniSession, *, force: bool = False) -> None
         await asyncio.wait_for(
             stop_under_device_lock(), timeout=_URGENT_FLUSH_TIMEOUT_S,
         )
+        sent_at = time.monotonic()
+        confirmed = True
         async with _output_owner_lock:
             if _output_owner == session.device:
                 _output_owner = None
@@ -3553,6 +3761,29 @@ async def flush_head(session: NativeOmniSession, *, force: bool = False) -> None
                 _output_owner = session.device
                 _output_owner_unverified = session.device
         raise
+    finally:
+        if _stop_latency_recorder is not None and StopLatencyTrace is not None:
+            try:
+                done_at = sent_at if sent_at is not None else time.monotonic()
+                _stop_latency_recorder.record(
+                    StopLatencyTrace(
+                        robot_id=session.robot,
+                        connection_id=conn_id,
+                        turn_gen=turn_gen,
+                        playback_gen=playback_gen,
+                        stop_gen=session._generation,
+                        onset_at=onset_at,
+                        vad_commit_at=onset_at,
+                        fence_at=onset_at,
+                        stop_enqueued_at=onset_at,
+                        stop_sent_at=sent_at if confirmed else None,
+                        head_received_at=done_at if confirmed else None,
+                        digital_cutoff_at=done_at if confirmed else None,
+                        confirmed_delivery=confirmed,
+                    )
+                )
+            except Exception:
+                pass
 
 
 async def preempt_others_for_human(source_device: str) -> None:
@@ -3846,6 +4077,9 @@ async def suspend_proactive_for_monitor_loss(conn) -> bool:
         session._monitor_lost = True
         session._pet_autonomy_enabled = False
         session._policy_revision += 1
+        scheduler = getattr(session, "_tool_scheduler", None)
+        if scheduler is not None:
+            scheduler.p0_preempt_robot(session.robot)
         await session.barge()
         return True
     return False
@@ -3864,6 +4098,9 @@ async def suspend_proactive_for_operator(conn) -> bool:
     session._pet_autonomy_enabled = False
     session._pet_quiet = True
     session._policy_revision += 1
+    scheduler = getattr(session, "_tool_scheduler", None)
+    if scheduler is not None:
+        scheduler.p0_preempt_robot(session.robot)
     await session.barge()
     return True
 

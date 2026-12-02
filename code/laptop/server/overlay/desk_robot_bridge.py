@@ -27,6 +27,16 @@ from io import BytesIO
 
 from aiohttp import web
 
+try:
+    from desk_robot.duplex_turn_arbiter import StopLatencyRecorder, StopLatencyTrace
+except ModuleNotFoundError:
+    StopLatencyRecorder = None
+    StopLatencyTrace = None
+
+_bridge_stop_latency_recorder = (
+    StopLatencyRecorder() if StopLatencyRecorder is not None else None
+)
+
 connections = {}
 lease_ids: frozenset[str] = frozenset()
 lease_until = 0.0
@@ -854,19 +864,55 @@ def _fallback_device_send_lock(device_id: str) -> asyncio.Lock:
 
 async def _send_urgent_flush_stop(conn, native) -> None:
     """Serialize urgent STOP flush with either the native or fallback send lock."""
-    urgent = getattr(native, "send_external_urgent_stop", None)
-    if callable(urgent):
-        await urgent(conn)
-        return
+    onset_at = time.monotonic()
+    device = getattr(conn, "device_id", None)
+    turn_gen = voice_turn_generation.get(device, 0) if device is not None else 0
+    stop_gen = interrupt_generation.get(device, 0) if device is not None else 0
+    conn_id = str(getattr(conn, "session_id", None) or id(conn))
+    robot_id = robot_for_device(device) if device is not None else None
+    confirmed = False
+    sent_at: float | None = None
+    try:
+        urgent = getattr(native, "send_external_urgent_stop", None)
+        if callable(urgent):
+            await urgent(conn)
+            sent_at = time.monotonic()
+            confirmed = True
+            return
 
-    async def _locked_stop():
-        async with _fallback_device_send_lock(conn.device_id):
-            await conn.websocket.send(json.dumps({
-                "type": "tts", "state": "stop",
-                "session_id": conn.session_id, "flush": True,
-            }))
+        async def _locked_stop():
+            async with _fallback_device_send_lock(conn.device_id):
+                await conn.websocket.send(json.dumps({
+                    "type": "tts", "state": "stop",
+                    "session_id": conn.session_id, "flush": True,
+                }))
 
-    await asyncio.wait_for(_locked_stop(), timeout=0.4)
+        await asyncio.wait_for(_locked_stop(), timeout=0.4)
+        sent_at = time.monotonic()
+        confirmed = True
+    finally:
+        if _bridge_stop_latency_recorder is not None and StopLatencyTrace is not None:
+            try:
+                done_at = sent_at if sent_at is not None else time.monotonic()
+                _bridge_stop_latency_recorder.record(
+                    StopLatencyTrace(
+                        robot_id=robot_id or str(device or "unknown")[:40],
+                        connection_id=conn_id,
+                        turn_gen=turn_gen,
+                        playback_gen=0,
+                        stop_gen=stop_gen,
+                        onset_at=onset_at,
+                        vad_commit_at=onset_at,
+                        fence_at=onset_at,
+                        stop_enqueued_at=onset_at,
+                        stop_sent_at=sent_at if confirmed else None,
+                        head_received_at=done_at if confirmed else None,
+                        digital_cutoff_at=done_at if confirmed else None,
+                        confirmed_delivery=confirmed,
+                    )
+                )
+            except Exception:
+                pass
 
 
 async def interrupt_for_user_voice(conn, have_voice: bool) -> bool:

@@ -257,6 +257,7 @@ class Coordinator:
         self.tasks: dict[str, asyncio.Task] = {}
         self.closed = False
         self.is_quiet: Callable[[str], bool] | None = None
+        self.on_robot_stop: Callable[[str], object] | None = None
         self.permits: dict[str, float] = {}
         self._permit_continuous_deadlines: dict[str, float] = {}
         self.shutdown_stop_failures: dict[str, str] = {}
@@ -507,6 +508,12 @@ class Coordinator:
         self.robot(robot_id)
         # Fence new permits and fleet admission even for an idle body.
         generation = self._stop_confirmations.begin(robot_id, local_fault=local_fault)
+        on_stop = getattr(self, "on_robot_stop", None)
+        if callable(on_stop):
+            try:
+                on_stop(robot_id)
+            except Exception:
+                pass
         acknowledged = False
         try:
             acknowledgement = await self._stop(

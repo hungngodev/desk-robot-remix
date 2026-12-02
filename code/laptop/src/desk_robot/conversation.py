@@ -14,6 +14,7 @@ from typing import Callable, Protocol
 
 import httpx
 
+from . import memory_worker
 from .brain_context import (
     _memory_label,
     active_job_timeline,
@@ -24,7 +25,7 @@ from .config import RobotConfig, Settings, quiet_hours_active, secret
 from .conversation_consent import GroupContextConsent
 from .fleet_dialogue_budget import RollingGroupBudget, group_utterance_limit
 from .memory import MemoryStore, MemoryWriteSealed
-from .memory_worker import MemoryWriteBackpressure, optional_memory_writer
+from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .proactive_brain import PROACTIVE_DEFAULT_TOOLS, PROACTIVE_EXTENDED_TOOLS
 from .sleep_clock import (
     continuous_monotonic,
@@ -486,10 +487,20 @@ class Conversation:
     stop_generation: int = 0
 
     def __init__(
-        self, settings: Settings, chat: Chat, speaker: Speaker, *, memory: MemoryStore | None = None
+        self,
+        settings: Settings,
+        chat: Chat,
+        speaker: Speaker,
+        *,
+        memory: MemoryStore | None = None,
+        memory_admission: MemoryAdmissionController | None = None,
     ):
         self.settings, self.chat, self.speaker = settings, chat, speaker
         self.memory = memory
+        self._owns_memory_admission = memory_admission is None
+        self.memory_admission = (
+            memory_admission if memory_admission is not None else MemoryAdmissionController()
+        )
         self.speaker_lock = asyncio.Lock()
         self.session_lock = asyncio.Lock()  # One owned device-audio session across group and pet.
         self._group_budget = RollingGroupBudget()
@@ -895,9 +906,34 @@ class Conversation:
                 except Exception as exc:
                     record_failure(exc)
 
-            worker = asyncio.create_task(
-                optional_memory_writer.run(persist_with_consent_cleanup)
-            )
+            async def persist_optional_turn(
+                peer_id=peer.id,
+                kind="own_utterance" if peer.id == speaker.id else "peer_utterance",
+                write_fn=persist_with_consent_cleanup,
+            ) -> None:
+                if (
+                    memory_worker.optional_memory_writer
+                    is memory_worker._DEFAULT_OPTIONAL_MEMORY_WRITER
+                ):
+                    consent_epoch = (
+                        sharing_grant
+                        if type(sharing_grant) is int and sharing_grant >= 0
+                        else 0
+                    )
+                    await self.memory_admission.submit_optional(
+                        request_id=event_id,
+                        robot_id=peer_id,
+                        source="peer_conversation",
+                        kind=kind,
+                        consent_epoch=consent_epoch,
+                        observed_at=time.monotonic(),
+                        write=write_fn,
+                        coalescable=False,
+                    )
+                    return
+                await memory_worker.optional_memory_writer.run(write_fn)
+
+            worker = asyncio.create_task(persist_optional_turn())
             try:
                 finished, _ = await asyncio.wait({worker}, timeout=0.2)
                 if finished:
