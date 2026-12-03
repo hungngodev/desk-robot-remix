@@ -1,7 +1,7 @@
 """Host policy and readonly-query consent matrix.
 
 Scope note:
-- Exercises laptop-side `GroupContextConsent`, `quiet_voice_veto`, `receipt_veto`,
+- Exercises laptop-side `GroupContextConsent`, `quiet_voice_reason`, `receipt_veto`,
   and direct `/v1/pet/{robot_id}/plan-readonly` user-query consent revocation
   when camera or private-memory consent is withdrawn.
 - Leaves Sense-hardware physical BOOT microphone mute and end-to-end revoked
@@ -18,7 +18,7 @@ from desk_robot.api_readonly_planner import (
     _revalidate_selected_grants,
 )
 from desk_robot.conversation_consent import GroupContextConsent
-from desk_robot.initiative_policy import quiet_voice_veto, receipt_veto
+from desk_robot.initiative_policy import quiet_voice_reason, receipt_veto
 from fastapi import HTTPException
 
 
@@ -46,9 +46,9 @@ def test_priority_consent_matrix(
     assert fence.camera_generation == (7 if peer_enabled and not camera_muted else None)
     assert not fence.revoked(private_memory_current=True)
     # Quiet and live VAD govern optional initiative, not source grants.
-    assert quiet_voice_veto(
+    assert (quiet_voice_reason(
         local_quiet=quiet, scheduled_quiet=False, human_active=lambda: human_active,
-    ) is (quiet or human_active)
+    ) is not None) is (quiet or human_active)
     assert receipt_veto(
         now=10.0, offered_at=8.0, max_age=5.0, quiet_changed_at=0.0,
         latest_human_turn=lambda: 9.0 if human_active else 0.0,

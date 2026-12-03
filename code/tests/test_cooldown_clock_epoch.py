@@ -4,7 +4,7 @@ import pytest
 from desk_robot.initiative_policy import (
     cooldown_pending,
     event_window_has_capacity,
-    quiet_voice_veto,
+    quiet_voice_reason,
     receipt_veto,
 )
 
@@ -27,8 +27,12 @@ def test_full_event_window_recovers_without_evicting_current_epoch_fences():
 
 
 def test_epoch_recovery_does_not_relax_voice_or_evidence_vetoes():
-    assert quiet_voice_veto(local_quiet=False, scheduled_quiet=False, human_active=lambda: True)
-    assert quiet_voice_veto(local_quiet=True, scheduled_quiet=False, human_active=lambda: False)
+    assert quiet_voice_reason(
+        local_quiet=False, scheduled_quiet=False, human_active=lambda: True,
+    ) == "human_floor_busy"
+    assert quiet_voice_reason(
+        local_quiet=True, scheduled_quiet=False, human_active=lambda: False,
+    ) is not None
     assert receipt_veto(
         now=10.0, offered_at=1000.0, max_age=12.0,
         quiet_changed_at=0.0, latest_human_turn=None,

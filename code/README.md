@@ -13,3 +13,18 @@ See the [firmware build guide](../docs/guides/build.md) for board-specific steps
 
 Read the [handbook](../docs/README.md) for the build order, parts and
 [physical trial records](../docs/records/verification.md).
+
+## Generated records
+
+Run these from the repository root for read-only views.
+
+```sh
+python3 code/scripts/procurement_release.py --format first-robot-markdown
+python3 code/scripts/procurement_release.py --format markdown
+python3 code/scripts/procurement_release.py --format csv
+python3 code/scripts/emit_wiring_manifest.py
+```
+
+The machine plan owns component allocation. CI compares the generated shopping
+views with their tracked copies. Follow the current [verification workflow](../.github/workflows/host-verification.yml)
+for the locked dependencies, OpenCV fixture, sanitizer and firmware commands.

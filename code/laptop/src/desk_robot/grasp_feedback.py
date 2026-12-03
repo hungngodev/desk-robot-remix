@@ -184,10 +184,6 @@ def force_observation(payload: dict) -> tuple[int, int]:
     return group["adc"][1], group["jaw_seq"]
 
 
-def force_adc(payload: dict) -> int:
-    return force_observation(payload)[0]
-
-
 def _fresh_jaw_sequence(new: int, previous: int) -> bool:
     """Accept only forward ADS1115 hardware conversions, including uint32 wrap.
 

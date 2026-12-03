@@ -128,7 +128,7 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         "code/tests": 223, "code/scripts": 36,
         "code/firmware/head": 67, "code/firmware/body": 82,
         "code/firmware/room_station": 19, "code/firmware/dock": 2,
-        "docs": 215, "agents": 245,
+        "docs": 12, "agents": 0,
     }
     sentinels = (
         ".agent3d/fixture", ".github/fixture", ".gitignore", "AGENTS.md",
@@ -136,6 +136,10 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         "code/firmware/body/include/BodyPins.h",
         "code/firmware/head/sense/config.h", "docs/hardware/full-feature-plan.json",
         "docs/records/verification.md", "code/laptop/src/desk_robot/handling.py",
+        "agents/README.md", "docs/README.md", "docs/product-definition.md",
+        "docs/source-map.md", "docs/ATTRIBUTION.md",
+        "docs/records/requirements-coverage.md", "docs/records/physical-trials.csv",
+        "docs/reviews/100_page_procedure_trace.json",
     )
     for name in sentinels:
         path = tmp_path / name
@@ -160,6 +164,14 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
     git("init", "-q")
     git("add", ".")
     assert verify().returncode == 0
+    for name in ("agents/README.md", "docs/records/requirements-coverage.md"):
+        document = tmp_path / name
+        document.unlink()
+        assert verify().returncode != 0
+        document.touch()
+        git("rm", "--cached", "-f", name)
+        assert verify().returncode != 0
+        git("add", name)
     for scope in ("code/firmware/room_station", "code/firmware/dock"):
         git("rm", "-r", "--cached", "-f", scope)
         partial = verify()

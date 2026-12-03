@@ -67,7 +67,7 @@ This is a **planning commitment**, not approval of an exact untested IP5306 boar
 ## Continuing recording rule
 
 Record meaningful decisions, rationale, source/terms and superseded choices in
-these canonical GitHub documents and the repository [parallel chat handoff](reviews/PARALLEL_CHAT_HANDOFF.md);
+these canonical GitHub documents and the repository [parallel chat handoff](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/reviews/PARALLEL_CHAT_HANDOFF.md);
 update inventory only from actual reports. GitHub remains the common source
 of truth for separate coding agents and chats. External memory systems such as
 Cognee, Mem0, Notion or Obsidian are **optional**, never a prerequisite to
@@ -144,3 +144,21 @@ For the original HTML's precise power, motor, voice, Mac fleet, camera, AprilTag
 ## 2026-11-23 accepted first-unit spatial retrieval
 
 The user approved **object find, locally mapped remembered-object return, and safe spatial navigation in the first complete pet**, together with its own dock, protected charging and one shared read-only room station. This explicitly supersedes the earlier product-brief sentence that deferred precise map navigation from the first unit. It does **not** select unrestricted SLAM, blind reverse/spins, automatic physical rearm, person following or fleet simultaneous roaming. Existing A1–A12 still apply; the additional guide 60 trial gate is 9/10 reanchors at most 20 mm translation error, 8/10 remembered-object returns from moved starts, and zero false arrival or unsafe movement in the specified negative trials. The initial source path in `code/laptop/src/desk_robot/route_planner.py` produces read-only bounded route proposals only; integrated pose, calibrated map, detector, actual motor execution and physical repeatability remain open with guides [20](plans/spatial-first-unit/20-body-safety-and-odometry.md), [30](plans/spatial-first-unit/30-sense-camera-and-interface.md), [50](plans/spatial-first-unit/50-map-and-spatial-memory.md), [60](plans/spatial-first-unit/60-object-recall-and-navigation.md), [70](plans/spatial-first-unit/70-fit-power-manipulation-and-dock.md) and [90](plans/spatial-first-unit/90-integration-and-release-evidence.md). Hardware plan roles `as5600` and `encoder_magnets` are not proof of measured wheel displacement or a fitted bracket. The approved $300 first-unit delivered cap (raised from $50 on 2026-11-30; `complete_robot_purchase_approved: false`) includes the known $13.67 Sense spend, the dock and the shared station. No supplier checkout, automatic charging or physical motor release is claimed.
+
+## Repository maintenance, December 3, 2026
+
+Current assignments and evidence live in GitHub Issues, indexed by
+[agents/README.md](../agents/README.md). The
+[requirements coverage](records/requirements-coverage.md) retains the original IDs.
+
+The previous worker prompts, batch launchers, dated reviews and superseded
+research remain readable in the
+[pre-cleanup snapshot](https://github.com/hungngodev/desk-robot-remix/tree/c2f33df35d8e65c9e36780b10ea4aeda97039e81).
+Current source, licenses, accepted requirements and physical trial records
+remain in their canonical homes. Use source revisions on archived evidence
+and the live issue status for outstanding work.
+
+The full product profile retains its selected motion and charging gates.
+Missing optional peripherals are assessed independently from local motion
+qualification. Software builds and simulated trials establish software
+evidence. Physical acceptance requires measured assembly results.

@@ -32,7 +32,7 @@ completion; do not reopen these decisions as missing user requirements.
 interruption in the first build and has now purchased **XIAO ESP32S3 Sense**.
 Keep it and reuse RIO software AEC/live cancellation plus Google/Pipecat streaming
 patterns. A replacement board is not established as necessary. [Required audio gate](guides/audio-barge-in.md)
-and [reuse sources](research/2026-11-03-sense-realtime-reuse.md). Order quantity,
+and [reuse sources](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-sense-realtime-reuse.md). Order quantity,
 arrival and revision remain unconfirmed; no physical test has passed.
 
 **Complete day-zero scope:** The [full-feature system contract](#full-five-robot-system-and-proactive-conversation-contract), [200 item feature and sensor register](source-map.md#original-html-feature-and-sensor-idea-register), [linear build](PLAN.md), [source index](source-map.md#complete-original-html-research-link-index) and [acceptance plan](records/verification.md) preserve the richer original HTML research without changing A1–A12. Proactive conversation means **fresh unsolicited visual context, meaningful self initiation, per-robot memory, interruption and five-robot speaker arbitration**; generic scheduled greetings are not equivalent. All mandatory interfaces must be planned before final assembly to avoid avoidable rebuilds. Physical experiments and optional add-ons remain separately costed/qualified, not secretly installed or discarded.
@@ -51,7 +51,7 @@ next visual study. Combine those cues with our rounder existing head and tracked
 base. Optional ears are static/removable; both positional servos stay assigned
 to lift + grip. Our existing white monochrome OLED stays. This is inspiration,
 not selection of Fetch's much larger shell or additional actuators.
-[Video/build review and reuse boundaries](research/2026-11-03-fetch-appearance.md).
+[Video/build review and reuse boundaries](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-fetch-appearance.md).
 Latest styling adds Cozmo/Vector's rounded side panels and compact tracked
 silhouette. Keep the fixed head and existing lift/gripper. Styling is not proof
 of mechanical fit or selection of a proprietary model.
@@ -114,7 +114,7 @@ allowed. Do not adopt Sparky's power wiring without checking the selected 1S kit
 or assume its full magnet set is required. Resolve shell retention within the existing
 fastener allowance; add exact items to the BOM if needed.
 
-The [case comparison](research/2026-11-03-rounded-cases.md) records why other
+The [case comparison](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-rounded-cases.md) records why other
 attractive designs are not automatically usable. EVA remains an unchanged
 historical reference. Tiny Engineer's saved head is an alternative reference,
 not selected: its intended0.91-inch display/servo housing does not establish
@@ -268,7 +268,7 @@ claiming any of the excluded features.
 6. Trial sheets for A1–A12. Paper completeness and physical acceptance are separate;
    no document can substitute for measuring the selected power kit, servos and prints.
 
-Next work follows [the implementation plan](plans/2026-11-03-active-desk-pet.md):
+Next work follows [the implementation plan](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/plans/2026-11-03-active-desk-pet.md):
 implement/verify proactive camera events and pet activities alongside mechanical
 fit work. Qualify the shell/interfaces, power and real sensor driver before
 enabling physical movement; assemble and accept one unit before duplication.

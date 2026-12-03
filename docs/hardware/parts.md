@@ -159,5 +159,5 @@ The strict release path is
 The superseded budget remains inspectable only with
 `python3 scripts/check_budget.py --bom ../docs/hardware/bom.json`; this historical
 view is not a buying authorization. Shipping and tax guesses never release the
-current cart. [Historical Amazon and supplier observations](archive/supplier-comparison.md)
+current cart. [Historical Amazon and supplier observations](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/hardware/archive/supplier-comparison.md)
 record the earlier baskets.

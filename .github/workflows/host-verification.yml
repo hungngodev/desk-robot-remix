@@ -59,6 +59,10 @@ jobs:
           test -f code/firmware/head/sense/config.h
           test -f docs/hardware/full-feature-plan.json
           test -f docs/records/verification.md
+          for document in agents/README.md docs/README.md docs/product-definition.md docs/source-map.md docs/ATTRIBUTION.md docs/records/requirements-coverage.md docs/records/physical-trials.csv docs/reviews/100_page_procedure_trace.json; do
+            test -f "$document"
+            git ls-files --error-unmatch -- "$document" >/dev/null
+          done
           test -f code/laptop/src/desk_robot/handling.py
           # November 25 baseline: 971 tracked blobs. Count NUL delimiters,
           # not rendered paths. Conservative per-owner floors catch partial
@@ -80,9 +84,6 @@ jobs:
           check_tree_count code/firmware/room_station 18
           check_tree_count code/firmware/dock 2
           check_tree_count code 470
-          check_tree_count docs 200
-          check_tree_count agents 230
-          check_tree_count . 900
           # git ls-files counts sparse-checkout entries even when an entire
           # non-sentinel subtree is absent from the actual worktree. A green
           # source test requires every tracked path to exist on disk.

@@ -135,7 +135,7 @@ remain implementation and bench-test work.
 *Checked source candidates and proposed HTML tuning remain distinct from implemented hardware and measured test results.*
 
 
-This is the **implementation source shortlist**, not a new dependency dump. The [canonical source map](../source-map.md), [full video audit](2026-11-03-video-audit.md), [guide audit](2026-11-03-guide-audit.md) and all creator URLs in the original user HTML remain historical references. Many projects were partially code-inspected, not built or physically tested here. Repo visibility and GitHub stars do **not** prove licensing, audio performance, edge safety or compatibility.
+This is the **implementation source shortlist**, not a new dependency dump. The [canonical source map](../source-map.md), [full video audit](2026-11-03-video-audit.md), [guide audit](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-guide-audit.md) and all creator URLs in the original user HTML remain historical references. Many projects were partially code-inspected, not built or physically tested here. Repo visibility and GitHub stars do **not** prove licensing, audio performance, edge safety or compatibility.
 
 Before writing a new subsystem: search GitHub, official docs and creator guides for an actually working implementation; read README **and executable source**, pin a commit and exact file, check license including generated assets, identify sensor/MCU/OS differences, port through one stable adapter, add targeted automated tests, and log why it could not be reused unchanged. **Never copy an unsafe autonomous driving routine simply because its demo runs.**
 
