@@ -11,6 +11,7 @@ import hmac
 import math
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -766,3 +767,32 @@ async def test_memory_admission_controller_fairness_coalesce_receipt_and_shutdow
     await rt.close()
     assert drained_op.is_set()
     assert rt.process_shutdown_confirmed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preempt", ["turn", "safety"])
+async def test_cancel_before_tool_start_retires_and_releases_capacity(preempt):
+    scheduler = AsyncToolScheduler(max_per_robot=1, max_fleet=1, clock=lambda: 100.0)
+    lease = AsyncToolLease(
+        "call-1", "look", "robot-01", "connection", 1, 1, "WHEN_IDLE", 100.0, 110.0,
+    )
+    started = []
+
+    async def work():
+        started.append(True)
+        return "current result"
+
+    for index in range(5):
+        candidate = replace(lease, tool_call_id=f"call-{index}")
+        scheduler.admit(candidate, work)
+        if preempt == "turn":
+            scheduler.cancel_turn("robot-01", older_than_or_equal_turn=1)
+        else:
+            scheduler.p0_preempt_robot("robot-01")
+        assert await scheduler.await_retired(candidate.tool_call_id, timeout=0.1)
+        assert scheduler.state(candidate.tool_call_id) == "cancelled"
+        assert scheduler.result(candidate.tool_call_id) is None
+    assert started == []
+    scheduler.admit(replace(lease, tool_call_id="next-human-request"), work)
+    assert await scheduler.await_retired("next-human-request")
+    assert scheduler.result("next-human-request") == "current result"

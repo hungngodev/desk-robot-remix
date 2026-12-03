@@ -234,6 +234,18 @@ class AsyncToolScheduler:
 
         task = asyncio.create_task(_runner())
         item.task = task
+
+        def retired(done: asyncio.Task[object]) -> None:
+            # A task cancelled before its first step never enters _runner's
+            # finally. Reconcile only once the task has actually terminated.
+            if done.cancelled():
+                item.state = "cancelled"
+            elif (failure := done.exception()) is not None:
+                item.state = "failed"
+                item.error = type(failure).__name__
+            item.exited.set()
+
+        task.add_done_callback(retired)
         return lease.tool_call_id
 
     def state(self, tool_call_id: str) -> ToolExecutionState | None:
