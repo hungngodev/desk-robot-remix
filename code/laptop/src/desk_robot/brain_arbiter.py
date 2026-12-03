@@ -35,16 +35,22 @@ _LITERAL_QUALITATIVE_BATTERY_RE = re.compile(
 )
 _SOCIAL_METAPHOR_RE = re.compile(
     r"\b(?:social\s+battery|in\s+charge\s+of|charged\s+atmosphere"
-    r"|low[-\s]?key|take\s+charge|free\s+of\s+charge)\b",
+    r"|low[-\s]?key|take\s+charge|free\s+of\s+charge"
+    r"|i\s+(?:can\s+)?see\s+(?:what\s+you\s+mean|your\s+point|why|how))\b",
     re.IGNORECASE,
 )
 _EXACT_DISTANCE_CLAIM_RE = re.compile(
-    r"\b(?:\d+(?:\.\d+)?)\s*(?:mm|millimeters?|cm|centimeters?|m|meters?)\s+"
+    r"(?<![\w.])(?P<value>[-+−]?(?:\d+(?:\.\d+)?|\.\d+))\s*"
+    r"(?P<unit>mm|millimeters?|cm|centimeters?|m|meters?)\s+"
     r"(?:away|from|ahead|close|far)\b",
     re.IGNORECASE,
 )
 _PRESENT_SIGHT_RE = re.compile(
-    r"\b(?:i\s+(?:can\s+)?see|looking\s+at|i\s+spot)\b.*\bright\s+now\b",
+    r"\b(?:i\s+(?:can\s+)?see|looking\s+at|i\s+spot)\b",
+    re.IGNORECASE,
+)
+_COMPLETED_GRASP_RE = re.compile(
+    r"\bi\s+(?:have\s+)?(?:picked\s+up|grasped|lifted|grabbed)\b",
     re.IGNORECASE,
 )
 
@@ -566,8 +572,7 @@ def qualitative_claim_violates_grant(
     if not normalized:
         return False
     cleaned_for_idiom = _SOCIAL_METAPHOR_RE.sub("", normalized)
-    battery_match = _LITERAL_QUALITATIVE_BATTERY_RE.search(cleaned_for_idiom)
-    if battery_match:
+    for battery_match in _LITERAL_QUALITATIVE_BATTERY_RE.finditer(cleaned_for_idiom):
         if grant is None or not claim_grant_allows(
             grant, robot_id=robot_id, now=now,
             consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
@@ -581,7 +586,7 @@ def qualitative_claim_violates_grant(
         if pct is None and type(fields.get("soc_centi")) is int:
             pct = fields["soc_centi"] / 100.0
         if "full" in claimed:
-            if not (fields.get("charge_state") == "full" or (is_finite_number(pct) and pct >= 90)):
+            if fields.get("charge_state") != "full":
                 return True
         elif claimed == "charging":
             if not (fields.get("charging") is True or fields.get("charge_state") == "charging"):
@@ -593,18 +598,35 @@ def qualitative_claim_violates_grant(
                 or (is_finite_number(pct) and pct <= 25)
             ):
                 return True
-    if _EXACT_DISTANCE_CLAIM_RE.search(normalized):
+    for distance in _EXACT_DISTANCE_CLAIM_RE.finditer(normalized):
         if grant is None or not claim_grant_allows(
             grant, robot_id=robot_id, now=now, consent_epoch=consent_epoch,
             logical_turn_id=logical_turn_id, required_field="tof_range_mm",
         ):
             return True
-    if _PRESENT_SIGHT_RE.search(normalized):
-        if grant is None or grant.kind == "memory" or not claim_grant_allows(
+        measured = grant.measured_fields["tof_range_mm"]
+        unit = distance.group("unit").lower()
+        scale = 1 if unit.startswith("mm") or unit.startswith("milli") else (
+            10 if unit.startswith("c") else 1000
+        )
+        claimed_mm = float(distance.group("value").replace("−", "-")) * scale
+        if (not is_finite_number(measured) or measured < 0
+                or not math.isclose(claimed_mm, measured, rel_tol=0.0, abs_tol=1e-6)):
+            return True
+    if _PRESENT_SIGHT_RE.search(cleaned_for_idiom):
+        if grant is None or not claim_grant_allows(
             grant, robot_id=robot_id, now=now,
             consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
+            required_field="visual_observation",
         ):
             return True
-        if not is_finite_number(grant.acquired_at):
+        observation = grant.measured_fields["visual_observation"]
+        if not isinstance(observation, str) or not observation.strip():
+            return True
+    if _COMPLETED_GRASP_RE.search(normalized):
+        if grant is None or not claim_grant_allows(
+            grant, robot_id=robot_id, now=now, consent_epoch=consent_epoch,
+            logical_turn_id=logical_turn_id, required_field="physical_grasp_verified",
+        ) or grant.measured_fields["physical_grasp_verified"] is not True:
             return True
     return False

@@ -1,0 +1,128 @@
+"""Regressions for interruption, canceled tools, and grounded speech."""
+
+import asyncio
+import time
+from types import SimpleNamespace
+
+import pytest
+from desk_robot.brain_arbiter import EvidenceClaimGrant, qualitative_claim_violates_grant
+from desk_robot.pet import PetController, PetState, _ProactiveEvidence
+from desk_robot.vision import SceneChange
+
+
+def grant(kind="aux_status", **fields):
+    return EvidenceClaimGrant(
+        "robot-01", "receipt-1", kind, 1, 1, 9.0, 12.0, 1, 1, True, fields,
+    )
+
+
+@pytest.mark.parametrize(("text", "receipt"), [
+    ("I see a red mug.", None),
+    ("I see a red mug right now.", grant("status", percent=44)),
+    ("It is 900 mm away.", grant(tof_range_mm=40)),
+    ("It is -40 mm away.", grant(tof_range_mm=40)),
+    ("It is 4 cm away and 2 m away.", grant(tof_range_mm=40)),
+    ("My battery is low and my charge is full.", grant(percent=10)),
+    ("My battery is full.", grant(percent=92)),
+    ("I picked up the key.", grant("status", percent=44)),
+    ("I lifted the key.", grant("pickup_status", physical_grasp_verified=False)),
+])
+def test_claim_requires_matching_evidence(text, receipt):
+    assert qualitative_claim_violates_grant(
+        text, receipt, now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=1,
+    )
+
+
+@pytest.mark.parametrize(("text", "receipt"), [
+    ("It is 4 cm away.", grant(tof_range_mm=40)),
+    ("It is .04 m away.", grant(tof_range_mm=40)),
+    ("My battery is low.", grant(percent=10)),
+    ("My battery is full.", grant(charge_state="full")),
+    ("My social battery is low.", None),
+    ("I see what you mean.", None),
+    ("I can see why you asked.", None),
+    ("I lifted the key.", grant("pickup_status", physical_grasp_verified=True)),
+])
+def test_matching_measurements_and_social_language_remain_usable(text, receipt):
+    assert not qualitative_claim_violates_grant(
+        text, receipt, now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=1,
+    )
+
+
+@pytest.mark.asyncio
+async def test_late_tool_does_not_replace_current_decision_evidence():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    current = [True]
+    old_evidence, new_evidence = _ProactiveEvidence(), _ProactiveEvidence()
+    state = PetState()
+    saved_history = [{"role": "system", "content": "decide"}]
+
+    async def read(_robot, _tool):
+        entered.set()
+        await release.wait()
+        return {"robot_id": "robot-01", "data": {"battery": {"percent": 10}}}
+
+    owner = SimpleNamespace(_proactive_tool_receipt=read)
+    old = asyncio.create_task(PetController._execute_proactive_inspect(
+        owner, "robot-01", state, "status", saved_history,
+        model_context_permitted=lambda: current[0], evidence=old_evidence,
+    ))
+    await entered.wait()
+    current[0] = False
+    new_receipt = {"robot_id": "robot-01", "data": {"battery": {"percent": 80}}}
+    new_evidence.receipt = new_receipt
+    release.set()
+    assert await old is None
+    assert old_evidence.receipt is None
+    assert new_evidence.receipt is new_receipt
+    assert len(saved_history) == 1
+
+
+def test_visual_grant_requires_camera_candidate_and_keeps_capture_expiry():
+    owner = SimpleNamespace(
+        max_observation_age=15.0, settings=SimpleNamespace(camera_consent_generation=1),
+    )
+    change = SceneChange("key", "A key appeared on the desk", 0.99)
+    for camera_derived in (False, True):
+        receipt = PetController._build_proactive_claim_grant(
+            owner, "robot-01", PetState(), change=change, generation=1,
+            offered_at=9.0, fresh_receipt=None, now=10.0, camera_derived=camera_derived,
+        )
+        assert qualitative_claim_violates_grant(
+            "I see a key.", receipt, now=10.0, robot_id="robot-01",
+            consent_epoch=1, logical_turn_id=1,
+        ) is (not camera_derived)
+        if receipt is not None:
+            assert receipt.field_expires_at == 24.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phrase", ["I see a key.", "The key is 900 mm away."])
+@pytest.mark.parametrize("camera_derived", [False, True])
+async def test_proactive_entrypoint_keeps_grounded_sight_and_blocks_wrong_range(
+    fleet, tmp_path, phrase, camera_derived,
+):
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            return {"action": "speak", "text": phrase, "mood": "none"}
+
+    speaker = SimulatedSpeaker()
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    pet.voice_monitor_ready = True
+    pet.states["robot-01"].enabled = True
+    pet.states["robot-01"].generation = 1
+    try:
+        await pet._speak(
+            "robot-01", SceneChange("key", "A key appeared on the desk", 0.99),
+            1, offered_at=time.monotonic(), camera_derived=camera_derived,
+        )
+        assert len(speaker.spoken) == int(camera_derived and phrase == "I see a key.")
+    finally:
+        await pet.close()
