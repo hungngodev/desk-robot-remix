@@ -1,5 +1,6 @@
 """Fast Mac CI must not be queued behind a long physical firmware build."""
 
+import os
 import shlex
 import subprocess
 from pathlib import Path
@@ -159,6 +160,11 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
     def verify():
         return subprocess.run(
             ["bash", "-e", "-c", guard], cwd=tmp_path, capture_output=True, text=True,
+            env={
+                **os.environ, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
+                "GIT_CONFIG_VALUE_0": "",
+            },
         )
 
     git("init", "-q")

@@ -61,7 +61,7 @@ jobs:
           test -f docs/records/verification.md
           for document in agents/README.md docs/README.md docs/product-definition.md docs/source-map.md docs/ATTRIBUTION.md docs/records/requirements-coverage.md docs/records/physical-trials.csv docs/reviews/100_page_procedure_trace.json; do
             test -f "$document"
-            git ls-files --error-unmatch -- "$document" >/dev/null
+            git -c safe.directory="$PWD" ls-files --error-unmatch -- "$document" >/dev/null
           done
           test -f code/laptop/src/desk_robot/handling.py
           # November 25 baseline: 971 tracked blobs. Count NUL delimiters,
