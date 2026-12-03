@@ -812,3 +812,21 @@ async def test_native_claim_speaker_respects_active_bridge_lease(monkeypatch):
     assert await module.claim_speaker(session) is False
     bridge.lease_stopping = False
     assert await module.claim_speaker(session) is True
+
+
+@pytest.mark.parametrize("prefix", ["yeah", "...", "uh-huh"])
+def test_partial_acknowledgment_can_become_stop(prefix):
+    arbiter = OverlapDecisionArbiter()
+    key = OverlapKey("connection", "robot-01", 1, 1)
+    arbiter.begin_overlap(key, now=10.0)
+    arbiter.resolve(key, now=10.05, transcript=prefix)
+    assert arbiter.resolve(key, now=10.1, transcript="actually stop") == ("interrupt", True)
+    assert arbiter.resolve(key, now=10.2, transcript="actually stop") == ("interrupt", False)
+
+
+def test_punctuation_does_not_resolve_overlap():
+    arbiter = OverlapDecisionArbiter()
+    key = OverlapKey("connection", "robot-01", 1, 1)
+    arbiter.begin_overlap(key, now=10.0)
+    assert arbiter.resolve(key, now=10.1, transcript="...") == ("pending_overlap", False)
+    assert arbiter.suppress_unsolicited_p3("robot-01", now=10.2)

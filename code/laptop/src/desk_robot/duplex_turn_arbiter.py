@@ -129,11 +129,14 @@ class OverlapDecisionArbiter:
             return "interrupt", True
         stripped = re.sub(r"[^\w\s-]", "", cleaned).strip()
         words = stripped.split()
+        if not words:
+            return entry.state, False
         if len(words) <= 2 and (stripped in _BACKCHANNEL_TOKENS or all(
             w in _BACKCHANNEL_TOKENS for w in words
         )):
             entry.state = "backchannel"
-            entry.committed = True
+            # ASR may extend an acknowledgment into a correction. Only an
+            # interruption retires this candidate and advances the human turn.
             return "backchannel", False
         entry.state = "interrupt"
         entry.committed = True
