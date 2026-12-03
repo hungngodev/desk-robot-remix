@@ -3851,3 +3851,104 @@ def test_sense_dma_callbacks_never_log_synchronously():
     assert "++stale_publish_discards_" in callbacks
     assert "return stale_write ? 0 : accepted;" in callbacks
 
+
+
+def test_sense_optional_display_failures_keep_a_usable_head(tmp_path):
+    """Run the real initializer against failing SDK operations and resource counters."""
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable")
+    source = (HEAD / "sense/desk_robot_sense.cc").read_text()
+    initializer = "void InitializeDisplay()" + source.split(
+        "void InitializeDisplay()", 1
+    )[1].split("void InitializeCamera()", 1)[0]
+    fields = source.split("    i2c_master_bus_handle_t display_i2c_bus_", 1)[1].split(
+        "    desk_robot::FaceEyeAnimator", 1
+    )[0]
+    fields = "    i2c_master_bus_handle_t display_i2c_bus_" + fields
+    harness = r"""
+#include <cassert>
+#include <stdexcept>
+using esp_err_t = int;
+using i2c_master_bus_handle_t = void*;
+using esp_lcd_panel_io_handle_t = void*;
+using esp_lcd_panel_handle_t = void*;
+constexpr int ESP_OK = 0;
+constexpr int DISPLAY_I2C_PORT=0, DISPLAY_SDA_PIN=1, DISPLAY_SCL_PIN=2;
+constexpr int I2C_CLK_SRC_DEFAULT=0, GPIO_NUM_NC=-1;
+constexpr int DISPLAY_WIDTH=128, DISPLAY_HEIGHT=64;
+constexpr bool DISPLAY_MIRROR_X=false, DISPLAY_MIRROR_Y=false;
+#define ESP_LOGW(...) ((void)0)
+#define ESP_ERROR_CHECK(value) do { if ((value) != ESP_OK) throw std::runtime_error("panic"); } while (0)
+int stage=0, fail_stage=0, buses=0, ios=0, panels=0;
+int step() { return ++stage == fail_stage ? -1 : ESP_OK; }
+struct i2c_master_bus_config_t {
+    int i2c_port, sda_io_num, scl_io_num, clk_source, glitch_ignore_cnt;
+    struct { bool enable_internal_pullup; } flags;
+};
+struct esp_lcd_panel_io_i2c_config_t {
+    int dev_addr, scl_speed_hz, transaction_timeout_ms, control_phase_bytes;
+    int dc_bit_offset, lcd_cmd_bits, lcd_param_bits;
+};
+struct esp_lcd_panel_dev_config_t {
+    int reset_gpio_num, bits_per_pixel;
+    void* vendor_config;
+};
+struct esp_lcd_panel_ssd1306_config_t { int height; };
+int i2c_new_master_bus(i2c_master_bus_config_t*, void** out) {
+    int err=step(); if (!err) { *out=reinterpret_cast<void*>(1); ++buses; } return err;
+}
+int i2c_master_probe(void*, int, int) { return step(); }
+int i2c_del_master_bus(void*) { --buses; return 0; }
+int esp_lcd_new_panel_io_i2c(void*, esp_lcd_panel_io_i2c_config_t*, void** out) {
+    int err=step(); if (!err) { *out=reinterpret_cast<void*>(2); ++ios; } return err;
+}
+int esp_lcd_new_panel_ssd1306(void*, esp_lcd_panel_dev_config_t*, void** out) {
+    int err=step(); if (!err) { *out=reinterpret_cast<void*>(3); ++panels; } return err;
+}
+int esp_lcd_panel_reset(void*) { return step(); }
+int esp_lcd_panel_init(void*) { return step(); }
+int esp_lcd_panel_invert_color(void*, bool) { return step(); }
+int esp_lcd_panel_disp_on_off(void*, bool) { return step(); }
+int esp_lcd_panel_del(void*) { --panels; return 0; }
+int esp_lcd_panel_io_del(void*) { --ios; return 0; }
+struct Display { virtual ~Display() = default; };
+struct NoDisplay : Display {};
+namespace desk_robot {
+struct LocalEyeDisplay : Display {
+    LocalEyeDisplay(void*,void*,int,int,bool,bool) {}
+};
+struct FacePanelFlushRecovery { int Install(void*,int,int) { return step(); } };
+}
+struct Board {
+""" + fields + r"""
+    desk_robot::FacePanelFlushRecovery panel_flush_recovery_;
+""" + initializer + r"""
+};
+int main() {
+    for (int failure=0; failure<=9; ++failure) {
+        stage=0; fail_stage=failure; buses=ios=panels=0;
+        Board board;
+        board.InitializeDisplay();
+        assert(board.display_ != nullptr);
+        if (failure) {
+            assert(dynamic_cast<NoDisplay*>(board.display_) != nullptr);
+            assert(board.local_eye_display_ == nullptr);
+            assert(board.display_i2c_bus_ == nullptr);
+            assert(buses == 0 && ios == 0 && panels == 0);
+        } else {
+            assert(board.display_ == board.local_eye_display_);
+            assert(buses == 1 && ios == 1 && panels == 1);
+            delete board.local_eye_display_;
+        }
+    }
+}
+"""
+    probe = tmp_path / "optional_display.cc"
+    probe.write_text(harness)
+    binary = tmp_path / "optional_display"
+    subprocess.run(
+        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(probe), "-o", str(binary)],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run([str(binary)], check=True, capture_output=True, timeout=10)
