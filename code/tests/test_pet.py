@@ -9117,6 +9117,65 @@ async def test_operator_peer_share_cannot_resurrect_receiver_deleted_episode(
     finally:
         await pet.close()
 
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_proactive_head_reader_holds_slot_until_cleanup(fleet, tmp_path, monkeypatch, timeout):
+    monkeypatch.setattr("desk_robot.pet._PROACTIVE_TOOL_TIMEOUT_S", 0.05)
+    started, cleaning, release, finished = (asyncio.Event() for _ in range(4))
+
+    class SlowHead:
+        calls = 0
+
+        async def status(self):
+            self.calls += 1
+            if self.calls == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleaning.set()
+                    await release.wait()
+                    finished.set()
+            return {"robot_id": "robot-01", "armed": False}
+
+        aux_status = status
+
+    async def peer_status():
+        return {"robot_id": "robot-02", "armed": False}
+
+    head = SlowHead()
+    memory = MemoryStore(tmp_path / "readers.sqlite3", ["robot-01", "robot-02"])
+    pet = PetController(
+        fleet, {"robot-01": head, "robot-02": SimpleNamespace(status=peer_status)},
+        Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(),
+    )
+    request = asyncio.create_task(pet._proactive_tool_receipt("robot-01", "status"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if not timeout:
+            request.cancel()
+        with pytest.raises(TimeoutError if timeout else asyncio.CancelledError):
+            await request
+        await asyncio.wait_for(cleaning.wait(), timeout=1)
+        for tool in ("aux_status", "status", "aux_status"):
+            with pytest.raises(RuntimeError, match="still running"):
+                await pet._proactive_tool_receipt("robot-01", tool)
+        assert head.calls == 1
+        peer = await pet._proactive_tool_receipt("robot-02", "status")
+        assert peer["robot_id"] == "robot-02"
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        fresh = await pet._proactive_tool_receipt("robot-01", "status")
+        assert fresh["data"]["armed"] is False
+        assert head.calls == 2
+    finally:
+        release.set()
+        if not request.done():
+            request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        await pet.close()
+
+
 @pytest.mark.parametrize("boot_case", ("missing", "mismatched", "retired"))
 async def test_proactive_model_peripherals_reject_missing_mismatched_or_retired_boot(
     fleet, tmp_path, boot_case,

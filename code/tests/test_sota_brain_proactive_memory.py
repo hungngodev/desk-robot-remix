@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -18,6 +19,7 @@ from desk_robot.multimodal import CameraFrameHub
 from desk_robot.object_search import SearchViewpoint
 from desk_robot.object_targets import ObjectEvidence
 from desk_robot.pet import PetController
+from desk_robot.proactive_brain import proactive_spatial_recall_receipt
 from desk_robot.route_planner import SafetyEnvelope
 from desk_robot.simulator import (
     SimulatedChat,
@@ -93,6 +95,73 @@ async def test_ollama_proactive_decision_scopes_tools_and_blocks_second_inspect(
         assert captured[2]["format"]["properties"]["tool"]["enum"] == ["none"]
 
 
+async def test_tool_added_private_context_is_retired_while_model_finishes(settings, tmp_path):
+    settings.voice_memory_tools_enabled = True
+    ids = [robot.id for robot in settings.robots]
+    robot_id = ids[0]
+    memory = MemoryStore(tmp_path, ids)
+    memory.set_core_fact(robot_id, "favorite_color", "cobalt blue")
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if tools:
+                return {"action": "inspect", "text": "", "tool": "memory_recall"}
+            assert "cobalt blue" in history[-1]["content"]
+            entered.set()
+            await finish.wait()
+            return {"action": "speak", "text": "You prefer cobalt blue.", "tool": "none"}
+
+    conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    ctx = SimpleNamespace(recent="", core="", interaction="")
+    task = asyncio.create_task(pet._generate_proactive_line(
+        robot_id, SceneChange("touch_tap", "What is my favorite color?", 1.0), ctx,
+        offered_at=time.monotonic(), model_context_permitted=lambda: True,
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        conversation._private_memory_generation[robot_id] = 1
+        finish.set()
+        assert await task is None
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await pet.close()
+
+
+def test_spatial_recall_keeps_acquisition_and_newer_negative_as_history(settings, tmp_path):
+    ids = [robot.id for robot in settings.robots]
+    robot_id = ids[0]
+    spatial = SpatialRuntime(settings, MemoryStore(tmp_path, ids))
+    state = spatial.states[robot_id]
+    state.origin_id = "source-origin"
+    state.observations.extend([
+        ObjectEvidence(
+            robot_id, "key", "camera_seen", 100.0, receipt_us=110,
+            origin_id=state.origin_id, epoch=state.epoch, camera_boot=3,
+            host_boot_id=spatial.host_boot_id, camera_grant=0, frame_seq=5,
+            captured_us=100,
+        ),
+        ObjectEvidence(
+            robot_id, "key", "camera_not_seen", 105.0, origin_id=state.origin_id,
+            epoch=state.epoch, camera_boot=3, host_boot_id=spatial.host_boot_id,
+            camera_grant=0, frame_seq=6,
+        ),
+    ])
+    data = proactive_spatial_recall_receipt(
+        SimpleNamespace(settings=settings, spatial=spatial), robot_id,
+    )["data"]["spatial_recall"]
+    sighting, = data["sightings"]
+    assert sighting["seen_at_wall_s"] == 100.0
+    assert sighting["frame_seq"] == 5
+    assert sighting["captured_us"] == 100
+    assert sighting["camera_boot"] == 3
+    assert sighting["newer_camera_not_seen_at_wall_s"] == 105.0
+    assert sighting["current_presence"] == "unknown"
+    assert data["navigation_authorized"] is False
+
+
 async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, tmp_path):
     settings.mode = "hardware"
     settings.voice_memory_tools_enabled = True
@@ -110,6 +179,7 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
     spatial.states[r0].observations.append(ObjectEvidence(
         robot_id=r0, label="key", source="camera_seen", seen_at_wall_s=100.0,
         origin_id="orig-1", floor_mm=(120, 45), projection_qualified=True, confidence=0.92,
+        epoch=spatial.states[r0].epoch, camera_grant=settings.camera_consent_generation,
     ))
     hub = CameraFrameHub(ids)
     heads = {r.id: SimulatedHead(r.id) for r in settings.robots}

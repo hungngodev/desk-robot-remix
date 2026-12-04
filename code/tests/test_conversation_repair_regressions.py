@@ -1,12 +1,18 @@
 """Regressions for interruption, canceled tools, and grounded speech."""
 
 import asyncio
+import threading
 import time
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
 from desk_robot.brain_arbiter import EvidenceClaimGrant, qualitative_claim_violates_grant
+from desk_robot.conversation import Conversation
+from desk_robot.memory import MemoryStore
+from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import PetController, PetState, ProactiveEvidence
+from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
 
@@ -14,6 +20,99 @@ def grant(kind="aux_status", **fields):
     return EvidenceClaimGrant(
         "robot-01", "receipt-1", kind, 1, 1, 9.0, 12.0, 1, 1, True, fields,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retire_at", ["release", "write", "cancel", None])
+async def test_proactive_history_requires_current_turn_after_transmission(
+    fleet, tmp_path, monkeypatch, retire_at,
+):
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            return {"action": "speak", "text": "A quiet moment.", "mood": "none"}
+
+    sent, allow_session_exit, writing = (asyncio.Event() for _ in range(3))
+    allow_write = threading.Event()
+    turn = [1]
+    loop = asyncio.get_running_loop()
+
+    class Speaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            yield
+            sent.set()
+            if retire_at == "release":
+                await allow_session_exit.wait()
+
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    original_remember = memory.remember
+
+    def remember(*args, **kwargs):
+        if retire_at in {"write", "cancel"}:
+            original_guard = kwargs.get("can_commit")
+
+            def hold_before_commit():
+                loop.call_soon_threadsafe(writing.set)
+                assert allow_write.wait(2)
+                return original_guard()
+
+            if original_guard is None:
+                loop.call_soon_threadsafe(writing.set)
+                assert allow_write.wait(2)
+            else:
+                kwargs["can_commit"] = hold_before_commit
+        return original_remember(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "remember", remember)
+    speaker = Speaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    hub = CameraFrameHub([robot.id for robot in fleet.robots])
+    pet.multimodal = SimpleNamespace(
+        latest_fleet_human_turn_generation=lambda: turn[0],
+        hub=hub,
+    )
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled = True
+    state.generation = 1
+    task = asyncio.create_task(pet._speak(
+        "robot-01", SceneChange("key", "A key appeared", 0.99),
+        1, offered_at=time.monotonic(),
+    ))
+    try:
+        signal = asyncio.create_task(sent.wait())
+        try:
+            await asyncio.wait({signal, task}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+            assert sent.is_set(), (state.last_error, state.last_initiative_suppression)
+        finally:
+            signal.cancel()
+            await asyncio.gather(signal, return_exceptions=True)
+        if retire_at in {"write", "cancel"}:
+            await asyncio.wait_for(writing.wait(), timeout=1)
+        if retire_at == "cancel":
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        elif retire_at is not None:
+            turn[0] += 1
+        allow_session_exit.set()
+        allow_write.set()
+        if retire_at != "cancel":
+            await asyncio.wait_for(task, timeout=2)
+        await conversation.memory_admission.drain()
+        assert state.last_error is None
+        assert len(speaker.spoken) == state.spoken == 1
+        assert memory.count("robot-01") == len(hub.spoken_history["robot-01"]) == int(
+            retire_at is None
+        )
+        turn[0] += 1
+        assert memory.count("robot-01") == int(retire_at is None)
+    finally:
+        allow_session_exit.set()
+        allow_write.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await pet.close()
+        await conversation.memory_admission.drain()
 
 
 @pytest.mark.parametrize(("text", "receipt"), [
