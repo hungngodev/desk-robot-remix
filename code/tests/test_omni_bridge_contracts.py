@@ -292,6 +292,7 @@ TOKEN = "s" * 40
 @pytest.fixture
 def bridge(monkeypatch):
     path = Path(__file__).resolve().parents[1] / "laptop/server/overlay/desk_robot_bridge.py"
+    monkeypatch.syspath_prepend(str(path.parent))
     spec = importlib.util.spec_from_file_location("test_bridge_auth_headers", path)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)

@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_bridge(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
     spec = importlib.util.spec_from_file_location(
         "test_e2e_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
     )
