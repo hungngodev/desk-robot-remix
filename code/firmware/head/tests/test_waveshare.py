@@ -183,6 +183,7 @@ class WaveshareOverlayTests(unittest.TestCase):
         )[0]
         stages = (
             "i2c_new_master_bus(&config, &display_bus_)",
+            "i2c_master_probe(display_bus_, 0x3C, 50)",
             "esp_lcd_new_panel_io_i2c(display_bus_",
             "esp_lcd_new_panel_ssd1306(panel_io,",
             "esp_lcd_panel_reset(panel)",
@@ -193,8 +194,8 @@ class WaveshareOverlayTests(unittest.TestCase):
         )
         positions = [display.index(stage) for stage in stages]
         self.assertEqual(positions, sorted(positions))
-        for stage in stages[:-1]:
-            self.assertIn("ESP_ERROR_CHECK(" + stage, display)
+        self.assertIn("Display* display_ = &no_display_;", source)
+        self.assertIn("i2c_del_master_bus(display_bus_);", display)
         constructor = source.split("DeskRobotWaveshareBoard() :", 1)[1].split(
             "void StartNetwork() override", 1
         )[0]
@@ -468,3 +469,110 @@ class WaveshareSelectionTests(unittest.TestCase):
             )
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("physical playback reference", run.stderr)
+
+    def test_waveshare_and_modular_optional_display_failures_keep_usable_heads(self):
+        """Exercise real Waveshare SSD1306 and Modular SH1106 display fallbacks."""
+        compiler = shutil.which("c++")
+        if compiler is None:
+            self.skipTest("C++ compiler unavailable")
+        cases = (
+            ("waveshare/desk_robot_waveshare.cc", "display_bus_", "esp_lcd_new_panel_ssd1306"),
+            ("modular/desk_robot_modular_s3.cc", "display_i2c_bus_", "esp_lcd_new_panel_sh1106"),
+        )
+        for rel_path, bus_field, panel_fn in cases:
+            with self.subTest(board=rel_path):
+                with tempfile.TemporaryDirectory() as td:
+                    source = (HEAD / rel_path).read_text()
+                    initializer = "void InitializeDisplay()" + source.split(
+                        "void InitializeDisplay()", 1
+                    )[1].split("void InitializeCamera()", 1)[0]
+                    extra = (
+                        "    void* control_bus_ = nullptr;\n"
+                        "    void* io_expander_ = nullptr;\n"
+                        if "waveshare" in rel_path
+                        else ""
+                    )
+                    harness = f"""
+#include <cassert>
+using esp_err_t = int;
+using i2c_master_bus_handle_t = void*;
+using esp_lcd_panel_io_handle_t = void*;
+using esp_lcd_panel_handle_t = void*;
+constexpr int ESP_OK = 0;
+constexpr int DISPLAY_I2C_PORT=0, DISPLAY_SDA_PIN=1, DISPLAY_SCL_PIN=2;
+constexpr int I2C_CLK_SRC_DEFAULT=0, GPIO_NUM_NC=-1;
+constexpr int DISPLAY_WIDTH=128, DISPLAY_HEIGHT=64;
+constexpr bool DISPLAY_MIRROR_X=false, DISPLAY_MIRROR_Y=false;
+#define ESP_LOGW(...) ((void)0)
+int stage=0, fail_stage=0, buses=0, ios=0, panels=0;
+int step() {{ return ++stage == fail_stage ? -1 : ESP_OK; }}
+struct i2c_master_bus_config_t {{
+    int i2c_port, sda_io_num, scl_io_num, clk_source, glitch_ignore_cnt;
+    struct {{ bool enable_internal_pullup; }} flags;
+}};
+struct esp_lcd_panel_io_i2c_config_t {{
+    int dev_addr, scl_speed_hz, transaction_timeout_ms, control_phase_bytes;
+    int dc_bit_offset, lcd_cmd_bits, lcd_param_bits;
+}};
+struct esp_lcd_panel_dev_config_t {{
+    int reset_gpio_num, bits_per_pixel;
+    void* vendor_config;
+}};
+struct esp_lcd_panel_ssd1306_config_t {{ int height; }};
+int i2c_new_master_bus(i2c_master_bus_config_t*, void** out) {{
+    int err=step(); if (!err) {{ *out=reinterpret_cast<void*>(1); ++buses; }} return err;
+}}
+int i2c_master_probe(void*, int, int) {{ return step(); }}
+int i2c_del_master_bus(void*) {{ --buses; return 0; }}
+int esp_lcd_new_panel_io_i2c(void*, esp_lcd_panel_io_i2c_config_t*, void** out) {{
+    int err=step(); if (!err) {{ *out=reinterpret_cast<void*>(2); ++ios; }} return err;
+}}
+int {panel_fn}(void*, esp_lcd_panel_dev_config_t*, void** out) {{
+    int err=step(); if (!err) {{ *out=reinterpret_cast<void*>(3); ++panels; }} return err;
+}}
+int esp_lcd_panel_reset(void*) {{ return step(); }}
+int esp_lcd_panel_init(void*) {{ return step(); }}
+int esp_lcd_panel_invert_color(void*, bool) {{ return step(); }}
+int esp_lcd_panel_disp_on_off(void*, bool) {{ return step(); }}
+int esp_lcd_panel_del(void*) {{ --panels; return 0; }}
+int esp_lcd_panel_io_del(void*) {{ --ios; return 0; }}
+struct Display {{ virtual ~Display() = default; }};
+struct NoDisplay : Display {{}};
+struct OledDisplay : Display {{
+    OledDisplay(void*, void*, int, int, bool, bool) {{}}
+}};
+struct Board {{
+{extra}    i2c_master_bus_handle_t {bus_field} = nullptr;
+    NoDisplay no_display_;
+    Display* display_ = &no_display_;
+{initializer}
+    Display* GetDisplay() {{ return display_; }}
+}};
+int main() {{
+    for (int failure=0; failure<=8; ++failure) {{
+        stage=0; fail_stage=failure; buses=ios=panels=0;
+        Board board;
+        board.InitializeDisplay();
+        assert(board.GetDisplay() != nullptr);
+        if (failure) {{
+            assert(dynamic_cast<NoDisplay*>(board.GetDisplay()) != nullptr);
+            assert(board.{bus_field} == nullptr);
+            assert(buses == 0 && ios == 0 && panels == 0);
+        }} else {{
+            assert(dynamic_cast<OledDisplay*>(board.GetDisplay()) != nullptr);
+            assert(buses == 1 && ios == 1 && panels == 1);
+            delete board.display_;
+        }}
+    }}
+}}
+"""
+                    probe = Path(td) / "probe.cc"
+                    probe.write_text(harness)
+                    binary = Path(td) / "probe"
+                    compiled = subprocess.run(
+                        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                         str(probe), "-o", str(binary)],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                    subprocess.run([str(binary)], check=True, capture_output=True, timeout=10)

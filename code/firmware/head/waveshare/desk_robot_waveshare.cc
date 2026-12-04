@@ -15,13 +15,15 @@
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
+#include <esp_log.h>
 
 class DeskRobotWaveshareBoard : public WifiBoard {
 private:
     i2c_master_bus_handle_t control_bus_ = nullptr;
     i2c_master_bus_handle_t display_bus_ = nullptr;
     esp_io_expander_handle_t io_expander_ = nullptr;
-    Display* display_ = nullptr;
+    NoDisplay no_display_;
+    Display* display_ = &no_display_;
     Esp32Camera* camera_ = nullptr;
     Button boot_button_;
 
@@ -60,16 +62,26 @@ private:
         config.clk_source = I2C_CLK_SRC_DEFAULT;
         config.glitch_ignore_cnt = 7;
         config.flags.enable_internal_pullup = true;
-        ESP_ERROR_CHECK(i2c_new_master_bus(&config, &display_bus_));
+        const auto bus_error = i2c_new_master_bus(&config, &display_bus_);
+        if (bus_error != ESP_OK) {
+            ESP_LOGW("WaveshareBoard", "OLED bus unavailable: %s", esp_err_to_name(bus_error));
+            return;
+        }
+        if (i2c_master_probe(display_bus_, 0x3C, 50) != ESP_OK) {
+            ESP_LOGW("WaveshareBoard", "OLED absent; continuing with NoDisplay");
+            i2c_del_master_bus(display_bus_);
+            display_bus_ = nullptr;
+            return;
+        }
         esp_lcd_panel_io_i2c_config_t io_config = {};
         io_config.dev_addr = 0x3C;
         io_config.scl_speed_hz = 400000;
+        io_config.transaction_timeout_ms = 50;
         io_config.control_phase_bytes = 1;
         io_config.dc_bit_offset = 6;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
         esp_lcd_panel_io_handle_t panel_io = nullptr;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(display_bus_, &io_config, &panel_io));
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
         panel_config.bits_per_pixel = 1;
@@ -77,11 +89,26 @@ private:
         ssd1306.height = DISPLAY_HEIGHT;
         panel_config.vendor_config = &ssd1306;
         esp_lcd_panel_handle_t panel = nullptr;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_ssd1306(panel_io, &panel_config, &panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, false));
-        ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
+        esp_err_t error = ESP_OK;
+        const auto succeeded = [&error](esp_err_t result) {
+            error = result;
+            return result == ESP_OK;
+        };
+        const bool ready =
+            succeeded(esp_lcd_new_panel_io_i2c(display_bus_, &io_config, &panel_io)) &&
+            succeeded(esp_lcd_new_panel_ssd1306(panel_io, &panel_config, &panel)) &&
+            succeeded(esp_lcd_panel_reset(panel)) &&
+            succeeded(esp_lcd_panel_init(panel)) &&
+            succeeded(esp_lcd_panel_invert_color(panel, false)) &&
+            succeeded(esp_lcd_panel_disp_on_off(panel, true));
+        if (!ready) {
+            ESP_LOGW("WaveshareBoard", "OLED initialization failed: %s", esp_err_to_name(error));
+            if (panel) esp_lcd_panel_del(panel);
+            if (panel_io) esp_lcd_panel_io_del(panel_io);
+            i2c_del_master_bus(display_bus_);
+            display_bus_ = nullptr;
+            return;
+        }
         display_ = new OledDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
                                    DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
     }

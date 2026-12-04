@@ -33,7 +33,7 @@ from .speech_adapters import (
     OllamaChat as OllamaChat,
 )
 from .speech_adapters import (
-    _validate_head_drain_receipt,
+    validate_head_drain_receipt as _validate_head_drain_receipt,
 )
 
 _SPEAKER_ABORT_TIMEOUT_S = 2.0
@@ -63,8 +63,6 @@ async def _bounded_speaker_abort(
         task.add_done_callback(
             lambda done: None if done.cancelled() else done.exception()
         )
-
-
 
 
 class Chat(Protocol):
@@ -360,18 +358,6 @@ class Conversation:
             "memory_write_pending": record.get("memory_write_pending", 0),
             "memory_write_error_type": record.get("memory_write_error_type"),
         }]
-
-    @property
-    def _dialogue_goals(self) -> dict[str, tuple[int, str]]:
-        """Compatibility projection of the ONE existing group activity owner."""
-        task = self.active
-        if task is None or task.done() or task.cancelling():
-            return {}
-        return {
-            robot_id: (record["epoch"], record["topic"][:90])
-            for robot_id, record in self._group_activity.items()
-            if record["status"] in {"waiting", "speaking"}
-        }
 
     def active_dialogue_timeline(self, robot_id: str) -> list[dict]:
         """Current dialogue goal view for older Mac context consumers.

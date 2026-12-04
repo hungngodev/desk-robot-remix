@@ -126,10 +126,10 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
     )
     counts = {
         "code/laptop/src": 53, "code/laptop/server": 7,
-        "code/tests": 223, "code/scripts": 36,
+        "code/tests": 500, "code/scripts": 36,
         "code/firmware/head": 67, "code/firmware/body": 82,
         "code/firmware/room_station": 19, "code/firmware/dock": 2,
-        "docs": 12, "agents": 0,
+        "docs": 160,
     }
     sentinels = (
         ".agent3d/fixture", ".github/fixture", ".gitignore", "AGENTS.md",
@@ -184,6 +184,20 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         assert partial.returncode != 0
         assert f"{scope} has only 0 tracked files" in partial.stdout
         git("add", scope)
+    for i in range(35):
+        git("rm", "--cached", "-f", f"docs/fixture-{i}")
+    docs_partial = verify()
+    assert docs_partial.returncode != 0
+    assert "docs has only" in docs_partial.stdout
+    for i in range(35):
+        git("add", f"docs/fixture-{i}")
+    for i in range(60):
+        git("rm", "--cached", "-f", f"code/tests/fixture-{i}")
+    root_partial = verify()
+    assert root_partial.returncode != 0
+    assert ". has only" in root_partial.stdout
+    for i in range(60):
+        git("add", f"code/tests/fixture-{i}")
     notice = tmp_path / "THIRD_PARTY_NOTICES.md"
     notice.unlink()
     git("rm", "--cached", "-f", "THIRD_PARTY_NOTICES.md")

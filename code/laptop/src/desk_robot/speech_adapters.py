@@ -17,7 +17,20 @@ from .proactive_brain import PROACTIVE_DEFAULT_TOOLS, PROACTIVE_EXTENDED_TOOLS
 from .streamed_ollama import ollama_speech_segments
 
 
-def _validate_head_drain_receipt(
+def _reject_nonfinite_json(token: str) -> object:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
+def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def validate_head_drain_receipt(
     robot: RobotConfig,
     receipt: object,
     expected_generation: int | None,
@@ -72,7 +85,11 @@ class OllamaChat:
         if not isinstance(raw, str) or not 1 <= len(raw) <= 1200:
             raise RuntimeError("Invalid proactive decision response")
         try:
-            value = json.loads(raw)
+            value = json.loads(
+                raw,
+                parse_constant=_reject_nonfinite_json,
+                object_pairs_hook=_unique_json_pairs,
+            )
         except ValueError as exc:
             raise RuntimeError("Malformed proactive model decision") from exc
         if (
@@ -375,7 +392,7 @@ class KokoroHeadSpeaker:
         ):
             raise RuntimeError("Xiaozhi STOP request unconfirmed")
         if self.supports_head_drain_receipt:
-            _validate_head_drain_receipt(robot, receipt, None)
+            validate_head_drain_receipt(robot, receipt, None)
         return receipt
 
     async def interrupt(self, robot: RobotConfig):

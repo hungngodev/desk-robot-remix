@@ -338,6 +338,14 @@ private:
             const auto speech_level = mouth_allowed ?
                 static_cast<SenseReferenceCodec*>(board->GetAudioCodec())->ReadSpeechLevel(
                     esp_timer_get_time()) : desk_robot::SpeechLevel{};
+            if (board->local_eye_display_ == nullptr) {
+                // OledDisplay owns lvgl_port_init(); skip LVGL lock if OLED setup fell back to NoDisplay.
+                if (board->body_bridge_) (void)board->body_bridge_->TakeCosmeticMoodCue();
+                last_face_available = false;
+                model_mood_active = false;
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
             {
                 FaceRenderGuard render_lock;
                 // Retain the newest unexpired cue during transient OLED lock
@@ -713,7 +721,9 @@ public:
             xTaskCreate(FaceTask, "stackchan_idle_face", 4096, this, 1, &face_task_) != pdPASS) {
             face_task_ = nullptr;
             ESP_LOGE("SenseBoard", "Face task unavailable; automatic listening retry unavailable");
-            local_eye_display_->SetLocalStatus(desk_robot::FaceStatus::kFaceUnavailable);
+            if (local_eye_display_ != nullptr) {
+                local_eye_display_->SetLocalStatus(desk_robot::FaceStatus::kFaceUnavailable);
+            }
         }
         robot_bridge.SetFaceConsumerAvailable(face_task_ != nullptr);
         if (!body_poll_task_ &&
