@@ -537,8 +537,8 @@ def test_historical_bom_tracks_selected_vl53l0x_without_authorizing_bulk_buy():
     assert sorted(item["quantity"] for item in ranging) == [1, 3, 4]
     assert all(item["unit_usd"] is None for item in ranging)
     assert all(item["price_status"] == "sample_quote_only" for item in ranging)
-    assert all(item["reference_unit_usd"] == 1.44 for item in ranging)
-    assert all(item["reference_price_date"] == "2026-11-18" for item in ranging)
+    assert all(item["reference_unit_usd"] == 1.50 for item in ranging)
+    assert all(item["reference_price_date"] == "2026-12-04" for item in ranging)
     assert all("one sample" in item["fit"].lower() for item in ranging)
     assert not any(
         "VL53L4CD compatible" in item["item"] for item in data["items"]
@@ -626,11 +626,11 @@ def test_default_budget_cli_uses_canonical_first_unit_not_historical_bom():
     assert len(current["first_robot"]["linked_decisions"]) == 14
     assert current["evaluation_cart"]["exact_sku_count"] == 13
     assert current["evaluation_cart"]["component_quantity"] == 17
-    assert current["evaluation_cart"]["historical_priced_partial_subtotal_usd"] == 40.41
+    assert current["evaluation_cart"]["historical_priced_partial_subtotal_usd"] == 36.43
     budget = current["evaluation_cart"]["historical_first_unit_budget"]
     assert budget["first_unit_cap_usd"] == 300
     assert budget["reported_prior_spend_usd"] == 13.67
-    assert budget["historical_combined_before_tax_shipping_usd"] == 54.08
+    assert budget["historical_combined_before_tax_shipping_usd"] == 50.10
     assert budget["historical_over_cap_before_tax_shipping_usd"] == 0
     assert budget["historical_over_cap_is_hypothetical"] is True
     assert "WARNING: hypothetical historical sample selection" not in completed.stderr

@@ -598,9 +598,9 @@ def test_low_cost_gy530_sensor_envelope_coupon_watertight(tmp_path):
     from struct import unpack_from
     scad = ROOT / "docs/cad/remixes/vl53l0x_gy530_fit_gauge.scad"
     content = scad.read_text()
-    assert "SEN-19-006" in content
-    assert "board_x = 10.5;" in content
-    assert "board_y = 13.3;" in content
+    assert "CJVL53L0XV2" in content
+    assert "board_x = 25.0;" in content
+    assert "board_y = 12.0;" in content
     target = tmp_path / "gy530.stl"
     subprocess.run(["openscad", "--export-format", "binstl", "-o",
                     str(target), str(scad)], check=True, timeout=60)
@@ -611,8 +611,8 @@ def test_low_cost_gy530_sensor_envelope_coupon_watertight(tmp_path):
               for i in range(n) for j in range(3)]
     width = max(x[0] for x in coords) - min(x[0] for x in coords)
     length = max(x[1] for x in coords) - min(x[1] for x in coords)
-    assert 15 < width < 16
-    assert 17 < length <= 18.1
+    assert 29 < width < 30.5
+    assert 16 < length <= 17.0
 
 
 @pytest.mark.skipif(shutil.which("openscad") is None, reason="Needs OpenSCAD CLI")
@@ -848,11 +848,11 @@ def test_selected_gy530_board_outline_matches_provisional_eight_mount_brackets()
     """Do not silently keep the old 14x18 placeholder after selecting the SKU."""
     board = (ROOT / "docs/cad/remixes/vl53l0x_gy530_fit_gauge.scad").read_text()
     mounts = (ROOT / "docs/cad/remixes/one_robot_adapter_kit.scad").read_text()
-    assert "SEN-19-006" in board and "SEN-19-006" in mounts
-    assert "board_x = 10.5;" in board
-    assert "board_y = 13.3;" in board
-    assert "tof_pcb_w=10.5;" in mounts
-    assert "tof_pcb_h=13.3;" in mounts
+    assert "CJVL53L0XV2" in board and "CJVL53L0XV2" in mounts
+    assert "board_x = 25.0;" in board
+    assert "board_y = 12.0;" in board
+    assert "tof_pcb_w=25.0;" in mounts
+    assert "tof_pcb_h=12.0;" in mounts
     assert "Lens center, holes, connector overhang and true mounting height UNMEASURED" in mounts
 
 
@@ -904,9 +904,9 @@ def test_contact_gauge_refuses_unsafe_floor_or_side_web(tmp_path, override, expe
 
 
 def test_gy530_bracket_does_not_drill_unmeasured_pcb_holes_through_optics():
-    """The 10.5mm pilot PCB cannot fit prior overlapping 6mm M2 slots."""
+    """Neither carrier fits unmeasured PCB screw holes without aperture calibration."""
     source = (ROOT / "docs/cad/remixes/one_robot_adapter_kit.scad").read_text()
-    assert "tof_pcb_w=10.5;" in source
+    assert "tof_pcb_w=25.0;" in source
     assert "No fake GY-530 PCB screw holes" in source
     assert "for(x=[-tof_pcb_w/2+2,tof_pcb_w/2-2])" not in source
     assert "This is an aperture/angle reference ONLY" in source
@@ -1251,7 +1251,7 @@ def test_cable_route_plate_has_reliable_screw_to_slot_printable_web(tmp_path):
 
 @pytest.mark.skipif(shutil.which("openscad") is None, reason="Needs OpenSCAD CLI")
 def test_gy530_fit_coupon_rejects_weak_walls_and_missing_floor(tmp_path):
-    """Nominal 10.5x13.3 PCB sample must retain a measurable plastic cup."""
+    """Nominal 25.0x12.0 PCB sample envelope must retain a measurable plastic cup."""
     source = ROOT / "docs/cad/remixes/vl53l0x_gy530_fit_gauge.scad"
     out = tmp_path / "gy530.stl"
     subprocess.run([
@@ -1260,7 +1260,7 @@ def test_gy530_fit_coupon_rejects_weak_walls_and_missing_floor(tmp_path):
     ], check=True, capture_output=True, text=True, timeout=90)
     assert module().closed_mesh_edges(out) > 0
     assert module().mesh_bounds_mm(out)["dimensions_mm"] == [
-        15.2, 18.0, 4.3
+        29.7, 16.7, 4.3
     ]
     for override, message in (
         ("wall=0.5", "side wall below printable minimum"),
@@ -1395,7 +1395,7 @@ def test_battery_tray_requires_printable_mounts_and_strap_openings(tmp_path, ove
     ("head_bridge", "head_wire_clearance=36", "cable opening web"),
     ("head_bridge", "m3_clearance_d=0", "requires M3 bores"),
     ("head_bridge", "head_mount_x=2", "slots overlap"),
-    ("tof_adjustable", "tof_lens_d=12", "support gusset clearance"),
+    ("tof_adjustable", "tof_pcb_w=8", "support gusset clearance"),
     ("tof_adjustable", "tof_lens_d=20", "face printable web"),
     ("tof_adjustable", "tof_lens_d=0", "positive lens"),
     ("fsr_jaw_pocket", "fsr_bore_d_mm=0", "M2 bore is undersized"),

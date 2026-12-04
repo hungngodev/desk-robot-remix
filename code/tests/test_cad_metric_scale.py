@@ -149,18 +149,18 @@ def test_gy530_adapter_chassis_slots_and_nominal_optical_keepout(tmp_path):
     vertices = _render_gy530_vertices(
         tmp_path, "one_robot_adapter_kit.scad", "tof_adjustable",
     )
-    _assert_native_dimensions(vertices, (22.5, 19, 20.3))
+    _assert_native_dimensions(vertices, (37, 19, 19))
     # The M2 clearance slots are on the chassis base, not the GY-530 PCB.
     for sign in (-1, 1):
-        slot_x = [sign * x for x, _, z in vertices if z == 0 and 0 < sign * x < 10]
-        assert min(slot_x) == pytest.approx(4.45, abs=0.002)
-        assert max(slot_x) == pytest.approx(6.8, abs=0.002)
+        slot_x = [sign * x for x, _, z in vertices if z == 0 and 0 < sign * x < 12]
+        assert min(slot_x) == pytest.approx(8.075, abs=0.002)
+        assert max(slot_x) == pytest.approx(10.425, abs=0.002)
     # A centered 8 mm aperture passes through both sides of the 3 mm face.
     for face_y in (6, 9):
         ring = [(x, z) for x, y, z in vertices if y == face_y and abs(x) < 5]
         assert len(ring) == 48
         for x, z in ring:
-            assert math.hypot(x, z - 11.15) == pytest.approx(4, abs=0.002)
+            assert math.hypot(x, z - 10.5) == pytest.approx(4, abs=0.002)
         assert 4 * math.cos(math.pi / len(ring)) >= _nominal_optical_radius(3)
 
 
@@ -168,7 +168,7 @@ def test_gy530_fit_cup_preserves_nominal_board_clearance(tmp_path):
     vertices = _render_gy530_vertices(
         tmp_path, "vl53l0x_gy530_fit_gauge.scad", "vl53l0x_gy530_fit_gauge",
     )
-    _assert_native_dimensions(vertices, (15.2, 18, 4.3))
+    _assert_native_dimensions(vertices, (29.7, 16.7, 4.3))
     # Use the pocket corners at the floor, excluding the removal notch.
     corners = [(x, y) for x, y, z in vertices if z == 1.5 and x >= 2]
-    _assert_native_dimensions([(x, y, 0) for x, y in corners], (11.2, 14, 0))
+    _assert_native_dimensions([(x, y, 0) for x, y in corners], (25.7, 12.7, 0))

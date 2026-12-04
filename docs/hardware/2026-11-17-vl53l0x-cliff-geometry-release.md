@@ -1,8 +1,8 @@
 # Eight low cost VL53L0X: actual cliff geometry release contract
 
 **No five robot purchase approval.** The source selected is a particular
-[ElectroPeak SEN-19-006 GY-530](https://electropeak.com/gy-530-vl53l0x-laser-range-finder)
-rather than the premium VL53L4CD board. The vendor listed USD 1.44 per module on 2026-11-18 before shipping and tax, 10.5 x 13.3 mm envelope, 2.8 to 5 V supply, 30 mm
+[TENSTAR CJVL53L0XV2 GY-530](https://www.aliexpress.com/item/1005008660297436.html)
+rather than the premium VL53L4CD board or the earlier compact SEN-19-006 carrier. The seller lists USD 2.99 for a 2-piece pack (USD 1.50 per module) on 2026-12-04 before shipping and tax, ~24.6 x 12.0 mm double-hole outline (modeled with a 25.0 x 12.0 mm candidate envelope), 2.8 to 5 V supply, 30 mm
 to 2 m sensing and I2C. This is a source candidate, not a schematic or tested
 logic level. The frozen purchasing role is 8 per robot, 40 total.
 
@@ -15,29 +15,29 @@ a reliable cliff sample.
 ## Actual bracket geometry, not a guessed chassis clearance
 
 Current `docs/cad/remixes/one_robot_adapter_kit.scad` has:
-* `tof_pcb_h = 13.3` mm (candidate carrier outline, not a measured lens offset)
-* `face_z = tof_pcb_h + 7` mm
-* lens opening center at `face_z / 2 + 1`, **11.15 mm above
+* `tof_pcb_h = 12.0` mm (candidate double-hole carrier outline, not a measured lens offset)
+* `face_z = tof_pcb_h + 7` mm (`19.0` mm)
+* lens opening center at `face_z / 2 + 1`, **10.5 mm above
   the printed adapter mounting plane**, calculated from provisional CAD
 
 **Important unqualified mounting orientation:** The actual
 `tof_adjustable` source drills the optical aperture through its upright face
 with `rotate([90,0,0])`: the bore is parallel to the flat base mounting plane
 and points horizontally when that base lies flat. It does **not** become a
-downward cliff sensor merely because the lens center is 11.15 mm above its
-base. All subsequent 11.15/31.15 mm path, 25 degree cone and wheel lead
+downward cliff sensor merely because the lens center is 10.5 mm above its
+base. All subsequent 10.5/30.5 mm path, 25 degree cone and wheel lead
 calculations are only conditional geometry for a separately reoriented
 sensor with measured lens height, downward optical axis, chassis mount and
 wheel positions. A real 90 degree reorientation changes the source datum,
-so do not transplant the 11.15 mm offset without measuring the final 3D
+so do not transplant the 10.5 mm offset without measuring the final 3D
 transform. The preflight now exports explicit `source_flat_base_points_optics_downward:
 false` and `downward_optical_axis_reorientation_physically_verified: false`
 flags. It cannot release motor movement or 40 ranger purchases.
 
-Thus a flush desk mount has only **11.15 mm** nominal vertical optical
+Thus a flush desk mount has only **10.5 mm** nominal vertical optical
 path, **below the production driver minimum 30 mm**. A chassis mounting
-plane 20 mm above the desk produces **31.15 mm** nominal vertical optical
-path, only 1.15 mm beyond the driver validity threshold on paper. It needs real margin and surface testing
+plane 20 mm above the desk produces **30.5 mm** nominal vertical optical
+path, only 0.5 mm beyond the driver validity threshold on paper. It needs real margin and surface testing
 rather than being accepted as universal. Physical mounting height, actual
 lens position, optical direction and the chosen wheel/chassis are still
 unmeasured.
@@ -49,7 +49,7 @@ Execute `python code/scripts/cliff_mount_preflight.py
 
 For an actual measured optical center use `--lens-above-desk-mm VALUE`
 instead of `--mount-above-desk-mm VALUE` (never both). The latter remains
-a provisional CAD datum calculation that adds 11.15 mm; it is not a
+a provisional CAD datum calculation that adds 10.5 mm; it is not a
 direct lens height. The straight-drive report records `lens_height_source`
 to distinguish these modes. The separate 35/45/55 mm GY-530 trial coupons
 specify support rim heights only; measure the installed lens above the
@@ -73,7 +73,7 @@ backward floor echo footprint with unknown tilt azimuth is bounded by
 `rearward echo setback = H * tan(t + b)`.
 The straight-drive and planar screens both use this bound. At zero tilt,
 the footprint diameter is twice the setback; 7.43 mm is the rounded
-radius for a 33.5 mm lens height, not the current 31.15 mm example.
+radius for a 33.5 mm lens height, not the current 30.5 mm example.
 This geometric bound is a conservative **model**, not a guaranteed signal
 response of a mixed/partial field or a measured false-negative probability.
 
@@ -90,17 +90,17 @@ it deliberately assumes the cone could tilt rearward rather than crediting
 a forward tilt.
 
 **Specific prior false positive:** with mount 20 mm above desk and current
-11.15 mm adapter optical center, height is 31.15 mm. ST's 25 degree FoV
-leaves `31.15 * tan(12.5 degrees) = 6.91 mm` of potential rearward floor
+10.5 mm adapter optical center, height is 30.5 mm. ST's 25 degree FoV
+leaves `30.5 * tan(12.5 degrees) = 6.76 mm` of potential rearward floor
 reflection. At speed 100 mm/s, assumed 80 ms sensor latency, 10 mm illustrative worst observed loaded stopping and 10 mm reserve, the required clearance is 28 mm **plus
-6.91 mm**. A 32 mm ahead-of-wheel sensor looks safe under the previous
-point-ray equation, but has just 25.09 mm effective lead and is now
+6.76 mm**. A 32 mm ahead-of-wheel sensor looks safe under the previous
+point-ray equation, but has just 25.24 mm effective lead and is now
 correctly rejected by both the geometry code and committed regressions.
 
 **November 17 fail-closed source corrections:** The planar four-floor-sensor
 swept-contact check now requires the complete nominal FoV floor return path
 to be inside the existing 30..1300 mm firmware range. In particular, a flush
-adapter at only 11.15 mm nominal optical height may have ample geometric wheel lead
+adapter at only 10.5 mm nominal optical height may have ample geometric wheel lead
 while yielding NO acceptable floor data; it must fail both criteria. The
 forward `evaluate()` function no longer lets a p95-only stopping number
 authorize a desk-edge geometry: the separate worst observed loaded stop
@@ -209,9 +209,10 @@ substitute for those observations. Retain physical checkout hold.
 
 ## Exact breakout electronics, no inferred five volt tolerance
 
-The [ElectroPeak SEN-19-006 product page](https://electropeak.com/gy-530-vl53l0x-laser-range-finder)
-states supply 2.8 to 5 V but **does not show its full regulator,
-SDA/SCL voltage translation, or pullup network**.
+The [TENSTAR CJVL53L0XV2 product listing](https://www.aliexpress.com/item/1005008660297436.html)
+and [CJVL53L0XV2 reference pinout](https://www.espboards.dev/sensors/vl53l0xv2/)
+describe a 2.6 to 5.5 V supply via an onboard 2.8 V LDO regulator and
+level-shifted SDA/SCL with 10 kOhm pull-ups, while individual third-party batches still require bench verification of the actual regulator, pull-up voltage, and I2C rise times.
 A different [ElectroPeak GY-53](https://electropeak.com/gy-53-vl53l0x-laser-ranging-sensor-module)
 explicitly documents I2C high = VIN. Do **not** assume these two modules
 have the same PCB or safe input voltage; nor assume all generic GY-530
@@ -221,7 +222,7 @@ sensor carrier and 3.3 V compatible WROOM and mux signals. Never wire a
 
 ## One prototype acceptance, before multiplying to 40 units
 
-1. Identify the actual SEN-19-006 PCB revision and measure powered VIN,
+1. Identify the actual CJVL53L0XV2 PCB revision and measure powered VIN,
    sensor VDD, both levels on SDA/SCL and logic rise times on each TCA lane.
 2. Print the sensor mount and measure the optical center above a real desk;
    use the same 30 mm validity policy as the production firmware.

@@ -22,7 +22,7 @@ For **evaluation samples only**, print the separate, source-locked pilot workshe
 cd code && python3 scripts/procurement_release.py --format pilot-cart-markdown
 ```
 
-The November 18 pilot recorded thirteen candidate SKUs, seventeen individual sample items and USD 40.41 of historical merchandise quotes, **excluding shipping, tax, previous spending and unknown mandatory hardware**. It is not a safe to buy finished robot, charger or five pet kit. Check seller stock, exact PCB revision and actual delivered totals before any optional sample order. The first **complete** prototype has a USD 300 delivered cap **including previously paid items** (raised from USD 50 on 2026-11-30). An unquoted mandatory part or unknown historical payment means no approved total.
+The current bench pilot preview covers thirteen candidate SKUs, seventeen individual sample items and USD 36.43 of historical merchandise quotes, **excluding shipping, tax, previous spending and unknown mandatory hardware**. It is not a safe to buy finished robot, charger or five pet kit. Check seller stock, exact PCB revision and actual delivered totals before any optional sample order. The first **complete** prototype has a USD 300 delivered cap **including previously paid items** (raised from USD 50 on 2026-11-30). An unquoted mandatory part or unknown historical payment means no approved total.
 
 Do not buy a lithium pack, powered docking contacts, five sets of VL53L0X, or either motor alternative until the specific electrical and physical gates below have receipts. Count owned MG90S, MAX30102, steppers, drivers, XIAO in transit and the Feather by actual revision before declaring a checkout balance.
 

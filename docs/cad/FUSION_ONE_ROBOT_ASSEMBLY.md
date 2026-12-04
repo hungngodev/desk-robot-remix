@@ -139,7 +139,7 @@ the original README files, including noncommercial and share alike restrictions.
    Check the actual tabletop reflection from each bracket position.
    The current `tof_adjustable` mesh is only an optical angle/aperture
    reference. Assumed PCB screw holes were removed because they crossed the
-   lens opening with the 10.5 mm pilot board. Design and verify a separate
+   lens opening with the retired 10.5 mm pilot board, and the switched 25.0 x 12.0 mm CJVL53L0XV2 double-hole candidate still lacks measured mounting-ear pitch relative to the lens center. Design and verify a separate
    real PCB retainer after measuring the purchased carrier; do not treat
    eight imported aperture references as mounted cliff sensors.
    Before screening any motion, use the same builder CLI to record each

@@ -73,7 +73,7 @@ def test_full_fleet_quantities_never_grant_purchase():
     assert (r["fleet_robots"], r["docks"], r["room_stations"]) == (5, 5, 1)
     d = {p["id"]: p for p in r["robots"]}
     assert d["cliff_obstacle"]["fleet_total"] == 40
-    assert d["cliff_obstacle"]["reference_only"]["sku"] == "SEN-19-006"
+    assert d["cliff_obstacle"]["reference_only"]["sku"] == "CJVL53L0XV2"
     assert d["stepper"]["remaining_if_reported_stock_works"] == 5
     assert d["mg90s"]["remaining_if_reported_stock_works"] == 10
     assert not r["order_released"]
@@ -1621,11 +1621,11 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
     rows = {item["id"]: item for item in pilot["roles"]}
     assert len(rows) == 49
     assert pilot["pilot_sample_count"] == 17
-    assert pilot["pilot_historical_quoted_subtotal_usd"] == 40.41
+    assert pilot["pilot_historical_quoted_subtotal_usd"] == 36.43
     assert pilot["historical_first_unit_budget"] == {
         "first_unit_cap_usd": 300.0,
         "reported_prior_spend_usd": 13.67,
-        "historical_combined_before_tax_shipping_usd": 54.08,
+        "historical_combined_before_tax_shipping_usd": 50.10,
         "historical_over_cap_before_tax_shipping_usd": 0.0,
         "current_landed_total_verified": False,
         "historical_over_cap_is_hypothetical": True,
@@ -1636,8 +1636,8 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
     assert not pilot["lithium_charging_or_motor_motion_authorized"]
     assert not pilot["actual_current_landed_cost_verified"]
     assert rows["cliff_obstacle"]["pilot_sample_quantity"] == 1
-    assert rows["cliff_obstacle"]["source_sku"] == "SEN-19-006"
-    assert rows["cliff_obstacle"]["historical_unit_quote_usd"] == 1.44
+    assert rows["cliff_obstacle"]["source_sku"] == "CJVL53L0XV2"
+    assert rows["cliff_obstacle"]["historical_unit_quote_usd"] == 1.50
     assert rows["speaker"]["source_sku"] == "CS20-02P110-04-1X"
     # A bare TSAL6200 LED is not a safe functional dock emitter channel.
     ir = rows["dock_ir_emitter_channels"]
@@ -1657,8 +1657,8 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
     assert rows["ads1115"]["historical_unit_quote_usd"] == 1.50
     assert rows["mcp23017"]["source_sku"] == "COM-05-093"
     assert rows["amp"]["pilot_sample_quantity"] == 1
-    assert rows["amp"]["source_sku"] == "DFR0954"
-    assert rows["amp"]["historical_unit_quote_usd"] == 4.90
+    assert rows["amp"]["source_sku"] == "MAX98357A-BGA"
+    assert rows["amp"]["historical_unit_quote_usd"] == 0.86
     assert rows["bumper"]["pilot_sample_quantity"] == 2
     assert rows["bumper"]["source_sku"] == "D2F-01L3"
     assert rows["bumper"]["historical_unit_quote_usd"] == 2.48
@@ -1694,9 +1694,9 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
         assert (f"| {rows[ident]['name']} | 0 | 0 | "
                 "OPTIONAL_NOT_SELECTED_DO_NOT_BUY | "
                 "Deferred optional station role; no purchase required |") in text
-    assert "SEN-19-006" in text
-    assert "40.41" in text
-    assert "13.67" in text and "54.08" in text and "0.00" in text
+    assert "CJVL53L0XV2" in text
+    assert "36.43" in text
+    assert "13.67" in text and "50.10" in text and "0.00" in text
     assert "NOT a current landed quote or purchase approval" in text
     assert "not a physically qualified robot" in text
 
@@ -1767,8 +1767,8 @@ def test_pilot_supplier_rows_never_mutate_canonical_fleet_source_references():
     # the canonical fleet report. Pin the reviewed reference identities.
     assert mod.SOURCE_REFERENCES == {
         "cliff_obstacle": (
-            "ElectroPeak", "SEN-19-006",
-            "https://electropeak.com/gy-530-vl53l0x-laser-range-finder",
+            "TENSTAR ROBOT", "CJVL53L0XV2",
+            "https://www.aliexpress.com/item/1005008660297436.html",
         ),
         "i2c_mux": ("Generic", "TCA9548A", "https://www.ti.com/product/TCA9548A"),
         "mcp23017": (
@@ -1870,7 +1870,7 @@ def test_known_supplier_conflicts_are_quote_only_in_both_pilot_views():
     cart = mod.pilot_supplier_cart(report)
     assert cart["exact_sku_count"] == 13
     assert cart["component_quantity"] == 17
-    assert cart["historical_priced_partial_subtotal_usd"] == 40.41
+    assert cart["historical_priced_partial_subtotal_usd"] == 36.43
     assert sorted(cart["supplier_quote_hold_skus"]) == ["BOB-13282", "COM-05-067"]
     by_sku = {item["sku"]: item for item in cart["items"]}
     assert all(not item["purchase_actionable_from_pilot_listing"]
@@ -1878,7 +1878,7 @@ def test_known_supplier_conflicts_are_quote_only_in_both_pilot_views():
     assert "PCA9548A/PD548A" in by_sku["COM-05-067"]["supplier_quote_only_reason"]
     assert "product-page status is not a verified checkout" in by_sku["BOB-13282"]["supplier_quote_only_reason"]
     assert "missing headers" in by_sku["BOB-13282"]["supplier_quote_only_reason"]
-    assert by_sku["SEN-19-006"]["supplier_quote_only_reason"] is None
+    assert by_sku["CJVL53L0XV2"]["supplier_quote_only_reason"] is None
     for view in (mod.render_first_robot_pilot_samples(report),
                  mod.render_pilot_supplier_cart(report)):
         assert "COM-05-067" in view and "PCA9548A/PD548A" in view
@@ -1897,19 +1897,19 @@ def test_pilot_cart_keeps_unverified_manufacturers_distinct_from_stores():
     # Supplier-only listings cannot become maker-verified identities.
     assert by_sku["D2F-01L3"]["checkout_seller_candidate"] == "Newark"
     assert by_sku["D2F-01L3"]["manufacturer_or_brand"] is None
-    assert by_sku["SEN-19-006"]["checkout_seller_candidate"] == "ElectroPeak"
-    assert by_sku["SEN-19-006"]["manufacturer_or_brand"] is None
+    assert by_sku["CJVL53L0XV2"]["checkout_seller_candidate"] == "AliExpress"
+    assert by_sku["CJVL53L0XV2"]["manufacturer_or_brand"] == "TENSTAR ROBOT"
     assert by_sku["COM-05-067"]["manufacturer_or_brand"] is None
     # An explicit exact brand remains independent of the checkout storefront.
     assert by_sku["CS20-02P110-04-1X"]["manufacturer_or_brand"] == "Challenge Electronics"
     assert by_sku["CS20-02P110-04-1X"]["checkout_seller_candidate"] == "DigiKey"
     assert by_sku["TSOP38438"]["manufacturer_or_brand"] == "Vishay"
-    assert by_sku["DFR0954"]["manufacturer_or_brand"] == "DFRobot"
+    assert by_sku["MAX98357A-BGA"]["manufacturer_or_brand"] == "TENSTAR ROBOT"
     rendered = mod.render_pilot_supplier_cart(
         mod.generate(json.loads(mod.PLAN.read_text(encoding="utf-8")))
     )
     assert "| Newark | unverified | D2F-01L3 |" in rendered
-    assert "| ElectroPeak | unverified | SEN-19-006 |" in rendered
+    assert "| AliExpress | TENSTAR ROBOT | CJVL53L0XV2 |" in rendered
     assert "| DigiKey | Challenge Electronics | CS20-02P110-04-1X |" in rendered
 
 
@@ -1921,9 +1921,9 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     cart = mod.pilot_supplier_cart(mod.generate(plan))
     assert cart["exact_sku_count"] == 13
     assert cart["component_quantity"] == 17
-    assert cart["historical_priced_partial_subtotal_usd"] == 40.41
+    assert cart["historical_priced_partial_subtotal_usd"] == 36.43
     assert cart["historical_first_unit_budget"]["reported_prior_spend_usd"] == 13.67
-    assert cart["historical_first_unit_budget"]["historical_combined_before_tax_shipping_usd"] == 54.08
+    assert cart["historical_first_unit_budget"]["historical_combined_before_tax_shipping_usd"] == 50.10
     assert cart["historical_first_unit_budget"]["historical_over_cap_before_tax_shipping_usd"] == 0.0
     assert cart["historical_first_unit_budget"]["historical_over_cap_is_hypothetical"]
     assert not cart["historical_first_unit_budget"]["all_previous_project_spend_reconciled"]
@@ -1936,11 +1936,13 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert "COM-05-067" not in cart["unpriced_skus"]
     assert "COM-05-045" not in cart["unpriced_skus"]
     assert len(set((x["vendor"], x["sku"]) for x in cart["items"])) == 13
-    assert Counter(x["vendor"] for x in cart["items"])["ElectroPeak"] == 6
+    assert Counter(x["vendor"] for x in cart["items"])["ElectroPeak"] == 5
+    assert Counter(x["vendor"] for x in cart["items"])["TENSTAR ROBOT"] == 2
     assert Counter(x["checkout_seller_candidate"] for x in cart["items"])["DigiKey"] == 3
     groups = {g["checkout_seller_candidate"]: g
               for g in cart["checkout_storefront_groups"]}
     assert len(groups) == 6
+    assert groups["AliExpress"]["skus"] == ["CJVL53L0XV2", "MAX98357A-BGA"]
     assert groups["DigiKey"]["skus"] == [
         "CS20-02P110-04-1X", "TSAL6200", "TSOP38438",
     ]
@@ -1974,7 +1976,7 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert "| DigiKey | Challenge Electronics | CS20-02P110-04-1X |" in rendered
     assert "| DigiKey | Vishay | TSOP38438 |" in rendered
     assert "shared DigiKey listings do NOT verify a single shipment" in rendered
-    assert "13.67" in rendered and "54.08" in rendered and "0.00" in rendered
+    assert "13.67" in rendered and "50.10" in rendered and "0.00" in rendered
     assert "hypothetical excess for this incomplete sample selection" in rendered
     assert "NOT PURCHASED sample merchandise" in rendered
     assert "amount already above cap" not in rendered
@@ -2362,7 +2364,7 @@ def test_first_unit_builder_list_keeps_role_note_and_explicit_unverified_source_
     shown = mod.render_first_robot_markdown(report)
     assert "| Role note or selection gap |" in shown
     assert r"Confirm actual 3.3V PCB \| pullup revision" in shown
-    assert "UNVERIFIED reference only: ElectroPeak SEN-19-006;" in shown
+    assert "UNVERIFIED reference only: TENSTAR ROBOT CJVL53L0XV2;" in shown
     assert "UNRESOLVED: exact seller SKU or owned revision not reviewed" in shown
     assert "UNQUOTED: actual delivered seller total unknown" in shown
     assert projection["purchase_approved"] is False

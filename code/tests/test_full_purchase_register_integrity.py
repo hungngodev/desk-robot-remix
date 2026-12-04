@@ -307,7 +307,7 @@ def test_source_ownership_has_exact_unique_roles_and_in_tree_paths():
 
 _EXPECTED_PILOT_ROWS = {
     "cliff_obstacle": (
-        "SEN-19-006", 1, "https://electropeak.com/gy-530-vl53l0x-laser-range-finder",
+        "CJVL53L0XV2", 1, "https://www.aliexpress.com/item/1005008660297436.html",
     ),
     "i2c_mux": (
         "COM-05-067", 2,
@@ -325,7 +325,7 @@ _EXPECTED_PILOT_ROWS = {
         "COM-05-093", 1,
         "https://electropeak.com/mcp23017-e-ss-16-channel-i-o-expansion-module-i2c-interface",
     ),
-    "amp": ("DFR0954", 1, "https://www.dfrobot.com/product-2614.html"),
+    "amp": ("MAX98357A-BGA", 1, "https://www.aliexpress.com/item/1005008660121858.html"),
     "bumper": (
         "D2F-01L3", 2,
         "https://www.newark.com/aratas/d2f-01l3/microswitch-d2f-01l3/dp/45Y5018",
@@ -441,7 +441,7 @@ def test_first_unit_shopping_scopes_and_pilot_source_links():
         _assert_pilot_cart_markdown(
             markdown.replace(mux_row, "| " + " | ".join(bad_url) + " |", 1), expected_by_sku,
         )
-    amp_row = next(line for line in lines if "| DFR0954 |" in line)
+    amp_row = next(line for line in lines if "| MAX98357A-BGA |" in line)
     with pytest.raises(AssertionError):
         _assert_pilot_cart_markdown(
             markdown.replace(amp_row, amp_row + "\n" + amp_row, 1), expected_by_sku,

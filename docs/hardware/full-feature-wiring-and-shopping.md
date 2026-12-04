@@ -42,12 +42,11 @@ references in `procurement_release.py` are not equivalent to exact qualified
 carrier SKUs or delivered checkout receipts.
 
 For example, the selected range sample candidate
-[ElectroPeak SEN-19-006](https://electropeak.com/gy-530-vl53l0x-laser-range-finder)
-is advertised as 2.8–5 V supply, 30 mA maximum and 30 mm–2 m range;
-the seller's [reference pinout](https://electropeak.com/learn/interfacing-gy-530-vl53l0x-laser-distance-module-with-arduino/)
-labels VCC, GND, SDA and SCL. The product also describes shutdown and
-interrupt signals; do not infer the delivered header order or pull-up voltage
-from that reference drawing. The selected WROOM bus is 3.3 V logic and remains
+[TENSTAR CJVL53L0XV2](https://www.aliexpress.com/item/1005008660297436.html)
+is advertised as a 2.6–5.5 V supply module (2.8 V LDO, 30 mm–2 m range);
+the [CJVL53L0XV2 pinout guide](https://www.espboards.dev/sensors/vl53l0xv2/)
+labels VCC, GND, SCL, SDA, GPIO1 and XSHUT in a 24.6 × 12.0 mm double-hole outline. Do not infer the delivered header order or pull-up voltage
+from reference drawings alone. The selected WROOM bus is 3.3 V logic and remains
 unpowered until the actual carrier's VIN, regulator, pull-ups and GPIO levels
 are checked. One bench sample is not authorization for the remaining seven
 per robot. Likewise, the

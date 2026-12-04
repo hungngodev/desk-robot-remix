@@ -5,8 +5,10 @@ and TENSTAR VL53L0X CJVL53L0XV2 was historical, not the current purchase list.
 
 **Current selection:** follow [full-feature-plan.json](full-feature-plan.json).
 The selected inexpensive range chip is VL53L0X. The exact pilot source candidate
-is ElectroPeak GY-530 SEN-19-006 (nominal 10.5 by 13.3 mm PCB), not an approved
-installed carrier. Buy or borrow **one** sample for stationary qualification;
+is TENSTAR ROBOT CJVL53L0XV2 double-hole purple GY-530 (nominal 24.6 by 12.0 mm PCB,
+modeled in CAD with a 25.0 by 12.0 mm envelope), not an approved
+installed carrier (superseding the earlier compact ElectroPeak SEN-19-006
+10.5 by 13.3 mm candidate). Obtain one **2-piece sample pack** for stationary qualification;
 seven additional first-robot modules and the fleet order remain on HOLD.
 The selected handling IMU is MPU6050 / GY-521; retain the reported BerryIMU
 only as a spare, not a second installed IMU or a reason to alter the chassis.
@@ -33,8 +35,8 @@ reference, [Pololu's carrier comparison](https://www.pololu.com/category/306/car
 lists single-unit USD prices (accessed 2026-11-24): L0X $19.95, L1X $22.95,
 L4CD $13.95, and 6180X $19.95. These are premium carrier reference prices, not
 the selected generic boards, delivered prices, stock or purchase approval. They
-do not establish that L0X is cheaper on every carrier. The generic ElectroPeak
-SEN-19-006 candidate and its historical quote are maintained only in the
+do not establish that L0X is cheaper on every carrier. The generic TENSTAR
+CJVL53L0XV2 candidate and its historical quote are maintained only in the
 [procurement generator](../../code/scripts/procurement_release.py) and generated
 [shopping checklist](complete-shopping-checklist.md); verify current checkout,
 shipping, tax, board variant and actual suitability before release.

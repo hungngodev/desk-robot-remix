@@ -64,7 +64,7 @@ def test_pilot_catalog_brand_mutation_is_held(monkeypatch, field):
     assert row["source_url"] is None
 
 NAMES = {
-    "cliff_obstacle": "VL53L0X GY-530 small carrier candidate ElectroPeak SEN-19-006",
+    "cliff_obstacle": "VL53L0X GY-530 double-hole carrier candidate TENSTAR CJVL53L0XV2",
     "imu": "MPU6050 GY521 compatible six axis breakout",
     "wroom": "ESP32 WROOM32 development board",
     "xiao_sense": "XIAO ESP32S3 Sense camera + microphone",
@@ -92,6 +92,7 @@ def test_brand_aliases(field, alias):
 @pytest.mark.parametrize(("role", "alias"), [
     ("cliff_obstacle", "VL53-L4CD"), ("cliff_obstacle", "TCRT_5000"),
     ("cliff_obstacle", "VL6180X"), ("cliff_obstacle", "SEN-19-018"),
+    ("cliff_obstacle", "SEN-19-006"),
     ("cliff_obstacle", "VL53%4c4CD"), ("imu", "Berry IMU"),
     ("wroom", "ESP32-C3"), ("wroom", "C3 Super Mini"),
     ("xiao_sense", "ESP32 C3"), ("xiao_sense", "ＥＳＰ３２Ｃ３"),
@@ -119,6 +120,7 @@ def test_nonidentity_text_and_owned_stock():
     ("VL53-L4CD", "HOLD_CHANGED_PART_IDENTITY"),
     ("TCRT_5000", "HOLD_CHANGED_PART_IDENTITY"),
     ("SEN-19-018", "HOLD_CHANGED_PART_IDENTITY"),
+    ("SEN-19-006", "HOLD_CHANGED_PART_IDENTITY"),
 ])
 def test_pilot_catalog_alias_mutation_is_held(monkeypatch, field, alias, action):
     role = "cliff_obstacle"

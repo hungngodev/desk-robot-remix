@@ -12,11 +12,11 @@ ROOT = Path(__file__).resolve().parents[2]
 def _validate_gy530_identity(plan: dict, bom: dict) -> None:
     selected = next(part for part in plan["parts"] if part["id"] == "cliff_obstacle")
     assert "VL53L0X" in selected["name"] and "GY-530" in selected["name"]
-    assert "SEN-19-006" in selected["name"]
+    assert "CJVL53L0XV2" in selected["name"]
     assert not any(chip in selected["name"].upper() for chip in ("VL53L4CD", "TCRT5000"))
     rows = [
         item for item in bom["items"]
-        if item.get("candidate_seller_sku") == "SEN-19-006"
+        if item.get("candidate_seller_sku") == "CJVL53L0XV2"
         or "VL53L" in item["item"]
         or "GY-530" in item["item"]
         or "TCRT5000" in item["item"].upper()
@@ -36,13 +36,13 @@ def _validate_gy530_identity(plan: dict, bom: dict) -> None:
     for row in rows:
         assert "VL53L0X GY-530" in row["item"]
         assert not any(chip in row["item"].upper() for chip in ("VL53L4CD", "TCRT5000"))
-        assert row["candidate_seller_sku"] == "SEN-19-006"
+        assert row["candidate_seller_sku"] == "CJVL53L0XV2"
         assert row["url"] == (
-            "https://electropeak.com/gy-530-vl53l0x-laser-range-finder"
+            "https://www.aliexpress.com/item/1005008660297436.html"
         )
         assert row["unit_usd"] is None
         assert row["price_status"] == "sample_quote_only"
-        assert row["reference_unit_usd"] == 1.44
+        assert row["reference_unit_usd"] == 1.50
         assert "SEN-19-018" in row["fit"]
     alt = bom["unselected_gy530_carrier_reference"]
     assert alt["seller_sku"] == "SEN-19-018"
@@ -73,7 +73,7 @@ def test_gy530_identity_rejects_vl53l4cd_label_and_swapped_role_counts():
     contradictory = json.loads(json.dumps(bom))
     down_row = next(
         item for item in contradictory["items"]
-        if item.get("candidate_seller_sku") == "SEN-19-006" and "downward" in item["item"]
+        if item.get("candidate_seller_sku") == "CJVL53L0XV2" and "downward" in item["item"]
     )
     down_row["item"] = down_row["item"].replace("VL53L0X GY-530", "VL53L4CD")
     with pytest.raises(AssertionError):
@@ -81,7 +81,7 @@ def test_gy530_identity_rejects_vl53l4cd_label_and_swapped_role_counts():
 
     swapped = json.loads(json.dumps(bom))
     for item in swapped["items"]:
-        if item.get("candidate_seller_sku") == "SEN-19-006":
+        if item.get("candidate_seller_sku") == "CJVL53L0XV2":
             if "downward" in item["item"]:
                 item["quantity"] = 1
             elif "forward" in item["item"]:
@@ -96,10 +96,11 @@ RANGE_POSITIONS = (
 )
 SOURCE_MARKERS = {
     "docs/cad/remixes/one_robot_adapter_kit.scad": (
-        "Selected pilot GY-530 (ElectroPeak SEN-19-006)", "tof_pcb_w=10.5;", "tof_pcb_h=13.3;",
+        "Selected pilot GY-530 (TENSTAR CJVL53L0XV2 double-hole)",
+        "tof_pcb_w=25.0;", "tof_pcb_h=12.0;",
     ),
     "docs/cad/FUSION_MEASUREMENT_SHEET.md": (
-        "GY-530 VL53L0X carrier SEN-19-006", "10.5 by 13.3 mm",
+        "GY-530 VL53L0X carrier CJVL53L0XV2", "24.6 by 12.0 mm",
     ),
     "code/firmware/body/lib/TofBus/TofBus.h": (
         "#include <VL53L0X.h>", "VL53L0X devices_[kRangeCount]{};",

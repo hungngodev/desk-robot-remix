@@ -165,32 +165,33 @@
     },
     {
       "id": "cliff_obstacle",
-      "name": "VL53L0X GY-530 small carrier candidate ElectroPeak SEN-19-006",
+      "name": "VL53L0X GY-530 double-hole carrier candidate TENSTAR CJVL53L0XV2",
       "per_robot": 8,
       "reported_owned_total": 0,
-      "notes": "Four downward cliff sensors, one front and three read-only directions (8 total per robot). One exact low-price SOURCE CANDIDATE: ElectroPeak SEN-19-006 GY-530 VL53L0X, advertised 10.5 x 13.3 mm, 2.8 to 5V carrier power, 30mm to 2m sensing and USD $1.44 listed 2026-11-18 before shipping and tax. This vendor page does not verify physical SDA/SCL 3.3V pullups, cloned IC or motor-loaded 30-80mm optical desk safety. Buy or borrow one sample to qualify, NEVER order all 40 without measurements. Rejected $80 premium VL53L4CD.",
+      "notes": "Four downward cliff sensors, one front and three read-only directions (8 total per robot). One exact low-price double-hole SOURCE CANDIDATE: TENSTAR ROBOT CJVL53L0XV2 purple GY-530 VL53L0X, ~24.6 x 12.0 mm with M3 mounting ears (modeled with 25.0 x 12.0 mm CAD envelope), 2.6 to 5.5V supply via onboard 2.8V LDO, 30mm to 2m sensing, USD $2.99 per 2-piece pack ($1.50/pc) observed 2026-12-04 on AliExpress before shipping and tax. This seller page does not verify delivered SDA/SCL 3.3V pullups, lens center, cloned IC or motor-loaded 30-80mm optical desk safety. Buy a 2-piece sample pack first to qualify, NEVER order 40 without measurements. Replaced earlier compact SEN-19-006 ($1.44) and rejected $80 premium VL53L4CD.",
       "group": "pet",
       "order_review": {
-        "selection_summary": "Eight ElectroPeak SEN-19-006 GY-530 VL53L0X positions. Obtain one sample first and match its PCB revision for the other seven.",
+        "selection_summary": "Eight TENSTAR CJVL53L0XV2 double-hole GY-530 VL53L0X positions. Obtain one 2-piece sample pack first and match its PCB revision for the remaining boards.",
         "disposition": "selected",
-        "vendor": "ElectroPeak",
-        "sku": "SEN-19-006",
-        "product_url": "https://electropeak.com/gy-530-vl53l0x-laser-range-finder",
+        "vendor": "TENSTAR ROBOT",
+        "sku": "CJVL53L0XV2",
+        "product_url": "https://www.aliexpress.com/item/1005008660297436.html",
         "spec_sources": [
-          "https://electropeak.com/gy-530-vl53l0x-laser-range-finder",
+          "https://www.aliexpress.com/item/1005008660297436.html",
+          "https://www.espboards.dev/sensors/vl53l0xv2/",
           "https://www.st.com/resource/datasheet/vl53l0x.pdf"
         ],
-        "published_compatibility": "The seller identifies this exact GY-530 as a 10.5 \u00d7 13.3 mm VL53L0X carrier with 2.8\u20135 V supply. The WROOM uses the ST chip at 0x29 on eight separate 0x70 mux lanes.",
+        "published_compatibility": "The listing and CJVL53L0XV2 pinout guide describe a 24.6 \u00d7 12.0 mm double-hole purple VL53L0X carrier (25.0 \u00d7 12.0 mm CAD envelope) with 2.6\u20135.5 V supply and onboard 2.8 V LDO. The WROOM uses the ST chip at 0x29 on eight separate 0x70 mux lanes.",
         "sourcing_blockers": [
-          "Confirm the supplier can ship the same PCB revision for all eight. The displayed eight-unit price is a cost projection."
+          "Confirm the AliExpress listing ships the exact CJVL53L0XV2 purple double-hole PCB revision for all eight. Minimum pack size is 2 pieces ($2.99, $1.50/pc); the displayed eight-unit price is a cost projection."
         ],
         "post_delivery_checks": [
-          "Verify the sample chip identity, SDA/SCL pull-up voltage, short-range floor readings and loaded desk-edge response before obtaining seven matching boards."
+          "Verify the sample chip identity, SDA/SCL pull-up voltage, short-range floor readings and loaded desk-edge response before obtaining matching boards for the remaining positions."
         ],
         "quote": {
-          "unit_price_usd": "1.44",
-          "observed_on": "2026-11-30",
-          "availability": "Seller page lists in stock without a reserved quantity",
+          "unit_price_usd": "1.50",
+          "observed_on": "2026-12-04",
+          "availability": "Seller page lists 2pcs CJVL53L0X option in stock at $2.99 ($1.50/pc) without a reserved quantity",
           "evidence_kind": "seller_listing"
         }
       }
@@ -235,27 +236,27 @@
       "notes": "Direct Sense audio; do not buy an analog DAC for owned PAM8403",
       "group": "pet",
       "order_review": {
-        "selection_summary": "DFRobot DFR0954 MAX98357A I2S mono amplifier for the Sense head.",
+        "selection_summary": "TENSTAR ROBOT MAX98357A I2S mono amplifier (3-piece BGA/WLP-9 pack, $2.59 = $0.86/pc) for the Sense head.",
         "disposition": "selected",
-        "vendor": "DFRobot",
-        "sku": "DFR0954",
-        "product_url": "https://www.dfrobot.com/product-2614.html",
+        "vendor": "TENSTAR ROBOT",
+        "sku": "MAX98357A-BGA",
+        "product_url": "https://www.aliexpress.com/item/1005008660121858.html",
         "spec_sources": [
-          "https://www.dfrobot.com/product-2614.html",
+          "https://www.aliexpress.com/item/1005008660121858.html",
           "https://www.analog.com/media/en/technical-documentation/data-sheets/MAX98357A-MAX98357B.pdf"
         ],
-        "published_compatibility": "The 18 \u00d7 18 mm module accepts 3.3\u20135 V supply, has a PH2.0 speaker output and defaults to mixed mono. The MAX98357A supports the compiled 32 kHz I2S feed. DFRobot rates 1.8 W into 8 \u03a9 at its stated condition.",
+        "published_compatibility": "The ~19 \u00d7 18 mm purple MAX98357A module accepts 2.5\u20135.5 V supply, defaults to 9 dB gain and (L+R)/2 mono mix, and supports the compiled 32 kHz I2S feed. Direct-solder speaker leads flat to +/\u2212 pads instead of the tall screw terminal for head clearance.",
         "sourcing_blockers": [
-          "Include the mating PH2.0 speaker lead or use the documented speaker output pads in the harness."
+          "Minimum listing pack is 3 pieces ($2.59 total, $0.86/pc on AliExpress); confirm MAX98357A (+AKM BGA/WLP or +AKK QFN) and avoid MAX98357B."
         ],
         "post_delivery_checks": [
-          "Verify SD_MODE and GAIN straps on the received board, cable polarity, cavity fit, load, SPL and thermal/AEC response."
+          "Verify chip mark (+AKM/+AKK), measure SD pull-up resistor ('105' 1 MOhm vs '501' 500 Ohm), floating GAIN (9 dB), 0.1 uF + 10 uF local 5V decoupling, head cavity clearance, load, SPL and thermal/AEC response."
         ],
         "quote": {
-          "unit_price_usd": "4.90",
-          "observed_on": "2026-11-30",
-          "availability": "Manufacturer lists a single-unit purchase price",
-          "evidence_kind": "manufacturer_listing"
+          "unit_price_usd": "0.86",
+          "observed_on": "2026-12-04",
+          "availability": "AliExpress listing shows 3pcs MAX98357 BGA pack at $2.59 ($0.86/pc) in stock without reserved fleet quantity",
+          "evidence_kind": "seller_listing"
         }
       }
     },
