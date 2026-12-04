@@ -814,19 +814,31 @@ async def test_native_claim_speaker_respects_active_bridge_lease(monkeypatch):
     assert await module.claim_speaker(session) is True
 
 
-@pytest.mark.parametrize("prefix", ["yeah", "...", "uh-huh"])
+@pytest.mark.parametrize("prefix", ["yeah", "...", "-", "uh-huh"])
 def test_partial_acknowledgment_can_become_stop(prefix):
     arbiter = OverlapDecisionArbiter()
     key = OverlapKey("connection", "robot-01", 1, 1)
     arbiter.begin_overlap(key, now=10.0)
     arbiter.resolve(key, now=10.05, transcript=prefix)
+    assert arbiter.suppress_unsolicited_p3("robot-01", now=10.08)
     assert arbiter.resolve(key, now=10.1, transcript="actually stop") == ("interrupt", True)
     assert arbiter.resolve(key, now=10.2, transcript="actually stop") == ("interrupt", False)
 
 
-def test_punctuation_does_not_resolve_overlap():
+@pytest.mark.parametrize("token", ["...", "-"])
+def test_punctuation_does_not_resolve_overlap(token):
     arbiter = OverlapDecisionArbiter()
     key = OverlapKey("connection", "robot-01", 1, 1)
     arbiter.begin_overlap(key, now=10.0)
-    assert arbiter.resolve(key, now=10.1, transcript="...") == ("pending_overlap", False)
+    assert arbiter.resolve(key, now=10.1, transcript=token) == ("pending_overlap", False)
     assert arbiter.suppress_unsolicited_p3("robot-01", now=10.2)
+
+
+def test_standalone_backchannel_settles_without_flipping_to_interrupt_on_expiry():
+    arbiter = OverlapDecisionArbiter(max_pending_s=0.45)
+    key = OverlapKey("connection", "robot-01", 1, 1)
+    arbiter.begin_overlap(key, now=10.0)
+    assert arbiter.resolve(key, now=10.05, transcript="yeah") == ("backchannel", False)
+    assert arbiter.suppress_unsolicited_p3("robot-01", now=10.1) is True
+    assert arbiter.resolve(key, now=10.6, transcript="") == ("backchannel", False)
+    assert arbiter.suppress_unsolicited_p3("robot-01", now=10.6) is False

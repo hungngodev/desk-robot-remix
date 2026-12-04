@@ -796,3 +796,47 @@ async def test_cancel_before_tool_start_retires_and_releases_capacity(preempt):
     scheduler.admit(replace(lease, tool_call_id="next-human-request"), work)
     assert await scheduler.await_retired("next-human-request")
     assert scheduler.result("next-human-request") == "current result"
+
+
+@pytest.mark.asyncio
+async def test_expired_before_start_skips_factory_and_p0_revokes_uncancellable_worker():
+    clock = [100.0]
+    scheduler = AsyncToolScheduler(max_per_robot=2, max_fleet=2, clock=lambda: clock[0])
+    called = []
+
+    async def skipped():
+        called.append(True)
+        return "stale"
+
+    expired = AsyncToolLease(
+        "expired-1", "status", "robot-01", "connection", 1, 1, "WHEN_IDLE", 100.0, 100.5,
+    )
+    scheduler.admit(expired, skipped)
+    clock[0] = 101.0
+    assert await scheduler.await_retired("expired-1", timeout=0.2)
+    assert called == []
+    assert scheduler.state("expired-1") == "timed_out"
+
+    shielded_done = asyncio.Event()
+
+    async def shielded():
+        try:
+            await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.02)
+        shielded_done.set()
+        return "zombie"
+
+    resilient = AsyncToolLease(
+        "resilient-1", "status", "robot-01", "connection", 1, 1, "WHEN_IDLE", 101.0, 120.0,
+    )
+    scheduler.admit(resilient, shielded)
+    await asyncio.sleep(0)
+    scheduler.p0_preempt_robot("robot-01")
+    await shielded_done.wait()
+    assert await scheduler.await_retired("resilient-1", timeout=0.5)
+    assert scheduler.result("resilient-1") is None
+    assert not scheduler.can_publish_context(
+        "resilient-1", now=102.0, current_turn_gen=1,
+        current_connection_id="connection", current_consent_epoch=1,
+    )

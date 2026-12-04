@@ -764,45 +764,6 @@ production Runtime callback uses a short event-loop handoff.
 
 ## Complete tool receipt overflow behavior
 
-### Conversation repair verification on December 3, 2026
-
-The overlap classifier keeps short acknowledgments revisable. A partial
-“yeah” followed by “actually stop” commits one interruption, and
-punctuation alone keeps the overlap unresolved. The native adapter retains
-the existing immediate VAD abort behavior while classifier outcomes are
-evaluated. An acknowledgment classification never resumes a flushed audio
-generation.
-
-The async tool scheduler observes task termination through its completion
-callback, including cancellation before the coroutine starts. Started work
-keeps its existing cleanup and capacity ownership until actual exit.
-Proactive speech carries a separate receipt object for each decision and
-checks its permission before recording a completed tool result. A late
-result cannot replace the receipt belonging to a newer speech decision.
-
-English factual phrase checks require current camera-derived evidence for
-first-person sight, compare each numeric distance with its measured value
-after unit conversion, and check every battery clause. A high charge
-percentage alone cannot establish a full-charge state. APDS proximity
-readings provide gesture evidence and cannot establish a ToF distance.
-Completed grasp claims require explicit verified grasp evidence. Ordinary
-social phrases such as “I see what you mean” remain usable.
-
-These phrase checks cover the tested English forms. A current camera event
-supports a model interpretation and does not prove every described object.
-The native factual reply path still uses the existing read-only fact
-projection, model request, consent recheck and shared audio queue. Returned
-model text and audio require fitted-head observation to establish the
-actual spoken words. The A2 audible STOP and echo-only acceptance criteria
-remain in the product definition.
-
-The regression cases are in
-`code/tests/test_sota_duplex_turn_arbiter.py`,
-`code/tests/test_sota_memory_and_async_tools.py` and
-`code/tests/test_conversation_repair_regressions.py`. They cover the actual
-proactive speech entry point, matching visual evidence, contradicted range,
-late tool results, repeated pre-start cancellation and the next human tool.
-
 The shared `desk_robot_voice_intents.pack_grounded_facts` function accepts
 **one through six** distinct completed facts for one speech turn, retaining
 their typed origins and source order within the existing 1800-character
@@ -835,3 +796,26 @@ before JPEG preprocessing as well. Direct visual questions still have a
 separate six-second oldest-selected-frame limit through VLM inference and
 answer admission. None of these bounds measures device exposure age,
 network capture latency or physical audible interruption.
+
+## Conversation repair and evidence scope
+
+- **Overlap classification (`duplex_turn_arbiter.py`):** Short listener
+  acknowledgments stay revisable without dropping unsolicited P3 suppression,
+  and punctuation/hyphen-only chunks stay unresolved. If a listener
+  backchannel expires without correction, the window settles as `backchannel`
+  without committing a turn interrupt; unresolved `pending_overlap`,
+  safety, and classifier failures still fail safe to `interrupt`.
+- **Async tool retirement & revocation (`async_tool_scheduler.py`):** Pre-start
+  cancellation reconciles via the task completion callback, expired leases exit
+  before calling the factory, and `cancel_turn` / `p0_preempt_robot` mark items
+  logically revoked so a cancellation-resistant worker cannot publish results.
+- **Proactive evidence grants (`pet.py`, `brain_arbiter.py`):** Decisions carry
+  a per-turn `ProactiveEvidence` carrier (`500 ms` consumption freshness cap on
+  `fuel_gauge`, `max_observation_age` otherwise), preserve `battery_low`
+  qualification across non-battery receipts, and validate every sight, grasp,
+  battery, and unit-converted distance clause before speech.
+
+Regression coverage lives in `code/tests/test_sota_duplex_turn_arbiter.py`,
+`code/tests/test_sota_memory_and_async_tools.py`, and
+`code/tests/test_conversation_repair_regressions.py`; physical fitted-head
+A2 audio acceptance remains open.

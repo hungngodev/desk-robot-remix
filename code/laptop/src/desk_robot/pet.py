@@ -275,7 +275,7 @@ def _admit_boot_epoch(
 
 
 @dataclass
-class _ProactiveEvidence:
+class ProactiveEvidence:
     receipt: ProactiveToolReceipt | ProactiveContextReceipt | None = None
     received_at: float = -math.inf
     received_continuous_at: float | None = None
@@ -5012,7 +5012,7 @@ class PetController:
         *,
         model_context_permitted: Callable[[], bool],
         query_hint: str = "",
-        evidence: _ProactiveEvidence | None = None,
+        evidence: ProactiveEvidence | None = None,
     ) -> ProactiveToolReceipt | ProactiveContextReceipt | None:
         """Run one bounded read-only tool inspection and append its receipt to history."""
         if not model_context_permitted():
@@ -5170,7 +5170,7 @@ class PetController:
         self, robot_id: str, change: SceneChange, context,
         *, offered_at: float, model_context_permitted: Callable[[], bool],
         offered_continuous_at: float | None = None,
-        evidence: _ProactiveEvidence | None = None,
+        evidence: ProactiveEvidence | None = None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> str | None:
         """Bound the existing local model and optional read-only tool decision."""
@@ -5326,31 +5326,34 @@ class PetController:
         generation: int,
         offered_at: float,
         fresh_receipt: Mapping[str, object] | None,
-        now: float,
         camera_derived: bool = False,
     ) -> EvidenceClaimGrant | None:
         """Construct an evidence-scoped grant from fresh receipts or battery_low triggers."""
         fields: dict[str, object] = {}
+        is_battery_trigger = change.kind == "battery_low"
         kind = change.kind
         acquired_at = offered_at
         if camera_derived and _initiative_evidence(change):
             fields["visual_observation"] = change.description
-        if kind == "battery_low":
+        if is_battery_trigger:
             fields["battery_low"] = True
             fields["charge_state"] = "low"
         if isinstance(fresh_receipt, Mapping):
             data = fresh_receipt.get("data")
             if isinstance(data, Mapping):
-                kind = "aux_status" if "fuel_gauge" in data else "status"
                 battery = data.get("battery")
-                if isinstance(battery, Mapping) and "percent" in battery:
-                    fields["percent"] = battery["percent"]
                 fuel = data.get("fuel_gauge")
                 if isinstance(fuel, Mapping):
+                    if not is_battery_trigger:
+                        kind = "aux_status"
                     for key in ("soc_centi", "cell_mv", "qualified"):
                         if key in fuel:
                             fields[key] = fuel[key]
-        elif kind != "battery_low" and not fields:
+                elif isinstance(battery, Mapping) and not is_battery_trigger:
+                    kind = "status"
+                if isinstance(battery, Mapping) and "percent" in battery:
+                    fields["percent"] = battery["percent"]
+        if not is_battery_trigger and not fields:
             return None
         return EvidenceClaimGrant(
             robot_id=robot_id,
@@ -5362,7 +5365,7 @@ class PetController:
             field_expires_at=offered_at + self.max_observation_age,
             consent_epoch=self.settings.camera_consent_generation,
             logical_turn_id=generation,
-            qualified=kind == "battery_low",
+            qualified=is_battery_trigger,
             measured_fields=fields,
         )
 
@@ -5386,7 +5389,7 @@ class PetController:
         camera_context_generation: int | None,
         non_focus_exempt: bool,
         newer_human_turn: Callable[[], bool],
-        evidence: _ProactiveEvidence | None = None,
+        evidence: ProactiveEvidence | None = None,
     ) -> str | None:
         """Apply final conciseness, dedup, battery-claim, consent, and VAD gates before TTS."""
         if offered_at < state.quiet_changed_at:
@@ -5420,12 +5423,17 @@ class PetController:
             PetController._observation_age_s(snap_at, snap_cont)
             if snap_receipt is not None else None
         )
+        snap_data = snap_receipt.get("data") if isinstance(snap_receipt, Mapping) else None
+        max_receipt_age_s = (
+            0.5 if isinstance(snap_data, Mapping) and "fuel_gauge" in snap_data
+            else self.max_observation_age
+        )
         fresh_receipt = (
             snap_receipt
             if (
                 snap_receipt is not None
                 and snap_age_s is not None
-                and snap_age_s <= self.max_observation_age
+                and snap_age_s <= max_receipt_age_s
             )
             else None
         )
@@ -5435,7 +5443,7 @@ class PetController:
         now = time.monotonic()
         claim_grant = PetController._build_proactive_claim_grant(
             self, robot_id, state, change=change, generation=generation,
-            offered_at=offered_at, fresh_receipt=fresh_receipt, now=now,
+            offered_at=offered_at, fresh_receipt=fresh_receipt,
             camera_derived=camera_derived,
         )
         if (
@@ -5782,7 +5790,7 @@ class PetController:
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
     ) -> None:
         """Generate, validate, speak, and record a single-robot proactive remark."""
-        evidence = _ProactiveEvidence()
+        evidence = ProactiveEvidence()
         text = await self._generate_proactive_line(
             robot_id, change, context, offered_at=offered_at,
             offered_continuous_at=offered_continuous_at, evidence=evidence,

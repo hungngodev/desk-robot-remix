@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from desk_robot.brain_arbiter import EvidenceClaimGrant, qualitative_claim_violates_grant
-from desk_robot.pet import PetController, PetState, _ProactiveEvidence
+from desk_robot.pet import PetController, PetState, ProactiveEvidence
 from desk_robot.vision import SceneChange
 
 
@@ -20,11 +20,18 @@ def grant(kind="aux_status", **fields):
     ("I see a red mug.", None),
     ("I see a red mug right now.", grant("status", percent=44)),
     ("It is 900 mm away.", grant(tof_range_mm=40)),
+    ("It is 1,000 mm away.", grant(tof_range_mm=0)),
+    ("It is 10 cm closer.", grant(tof_range_mm=40)),
     ("It is -40 mm away.", grant(tof_range_mm=40)),
     ("It is 4 cm away and 2 m away.", grant(tof_range_mm=40)),
     ("My battery is low and my charge is full.", grant(percent=10)),
     ("My battery is full.", grant(percent=92)),
+    ("I see why the mug fell.", None),
+    ("I see how close it is.", None),
+    ("I spotted the mug.", None),
+    ("I'm seeing the key.", None),
     ("I picked up the key.", grant("status", percent=44)),
+    ("I've picked up the key.", grant("status", percent=44)),
     ("I lifted the key.", grant("pickup_status", physical_grasp_verified=False)),
 ])
 def test_claim_requires_matching_evidence(text, receipt):
@@ -35,6 +42,7 @@ def test_claim_requires_matching_evidence(text, receipt):
 
 @pytest.mark.parametrize(("text", "receipt"), [
     ("It is 4 cm away.", grant(tof_range_mm=40)),
+    ("It is 1,000 mm away.", grant(tof_range_mm=1000)),
     ("It is .04 m away.", grant(tof_range_mm=40)),
     ("My battery is low.", grant(percent=10)),
     ("My battery is full.", grant(charge_state="full")),
@@ -54,7 +62,7 @@ async def test_late_tool_does_not_replace_current_decision_evidence():
     entered = asyncio.Event()
     release = asyncio.Event()
     current = [True]
-    old_evidence, new_evidence = _ProactiveEvidence(), _ProactiveEvidence()
+    old_evidence, new_evidence = ProactiveEvidence(), ProactiveEvidence()
     state = PetState()
     saved_history = [{"role": "system", "content": "decide"}]
 
@@ -87,7 +95,7 @@ def test_visual_grant_requires_camera_candidate_and_keeps_capture_expiry():
     for camera_derived in (False, True):
         receipt = PetController._build_proactive_claim_grant(
             owner, "robot-01", PetState(), change=change, generation=1,
-            offered_at=9.0, fresh_receipt=None, now=10.0, camera_derived=camera_derived,
+            offered_at=9.0, fresh_receipt=None, camera_derived=camera_derived,
         )
         assert qualitative_claim_violates_grant(
             "I see a key.", receipt, now=10.0, robot_id="robot-01",
@@ -95,6 +103,46 @@ def test_visual_grant_requires_camera_candidate_and_keeps_capture_expiry():
         ) is (not camera_derived)
         if receipt is not None:
             assert receipt.field_expires_at == 24.0
+    low = SceneChange("battery_low", "Battery low", 0.99)
+    non_battery = PetController._build_proactive_claim_grant(
+        owner, "robot-01", PetState(), change=low, generation=2,
+        offered_at=9.0, fresh_receipt={"data": {"memory_recall": {"matched": False}}},
+    )
+    assert non_battery is not None
+    assert non_battery.kind == "battery_low"
+    assert non_battery.qualified is True
+
+
+@pytest.mark.asyncio
+async def test_stale_fuel_gauge_receipt_cannot_justify_proactive_battery_claim(fleet, tmp_path):
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
+
+    speaker = SimulatedSpeaker()
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    pet = PetController(fleet, {}, Conversation(fleet, None, speaker, memory=memory),
+                        memory, SimulatedScene(), max_observation_age=15.0)
+    state = pet.states["robot-01"]
+    now = time.monotonic()
+    evidence = ProactiveEvidence(
+        receipt={"robot_id": "robot-01", "data": {"fuel_gauge": {"soc_centi": 1200}}},
+        received_at=now - 1.0,
+    )
+    try:
+        cleaned = pet._validate_proactive_candidate_before_tts(
+            "robot-01", state, "My battery is low.",
+            change=SceneChange("key", "Key arrived", 0.99), generation=1, offered_at=now,
+            recent_memory=[], grants=pet._capture_proactive_grants(
+                "robot-01", camera_consent_generation=None,
+            ),
+            private_memory_allowed=False, live_context_used=False, room_context_used=False,
+            camera_derived=False, camera_generation=None, camera_context_generation=None,
+            non_focus_exempt=False, newer_human_turn=lambda: False, evidence=evidence,
+        )
+        assert cleaned is None
+    finally:
+        await pet.close()
 
 
 @pytest.mark.asyncio
