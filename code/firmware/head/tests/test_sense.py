@@ -353,7 +353,7 @@ int main() {
         self.assertNotIn('CONFIG_BOARD_TYPE_DESK_ROBOT_MODULAR_S3', cmake)
         self.assertFalse((self.root / overlay.BOARDS['cores3']).exists())
         self.assertFalse((self.root / overlay.BOARDS['modular']).exists())
-        self.assertIn('uart_set_pin(kUart, 2, 1,', (board / 'robot_bridge.cc').read_text())
+        self.assertIn('uart_set_pin(kUart, ROBOT_UART_TX, ROBOT_UART_RX,', (board / 'robot_bridge.cc').read_text())
         self.assertEqual((self.root / 'main/boards/common/esp32_camera.cc').read_text()
                          .count('camera_lock(AccessMutex())'), 6)
 
@@ -727,9 +727,6 @@ int main() {
                     self.assertEqual(files[f"{board_dir}/{name}"],
                                      (HEAD / "overlay" / name).read_bytes())
                 bridge = (HEAD / "overlay/robot_bridge.cc").read_bytes()
-                if board == "waveshare":
-                    bridge = bridge.replace(b"uart_set_pin(kUart, 2, 1,",
-                                            b"uart_set_pin(kUart, 43, 44,")
                 self.assertEqual(files[f"{board_dir}/robot_bridge.cc"], bridge)
 
     def test_decoder_integrity_shared_across_s3_variants(self):

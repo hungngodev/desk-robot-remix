@@ -898,7 +898,7 @@ class OverlayTests(unittest.TestCase):
         self.assertFalse({19, 20, 35, 36, 37, 43, 44, 48} & {int(pin) for pin in pins.values()})
         self.assertEqual((pins["DISPLAY_SDA_PIN"], pins["DISPLAY_SCL_PIN"]), ("38", "39"))
         self.assertEqual((pins["ROBOT_UART_TX"], pins["ROBOT_UART_RX"]), ("2", "1"))
-        self.assertIn("uart_set_pin(kUart, 2, 1,", (board / "robot_bridge.cc").read_text())
+        self.assertIn("uart_set_pin(kUart, ROBOT_UART_TX, ROBOT_UART_RX,", (board / "robot_bridge.cc").read_text())
         self.assertIn('#error "Modular head requires camera SCCB on I2C0', header)
         self.assertIn("#define DISPLAY_I2C_PORT I2C_NUM_1", header)
         self.assertIn("#define CAMERA_SCCB_I2C_PORT I2C_NUM_0", header)

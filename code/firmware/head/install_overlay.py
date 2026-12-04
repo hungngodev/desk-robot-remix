@@ -640,10 +640,6 @@ def _waveshare_files(target: Path) -> dict[str, bytes]:
         "depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ESP32_S3_BOX_3",
         "depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_DESK_ROBOT_WAVESHARE_S3_CAM || BOARD_TYPE_ESP32_S3_BOX_3",
     ).encode()
-    path = f"{BOARDS[board]}/robot_bridge.cc"
-    files[path] = replace_once(
-        files[path].decode(), "uart_set_pin(kUart, 2, 1,", "uart_set_pin(kUart, 43, 44,"
-    ).encode()
     return files
 
 

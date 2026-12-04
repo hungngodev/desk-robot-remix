@@ -19,6 +19,14 @@
 #include "esp_timer.h"
 #include "mcp_server.h"
 #include "sdkconfig.h"
+#if defined(CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3) || \
+    defined(CONFIG_BOARD_TYPE_DESK_ROBOT_MODULAR_S3) || \
+    defined(CONFIG_BOARD_TYPE_DESK_ROBOT_WAVESHARE_S3_CAM)
+#include "config.h"
+#else
+#define ROBOT_UART_TX GPIO_NUM_2
+#define ROBOT_UART_RX GPIO_NUM_1
+#endif
 #if defined(CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3)
 #include "sense_reference_codec.h"
 #endif
@@ -438,7 +446,8 @@ void Bridge::Start() {
     cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
     cfg.source_clk = UART_SCLK_DEFAULT;
     uart_ready_ = uart_param_config(kUart, &cfg) == ESP_OK &&
-        uart_set_pin(kUart, 2, 1, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK &&
+        uart_set_pin(kUart, ROBOT_UART_TX, ROBOT_UART_RX,
+                     UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK &&
         uart_driver_install(kUart, 2048, 0, 0, nullptr, 0) == ESP_OK;
     if (!uart_ready_) ESP_LOGE(kTag, "Body UART initialization failed");
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
