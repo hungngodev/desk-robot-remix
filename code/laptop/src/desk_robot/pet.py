@@ -19,6 +19,7 @@ import sqlite3
 import time
 import uuid
 from collections import deque
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -5287,7 +5288,11 @@ class PetController:
                 state.last_initiative_suppression = "event_expired_during_reasoning"
                 return None
         if not model_context_permitted():
-            state.suppress_initiative("tool_result_superseded")
+            state.suppress_initiative(
+                "tool_result_superseded" if turn_permitted() else "model_context_superseded"
+            )
+            if scheduled_activity:
+                state.last_activity_decision = "defer"
             return None
         if choice["action"] == "speak" and proactive_battery_claim_violates_receipt(
             choice.get("text", ""), inspected_receipt,
@@ -5638,13 +5643,22 @@ class PetController:
         observed_at = time.time()
         cancelled = Event()
 
-        async def permit_on_owner_loop() -> bool:
-            return not cancelled.is_set() and permitted()
-
         def can_commit() -> bool:
             # Policy reads event-loop-owned voice and consent state. Check it
             # there while the SQLite transaction is still uncommitted.
-            check = asyncio.run_coroutine_threadsafe(permit_on_owner_loop(), loop)
+            check: Future[bool] = Future()
+
+            def permit_on_owner_loop() -> None:
+                if check.set_running_or_notify_cancel():
+                    try:
+                        check.set_result(not cancelled.is_set() and permitted())
+                    except BaseException as error:
+                        check.set_exception(error)
+
+            try:
+                loop.call_soon_threadsafe(permit_on_owner_loop)
+            except RuntimeError:
+                return False
             try:
                 return check.result(timeout=1.0)
             except TimeoutError:

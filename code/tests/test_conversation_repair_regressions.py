@@ -1,6 +1,7 @@
 """Regressions for interruption, canceled tools, and grounded speech."""
 
 import asyncio
+import gc
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -20,6 +21,44 @@ def grant(kind="aux_status", **fields):
     return EvidenceClaimGrant(
         "robot-01", "receipt-1", kind, 1, 1, 9.0, 12.0, 1, 1, True, fields,
     )
+
+
+@pytest.mark.asyncio
+async def test_proactive_memory_permission_dispatch_failure_is_closed_and_recoverable(
+    fleet, tmp_path, monkeypatch, recwarn,
+):
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    conversation = Conversation(fleet, SimpleNamespace(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    loop = asyncio.get_running_loop()
+    original_dispatch = loop.call_soon_threadsafe
+    rejected = []
+
+    def reject_permission_dispatch(callback, *args, **kwargs):
+        if (callback.__name__ == "permit_on_owner_loop"
+                or "run_coroutine_threadsafe" in callback.__qualname__):
+            rejected.append(True)
+            raise RuntimeError("Event loop is closed")
+        return original_dispatch(callback, *args, **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(loop, "call_soon_threadsafe", reject_permission_dispatch)
+            await pet._persist_transmitted_proactive_speech(
+                "robot-01", "Retired attempt", time.monotonic(), lambda: True,
+            )
+            await conversation.memory_admission.drain()
+        assert rejected
+        assert memory.count("robot-01") == 0
+        gc.collect()
+        assert not [warning for warning in recwarn if warning.category is RuntimeWarning]
+        await pet._persist_transmitted_proactive_speech(
+            "robot-01", "Current attempt", time.monotonic(), lambda: True,
+        )
+        assert [item.summary for item in memory.recent("robot-01")] == ["Current attempt"]
+    finally:
+        await pet.close()
+        await conversation.memory_admission.drain()
 
 
 @pytest.mark.asyncio
