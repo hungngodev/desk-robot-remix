@@ -626,11 +626,11 @@ def test_default_budget_cli_uses_canonical_first_unit_not_historical_bom():
     assert len(current["first_robot"]["linked_decisions"]) == 14
     assert current["evaluation_cart"]["exact_sku_count"] == 13
     assert current["evaluation_cart"]["component_quantity"] == 17
-    assert current["evaluation_cart"]["historical_priced_partial_subtotal_usd"] == 40.47
+    assert current["evaluation_cart"]["historical_priced_partial_subtotal_usd"] == 36.43
     budget = current["evaluation_cart"]["historical_first_unit_budget"]
     assert budget["first_unit_cap_usd"] == 300
     assert budget["reported_prior_spend_usd"] == 13.67
-    assert budget["historical_combined_before_tax_shipping_usd"] == 54.14
+    assert budget["historical_combined_before_tax_shipping_usd"] == 50.10
     assert budget["historical_over_cap_before_tax_shipping_usd"] == 0
     assert budget["historical_over_cap_is_hypothetical"] is True
     assert "WARNING: hypothetical historical sample selection" not in completed.stderr

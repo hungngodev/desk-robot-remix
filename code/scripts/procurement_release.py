@@ -1405,9 +1405,9 @@ PILOT_SAMPLE_PRODUCTS = {
         1, 4.50),
 
     "amp": (
-        "MAX98357A I2S mono amplifier", "DFRobot", "DFR0954",
-        "https://www.dfrobot.com/product-2614.html",
-        1, 4.90),  # Manufacturer USD quote checked 2026-11-18; bench sample only.
+        "MAX98357A I2S mono amplifier", "TENSTAR ROBOT", "MAX98357A-BGA",
+        "https://www.aliexpress.com/item/1005008660121858.html",
+        1, 0.86),  # $2.59 / 3pcs ($0.86/pc) observed 2026-12-04; verify SD/GAIN & decoupling.
     "bumper": (
         "Normally closed micro bumper switch",
         "Newark", "D2F-01L3",
@@ -1447,7 +1447,7 @@ PILOT_SAMPLE_PRODUCTS = {
 # manufacturer here; leave that fact unknown until a board/package is verified.
 PILOT_IDENTIFIED_BRANDS = {
     "cliff_obstacle": "TENSTAR ROBOT",
-    "amp": "DFRobot",
+    "amp": "TENSTAR ROBOT",
     "speaker": "Challenge Electronics",
     "sensor_3v3": "Pololu",
     "rgb": "SparkFun",

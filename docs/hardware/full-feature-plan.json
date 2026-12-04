@@ -236,27 +236,27 @@
       "notes": "Direct Sense audio; do not buy an analog DAC for owned PAM8403",
       "group": "pet",
       "order_review": {
-        "selection_summary": "DFRobot DFR0954 MAX98357A I2S mono amplifier for the Sense head.",
+        "selection_summary": "TENSTAR ROBOT MAX98357A I2S mono amplifier (3-piece BGA/WLP-9 pack, $2.59 = $0.86/pc) for the Sense head.",
         "disposition": "selected",
-        "vendor": "DFRobot",
-        "sku": "DFR0954",
-        "product_url": "https://www.dfrobot.com/product-2614.html",
+        "vendor": "TENSTAR ROBOT",
+        "sku": "MAX98357A-BGA",
+        "product_url": "https://www.aliexpress.com/item/1005008660121858.html",
         "spec_sources": [
-          "https://www.dfrobot.com/product-2614.html",
+          "https://www.aliexpress.com/item/1005008660121858.html",
           "https://www.analog.com/media/en/technical-documentation/data-sheets/MAX98357A-MAX98357B.pdf"
         ],
-        "published_compatibility": "The 18 \u00d7 18 mm module accepts 3.3\u20135 V supply, has a PH2.0 speaker output and defaults to mixed mono. The MAX98357A supports the compiled 32 kHz I2S feed. DFRobot rates 1.8 W into 8 \u03a9 at its stated condition.",
+        "published_compatibility": "The ~19 \u00d7 18 mm purple MAX98357A module accepts 2.5\u20135.5 V supply, defaults to 9 dB gain and (L+R)/2 mono mix, and supports the compiled 32 kHz I2S feed. Direct-solder speaker leads flat to +/\u2212 pads instead of the tall screw terminal for head clearance.",
         "sourcing_blockers": [
-          "Include the mating PH2.0 speaker lead or use the documented speaker output pads in the harness."
+          "Minimum listing pack is 3 pieces ($2.59 total, $0.86/pc on AliExpress); confirm MAX98357A (+AKM BGA/WLP or +AKK QFN) and avoid MAX98357B."
         ],
         "post_delivery_checks": [
-          "Verify SD_MODE and GAIN straps on the received board, cable polarity, cavity fit, load, SPL and thermal/AEC response."
+          "Verify chip mark (+AKM/+AKK), measure SD pull-up resistor ('105' 1 MOhm vs '501' 500 Ohm), floating GAIN (9 dB), 0.1 uF + 10 uF local 5V decoupling, head cavity clearance, load, SPL and thermal/AEC response."
         ],
         "quote": {
-          "unit_price_usd": "4.90",
-          "observed_on": "2026-11-30",
-          "availability": "Manufacturer lists a single-unit purchase price",
-          "evidence_kind": "manufacturer_listing"
+          "unit_price_usd": "0.86",
+          "observed_on": "2026-12-04",
+          "availability": "AliExpress listing shows 3pcs MAX98357 BGA pack at $2.59 ($0.86/pc) in stock without reserved fleet quantity",
+          "evidence_kind": "seller_listing"
         }
       }
     },

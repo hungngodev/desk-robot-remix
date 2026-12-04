@@ -489,7 +489,7 @@ def test_modular_priority_table_is_concise_and_single_table():
     assert text.count("| Priority / Module |") == 1
     assert "full-feature-plan.json" in text
     assert "first-robot-order-review.md" in text
-    for token in ("$300.00", "$226.69", "$13.67", "HOLD"):
+    for token in ("$300.00", "$222.65", "$13.67", "HOLD"):
         assert token in text
 
     no_code = re.sub(r"`[^`\n]+`", "", text)
@@ -501,19 +501,19 @@ def test_modular_priority_table_matches_canonical_skus_and_totals():
     text = GUIDE_2.read_text(encoding="utf-8")
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     order_review = ORDER_REVIEW.read_text(encoding="utf-8")
-    assert "$226.69" in order_review and "$300.00" in order_review
+    assert "$222.65" in order_review and "$300.00" in order_review
 
     for sku in sorted(_priced_skus(plan)):
         assert sku in text, f"missing priced SKU {sku}"
 
-    # Verify all row prices in column 7 sum to $226.69 without buying new Adafruit parts.
+    # Verify all row prices in column 7 sum to $222.65 without buying new Adafruit parts.
     total = Decimal("0.00")
     for line in text.splitlines():
         if not line.startswith("|") or line.startswith(("| Priority / Module |", "| :---")):
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if cells[0] == "**Total**":
-            assert "$226.69" in cells[6]
+            assert "$222.65" in cells[6]
             continue
         assert "adafruit.com" not in line.lower()
         if "adafruit" in line.lower():
@@ -521,4 +521,4 @@ def test_modular_priority_table_matches_canonical_skus_and_totals():
         match = re.search(r"\$([0-9]+\.[0-9]{2})", cells[6])
         if match:
             total += Decimal(match.group(1))
-    assert total == Decimal("226.69")
+    assert total == Decimal("222.65")
