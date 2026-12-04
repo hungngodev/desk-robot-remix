@@ -340,6 +340,10 @@ def status(device: str) -> dict:
                 "audio_video_latency_physically_measured": False,
                 "native_tool_calls_supported": False,
                 "live_transcript_context_enabled": False,
+                "tool_audio_playback_acknowledged": False,
+                "tool_results_ingested_by_native_duplex_kv": False,
+                "native_voice_identity_qualified": False,
+                "per_pet_voice_selector_wired": False,
                 "stop_traces_recorded": (
                     _stop_latency_recorder.total_recorded
                     if _stop_latency_recorder is not None else 0
