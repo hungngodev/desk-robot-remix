@@ -803,10 +803,15 @@ network capture latency or physical audible interruption.
   acknowledgments stay revisable without dropping unsolicited P3 suppression,
   and punctuation/hyphen-only chunks stay unresolved. If a listener
   backchannel expires without correction, the window settles as `backchannel`
-  without committing a turn interrupt; unresolved `pending_overlap`,
+  without committing a turn interrupt. A later transcript for that same current
+  candidate can still correct it; expiry only releases P3 suppression.
+  Unresolved `pending_overlap`,
   safety, and classifier failures still fail safe to `interrupt`.
 - **Async tool retirement & revocation (`async_tool_scheduler.py`):** Pre-start
-  cancellation reconciles via the task completion callback, expired leases exit
+  cancellation reconciles via the task completion callback and synchronously
+  before capacity/deduplication checks. Each task receives at most one scheduler
+  cancellation, so repeated preemption cannot interrupt its awaited cleanup.
+  Expired leases exit
   before calling the factory, and `cancel_turn` / `p0_preempt_robot` mark items
   logically revoked so a cancellation-resistant worker cannot publish results.
 - **Proactive evidence grants (`pet.py`, `brain_arbiter.py`):** Decisions carry
@@ -817,5 +822,8 @@ network capture latency or physical audible interruption.
 
 Regression coverage lives in `code/tests/test_sota_duplex_turn_arbiter.py`,
 `code/tests/test_sota_memory_and_async_tools.py`, and
-`code/tests/test_conversation_repair_regressions.py`; physical fitted-head
+`code/tests/test_conversation_repair_regressions.py`. The native microphone/ASR
+path in `code/tests/test_native_omni_xiaozhi.py` also verifies late and duplicate
+final transcripts, stale turns, and isolation of other robots/coordinator work.
+Immediate VAD preemption remains independent of overlap classification; physical fitted-head
 A2 audio acceptance remains open.

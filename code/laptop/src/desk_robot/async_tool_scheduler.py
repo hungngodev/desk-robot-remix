@@ -126,6 +126,7 @@ class _TrackedToolWork:
     result: object = None
     error: str | None = None
     revoked: bool = False
+    cancellation_requested: bool = False
     exited: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -148,6 +149,27 @@ class AsyncToolScheduler:
         self._clock = clock
         self._items: dict[str, _TrackedToolWork] = {}
         self._order: deque[str] = deque()
+
+    @staticmethod
+    def _reconcile_terminal(item: _TrackedToolWork) -> None:
+        task = item.task
+        if task is None or not task.done():
+            return
+        if task.cancelled():
+            item.state = "cancelled"
+        elif (failure := task.exception()) is not None:
+            item.state = "failed"
+            item.error = type(failure).__name__
+        item.exited.set()
+
+    @staticmethod
+    def _revoke(item: _TrackedToolWork) -> bool:
+        item.revoked = True
+        if item.task is None or item.task.done() or item.cancellation_requested:
+            return False
+        item.cancellation_requested = True
+        item.task.cancel()
+        return True
 
     def _active_items(self) -> list[_TrackedToolWork]:
         return [
@@ -196,6 +218,7 @@ class AsyncToolScheduler:
         sig = request_signature or lease.tool_call_id
         dedup_key = (lease.robot_id, lease.turn_gen, lease.route, sig)
         for existing_id, existing in self._items.items():
+            self._reconcile_terminal(existing)
             if existing_id == lease.tool_call_id or (
                 existing.state in ("queued", "running")
                 and existing.dedup_key == dedup_key
@@ -243,21 +266,13 @@ class AsyncToolScheduler:
         task = asyncio.create_task(_runner())
         item.task = task
 
-        def retired(done: asyncio.Task[object]) -> None:
-            # A task cancelled before its first step never enters _runner's
-            # finally. Reconcile only once the task has actually terminated.
-            if done.cancelled():
-                item.state = "cancelled"
-            elif (failure := done.exception()) is not None:
-                item.state = "failed"
-                item.error = type(failure).__name__
-            item.exited.set()
-
-        task.add_done_callback(retired)
+        task.add_done_callback(lambda _done: self._reconcile_terminal(item))
         return lease.tool_call_id
 
     def state(self, tool_call_id: str) -> ToolExecutionState | None:
         item = self._items.get(tool_call_id)
+        if item is not None:
+            self._reconcile_terminal(item)
         return item.state if item is not None else None
 
     def result(self, tool_call_id: str) -> object | None:
@@ -281,9 +296,7 @@ class AsyncToolScheduler:
                 and item.lease.turn_gen <= older_than_or_equal_turn
                 and (include_coordinator_jobs or not item.lease.coordinator_owned)
             ):
-                item.revoked = True
-                if item.task is not None and not item.task.done():
-                    item.task.cancel()
+                if self._revoke(item):
                     cancelled.append(tool_id)
         return cancelled
 
@@ -292,9 +305,7 @@ class AsyncToolScheduler:
         cancelled: list[str] = []
         for tool_id, item in self._items.items():
             if item.lease.robot_id == robot_id and not item.lease.coordinator_owned:
-                item.revoked = True
-                if item.task is not None and not item.task.done():
-                    item.task.cancel()
+                if self._revoke(item):
                     cancelled.append(tool_id)
         return cancelled
 
@@ -303,6 +314,7 @@ class AsyncToolScheduler:
         item = self._items.get(tool_call_id)
         if item is None:
             return True
+        self._reconcile_terminal(item)
         if item.exited.is_set():
             return True
         try:

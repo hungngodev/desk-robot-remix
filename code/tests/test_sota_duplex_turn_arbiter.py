@@ -842,3 +842,29 @@ def test_standalone_backchannel_settles_without_flipping_to_interrupt_on_expiry(
     assert arbiter.suppress_unsolicited_p3("robot-01", now=10.1) is True
     assert arbiter.resolve(key, now=10.6, transcript="") == ("backchannel", False)
     assert arbiter.suppress_unsolicited_p3("robot-01", now=10.6) is False
+
+
+@pytest.mark.parametrize("at", [10.45, 10.46, 10.6])
+@pytest.mark.parametrize("settle_first", [False, True])
+def test_current_overlap_accepts_late_correction_after_backchannel(at, settle_first):
+    arbiter = OverlapDecisionArbiter(max_pending_s=0.45)
+    key = OverlapKey("connection", "robot-01", 1, 1)
+    arbiter.begin_overlap(key, now=10.0)
+    assert arbiter.resolve(key, now=10.05, transcript="yeah") == ("backchannel", False)
+    if settle_first:
+        assert arbiter.resolve(key, now=10.45, timed_out=True) == ("backchannel", False)
+    assert arbiter.resolve(key, now=at, transcript="actually wait") == ("interrupt", True)
+    assert arbiter.resolve(key, now=at, transcript="actually wait") == ("interrupt", False)
+    assert not arbiter.suppress_unsolicited_p3("robot-01", now=at)
+
+
+def test_late_final_acknowledgment_and_retired_connection():
+    arbiter = OverlapDecisionArbiter()
+    key = OverlapKey("old-connection", "robot-01", 1, 1)
+    arbiter.begin_overlap(key, now=10.0)
+    assert arbiter.resolve(key, now=10.6, transcript="yeah") == ("backchannel", False)
+    assert not arbiter.suppress_unsolicited_p3("robot-01", now=10.6)
+    assert arbiter.resolve(
+        key, now=10.7, transcript="actually stop", connection_current=False,
+    ) == ("unknown", False)
+    assert arbiter.resolve(key, now=10.8, transcript="actually stop") == ("unknown", False)

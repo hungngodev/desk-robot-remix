@@ -9,6 +9,7 @@ import importlib.util
 import json
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10889,3 +10890,115 @@ async def test_native_omni_sessions_isolate_pets_and_keep_voice_identity_unquali
         module._sessions.pop("mac-02", None)
         fake_bridge.connections.pop("mac-01", None)
         fake_bridge.connections.pop("mac-02", None)
+
+
+@pytest.mark.parametrize("completed_tool", [False, True])
+@pytest.mark.parametrize("stale_final", [False, True])
+async def test_native_late_overlap_correction_fences_previous_tools(
+    native, monkeypatch, completed_tool, stale_final,
+):
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    module, bridge = native
+    conn, sent = connection()
+    conn.client_is_speaking = True
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    clock = [100.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1e9),
+    ))
+    scheduler = AsyncToolScheduler(clock=lambda: clock[0])
+    session._tool_scheduler = scheduler
+    lease = AsyncToolLease(
+        "old", "look", "robot-01", conn.session_id, 0, 0, "WHEN_IDLE", 100.0, 110.0,
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def work():
+        entered.set()
+        await release.wait()
+        return "old tool result"
+
+    scheduler.admit(lease, work)
+    await entered.wait()
+    if completed_tool:
+        release.set()
+        assert await scheduler.await_retired("old")
+        assert scheduler.result("old") == "old tool result"
+    scheduler.admit(replace(lease, tool_call_id="other", robot_id="robot-02"), work)
+    scheduler.admit(replace(lease, tool_call_id="coordinator", coordinator_owned=True), work)
+
+    commit_sent = asyncio.Event()
+
+    async def send(event):
+        if event.get("type") == "input_audio_buffer.commit":
+            commit_sent.set()
+
+    session._send = send
+    mic = asyncio.create_task(session._send_mic())
+    try:
+        session.queue_mic(bytes(640), True)
+        session.queue_mic(bytes(9600), False)
+        await asyncio.wait_for(commit_sent.wait(), timeout=1)
+        async with asyncio.timeout(1):
+            while session._user_was_talking:
+                await asyncio.sleep(0)
+        key = session._active_overlap_key
+        assert key is not None
+        assert session._readonly_turn == 1
+        assert await scheduler.await_retired("old")
+        assert scheduler.result("old") is None
+        assert not scheduler.can_publish_context(
+            "old", now=100.0, current_turn_gen=1,
+            current_connection_id=conn.session_id, current_consent_epoch=0,
+        )
+        assert module._overlap_arbiter.resolve(
+            key, now=100.05, transcript="yeah",
+        ) == ("backchannel", False)
+        assert module._overlap_arbiter.resolve(
+            key, now=100.5, timed_out=True,
+        ) == ("backchannel", False)
+        clock[0] = 100.6
+        if stale_final:
+            session._input_generation += 1
+        events = [
+            {"type": "input_audio_buffer.committed", "item_id": "correction",
+             "event": {"turn_id": 0}},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "correction", "transcript": "actually wait"},
+        ]
+        events.append(events[-1])  # A duplicate final cannot consume the candidate twice.
+
+        class ModelSocket:
+            def __aiter__(self):
+                async def reader():
+                    for event in events:
+                        yield SimpleNamespace(
+                            type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event),
+                        )
+                return reader()
+
+        session._socket = ModelSocket()
+        await session._receive_model()
+        assert session._last_human_transcript == ("" if stale_final else "actually wait")
+        assert module._overlap_arbiter.resolve(key, now=100.7) == (
+            "backchannel" if stale_final else "interrupt", False,
+        )
+        assert session._readonly_turn == 1
+        assert session._readonly_queue.empty()
+        assert session.outgoing.empty() and sent == []
+        release.set()
+        for tool_id in ("other", "coordinator"):
+            assert await scheduler.await_retired(tool_id)
+            assert scheduler.result(tool_id) == "old tool result"
+    finally:
+        release.set()
+        mic.cancel()
+        await asyncio.gather(mic, return_exceptions=True)
+        for tool_id in ("old", "other", "coordinator"):
+            assert await scheduler.await_retired(tool_id)

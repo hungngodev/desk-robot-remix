@@ -116,23 +116,21 @@ class OverlapDecisionArbiter:
             entry.state = "interrupt"
             entry.committed = True
             return "interrupt", True
-        if timed_out or now > entry.deadline_at:
-            entry.committed = True
-            if entry.state == "backchannel":
-                return "backchannel", False
-            entry.state = "interrupt"
-            return "interrupt", True
         cleaned = " ".join((transcript or "").casefold().split())
-        if not cleaned:
+        stripped = re.sub(r"[^\w\s-]", "", cleaned).strip()
+        words = stripped.split()
+        if not words or not any(ch.isalnum() for ch in stripped):
+            if timed_out or now > entry.deadline_at:
+                if entry.state == "backchannel":
+                    return "backchannel", False
+                entry.state = "interrupt"
+                entry.committed = True
+                return "interrupt", True
             return entry.state, False
         if not robot_speaking or _EXPLICIT_STOP_RE.search(cleaned):
             entry.state = "interrupt"
             entry.committed = True
             return "interrupt", True
-        stripped = re.sub(r"[^\w\s-]", "", cleaned).strip()
-        words = stripped.split()
-        if not words or not any(ch.isalnum() for ch in stripped):
-            return entry.state, False
         if len(words) <= 2 and (stripped in _BACKCHANNEL_TOKENS or all(
             w in _BACKCHANNEL_TOKENS for w in words
         )):

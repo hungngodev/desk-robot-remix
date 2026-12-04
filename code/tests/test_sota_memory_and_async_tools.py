@@ -840,3 +840,59 @@ async def test_expired_before_start_skips_factory_and_p0_revokes_uncancellable_w
         "resilient-1", now=102.0, current_turn_gen=1,
         current_connection_id="connection", current_consent_epoch=1,
     )
+
+
+@pytest.mark.asyncio
+async def test_terminal_task_releases_capacity_before_done_callback_runs():
+    scheduler = AsyncToolScheduler(max_per_robot=1, max_fleet=1, clock=lambda: 100.0)
+    lease = AsyncToolLease(
+        "first", "look", "robot-01", "connection", 1, 1, "WHEN_IDLE", 100.0, 110.0,
+    )
+
+    async def work():
+        return "current"
+
+    scheduler.admit(lease, work)
+    scheduler.cancel_turn("robot-01", older_than_or_equal_turn=1)
+    await asyncio.sleep(0)  # Task is terminal; its scheduled done callback has not run.
+    scheduler.admit(replace(lease, tool_call_id="replacement"), work)
+    assert scheduler.state("first") == "cancelled"
+    assert await scheduler.await_retired("replacement")
+    assert scheduler.result("replacement") == "current"
+
+
+@pytest.mark.asyncio
+async def test_repeated_preemption_preserves_awaited_tool_cleanup():
+    scheduler = AsyncToolScheduler(max_per_robot=1, max_fleet=1, clock=lambda: 100.0)
+    lease = AsyncToolLease(
+        "first", "look", "robot-01", "connection", 1, 1, "WHEN_IDLE", 100.0, 110.0,
+    )
+    entered, cleanup_entered = asyncio.Event(), asyncio.Event()
+    release, cleaned = asyncio.Event(), asyncio.Event()
+
+    async def work():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleanup_entered.set()
+            await release.wait()
+            cleaned.set()
+
+    scheduler.admit(lease, work)
+    try:
+        await entered.wait()
+        assert scheduler.cancel_turn("robot-01", older_than_or_equal_turn=1) == ["first"]
+        await cleanup_entered.wait()
+        scheduler.p0_preempt_robot("robot-01")
+        scheduler.cancel_turn("robot-01", older_than_or_equal_turn=1)
+        assert not await scheduler.await_retired("first", timeout=0.02)
+        with pytest.raises(RuntimeError, match="capacity"):
+            scheduler.admit(replace(lease, tool_call_id="too-early"), work)
+    finally:
+        release.set()
+        assert await scheduler.await_retired("first")
+    assert cleaned.is_set()
+    assert scheduler.result("first") is None
+    scheduler.admit(replace(lease, tool_call_id="replacement"), lambda: asyncio.sleep(0))
+    assert await scheduler.await_retired("replacement")
