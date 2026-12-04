@@ -146,6 +146,17 @@ class AsyncToolScheduler:
         self._clock = clock
         self._active: dict[str, _TrackedToolWork] = {}
         self._retired: dict[str, _TrackedToolWork] = {}
+        self._sealed = False
+
+    def seal(self) -> None:
+        """Stop admission while the current owners release their work."""
+        self._sealed = True
+
+    async def drain(self) -> None:
+        """Observe runner termination without passing cancellation to the tools."""
+        tasks = {item.task for item in self._active.values() if item.task is not None}
+        if tasks:
+            await asyncio.wait(tasks)
 
     def _reconcile_terminal(self, item: _TrackedToolWork) -> None:
         tool_id = item.lease.tool_call_id
@@ -188,6 +199,8 @@ class AsyncToolScheduler:
         now: float | None = None,
     ) -> str:
         """Admit a bounded turn-scoped read or coordinator tool work item."""
+        if self._sealed:
+            raise RuntimeError("Async tool scheduler is sealed")
         check_now = self._clock() if now is None else now
         if (
             not isinstance(lease.tool_call_id, str)

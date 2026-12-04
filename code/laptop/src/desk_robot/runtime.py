@@ -35,6 +35,7 @@ from .vision import OllamaScene, YoloWorldVision
 _MONITOR_STOP_TIMEOUT_S = 0.35
 _RUNTIME_VOICE_STOP_TIMEOUT_S = 2.5
 _RUNTIME_PET_STOP_TIMEOUT_S = 5.0
+_RUNTIME_TOOL_SHUTDOWN_TIMEOUT_S = 2.0
 
 
 async def _bounded_monitor_stop(coro, *, on_task=None) -> None:
@@ -1171,6 +1172,7 @@ class Runtime:
         await step("WROOM motion", self.coordinator.close, 4.0)
         tool_scheduler = getattr(self, "tool_scheduler", None)
         if tool_scheduler is not None:
+            tool_scheduler.seal()
             for robot in self.settings.robots:
                 try:
                     tool_scheduler.p0_preempt_robot(robot.id)
@@ -1288,6 +1290,8 @@ class Runtime:
         await step("Device camera permission", self._close_device_camera_permissions, 3.0)
         await step("Conversation", self.conversation.stop, 3.0)
         await step("Mac HTTP client", self.client.aclose, 3.0)
+        if tool_scheduler is not None:
+            await step("Read-only tools", tool_scheduler.drain, _RUNTIME_TOOL_SHUTDOWN_TIMEOUT_S)
         # Audio STOP must never wait on SQLite. Drain only at runtime
         # shutdown, after speech and the optional memory producers stop.
         from .memory_worker import optional_memory_writer
