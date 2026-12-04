@@ -3607,6 +3607,14 @@ int main() {
     board.StartNetwork();
     assert(attempts == 5 && errors == 3 && starts == 1);
     assert(board.face_behavior_.seeds == 1 && board.eye_animator_.seeds == 1);
+    board.local_eye_display_ = nullptr;
+    board.StartNetwork();
+    assert(board.face_task_ && board.body_poll_task_);
+    assert(!board.body_bridge_->face_available);
+    board.local_eye_display_ = &board.screen;
+    board.StartNetwork();
+    assert(board.body_bridge_->face_available);
+    assert(attempts == 5 && errors == 3 && starts == 1);
 }
 """)
     pie_flags = [] if sys.platform == "darwin" else ["-fno-pie", "-no-pie"]
@@ -3851,3 +3859,270 @@ def test_sense_dma_callbacks_never_log_synchronously():
     assert "++stale_publish_discards_" in callbacks
     assert "return stale_write ? 0 : accepted;" in callbacks
 
+
+def test_sense_optional_display_failures_keep_a_usable_head(tmp_path):
+    """Run the real initializer against failing SDK operations and resource counters."""
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable")
+    source = (HEAD / "sense/desk_robot_sense.cc").read_text()
+    initializer = "void InitializeDisplay()" + source.split(
+        "void InitializeDisplay()", 1
+    )[1].split("void InitializeCamera()", 1)[0]
+    fields = source.split("    i2c_master_bus_handle_t display_i2c_bus_", 1)[1].split(
+        "    desk_robot::FaceEyeAnimator", 1
+    )[0]
+    fields = "    i2c_master_bus_handle_t display_i2c_bus_" + fields
+    release = (HEAD / "overlay/optional_oled_bus.hpp").read_text().split(
+        "namespace desk_robot {", 1,
+    )[1]
+    harness = r"""
+#include <cassert>
+#include <stdexcept>
+using esp_err_t = int;
+using i2c_master_bus_handle_t = void*;
+using esp_lcd_panel_io_handle_t = void*;
+using esp_lcd_panel_handle_t = void*;
+constexpr int ESP_OK = 0, ESP_ERR_NOT_FOUND = -1;
+constexpr int DISPLAY_I2C_PORT=0, DISPLAY_SDA_PIN=1, DISPLAY_SCL_PIN=2;
+constexpr int I2C_CLK_SRC_DEFAULT=0, GPIO_NUM_NC=-1;
+constexpr int DISPLAY_WIDTH=128, DISPLAY_HEIGHT=64;
+constexpr bool DISPLAY_MIRROR_X=false, DISPLAY_MIRROR_Y=false;
+template<class... Args> void ESP_LOGW(Args...) {}
+const char* esp_err_to_name(int) {return "test fault";}
+#define ESP_ERROR_CHECK(value) do { if ((value) != ESP_OK) throw std::runtime_error("panic"); } while (0)
+int stage=0, fail_stage=0, buses=0, ios=0, panels=0;
+int step() { return ++stage == fail_stage ? -1 : ESP_OK; }
+struct i2c_master_bus_config_t {
+    int i2c_port, sda_io_num, scl_io_num, clk_source, glitch_ignore_cnt;
+    struct { bool enable_internal_pullup; } flags;
+};
+struct esp_lcd_panel_io_i2c_config_t {
+    int dev_addr, scl_speed_hz, transaction_timeout_ms, control_phase_bytes;
+    int dc_bit_offset, lcd_cmd_bits, lcd_param_bits;
+};
+struct esp_lcd_panel_dev_config_t {
+    int reset_gpio_num, bits_per_pixel;
+    void* vendor_config;
+};
+struct esp_lcd_panel_ssd1306_config_t { int height; };
+int i2c_new_master_bus(i2c_master_bus_config_t*, void** out) {
+    int err=step(); if (!err) { *out=reinterpret_cast<void*>(1); ++buses; } return err;
+}
+int i2c_master_probe(void*, int, int) { return step(); }
+int i2c_del_master_bus(void*) { --buses; return 0; }
+int esp_lcd_new_panel_io_i2c(void*, esp_lcd_panel_io_i2c_config_t*, void** out) {
+    int err=step(); if (!err) { *out=reinterpret_cast<void*>(2); ++ios; } return err;
+}
+int esp_lcd_new_panel_ssd1306(void*, esp_lcd_panel_dev_config_t*, void** out) {
+    int err=step(); if (!err) { *out=reinterpret_cast<void*>(3); ++panels; } return err;
+}
+int esp_lcd_panel_reset(void*) { return step(); }
+int esp_lcd_panel_init(void*) { return step(); }
+int esp_lcd_panel_invert_color(void*, bool) { return step(); }
+int esp_lcd_panel_disp_on_off(void*, bool) { return step(); }
+int esp_lcd_panel_del(void*) { --panels; return 0; }
+int esp_lcd_panel_io_del(void*) { --ios; return 0; }
+namespace desk_robot {""" + release + r"""
+struct Display { virtual ~Display() = default; };
+struct NoDisplay : Display {};
+struct OledDisplay : Display {
+    static void* RegisterOptionalPanel(void*,void*,int,int,bool,bool) {
+        return step() ? nullptr : reinterpret_cast<void*>(4);
+    }
+};
+namespace desk_robot {
+struct LocalEyeDisplay : OledDisplay {
+    LocalEyeDisplay(void*,void*,int,int,bool,bool,void* gui) { assert(gui); }
+};
+struct FacePanelFlushRecovery { int Install(void*,int,int) { return step(); } };
+}
+struct Board {
+""" + fields + r"""
+    desk_robot::FacePanelFlushRecovery panel_flush_recovery_;
+""" + initializer + r"""
+};
+int main() {
+    for (int failure=0; failure<=10; ++failure) {
+        stage=0; fail_stage=failure; buses=ios=panels=0;
+        Board board;
+        board.InitializeDisplay();
+        assert(board.display_ != nullptr);
+        if (failure) {
+            assert(dynamic_cast<NoDisplay*>(board.display_) != nullptr);
+            assert(board.local_eye_display_ == nullptr);
+            assert(board.display_i2c_bus_ == nullptr);
+            assert(buses == 0 && ios == 0 && panels == 0);
+        } else {
+            assert(board.display_ == board.local_eye_display_);
+            assert(buses == 1 && ios == 1 && panels == 1);
+            delete board.local_eye_display_;
+        }
+    }
+}
+"""
+    probe = tmp_path / "optional_display.cc"
+    probe.write_text(harness)
+    binary = tmp_path / "optional_display"
+    subprocess.run(
+        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(probe), "-o", str(binary)],
+        check=True, capture_output=True, text=True, env=native_cpp_env(), timeout=60,
+    )
+    subprocess.run(
+        [str(binary)], check=True, capture_output=True, env=native_cpp_env(), timeout=10,
+    )
+
+
+def test_sense_headless_face_task_skips_lvgl_and_null_status(tmp_path):
+    """Without an OLED, LVGL never initializes so FaceTask and StartNetwork must not use it."""
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable")
+    source = (HEAD / "sense/desk_robot_sense.cc").read_text()
+    start_net = source.split("void StartNetwork() override {", 1)[1].split(
+        "AudioCodec* GetAudioCodec()", 1
+    )[0]
+    assert (
+        "if (local_eye_display_ != nullptr) {\n"
+        "                local_eye_display_->SetLocalStatus(desk_robot::FaceStatus::kFaceUnavailable);"
+    ) in start_net
+    body_state_src = source.split("struct BodyFaceStatus {", 1)[1].split(
+        "class FaceRenderGuard {", 1
+    )[0]
+    body_state_src = "struct BodyFaceStatus {" + body_state_src
+    face_task_src = source.split("static void FaceTask(void* context) {", 1)[1].split(
+        "bool ApplyFacePanelMode(", 1
+    )[0]
+    harness = r"""
+#define CONFIG_DESK_ROBOT_CONTINUOUS_AUDIO_ENABLED 1
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <mutex>
+#define pdMS_TO_TICKS(x) (x)
+#define ESP_LOGW(...) ((void)0)
+#define ESP_LOGE(...) ((void)0)
+struct DoneLoop {};
+static int ticks = 0;
+static int lvgl_locks = 0;
+static int cue_drains = 0;
+static int toggle_calls = 0;
+static uint64_t mock_time_us = 10000000ULL;
+static int64_t esp_timer_get_time() { return static_cast<int64_t>(mock_time_us); }
+static void vTaskDelay(int) {
+    mock_time_us += 100000ULL;
+    if (++ticks >= 3) throw DoneLoop{};
+}
+static bool lvgl_port_lock(int) { ++lvgl_locks; return true; }
+static void lvgl_port_unlock() {}
+namespace stackchan::behavior {
+enum class EventType { kPersonDetected, kSpeakRequest, kSpeechFinished };
+enum class State { kIdle, kSleeping };
+struct Event { explicit Event(EventType, const char* = "") {} };
+struct Observation { uint32_t now_ms; };
+enum class Motion { kNone };
+struct Action { Motion motion = Motion::kNone; bool set_mood = false; };
+struct HsmBehavior {
+    void pushEvent(const Event&) {}
+    Action update(const Observation&) { return {}; }
+    State state() const { return State::kIdle; }
+    const char* mood() const { return "neutral"; }
+};
+inline bool isAwake(State s) { return s != State::kSleeping; }
+inline const char* MoodName(const char* m) { return m; }
+}
+namespace desk_robot {
+enum class CosmeticMood { kNone, kHappy };
+enum class FaceStatus { kNormal, kFaceUnavailable };
+enum class FacePanelMode { kOff, kDim, kSoftDim, kBright };
+struct SpeechLevel {};
+struct FaceEyes { int mouth_height = 0; bool visible = true; };
+struct FaceMoodMorph { int Step(uint32_t, const char*, bool, bool = true) { return 0; } };
+struct FaceMouthAnimator { int Step(SpeechLevel, bool) { return 0; } };
+struct FaceEyeAnimator { FaceEyes Step(uint32_t, stackchan::behavior::Motion, bool, bool) { return {}; } };
+struct FacePanelFlushRecovery { void Retry(uint64_t) {} };
+struct LocalEyeDisplay {
+    void SetLocalStatus(FaceStatus) {}
+    void ShowEyes(FaceEyes) {}
+    template <typename Fn> void UpdateIdlePower(uint64_t, bool, bool, Fn) {}
+};
+struct Bridge {
+    bool TakePersonCue() { return false; }
+    CosmeticMood TakeCosmeticMoodCue() { ++cue_drains; return CosmeticMood::kHappy; }
+};
+inline FaceStatus SelectFaceStatus(bool, bool, bool, bool) { return FaceStatus::kNormal; }
+inline bool FaceStatusBlocksExpression(FaceStatus) { return false; }
+inline FaceEyes BlendMoodAperture(FaceEyes e, int) { return e; }
+inline const char* CosmeticMoodName(CosmeticMood) { return "happy"; }
+}
+struct Display { virtual ~Display() = default; void SetEmotion(const char*) {} };
+struct NoDisplay : Display {};
+enum DeviceState { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking };
+enum AecMode { kAecOnDeviceSide };
+struct Application {
+    static Application& GetInstance() { static Application app; return app; }
+    DeviceState GetDeviceState() { return kDeviceStateIdle; }
+    uint32_t GetSenseAudioFailureEpoch() { return 0; }
+    bool GetSenseAudioLinkUnavailable() { return false; }
+    AecMode GetAecMode() { return kAecOnDeviceSide; }
+    void ToggleChatState() { ++toggle_calls; }
+};
+struct WifiManager {
+    static WifiManager& GetInstance() { static WifiManager w; return w; }
+    bool IsConnected() { return true; }
+};
+struct SenseReferenceCodec {
+    desk_robot::SpeechLevel ReadSpeechLevel(int64_t) { return {}; }
+};
+class FaceRenderGuard {
+public:
+    FaceRenderGuard() : acquired_(lvgl_port_lock(1)) {}
+    ~FaceRenderGuard() { if (acquired_) lvgl_port_unlock(); }
+    explicit operator bool() const { return acquired_; }
+private:
+    bool acquired_;
+};
+""" + body_state_src + r"""
+struct DeskRobotSenseBoard {
+    NoDisplay no_display_;
+    Display* display_ = &no_display_;
+    desk_robot::LocalEyeDisplay* local_eye_display_ = nullptr;
+    desk_robot::FaceEyeAnimator eye_animator_{};
+    desk_robot::FacePanelFlushRecovery panel_flush_recovery_{};
+    stackchan::behavior::HsmBehavior face_behavior_{};
+    bool face_was_speaking_ = false;
+    desk_robot::Bridge* body_bridge_ = nullptr;
+    BodyFaceState body_face_state_;
+    bool continuous_audio_started_ = false;
+    uint32_t last_audio_failure_epoch_seen_ = 0;
+    uint64_t last_audio_listen_attempt_ms_ = 0;
+    std::atomic<bool> audio_operator_touched_{false};
+    std::atomic<bool> audio_operator_muted_{false};
+    SenseReferenceCodec* GetAudioCodec() { static SenseReferenceCodec c; return &c; }
+    bool ApplyFacePanelMode(desk_robot::FacePanelMode) { return false; }
+    static void FaceTask(void* context) {""" + face_task_src + r"""
+};
+int main() {
+    DeskRobotSenseBoard board;
+    desk_robot::Bridge bridge;
+    board.body_bridge_ = &bridge;
+    try {
+        DeskRobotSenseBoard::FaceTask(&board);
+    } catch (const DoneLoop&) {
+    }
+    assert(ticks == 3);
+    assert(lvgl_locks == 0);
+    assert(cue_drains == 3);
+    assert(toggle_calls == 1);
+}
+"""
+    probe = tmp_path / "headless_face_task.cc"
+    probe.write_text(harness)
+    binary = tmp_path / "headless_face_task"
+    subprocess.run(
+        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(probe), "-o", str(binary)],
+        check=True, capture_output=True, text=True, env=native_cpp_env(), timeout=60,
+    )
+    subprocess.run(
+        [str(binary)], check=True, capture_output=True, env=native_cpp_env(), timeout=10,
+    )

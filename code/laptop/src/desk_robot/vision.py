@@ -417,7 +417,7 @@ def _open_camera_jpeg(frame: bytes, *, max_bytes: int) -> Iterator[Image.Image]:
         raise ValueError("Camera dimensions invalid") from exc
 
 
-def _check_camera_jpeg(
+def check_camera_jpeg(
     frame: bytes, *, max_bytes: int = 1_000_000, decode: bool = False,
     require_detail: bool = False,
 ) -> tuple[int, int]:
@@ -456,7 +456,7 @@ async def validated_camera_sizes(
     def validate() -> tuple[tuple[int, int], ...]:
         try:
             return tuple(
-                _check_camera_jpeg(
+                check_camera_jpeg(
                     frame, max_bytes=max_bytes, decode=True,
                     require_detail=require_latest_detail and index == len(frames) - 1,
                 )

@@ -632,7 +632,7 @@ A targeted upstream and current branch review found the following integration fa
 
 **Fast camera intent:** local safety and body touch are always higher priority than JPEG and VLM. User VAD preempts unsolicited speech and stale inference. A qualified physical sensor event coalesces requests through the existing per-robot camera hub; image processing is performed away from the audio loop; one global VLM lock avoids multiple expensive model calls. Multi-robot conversations are context-triggered, not random greeting timers. All five still require real microphone, camera, display and measured peak load trials.
 
-**Verification order:** first resolve [the GitHub Actions pre-step failure](../reviews/CI_RUNNER_PRESTEP_TRIAGE_2026_11_11.md), then actually run the host regression suite and pinned builds. After that, instrument real XIAO mic to speaker interruption, VAD recovery, five-robot dialogue scheduling, visual capture-to-model age, dock safety and calibration. Source tests alone cannot certify physical acoustic or charging performance.
+**Verification order:** first resolve [the GitHub Actions pre-step failure](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/reviews/CI_RUNNER_PRESTEP_TRIAGE_2026_11_11.md), then actually run the host regression suite and pinned builds. After that, instrument real XIAO mic to speaker interruption, VAD recovery, five-robot dialogue scheduling, visual capture-to-model age, dock safety and calibration. Source tests alone cannot certify physical acoustic or charging performance.
 
 
 ## November 17 tool fact packing and multimodal priority

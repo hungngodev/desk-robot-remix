@@ -25,6 +25,7 @@ def installer(tmp_path, monkeypatch):
         "desk_robot_omni_http_protocol.py",
         "desk_robot_tools.py",
         "desk_robot_voice_intents.py",
+        "desk_robot_json_strict.py",
     ):
         (overlay / name).write_text(f"# {name}\n")
     monkeypatch.setattr(module, "HERE", overlay.parent)
@@ -42,7 +43,9 @@ def test_new_extracted_module_is_included(installer):
     assert sources[extra.name] == "VALUE = 42\n"
 
 
-@pytest.mark.parametrize("name", ["desk_robot_voice_intents.py", "desk_robot_tools.py"])
+@pytest.mark.parametrize("name", [
+    "desk_robot_voice_intents.py", "desk_robot_tools.py", "desk_robot_json_strict.py",
+])
 def test_required_overlay_module_cannot_silently_disappear(installer, name):
     module, overlay = installer
     (overlay / name).unlink()

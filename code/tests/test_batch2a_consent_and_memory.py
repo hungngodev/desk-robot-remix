@@ -72,17 +72,12 @@ def test_camera_evidence_repr_omits_jpeg_payload():
 
 
 @pytest.mark.asyncio
-async def test_nfc_qualified_gate_excludes_unqualified_nfc_from_context():
+async def test_nfc_qualified_gate_excludes_unqualified_nfc_from_context(tmp_path):
     settings = Settings(mode="simulation", robots=_robots(1))
     robot_id = settings.robots[0].id
     assert settings.robot(robot_id).nfc_interactions_qualified is False
 
-    pet = PetController.__new__(PetController)
-    pet.settings = settings
-    pet._proactive_aux_cursors = {}
-    pet._proactive_aux_active_boot = {}
-    pet._proactive_aux_retired_boots = {}
-    pet.heads = {
+    heads = {
         robot_id: SimpleNamespace(
             aux_status=AsyncMock(return_value={
                 "robot_id": robot_id,
@@ -106,13 +101,19 @@ async def test_nfc_qualified_gate_excludes_unqualified_nfc_from_context():
             })
         )
     }
-    receipt = await pet._proactive_tool_receipt(robot_id, "aux_status")
-    assert "nfc" not in receipt["data"]
-    assert "fuel_gauge" in receipt["data"]
+    memory = MemoryStore(tmp_path, [robot_id])
+    conversation = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, heads, conversation, memory, SimulatedScene())
+    try:
+        receipt = await pet._proactive_tool_receipt(robot_id, "aux_status")
+        assert "nfc" not in receipt["data"]
+        assert "fuel_gauge" in receipt["data"]
 
-    settings.robots[0].nfc_interactions_qualified = True
-    receipt_enabled = await pet._proactive_tool_receipt(robot_id, "aux_status")
-    assert receipt_enabled["data"]["nfc"] == {"event_count": 5}
+        settings.robots[0].nfc_interactions_qualified = True
+        receipt_enabled = await pet._proactive_tool_receipt(robot_id, "aux_status")
+        assert receipt_enabled["data"]["nfc"] == {"event_count": 5}
+    finally:
+        await pet.close()
 
 
 def test_social_autonomy_revoke_and_regrant_cannot_revive_queued_speech():
@@ -401,7 +402,7 @@ async def test_camera_opt_out_cancels_inflight_look_and_prevents_stale_reply():
 
 
 @pytest.mark.asyncio
-async def test_invalid_gauge_cell_mv_stays_diagnostic_and_preserves_siblings():
+async def test_invalid_gauge_cell_mv_stays_diagnostic_and_preserves_siblings(tmp_path):
     aux = validate_aux({
         "robot_id": "robot-01",
         "pulse": {
@@ -428,15 +429,16 @@ async def test_invalid_gauge_cell_mv_stays_diagnostic_and_preserves_siblings():
     assert aux["climate"]["temp_centi"] == 2300
 
     settings = Settings(mode="simulation", robots=_robots(1))
-    pet = PetController.__new__(PetController)
-    pet.settings = settings
-    pet._proactive_aux_cursors = {}
-    pet._proactive_aux_active_boot = {}
-    pet._proactive_aux_retired_boots = {}
-    pet.heads = {"robot-01": SimpleNamespace(aux_status=AsyncMock(return_value=aux))}
-    receipt = await pet._proactive_tool_receipt("robot-01", "aux_status")
-    assert "fuel_gauge" not in receipt["data"]
-    assert receipt["data"]["sht41"]["temp_centi"] == 2300
+    heads = {"robot-01": SimpleNamespace(aux_status=AsyncMock(return_value=aux))}
+    memory = MemoryStore(tmp_path, ["robot-01"])
+    conversation = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, heads, conversation, memory, SimulatedScene())
+    try:
+        receipt = await pet._proactive_tool_receipt("robot-01", "aux_status")
+        assert "fuel_gauge" not in receipt["data"]
+        assert receipt["data"]["sht41"]["temp_centi"] == 2300
+    finally:
+        await pet.close()
 
 
 def test_fleet_cooldowns_survive_controller_restart(tmp_path):

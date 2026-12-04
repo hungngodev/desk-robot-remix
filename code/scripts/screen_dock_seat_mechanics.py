@@ -15,6 +15,12 @@ import math
 import re
 from pathlib import Path
 
+from desk_robot.json_strict import (
+    is_finite_number,
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 CAD = ROOT / "docs/cad/remixes/dock/dock_passive_fit.scad"
 CONTACT_CAD = ROOT / "docs/cad/remixes/remaining_fit_gauges.scad"
@@ -276,11 +282,7 @@ def contact_constants(source: Path = CONTACT_CAD) -> dict:
 
 
 def _numeric(value: object) -> bool:
-    # A huge Python int overflows math.isfinite. Bound before conversion.
-    return (
-        type(value) in (int, float) and 0 < value <= 500
-        and math.isfinite(value)
-    )
+    return is_finite_number(value) and 0 < value <= 500
 
 
 def screen(measurements: dict, *, cad: Path = CAD,
@@ -516,10 +518,8 @@ def main() -> None:
         parser.error("--output only supports blank template generation")
     values = json.loads(
         args.measurements.read_text(encoding="utf-8"),
-        object_pairs_hook=_reject_duplicates,
-        parse_constant=lambda _value: (_ for _ in ()).throw(
-            ValueError("Nonfinite dock-seat measurement")
-        ),
+        object_pairs_hook=make_unique_pairs_hook("Duplicate dock-seat field: "),
+        parse_constant=make_nonfinite_rejector("Nonfinite dock-seat measurement: "),
     )
     print(json.dumps(screen(values), indent=2))
 

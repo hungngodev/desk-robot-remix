@@ -99,8 +99,7 @@ def _validate_common(e: SpatialEvidence) -> None:
 def _validate(e: SpatialEvidence) -> None:
     _validate_common(e)
     if type(e.frame) is not str or e.frame != "odom" or e.anchor_id is not None:
-        # A caller cannot self-assert a map anchor without Guide 50's
-        # stationary JPEG/pose bracket and validated measured-tag receipt.
+        # Map anchors require a verified stationary JPEG/pose bracket and tag receipt.
         raise ValueError("Unverified map anchoring not accepted")
 
 

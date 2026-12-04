@@ -799,6 +799,65 @@ async def test_cancel_before_tool_start_retires_and_releases_capacity(preempt):
 
 
 @pytest.mark.asyncio
+async def test_runtime_shutdown_reports_unfinished_tool_cleanup_and_can_retry(monkeypatch):
+    monkeypatch.setattr("desk_robot.runtime._RUNTIME_TOOL_SHUTDOWN_TIMEOUT_S", 0.05, raising=False)
+    scheduler = AsyncToolScheduler(clock=lambda: 100.0)
+    lease = AsyncToolLease(
+        "read", "status", "robot-01", "connection", 1, 0, "SILENT", 100.0, 110.0,
+    )
+    entered, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    closed = []
+
+    async def reader():
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    async def stop_body():
+        closed.append("body")
+
+    async def stop_audio():
+        closed.append("audio")
+
+    async def noop():
+        pass
+
+    rt = Runtime.__new__(Runtime)
+    rt._room_dispatch_lock = threading.Lock()
+    rt._room_dispatch_enqueued = False
+    rt._voice_task = None
+    rt.multimodal = None
+    rt.settings = SimpleNamespace(mode="simulation", robots=[SimpleNamespace(id="robot-01")])
+    rt.coordinator = SimpleNamespace(close=stop_body, vision=SimpleNamespace(close=noop))
+    rt.pet = SimpleNamespace(close=noop)
+    rt.conversation = SimpleNamespace(stop=stop_audio)
+    rt.client = SimpleNamespace(aclose=noop)
+    rt.tool_scheduler = scheduler
+
+    scheduler.admit(lease, reader)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        scheduler.p0_preempt_robot("robot-01")
+        await asyncio.wait_for(cleaning.wait(), timeout=1)
+        with pytest.raises(TimeoutError, match="Read-only tools shutdown unconfirmed"):
+            await rt.close()
+        assert closed == ["body", "audio"]
+        assert rt.process_shutdown_confirmed is False
+        with pytest.raises(RuntimeError, match="sealed"):
+            scheduler.admit(replace(lease, tool_call_id="late"), reader)
+        assert not await scheduler.await_retired("read", timeout=0)
+    finally:
+        release.set()
+        assert await scheduler.await_retired("read")
+    await rt.close()
+    assert rt.process_shutdown_confirmed is True
+    assert closed == ["body", "audio"]
+
+
+@pytest.mark.asyncio
 async def test_expired_before_start_skips_factory_and_p0_revokes_uncancellable_worker():
     clock = [100.0]
     scheduler = AsyncToolScheduler(max_per_robot=2, max_fleet=2, clock=lambda: clock[0])
@@ -860,6 +919,48 @@ async def test_terminal_task_releases_capacity_before_done_callback_runs():
     assert scheduler.state("first") == "cancelled"
     assert await scheduler.await_retired("replacement")
     assert scheduler.result("replacement") == "current"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draining", [False, True])
+async def test_tool_history_evicts_oldest_retired_results_while_cleanup_drains(draining):
+    scheduler = AsyncToolScheduler(max_per_robot=1, max_fleet=2, clock=lambda: 100.0)
+    slow = AsyncToolLease(
+        "slow", "look", "robot-01", "connection", 1, 1, "WHEN_IDLE", 100.0, 110.0,
+    )
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def cleanup():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    if draining:
+        scheduler.admit(slow, cleanup)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert scheduler.p0_preempt_robot(slow.robot_id) == ["slow"]
+        await asyncio.wait_for(cleaning.wait(), timeout=1)
+    try:
+        limit = scheduler.MAX_RETAINED_RETIRED
+        for i in range(limit + 8):
+            tool_id = f"fast-{i}"
+            lease = replace(slow, tool_call_id=tool_id, robot_id="robot-02")
+            scheduler.admit(lease, lambda: asyncio.sleep(0, result="current"))
+            assert await scheduler.await_retired(tool_id)
+            assert scheduler.result(tool_id) == "current"
+        assert scheduler.state("fast-7") is None
+        assert scheduler.result("fast-8") == "current"
+        if draining:
+            assert scheduler.state("slow") == "running"
+            assert scheduler.p0_preempt_robot(slow.robot_id) == []
+            with pytest.raises(RuntimeError, match="capacity"):
+                scheduler.admit(replace(slow, tool_call_id="replacement"), cleanup)
+    finally:
+        release.set()
+        assert await scheduler.await_retired("slow")
 
 
 @pytest.mark.asyncio

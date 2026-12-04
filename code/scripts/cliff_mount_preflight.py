@@ -14,6 +14,12 @@ import json
 import math
 from pathlib import Path
 
+from desk_robot.json_strict import (
+    is_finite_number,
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 CAD = ROOT / "docs/cad/remixes/one_robot_adapter_kit.scad"
 TOF = ROOT / "code/firmware/body/lib/TofBus/TofBus.cpp"
@@ -27,14 +33,7 @@ ST_SYSTEM_FOV_DEG = 25.0
 
 
 def _finite_real(value: object) -> bool:
-    # int is unbounded in Python: math.isfinite(10**1000) raises
-    # OverflowError. Malformed host/CLI telemetry must fail closed.
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
+    return is_finite_number(value)
 
 
 def verify_source_contract() -> dict:
@@ -418,17 +417,8 @@ def planar_measurement_template() -> dict:
     }
 
 
-def _unique_planar_fields(pairs: list[tuple[str, object]]) -> dict:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate planar measurement field")
-        result[key] = value
-    return result
-
-
-def _reject_planar_constant(token: str) -> None:
-    raise ValueError("Nonfinite planar measurement: " + token)
+_unique_planar_fields = make_unique_pairs_hook("Duplicate planar measurement field: ")
+_reject_planar_constant = make_nonfinite_rejector("Nonfinite planar measurement: ")
 
 
 def screen_planar_record(record: object) -> dict:

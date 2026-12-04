@@ -140,22 +140,26 @@ def budget(data: object, shipping: object = None, tax: object = None) -> dict[st
 
 def _load_historical_json(path: Path) -> object:
     """Reuse strict parser hooks but retain exact decimal tokens for money."""
-    from procurement_release import (
-        _finite_json_float,
-        _reject_json_constant,
-        _unique_json_object,
+    from desk_robot.json_strict import (
+        make_finite_float_parser,
+        make_nonfinite_rejector,
+        make_unique_pairs_hook,
     )
 
+    check_float = make_finite_float_parser("JSON number overflows finite range: ")
+    unique_object = make_unique_pairs_hook("duplicate object key: ")
+    reject_constant = make_nonfinite_rejector("nonstandard JSON numeric constant: ")
+
     def exact_float(token: str) -> Decimal:
-        _finite_json_float(token)  # Preserve existing finite-range rejection.
+        check_float(token)  # Preserve existing finite-range rejection.
         return Decimal(token)
 
     try:
         return json.loads(
             path.read_text(encoding="utf-8"),
-            object_pairs_hook=_unique_json_object,
+            object_pairs_hook=unique_object,
             parse_float=exact_float,
-            parse_constant=_reject_json_constant,
+            parse_constant=reject_constant,
         )
     except (OSError, UnicodeError, ValueError, InvalidOperation) as exc:
         raise ValueError(f"historical budget JSON is invalid or ambiguous: {exc}") from exc

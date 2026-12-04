@@ -16,5 +16,6 @@ __pycache__/
 /code/config/local.*
 models/
 /code/data/private/
+/data/private/
 /docs/records/local/
 

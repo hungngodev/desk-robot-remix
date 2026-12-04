@@ -24,11 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser()
 parser.add_argument("--head", choices=("eva", "sparky"), default="sparky")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else [])
-OUT = ROOT / (
-    "docs/cad/concepts/2026-11-03-rounded"
-    if args.head == "sparky"
-    else "docs/cad/concepts/2026-11-03"
-)
+OUT = ROOT / "docs/cad/concepts/2026-11-03-rounded"
 OUT.mkdir(parents=True, exist_ok=True)
 scene = bpy.data.scenes.new("DeskRobot_Concept_Only")
 bpy.context.window.scene = scene

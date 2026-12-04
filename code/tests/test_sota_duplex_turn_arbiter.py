@@ -46,6 +46,7 @@ def _load_script(name: str):
 
 
 def _load_bridge(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
     spec = importlib.util.spec_from_file_location(
         "test_sota_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
     )

@@ -16,6 +16,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
+from desk_robot.json_strict import make_unique_pairs_hook
 
 # Numerical floor for mean-centered normalized PCM, not a measured noise gate.
 MIN_SIGNAL_RMS = 1e-4
@@ -59,15 +60,10 @@ def validate_capture_report(
     if len(raw) > 8192:
         raise ValueError("Sense capture report too large")
 
-    def unique_keys(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("Duplicate Sense capture report field")
-            result[key] = value
-        return result
-
-    receipt = json.loads(raw, object_pairs_hook=unique_keys)
+    receipt = json.loads(
+        raw,
+        object_pairs_hook=make_unique_pairs_hook("Duplicate Sense capture report field: "),
+    )
     if not isinstance(receipt, dict):
         raise ValueError("Invalid Sense capture report")
     first, last = receipt.get("first_sample_us"), receipt.get("last_sample_us")

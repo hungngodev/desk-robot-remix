@@ -20,6 +20,8 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from struct import unpack_from
 
+from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+
 ROOT = Path(__file__).resolve().parents[2]
 ADAPTERS = (
     "head_bridge", "tof_adjustable", "oled_bezel", "speaker_grille",
@@ -522,18 +524,8 @@ def screen_print_bed_fit(
     }
 
 
-def strict_fit_kit_manifest_object(pairs: list[tuple[str, object]]) -> dict:
-    """Reject duplicated JSON keys that conceal contradictory CAD evidence."""
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate fit kit manifest key")
-        result[key] = value
-    return result
-
-
-def reject_nonfinite_fit_kit_number(token: str) -> None:
-    raise ValueError("Nonfinite fit kit manifest number: " + token)
+strict_fit_kit_manifest_object = make_unique_pairs_hook("Duplicate fit kit manifest key: ")
+reject_nonfinite_fit_kit_number = make_nonfinite_rejector("Nonfinite fit kit manifest number: ")
 
 
 def same_json_evidence(left: object, right: object) -> bool:

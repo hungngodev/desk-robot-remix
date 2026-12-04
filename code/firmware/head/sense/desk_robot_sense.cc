@@ -3,6 +3,7 @@
 #include "wifi_board.h"
 #include "sense_reference_codec.h"
 #include "display/oled_display.h"
+#include "optional_oled_bus.hpp"
 #include "application.h"
 #include "button.h"
 #include "config.h"
@@ -135,7 +136,8 @@ private:
     // Non-owning aliases: the upstream OledDisplay owns both handles.
     esp_lcd_panel_io_handle_t display_panel_io_ = nullptr;
     esp_lcd_panel_handle_t display_panel_ = nullptr;
-    Display* display_ = nullptr;
+    NoDisplay no_display_;
+    Display* display_ = &no_display_;
     desk_robot::LocalEyeDisplay* local_eye_display_ = nullptr;
     desk_robot::FaceEyeAnimator eye_animator_{};
     desk_robot::FacePanelFlushRecovery panel_flush_recovery_{};
@@ -337,6 +339,14 @@ private:
             const auto speech_level = mouth_allowed ?
                 static_cast<SenseReferenceCodec*>(board->GetAudioCodec())->ReadSpeechLevel(
                     esp_timer_get_time()) : desk_robot::SpeechLevel{};
+            if (board->local_eye_display_ == nullptr) {
+                // OledDisplay owns lvgl_port_init(); skip LVGL lock if OLED setup fell back to NoDisplay.
+                if (board->body_bridge_) (void)board->body_bridge_->TakeCosmeticMoodCue();
+                last_face_available = false;
+                model_mood_active = false;
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
             {
                 FaceRenderGuard render_lock;
                 // Retain the newest unexpired cue during transient OLED lock
@@ -427,7 +437,7 @@ private:
 
     bool ApplyFacePanelMode(desk_robot::FacePanelMode mode) {
         using desk_robot::FacePanelMode;
-        if (!display_panel_ || !display_panel_io_) return false;
+        if (!local_eye_display_ || !display_panel_ || !display_panel_io_) return false;
         if (mode == FacePanelMode::kOff)
             return esp_lcd_panel_disp_on_off(display_panel_, false) == ESP_OK;
         // SSD1306 SETCONTRAST (0x81). Explicit provisional defaults; the
@@ -449,7 +459,20 @@ private:
         bus_config.clk_source = I2C_CLK_SRC_DEFAULT;
         bus_config.glitch_ignore_cnt = 7;
         bus_config.flags.enable_internal_pullup = true;
-        ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, &display_i2c_bus_));
+        const auto bus_error = i2c_new_master_bus(&bus_config, &display_i2c_bus_);
+        if (bus_error != ESP_OK) {
+            ESP_LOGW("SenseBoard", "OLED bus unavailable: %s", esp_err_to_name(bus_error));
+            return;
+        }
+        auto& panel_io = display_panel_io_;
+        auto& panel = display_panel_;
+        const auto probe = i2c_master_probe(display_i2c_bus_, 0x3C, 50);
+        if (probe != ESP_OK) {
+            ESP_LOGW("SenseBoard", "OLED I2C%d 0x3C probe %s: %s", DISPLAY_I2C_PORT,
+                     probe == ESP_ERR_NOT_FOUND ? "no ACK" : "failed", esp_err_to_name(probe));
+            desk_robot::ReleaseOptionalOledHardware("SenseBoard", display_i2c_bus_, panel_io, panel);
+            return;
+        }
 
         esp_lcd_panel_io_i2c_config_t io_config = {};
         io_config.dev_addr = 0x3C;
@@ -461,26 +484,40 @@ private:
         io_config.dc_bit_offset = 6;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
-        esp_lcd_panel_io_handle_t panel_io = nullptr;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_io_i2c(display_i2c_bus_, &io_config, &panel_io));
+
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
         panel_config.bits_per_pixel = 1;
-        esp_lcd_panel_handle_t panel = nullptr;
         esp_lcd_panel_ssd1306_config_t ssd1306_config = {};
         ssd1306_config.height = DISPLAY_HEIGHT;
         panel_config.vendor_config = &ssd1306_config;
-        ESP_ERROR_CHECK(esp_lcd_new_panel_ssd1306(panel_io, &panel_config, &panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_reset(panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_init(panel));
-        ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel, false));
-        ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
-        ESP_ERROR_CHECK(panel_flush_recovery_.Install(panel, DISPLAY_WIDTH, DISPLAY_HEIGHT));
+        esp_err_t error = ESP_OK;
+        const auto succeeded = [&error](esp_err_t result) {
+            error = result;
+            return result == ESP_OK;
+        };
+        const bool ready =
+            succeeded(esp_lcd_new_panel_io_i2c(display_i2c_bus_, &io_config, &panel_io)) &&
+            succeeded(esp_lcd_new_panel_ssd1306(panel_io, &panel_config, &panel)) &&
+            succeeded(esp_lcd_panel_reset(panel)) &&
+            succeeded(esp_lcd_panel_init(panel)) &&
+            succeeded(esp_lcd_panel_invert_color(panel, false)) &&
+            succeeded(esp_lcd_panel_disp_on_off(panel, true)) &&
+            succeeded(panel_flush_recovery_.Install(panel, DISPLAY_WIDTH, DISPLAY_HEIGHT));
+        if (!ready) {
+            ESP_LOGW("SenseBoard", "OLED initialization failed: %s", esp_err_to_name(error));
+            desk_robot::ReleaseOptionalOledHardware("SenseBoard", display_i2c_bus_, panel_io, panel);
+            return;
+        }
+        auto* gui = OledDisplay::RegisterOptionalPanel(
+            panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        if (gui == nullptr) {
+            desk_robot::ReleaseOptionalOledHardware("SenseBoard", display_i2c_bus_, panel_io, panel);
+            return;
+        }
         local_eye_display_ = new desk_robot::LocalEyeDisplay(
             panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-            DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-        display_panel_io_ = panel_io;
-        display_panel_ = panel;
+            DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, gui);
         display_ = local_eye_display_;
     }
 
@@ -687,9 +724,12 @@ public:
             xTaskCreate(FaceTask, "stackchan_idle_face", 4096, this, 1, &face_task_) != pdPASS) {
             face_task_ = nullptr;
             ESP_LOGE("SenseBoard", "Face task unavailable; automatic listening retry unavailable");
-            local_eye_display_->SetLocalStatus(desk_robot::FaceStatus::kFaceUnavailable);
+            if (local_eye_display_ != nullptr) {
+                local_eye_display_->SetLocalStatus(desk_robot::FaceStatus::kFaceUnavailable);
+            }
         }
-        robot_bridge.SetFaceConsumerAvailable(face_task_ != nullptr);
+        robot_bridge.SetFaceConsumerAvailable(
+            face_task_ != nullptr && local_eye_display_ != nullptr);
         if (!body_poll_task_ &&
             xTaskCreate(BodyPollTask, "sense_body_poll", 4096, this, 1, &body_poll_task_) != pdPASS) {
             body_poll_task_ = nullptr;

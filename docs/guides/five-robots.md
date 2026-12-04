@@ -288,7 +288,7 @@ and observer receipts cannot replace this first-unit decision. See
 
 ## Planned initiative, not only replies
 
-The [original active-pet plan](../plans/2026-11-03-active-desk-pet.md) is
+The [original active-pet plan](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/plans/2026-11-03-active-desk-pet.md) is
 historical design context. The present implementation has the Mac witnessed
 event and bounded social initiation gate, sensor-triggered camera capture, five
 independent memories and the pinned Stackchan OLED state machine. It is **not**

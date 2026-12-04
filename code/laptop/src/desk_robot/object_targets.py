@@ -127,7 +127,7 @@ def _floor(value: object) -> bool:
             and all(type(v) is int and -100_000 <= v <= 100_000 for v in value))
 
 
-def _valid_evidence(e: object) -> bool:
+def valid_object_evidence(e: object) -> bool:
     if not isinstance(e, ObjectEvidence):
         return False
     if (not _identity(e.robot_id) or not _label(e.label)
@@ -216,7 +216,7 @@ def _matching_records(
     # A receipt in the future of this same Mac monotonic clock is impossible.
     # Do not downgrade it into a historical metric search hint. Other host
     # boots have incomparable monotonic clocks and remain historical only.
-    return [e for e in evidence if _valid_evidence(e)
+    return [e for e in evidence if valid_object_evidence(e)
             and e.robot_id == query.robot_id and e.label == query.label
             and not (e.host_boot_id == query.host_boot_id
                      and e.receipt_us is not None and e.receipt_us > now_us)]

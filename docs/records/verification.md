@@ -610,7 +610,7 @@ old `firmware/head/build/` prefix and `body-platformio/` replaces
 
 ## 2026-11-12 live source cross-layer checks, not passing hardware evidence
 
-**Canonical PR:** [#17](https://github.com/hungngodev/desk-robot-remix/pull/17). Four GitHub Actions jobs (Python and head, WROOM PlatformIO, Sense ESP-IDF and body C++ sanitizers) still fail before their first recorded step. The connector cannot retrieve the job logs. No new host, firmware or physical trial result is PASS. See the exact [runner diagnosis](../reviews/CI_RUNNER_PRESTEP_TRIAGE_2026_11_11.md) before treating a red status as a compiler error.
+**Canonical PR:** [#17](https://github.com/hungngodev/desk-robot-remix/pull/17). Four GitHub Actions jobs (Python and head, WROOM PlatformIO, Sense ESP-IDF and body C++ sanitizers) still fail before their first recorded step. The connector cannot retrieve the job logs. No new host, firmware or physical trial result is PASS. See the exact [runner diagnosis](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/reviews/CI_RUNNER_PRESTEP_TRIAGE_2026_11_11.md) before treating a red status as a compiler error.
 
 | Gate | Added source or regression | Current evidence |
 | --- | --- | --- |
@@ -660,7 +660,7 @@ separately parsed locally on 2026-11-09: JavaScript parsed under Node v22,
 567 links and 311 internal anchors were inspected, all internal anchors
 resolved and no duplicate HTML element IDs were found. External link
 validity, browser runtime behavior and electrical claims were **not** proven
-by that static check. See the [engineering research audit](../research/2026-11-09-html-verification.md).
+by that static check. See the [engineering research audit](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-09-html-verification.md).
 
 The physical trial CSV still contains zero tested attempts. The robot and
 five-unit fleet **remain unverified physically**.
@@ -690,21 +690,21 @@ No hardware is flashed, assembled or physically accepted; no geometry changed.
 Host tests and compilation do not prove camera/audio, mechanical fit, real sensor
 behavior, stopping distance or pickups. See
 [firmware progress](../guides/firmware-foundation.md) and
-[current evidence](reports/firmware-foundation-2026-11-03.json).
+[current evidence](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/records/reports/firmware-foundation-2026-11-03.json).
 
 Two stepper originals are saved with hashes; source integrity is not mechanical
 qualification. The twelve-video audit covers descriptions/resources and selected
 code, not full-frame viewing. The $35.36 target belongs to the earlier basket.
 See the [current parts list](../hardware/parts.md) for procurement status.
 
-[Earlier plan-update verification](reports/plan-update-2026-11-03.json) records the prior
+[Earlier plan-update verification](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/records/reports/plan-update-2026-11-03.json) records the prior
 documentation-only checkpoint. The historical90 checks below are a separate older
 baseline and do not include these new components.
 
 ## Product-definition and visual checkpoint — 2026-11-03
 
 User chose a rounder existing head case. [Requirements/acceptance](../product-definition.md)
-and [case audit](../research/2026-11-03-rounded-cases.md) now distinguish
+and [case audit](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-rounded-cases.md) now distinguish
 requested behavior, current software, measured source geometry and physical gaps.
 Sparky v0.1.0 originals and license are saved unchanged; its actual shell measures
 about 56×52×54mm, not main/v0.2 dimensions. Source explicitly says not test-printed.
@@ -716,7 +716,7 @@ mount/sensor geometry is illustrative and the bank is not fitted. Originals were
 not modified. No print files, fit, manufacturing audit or physical acceptance
 result was produced by this visual. No runtime firmware changes in this checkpoint;
 earlier software test/build evidence remains dated as above.
-[Concept/document checks](reports/product-definition-2026-11-03.json) record source and
+[Concept/document checks](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/records/reports/product-definition-2026-11-03.json) record source and
 preview integrity, local links and the explicit physical-acceptance gap.
 
 ## Historical software baseline — 2026-10-30
@@ -731,13 +731,13 @@ The **$36.88 first-prototype parts target** assumes one owned usable power bank
 and WROOM. It excludes delivery/tax and includes three allowances; the $50 delivered
 cap is not yet established. The $7.11 S3/OV2640 bundle is not qualified against
 the compiled Freenove pinout/programming/case. Purchase readiness remains false.
-See [ten checks](../hardware/archive/budget-audit.md) and [fleet guide](../guides/five-robots.md).
+See [ten checks](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/hardware/archive/budget-audit.md) and [fleet guide](../guides/five-robots.md).
 
 ## Evidence
 
 | Check | Result |
 | --- | --- |
-| WROOM firmware, PlatformIO 6.1.18/espressif32 6.9.0 | Previously built; exact artifact size/hash in [`build-artifacts.json`](reports/build-artifacts.json); no firmware changes this revision |
+| WROOM firmware, PlatformIO 6.1.18/espressif32 6.9.0 | Previously built; exact artifact size/hash in [`build-artifacts.json`](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/records/reports/build-artifacts.json); no firmware changes this revision |
 | Body portable C++ control tests with address/undefined-behavior sanitizers | 20/20 pass |
 | Both head overlays, reversible install/remove/drift, pin/config checks, native protocol/ACK and fresh-JPEG boundary tests | 10/10 pass |
 | Active modular S3 head, pinned ESP-IDF release/v6.1 | Build helper exits 0; app 2500528 bytes, merged 8658489 bytes; no flashing |
@@ -771,7 +771,7 @@ headers absent on this Mac. Firmware MCP code was compiled by the ESP-IDF build.
 There is one non-failing Starlette test-client deprecation warning. Host C++
 checks use the installed macOS SDK C++ include path described in [the build guide](../guides/build.md).
 
-Firmware hashes and board identities are in [`build-artifacts.json`](reports/build-artifacts.json). Both head
+Firmware hashes and board identities are in [`build-artifacts.json`](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/records/reports/build-artifacts.json). Both head
 verification configurations have
 an **empty bridge token** and disabled wake word; it is a compile artifact, not
 personalized local-server firmware. Generate private settings before any flash.
@@ -1056,7 +1056,7 @@ This check was conducted by comparing **current GitHub branch file contents** in
 
 ## 2026-11-11 Reachy Mini source and contextual initiative review
 
-Source inspection retrieved **official** `pollen-robotics/reachy_mini` agent skills and `pollen-robotics/reachy_mini_conversation_app` including its current `moves.py` owner, local candidate VAD audio ducking, profile and camera tools. Also inspected the community `yaseminozkut/judgy_reachy_no_phone` YOLO detector's trigger confidence and persistence. Research mapping and papers are committed at [Reachy Mini proactive reuse review](../reviews/REACHY_MINI_PROACTIVE_REUSE_2026_11_11.md). This is source research only; no Reachy hardware, package or new runtime was installed.
+Source inspection retrieved **official** `pollen-robotics/reachy_mini` agent skills and `pollen-robotics/reachy_mini_conversation_app` including its current `moves.py` owner, local candidate VAD audio ducking, profile and camera tools. Also inspected the community `yaseminozkut/judgy_reachy_no_phone` YOLO detector's trigger confidence and persistence. Research mapping and papers are committed at [Reachy Mini proactive reuse review](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/reviews/REACHY_MINI_PROACTIVE_REUSE_2026_11_11.md). This is source research only; no Reachy hardware, package or new runtime was installed.
 
 The Mac `PetController._initiative_evidence` now uses the existing low-cost contextual gate before a spontaneous LLM. It requires source-specific confidence for camera categories, validates sensor event kind and finite confidence, keeps quiet/duplicate/fleet cooldown checks, and refuses a reply if **any** of the five robot VAD sources became active while the LLM was reasoning. The group cooldown now advances only after `Conversation.say_proactive` reports actually transmitted audio. Source tests added for a legitimate CAP1188/siderange event, uncertain visual category, cross-fleet active voice, and voice beginning during a blocked model response.
 

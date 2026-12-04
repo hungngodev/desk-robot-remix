@@ -13,7 +13,7 @@ qualified; no real edge, power, audio interruption, touch-through-case,
 IMU tilt, camera, grip/place or fleet trial has passed.
 
 The user has reported purchasing the Sense bundle; it remains the active head.
-[Realtime reuse research](../research/2026-11-03-sense-realtime-reuse.md) maps
+[Realtime reuse research](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-sense-realtime-reuse.md) maps
 RIO reference timing to the pinned Xiaozhi ESP-SR AFE. The current Sense
 `SenseReferenceCodec` and interrupt/decoder flush are compiled, but natural
 double-talk still needs measured acoustic tests. The Mac `live_turns.py`
@@ -134,10 +134,10 @@ not silently substituted by fake idle motion.
 
 ## Evidence and next gates
 
-[Historical verification record](../records/reports/firmware-foundation-2026-11-03.json)
+[Historical verification record](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/records/reports/firmware-foundation-2026-11-03.json)
 stores November 3 commands, counts, build hashes/sizes and limits. It explicitly
 has `current_head_verified: false`; current firmware requires its own exact-SHA
-CI evidence. The [archived November 4 inventory](../hardware/archive/fleet-inventory-before-photo-audit-2026-11-04.json)
+CI evidence. The [archived November 4 inventory](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/hardware/archive/fleet-inventory-before-photo-audit-2026-11-04.json)
 is historical ownership evidence, not a current component selection or purchase release. Body tests cover fault injection,
 both UART receivers, local recovery authority, gripper hold, drive expiry,
 rollover, phase sequencing and no catch-up. Head tests cover installation/drift,

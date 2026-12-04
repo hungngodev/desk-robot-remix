@@ -162,6 +162,13 @@ static_assert(count(kLeftStepperPins) == 4 && count(kRightStepperPins) == 4 &&
               kMotorPins[4] == kRightStepperPins[0] && kMotorPins[5] == kRightStepperPins[1] &&
               kMotorPins[6] == kRightStepperPins[2] && kMotorPins[7] == kRightStepperPins[3],
               "Stepper GPIO arrays must match the eight phase owners");
+constexpr bool motor_pins_include(int pin, unsigned i = 0) {
+  return i < count(kMotorPins) &&
+      (kMotorPins[i] == pin || motor_pins_include(pin, i + 1));
+}
+constexpr bool kMotorPinsCoverDcHarness =
+    motor_pins_include(kLeftIn1) && motor_pins_include(kLeftIn2) &&
+    motor_pins_include(kRightIn1) && motor_pins_include(kRightIn2);
 #else
 static_assert(count(kMotorPins) == 4 && count(kMotorChannels) == 4 &&
               kMotorPins[0] == kLeftIn1 && kMotorPins[1] == kLeftIn2 &&

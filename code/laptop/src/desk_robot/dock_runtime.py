@@ -16,24 +16,11 @@ from .calibration import (
 from .dock_process import DetectorPool, DockDetectorBusy
 from .dock_timing import DOCK_OBSERVATION_MAX_AGE_S, dock_age_is_fresh, dock_time_remaining
 from .dock_vision import DockCameraCalibration, DockPose, assess_dock
+from .json_strict import is_finite_number, loads_strict
 from .operations import bounded_head_reply as _bounded_head_reply
 
 # Shared by all five robots and both read-only and guarded dock paths.
 _DETECTOR_POOL = DetectorPool()
-
-
-def _unique_calibration_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """No last-key-wins ambiguity in measured or device-bound dock geometry."""
-    fields: dict[str, object] = {}
-    for key, value in pairs:
-        if key in fields:
-            raise ValueError("Repeated dock calibration JSON field: " + key)
-        fields[key] = value
-    return fields
-
-
-def _reject_calibration_json_constant(token: str) -> None:
-    raise ValueError("Nonfinite dock calibration JSON constant: " + token)
 
 
 def load_real_dock_calibration(
@@ -43,10 +30,10 @@ def load_real_dock_calibration(
     if path is None:
         raise ValueError("No dock calibration configured")
     raw_text = path.read_text(encoding="utf-8")
-    data = json.loads(
+    data = loads_strict(
         raw_text,
-        object_pairs_hook=_unique_calibration_object,
-        parse_constant=_reject_calibration_json_constant,
+        duplicate_prefix="Repeated dock calibration JSON field: ",
+        nonfinite_prefix="Nonfinite dock calibration JSON constant: ",
     )
     if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
             or data["schema_version"] != 1):
@@ -158,14 +145,10 @@ def unpack_dock_frame(observation) -> tuple[bytes, float]:
             or not isinstance(observation[0], bytes)
             or type(observation[1]) not in (int, float)):
         raise ValueError("Invalid or stale dock camera receipt")
-    try:
-        received_at = float(observation[1])
-    except OverflowError as exc:
-        # Python accepts arbitrarily large integers; math.isfinite(int)
-        # itself raises OverflowError before our diagnostic HOLD can run.
-        raise ValueError("Invalid or stale dock camera receipt") from exc
-    if (not math.isfinite(received_at)
-            or not dock_age_is_fresh(now - received_at, DOCK_OBSERVATION_MAX_AGE_S)):
+    if not is_finite_number(observation[1]):
+        raise ValueError("Invalid or stale dock camera receipt")
+    received_at = float(observation[1])
+    if not dock_age_is_fresh(now - received_at, DOCK_OBSERVATION_MAX_AGE_S):
         raise ValueError("Invalid or stale dock camera receipt")
     if len(observation) == 4:
         identity, generation = observation[2:]

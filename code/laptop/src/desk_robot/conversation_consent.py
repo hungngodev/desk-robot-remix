@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .brain_context import _UNTRACKED_VOICE_GENERATIONS, live_asr_in_current_grant
+from .brain_context import UNTRACKED_VOICE_GENERATIONS, live_asr_in_current_grant
 from .sensor_event_contract import is_finite_number
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ class GroupContextConsent:
     room_generation: int | None = None
     room_received_at: float | None = None
     room_connection_epoch: int | None = None
-    voice_turn_generations: object = field(default=_UNTRACKED_VOICE_GENERATIONS)
+    voice_turn_generations: object = field(default=UNTRACKED_VOICE_GENERATIONS)
     _voice_generations_fn: Callable[[], Mapping[str, int] | None] | None = field(
         default=None, repr=False,
     )

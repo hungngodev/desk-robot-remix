@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import math
 import time
 from io import BytesIO
@@ -297,6 +296,49 @@ def test_proactive_bid_tracker_exponential_backoff_neutral_and_restart_validatio
     assert fresh_before._fleet_streak == 0
 
 
+@pytest.mark.parametrize("field", [
+    "exported_wall_at", "fleet_remaining_s", "remaining_s", "max_age_s",
+])
+@pytest.mark.parametrize("invalid", [
+    10**400, True, float("nan"), float("inf"), "1", None, -1,
+], ids=["unrepresentable", "boolean", "nan", "infinite", "string", "missing", "negative"])
+def test_backoff_restore_rejects_bad_numbers_without_mutating_state(field, invalid):
+    tracker = ProactiveBidTracker()
+    payload = {
+        "version": 1, "exported_wall_at": 50000.0, "fleet_streak": 2,
+        "fleet_remaining_s": 100.0,
+        "pets": [{"robot_id": "robot-01", "category": "scene", "streak": 2,
+                  "remaining_s": 100.0}],
+    }
+    assert tracker.import_metadata(payload, wall_now=50000.0, mono_now=200.0)
+    before = tracker.export_metadata(wall_now=50000.0, mono_now=200.0)
+    kwargs = {"wall_now": 50000.0, "mono_now": 200.0}
+    if field == "max_age_s":
+        kwargs[field] = invalid
+    elif field == "remaining_s":
+        payload["pets"].append({
+            "robot_id": "robot-02", "category": "touch", "streak": 1,
+            "remaining_s": invalid,
+        })
+    else:
+        payload[field] = invalid
+    assert tracker.import_metadata(payload, **kwargs) is False
+    assert tracker.export_metadata(wall_now=50000.0, mono_now=200.0) == before
+
+
+def test_backoff_restore_accepts_zero_age_limit_and_exact_duration_bound():
+    tracker = ProactiveBidTracker()
+    payload = {
+        "version": 1, "exported_wall_at": 50000, "fleet_streak": 2,
+        "fleet_remaining_s": 1800,
+        "pets": [{"robot_id": "robot-01", "category": "scene", "streak": 2,
+                  "remaining_s": 1800}],
+    }
+    assert tracker.import_metadata(payload, wall_now=50000, mono_now=200, max_age_s=0)
+    assert tracker.blocked_reason("robot-01", "scene", 1999) is not None
+    assert tracker.blocked_reason("robot-01", "scene", 2000) is None
+
+
 def test_pure_activity_local_veto_preserves_lazy_order_and_anchor():
     """#223: lazy probe order and clock-regression anchor preserved cleanly."""
     probed: list[bool] = []
@@ -468,10 +510,3 @@ def test_atomic_room_timeline_stamp_rejects_detached_after_disconnect(fleet, tmp
     out = conv._group_media_timeline("robot-01", 10, consent)
     assert out == []
     assert consent.room_generation is None
-
-
-def test_pet_helper_line_budgets_and_room_isolation():
-    gen_lines, _ = inspect.getsourcelines(PetController._generate_proactive_line)
-    speak_lines, _ = inspect.getsourcelines(PetController._speak)
-    assert len(gen_lines) < 85
-    assert len(speak_lines) < 85

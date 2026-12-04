@@ -840,7 +840,7 @@ async def test_motion_scoring_preserves_frame_accounting_and_one_hz_gate(
         comparisons.append((before, after))
         return 0.375
 
-    monkeypatch.setattr(bench, "_prepare", prepare)
+    monkeypatch.setattr(bench, "prepare_frame", prepare)
     monkeypatch.setattr(bench, "change_fraction", change)
     frames = [JPEG + bytes([i]) + b"\xff\xd9" for i in range(3)]
 

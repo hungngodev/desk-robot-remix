@@ -129,6 +129,29 @@ def _check_stepper_ancestor(manifest, attribution):
     ), "Missing stepper noncommercial ancestor warning"
 
 
+def test_tiny_engineer_wrapper_resolves_upstream_license_paths():
+    directory = CAD / "originals/tiny-engineer-head"
+    manifest = _load_original_manifest(directory)
+    text = (directory / "README.md").read_text(encoding="utf-8")
+    links = dict(re.findall(r"\[([^\]]+)\]\(([^)]+)\)", text))
+    upstream = f"https://github.com/jamro/tiny-engineer/blob/{manifest['commit']}/"
+    references = {
+        "MIT software license": "LICENSE",
+        "Upstream licensing scope": "LICENSING.md",
+        "CERN hardware license": "3d_models/LICENSE",
+        "mechanical notice": "3d_models/NOTICE",
+        "PCB license": "hardware/LICENSE",
+        "PCB notice": "hardware/NOTICE",
+        "Trademark policy": "TRADEMARK.md",
+        "REUSE mapping": "REUSE.toml",
+    }
+    for label, path in references.items():
+        assert links[label] == upstream + path
+    for label in ("hardware license", "hardware notice"):
+        assert (directory / links[label]).is_file()
+    _check_original_assets(directory, manifest)
+
+
 def test_original_cad_inventory_and_license_provenance():
     originals = CAD / "originals"
     attribution = (ROOT / "docs/ATTRIBUTION.md").read_text(encoding="utf-8")

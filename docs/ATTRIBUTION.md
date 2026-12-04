@@ -76,7 +76,7 @@ FETCH by **SECTOR 07 / Austin Dutenhoeffer** is an added appearance and assembly
 reference. [Creator's build article](https://projecthub.arduino.cc/sector_07/build-fetch-an-open-source-ai-robot-powered-by-arduino-uno-q-8092d1)
 and [video](https://www.youtube.com/watch?v=51q_WmbnJtQ) were reviewed. Page metadata
 assigns CC BY-NC 4.0 or later; no Fetch CAD, firmware, face graphics or voice
-assets are copied here. [Research and archive audit](research/2026-11-03-fetch-appearance.md).
+assets are copied here. [Research and archive audit](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-fetch-appearance.md).
 
 ## Realtime conversation references — 2026-11-03
 

@@ -7,8 +7,9 @@ pet controller has already accepted. No third audio, VLM or motor owner.
 """
 from __future__ import annotations
 
-import math
 from typing import Literal, TypedDict, TypeGuard
+
+from .json_strict import is_finite_number as is_finite_number
 
 SOUND_EVENT_KINDS = frozenset({"sound_clap", "whistle"})
 
@@ -50,16 +51,6 @@ def touch_burst_summary(counts: dict[str, int]) -> str:
     """Format stable sorted counts for bounded touch-burst summaries."""
     parts = [f"{kind}:{counts[kind]}" for kind in sorted(counts) if counts[kind] > 0]
     return ", ".join(parts)
-
-
-def is_finite_number(value: object) -> bool:
-    """Accept only native int/float values representable as finite floats."""
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def is_int_in_range(value: object, low: int, high: int) -> TypeGuard[int]:

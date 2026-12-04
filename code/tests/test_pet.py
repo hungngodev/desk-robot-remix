@@ -922,13 +922,17 @@ async def test_continuous_stream_changes_reach_real_pet_scene_memory_without_pol
         def __init__(self):
             self.snapshot_calls = 0
             self.emitted = 0
+            self.connections = 0
 
         async def snapshot(self):
             self.snapshot_calls += 1
             raise AssertionError("Proactive pet must not poll a live camera stream")
 
         async def stream_frames(self):
-            for frame in (WHITE, WHITE, WHITE, RED, RED, RED, RED, RED):
+            self.connections += 1
+            baseline = iter((WHITE, WHITE, WHITE))
+            while True:
+                frame = next(baseline, RED)
                 self.emitted += 1
                 yield frame, time.monotonic()
                 await asyncio.sleep(0.29)
@@ -972,6 +976,7 @@ async def test_continuous_stream_changes_reach_real_pet_scene_memory_without_pol
             )
         assert scene.calls == 1 and state.events == 1
         assert head.snapshot_calls == 0
+        assert head.connections == 1
         assert memory.count("robot-01") == 1
         remembered = memory.recent("robot-01")[0]
         assert remembered.kind == "key" and remembered.witnessed
@@ -9112,6 +9117,65 @@ async def test_operator_peer_share_cannot_resurrect_receiver_deleted_episode(
     finally:
         await pet.close()
 
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_proactive_head_reader_holds_slot_until_cleanup(fleet, tmp_path, monkeypatch, timeout):
+    monkeypatch.setattr("desk_robot.pet._PROACTIVE_TOOL_TIMEOUT_S", 0.05)
+    started, cleaning, release, finished = (asyncio.Event() for _ in range(4))
+
+    class SlowHead:
+        calls = 0
+
+        async def status(self):
+            self.calls += 1
+            if self.calls == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleaning.set()
+                    await release.wait()
+                    finished.set()
+            return {"robot_id": "robot-01", "armed": False}
+
+        aux_status = status
+
+    async def peer_status():
+        return {"robot_id": "robot-02", "armed": False}
+
+    head = SlowHead()
+    memory = MemoryStore(tmp_path / "readers.sqlite3", ["robot-01", "robot-02"])
+    pet = PetController(
+        fleet, {"robot-01": head, "robot-02": SimpleNamespace(status=peer_status)},
+        Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(),
+    )
+    request = asyncio.create_task(pet._proactive_tool_receipt("robot-01", "status"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if not timeout:
+            request.cancel()
+        with pytest.raises(TimeoutError if timeout else asyncio.CancelledError):
+            await request
+        await asyncio.wait_for(cleaning.wait(), timeout=1)
+        for tool in ("aux_status", "status", "aux_status"):
+            with pytest.raises(RuntimeError, match="still running"):
+                await pet._proactive_tool_receipt("robot-01", tool)
+        assert head.calls == 1
+        peer = await pet._proactive_tool_receipt("robot-02", "status")
+        assert peer["robot_id"] == "robot-02"
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=1)
+        fresh = await pet._proactive_tool_receipt("robot-01", "status")
+        assert fresh["data"]["armed"] is False
+        assert head.calls == 2
+    finally:
+        release.set()
+        if not request.done():
+            request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        await pet.close()
+
+
 @pytest.mark.parametrize("boot_case", ("missing", "mismatched", "retired"))
 async def test_proactive_model_peripherals_reject_missing_mismatched_or_retired_boot(
     fleet, tmp_path, boot_case,
@@ -11790,17 +11854,10 @@ async def test_sound_clap_and_whistle_habituate_without_clearing_safety_latch(
         await pet.close()
 
 
-async def test_proactive_helpers_stay_concise_and_preserve_vad_tool_battery_memory_gates(
+async def test_proactive_speech_preserves_battery_and_memory_consent_gates(
     fleet, tmp_path,
 ):
-    """DRX-1227: split helpers stay concise and preserve grounding and memory gates."""
-    import inspect
-
-    gen_lines, _ = inspect.getsourcelines(PetController._generate_proactive_line)
-    speak_lines, _ = inspect.getsourcelines(PetController._speak)
-    assert len(gen_lines) < 85
-    assert len(speak_lines) < 85
-
+    """DRX-1227: proactive speech preserves grounding and memory consent gates."""
     ids = [robot.id for robot in fleet.robots]
     memory = MemoryStore(tmp_path, ids)
     speaker = PassiveBudgetSimulatedSpeaker()

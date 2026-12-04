@@ -44,6 +44,7 @@ def native(monkeypatch):
 
 @pytest.fixture
 def bridge_only(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
     spec = importlib.util.spec_from_file_location(
         "test_desk_bridge_b2b",
         ROOT / "laptop/server/overlay/desk_robot_bridge.py",

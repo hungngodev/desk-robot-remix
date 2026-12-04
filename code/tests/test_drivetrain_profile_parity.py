@@ -83,10 +83,10 @@ def test_all_environments_classified_and_bench_sources_isolated():
         assert set(config[section]["build_src_filter"].split()) == {
             "-<*>", f"+<{source}_bench.cpp>",
         }
-    for name in ("esp32dev", "esp32_servo_center_bench"):
-        flags = _defines(config, f"env:{name}")
-        assert flags["STEPPER"] == flags["FULL_SENSORS"] == "0"
-    for name in ("esp32_stepper", "esp32_vl53l0x_bench"):
+    dc = _defines(config, "env:esp32dev")
+    assert dc["STEPPER"] == dc["FULL_SENSORS"] == "0"
+    assert _defines(config, "env:esp32_servo_center_bench")["FULL_SENSORS"] == "1"
+    for name in ("esp32_stepper", "esp32_vl53l0x_bench", "esp32_servo_center_bench"):
         flags = _defines(config, f"env:{name}")
         assert flags["STEPPER"] == "1"
         assert flags.get("STEPPER_HARDWARE_CUTOFF_QUALIFIED", "0") == "0"

@@ -52,7 +52,7 @@ def test_camera_bomb_warning_has_same_error_contract(monkeypatch):
 
 
 def test_corrupt_huffman_scan_passes_envelope_then_raises_oserror_on_decode():
-    from desk_robot.vision import _check_camera_jpeg
+    from desk_robot.vision import check_camera_jpeg
 
     valid = BytesIO()
     Image.new("RGB", (96, 96), (120, 40, 200)).save(valid, "JPEG")
@@ -62,14 +62,14 @@ def test_corrupt_huffman_scan_passes_envelope_then_raises_oserror_on_decode():
     sos_len = int.from_bytes(raw[sos + 2:sos + 4], "big")
     corrupt = raw[:sos + 2 + sos_len] + b"\xff\xc4\x00\x05\x00\xff\xd9"
     assert corrupt.startswith(b"\xff\xd8") and corrupt.endswith(b"\xff\xd9")
-    assert _check_camera_jpeg(corrupt, max_bytes=len(corrupt), decode=False) == (96, 96)
+    assert check_camera_jpeg(corrupt, max_bytes=len(corrupt), decode=False) == (96, 96)
     with pytest.raises(OSError):
-        _check_camera_jpeg(corrupt, max_bytes=len(corrupt), decode=True)
+        check_camera_jpeg(corrupt, max_bytes=len(corrupt), decode=True)
 
 
 def test_open_camera_jpeg_and_multimodal_prepare_close_bytes_streams(monkeypatch):
     from desk_robot import multimodal, vision
-    from desk_robot.vision import _check_camera_jpeg
+    from desk_robot.vision import check_camera_jpeg
 
     vision_streams = []
     multimodal_streams = []
@@ -88,7 +88,7 @@ def test_open_camera_jpeg_and_multimodal_prepare_close_bytes_streams(monkeypatch
     monkeypatch.setattr(multimodal, "BytesIO", track_multimodal)
 
     frame = _jpeg()
-    assert _check_camera_jpeg(frame, max_bytes=len(frame), decode=True) == (16, 16)
+    assert check_camera_jpeg(frame, max_bytes=len(frame), decode=True) == (16, 16)
     assert len(vision_streams) == 1 and all(s.closed for s in vision_streams)
 
     with pytest.raises(ValueError, match="Bounded JPEG"):
@@ -104,7 +104,7 @@ def test_open_camera_jpeg_and_multimodal_prepare_close_bytes_streams(monkeypatch
     sos_len = int.from_bytes(raw[sos + 2:sos + 4], "big")
     corrupt = raw[:sos + 2 + sos_len] + b"\xff\xc4\x00\x05\x00\xff\xd9"
     with pytest.raises(OSError):
-        _check_camera_jpeg(corrupt, max_bytes=len(corrupt), decode=True)
+        check_camera_jpeg(corrupt, max_bytes=len(corrupt), decode=True)
     assert len(vision_streams) == 2 and all(s.closed for s in vision_streams)
 
     # multimodal._prepare: success, malformed JPEG, encoder failure, and oversized output.

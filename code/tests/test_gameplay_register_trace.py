@@ -73,7 +73,7 @@ def _assert_trace(register: str, coverage: str) -> None:
 def documents() -> tuple[str, str]:
     return (
         (ROOT / "docs/source-map.md").read_text(encoding="utf-8"),
-        (ROOT / "agents/coverage.md").read_text(encoding="utf-8"),
+        (ROOT / "docs/records/requirements-coverage.md").read_text(encoding="utf-8"),
     )
 
 

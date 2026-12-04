@@ -8,7 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .sensor_event_contract import is_finite_number
+from .json_strict import is_finite_number
+from .json_strict import is_nonnegative_finite_number as _valid_stamp
 
 LifecycleState = Literal["paused", "running", "draining", "closed"]
 FloorState = Literal["unknown", "idle", "active", "hold"]
@@ -53,10 +54,6 @@ _COMPLETED_GRASP_RE = re.compile(
     r"\bi(?:'ve|\s+have)?\s+(?:just\s+)?(?:picked\s+up|grasped|lifted|grabbed)\b",
     re.IGNORECASE,
 )
-
-
-def _valid_stamp(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0.0
 
 
 @dataclass(frozen=True)
@@ -458,10 +455,11 @@ class ProactiveBidTracker:
             or payload.get("version") != 1
             or not _valid_stamp(wall_now)
             or not _valid_stamp(mono_now)
+            or not _valid_stamp(max_age_s)
         ):
             return False
         exported = payload.get("exported_wall_at")
-        if type(exported) not in (int, float) or not math.isfinite(exported):
+        if not _valid_stamp(exported):
             return False
         age = wall_now - float(exported)
         if age < 0 or age > max_age_s:
@@ -471,8 +469,7 @@ class ProactiveBidTracker:
         pets = payload.get("pets", [])
         if (
             type(fleet_streak) is not int or not 0 <= fleet_streak <= 5
-            or type(fleet_rem) not in (int, float) or not math.isfinite(fleet_rem)
-            or not 0 <= fleet_rem <= 1800.0
+            or not _valid_stamp(fleet_rem) or fleet_rem > 1800.0
             or not isinstance(pets, list) or len(pets) > 32
         ):
             return False
@@ -488,8 +485,7 @@ class ProactiveBidTracker:
                 not isinstance(rid, str) or not 1 <= len(rid) <= 40
                 or not isinstance(cat, str) or not 1 <= len(cat) <= 40
                 or type(streak) is not int or not 0 <= streak <= 5
-                or type(rem) not in (int, float) or not math.isfinite(rem)
-                or not 0 <= rem <= 1800.0
+                or not _valid_stamp(rem) or rem > 1800.0
             ):
                 return False
             rem_left = float(rem) - age

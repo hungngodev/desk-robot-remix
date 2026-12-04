@@ -16,18 +16,9 @@ from datetime import UTC, datetime
 
 from .calibration import parse_aware_utc_datetime
 from .dock_timing import DOCK_OBSERVATION_MAX_AGE_S, dock_age_is_fresh
+from .json_strict import is_finite_number as _finite_number
 from .spatial_frames import rotate_xy
-from .vision import _check_camera_jpeg
-
-
-def _finite_number(value: object) -> bool:
-    """Reject huge integers without leaking float conversion OverflowError."""
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
+from .vision import check_camera_jpeg
 
 
 @dataclass(frozen=True)
@@ -241,7 +232,7 @@ def detect_apriltag(
     # imdecode accepts other image formats and allocates the decoded raster.
     # Reuse the camera header gate before invoking the native decoder.
     try:
-        encoded_size = _check_camera_jpeg(jpeg, max_bytes=512000)
+        encoded_size = check_camera_jpeg(jpeg, max_bytes=512000)
     except (OSError, ValueError) as exc:
         raise ValueError("Invalid JPEG frame") from exc
     if (calibration.image_width_px is not None

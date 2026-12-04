@@ -398,7 +398,7 @@ class SpatialGrid:
         )
 
     def to_route_snapshot(self, *, now_us: int):
-        """Bridge the exact immutable fixture consumed by Guide 60."""
+        """Bridge the immutable occupancy snapshot consumed by the route planner."""
         from .route_planner import GridSnapshot
 
         return GridSnapshot(**vars(self.snapshot(now_us=now_us)))

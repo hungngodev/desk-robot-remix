@@ -97,14 +97,14 @@ optical short-range calibration and the mounting geometry are still pending.
 Select only one multiplexer lane at a time for reads and configuration. Confirm channel numbering in firmware, module
 supply, reset behavior, default mux address and **3.3 V signal pullups**. Generic
 boards vary; an IC voltage range does not establish breakout level shifting.
-No 5 V signal may enter a WROOM pin. Check total I²C pullup loading and use short
+No 5 V signal may enter a WROOM pin. Check total I²C pullup loading across all sixteen `0x70`/`0x71` mux lanes (`code/scripts/i2c_electrical_preflight.py`; 400 kHz Fast-mode 20–300 ns rise time, <= 3 mA sink, <= 0.4 V low level) and use short
 wires. A mux reset may recover a stuck downstream bus, but must leave motion
 latched stopped. No automatic resume follows recovery.
 
 Qualify four downward optical footprints beyond the relevant track contact
 patch, including pivot sweep, at the final mounting height. One forward beam
 covers only a limited obstacle region; it is not side/rear collision protection
-or gripper-distance feedback. Use [sensor requirements](../research/2026-11-03-cliff-sensors.md).
+or gripper-distance feedback. Use [sensor requirements](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-cliff-sensors.md).
 
 The current WROOM source includes MPU6050 and revision-aware optional
 BerryIMU raw six-axis drivers, immediate AT42QT1010 touch disarming,
@@ -129,7 +129,7 @@ SD J3 connection as specified for the actual shipped revision before using
 overlapping I2S pins. See [firmware source allocation](../../code/firmware/head/sense/README.md); physical
 qualification is still pending, and its SD slot must stay empty/disabled.
 
-[RIO's reference](../research/2026-11-03-sense-realtime-reuse.md) uses speaker
+[RIO's reference](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-sense-realtime-reuse.md) uses speaker
 BCLK7/LRC8/DIN9 and amplifier SD44. Those are **not** the compiled allocation
 above. Port software/reference handling to one checked map before wiring; do not
 mix the two tables or add an SD44 wire to the current build.
@@ -312,7 +312,7 @@ is no reason to buy expensive VL53L4CD boards. A real single-carrier trial
 on matte, black, reflective and transparent desktop surfaces at the actual
 mounting height is still needed before authorizing many units.
 No optical timing, stopping margin or material support is physically
-qualified. [Historical evidence](../research/2026-11-09-html-verification.md).
+qualified. [Historical evidence](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-09-html-verification.md).
 
 ## Five-channel sensor integration and measured local USB calibration
 

@@ -97,15 +97,6 @@ def quiet_voice_reason(
     )
 
 
-def quiet_voice_veto(
-    *, local_quiet: bool, scheduled_quiet: bool, human_active: Callable[[], bool],
-) -> bool:
-    """Compatibility predicate for callers that only require a boolean."""
-    return quiet_voice_reason(
-        local_quiet=local_quiet, scheduled_quiet=scheduled_quiet, human_active=human_active,
-    ) is not None
-
-
 def cooldown_pending(*, now: float, last: float, interval: float) -> bool:
     """Invalid clocks block optional budget; older epochs do not consume it."""
     if not _valid_clock_value(now) or not _valid_clock_value(interval):

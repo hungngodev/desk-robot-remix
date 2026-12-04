@@ -376,6 +376,26 @@ async def test_ollama_proactive_refuses_invalid_actions_and_tool_requests(output
             ])
 
 
+@pytest.mark.parametrize(
+    "raw_json",
+    [
+        '{"action":"silence","action":"speak","text":"hi","tool":"none"}',
+        '{"action":"silence","text":"NaN","tool":"none","extra":NaN}',
+    ],
+)
+async def test_ollama_proactive_refuses_duplicate_keys_and_nonfinite_json(raw_json):
+    def handle(request):
+        return httpx.Response(200, json={"message": {"content": raw_json}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        chat = OllamaChat(
+            SimpleNamespace(ollama_url="http://ollama.local:11434", ollama_model="local"),
+            client,
+        )
+        with pytest.raises(RuntimeError, match="Malformed proactive model decision"):
+            await chat.proactive_decision([{"role": "user", "content": "A genuine visual change"}])
+
+
 async def test_existing_xiaozhi_speaker_keeps_human_barge_distinct_from_operator_quiet(
     monkeypatch,
 ):

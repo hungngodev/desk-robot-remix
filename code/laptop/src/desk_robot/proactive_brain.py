@@ -14,7 +14,9 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal, TypedDict
 
 from .brain_context import memory_provenance_label
+from .json_strict import is_nonnegative_finite_number
 from .memory import FICTIONAL_MEMORY_KINDS, match_curated_fact
+from .object_targets import ObjectEvidence, valid_object_evidence
 
 
 class ProactiveContextData(TypedDict, total=False):
@@ -90,7 +92,7 @@ def invoke_proactive_decision(
 def _bounded_proactive_receipt(
     robot_id: str, source: str, selected: ProactiveContextData,
 ) -> ProactiveContextReceipt:
-    encoded = json.dumps(selected, ensure_ascii=True)
+    encoded = json.dumps(selected, ensure_ascii=True, allow_nan=False)
     if not selected or len(encoded) > 1400:
         raise RuntimeError("No bounded authenticated tool evidence")
     return {
@@ -232,22 +234,52 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
     if rstate is None:
         raise RuntimeError("Spatial state unavailable")
     origin_id = str(getattr(rstate, "origin_id", ""))
+    epoch = getattr(rstate, "epoch", None)
+    camera_grant = getattr(settings, "camera_consent_generation", 0)
+    host_boot = getattr(spatial, "host_boot_id", None)
+    hardware = _is_hardware(settings)
     seen: dict[str, dict[str, object]] = {}
+    newer_not_seen: dict[str, float] = {}
     for ev in reversed(getattr(rstate, "observations", ())):
         if (
-            getattr(ev, "source", None) != "camera_seen"
-            or getattr(ev, "origin_id", None) != origin_id
+            not isinstance(ev, ObjectEvidence)
+            or ev.robot_id != robot_id
+            or ev.origin_id != origin_id
+            or (ev.epoch is not None and ev.epoch != epoch)
+            or (ev.host_boot_id is not None and ev.host_boot_id != host_boot)
+            or (hardware and (
+                not valid_object_evidence(ev)
+                or ev.camera_grant != camera_grant
+                or ev.camera_boot != getattr(rstate, "camera_boot", None)
+            ))
+            or not is_nonnegative_finite_number(ev.seen_at_wall_s)
         ):
             continue
-        label = str(getattr(ev, "label", "")).strip()[:40]
+        label = ev.label.strip()[:40]
         key = label.lower()
         if not key or key in seen:
             continue
+        if ev.source == "camera_not_seen":
+            newer_not_seen.setdefault(key, ev.seen_at_wall_s)
+            continue
+        if (ev.source != "camera_seen" or not is_nonnegative_finite_number(ev.confidence)
+                or ev.confidence > 1):
+            continue
         seen[key] = {
             "label": label,
-            "floor_mm": list(ev.floor_mm) if getattr(ev, "floor_mm", None) is not None else None,
-            "projection_qualified": bool(getattr(ev, "projection_qualified", False)),
-            "confidence": round(float(getattr(ev, "confidence", 0.0)), 3),
+            "floor_mm": list(ev.floor_mm) if ev.floor_mm is not None else None,
+            "projection_qualified": ev.projection_qualified,
+            "confidence": round(ev.confidence, 3),
+            "seen_at_wall_s": ev.seen_at_wall_s,
+            "receipt_us": ev.receipt_us,
+            "captured_us": ev.captured_us,
+            "camera_boot": ev.camera_boot,
+            "frame_seq": ev.frame_seq,
+            "host_boot_id": ev.host_boot_id,
+            "camera_grant": ev.camera_grant,
+            "epoch": ev.epoch,
+            "current_presence": "unknown",
+            "newer_camera_not_seen_at_wall_s": newer_not_seen.get(key),
         }
         if len(seen) >= 3:
             break

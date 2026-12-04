@@ -16,6 +16,8 @@ import re
 from fractions import Fraction
 from pathlib import Path
 
+from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+
 ROOT = Path(__file__).resolve().parents[2]
 PLAN = ROOT / "docs/hardware/full-feature-plan.json"
 TOF = ROOT / "code/firmware/body/lib/TofBus/TofBus.cpp"
@@ -352,18 +354,12 @@ def audit(evidence: dict | None = None, plan: dict | None = None) -> dict:
     }
 
 
-def strict_electrical_evidence_object(pairs: list[tuple[str, object]]) -> dict:
-    """Reject overwritten measurements at every JSON nesting level."""
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate I2C electrical evidence key: " + key)
-        result[key] = value
-    return result
-
-
-def reject_nonfinite_electrical_constant(token: str) -> None:
-    raise ValueError("Nonfinite I2C electrical evidence constant: " + token)
+strict_electrical_evidence_object = make_unique_pairs_hook(
+    "Duplicate I2C electrical evidence key: ",
+)
+reject_nonfinite_electrical_constant = make_nonfinite_rejector(
+    "Nonfinite I2C electrical evidence constant: ",
+)
 
 
 def main() -> None:

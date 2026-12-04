@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 
 from aiohttp import web
+from desk_robot_json_strict import loads_strict
 
 try:
     from desk_robot.duplex_turn_arbiter import StopLatencyRecorder, StopLatencyTrace
@@ -82,7 +83,7 @@ async def encode_opus_owned(audio: bytes) -> list[bytes]:
 
 BRIDGE_SESSION_ID: str = secrets.token_hex(6)
 voice_event_timestamps: deque[tuple[int, int]] = deque(maxlen=128)
-# Retain the PR #7 device-specific generation fence for queued or encoding TTS.
+# Per-device interrupt generation fence for queued or encoding TTS.
 interrupt_generation: dict[str, int] = {}
 # Each real current-head human speech start supersedes tool results from
 # an older utterance. Unlike an audio decoder epoch, this stays stable across
@@ -275,23 +276,8 @@ def record_human_voice(conn, kind: str) -> bool:
 
 def _strict_trusted_json_object(name: str, error: str) -> dict:
     """Parse trusted fleet configuration without ambiguous JSON semantics."""
-    def object_pairs(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f"Duplicate JSON key: {key}")
-            result[key] = value
-        return result
-
-    def reject_constant(value):
-        raise ValueError(f"Non-finite JSON value: {value}")
-
     try:
-        value = json.loads(
-            os.environ.get(name, "{}"),
-            object_pairs_hook=object_pairs,
-            parse_constant=reject_constant,
-        )
+        value = loads_strict(os.environ.get(name, "{}"))
     except (TypeError, ValueError) as exc:
         raise ValueError(error) from exc
     if not isinstance(value, dict):
@@ -1356,6 +1342,8 @@ async def _handle_interrupt(request):
         raise RuntimeError("Robot is offline")
     interrupt_generation[device] = interrupt_generation.get(device, 0) + 1
     connection.client_abort = True
+    if revoke or monitor_lost:
+        _invalidate_tool_turn(device)
     # A normal VAD barge cancels just this response generation. An
     # operator explicitly revokes future unsolicited initiative. These
     # intents must never share a hidden quiet-mode side effect.

@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import secrets
 from collections.abc import Callable
 
@@ -13,6 +12,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .config import RobotConfig, Settings
+from .json_strict import is_finite_number, make_unique_pairs_hook
 
 MAX_REQUEST_BYTES = 64 * 1024
 BODY_TIMEOUT_SECONDS = 5.0
@@ -36,14 +36,7 @@ def require_configured_robot(settings: Settings, robot_id: str) -> RobotConfig |
     return None
 
 
-def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """Reject ambiguous member names before the decoder discards them (RFC 8259 §4)."""
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON member")
-        result[key] = value
-    return result
+_unique_json_object = make_unique_pairs_hook("Duplicate JSON member: ")
 
 
 def _safe_json_body(body: bytearray) -> bool:
@@ -64,7 +57,7 @@ def _safe_json_body(body: bytearray) -> bool:
                     pending.extend((item, depth + 1) for item in value)
             elif isinstance(value, str):
                 value.encode("utf-8")
-            elif isinstance(value, float) and not math.isfinite(value):
+            elif isinstance(value, float) and not is_finite_number(value):
                 return False
     except json.JSONDecodeError:
         # Preserve FastAPI's existing syntax-error response.

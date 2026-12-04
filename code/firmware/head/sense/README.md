@@ -8,7 +8,7 @@ markings, revision, working condition and assembled fit remain **uninspected**.
 A delivery notice is not a hardware acceptance test. This target is separate
 from the preserved CoreS3 and Freenove targets. No board is flashed.
 
-Keep this purchased board. [RIO reuse research](../../../../docs/research/2026-11-03-sense-realtime-reuse.md)
+Keep this purchased board. [RIO reuse research](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-sense-realtime-reuse.md)
 identifies software playback-reference/AEC code for Sense. The current
 SenseReferenceCodec is integrated, compiling, and supplies real microphone
 plus playback-reference PCM to the selected AFE. Acoustic timing remains

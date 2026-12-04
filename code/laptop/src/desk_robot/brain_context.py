@@ -110,7 +110,7 @@ def is_camera_derived_timeline_item(entry: object) -> bool:
     )
 
 
-_UNTRACKED_VOICE_GENERATIONS = object()
+UNTRACKED_VOICE_GENERATIONS = object()
 
 
 def live_asr_in_current_grant(
@@ -119,7 +119,7 @@ def live_asr_in_current_grant(
     now: float,
     enabled: bool,
     consent_started_at: float,
-    voice_turn_generations: object = _UNTRACKED_VOICE_GENERATIONS,
+    voice_turn_generations: object = UNTRACKED_VOICE_GENERATIONS,
     robot_id: str | None = None,
 ) -> bool:
     """Use the exact Mac source stamp, never a rounded display age.
@@ -131,7 +131,7 @@ def live_asr_in_current_grant(
     """
     if entry.get("channel") != "human_transcript":
         return True
-    if voice_turn_generations is not _UNTRACKED_VOICE_GENERATIONS:
+    if voice_turn_generations is not UNTRACKED_VOICE_GENERATIONS:
         owner = entry.get("robot_id") or robot_id
         entry_gen = entry.get("voice_turn_generation")
         if (

@@ -6,7 +6,7 @@ microphone, echo canceller, Gemini connection or streamed camera. It does not
 change the WROOM interlocks or grant permission to move.
 
 The active hardware is the user's purchased XIAO ESP32S3 Sense, existing OLED,
-external MAX98357/speaker and WROOM body. [Pinned reuse sources](../research/2026-11-03-sense-realtime-reuse.md)
+external MAX98357/speaker and WROOM body. [Pinned reuse sources](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-sense-realtime-reuse.md)
 provide the device AEC and native live-session integration direction. Keep the
 current compiled [Sense pin map](../../code/firmware/head/sense/README.md) until the port
 is reviewed. No additional microphone or replacement board is required now.

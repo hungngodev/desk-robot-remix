@@ -64,7 +64,8 @@ def test_agents_and_plan_reconciled_with_cap_drivetrain_workflow_and_eight_tof_l
     plan = (ROOT / "docs/PLAN.md").read_text(encoding="utf-8")
     assert "$50" not in plan
     assert "$50" not in agents
-    assert "$300.00" in agents and "$226.21" in agents and "$13.67" in agents
+    assert "docs/hardware/full-feature-plan.json" in _link_targets(agents)
+    assert "prior spend and current totals" in agents
     assert "$300.00" in plan and "$226.21" in plan and "$13.67" in plan
     assert "28BYJ-48" in agents and "ULN2003" in agents
     assert "currently UNRESOLVED" not in agents

@@ -17,6 +17,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .json_strict import is_finite_number, make_nonfinite_rejector, make_unique_pairs_hook
 from .serial_device import is_local_serial_path, require_local_serial_device
 from .soil_calibration import SoilCalibration
 
@@ -57,17 +58,8 @@ class RoomObservation:
     soil_calibration: SoilCalibration | None = field(default=None, repr=False, compare=False)
 
 
-def _pairs(items: list[tuple[str, object]]) -> dict:
-    result = {}
-    for key, value in items:
-        if key in result:
-            raise ValueError("Duplicate room station JSON property")
-        result[key] = value
-    return result
-
-
-def _reject_constant(value: str) -> None:
-    raise ValueError(f"Nonfinite room JSON token {value}")
+_pairs = make_unique_pairs_hook("Duplicate room station JSON property: ")
+_reject_constant = make_nonfinite_rejector("Nonfinite room JSON token ")
 
 
 def _uint(value: object, *, zero: bool = True) -> int:
@@ -77,16 +69,8 @@ def _uint(value: object, *, zero: bool = True) -> int:
 
 
 def _number(value: object, low: float, high: float) -> float:
-    if type(value) not in (float, int):
+    if not is_finite_number(value):
         raise ValueError("Invalid room sensor number")
-    # Python may raise OverflowError while converting a large JSON integer
-    # to float for isfinite(). A malformed USB sample is a rejected frame,
-    # never a reason to tear down the station reader and reconnect.
-    try:
-        if not math.isfinite(value):
-            raise ValueError("Invalid room sensor number")
-    except OverflowError as exc:
-        raise ValueError("Invalid room sensor number") from exc
     if not low <= value <= high:
         raise ValueError("Room sensor reading out of range")
     return float(value)

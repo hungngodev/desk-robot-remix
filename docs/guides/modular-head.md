@@ -19,7 +19,7 @@ Keep the Sense for voice and continuous video. The selected digital playback
 uses one MAX98357A I²S amplifier and a separately qualified speaker; the
 photographed HiLetgo PAM8403 is an analog spare, not a direct I²S substitute.
 See the [parts list](../hardware/parts.md) and historical
-[supplier comparison](../research/2026-11-03-head-budget.md).
+[supplier comparison](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-head-budget.md).
 Inspect the complete actual Sense kit before making mounts or audio connections.
 
 ## Reuse drivers, change the board configuration
@@ -44,7 +44,7 @@ integration, **not** evidence of fitted-speaker AEC alignment, audible stopping,
 or preservation of a human's first words. The exact board, enclosure and
 firmware must still pass the [physical audio acceptance](audio-barge-in.md)
 at both speaking distances. Reuse the documented
-[RIO exact-Sense AEC and cancellation work](../research/2026-11-03-sense-realtime-reuse.md)
+[RIO exact-Sense AEC and cancellation work](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/research/2026-11-03-sense-realtime-reuse.md)
 and [Sense AEC port procedure](sense-aec-port.md); RIO's speaker pins differ
 from ours and its Arduino code is not a drop-in ESP-IDF binary. RIO captured
 requested stills, whereas the current Sense uses consented continuous
@@ -72,7 +72,7 @@ not a compile report for the current PR head. Recheck the exact current ESP-IDF
 before flashing. The earlier Freenove merged image is not a Sense image; never
 truncate or substitute it. Firmware installation/private/build scripts accept
 `--board sense`, using a separate ignored `xiaozhi-sense` copy.
-[Implementation milestone](../plans/2026-11-03-active-desk-pet.md#milestone-4--sense-head-and-original-face).
+[Implementation milestone](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/plans/2026-11-03-active-desk-pet.md#milestone-4--sense-head-and-original-face).
 
 ## Face and interaction
 

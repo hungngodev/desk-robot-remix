@@ -12,7 +12,6 @@ from desk_robot.initiative_policy import (
     event_identity,
     event_window_has_capacity,
     quiet_voice_reason,
-    quiet_voice_veto,
     receipt_veto,
 )
 
@@ -40,16 +39,18 @@ def test_receipt_veto_preserves_age_and_precedence(offered, quiet_at, human_at, 
 @pytest.mark.parametrize("scheduled", [False, True])
 @pytest.mark.parametrize("human", [False, True])
 def test_quiet_voice_is_independent_of_cooldown(local, scheduled, human):
-    assert quiet_voice_veto(
+    assert (quiet_voice_reason(
         local_quiet=local, scheduled_quiet=scheduled, human_active=lambda: human,
-    ) is (local or scheduled or human)
+    ) is not None) is (local or scheduled or human)
 
 
 def test_quiet_does_not_query_human_floor():
     def unexpected():
         pytest.fail("local quiet must short-circuit the human-floor probe")
 
-    assert quiet_voice_veto(local_quiet=True, scheduled_quiet=False, human_active=unexpected)
+    assert quiet_voice_reason(
+        local_quiet=True, scheduled_quiet=False, human_active=unexpected,
+    ) is not None
 
 
 @pytest.mark.parametrize(
@@ -208,10 +209,10 @@ def test_expired_speech_budget_does_not_override_quiet(interval, quiet):
         now=1000.0 + interval, previous_event_at=-math.inf,
         fleet_spoken_at=1000.0, event_window=3.0, speech_interval=interval,
     ) is None
-    assert quiet_voice_veto(
+    assert (quiet_voice_reason(
         local_quiet=quiet == "manual", scheduled_quiet=quiet == "scheduled",
         human_active=lambda: quiet == "human",
-    )
+    ) is not None)
 
 
 def test_camera_scene_signature_preserves_spatial_relations_and_paraphrases():

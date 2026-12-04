@@ -202,6 +202,7 @@ target_compile_options(stored_cliff_calibration_tests PRIVATE -Wall -Wextra -Wpe
 add_executable(servo_center_bench_tests tests/servo_center_bench_tests.cpp)
 target_include_directories(servo_center_bench_tests PRIVATE
     tests/fakes/servo_bench include lib/ServoCenterBench lib/ReplyTxQueue)
+target_compile_definitions(servo_center_bench_tests PRIVATE DESK_ROBOT_STEPPER=1)
 target_compile_features(servo_center_bench_tests PRIVATE cxx_std_11)
 target_compile_options(servo_center_bench_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(vl53l0x_bench_tests tests/vl53l0x_bench_tests.cpp)

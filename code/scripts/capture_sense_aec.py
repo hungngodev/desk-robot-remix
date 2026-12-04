@@ -23,6 +23,8 @@ import urllib.request
 import wave
 from pathlib import Path
 
+from desk_robot.json_strict import make_unique_pairs_hook
+
 RATE = 16_000
 FRAMES = 4 * RATE
 BYTES = FRAMES * 2 * 2
@@ -93,15 +95,10 @@ def _json_response(opener, url: str, token: str, *, method: str = "GET",
         raw = response.read(8193)
     if len(raw) > 8192:
         raise ValueError("Oversized Sense capture status")
-    def unique_keys(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("Duplicate Sense capture status field")
-            result[key] = value
-        return result
-
-    data = json.loads(raw, object_pairs_hook=unique_keys)
+    data = json.loads(
+        raw,
+        object_pairs_hook=make_unique_pairs_hook("Duplicate Sense capture status field: "),
+    )
     if type(data) is not dict:
         raise ValueError("Malformed Sense capture status")
     return data

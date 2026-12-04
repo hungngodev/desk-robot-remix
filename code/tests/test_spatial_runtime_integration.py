@@ -1057,7 +1057,7 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
 
     root = Path(__file__).resolve().parents[2]
     source_map = (root / "docs/source-map.md").read_text(encoding="utf-8")
-    coverage = (root / "agents/coverage.md").read_text(encoding="utf-8")
+    coverage = (root / "docs/records/requirements-coverage.md").read_text(encoding="utf-8")
     product_def = (root / "docs/product-definition.md").read_text(encoding="utf-8")
 
     f036_src = next(

@@ -1,5 +1,6 @@
 """Fast Mac CI must not be queued behind a long physical firmware build."""
 
+import os
 import shlex
 import subprocess
 from pathlib import Path
@@ -124,11 +125,11 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         if step.get("name") == "Prevent partial repository trees"
     )
     counts = {
-        "code/laptop/src": 53, "code/laptop/server": 7,
-        "code/tests": 223, "code/scripts": 36,
-        "code/firmware/head": 67, "code/firmware/body": 82,
-        "code/firmware/room_station": 19, "code/firmware/dock": 2,
-        "docs": 215, "agents": 245,
+        "code/laptop/src": 75, "code/laptop/server": 9,
+        "code/tests": 350, "code/scripts": 40,
+        "code/firmware/head": 120, "code/firmware/body": 100,
+        "code/firmware/room_station": 25, "code/firmware/dock": 2,
+        "docs": 150,
     }
     sentinels = (
         ".agent3d/fixture", ".github/fixture", ".gitignore", "AGENTS.md",
@@ -136,6 +137,10 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         "code/firmware/body/include/BodyPins.h",
         "code/firmware/head/sense/config.h", "docs/hardware/full-feature-plan.json",
         "docs/records/verification.md", "code/laptop/src/desk_robot/handling.py",
+        "agents/README.md", "docs/README.md", "docs/product-definition.md",
+        "docs/source-map.md", "docs/ATTRIBUTION.md",
+        "docs/records/requirements-coverage.md", "docs/records/physical-trials.csv",
+        "docs/reviews/100_page_procedure_trace.json",
     )
     for name in sentinels:
         path = tmp_path / name
@@ -155,17 +160,44 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
     def verify():
         return subprocess.run(
             ["bash", "-e", "-c", guard], cwd=tmp_path, capture_output=True, text=True,
+            env={
+                **os.environ, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
+                "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
+                "GIT_CONFIG_VALUE_0": "",
+            },
         )
 
     git("init", "-q")
     git("add", ".")
     assert verify().returncode == 0
+    for name in ("agents/README.md", "docs/records/requirements-coverage.md"):
+        document = tmp_path / name
+        document.unlink()
+        assert verify().returncode != 0
+        document.touch()
+        git("rm", "--cached", "-f", name)
+        assert verify().returncode != 0
+        git("add", name)
     for scope in ("code/firmware/room_station", "code/firmware/dock"):
         git("rm", "-r", "--cached", "-f", scope)
         partial = verify()
         assert partial.returncode != 0
         assert f"{scope} has only 0 tracked files" in partial.stdout
         git("add", scope)
+    for i in range(35):
+        git("rm", "--cached", "-f", f"docs/fixture-{i}")
+    docs_partial = verify()
+    assert docs_partial.returncode != 0
+    assert "docs has only" in docs_partial.stdout
+    for i in range(35):
+        git("add", f"docs/fixture-{i}")
+    for i in range(60):
+        git("rm", "--cached", "-f", f"code/tests/fixture-{i}")
+    root_partial = verify()
+    assert root_partial.returncode != 0
+    assert ". has only" in root_partial.stdout
+    for i in range(60):
+        git("add", f"code/tests/fixture-{i}")
     notice = tmp_path / "THIRD_PARTY_NOTICES.md"
     notice.unlink()
     git("rm", "--cached", "-f", "THIRD_PARTY_NOTICES.md")

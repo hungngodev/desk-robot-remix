@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import httpx
 from desk_robot.dock_ir import dock_beacon_code, validate_ir
 from desk_robot.dock_timing import DOCK_OBSERVATION_MAX_AGE_MS, dock_age_is_fresh
+from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
 
 POSITION_LABELS = ("left", "center", "right")
 REFLECTION_LABEL = "reflection_only"
@@ -176,18 +177,10 @@ def append_trial_rows(path: Path, rows: list[dict], *, robot_id: str | None = No
         os.close(descriptor)
 
 
-def _unique_trial_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """Reject ambiguous labels, timestamps and nested optical receiver facts."""
-    fields: dict[str, object] = {}
-    for key, value in pairs:
-        if key in fields:
-            raise ValueError("Duplicate terminal IR trial JSON field: " + key)
-        fields[key] = value
-    return fields
-
-
-def _reject_nonfinite_trial_json(token: str) -> None:
-    raise ValueError("Nonfinite terminal IR trial JSON constant: " + token)
+_unique_trial_fields = make_unique_pairs_hook("Duplicate terminal IR trial JSON field: ")
+_reject_nonfinite_trial_json = make_nonfinite_rejector(
+    "Nonfinite terminal IR trial JSON constant: ",
+)
 
 
 def _validated_trial_row(row: object) -> dict:

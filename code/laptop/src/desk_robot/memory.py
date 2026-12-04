@@ -18,6 +18,7 @@ import sqlite3
 import stat
 import time
 import unicodedata
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -965,6 +966,7 @@ class MemoryStore:
         confidence: float = 1.0,
         camera_provenance: CameraProvenance | None = None,
         relay_token: str | None = None,
+        can_commit: Callable[[], bool] | None = None,
     ) -> bool:
         """Retain one episode; duplicates cannot rewrite its evidence kind.
 
@@ -1096,6 +1098,9 @@ class MemoryStore:
                      identity[1] if identity is not None else None,
                      str(identity[2]) if identity is not None else None),
                 )
+            if can_commit is not None and not can_commit():
+                db.rollback()
+                return False
             return retained
 
     def retract_peer_copy(

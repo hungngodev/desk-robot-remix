@@ -23,7 +23,8 @@ from urllib.parse import urlsplit
 
 import httpx
 from desk_robot.calibration import Calibration
-from desk_robot.grasp_feedback import _fresh_jaw_sequence, force_observation
+from desk_robot.grasp_feedback import force_observation, fresh_jaw_sequence
+from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
 
 _ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
 
@@ -56,18 +57,10 @@ def _safe_aux_endpoint(base_url: str, robot: str) -> str:
 
 
 
-def _strict_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """Refuse contradictory operator-entered calibration provenance."""
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Repeated jaw calibration JSON field: " + key)
-        result[key] = value
-    return result
-
-
-def _reject_nonfinite_json_constant(token: str) -> None:
-    raise ValueError("Nonfinite jaw calibration JSON constant: " + token)
+_strict_json_object = make_unique_pairs_hook("Repeated jaw calibration JSON field: ")
+_reject_nonfinite_json_constant = make_nonfinite_rejector(
+    "Nonfinite jaw calibration JSON constant: ",
+)
 
 
 def load_source_calibration(path: Path) -> dict:
@@ -114,7 +107,7 @@ def propose_force_limits(phases: dict[str, list[tuple[int, int]]]) -> dict:
     # It wraps from 0xffffffff to 1 without making a fresh frame stale.
     # Reuse the same half-range ordering as the live safety-critical grasp;
     # duplicate, backward and reset/replayed samples remain unacceptable.
-    if any(not _fresh_jaw_sequence(new, old)
+    if any(not fresh_jaw_sequence(new, old)
            for old, new in zip(history, history[1:], strict=False)):
         raise ValueError("FSR readings must come from distinct forward hardware conversions")
     base, touch, upper = (medians[name] for name in ("free", "contact", "upper"))
@@ -260,7 +253,7 @@ async def capture(
             boot_state["boot_id"] = boot
         # A cached conversion may appear at a manual phase boundary.
         # Do not assign it to two loads, or overlook conflicting ADC data.
-        if seen is None or _fresh_jaw_sequence(seq, seen[1]):
+        if seen is None or fresh_jaw_sequence(seq, seen[1]):
             samples.append((adc, seq))
             seen = (adc, seq)
             if boot_state is not None:

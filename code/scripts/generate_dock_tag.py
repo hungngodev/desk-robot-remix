@@ -15,6 +15,8 @@ import tempfile
 from pathlib import Path
 from xml.etree import ElementTree
 
+from desk_robot.json_strict import make_unique_pairs_hook
+
 ROOT = Path(__file__).resolve().parents[2]
 SCAD = ROOT / "docs/cad/remixes/dock/dock_passive_fit.scad"
 ASSIGNMENTS = ROOT / "docs/cad/remixes/dock/tag_assignments.json"
@@ -31,15 +33,9 @@ def read_marker_assignments(path: Path = ASSIGNMENTS, *,
     This is a candidate print manifest, not camera pose or motion approval.
     Validate the entire five-dock set before printing any single marker.
     """
-    def reject_duplicate_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        fields: dict[str, object] = {}
-        for key, value in pairs:
-            if key in fields:
-                raise ValueError(
-                    "Duplicate dock marker assignment JSON field: " + key
-                )
-            fields[key] = value
-        return fields
+    reject_duplicate_fields = make_unique_pairs_hook(
+        "Duplicate dock marker assignment JSON field: ",
+    )
 
     try:
         if raw is None:

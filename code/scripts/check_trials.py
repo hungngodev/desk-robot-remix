@@ -10,6 +10,8 @@ import sys
 from datetime import date
 from pathlib import Path
 
+from desk_robot.json_strict import make_finite_float_parser
+
 # Bounded A5 object/mechanism envelope derived from docs/guides/first-gripper-test.md,
 # docs/records/verification.md (>=10 mm lift, >=3 s hold of flat key / wrapped candy),
 # and docs/cad/originals/forklift (fork_lift_e 11.8 mm / fork_lift_f 14.3 mm geometry
@@ -51,11 +53,7 @@ def _is_placeholder_label(value: str) -> bool:
     return any(pattern in norm for pattern in _PLACEHOLDER_PATTERNS)
 
 
-def _finite_json_float(raw: str) -> float:
-    value = float(raw)
-    if not math.isfinite(value):
-        raise ValueError("Nonfinite A5 run manifest number")
-    return value
+_finite_json_float = make_finite_float_parser("Nonfinite A5 run manifest number: ")
 
 
 def _validate_run_manifest(

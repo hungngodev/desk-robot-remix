@@ -16,6 +16,7 @@ import numpy as np
 from numpy.typing import NDArray
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+from .json_strict import make_unique_pairs_hook
 from .private_files import is_private_robot_id, read_private_text, replace_private_text
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -162,14 +163,7 @@ def check_expiry_deadline(
     return new_deadline, False
 
 
-def _unique_calibration_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """Do not silently choose a physical permission or geometry value."""
-    fields: dict[str, object] = {}
-    for key, value in pairs:
-        if key in fields:
-            raise ValueError(f"Duplicate calibration JSON field: {key}")
-        fields[key] = value
-    return fields
+_unique_calibration_json_fields = make_unique_pairs_hook("Duplicate calibration JSON field: ")
 
 
 class Calibration(BaseModel):
