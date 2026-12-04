@@ -1,8 +1,38 @@
 # One complete desk pet: protected 1S power and autonomous dock acceptance
 
-Status November 10, 2026: **source-verified electrical design references, NOT an assembled or physically verified charger**. This retains all selected sensors, both 28BYJ48 motors, both MG90S, XIAO Sense, I2S speaker and the 5-pet expansion design. No powered contact or battery connection has been tested.
+Status December 4, 2026: **source-verified electrical design references, NOT an assembled or physically verified charger**. This retains all selected sensors, both 28BYJ48 motors, both MG90S, XIAO Sense, I2S speaker and the 5-pet expansion design. No powered contact or battery connection has been tested.
 
-## What the actual source documents say
+## Frozen source architecture for the first robot
+
+The current `cap_power` entry in the canonical purchase register explicitly
+targets a **protected 1S pack with real NTC, BQ24075 power-path candidate,
+and a separately qualified 5 V buck-boost converter**. This is ONE
+source architecture for selection, not a selected purchasable charger PCB,
+battery or motor rail. The historical BQ24074 comparison below remains a source reference.
+Do not add more charger chip candidates until an actual carrier revision,
+protection circuit, NTC connection, battery discharge/PCM trip,
+connector/wire current ratings, output peaks and printed fit can be screened
+together. BQ24075's possible 5.6 V OUT makes a step-up-only 5 V board
+unsuitable. Dock contacts remain physically disconnected/unenergized;
+neither `PGOOD` nor `CHG` is a pack-current sensor.
+
+## Current BQ24075 block architecture
+
+```text
+5V bench supply (CURRENT LIMITED) or protected dock input
+    -> correctly polarized, recessed, keyed contact pair
+    -> input fuse, reverse/backfeed protection, transient protection
+    -> measured charger IN (TI BQ24075 power-path candidate)
+             | -> protected matched 1S battery via BAT and NTC
+             | -> system/load node OUT (battery-dependent, up to 5.6V)
+                    -> selected peak-qualified 5V buck-boost converter
+                           -> regulated, separately fused 5V motors/servos/speaker/head
+                    -> measured quiet 3.3V regulator for accessory sensors
+    -> PGOOD + CHG open-drain status via 3.3V MCP23017 inputs
+    -> independent left/right normally closed seat-switch inputs
+```
+
+## Historical BQ24074 and step-up reference comparison
 
 1. TI BQ24074 is a genuine single-cell Li-ion/LiPo **linear** charger with dynamic power path, configurable input/charge current up to 1.5A, PGOOD/CHG open-drain status and NTC temperature input. Datasheet https://www.ti.com/lit/ds/symlink/bq24074.pdf . Never confuse the battery charger's **OUT** with a fixed 5V, 3A motor rail.
 2. Adafruit published an open-source [BQ24074 reference PCB](https://github.com/adafruit/Adafruit-BQ24074-PCB) and [pinout/load-sharing guidance](https://learn.adafruit.com/adafruit-bq24074-universal-usb-dc-solar-charger-breakout?view=all). It is a useful *source/reference*, not a generic module certification. Its LOAD output is no more than about 4.4V and the board's load sharing budget is up to 1.5A. The vendor says its 2-pin battery connector is for its own compatible cells; do not assume generic JST polarity or safe substitution. Licenses and vendor notices are retained.
@@ -35,38 +65,7 @@ at `code/scripts/power_preflight.py::screen_bq2407x_output_path`; a
 passing screen is only part of source qualification and cannot certify
 an assembled battery or regulator.
 
-## Single-robot block architecture requiring review
-
-```text
-5V bench supply (CURRENT LIMITED) or protected dock input
-    -> correctly polarized, recessed, keyed contact pair
-    -> input fuse, reverse/backfeed protection, transient protection
-    -> measured charger IN (TI BQ24074 class power-path)
-             | -> protected matched 1S battery via BAT and NTC
-             | -> system/load node OUT (~battery voltage, not 5V)
-                    -> selected peak-qualified 5V buck-boost converter
-                           -> separately fused 5V motors/servos/speaker/head
-                    -> measured quiet 3.3V regulator for accessory sensors
-    -> PGOOD + CHG open-drain status via 3.3V MCP23017 inputs
-    -> independent left/right normally closed seat-switch inputs
-```
-
 **Electrical limit resolved on paper, actual pack and dock still unqualified:** TI's programmable charger *input current* and *battery charge current* are limited to 1.5 A; the separate up-to-4.5 A OUT figure applies only under the datasheet's specified electrical conditions, including possible **battery supplement**. It is not an additional 4.5 A dock input or a guaranteed continuous output from the 5 V adapter. These are different limits: 4.5 A at OUT is **not** a guarantee of 4.5 A of sustained dock-adapter power or successful net battery charging. Dynamic power-path management can reduce charging current, and the battery can supplement the system load. Board copper, temperature, cell discharge rating and charger thermal regulation must also be qualified. A CHG-active indication does **not** prove net battery charging. Qualified dock behavior must keep motors disarmed and measure *all remaining WiFi, camera, display and audio peaks*, boost input current and signed battery current. If the real load cannot remain within the source, device, board, battery and thermal limits simultaneously, choose a qualified higher-capacity power-path design or a validated dock power mode; do not parallel unqualified modules or trust the BQ status pin. Reference: TI BQ24074 electrical specifications, https://www.ti.com/lit/ds/symlink/bq24074.pdf .
-
-## Frozen source architecture for the first robot
-
-The current `cap_power` entry in the canonical purchase register explicitly
-targets a **protected 1S pack with real NTC, BQ24075 power-path candidate,
-and a separately qualified 5 V buck-boost converter**. This is ONE
-source architecture for selection, not a selected purchasable charger PCB,
-battery or motor rail. The BQ24074 circuit above is a datasheet comparison
-and must not silently replace the BQ24075 variant in the register.
-Do not add more charger chip candidates until an actual carrier revision,
-protection circuit, NTC connection, battery discharge/PCM trip,
-connector/wire current ratings, output peaks and printed fit can be screened
-together. BQ24075's possible 5.6 V OUT makes a step-up-only 5 V board
-unsuitable. Dock contacts remain physically disconnected/unenergized;
-neither `PGOOD` nor `CHG` is a pack-current sensor.
 
 ## Five volt converter topology is a hard purchasing gate
 
