@@ -455,10 +455,11 @@ class ProactiveBidTracker:
             or payload.get("version") != 1
             or not _valid_stamp(wall_now)
             or not _valid_stamp(mono_now)
+            or not _valid_stamp(max_age_s)
         ):
             return False
         exported = payload.get("exported_wall_at")
-        if type(exported) not in (int, float) or not math.isfinite(exported):
+        if not _valid_stamp(exported):
             return False
         age = wall_now - float(exported)
         if age < 0 or age > max_age_s:
@@ -468,8 +469,7 @@ class ProactiveBidTracker:
         pets = payload.get("pets", [])
         if (
             type(fleet_streak) is not int or not 0 <= fleet_streak <= 5
-            or type(fleet_rem) not in (int, float) or not math.isfinite(fleet_rem)
-            or not 0 <= fleet_rem <= 1800.0
+            or not _valid_stamp(fleet_rem) or fleet_rem > 1800.0
             or not isinstance(pets, list) or len(pets) > 32
         ):
             return False
@@ -485,8 +485,7 @@ class ProactiveBidTracker:
                 not isinstance(rid, str) or not 1 <= len(rid) <= 40
                 or not isinstance(cat, str) or not 1 <= len(cat) <= 40
                 or type(streak) is not int or not 0 <= streak <= 5
-                or type(rem) not in (int, float) or not math.isfinite(rem)
-                or not 0 <= rem <= 1800.0
+                or not _valid_stamp(rem) or rem > 1800.0
             ):
                 return False
             rem_left = float(rem) - age
