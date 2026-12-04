@@ -16,7 +16,7 @@ from typing import Any, Literal, TypedDict
 from .brain_context import memory_provenance_label
 from .json_strict import is_nonnegative_finite_number
 from .memory import FICTIONAL_MEMORY_KINDS, match_curated_fact
-from .object_targets import ObjectEvidence
+from .object_targets import ObjectEvidence, valid_object_evidence
 
 
 class ProactiveContextData(TypedDict, total=False):
@@ -92,7 +92,7 @@ def invoke_proactive_decision(
 def _bounded_proactive_receipt(
     robot_id: str, source: str, selected: ProactiveContextData,
 ) -> ProactiveContextReceipt:
-    encoded = json.dumps(selected, ensure_ascii=True)
+    encoded = json.dumps(selected, ensure_ascii=True, allow_nan=False)
     if not selected or len(encoded) > 1400:
         raise RuntimeError("No bounded authenticated tool evidence")
     return {
@@ -247,7 +247,11 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
             or ev.origin_id != origin_id
             or (ev.epoch is not None and ev.epoch != epoch)
             or (ev.host_boot_id is not None and ev.host_boot_id != host_boot)
-            or (hardware and ev.camera_grant != camera_grant)
+            or (hardware and (
+                not valid_object_evidence(ev)
+                or ev.camera_grant != camera_grant
+                or ev.camera_boot != getattr(rstate, "camera_boot", None)
+            ))
             or not is_nonnegative_finite_number(ev.seen_at_wall_s)
         ):
             continue
@@ -258,7 +262,8 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
         if ev.source == "camera_not_seen":
             newer_not_seen.setdefault(key, ev.seen_at_wall_s)
             continue
-        if ev.source != "camera_seen" or not is_nonnegative_finite_number(ev.confidence):
+        if (ev.source != "camera_seen" or not is_nonnegative_finite_number(ev.confidence)
+                or ev.confidence > 1):
             continue
         seen[key] = {
             "label": label,

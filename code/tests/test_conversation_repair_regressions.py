@@ -62,10 +62,16 @@ async def test_proactive_memory_permission_dispatch_failure_is_closed_and_recove
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retire_at", ["release", "write", "cancel", None])
+@pytest.mark.parametrize(("retire_at", "invalidate"), [
+    ("release", "human"), ("write", "human"), ("cancel", "human"), (None, "human"),
+    ("release", "regrant"), ("write", "regrant"),
+    ("release", "memory_revision"), ("write", "memory_revision"),
+])
 async def test_proactive_history_requires_current_turn_after_transmission(
-    fleet, tmp_path, monkeypatch, retire_at,
+    fleet, tmp_path, monkeypatch, retire_at, invalidate,
 ):
+    fleet.mode = "hardware"
+    fleet.voice_memory_tools_enabled = True
     class Chat:
         async def proactive_decision(self, history, *, tools=None):
             return {"action": "speak", "text": "A quiet moment.", "mood": "none"}
@@ -76,8 +82,11 @@ async def test_proactive_history_requires_current_turn_after_transmission(
     loop = asyncio.get_running_loop()
 
     class Speaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
         @asynccontextmanager
-        async def session(self, robots):
+        async def session(self, robots, *, passive=False):
+            assert passive is True
             yield
             sent.set()
             if retire_at == "release":
@@ -133,7 +142,14 @@ async def test_proactive_history_requires_current_turn_after_transmission(
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         elif retire_at is not None:
-            turn[0] += 1
+            if invalidate == "human":
+                turn[0] += 1
+            elif invalidate == "regrant":
+                fleet.voice_memory_tools_enabled = False
+                fleet.voice_memory_tools_enabled = True
+            else:
+                revisions = conversation._private_memory_generation
+                revisions["robot-01"] = revisions.get("robot-01", 0) + 1
         allow_session_exit.set()
         allow_write.set()
         if retire_at != "cancel":

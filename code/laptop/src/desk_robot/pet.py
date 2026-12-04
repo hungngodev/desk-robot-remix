@@ -5042,6 +5042,7 @@ class PetController:
             state = states.get(robot_id)
             origin = getattr(state, "origin_id", None)
             epoch = getattr(state, "epoch", None)
+            camera_boot = getattr(state, "camera_boot", None)
 
             def spatial_current() -> bool:
                 return (
@@ -5051,6 +5052,7 @@ class PetController:
                     is state
                     and getattr(state, "origin_id", None) == origin
                     and getattr(state, "epoch", None) == epoch
+                    and getattr(state, "camera_boot", None) == camera_boot
                 )
 
             return spatial_current

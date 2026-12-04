@@ -6,6 +6,7 @@ import asyncio
 import json
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -95,7 +96,10 @@ async def test_ollama_proactive_decision_scopes_tools_and_blocks_second_inspect(
         assert captured[2]["format"]["properties"]["tool"]["enum"] == ["none"]
 
 
-async def test_tool_added_private_context_is_retired_while_model_finishes(settings, tmp_path):
+@pytest.mark.parametrize("invalidate", ["revision", "regrant"])
+async def test_tool_added_private_context_is_retired_while_model_finishes(
+    settings, tmp_path, invalidate,
+):
     settings.voice_memory_tools_enabled = True
     ids = [robot.id for robot in settings.robots]
     robot_id = ids[0]
@@ -121,7 +125,11 @@ async def test_tool_added_private_context_is_retired_while_model_finishes(settin
     ))
     try:
         await asyncio.wait_for(entered.wait(), timeout=1)
-        conversation._private_memory_generation[robot_id] = 1
+        if invalidate == "revision":
+            conversation._private_memory_generation[robot_id] = 1
+        else:
+            settings.voice_memory_tools_enabled = False
+            settings.voice_memory_tools_enabled = True
         finish.set()
         assert await task is None
     finally:
@@ -160,6 +168,89 @@ def test_spatial_recall_keeps_acquisition_and_newer_negative_as_history(settings
     assert sighting["newer_camera_not_seen_at_wall_s"] == 105.0
     assert sighting["current_presence"] == "unknown"
     assert data["navigation_authorized"] is False
+
+
+@pytest.mark.parametrize("changed", [
+    {"robot_id": "robot-02"}, {"origin_id": "old-origin"}, {"epoch": 99},
+    {"camera_boot": 99}, {"host_boot_id": "old-host"}, {"camera_grant": 99},
+    {"receipt_us": None}, {"frame_seq": 0}, {"label": None},
+    {"confidence": float("nan")}, {"confidence": 1.1}, {"floor_mm": (True, 2)},
+])
+def test_hardware_spatial_recall_rejects_invalid_or_retired_observations(
+    settings, tmp_path, changed,
+):
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot_id = settings.robots[0].id
+    spatial = SpatialRuntime(settings, MemoryStore(tmp_path, [robot_id]))
+    state = spatial.states[robot_id]
+    evidence = ObjectEvidence(
+        robot_id, "key", "camera_seen", 100.0, receipt_us=110,
+        origin_id=state.origin_id, epoch=state.epoch, anchor_id=state.anchor_id,
+        calibration_id=state.calibration_id, camera_boot=state.camera_boot,
+        host_boot_id=spatial.host_boot_id, camera_grant=settings.camera_consent_generation,
+        frame_seq=5, captured_us=100, confidence=0.9,
+    )
+    owner = SimpleNamespace(settings=settings, spatial=spatial)
+    state.observations.append(evidence)
+    assert len(proactive_spatial_recall_receipt(owner, robot_id)["data"]["spatial_recall"][
+        "sightings"
+    ]) == 1
+    state.observations[:] = [replace(evidence, **changed)]
+    assert proactive_spatial_recall_receipt(owner, robot_id)["data"]["spatial_recall"][
+        "sightings"
+    ] == []
+
+
+@pytest.mark.parametrize("invalidate", ["regrant", "camera_boot", "origin"])
+async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
+    settings, tmp_path, invalidate,
+):
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot_id = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [robot_id])
+    spatial = SpatialRuntime(settings, memory)
+    state = spatial.states[robot_id]
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if tools:
+                return {"action": "inspect", "text": "", "tool": "spatial_recall"}
+            entered.set()
+            await finish.wait()
+            return {"action": "speak", "text": "I recall a key.", "tool": "none"}
+
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(settings, Chat(), speaker, memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    pet.spatial = spatial
+    pet.voice_monitor_ready = True
+    pet.states[robot_id].enabled = True
+    generation = pet.states[robot_id].generation
+    task = asyncio.create_task(pet._speak(
+        robot_id, SceneChange("touch_tap", "Where was the key?", 1.0), generation,
+        offered_at=time.monotonic(),
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if invalidate == "regrant":
+            settings.voice_vision_tools_enabled = False
+            settings.voice_vision_tools_enabled = True
+        elif invalidate == "camera_boot":
+            state.camera_boot += 1
+        else:
+            state.origin_id = "new-origin"
+        finish.set()
+        await asyncio.wait_for(task, timeout=1)
+        assert pet.states[robot_id].last_error is None
+        assert speaker.spoken == []
+        assert memory.count(robot_id) == 0
+    finally:
+        finish.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await pet.close()
 
 
 async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, tmp_path):
