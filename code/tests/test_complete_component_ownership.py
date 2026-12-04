@@ -186,9 +186,9 @@ def test_max30102_compiled_fifo_layout_is_disclosed_not_qualified():
 def test_architecture_locks_three_compute_owners():
     """AGENTS.md and the hardware plan lock exactly Mac, XIAO Sense, and WROOM32."""
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert "Mac = one orchestration" in agents
-    assert "XIAO ESP32S3 Sense = selected head" in agents
-    assert "WROOM32 = selected deterministic body" in agents
+    assert "The Mac owns orchestration" in agents
+    assert "XIAO ESP32S3 Sense own the microphone" in agents
+    assert "WROOM32 owns local motor inhibition" in agents
     plan, owners = _sources()
     assert set(plan["bus"]["body_gpio"]) and set(plan["bus"]["sense_gpio"])
     assert owners["pet_roles"]["xiao_sense"]["source"]

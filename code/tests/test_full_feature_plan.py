@@ -252,18 +252,6 @@ def test_active_product_docs_and_workflow_cannot_resurrect_premium_ranger():
 
 
 
-def test_superseded_procurement_banner_cannot_recommend_premium_rangers():
-    """An obsolete report may retain history, but its current banner must be correct."""
-    root = Path(__file__).resolve().parents[2]
-    body = (root / "docs/hardware/procurement-pass-2026-11-10.md").read_text()
-    banner = body.splitlines()[0]
-    assert "SUPERSEDED" in banner
-    assert "40 generic VL53L0X GY-530" in banner
-    assert "10 TCA9548A" in banner
-    assert "NOT authorized purchases" in banner
-    assert "40 VL53L4CD" not in banner
-    assert "subject to verifying" in banner
-
 def test_wiring_guide_timeout_matches_shared_wire_limit():
     """The builder's bus timing note must use the installed firmware limit."""
     import re

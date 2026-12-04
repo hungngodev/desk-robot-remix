@@ -21,8 +21,8 @@ The [source map](docs/source-map.md) identifies implementation owners and upstre
 ## Runtime ownership
 
 - The Mac owns orchestration, per-robot SQLite memory, tool scheduling and speech priority.
-- Xiaozhi and the XIAO Sense own the microphone, AEC, camera and physical speaker path.
-- WROOM owns local motor inhibition, bounded motion, watchdogs and explicit rearm.
+- Xiaozhi and the XIAO ESP32S3 Sense own the microphone, AEC, camera and physical speaker path.
+- WROOM32 owns local motor inhibition, bounded motion, watchdogs and explicit rearm.
 - Local safety and STOP preempt human turns, current tools and optional initiative.
   Human speech preempts optional speech and camera work across the fleet.
 - Preserve robot identity, connection, consent and turn generations through every await.
@@ -36,6 +36,10 @@ The [source map](docs/source-map.md) identifies implementation owners and upstre
 
 - Use [the machine plan](docs/hardware/full-feature-plan.json) for selected hardware.
   Shopping views and harness exports derive from it.
+- Retain the selected 28BYJ-48 and ULN2003 first-robot drivetrain. DC profile
+  watchdog coverage does not establish stepper cutoff protection.
+- Buy only cost-justified generic VL53L0X variants qualified by the machine plan.
+  Budget, prior spend and current totals belong in the canonical procurement records.
 - Preserve all eight isolated VL53L0X lanes and the selected profile's local safety gates.
   A known accessory mux must be isolated before critical ranging.
 - Preserve cutoff, bumper, fuel, dock, force and cliff requirements of each profile.

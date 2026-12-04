@@ -2680,12 +2680,12 @@ def test_dock_kit_and_station_aliases_require_exact_parent_binding():
     ))
 
 
-def test_readme_atomic_regeneration_preserves_existing_views_on_failure(tmp_path):
-    """Failed generator invocation in root README command must leave artifacts intact."""
+def test_documented_atomic_regeneration_preserves_existing_views_on_failure(tmp_path):
+    """Failed documented regeneration must leave existing artifacts intact."""
     import re
 
     root = mod.PLAN.parents[2]
-    readme = (root / "README.md").read_text(encoding="utf-8")
+    readme = (root / "code/README.md").read_text(encoding="utf-8")
     blocks = re.findall(r"```sh\n(.*?)```", readme, re.S)
     regen = next(b for b in blocks if "--format markdown" in b and "mv " in b)
 

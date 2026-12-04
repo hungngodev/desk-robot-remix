@@ -13,6 +13,7 @@ import re
 from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -116,6 +117,17 @@ def test_original_html_section_crosswalk_is_preserved():
     assert [section_id for _, section_id, _ in rows] == EXPECTED_SECTION_IDS
     docs = SOURCE_MAP.parent.resolve()
     for _, section_id, target in rows:
+        if target.startswith("https://"):
+            archived = urlsplit(target)
+            assert archived.netloc == "github.com", section_id
+            prefix = (
+                "/hungngodev/desk-robot-remix/blob/"
+                "c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/"
+            )
+            assert archived.path.startswith(prefix), (section_id, target)
+            assert ".." not in Path(archived.path).parts, section_id
+            assert not archived.query and not archived.fragment, section_id
+            continue
         path = (docs / target).resolve()
         assert path.is_relative_to(docs), section_id
         assert path.is_file(), (section_id, target)

@@ -3,6 +3,11 @@
 Start with [the complete robot builder route](guides/one-complete-robot.md).
 The first complete unit includes one robot, its dock and one shared station.
 
+**Not assembled or certified.** Check the [live host verification workflow](https://github.com/hungngodev/desk-robot-remix/actions/workflows/host-verification.yml).
+CI must be assessed at the exact PR head. A passed host job cannot qualify
+physical hardware. Keep bulk purchases, loaded robot movement and powered charging on HOLD
+until their independent physical gates pass.
+
 | Need | Current source |
 | --- | --- |
 | Requirements and accepted features | [Product definition](product-definition.md) |
