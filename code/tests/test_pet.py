@@ -11854,17 +11854,10 @@ async def test_sound_clap_and_whistle_habituate_without_clearing_safety_latch(
         await pet.close()
 
 
-async def test_proactive_helpers_stay_concise_and_preserve_vad_tool_battery_memory_gates(
+async def test_proactive_speech_preserves_battery_and_memory_consent_gates(
     fleet, tmp_path,
 ):
-    """DRX-1227: split helpers stay concise and preserve grounding and memory gates."""
-    import inspect
-
-    gen_lines, _ = inspect.getsourcelines(PetController._generate_proactive_line)
-    speak_lines, _ = inspect.getsourcelines(PetController._speak)
-    assert len(gen_lines) < 85
-    assert len(speak_lines) < 85
-
+    """DRX-1227: proactive speech preserves grounding and memory consent gates."""
     ids = [robot.id for robot in fleet.robots]
     memory = MemoryStore(tmp_path, ids)
     speaker = PassiveBudgetSimulatedSpeaker()

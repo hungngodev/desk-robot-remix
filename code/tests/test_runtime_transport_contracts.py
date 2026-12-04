@@ -32,6 +32,7 @@ from desk_robot.route_planner import (
     revalidate_route_step,
 )
 from desk_robot.runtime import Runtime, _bounded_monitor_stop
+from desk_robot.simulator import SimulatedChat, SimulatedScene, SimulatedSpeaker
 from desk_robot.transport import BODY_STATUS_PROTOCOL, HeadError, HttpHead
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -561,7 +562,9 @@ async def test_camera_start_failure_does_not_launch_room_reader(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["status", "aux_status"])
 @pytest.mark.parametrize("tool_robot", ["robot-01", "robot-02"])
-async def test_human_vad_cancels_optional_tool_without_waiting_for_transport(tool, tool_robot):
+async def test_human_vad_cancels_optional_tool_without_waiting_for_transport(
+    fleet, tmp_path, tool, tool_robot,
+):
     entered = asyncio.Event()
     cancelled = asyncio.Event()
     release = asyncio.Event()
@@ -588,26 +591,12 @@ async def test_human_vad_cancels_optional_tool_without_waiting_for_transport(too
         finally:
             speech_stopped.set()
 
-    robot_ids = ("robot-01", "robot-02")
-    settings = SimpleNamespace(robots=[SimpleNamespace(id=rid) for rid in robot_ids])
-    conversation = Conversation.__new__(Conversation)
-    conversation.stop_generation = 0
-    conversation.speaker_stop_unconfirmed = False
+    settings = fleet
+    memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
+    conversation = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
     conversation._active = asyncio.create_task(simulated_group_speech())
-    pet = PetController.__new__(PetController)
-    pet.conversation = conversation
-    pet.heads = {tool_robot: SimpleNamespace(status=slow_read, aux_status=slow_read)}
-    pet._states = {
-        rid: SimpleNamespace(deferred_speech_candidate=None, deferred_speech_task=None)
-        for rid in robot_ids
-    }
-
-    def pet_status(robot_id):
-        return {"robot_id": robot_id}
-
-    pet.status = pet_status
-    pet._vision_preemption_epoch = 0
-    pet._vision_inflight = None
+    heads = {tool_robot: SimpleNamespace(status=slow_read, aux_status=slow_read)}
+    pet = PetController(settings, heads, conversation, memory, SimulatedScene())
     pet._speech_participants = {tool_robot}
     receipt = asyncio.create_task(pet._proactive_tool_receipt(tool_robot, tool))
     pet._speech_task = receipt
@@ -646,6 +635,7 @@ async def test_human_vad_cancels_optional_tool_without_waiting_for_transport(too
         await asyncio.gather(*tasks, return_exceptions=True)
         if entered.is_set():
             await asyncio.wait_for(finished.wait(), timeout=1)
+        await pet.close()
 
     # A cancellation-resistant transport can return, but the receipt owner
     # remains retired and cannot hand that result to the old model turn.

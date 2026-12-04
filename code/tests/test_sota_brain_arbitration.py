@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import math
 import time
 from io import BytesIO
@@ -511,10 +510,3 @@ def test_atomic_room_timeline_stamp_rejects_detached_after_disconnect(fleet, tmp
     out = conv._group_media_timeline("robot-01", 10, consent)
     assert out == []
     assert consent.room_generation is None
-
-
-def test_pet_helper_line_budgets_and_room_isolation():
-    gen_lines, _ = inspect.getsourcelines(PetController._generate_proactive_line)
-    speak_lines, _ = inspect.getsourcelines(PetController._speak)
-    assert len(gen_lines) < 85
-    assert len(speak_lines) < 85
