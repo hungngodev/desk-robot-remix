@@ -94,12 +94,12 @@ lens offsets. The blank `Measured mm` cells above intentionally remain
 blank. Use these numbers to prepare reversible CAD fit coupons, then inspect
 the physical revision before releasing printed parts.
 
-1. [ElectroPeak GY-530 VL53L0X carrier SEN-19-006](https://electropeak.com/gy-530-vl53l0x-laser-range-finder) is listed as
-   **10.5 by 13.3 mm**, with a seller advertised minimum ranging distance of
+1. [TENSTAR GY-530 VL53L0X carrier CJVL53L0XV2](https://www.aliexpress.com/item/1005008660297436.html) uses a double-hole
+   **24.6 by 12.0 mm** purple carrier outline ([pinout reference](https://www.espboards.dev/sensors/vl53l0xv2/)), housed in a **25.0 by 12.0 mm** CAD candidate envelope, with a firmware minimum ranging distance of
    **30 mm**. The actual optical center, lens-to-surface standoff, mounting
-   angle and pad-side 3.3 V SDA/SCL pullups are still unmeasured. A nominal
-   13.5 mm optical mounting height cannot be declared a working floor read
-   against a 30 mm published minimum.
+   angle, M3 ear pitch, and pad-side 3.3 V SDA/SCL pullups are still unmeasured. A nominal
+   10.5 mm bracket optical center height cannot be declared a working floor read
+   against a 30 mm published minimum. *(Historical note: compact ElectroPeak SEN-19-006 at 10.5 by 13.3 mm was previously prototyped before switching to the double-hole CJVL53L0XV2 carrier.)*
 2. Selected mux: [SparkFun Qwiic Mux Breakout - 8 Channel (TCA9548A) BOB-16784](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html)
    (two per robot: range mux `0x70` and accessory mux `0x71`, per [full-feature-plan.json](../hardware/full-feature-plan.json)),
    listed in the SparkFun Eagle dimensional drawing as **55.1 by 36.0 by 4.7 mm**

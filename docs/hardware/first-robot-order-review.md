@@ -6,7 +6,7 @@ Source review date: 2026-11-30. Selected drivetrain: guarded stepper. One fuel g
 
 This is the complete role inventory for choosing orders before delivery. Listing prices and reported stock do not prove received stock, delivered cost, physical qualification, or purchase approval.
 
-**Priced subset only: $226.21.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
+**Priced subset only: $226.69.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
 
 ## Required checkout work
 
@@ -29,7 +29,7 @@ This is the complete role inventory for choosing orders before delivery. Listing
 | robot:imu | 1 | 0 | At least one reported; BerryIMU preserved as spare | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:head_touch | 1 | 0 | At least one photographed; retain as independent local stop | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:max30102 | 1 | 0 | Original user HTML says this is APPROVED as a robot-mounted paw pad and claims about five are already owned. Independent photo audit did not establish exact stock. No purchase before recount and module voltage check. Use WROOM I2C 0x57, not Sense GPIO41/42 PDM mic. | ESTIMATED_STOCK_RECOUNT_PENDING |
-| robot:cliff_obstacle | 8 | 8 | Eight ElectroPeak SEN-19-006 GY-530 VL53L0X positions. Obtain one sample first and match its PCB revision for the other seven. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:cliff_obstacle | 8 | 8 | Eight TENSTAR CJVL53L0XV2 double-hole GY-530 VL53L0X positions. Obtain one 2-piece sample pack first and match its PCB revision for the remaining boards. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:i2c_mux | 2 | 2 | Two SparkFun BOB-16784 TCA9548A red boards. Leave the range mux at 0x70 and close ADR0 for accessory mux 0x71. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:amp | 1 | 1 | DFRobot DFR0954 MAX98357A I2S mono amplifier for the Sense head. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:speaker | 1 | 1 | Challenge CS20-02P110-04-1X, rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W. DigiKey 2603-CS20-02P110-04-1X-ND. | CURRENT_QUOTE_REQUIRED |
@@ -183,23 +183,24 @@ State: **ESTIMATED_STOCK_RECOUNT_PENDING**. Vendor/SKU: unselected / unselected.
 
 ### robot:cliff_obstacle
 
-Eight ElectroPeak SEN-19-006 GY-530 VL53L0X positions. Obtain one sample first and match its PCB revision for the other seven.
+Eight TENSTAR CJVL53L0XV2 double-hole GY-530 VL53L0X positions. Obtain one 2-piece sample pack first and match its PCB revision for the remaining boards.
 
-State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: ElectroPeak / SEN-19-006.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: TENSTAR ROBOT / CJVL53L0XV2.
 
-[Selected product](https://electropeak.com/gy-530-vl53l0x-laser-range-finder)
+[Selected product](https://www.aliexpress.com/item/1005008660297436.html)
 
-Listed unit price $1.44 observed 2026-11-30: Seller page lists in stock without a reserved quantity. Reconfirm the actual variant, quantity and checkout total.
+Listed unit price $1.50 observed 2026-12-04: Seller page lists 2pcs CJVL53L0X option in stock at $2.99 ($1.50/pc) without a reserved quantity. Reconfirm the actual variant, quantity and checkout total.
 
-The seller identifies this exact GY-530 as a 10.5 × 13.3 mm VL53L0X carrier with 2.8–5 V supply. The WROOM uses the ST chip at 0x29 on eight separate 0x70 mux lanes.
+The listing and CJVL53L0XV2 pinout guide describe a 24.6 × 12.0 mm double-hole purple VL53L0X carrier (25.0 × 12.0 mm CAD envelope) with 2.6–5.5 V supply and onboard 2.8 V LDO. The WROOM uses the ST chip at 0x29 on eight separate 0x70 mux lanes.
 
 - Source owner: [code/firmware/body/lib/TofBus/TofBus.cpp](../../code/firmware/body/lib/TofBus/TofBus.cpp)
 - Verification source: [code/firmware/body/tests/tof_mux_tests.cpp](../../code/firmware/body/tests/tof_mux_tests.cpp)
 - Source classification: `local_guarded_ranger_source`. These are source references; this generator does not run tests or qualify the received part.
-- [Compatibility source 1](https://electropeak.com/gy-530-vl53l0x-laser-range-finder)
-- [Compatibility source 2](https://www.st.com/resource/datasheet/vl53l0x.pdf)
-- Sourcing: Confirm the supplier can ship the same PCB revision for all eight. The displayed eight-unit price is a cost projection.
-- After delivery: Verify the sample chip identity, SDA/SCL pull-up voltage, short-range floor readings and loaded desk-edge response before obtaining seven matching boards.
+- [Compatibility source 1](https://www.aliexpress.com/item/1005008660297436.html)
+- [Compatibility source 2](https://www.espboards.dev/sensors/vl53l0xv2/)
+- [Compatibility source 3](https://www.st.com/resource/datasheet/vl53l0x.pdf)
+- Sourcing: Confirm the AliExpress listing ships the exact CJVL53L0XV2 purple double-hole PCB revision for all eight. Minimum pack size is 2 pieces ($2.99, $1.50/pc); the displayed eight-unit price is a cost projection.
+- After delivery: Verify the sample chip identity, SDA/SCL pull-up voltage, short-range floor readings and loaded desk-edge response before obtaining matching boards for the remaining positions.
 
 ### robot:i2c_mux
 

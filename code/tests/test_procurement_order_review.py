@@ -115,8 +115,8 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     result = review()
     lines = result["priced_purchase_lines"]
     assert len({line["cost_role_key"] for line in lines}) == len(lines)
-    assert sum(line["line_price_cents"] for line in lines) == 22621
-    assert result["listed_priced_partial_subtotal_usd"] == "226.21"
+    assert sum(line["line_price_cents"] for line in lines) == 22669
+    assert result["listed_priced_partial_subtotal_usd"] == "226.69"
     assert result["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert result["exact_overage_for_user_approval_usd"] is None
     assert result["prototype_cap_usd"] == "300.00"
@@ -124,7 +124,7 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     assert sum(line["sku"] == "ES-12129-v1" for line in lines) == 1
     assert sum(line["sku"] == "4082" for line in lines) == 1
     assert sum(line["sku"] == "BOB-16784" for line in lines) == 1
-    assert sum(line["sku"] == "SEN-19-006" for line in lines) == 1
+    assert sum(line["sku"] == "CJVL53L0XV2" for line in lines) == 1
     assert sum(line["sku"] == "BO-10143" for line in lines) == 1
     assert sum(line["sku"] == "ES-13522" for line in lines) == 1
     assert sum(line["sku"] == "GST18A05-P1J" for line in lines) == 1
@@ -228,7 +228,7 @@ def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
 
     parsed = json.loads(json_runs[0].stdout)
     assert parsed["prototype_cap_usd"] == "300.00"
-    assert parsed["listed_priced_partial_subtotal_usd"] == "226.21"
+    assert parsed["listed_priced_partial_subtotal_usd"] == "226.69"
     assert parsed["known_prior_paid_usd"] == "13.67"
     assert parsed["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert parsed["exact_overage_for_user_approval_usd"] is None
@@ -263,5 +263,5 @@ def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
     assert md_runs[0].stdout == md_runs[1].stdout
     assert md_runs[0].stdout.startswith("# First robot, dock and shared station: ordering review")
     assert "$300.00" in md_runs[0].stdout
-    assert "$226.21" in md_runs[0].stdout
+    assert "$226.69" in md_runs[0].stdout
     assert md_runs[0].stdout == release.render_first_robot_order_review(parsed)

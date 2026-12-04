@@ -237,7 +237,7 @@ def test_documented_procurement_views_execute_without_release_authority():
 
 
 _PILOT_SKUS = {
-    "SEN-19-006", "COM-05-067", "SEN-25-020", "SEN-24-027", "COM-05-045",
+    "CJVL53L0XV2", "COM-05-067", "SEN-25-020", "SEN-24-027", "COM-05-045",
     "COM-05-093", "DFR0954", "D2F-01L3", "CS20-02P110-04-1X", "2873",
     "BOB-13282", "TSOP38438", "TSAL6200",
 }

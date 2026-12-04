@@ -30,6 +30,7 @@ def test_changed_selected_plan_identity_is_held(role, replacement):
     ("cliff_obstacle", "model", "VL53L0X / VL53L4CD"),
     ("cliff_obstacle", "sku", "VL6180X"),
     ("cliff_obstacle", "product_name", "SEN-19-018"),
+    ("cliff_obstacle", "sku", "SEN-19-006"),
     ("cliff_obstacle", "model", "TCRT5000"),
     ("imu", "manufacturer", "BerryIMU"),
     ("imu", "model", "Berry-IMU v3"),

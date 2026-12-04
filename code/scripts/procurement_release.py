@@ -40,7 +40,7 @@ PLAN = ROOT / "docs/hardware/full-feature-plan.json"
 
 # A vendor-specific reference is not necessarily a final production carrier.
 SOURCE_REFERENCES = {
-    "cliff_obstacle": ("ElectroPeak", "SEN-19-006", "https://electropeak.com/gy-530-vl53l0x-laser-range-finder"),
+    "cliff_obstacle": ("TENSTAR ROBOT", "CJVL53L0XV2", "https://www.aliexpress.com/item/1005008660297436.html"),
     "i2c_mux": ("Generic", "TCA9548A", "https://www.ti.com/product/TCA9548A"),
     "mcp23017": ("Generic", "MCP23017", "https://www.microchip.com/en-us/product/MCP23017"),
     "amp": ("Generic", "MAX98357A", "https://www.analog.com/en/products/max98357a.html"),
@@ -50,7 +50,7 @@ SOURCE_REFERENCES = {
 # Never accept merely chip-compatible replacements for these exact carrier
 # choices in a fully signed cart. A substitution needs a reviewed BOM edit.
 FIXED_SOURCE_SKUS = {
-    "cliff_obstacle": ("ElectroPeak", "SEN-19-006"),
+    "cliff_obstacle": ("TENSTAR ROBOT", "CJVL53L0XV2"),
     "speaker": ("Challenge Electronics", "CS20-02P110-04-1X"),
 }
 
@@ -1374,11 +1374,11 @@ def first_robot_projection(report: dict) -> dict:
 # ElectroPeak carrier samples are independently linked product candidates.
 # None of these listings verifies PCB revision, shipping, or US landed price.
 PILOT_SAMPLE_PRODUCTS = {
-    "cliff_obstacle": ("VL53L0X GY-530 small carrier candidate ElectroPeak SEN-19-006",
-                       "ElectroPeak", "SEN-19-006",
-                       "https://electropeak.com/gy-530-vl53l0x-laser-range-finder", 1, 1.44),
-    # Source checked 2026-11-18: one PCB sample first, then approve seven
-    # matching units only after 3.3V/I2C and short-range desk-edge trials.
+    "cliff_obstacle": ("VL53L0X GY-530 double-hole carrier candidate TENSTAR CJVL53L0XV2",
+                       "TENSTAR ROBOT", "CJVL53L0XV2",
+                       "https://www.aliexpress.com/item/1005008660297436.html", 1, 1.50),
+    # Source checked 2026-12-04: $2.99 / 2pcs ($1.50/pc) purple CJVL53L0XV2
+    # double-hole pack; qualify a sample first, then remaining units.
     "i2c_mux": (
         "TCA9548A 8 channel 3.3V compatible I2C multiplexer",
         "ElectroPeak", "COM-05-067",
@@ -1446,6 +1446,7 @@ PILOT_SAMPLE_PRODUCTS = {
 # Generic ElectroPeak carriers and Newark's switch listing have no established
 # manufacturer here; leave that fact unknown until a board/package is verified.
 PILOT_IDENTIFIED_BRANDS = {
+    "cliff_obstacle": "TENSTAR ROBOT",
     "amp": "DFRobot",
     "speaker": "Challenge Electronics",
     "sensor_3v3": "Pololu",
@@ -1621,6 +1622,7 @@ def first_robot_pilot_samples(report: dict) -> dict:
 # These are storefronts of the source-locked sample URLs, not inferred
 # shipping group discounts. Listing host and manufacturer can differ.
 _PILOT_STOREFRONT_BY_HOST = {
+    "www.aliexpress.com": "AliExpress",
     "electropeak.com": "ElectroPeak",
     "www.dfrobot.com": "DFRobot",
     "www.newark.com": "Newark",

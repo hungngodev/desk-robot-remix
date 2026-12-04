@@ -12,10 +12,10 @@ head_bridge_y=46;
 head_mount_x=39;
 head_mount_y=32;
 head_wire_clearance=20;
-// Selected pilot GY-530 (ElectroPeak SEN-19-006) nominal PCB outline.
+// Selected pilot GY-530 (TENSTAR CJVL53L0XV2 double-hole) nominal PCB outline (24.6 x 12.0 mm within 25.0 x 12.0 mm envelope).
 // Lens center, holes, connector overhang and true mounting height UNMEASURED.
-tof_pcb_w=10.5;
-tof_pcb_h=13.3;
+tof_pcb_w=25.0;
+tof_pcb_h=12.0;
 tof_lens_d=6;
 oled_pcb_x=27;
 oled_pcb_y=27;

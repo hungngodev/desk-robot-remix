@@ -93,9 +93,9 @@ Keep a separate sealed microphone-to-exterior passage with its own compliant gas
 
 **Fusion 360 workflow for complete robot**: follow [FUSION_ONE_ROBOT_ASSEMBLY.md](../FUSION_ONE_ROBOT_ASSEMBLY.md). Ground the original 28BYJ48 SMARS chassis, import existing wheel/track/lift/Bluino pinion and rack/Sparky head STL meshes individually in millimeters, assemble with real moving joints, and then insert these adapter meshes as candidate geometry. The head must face exactly forward; camera, mic, speaker and all 8 ToF lens sweeps need clear view. Measure real screw spacing, lens offsets, servo horn and pack before changing these parameters. Use **Mesh > Convert Mesh** only where an editable solid is needed. Native Fusion components for adapter plates are preferable to stretching the original gripper gear teeth.
 
-**Sensor mounting hold:** The nominal 10.5 mm GY-530 carrier is too
-narrow for the former assumed paired screw slots, which overlapped the lens
-aperture. Those unmeasured holes were removed from `tof_adjustable`.
+**Sensor mounting hold:** The former 10.5 mm pilot carrier was too
+narrow for the old assumed screw slots (which overlapped the lens
+aperture), and the switched 24.6 x 12.0 mm (`25.0 x 12.0 mm` CAD envelope) TENSTAR CJVL53L0XV2 double-hole carrier still lacks verified M3 mounting-ear pitch relative to the lens center. Unmeasured PCB holes stay omitted from `tof_adjustable`.
 The base mounting slots remain, but the reference does not retain a PCB. The separate GY530 source-size
 pocket coupon now enforces at least a 2 mm perimeter and 1.5 mm
 floor even when a builder overrides dimensional parameters. It still

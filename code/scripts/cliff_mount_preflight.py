@@ -2,7 +2,7 @@
 
 Recomputes the lens center offset from the selected GY-530 CC0 OpenSCAD
 bracket and the existing firmware validity range, not a new ToF driver.
-The current 13.3mm PCB envelope yields 11.15mm lens-center height above
+The current 12.0mm PCB envelope yields 10.5mm lens-center height above
 the adapter mounting datum; the physical carrier/lens position is unmeasured.
 A paper feasibility check is NOT a physical cliff calibration or permission
 to enable local motors. All inputs concerning mounted robot must be measured.

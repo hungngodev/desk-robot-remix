@@ -307,7 +307,7 @@ def test_source_ownership_has_exact_unique_roles_and_in_tree_paths():
 
 _EXPECTED_PILOT_ROWS = {
     "cliff_obstacle": (
-        "SEN-19-006", 1, "https://electropeak.com/gy-530-vl53l0x-laser-range-finder",
+        "CJVL53L0XV2", 1, "https://www.aliexpress.com/item/1005008660297436.html",
     ),
     "i2c_mux": (
         "COM-05-067", 2,

@@ -1,11 +1,11 @@
 // One source-identified GY-530 PCB FIT COUPON, not a desk-safety mounting bracket.
-// ElectroPeak SEN-19-006 states body outline 10.5 x 13.3 mm. No verified PCB
+// TENSTAR CJVL53L0XV2 states body outline 24.6 x 12.0 mm (using 25.0 x 12.0 mm double-hole envelope). No verified PCB
 // thickness, lens center, through-hole locations or signal pad orientation.
 // Original CC0 source. Print a coupon and measure the ACTUAL part.
 $fn = 48;
 part = "vl53l0x_gy530_fit_gauge";
-board_x = 10.5;
-board_y = 13.3;
+board_x = 25.0;
+board_y = 12.0;
 fit_each_side = 0.35;
 wall = 2.0;
 base = 1.5;
@@ -13,7 +13,7 @@ pocket_depth = 2.8; // nonbinding sample ONLY; actual carrier PCB unknown
 module vl53l0x_gy530_fit_gauge() {
     x = board_x + 2*fit_each_side;
     y = board_y + 2*fit_each_side;
-    assert(board_x>0 && board_y>0 && x<14 && y<18,
+    assert(board_x>0 && board_y>0 && x<30 && y<18,
            "GY530 board footprint outside meaningful sample bounds");
     assert(y>=8, "GY530 removal notch breaches pocket corner web");
     assert(fit_each_side >= 0.2 && fit_each_side <= 0.8);
@@ -37,7 +37,7 @@ module vl53l0x_gy530_fit_gauge() {
 
 /*
  * Free standing, UNPOWERED downward optical height trial for the selected
- * nominal GY-530 carrier. Only the board's 10.5 x 13.3 mm outer drawing
+ * nominal GY-530 carrier. Only the board's 25.0 x 12.0 mm outer envelope
  * is known. Its actual lens extension, orientation, internal lens center,
  * PCB thickness, wiring and floor standoff are NOT measured.
  *
@@ -73,7 +73,7 @@ module vl53l0x_gy530_height_trial(height_mm) {
            "Height trial base wall below printable minimum");
     assert(top_x - inner_top_x >= 8 && top_y - inner_top_y >= 8,
            "Height trial top ring below printable minimum");
-    assert(inner_top_x > 6 && inner_top_y > 9,
+    assert(inner_top_x > 6 && inner_top_y >= 9,
            "Height trial optical opening too narrow");
     difference() {
         hull() {

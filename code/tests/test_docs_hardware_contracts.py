@@ -395,11 +395,11 @@ def test_historical_payment_and_range_candidate_agree(registers):
     assert payment["payment_total_usd"] == bom["paid_reconciliation"]["payment_total_usd"]
     assert bom["procurement_authority"] is False
     range_part = next(p for p in plan["parts"] if p["id"] == "cliff_obstacle")
-    rows = [p for p in bom["items"] if p.get("candidate_seller_sku") == "SEN-19-006"]
+    rows = [p for p in bom["items"] if p.get("candidate_seller_sku") == "CJVL53L0XV2"]
     assert sum(p["quantity"] for p in rows) == range_part["per_robot"] == 8
-    assert {p["reference_unit_usd"] for p in rows} == {Decimal("1.44")}
+    assert {p["reference_unit_usd"] for p in rows} == {Decimal("1.50")}
     assert all(p["unit_usd"] is None for p in rows)
-    assert "SEN-19-006" in range_part["name"]
+    assert "CJVL53L0XV2" in range_part["name"]
     required = range_part["per_robot"] * plan["target_robots"]
     assert f"| pet or dock | {range_part['name']} | {required} | {required} | HOLD |" in checklist
 
@@ -489,7 +489,7 @@ def test_modular_priority_table_is_concise_and_single_table():
     assert text.count("| Priority / Module |") == 1
     assert "full-feature-plan.json" in text
     assert "first-robot-order-review.md" in text
-    for token in ("$300.00", "$226.21", "$13.67", "HOLD"):
+    for token in ("$300.00", "$226.69", "$13.67", "HOLD"):
         assert token in text
 
     no_code = re.sub(r"`[^`\n]+`", "", text)
@@ -501,19 +501,19 @@ def test_modular_priority_table_matches_canonical_skus_and_totals():
     text = GUIDE_2.read_text(encoding="utf-8")
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     order_review = ORDER_REVIEW.read_text(encoding="utf-8")
-    assert "$226.21" in order_review and "$300.00" in order_review
+    assert "$226.69" in order_review and "$300.00" in order_review
 
     for sku in sorted(_priced_skus(plan)):
         assert sku in text, f"missing priced SKU {sku}"
 
-    # Verify all row prices in column 7 sum to $226.21 without buying new Adafruit parts.
+    # Verify all row prices in column 7 sum to $226.69 without buying new Adafruit parts.
     total = Decimal("0.00")
     for line in text.splitlines():
         if not line.startswith("|") or line.startswith(("| Priority / Module |", "| :---")):
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if cells[0] == "**Total**":
-            assert "$226.21" in cells[6]
+            assert "$226.69" in cells[6]
             continue
         assert "adafruit.com" not in line.lower()
         if "adafruit" in line.lower():
@@ -521,4 +521,4 @@ def test_modular_priority_table_matches_canonical_skus_and_totals():
         match = re.search(r"\$([0-9]+\.[0-9]{2})", cells[6])
         if match:
             total += Decimal(match.group(1))
-    assert total == Decimal("226.21")
+    assert total == Decimal("226.69")
