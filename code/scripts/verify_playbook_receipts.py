@@ -26,6 +26,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
+from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+
 REPO = "hungngodev/desk-robot-remix"
 ROOT = Path(__file__).resolve().parents[2]
 LEDGER = ROOT / "docs/reviews/100_page_procedure_trace.json"
@@ -388,18 +390,10 @@ def evidence_digest_matches(raw: bytes, digest: object) -> bool:
             and hashlib.sha256(raw).hexdigest() == digest)
 
 
-def strict_receipt_object(pairs: list[tuple[str, object]]) -> dict:
-    """Reject ambiguous duplicate keys at any JSON receipt nesting depth."""
-    result = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError("Duplicate physical receipt JSON key")
-        result[name] = value
-    return result
-
-
-def reject_nonfinite_receipt_value(value: str) -> None:
-    raise ValueError("Nonfinite physical receipt JSON token: " + value)
+strict_receipt_object = make_unique_pairs_hook("Duplicate physical receipt JSON key: ")
+reject_nonfinite_receipt_value = make_nonfinite_rejector(
+    "Nonfinite physical receipt JSON token: ",
+)
 
 
 def finite_receipt_float(value: str) -> float:

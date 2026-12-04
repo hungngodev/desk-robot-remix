@@ -27,11 +27,11 @@ assert not routes, routes
 def test_pet_and_http_routes_share_sensor_provenance_validation():
     from desk_robot import api_robot_status, aux, pet
 
-    assert pet._aux_boot_epoch is api_robot_status._aux_boot_epoch is aux._aux_boot_epoch
+    assert pet.aux_boot_epoch is api_robot_status.aux_boot_epoch is aux.aux_boot_epoch
     assert (
-        pet._fresh_aux_acquisition
-        is api_robot_status._fresh_aux_acquisition
-        is aux._fresh_aux_acquisition
+        pet.fresh_aux_acquisition
+        is api_robot_status.fresh_aux_acquisition
+        is aux.fresh_aux_acquisition
     )
 
 

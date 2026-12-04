@@ -1,8 +1,8 @@
 """Bounded, read-only last-seen object search through supported viewpoints.
 
 A viewpoint is a search proposal, never object arrival or a motor permit.
-Guide 50 supplies qualified remembered viewpoints and live map evidence.
-Guide 40 supplies the live turn/camera owner; Guide 90 owns any motion adapter.
+Spatial memory supplies qualified remembered viewpoints and live map evidence.
+LiveTurns supplies the current turn/camera owner; Coordinator owns any motion adapter.
 """
 
 from __future__ import annotations
@@ -100,7 +100,7 @@ def propose_object_search(
 ) -> ObjectSearchResult:
     """Find a safe observation pose to *look again*, not the object's position.
 
-    All candidate locations come from previously reachable Guide 50 records.
+    All candidate locations come from previously reachable spatial-memory records.
     This function cannot dispatch motors, verify object presence or declare
     an arrival. Callers must repeat all owner/geometry checks after any await.
     """

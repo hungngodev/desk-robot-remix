@@ -102,6 +102,39 @@ def _pet_coordinator_url(robot: str, route: str) -> str:
     return f"{coordinator_base_url()}/v1/pet/{robot}/{route}"
 
 
+async def _send_checked_tts_stop(
+    lock: asyncio.Lock,
+    conn,
+    connections: dict,
+    device_id: str | None,
+    *,
+    before_error: str,
+    after_error: str,
+    pre_check=None,
+    on_before_send=None,
+    mark_stopped: bool = False,
+) -> bool:
+    """Flush queued head decoder audio only while holding the device send lock."""
+    async with lock:
+        if connections.get(device_id) is not conn or (
+            pre_check is not None and not pre_check()
+        ):
+            if not before_error:
+                return False
+            raise RuntimeError(before_error)
+        if on_before_send is not None:
+            on_before_send()
+        await conn.websocket.send(json.dumps({
+            "type": "tts", "state": "stop", "flush": True,
+            "session_id": conn.session_id,
+        }))
+        if connections.get(device_id) is not conn:
+            raise RuntimeError(after_error)
+        if mark_stopped:
+            conn.client_is_speaking = False
+    return True
+
+
 # Cap buffered 24 kHz PCM16 model deltas (~8 s @ 48 kB/s) independently of the
 # 40-item queue limit, because a single model delta may carry up to 96,000 bytes.
 MAX_OUTGOING_AUDIO_BYTES = 384_000
@@ -755,27 +788,33 @@ class NativeOmniSession:
         uncertain = _output_owner_unverified == self.device
         if speaking or pending or uncertain:
             stop_started = False
-            async def stop_legacy_head():
+
+            def _begin_legacy_stop():
                 nonlocal stop_started
-                async with self._device_send_lock:
-                    if bridge.connections.get(self.device) is not self.conn:
-                        raise RuntimeError("Head identity changed before legacy STOP")
-                    if (_external_speaker_owner == self.device
-                            and _external_speaker_connection is self.conn):
-                        # Mac may claim the decoder while we wait for the
-                        # physical send lock. Do not abort its new speech.
-                        raise RuntimeError("Mac speaker owns decoder during native startup")
-                    self.conn.client_abort = True
-                    clear = getattr(self.conn, "clear_queues", None)
-                    if callable(clear):
-                        clear()
-                    stop_started = True
-                    await self.conn.websocket.send(json.dumps({
-                        "type": "tts", "state": "stop", "flush": True,
-                        "session_id": self.conn.session_id,
-                    }))
-                    if bridge.connections.get(self.device) is not self.conn:
-                        raise RuntimeError("Head identity changed during legacy STOP")
+                self.conn.client_abort = True
+                clear = getattr(self.conn, "clear_queues", None)
+                if callable(clear):
+                    clear()
+                stop_started = True
+
+            def _mac_not_owning() -> bool:
+                if (_external_speaker_owner == self.device
+                        and _external_speaker_connection is self.conn):
+                    # Mac may claim the decoder while waiting for the send lock.
+                    raise RuntimeError("Mac speaker owns decoder during native startup")
+                return True
+
+            async def stop_legacy_head():
+                await _send_checked_tts_stop(
+                    self._device_send_lock,
+                    self.conn,
+                    bridge.connections,
+                    self.device,
+                    before_error="Head identity changed before legacy STOP",
+                    after_error="Head identity changed during legacy STOP",
+                    pre_check=_mac_not_owning,
+                    on_before_send=_begin_legacy_stop,
+                )
             try:
                 # A stalled prior Opus writer can hold this shared lock.
                 # Bound lock admission AND STOP delivery as one operation.
@@ -2438,8 +2477,7 @@ class NativeOmniSession:
             if not 0 <= time.monotonic() - packet.received_at <= 1.5:
                 self.fail("Native microphone packet expired in input queue")
                 return
-            # Upstream vLLM-Omni PR #6318 rejects MiniCPM instruction edits
-            # after handshake. Even older ACKs did not change Stage 0 KV.
+            # Upstream vLLM-Omni rejects MiniCPM instruction edits after handshake.
             # Continue polling Mac consent, but do not pretend live history
             # reached the duplex thinker. Tool chat uses an explicit turn.
             if self.wire.model == "openbmb/MiniCPM-o-4_5":
@@ -3417,15 +3455,14 @@ async def send_external_urgent_stop(conn) -> None:
     global _output_owner, _output_owner_unverified
     import desk_robot_bridge as bridge
     async def protected_stop():
-        async with _external_device_send_lock(conn):
-            if bridge.connections.get(getattr(conn, "device_id", None)) is not conn:
-                raise RuntimeError("Urgent STOP has no current authenticated head")
-            await conn.websocket.send(json.dumps({
-                "type": "tts", "state": "stop", "flush": True,
-                "session_id": conn.session_id,
-            }))
-            if bridge.connections.get(conn.device_id) is not conn:
-                raise RuntimeError("Head replaced during urgent STOP")
+        await _send_checked_tts_stop(
+            _external_device_send_lock(conn),
+            conn,
+            bridge.connections,
+            getattr(conn, "device_id", None),
+            before_error="Urgent STOP has no current authenticated head",
+            after_error="Head replaced during urgent STOP",
+        )
     try:
         await asyncio.wait_for(protected_stop(), timeout=0.4)
     except (Exception, asyncio.CancelledError):
@@ -3537,17 +3574,18 @@ async def begin_external_speech(conn, *, passive: bool = False) -> bool:
             async with _speaker_handoff_lock:
                 if _output_owner_unverified != conn.device_id:
                     return True  # Another authenticated STOP already recovered it.
-                async with _external_device_send_lock(conn):
-                    if (bridge.connections.get(conn.device_id) is not conn
-                            or bridge.human_speech_active()):
-                        return False
-                    await conn.websocket.send(json.dumps({
-                        "type": "tts", "state": "stop", "flush": True,
-                        "session_id": conn.session_id,
-                    }))
-                    if bridge.connections.get(conn.device_id) is not conn:
-                        raise RuntimeError("Head replaced during decoder recovery")
-                conn.client_is_speaking = False
+                sent = await _send_checked_tts_stop(
+                    _external_device_send_lock(conn),
+                    conn,
+                    bridge.connections,
+                    conn.device_id,
+                    before_error="",
+                    after_error="Head replaced during decoder recovery",
+                    pre_check=lambda: not bridge.human_speech_active(),
+                    mark_stopped=True,
+                )
+                if not sent:
+                    return False
                 async with _output_owner_lock:
                     if _output_owner_unverified == conn.device_id:
                         if _output_owner == conn.device_id:
@@ -3728,16 +3766,15 @@ async def flush_head(session: NativeOmniSession, *, force: bool = False) -> None
     sent_at: float | None = None
     try:
         async def stop_under_device_lock():
-            async with session._device_send_lock:
-                if bridge.connections.get(session.device) is not session.conn:
-                    raise RuntimeError("Physical head replaced before urgent STOP")
-                await session.conn.websocket.send(json.dumps({
-                    "type": "tts", "state": "stop", "flush": True,
-                    "session_id": session.conn.session_id,
-                }))
-                if bridge.connections.get(session.device) is not session.conn:
-                    raise RuntimeError("Physical head replaced during urgent STOP")
-                session.conn.client_is_speaking = False
+            await _send_checked_tts_stop(
+                session._device_send_lock,
+                session.conn,
+                bridge.connections,
+                session.device,
+                before_error="Physical head replaced before urgent STOP",
+                after_error="Physical head replaced during urgent STOP",
+                mark_stopped=True,
+            )
 
         # Bound BOTH waiting on a prior Opus packet's send lock and the STOP
         # send itself within the 120 ms digital barge-in target.
@@ -3861,16 +3898,15 @@ async def preempt_others_for_human(source_device: str) -> None:
             and _external_speaker_connection is external):
         try:
             async def stop_external_head():
-                async with _external_device_send_lock(external):
-                    if bridge.connections.get(external_device) is not external:
-                        raise RuntimeError("Mac speaker head replaced before STOP")
-                    await external.websocket.send(json.dumps({
-                        "type": "tts", "state": "stop", "flush": True,
-                        "session_id": external.session_id,
-                    }))
-                    if bridge.connections.get(external_device) is not external:
-                        raise RuntimeError("Mac speaker head replaced during STOP")
-                    external.client_is_speaking = False
+                await _send_checked_tts_stop(
+                    _external_device_send_lock(external),
+                    external,
+                    bridge.connections,
+                    external_device,
+                    before_error="Mac speaker head replaced before STOP",
+                    after_error="Mac speaker head replaced during STOP",
+                    mark_stopped=True,
+                )
 
             # A hung Opus writer could hold this same send lock. Bound lock
             # admission AND STOP transport as one urgent operation.
@@ -3898,15 +3934,14 @@ async def preempt_others_for_human(source_device: str) -> None:
         if current is not None:
             try:
                 async def stop_uncertain_head():
-                    async with _external_device_send_lock(current):
-                        if bridge.connections.get(uncertain_id) is not current:
-                            raise RuntimeError("Uncertain speaker connection replaced")
-                        await current.websocket.send(json.dumps({
-                            "type": "tts", "state": "stop", "flush": True,
-                            "session_id": current.session_id,
-                        }))
-                        if bridge.connections.get(uncertain_id) is not current:
-                            raise RuntimeError("Head replaced during fleet STOP")
+                    await _send_checked_tts_stop(
+                        _external_device_send_lock(current),
+                        current,
+                        bridge.connections,
+                        uncertain_id,
+                        before_error="Uncertain speaker connection replaced",
+                        after_error="Head replaced during fleet STOP",
+                    )
 
                 await asyncio.wait_for(stop_uncertain_head(), timeout=0.4)
             except Exception:

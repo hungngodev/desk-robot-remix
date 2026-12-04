@@ -6,12 +6,13 @@ P0 physical safety and P1 human voice interruptions non-preemptible.
 from __future__ import annotations
 
 import asyncio
-import math
 import time
 from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from .json_strict import is_nonnegative_finite_number as _valid_monotonic
 
 ToolExecutionState = Literal[
     "queued", "running", "succeeded", "failed", "cancelled", "timed_out"
@@ -27,10 +28,6 @@ _ALLOWED_READONLY_ROUTES = frozenset({
     "interaction-context",
     "voice-context",
 })
-
-
-def _valid_monotonic(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0.0
 
 
 @dataclass(frozen=True)

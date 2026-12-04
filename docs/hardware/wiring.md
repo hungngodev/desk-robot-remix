@@ -97,7 +97,7 @@ optical short-range calibration and the mounting geometry are still pending.
 Select only one multiplexer lane at a time for reads and configuration. Confirm channel numbering in firmware, module
 supply, reset behavior, default mux address and **3.3 V signal pullups**. Generic
 boards vary; an IC voltage range does not establish breakout level shifting.
-No 5 V signal may enter a WROOM pin. Check total I²C pullup loading and use short
+No 5 V signal may enter a WROOM pin. Check total I²C pullup loading across all sixteen `0x70`/`0x71` mux lanes (`code/scripts/i2c_electrical_preflight.py`; 400 kHz Fast-mode 20–300 ns rise time, <= 3 mA sink, <= 0.4 V low level) and use short
 wires. A mux reset may recover a stuck downstream bus, but must leave motion
 latched stopped. No automatic resume follows recovery.
 

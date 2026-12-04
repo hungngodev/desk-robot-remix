@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 
 from .api_ingress import require_configured_robot
 from .brain_context import (
-    _UNTRACKED_VOICE_GENERATIONS,
+    UNTRACKED_VOICE_GENERATIONS,
     active_job_timeline,
     compose_brain_context,
     host_stop_activity_summary,
@@ -213,7 +213,7 @@ def register_readonly_context_routes(
         timeline.extend(continuity)
         # Regrant cannot revive stale RAM ASR from the previous live grant.
         voice_generations = getattr(
-            app.state.runtime, "_voice_turn_generations", _UNTRACKED_VOICE_GENERATIONS,
+            app.state.runtime, "_voice_turn_generations", UNTRACKED_VOICE_GENERATIONS,
         )
         timeline = [
             item for item in timeline

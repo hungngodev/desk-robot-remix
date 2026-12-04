@@ -106,7 +106,7 @@ def plan_route(
     The 4-connected lattice is conservative: each position needs fully known
     support over the inflated footprint; any heading change also needs the
     swept turn clearance. This does not claim that a 90-degree lattice corner
-    is a calibrated physical wheel trajectory. Guide 90 must convert poses to
+    is a calibrated physical wheel trajectory. The motion coordinator must convert poses to
     measured, newly verified bounded pulses or reject the proposal.
     """
     def refuse(reason: str) -> RouteResult:

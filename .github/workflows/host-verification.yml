@@ -77,15 +77,15 @@ jobs:
           }
           check_tree_count code/laptop/src 50
           check_tree_count code/laptop/server 6
-          check_tree_count code/tests 200
+          check_tree_count code/tests 250
           check_tree_count code/scripts 30
           check_tree_count code/firmware/head 60
           check_tree_count code/firmware/body 75
           check_tree_count code/firmware/room_station 18
           check_tree_count code/firmware/dock 2
-          check_tree_count code 470
-          check_tree_count docs 140
-          check_tree_count . 900
+          check_tree_count code 600
+          check_tree_count docs 130
+          check_tree_count . 860
           # git ls-files counts sparse-checkout entries even when an entire
           # non-sentinel subtree is absent from the actual worktree. A green
           # source test requires every tracked path to exist on disk.

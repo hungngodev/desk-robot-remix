@@ -11,6 +11,8 @@ import json
 import re
 from pathlib import Path
 
+from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+
 ROOT = Path(__file__).resolve().parents[2]
 BODY_PINS = "code/firmware/body/include/BodyPins.h"
 TOF_BUS_HEADER = "code/firmware/body/lib/TofBus/TofBus.h"
@@ -60,18 +62,8 @@ _BODY_OUTPUT_ROLES = frozenset({
 })
 
 
-def _strict_wiring_plan_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """Do not allow a later pin or cliff-lane field to hide the first one."""
-    values: dict[str, object] = {}
-    for key, value in pairs:
-        if key in values:
-            raise ValueError("Duplicate wiring plan JSON field: " + key)
-        values[key] = value
-    return values
-
-
-def _reject_wiring_plan_constant(token: str) -> None:
-    raise ValueError("Nonfinite wiring plan JSON constant: " + token)
+_strict_wiring_plan_object = make_unique_pairs_hook("Duplicate wiring plan JSON field: ")
+_reject_wiring_plan_constant = make_nonfinite_rejector("Nonfinite wiring plan JSON constant: ")
 
 
 def read_wiring_plan(path: Path) -> dict:

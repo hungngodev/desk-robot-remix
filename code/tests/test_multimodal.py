@@ -13,11 +13,11 @@ from desk_robot.multimodal import (
     MultimodalOrchestrator,
     _frame_is_fresh,
     _prepare,
-    _scene_change_mask,
     _validate_camera_raster,
     _validate_prepared_raster,
     change_fraction,
 )
+from desk_robot.scene_motion import _scene_change_mask
 from desk_robot.transport import HttpHead
 from desk_robot.vision import OllamaScene, VisualChangeGate
 from PIL import Image, ImageDraw

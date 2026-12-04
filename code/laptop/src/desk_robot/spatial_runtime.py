@@ -1,4 +1,4 @@
-"""Guide 90 runtime owner for spatial memory, occupancy grid, search, and routes.
+"""Runtime owner for spatial memory, occupancy grid, search, and routes.
 
 Connects per-robot PoseFence, SpatialGrid, SpatialMemory, resolve_object_target,
 propose_object_search, detect_object_frame, and plan_route behind fail-closed
@@ -62,7 +62,7 @@ class RobotSpatialState:
 
 
 class SpatialRuntime:
-    """Cohesive per-robot Guide 50/60 coordinator shared across Runtime, API, and Controller."""
+    """Cohesive per-robot spatial coordinator shared across Runtime, API, and Controller."""
 
     def __init__(
         self,
@@ -521,7 +521,7 @@ class SpatialRuntime:
         now_us: int | None = None,
         horizon_us: int = 1_500_000,
     ) -> tuple[RouteResult, ObjectTarget | None, ObjectSearchResult | None]:
-        """Resolve optional target/search viewpoint and compute bounded Guide 60 route proposal."""
+        """Resolve optional target/search viewpoint and compute a bounded route proposal."""
         state = self.states[robot_id]
         if state.grid is None or state.envelope is None:
             return RouteResult("rejected", "unanchored_or_stale_map"), None, None

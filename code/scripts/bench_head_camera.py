@@ -17,7 +17,7 @@ from pathlib import Path
 
 import httpx
 from desk_robot.config import load_settings
-from desk_robot.multimodal import _prepare, change_fraction
+from desk_robot.multimodal import change_fraction, prepare_frame
 from desk_robot.transport import HeadError, HttpHead
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -314,7 +314,7 @@ class _BenchRun:
             # any motor/audio command. This costs extra CPU and
             # must be labeled separately from raw transport FPS.
             _, fingerprint, brightness = await asyncio.to_thread(
-                _prepare, jpeg
+                prepare_frame, jpeg
             )
             if self.previous_fingerprint is not None:
                 self.scored_changes.append(

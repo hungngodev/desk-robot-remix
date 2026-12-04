@@ -125,11 +125,11 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
         if step.get("name") == "Prevent partial repository trees"
     )
     counts = {
-        "code/laptop/src": 53, "code/laptop/server": 7,
-        "code/tests": 500, "code/scripts": 36,
-        "code/firmware/head": 67, "code/firmware/body": 82,
-        "code/firmware/room_station": 19, "code/firmware/dock": 2,
-        "docs": 160,
+        "code/laptop/src": 75, "code/laptop/server": 9,
+        "code/tests": 350, "code/scripts": 40,
+        "code/firmware/head": 120, "code/firmware/body": 100,
+        "code/firmware/room_station": 25, "code/firmware/dock": 2,
+        "docs": 150,
     }
     sentinels = (
         ".agent3d/fixture", ".github/fixture", ".gitignore", "AGENTS.md",

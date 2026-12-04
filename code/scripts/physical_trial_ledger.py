@@ -5,6 +5,8 @@ import json
 import re
 from pathlib import Path
 
+from desk_robot.json_strict import make_unique_pairs_hook
+
 COLUMNS = (
     "robot_id", "assembly_id", "category", "trial", "object_description", "mass_g",
     "date", "firmware", "calibration", "flat_start", "lift_mm", "hold_seconds",
@@ -31,13 +33,7 @@ def validate_physical_rows(headers, rows):
                 raise ValueError(f"Nonphysical trial provenance: {field}")
 
 
-def unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Duplicate physical summary key: {key}")
-        result[key] = value
-    return result
+unique_object = make_unique_pairs_hook("Duplicate physical summary key: ")
 
 
 _ARCHIVE_METADATA = {

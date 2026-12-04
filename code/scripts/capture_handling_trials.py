@@ -19,24 +19,15 @@ from urllib.parse import urlsplit
 
 import httpx
 from desk_robot.handling import raw_mpu6050, trial_low_g_counter
+from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
 
 LABELS = (("upright", 8), ("tilted", 4), ("shaking", 4))
 _ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
 
-
-
-def _unique_status_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """Reject ambiguous status before a JSON decoder can collapse evidence."""
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Duplicate WROOM status JSON field: {key}")
-        result[key] = value
-    return result
-
-
-def _reject_nonfinite_status_json(token: str) -> None:
-    raise ValueError(f"Nonfinite WROOM status JSON constant: {token}")
+_unique_status_fields = make_unique_pairs_hook("Duplicate WROOM status JSON field: ")
+_reject_nonfinite_status_json = make_nonfinite_rejector(
+    "Nonfinite WROOM status JSON constant: ",
+)
 
 
 def _operator_status_client() -> httpx.AsyncClient:

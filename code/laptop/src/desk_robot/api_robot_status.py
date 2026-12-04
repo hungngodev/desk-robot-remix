@@ -14,7 +14,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from .api_ingress import require_configured_robot
-from .aux import _aux_boot_epoch, _fresh_aux_acquisition, ina226_monitor_warning
+from .aux import aux_boot_epoch, fresh_aux_acquisition, ina226_monitor_warning
 from .config import Settings
 from .transport import HeadError
 
@@ -120,7 +120,7 @@ def _status_summary(data: dict, *, host_stop: Mapping[str, object] | None = None
 
 
 def _climate_cue(reading, previous_seq, elapsed_ms):
-    if not _fresh_aux_acquisition(
+    if not fresh_aux_acquisition(
         reading, previous_seq=previous_seq, max_age_ms=1000, elapsed_ms=elapsed_ms,
     ):
         return None
@@ -137,7 +137,7 @@ def _climate_cue(reading, previous_seq, elapsed_ms):
 
 
 def _bmp_cue(reading, previous_seq, elapsed_ms):
-    if not _fresh_aux_acquisition(
+    if not fresh_aux_acquisition(
         reading, previous_seq=previous_seq, max_age_ms=2000, elapsed_ms=elapsed_ms,
     ):
         return None
@@ -181,7 +181,7 @@ class _AuxReceiptCursor:
     def remember(self, owner, robot_id: str, data: dict, elapsed_ms: float,
                  remember_tool_context) -> None:
         # Only an authenticated, explicit tool request may publish sensor receipts.
-        boot = _aux_boot_epoch(data)
+        boot = aux_boot_epoch(data)
         retired = self.retired_aux_boots.get(robot_id, set())
         if owner is None or boot is None or boot in retired:
             return

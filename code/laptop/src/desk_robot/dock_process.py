@@ -11,6 +11,7 @@ from dataclasses import asdict
 
 from .dock_timing import DOCK_OBSERVATION_MAX_AGE_S, dock_time_remaining
 from .dock_vision import DockCameraCalibration, DockPose, detect_apriltag
+from .json_strict import make_unique_pairs_hook
 
 FRAME_AGE_S = DOCK_OBSERVATION_MAX_AGE_S
 _REAP_S = 0.15
@@ -24,13 +25,7 @@ class DockDetectorBusy(RuntimeError):
     """No safely available native detector; never queue a camera frame."""
 
 
-def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields: dict[str, object] = {}
-    for key, value in pairs:
-        if key in fields:
-            raise ValueError("Duplicate AprilTag IPC field")
-        fields[key] = value
-    return fields
+_unique_fields = make_unique_pairs_hook("Duplicate AprilTag IPC field: ")
 
 
 def _worker_main() -> None:

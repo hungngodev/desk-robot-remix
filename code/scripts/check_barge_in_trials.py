@@ -12,6 +12,8 @@ import math
 import re
 from pathlib import Path
 
+from desk_robot.json_strict import make_unique_pairs_hook
+
 
 def _number(value: object, label: str) -> float:
     if type(value) not in (int, float):
@@ -25,14 +27,7 @@ def _number(value: object, label: str) -> float:
     return measured
 
 
-def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict:
-    """Reject conflicting or repeated physical evidence at any JSON depth."""
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Duplicate JSON trial field: {key}")
-        result[key] = value
-    return result
+_unique_json_fields = make_unique_pairs_hook("Duplicate JSON trial field: ")
 
 
 def _finite_json_float(raw: str) -> float:

@@ -32,7 +32,6 @@ from .config import quiet_hours_active
 from .cue_ranking import rank_cues
 from .operations import bounded_head_reply as _bounded_head_reply
 from .room_station import ROOM_OBSERVATION_SOURCE, STATION, RoomObservation, fresh_room_summary
-from .scene_motion import _scene_change_mask as _scene_change_mask
 from .scene_motion import change_fraction
 from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
@@ -155,6 +154,9 @@ def _prepare(jpeg: bytes, max_side: int = 768) -> tuple[bytes, bytes, float]:
     if len(encoded) > 1_000_000:
         raise ValueError("VLM JPEG exceeds bounded in-memory frame")
     return encoded, fingerprint, brightness
+
+
+prepare_frame = _prepare
 
 
 @dataclass(frozen=True)

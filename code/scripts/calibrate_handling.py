@@ -18,21 +18,16 @@ from desk_robot.handling import (
     raw_mpu6050,
     trial_low_g_counter,
 )
-from desk_robot.sensor_event_contract import is_finite_number
+from desk_robot.json_strict import (
+    is_finite_number,
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
 
-
-def _unique_handling_trial_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """A physical handling trial must not overwrite earlier sampled facts."""
-    fields: dict[str, object] = {}
-    for key, value in pairs:
-        if key in fields:
-            raise ValueError("Duplicate handling trial JSON field: " + key)
-        fields[key] = value
-    return fields
-
-
-def _reject_nonfinite_handling_json(token: str) -> None:
-    raise ValueError("Nonfinite handling trial JSON constant: " + token)
+_unique_handling_trial_fields = make_unique_pairs_hook("Duplicate handling trial JSON field: ")
+_reject_nonfinite_handling_json = make_nonfinite_rejector(
+    "Nonfinite handling trial JSON constant: ",
+)
 
 
 def load_trial_rows(path: Path) -> list[dict]:

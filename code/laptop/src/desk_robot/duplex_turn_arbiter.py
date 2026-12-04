@@ -1,11 +1,12 @@
 """Full-duplex overlap arbitration, bounded mic pre-roll and STOP latency trace."""
 from __future__ import annotations
 
-import math
 import re
 from collections import deque
 from dataclasses import dataclass
 from typing import Literal
+
+from .json_strict import is_nonnegative_finite_number as _valid_stamp
 
 OverlapState = Literal["idle", "pending_overlap", "backchannel", "interrupt", "unknown"]
 
@@ -18,10 +19,6 @@ _EXPLICIT_STOP_RE = re.compile(
     r"|no|nope|don't|dont|never\s+mind|actually)\b",
     re.IGNORECASE,
 )
-
-
-def _valid_stamp(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0.0
 
 
 @dataclass(frozen=True)

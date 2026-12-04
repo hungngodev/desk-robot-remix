@@ -184,7 +184,7 @@ def force_observation(payload: dict) -> tuple[int, int]:
     return group["adc"][1], group["jaw_seq"]
 
 
-def _fresh_jaw_sequence(new: int, previous: int) -> bool:
+def fresh_jaw_sequence(new: int, previous: int) -> bool:
     """Accept only forward ADS1115 hardware conversions, including uint32 wrap.
 
     WROOM's 32-bit acquisition counter may roll over, skipping the invalid
@@ -238,7 +238,7 @@ async def verify_grasp_hold(
                         or type(age) is not int
                         or time.monotonic() >= started + (500 - age) / 1000):
                     raise ValueError("Invalid jaw identity or acquisition age")
-                if _fresh_jaw_sequence(seq, previous_seq):
+                if fresh_jaw_sequence(seq, previous_seq):
                     break
                 if seq != previous_seq or attempt == _JAW_MAX_POLLS - 1:
                     raise ValueError("No new ADS1115 hold sample")
@@ -377,7 +377,7 @@ async def guarded_grasp(
         async with asyncio.timeout(_JAW_FRESH_WAIT_S):
             for attempt in range(_JAW_MAX_POLLS):
                 measured, seq, expires_at = await read_force()
-                if _fresh_jaw_sequence(seq, previous_seq):
+                if fresh_jaw_sequence(seq, previous_seq):
                     return measured, seq, expires_at
                 if seq != previous_seq or attempt == _JAW_MAX_POLLS - 1:
                     raise OperationError(failure)

@@ -13,21 +13,9 @@ from typing import Callable
 import httpx
 
 from .config import RobotConfig, Settings, secret
+from .json_strict import reject_nonfinite_json, unique_json_pairs
 from .proactive_brain import PROACTIVE_DEFAULT_TOOLS, PROACTIVE_EXTENDED_TOOLS
 from .streamed_ollama import ollama_speech_segments
-
-
-def _reject_nonfinite_json(token: str) -> object:
-    raise ValueError(f"Non-finite JSON constant: {token}")
-
-
-def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    out: dict[str, object] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"Duplicate JSON key: {key}")
-        out[key] = value
-    return out
 
 
 def validate_head_drain_receipt(
@@ -87,52 +75,45 @@ class OllamaChat:
         try:
             value = json.loads(
                 raw,
-                parse_constant=_reject_nonfinite_json,
-                object_pairs_hook=_unique_json_pairs,
+                parse_constant=reject_nonfinite_json,
+                object_pairs_hook=unique_json_pairs,
             )
         except ValueError as exc:
             raise RuntimeError("Malformed proactive model decision") from exc
-        if (
-            not isinstance(value, dict)
-            or set(value)
-            not in (
-                {"action", "text", "tool"},
-                {"action", "text", "tool", "mood"},
-            )
-            or type(value.get("mood", "none")) is not str
-            or value.get("mood", "none")
-            not in {
-                "none",
-                "neutral",
-                "happy",
-                "thinking",
-                "surprised",
-            }
-            # A JSON array or object here is unhashable and would
-            # otherwise escape the validated decision boundary as
-            # TypeError, bypassing the caller's ordinary model fallback.
-            or type(value["action"]) is not str
-            or value["action"] not in action_enum
-            or type(value["tool"]) is not str
-            or value["tool"] not in tool_enum
-            or not isinstance(value["text"], str)
-            or len(value["text"]) > 200
-            or (
-                value["action"] == "speak"
-                and (not value["text"].strip() or value["tool"] != "none")
-            )
-            or (
-                value["action"] == "inspect"
-                and (
-                    value["tool"] == "none"
-                    or value["text"].strip()
-                    or value.get("mood", "none") != "none"
-                )
-            )
-            or (value["action"] == "silence" and (value["tool"] != "none" or value["text"].strip()))
+        if not isinstance(value, dict) or not OllamaChat._valid_proactive_envelope(
+            value, action_enum=action_enum, tool_enum=tool_enum
         ):
             raise RuntimeError("Invalid proactive model decision envelope")
         return value
+
+    @staticmethod
+    def _valid_proactive_envelope(
+        value: dict,
+        *,
+        action_enum: Sequence[str],
+        tool_enum: Sequence[str],
+    ) -> bool:
+        keys = set(value)
+        if keys not in ({"action", "text", "tool"}, {"action", "text", "tool", "mood"}):
+            return False
+        mood = value.get("mood", "none")
+        if type(mood) is not str or mood not in {
+            "none", "neutral", "happy", "thinking", "surprised",
+        }:
+            return False
+        # Unhashable action/tool types must fail inside validation, not raise TypeError.
+        action, tool, text = value["action"], value["tool"], value["text"]
+        if (
+            type(action) is not str or action not in action_enum
+            or type(tool) is not str or tool not in tool_enum
+            or not isinstance(text, str) or len(text) > 200
+        ):
+            return False
+        if action == "speak":
+            return bool(text.strip()) and tool == "none"
+        if action == "inspect":
+            return tool != "none" and not text.strip() and mood == "none"
+        return tool == "none" and not text.strip()
 
     async def proactive_decision(
         self,

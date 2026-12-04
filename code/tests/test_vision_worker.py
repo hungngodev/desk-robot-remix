@@ -297,7 +297,7 @@ async def test_cancelled_jpeg_validation_keeps_native_slot_without_blocking_voic
     from desk_robot import vision as module
 
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-    original = module._check_camera_jpeg
+    original = module.check_camera_jpeg
 
     def blocked(frame, **kwargs):
         entered.set()
@@ -307,7 +307,7 @@ async def test_cancelled_jpeg_validation_keeps_native_slot_without_blocking_voic
         finally:
             finished.set()
 
-    monkeypatch.setattr(module, "_check_camera_jpeg", blocked)
+    monkeypatch.setattr(module, "check_camera_jpeg", blocked)
     old = asyncio.create_task(module.validated_camera_sizes((b"frame",)))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
@@ -324,7 +324,7 @@ async def test_cancelled_jpeg_validation_keeps_native_slot_without_blocking_voic
     finally:
         release.set()
         assert await asyncio.to_thread(finished.wait, 1)
-        monkeypatch.setattr(module, "_check_camera_jpeg", original)
+        monkeypatch.setattr(module, "check_camera_jpeg", original)
     for _ in range(100):
         try:
             with pytest.raises(ValueError, match="Bounded JPEG"):

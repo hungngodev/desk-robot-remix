@@ -2640,7 +2640,7 @@ class Coordinator:
         start: tuple[int, int] | None = None,
         heading: int | None = None,
     ) -> Job:
-        """Execute a bounded, revalidated Guide 60 route proposal through Coordinator."""
+        """Execute a bounded, revalidated route proposal through Coordinator."""
         self._require_navigation_qualification(robot_id)
         if self.dock_inhibited(robot_id):
             raise OperationError("Navigation refused: robot is seated or powered on dock")

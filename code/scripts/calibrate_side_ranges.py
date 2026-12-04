@@ -16,28 +16,21 @@ import math
 from collections import defaultdict
 from pathlib import Path
 
+from desk_robot.json_strict import (
+    make_finite_float_parser,
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
+
 SIDE = {"left": 0, "right": 1, "rear": 2}
 
-
-def _unique_side_trial_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """No last-key-wins change to a physical ToF trial or sensor mask."""
-    fields: dict[str, object] = {}
-    for key, value in pairs:
-        if key in fields:
-            raise ValueError("Duplicate side-range trial JSON field: " + key)
-        fields[key] = value
-    return fields
-
-
-def _reject_nonfinite_side_trial_json(token: str) -> None:
-    raise ValueError("Nonfinite side-range trial JSON constant: " + token)
-
-
-def _finite_side_trial_float(token: str) -> float:
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError("Nonfinite side-range trial JSON number: " + token)
-    return value
+_unique_side_trial_fields = make_unique_pairs_hook("Duplicate side-range trial JSON field: ")
+_reject_nonfinite_side_trial_json = make_nonfinite_rejector(
+    "Nonfinite side-range trial JSON constant: ",
+)
+_finite_side_trial_float = make_finite_float_parser(
+    "Nonfinite side-range trial JSON number: ",
+)
 
 
 def load_trial_rows(path: Path) -> list[dict]:

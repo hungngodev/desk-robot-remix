@@ -44,7 +44,7 @@ def _valid_angle_acquisition(angles: dict[str, Any]) -> bool:
     )
 
 
-def _fresh_aux_acquisition(
+def fresh_aux_acquisition(
     reading: object, *, previous_seq: int | None, max_age_ms: int,
     elapsed_ms: float = 0.0,
 ) -> bool:
@@ -73,7 +73,7 @@ def _fresh_aux_acquisition(
     return 0 < delta < 0x80000000
 
 
-def _aux_boot_epoch(data: dict[str, Any]) -> int | None:
+def aux_boot_epoch(data: dict[str, Any]) -> int | None:
     """Bind conversational ambient samples to one explicit WROOM boot."""
     force, proximity = data.get("force"), data.get("proximity")
     if not isinstance(force, dict) or not isinstance(proximity, dict):
@@ -116,13 +116,13 @@ class NoseDialGate:
         reading = {
             "valid": bool(angles["valid_mask"] & 1), "seq": seqs[0], "age_ms": ages[0],
         }
-        if (not _fresh_aux_acquisition(reading, previous_seq=None, max_age_ms=350)
+        if (not fresh_aux_acquisition(reading, previous_seq=None, max_age_ms=350)
                 or type(request_elapsed_ms) not in (int, float)
                 or not 0 <= request_elapsed_ms < 350
                 or ages[0] + request_elapsed_ms >= 350):
             self.invalidate()
             return False
-        if not _fresh_aux_acquisition(reading, previous_seq=self.last_seq, max_age_ms=350):
+        if not fresh_aux_acquisition(reading, previous_seq=self.last_seq, max_age_ms=350):
             return False
         previous = self.last_angle
         self.last_angle, self.last_seq = angles["raw"][0], seqs[0]

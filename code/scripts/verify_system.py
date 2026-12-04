@@ -15,6 +15,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from desk_robot.json_strict import make_unique_pairs_hook
+
 ROOT = Path(__file__).resolve().parents[2]
 CODE = ROOT / "code"
 
@@ -96,13 +98,7 @@ def _verification_git_env() -> dict[str, str]:
             if not key.startswith("GIT_")}
 
 
-def _unique_lock_fields(pairs: list[tuple[str, object]]) -> dict:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"Duplicate upstream lock field: {key}")
-        result[key] = value
-    return result
+_unique_lock_fields = make_unique_pairs_hook("Duplicate upstream lock field: ")
 
 
 def required_upstream_fixture_errors() -> list[str]:

@@ -8,7 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .sensor_event_contract import is_finite_number
+from .json_strict import is_finite_number
+from .json_strict import is_nonnegative_finite_number as _valid_stamp
 
 LifecycleState = Literal["paused", "running", "draining", "closed"]
 FloorState = Literal["unknown", "idle", "active", "hold"]
@@ -47,10 +48,6 @@ _PRESENT_SIGHT_RE = re.compile(
     r"\b(?:i\s+(?:can\s+)?see|looking\s+at|i\s+spot)\b.*\bright\s+now\b",
     re.IGNORECASE,
 )
-
-
-def _valid_stamp(value: object) -> bool:
-    return type(value) in (int, float) and math.isfinite(value) and value >= 0.0
 
 
 @dataclass(frozen=True)

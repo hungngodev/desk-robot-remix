@@ -12,6 +12,7 @@ from . import command_framing
 from .aux import validate_aux
 from .config import RobotConfig, secret
 from .dock_ir import validate_ir
+from .json_strict import make_unique_pairs_hook
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .tof_optics import validate_optics
 
@@ -157,14 +158,7 @@ class _MjpegFrames:
         return frames
 
 
-def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
-    """Refuse ambiguous fields at every depth of an authenticated receipt."""
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate authenticated head JSON field")
-        result[key] = value
-    return result
+_unique_json_object = make_unique_pairs_hook("Duplicate authenticated head JSON field: ")
 
 
 def _response_object(response: httpx.Response) -> dict:

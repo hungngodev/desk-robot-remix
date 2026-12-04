@@ -36,7 +36,7 @@ from typing import (
     TypeVar,
 )
 
-from .aux import NoseDialGate, _aux_boot_epoch, _fresh_aux_acquisition, validate_aux
+from .aux import NoseDialGate, aux_boot_epoch, fresh_aux_acquisition, validate_aux
 from .brain_arbiter import (
     BrainRegionSnapshot,
     EvidenceClaimGrant,
@@ -48,7 +48,7 @@ from .brain_arbiter import (
     qualitative_claim_violates_grant,
 )
 from .brain_context import (
-    _UNTRACKED_VOICE_GENERATIONS,
+    UNTRACKED_VOICE_GENERATIONS,
     active_job_timeline,
     compose_brain_context,
     host_stop_timeline,
@@ -1685,7 +1685,7 @@ class PetController:
     async def share_with_peer(
         self, from_robot: str, to_robot: str, event_id: str
     ) -> PeerShareReceipt:
-        """Operator selected text-only relay recovered from historical PR #4.
+        """Copy one eyewitness event to a peer pet's local memory as secondhand context.
 
         A stored eyewitness event is copied to another robot's private SQLite
         store as secondhand context. Never copy an image, synthesize an
@@ -1716,9 +1716,7 @@ class PetController:
         )
         if source is None:
             raise ValueError("Unknown or expired source event")
-        # Historical PR #4 permitted relaying hearsay with a separate
-        # told_by field. The current schema has no teller chain, so refusing
-        # secondhand relay avoids misrepresenting who passed on that memory.
+        # Refuse secondhand relay so peer stores never misrepresent provenance.
         if not source.witnessed or source.source_robot != from_robot:
             raise ValueError("Only the original eyewitness may share this event")
         if not sharing_grant_active():
@@ -2185,7 +2183,7 @@ class PetController:
             or robot.ambient_humidity_change_centi is not None
         )
         if (robot.ambient_interactions_qualified and measured_change
-                and _fresh_aux_acquisition(
+                and fresh_aux_acquisition(
                     ambient, previous_seq=None, max_age_ms=1000,
                     elapsed_ms=request_elapsed_ms,
                 )):
@@ -2234,7 +2232,7 @@ class PetController:
                 and robot.bmp280_pressure_change_pa is not None
                 and isinstance(bmp, dict) and bmp.get("present")
                 and bmp.get("valid") and bmp.get("chip_id") == 0x58
-                and _fresh_aux_acquisition(
+                and fresh_aux_acquisition(
                     bmp, previous_seq=None, max_age_ms=2000,
                     elapsed_ms=request_elapsed_ms,
                 )):
@@ -2319,7 +2317,7 @@ class PetController:
 
         dock = data.get("dock")
         was_inhibited = self.is_dock_charging_inhibited(robot_id)
-        if state.dock_guard.observe(dock, _aux_boot_epoch(data), request_elapsed_ms):
+        if state.dock_guard.observe(dock, aux_boot_epoch(data), request_elapsed_ms):
             state.dock_seated = dock["left_seated"] and dock["right_seated"]
             state.dock_contact_present = dock["left_seated"] or dock["right_seated"]
             state.dock_input_good = dock["input_good"]
@@ -2340,7 +2338,7 @@ class PetController:
         power = data["power"]
         fuel_seq = power.get("fuel_seq")
         previous_fuel_seq = state.last_fuel_seq
-        fuel_boot = _aux_boot_epoch(data)
+        fuel_boot = aux_boot_epoch(data)
         fuel_age = power.get("fuel_age_ms")
         auto_dock = robot.autonomous_low_battery_dock_enabled
         fresh_fuel = (
@@ -2412,7 +2410,7 @@ class PetController:
             state.low_fuel_streak = 0
             state.recovered_fuel_streak = 0
 
-        aux_boot = _aux_boot_epoch(data)
+        aux_boot = aux_boot_epoch(data)
         if state.nose_dial.observe(
             data["angles"], boot_id=aux_boot,
             threshold=robot.nose_twist_threshold_counts,
@@ -4289,7 +4287,7 @@ class PetController:
         # tokens, model-controlled strings or an unqualified charge claim.
         selected: ProactiveToolData = {}
         if tool == "aux_status":
-            boot = _aux_boot_epoch(result)
+            boot = aux_boot_epoch(result)
             if boot in self._proactive_aux_retired_boots.get(robot_id, set()):
                 boot = None  # A reconnect cannot replay an earlier boot.
             pending_seq: dict[tuple[str, str], tuple[int, int]] = {}
@@ -4304,7 +4302,7 @@ class PetController:
                 key = (robot_id, kind)
                 cursor = self._proactive_aux_cursors.get(key)
                 prior = cursor[1] if cursor is not None and cursor[0] == boot else None
-                return _fresh_aux_acquisition(
+                return fresh_aux_acquisition(
                     reading, previous_seq=prior, max_age_ms=max_age_ms,
                     elapsed_ms=transport_ms,
                 )
@@ -4655,7 +4653,7 @@ class PetController:
                                      voice_turn_generations=(
                                          self._voice_turn_generations_fn()
                                          if callable(self._voice_turn_generations_fn)
-                                         else _UNTRACKED_VOICE_GENERATIONS
+                                         else UNTRACKED_VOICE_GENERATIONS
                                      ),
                                      robot_id=robot_id,
                                  ))

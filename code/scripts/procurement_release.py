@@ -12,7 +12,6 @@ import csv
 import hashlib
 import io
 import json
-import math
 import sys
 from collections.abc import Iterable
 from datetime import date
@@ -20,6 +19,11 @@ from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from desk_robot.json_strict import (
+    make_finite_float_parser,
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
 from landed_cost import (
     MAX_ACCOUNTING_UNITS,
     PROTOTYPE_CAP_CENTS,
@@ -3107,28 +3111,9 @@ def cost_quote_markdown(cost: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _unique_json_object(
-    pairs: list[tuple[str, object]],
-) -> dict[str, object]:
-    """Reject repeated object fields instead of silently taking the last one."""
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate object key: {key}")
-        result[key] = value
-    return result
-
-
-def _finite_json_float(token: str) -> float:
-    """Keep normal JSON float semantics while refusing overflow to infinity."""
-    value = float(token)
-    if not math.isfinite(value):
-        raise ValueError("JSON number overflows finite range")
-    return value
-
-
-def _reject_json_constant(token: str) -> object:
-    raise ValueError(f"nonstandard JSON numeric constant: {token}")
+_unique_json_object = make_unique_pairs_hook("duplicate object key: ")
+_finite_json_float = make_finite_float_parser("JSON number overflows finite range: ")
+_reject_json_constant = make_nonfinite_rejector("nonstandard JSON numeric constant: ")
 
 
 def _load_cli_json(path: Path, label: str) -> object:

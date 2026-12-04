@@ -6,16 +6,9 @@ from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
+from .json_strict import is_finite_number as _finite_stamp
+
 Cue = tuple[float, dict[str, Any]]
-
-
-def _finite_stamp(value: object) -> bool:
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def rank_cues(

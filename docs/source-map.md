@@ -42,7 +42,7 @@ delivered cap, physical HOLD, or license requirements.
 
 ### Mac package
 
-All 79 direct Python modules, including the package initializer.
+All 80 direct Python modules, including the package initializer.
 API and policy helpers are part of the same runtime, not additional services.
 
 | File | Responsibility |
@@ -87,6 +87,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [habituation.py](../code/laptop/src/desk_robot/habituation.py) | Bounded volatile repeat and inactivity tracking |
 | [handling.py](../code/laptop/src/desk_robot/handling.py) | Read-only MPU6050 handling event interpretation |
 | [initiative_policy.py](../code/laptop/src/desk_robot/initiative_policy.py) | Pure optional initiative vetoes, budgets and cooldowns |
+| [json_strict.py](../code/laptop/src/desk_robot/json_strict.py) | Shared strict JSON parsing and bounded numeric helpers |
 | [live_turns.py](../code/laptop/src/desk_robot/live_turns.py) | Offline realtime turn and playback cancellation state |
 | [live_voice_events.py](../code/laptop/src/desk_robot/live_voice_events.py) | Authenticated Xiaozhi VAD and barge event listener |
 | [memory.py](../code/laptop/src/desk_robot/memory.py) | Private provenance-aware SQLite memory |

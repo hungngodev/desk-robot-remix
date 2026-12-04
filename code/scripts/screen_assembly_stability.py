@@ -12,6 +12,12 @@ import json
 import math
 from pathlib import Path
 
+from desk_robot.json_strict import (
+    is_finite_number,
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
+
 ROLES = frozenset({
     "body_and_tracks", "power_stack", "head_and_sense",
     "lift_and_gripper", "sensors_and_wiring", "payload",
@@ -31,10 +37,7 @@ UNIT_SYSTEM = "mm_g"
 
 
 def _finite(value: object, limit: float) -> bool:
-    # Reject bool and huge int before calling math.isfinite.
-    return type(value) in (float, int) and -limit <= value <= limit and (
-        math.isfinite(value)
-    )
+    return is_finite_number(value) and -limit <= value <= limit
 
 
 def _point(value: object, *, dimension: int) -> tuple[float, ...]:
@@ -267,13 +270,8 @@ def screen(measurement: object) -> dict:
     }
 
 
-def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("Duplicate assembly stability measurement key")
-        out[key] = value
-    return out
+_unique_keys = make_unique_pairs_hook("Duplicate assembly stability measurement key: ")
+_reject_nonfinite_stability = make_nonfinite_rejector("Nonfinite mass or geometry token: ")
 
 
 def main() -> None:
@@ -297,9 +295,7 @@ def main() -> None:
     record = json.loads(
         args.measurements.read_text(encoding="utf-8"),
         object_pairs_hook=_unique_keys,
-        parse_constant=lambda token: (_ for _ in ()).throw(
-            ValueError("Nonfinite mass or geometry token: " + token)
-        ),
+        parse_constant=_reject_nonfinite_stability,
     )
     print(json.dumps(screen(record), indent=2))
 

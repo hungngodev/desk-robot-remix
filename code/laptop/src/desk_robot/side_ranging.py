@@ -15,17 +15,13 @@ from typing import Literal, Self
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from .calibration import (
-    _unique_calibration_json_fields,
     calibration_digest,
     check_expiry_deadline,
 )
+from .json_strict import loads_strict
 from .private_files import is_private_robot_id, replace_private_text
 
 SIDE_NAMES = ("left", "right", "rear")
-
-
-def _reject_nonfinite_side_json(token: str) -> None:
-    raise ValueError(f"Nonfinite side calibration JSON constant: {token}")
 
 
 class SideRangeCalibration(BaseModel):
@@ -87,10 +83,10 @@ class SideRangeCalibration(BaseModel):
     @classmethod
     def load(cls, path: Path) -> Self:
         contents = path.read_text(encoding="utf-8")
-        json.loads(
+        loads_strict(
             contents,
-            object_pairs_hook=_unique_calibration_json_fields,
-            parse_constant=_reject_nonfinite_side_json,
+            duplicate_prefix="Duplicate calibration JSON field: ",
+            nonfinite_prefix="Nonfinite side calibration JSON constant: ",
         )
         model = cls.model_validate_json(contents)
         model._source_path = path

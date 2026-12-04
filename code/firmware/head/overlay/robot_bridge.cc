@@ -225,7 +225,7 @@ bool PoseVersionUnsupported(cJSON* json) {
 }
 
 bool PoseValid(cJSON* json) {
-    // Guide 20 version 1: validate a complete, exact body-origin sample.
+    // Pose wire version 1: validate a complete, exact body-origin sample.
     // The body owns quality and sample_us; the head must not invent either.
     if (!cJSON_IsObject(json)) return false;
     const auto get = [json](const char* key) {
