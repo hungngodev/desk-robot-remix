@@ -68,6 +68,70 @@ def harden_oled_display_locks(source: str) -> str:
     return source
 
 
+def prepare_optional_oled_before_construction(header: str, source: str) -> tuple[str, str]:
+    """Construct optional board displays only after the pinned LVGL registration succeeds."""
+    header = replace_once(
+        header, "int height, bool mirror_x, bool mirror_y);",
+        """int height, bool mirror_x, bool mirror_y, lv_display_t* registered = nullptr);
+    static lv_display_t* RegisterOptionalPanel(
+        esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel,
+        int width, int height, bool mirror_x, bool mirror_y);""",
+    )
+    start = source.index('    ESP_LOGI(TAG, "Initialize LVGL");')
+    end = source.index("    if (display_ == nullptr) {", start)
+    startup = source[start:end]
+    shared = replace_once(startup, "    lvgl_port_init(&port_cfg);", """    const auto error = lvgl_port_init(&port_cfg);
+    if (error != ESP_OK) {
+        ESP_LOGW(TAG, "LVGL port init failed: %s", esp_err_to_name(error));
+        return nullptr;
+    }""")
+    shared = replace_once(
+        shared,
+        "    display_ = lvgl_port_add_disp(&display_cfg);",
+        """    auto* display = lvgl_port_add_disp(&display_cfg);
+    if (display == nullptr) {
+        ESP_LOGW(TAG, "OLED LVGL registration failed");
+        const auto shutdown = lvgl_port_deinit();
+        if (shutdown != ESP_OK) {
+            ESP_LOGW(TAG, "LVGL port deinit failed: %s", esp_err_to_name(shutdown));
+        }
+    }
+    return display;""",
+    )
+    for original, replacement in (
+        (".io_handle = panel_io_,", ".io_handle = io,"),
+        (".panel_handle = panel_,", ".panel_handle = panel,"),
+        ("width_ * height_", "width * height"),
+        ("static_cast<uint32_t>(width_)", "static_cast<uint32_t>(width)"),
+        ("static_cast<uint32_t>(height_)", "static_cast<uint32_t>(height)"),
+    ):
+        shared = replace_once(shared, original, replacement)
+    registration = (
+        "lv_display_t* OledDisplay::RegisterOptionalPanel(\n"
+        "    esp_lcd_panel_io_handle_t io, esp_lcd_panel_handle_t panel,\n"
+        "    int width, int height, bool mirror_x, bool mirror_y) {\n"
+        + shared + "}\n\n"
+    )
+    source = replace_once(
+        source, "int width, int height, bool mirror_x, bool mirror_y)\n    :",
+        "int width, int height, bool mirror_x, bool mirror_y, lv_display_t* registered)\n    :",
+    )
+    source = replace_once(
+        source, startup,
+        """    display_ = registered != nullptr ? registered : RegisterOptionalPanel(
+        panel_io_, panel_, width_, height_, mirror_x, mirror_y);
+""",
+    )
+    source = replace_once(
+        source, "OledDisplay::OledDisplay(", registration + "OledDisplay::OledDisplay(",
+    )
+    source = replace_once(
+        source, "void OledDisplay::SetupUI() {",
+        "void OledDisplay::SetupUI() {\n    if (display_ == nullptr) return;",
+    )
+    return header, source
+
+
 def harden_release_tooling(source: str) -> str:
     """Require remote digest evidence, not only the uploaded byte count."""
     source = replace_once(
@@ -753,7 +817,7 @@ def planned_files(target: Path, board: str = "cores3") -> dict[str, bytes]:
         # Do not duplicate arbitrarily long transcripts in the local eye renderer.
         path = "main/display/oled_display.h"
         files[path] = replace_once(
-            (target / path).read_text(),
+            files[path].decode(),
             "public:\n    OledDisplay(",
             """protected:
     // Call only while holding the existing DisplayLockGuard.
@@ -767,7 +831,7 @@ public:
     OledDisplay(""",
         ).encode()
         path = "main/display/oled_display.cc"
-        files[path] = harden_oled_display_locks((target / path).read_text()).encode()
+        files[path] = harden_oled_display_locks(files[path].decode()).encode()
         # Only Sense has a real playback reference. Permit Xiaozhi's existing
         # ESP-SR AFE device AEC for this exact board, without enabling it for
         # any other profile or modifying the pristine upstream clone.
@@ -1756,6 +1820,11 @@ void Application::HandleStartListeningEvent() {""",
 
     files = _modular_board_files(files, board)
     _patch_modular_camera(target, files)
+    oled_h, oled_cc = ("main/display/oled_display.h", "main/display/oled_display.cc")
+    header, source = prepare_optional_oled_before_construction(
+        (target / oled_h).read_text(), (target / oled_cc).read_text(),
+    )
+    files[oled_h], files[oled_cc] = header.encode(), source.encode()
     # Both alternate S3 heads share the same codec-independent decoder fence.
     path = "main/audio/audio_service.cc"
     files[path] = patch_decoder_integrity((target / path).read_text()).encode()

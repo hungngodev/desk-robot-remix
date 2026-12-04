@@ -54,6 +54,7 @@ class WaveshareOverlayTests(unittest.TestCase):
             for p in (UPSTREAM / "main/boards/m5stack/core-s3").iterdir()
             if p.is_file()
         ]
+        names += ["main/display/oled_display.cc", "main/display/oled_display.h"]
         self.original = {}
         for name in names:
             content = (UPSTREAM / name).read_bytes()
@@ -197,7 +198,7 @@ class WaveshareOverlayTests(unittest.TestCase):
         positions = [display.index(stage) for stage in stages]
         self.assertEqual(positions, sorted(positions))
         self.assertIn("Display* display_ = &no_display_;", source)
-        self.assertIn("i2c_del_master_bus(display_bus_);", display)
+        self.assertIn('ReleaseOptionalOledHardware("WaveshareBoard", display_bus_', display)
         constructor = source.split("DeskRobotWaveshareBoard() :", 1)[1].split(
             "void StartNetwork() override", 1
         )[0]
@@ -477,6 +478,17 @@ class WaveshareSelectionTests(unittest.TestCase):
         compiler = shutil.which("c++")
         if compiler is None:
             self.skipTest("C++ compiler unavailable")
+        release = (HEAD / "overlay/optional_oled_bus.hpp").read_text().split(
+            "namespace desk_robot {", 1,
+        )[1]
+        if not (UPSTREAM / "main/display/oled_display.cc").is_file():
+            self.skipTest("Pinned upstream OLED fixture unavailable")
+        _, patched = overlay.prepare_optional_oled_before_construction(
+            (UPSTREAM / "main/display/oled_display.h").read_text(),
+            (UPSTREAM / "main/display/oled_display.cc").read_text(),
+        )
+        register_panel = patched[patched.index("lv_display_t* OledDisplay::RegisterOptionalPanel("):
+                                 patched.index("OledDisplay::OledDisplay(")]
         cases = (
             ("waveshare/desk_robot_waveshare.cc", "display_bus_", "esp_lcd_new_panel_ssd1306"),
             ("modular/desk_robot_modular_s3.cc", "display_i2c_bus_", "esp_lcd_new_panel_sh1106"),
@@ -496,17 +508,33 @@ class WaveshareSelectionTests(unittest.TestCase):
                     )
                     harness = f"""
 #include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <string>
 using esp_err_t = int;
 using i2c_master_bus_handle_t = void*;
 using esp_lcd_panel_io_handle_t = void*;
 using esp_lcd_panel_handle_t = void*;
-constexpr int ESP_OK = 0;
+constexpr int ESP_OK = 0, ESP_ERR_NOT_FOUND = -1, ESP_ERR_TIMEOUT = -2;
 constexpr int DISPLAY_I2C_PORT=0, DISPLAY_SDA_PIN=1, DISPLAY_SCL_PIN=2;
 constexpr int I2C_CLK_SRC_DEFAULT=0, GPIO_NUM_NC=-1;
 constexpr int DISPLAY_WIDTH=128, DISPLAY_HEIGHT=64;
 constexpr bool DISPLAY_MIRROR_X=false, DISPLAY_MIRROR_Y=false;
-#define ESP_LOGW(...) ((void)0)
-int stage=0, fail_stage=0, buses=0, ios=0, panels=0;
+constexpr auto TAG = "OledDisplay";
+std::string diagnostics;
+void ESP_LOGW(const char*, const char* line) {{ diagnostics += line; }}
+template<class Arg, class... Args> void ESP_LOGW(
+        const char*, const char* fmt, Arg arg, Args... args) {{
+    char line[128];
+    std::snprintf(line, sizeof(line), fmt, arg, args...);
+    diagnostics += line;
+}}
+#define ESP_LOGI(...) ((void)0)
+const char* esp_err_to_name(int error) {{
+    return error == ESP_ERR_TIMEOUT ? "timeout" : "test fault";
+}}
+int stage=0, fail_stage=0, buses=0, ios=0, panels=0, port=0, teardown_fail=0;
+int probe_error = ESP_ERR_NOT_FOUND;
 int step() {{ return ++stage == fail_stage ? -1 : ESP_OK; }}
 struct i2c_master_bus_config_t {{
     int i2c_port, sda_io_num, scl_io_num, clk_source, glitch_ignore_cnt;
@@ -524,8 +552,12 @@ struct esp_lcd_panel_ssd1306_config_t {{ int height; }};
 int i2c_new_master_bus(i2c_master_bus_config_t*, void** out) {{
     int err=step(); if (!err) {{ *out=reinterpret_cast<void*>(1); ++buses; }} return err;
 }}
-int i2c_master_probe(void*, int, int) {{ return step(); }}
-int i2c_del_master_bus(void*) {{ --buses; return 0; }}
+int i2c_master_probe(void*, int, int) {{ return step() ? probe_error : ESP_OK; }}
+int i2c_del_master_bus(void*) {{
+    assert(ios == 0 && panels == 0);
+    if (teardown_fail == 1) return -1;
+    --buses; return ESP_OK;
+}}
 int esp_lcd_new_panel_io_i2c(void*, esp_lcd_panel_io_i2c_config_t*, void** out) {{
     int err=step(); if (!err) {{ *out=reinterpret_cast<void*>(2); ++ios; }} return err;
 }}
@@ -536,35 +568,90 @@ int esp_lcd_panel_reset(void*) {{ return step(); }}
 int esp_lcd_panel_init(void*) {{ return step(); }}
 int esp_lcd_panel_invert_color(void*, bool) {{ return step(); }}
 int esp_lcd_panel_disp_on_off(void*, bool) {{ return step(); }}
-int esp_lcd_panel_del(void*) {{ --panels; return 0; }}
-int esp_lcd_panel_io_del(void*) {{ --ios; return 0; }}
+int esp_lcd_panel_del(void*) {{
+    assert(port == 0);
+    if (teardown_fail == 3) return -1;
+    --panels; return ESP_OK;
+}}
+int esp_lcd_panel_io_del(void*) {{
+    assert(panels == 0);
+    if (teardown_fail == 2) return -1;
+    --ios; return ESP_OK;
+}}
+namespace desk_robot {{
+{release}
+struct lv_display_t {{}};
+struct lvgl_port_cfg_t {{ int task_priority, task_stack; }};
+#define ESP_LVGL_PORT_INIT_CONFIG() lvgl_port_cfg_t{{}}
+struct lvgl_port_display_cfg_t {{
+    void* io_handle; void* panel_handle; void* control_handle;
+    uint32_t buffer_size; bool double_buffer; int trans_size;
+    uint32_t hres, vres; bool monochrome;
+    struct {{ bool swap_xy, mirror_x, mirror_y; }} rotation;
+    struct {{ int buff_dma, buff_spiram, sw_rotate, full_refresh, direct_mode; }} flags;
+}};
+int lvgl_port_init(const lvgl_port_cfg_t*) {{
+    assert(port == 0);
+    if (int err=step()) return err;
+    ++port; return ESP_OK;
+}}
+lv_display_t* lvgl_port_add_disp(const lvgl_port_display_cfg_t* cfg) {{
+    assert(port == 1 && cfg->io_handle && cfg->panel_handle);
+    static lv_display_t display;
+    return step() ? nullptr : &display;
+}}
+int lvgl_port_deinit() {{ assert(port == 1); --port; return ESP_OK; }}
 struct Display {{ virtual ~Display() = default; }};
 struct NoDisplay : Display {{}};
 struct OledDisplay : Display {{
-    OledDisplay(void*, void*, int, int, bool, bool) {{}}
+    static lv_display_t* RegisterOptionalPanel(void*,void*,int,int,bool,bool);
+    OledDisplay(void*, void*, int, int, bool, bool, lv_display_t* gui) {{
+        assert(gui && port == 1);
+    }}
 }};
+{register_panel}
 struct Board {{
 {extra}    i2c_master_bus_handle_t {bus_field} = nullptr;
+    esp_lcd_panel_io_handle_t display_panel_io_ = nullptr;
+    esp_lcd_panel_handle_t display_panel_ = nullptr;
     NoDisplay no_display_;
     Display* display_ = &no_display_;
 {initializer}
     Display* GetDisplay() {{ return display_; }}
 }};
 int main() {{
-    for (int failure=0; failure<=8; ++failure) {{
-        stage=0; fail_stage=failure; buses=ios=panels=0;
+    for (int failure=0; failure<=10; ++failure) {{
+        stage=0; fail_stage=failure; buses=ios=panels=port=0;
         Board board;
         board.InitializeDisplay();
         assert(board.GetDisplay() != nullptr);
         if (failure) {{
             assert(dynamic_cast<NoDisplay*>(board.GetDisplay()) != nullptr);
             assert(board.{bus_field} == nullptr);
-            assert(buses == 0 && ios == 0 && panels == 0);
+            assert(buses == 0 && ios == 0 && panels == 0 && port == 0);
         }} else {{
             assert(dynamic_cast<OledDisplay*>(board.GetDisplay()) != nullptr);
             assert(buses == 1 && ios == 1 && panels == 1);
             delete board.display_;
         }}
+    }}
+    for (int err : {{ESP_ERR_NOT_FOUND, ESP_ERR_TIMEOUT}}) {{
+        stage=0; fail_stage=2; probe_error=err; diagnostics.clear();
+        Board board;
+        board.InitializeDisplay();
+        assert(diagnostics.find(err == ESP_ERR_NOT_FOUND ? "no ACK" : "failed: timeout")
+               != std::string::npos);
+    }}
+    for (int deletion=1; deletion<=3; ++deletion) {{
+        stage=0; fail_stage=10; teardown_fail=deletion; buses=ios=panels=port=0;
+        diagnostics.clear();
+        Board board;
+        board.InitializeDisplay();
+        assert(dynamic_cast<NoDisplay*>(board.GetDisplay()) != nullptr);
+        assert(board.{bus_field} != nullptr);
+        assert(bool(board.display_panel_io_) == (deletion > 1));
+        assert(bool(board.display_panel_) == (deletion > 2));
+        assert(diagnostics.find("teardown failed") != std::string::npos);
     }}
 }}
 """
@@ -572,7 +659,7 @@ int main() {{
                     probe.write_text(harness)
                     binary = Path(td) / "probe"
                     compiled = subprocess.run(
-                        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                        [compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror",
                          str(probe), "-o", str(binary)],
                         capture_output=True, text=True, env=native_cpp_env(), timeout=60,
                     )

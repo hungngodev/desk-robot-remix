@@ -3,6 +3,7 @@
 #include "wifi_board.h"
 #include "codecs/no_audio_codec.h"
 #include "display/oled_display.h"
+#include "optional_oled_bus.hpp"
 #include "application.h"
 #include "button.h"
 #include "config.h"
@@ -18,6 +19,8 @@
 class DeskRobotModularS3Board : public WifiBoard {
 private:
     i2c_master_bus_handle_t display_i2c_bus_ = nullptr;
+    esp_lcd_panel_io_handle_t display_panel_io_ = nullptr;
+    esp_lcd_panel_handle_t display_panel_ = nullptr;
     NoDisplay no_display_;
     Display* display_ = &no_display_;
     Esp32Camera* camera_ = nullptr;
@@ -36,10 +39,13 @@ private:
             ESP_LOGW("ModularS3Board", "OLED bus unavailable: %s", esp_err_to_name(bus_error));
             return;
         }
-        if (i2c_master_probe(display_i2c_bus_, 0x3C, 50) != ESP_OK) {
-            ESP_LOGW("ModularS3Board", "OLED absent; continuing with NoDisplay");
-            i2c_del_master_bus(display_i2c_bus_);
-            display_i2c_bus_ = nullptr;
+        auto& panel_io = display_panel_io_;
+        auto& panel = display_panel_;
+        const auto probe = i2c_master_probe(display_i2c_bus_, 0x3C, 50);
+        if (probe != ESP_OK) {
+            ESP_LOGW("ModularS3Board", "OLED I2C%d 0x3C probe %s: %s", DISPLAY_I2C_PORT,
+                     probe == ESP_ERR_NOT_FOUND ? "no ACK" : "failed", esp_err_to_name(probe));
+            desk_robot::ReleaseOptionalOledHardware("ModularS3Board", display_i2c_bus_, panel_io, panel);
             return;
         }
 
@@ -51,11 +57,9 @@ private:
         io_config.dc_bit_offset = 6;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
-        esp_lcd_panel_io_handle_t panel_io = nullptr;
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
         panel_config.bits_per_pixel = 1;
-        esp_lcd_panel_handle_t panel = nullptr;
         esp_err_t error = ESP_OK;
         const auto succeeded = [&error](esp_err_t result) {
             error = result;
@@ -70,14 +74,17 @@ private:
             succeeded(esp_lcd_panel_disp_on_off(panel, true));
         if (!ready) {
             ESP_LOGW("ModularS3Board", "OLED initialization failed: %s", esp_err_to_name(error));
-            if (panel) esp_lcd_panel_del(panel);
-            if (panel_io) esp_lcd_panel_io_del(panel_io);
-            i2c_del_master_bus(display_i2c_bus_);
-            display_i2c_bus_ = nullptr;
+            desk_robot::ReleaseOptionalOledHardware("ModularS3Board", display_i2c_bus_, panel_io, panel);
+            return;
+        }
+        auto* gui = OledDisplay::RegisterOptionalPanel(
+            panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        if (gui == nullptr) {
+            desk_robot::ReleaseOptionalOledHardware("ModularS3Board", display_i2c_bus_, panel_io, panel);
             return;
         }
         display_ = new OledDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-                                   DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+                                   DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, gui);
     }
 
     void InitializeCamera() {

@@ -3,6 +3,7 @@
 #include "wifi_board.h"
 #include "sense_reference_codec.h"
 #include "display/oled_display.h"
+#include "optional_oled_bus.hpp"
 #include "application.h"
 #include "button.h"
 #include "config.h"
@@ -436,7 +437,7 @@ private:
 
     bool ApplyFacePanelMode(desk_robot::FacePanelMode mode) {
         using desk_robot::FacePanelMode;
-        if (!display_panel_ || !display_panel_io_) return false;
+        if (!local_eye_display_ || !display_panel_ || !display_panel_io_) return false;
         if (mode == FacePanelMode::kOff)
             return esp_lcd_panel_disp_on_off(display_panel_, false) == ESP_OK;
         // SSD1306 SETCONTRAST (0x81). Explicit provisional defaults; the
@@ -463,10 +464,13 @@ private:
             ESP_LOGW("SenseBoard", "OLED bus unavailable: %s", esp_err_to_name(bus_error));
             return;
         }
-        if (i2c_master_probe(display_i2c_bus_, 0x3C, 50) != ESP_OK) {
-            ESP_LOGW("SenseBoard", "OLED absent; continuing with NoDisplay");
-            i2c_del_master_bus(display_i2c_bus_);
-            display_i2c_bus_ = nullptr;
+        auto& panel_io = display_panel_io_;
+        auto& panel = display_panel_;
+        const auto probe = i2c_master_probe(display_i2c_bus_, 0x3C, 50);
+        if (probe != ESP_OK) {
+            ESP_LOGW("SenseBoard", "OLED I2C%d 0x3C probe %s: %s", DISPLAY_I2C_PORT,
+                     probe == ESP_ERR_NOT_FOUND ? "no ACK" : "failed", esp_err_to_name(probe));
+            desk_robot::ReleaseOptionalOledHardware("SenseBoard", display_i2c_bus_, panel_io, panel);
             return;
         }
 
@@ -480,12 +484,10 @@ private:
         io_config.dc_bit_offset = 6;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
-        esp_lcd_panel_io_handle_t panel_io = nullptr;
 
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
         panel_config.bits_per_pixel = 1;
-        esp_lcd_panel_handle_t panel = nullptr;
         esp_lcd_panel_ssd1306_config_t ssd1306_config = {};
         ssd1306_config.height = DISPLAY_HEIGHT;
         panel_config.vendor_config = &ssd1306_config;
@@ -504,17 +506,18 @@ private:
             succeeded(panel_flush_recovery_.Install(panel, DISPLAY_WIDTH, DISPLAY_HEIGHT));
         if (!ready) {
             ESP_LOGW("SenseBoard", "OLED initialization failed: %s", esp_err_to_name(error));
-            if (panel) esp_lcd_panel_del(panel);
-            if (panel_io) esp_lcd_panel_io_del(panel_io);
-            i2c_del_master_bus(display_i2c_bus_);
-            display_i2c_bus_ = nullptr;
+            desk_robot::ReleaseOptionalOledHardware("SenseBoard", display_i2c_bus_, panel_io, panel);
+            return;
+        }
+        auto* gui = OledDisplay::RegisterOptionalPanel(
+            panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        if (gui == nullptr) {
+            desk_robot::ReleaseOptionalOledHardware("SenseBoard", display_i2c_bus_, panel_io, panel);
             return;
         }
         local_eye_display_ = new desk_robot::LocalEyeDisplay(
             panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-            DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-        display_panel_io_ = panel_io;
-        display_panel_ = panel;
+            DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, gui);
         display_ = local_eye_display_;
     }
 

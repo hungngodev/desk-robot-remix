@@ -3873,6 +3873,9 @@ def test_sense_optional_display_failures_keep_a_usable_head(tmp_path):
         "    desk_robot::FaceEyeAnimator", 1
     )[0]
     fields = "    i2c_master_bus_handle_t display_i2c_bus_" + fields
+    release = (HEAD / "overlay/optional_oled_bus.hpp").read_text().split(
+        "namespace desk_robot {", 1,
+    )[1]
     harness = r"""
 #include <cassert>
 #include <stdexcept>
@@ -3880,12 +3883,13 @@ using esp_err_t = int;
 using i2c_master_bus_handle_t = void*;
 using esp_lcd_panel_io_handle_t = void*;
 using esp_lcd_panel_handle_t = void*;
-constexpr int ESP_OK = 0;
+constexpr int ESP_OK = 0, ESP_ERR_NOT_FOUND = -1;
 constexpr int DISPLAY_I2C_PORT=0, DISPLAY_SDA_PIN=1, DISPLAY_SCL_PIN=2;
 constexpr int I2C_CLK_SRC_DEFAULT=0, GPIO_NUM_NC=-1;
 constexpr int DISPLAY_WIDTH=128, DISPLAY_HEIGHT=64;
 constexpr bool DISPLAY_MIRROR_X=false, DISPLAY_MIRROR_Y=false;
-#define ESP_LOGW(...) ((void)0)
+template<class... Args> void ESP_LOGW(Args...) {}
+const char* esp_err_to_name(int) {return "test fault";}
 #define ESP_ERROR_CHECK(value) do { if ((value) != ESP_OK) throw std::runtime_error("panic"); } while (0)
 int stage=0, fail_stage=0, buses=0, ios=0, panels=0;
 int step() { return ++stage == fail_stage ? -1 : ESP_OK; }
@@ -3919,11 +3923,17 @@ int esp_lcd_panel_invert_color(void*, bool) { return step(); }
 int esp_lcd_panel_disp_on_off(void*, bool) { return step(); }
 int esp_lcd_panel_del(void*) { --panels; return 0; }
 int esp_lcd_panel_io_del(void*) { --ios; return 0; }
+namespace desk_robot {""" + release + r"""
 struct Display { virtual ~Display() = default; };
 struct NoDisplay : Display {};
+struct OledDisplay : Display {
+    static void* RegisterOptionalPanel(void*,void*,int,int,bool,bool) {
+        return step() ? nullptr : reinterpret_cast<void*>(4);
+    }
+};
 namespace desk_robot {
-struct LocalEyeDisplay : Display {
-    LocalEyeDisplay(void*,void*,int,int,bool,bool) {}
+struct LocalEyeDisplay : OledDisplay {
+    LocalEyeDisplay(void*,void*,int,int,bool,bool,void* gui) { assert(gui); }
 };
 struct FacePanelFlushRecovery { int Install(void*,int,int) { return step(); } };
 }
@@ -3933,7 +3943,7 @@ struct Board {
 """ + initializer + r"""
 };
 int main() {
-    for (int failure=0; failure<=9; ++failure) {
+    for (int failure=0; failure<=10; ++failure) {
         stage=0; fail_stage=failure; buses=ios=panels=0;
         Board board;
         board.InitializeDisplay();

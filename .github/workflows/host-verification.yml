@@ -520,6 +520,27 @@ jobs:
           grep -qx 'CONFIG_DESK_ROBOT_CONTINUOUS_AUDIO_ENABLED=y' sdkconfig
           test -f build/desk-robot-sense-s3.bin || test -f build/merged-binary.bin
           python3 ../../verify_sense_ci_assets.py .
+      - name: Compile optional OLED board variants with pinned SDK
+        working-directory: code
+        shell: bash
+        run: |
+          source "$IDF_PATH/export.sh"
+          for board in modular waveshare; do
+            case "$board" in
+              modular) variant=desk-robot-modular-s3; wake=disabled ;;
+              waveshare) variant=desk-robot-waveshare-s3-cam; wake=hiesp ;;
+            esac
+            output="firmware/head/build/xiaozhi-$board"
+            python3 firmware/head/install_overlay.py --board "$board" \
+              --upstream upstream/xiaozhi-esp32 --output "$output"
+            cp firmware/head/dependencies.lock "$output/dependencies.lock"
+            (
+              cd "$output"
+              python scripts/build.py "desk-robot/$variant" \
+                --name "$variant" --language en-US --wake-word "$wake"
+              test -f "build/$variant.bin" || test -f build/merged-binary.bin
+            )
+          done
 
 # This compiles the real ESP-IDF Sense target and both WROOM profiles but DOES
 # NOT flash hardware or verify physical AEC, cliff sensors, pickup or power.
