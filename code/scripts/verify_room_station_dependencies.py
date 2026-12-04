@@ -1,11 +1,66 @@
 """Check the complete PlatformIO library inventory after a room station build."""
 
 import argparse
+import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
 CODE = Path(__file__).resolve().parents[1]
+
+
+def package_metadata(directory):
+    """Read the metadata location used for registry and Git packages."""
+    metadata = next(
+        (path for path in (directory / '.git/.piopm', directory / '.piopm') if path.is_file()),
+        None,
+    )
+    if metadata is None:
+        raise ValueError(f'Missing package metadata: {directory}')
+    return json.loads(metadata.read_text())
+
+
+def verify_xiao_toolchain(core_directory, target):
+    """Check installed source pins and the reviewed board/peripheral definitions."""
+    def find_package(storage, name, version, uri=None):
+        matches = []
+        for directory in storage.glob(f'{name}*'):
+            if not directory.is_dir():
+                continue
+            item = package_metadata(directory)
+            spec = item.get('spec') or {}
+            if item['name'] != name or spec.get('uri') != uri:
+                continue
+            actual = item['version']
+            if uri is None:
+                correct = actual == version and spec.get('owner') == 'platformio'
+            else:
+                prefix = f'{version}+sha.'
+                revision = actual.removeprefix(prefix)
+                correct = (actual.startswith(prefix) and len(revision) >= 7
+                           and uri.rsplit('#', 1)[1].startswith(revision))
+            if correct:
+                matches.append(directory)
+        if len(matches) != 1:
+            raise ValueError(f'Expected one installed {name} at {uri or version}: {matches}')
+        return matches[0]
+
+    source = target['platform']
+    platform = find_package(core_directory / 'platforms', 'SeeedStudio', source['version'],
+                            f"git+{source['url']}#{source['commit']}")
+    source = target['core']
+    core = find_package(core_directory / 'packages', 'framework-arduinoadafruitnrf52',
+                        source['version'], f"git+{source['url']}#{source['commit']}")
+    for name, version in target['platform_packages'].items():
+        if not version.startswith('https://'):
+            find_package(core_directory / 'packages', name.split('/', 1)[1], version)
+    sources = {core / path: digest for path, digest in target['source_sha256'].items()}
+    sources[platform / 'boards' / f"{target['board']}.json"] = (
+        target['platform']['board_manifest_sha256'])
+    for path, expected in sources.items():
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f'Changed XIAO board/peripheral source: {path}')
 
 
 def install_transitives(environments, lock):
@@ -32,14 +87,7 @@ def verify_inventory(directory, lock):
     for package in sorted(directory.iterdir()):
         if not package.is_dir():
             continue
-        # PlatformIO 6.1.18 stores metadata in .git or the package root.
-        metadata = next(
-            (path for path in (package / '.git/.piopm', package / '.piopm') if path.is_file()),
-            None,
-        )
-        if metadata is None:
-            raise ValueError(f'Missing package metadata: {package}')
-        item = json.loads(metadata.read_text())
+        item = package_metadata(package)
         name = item['name']
         if name in seen or name not in expected:
             raise ValueError(f'Duplicate or unexpected library: {name}')
@@ -65,6 +113,10 @@ def verify_inventory(directory, lock):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--install-transitives', action='store_true')
+    parser.add_argument(
+        '--core-dir', type=Path,
+        default=Path(os.environ.get('PLATFORMIO_CORE_DIR', Path.home() / '.platformio')),
+    )
     parser.add_argument('environment', nargs='+')
     args = parser.parse_args()
     lock = json.loads((CODE / 'toolchain-lock.json').read_text())['room_station']
@@ -75,6 +127,9 @@ def main():
         directory = CODE / 'firmware/room_station/.pio/libdeps' / environment
         verify_inventory(directory, lock)
         print(f'Room station library inventory verified: {environment}')
+    if any(environment.startswith('xiao_nrf52840_room_') for environment in args.environment):
+        verify_xiao_toolchain(args.core_dir, lock['xiao_nrf52840'])
+        print('XIAO source pins, compiler/CMSIS and board/peripheral definitions verified')
 
 
 if __name__ == '__main__':
