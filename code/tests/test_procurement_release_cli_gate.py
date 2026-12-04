@@ -7,6 +7,50 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "code/scripts/procurement_release.py"
 
 
+def test_pilot_cart_cli_prices_whole_two_and_three_piece_packs():
+    import json
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--format", "pilot-cart-json"],
+        cwd=ROOT / "code", text=True, capture_output=True,
+        check=False, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    cart = json.loads(result.stdout)
+    rows = {item["id"]: item for item in cart["items"]}
+    for ident, units, price, surplus in (
+        ("cliff_obstacle", 2, 2.99, 1), ("amp", 3, 2.59, 2),
+    ):
+        row = rows[ident]
+        assert row["quantity"] == row["requested_quantity"] == 1
+        assert row["units_per_package"] == units
+        assert row["quantity_packages"] == 1
+        assert row["delivered_quantity"] == units
+        assert row["surplus_quantity"] == surplus
+        assert row["package_price_usd"] == row["historical_line_quote_usd"] == price
+    assert cart["historical_priced_partial_subtotal_usd"] == 39.65
+    assert cart["component_quantity"] == 17
+    assert cart["delivered_component_quantity"] == 20
+    assert cart["landed_total_verified"] is False
+    assert cart["complete_robot_purchase_approved"] is False
+    assert cart["lithium_charging_or_motor_motion_authorized"] is False
+
+
+def test_pilot_cart_markdown_cli_displays_requested_and_delivered_pack_totals():
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--format", "pilot-cart-markdown"],
+        cwd=ROOT / "code", text=True, capture_output=True,
+        check=False, timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Requested | Units per pack | Packs | Delivered | Surplus |" in result.stdout
+    assert "1 | 2 | 1 | 2 | 1 | $2.99 | $2.99 |" in result.stdout
+    assert "1 | 3 | 1 | 3 | 2 | $2.59 | $2.59 |" in result.stdout
+    assert "17 requested parts; 20 parts in quoted packs" in result.stdout
+    assert "subtotal USD 39.65" in result.stdout
+    assert "There is no verified landed total" in result.stdout
+
+
 def test_full_fleet_release_holds_before_printing_order_without_real_evidence():
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--require-release",

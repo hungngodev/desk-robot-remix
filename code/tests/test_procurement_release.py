@@ -1621,11 +1621,11 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
     rows = {item["id"]: item for item in pilot["roles"]}
     assert len(rows) == 49
     assert pilot["pilot_sample_count"] == 17
-    assert pilot["pilot_historical_quoted_subtotal_usd"] == 36.43
+    assert pilot["pilot_historical_quoted_subtotal_usd"] == 39.65
     assert pilot["historical_first_unit_budget"] == {
         "first_unit_cap_usd": 300.0,
         "reported_prior_spend_usd": 13.67,
-        "historical_combined_before_tax_shipping_usd": 50.10,
+        "historical_combined_before_tax_shipping_usd": 53.32,
         "historical_over_cap_before_tax_shipping_usd": 0.0,
         "current_landed_total_verified": False,
         "historical_over_cap_is_hypothetical": True,
@@ -1695,8 +1695,8 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
                 "OPTIONAL_NOT_SELECTED_DO_NOT_BUY | "
                 "Deferred optional station role; no purchase required |") in text
     assert "CJVL53L0XV2" in text
-    assert "36.43" in text
-    assert "13.67" in text and "50.10" in text and "0.00" in text
+    assert "39.65" in text
+    assert "13.67" in text and "53.32" in text and "0.00" in text
     assert "NOT a current landed quote or purchase approval" in text
     assert "not a physically qualified robot" in text
 
@@ -1783,7 +1783,7 @@ def test_pilot_supplier_rows_never_mutate_canonical_fleet_source_references():
             "CS20-02P110-04-1X/30407069",
         ),
     }
-    assert all(len(candidate) == 6
+    assert all(len(candidate) == 7
                for candidate in mod.PILOT_SAMPLE_PRODUCTS.values())
     assert all(isinstance(candidate[4], int) and candidate[4] > 0
                for candidate in mod.PILOT_SAMPLE_PRODUCTS.values())
@@ -1809,6 +1809,81 @@ def test_first_robot_reference_is_detached_from_fleet_report():
     )
     assert report == baseline
     assert mod.render_csv(report) == fleet_csv
+
+
+@pytest.mark.parametrize("package", [
+    None,
+    {"units_per_package": None, "package_price_usd": 2.59},
+    {"units_per_package": 3, "package_price_usd": None},
+])
+def test_pilot_cli_keeps_unknown_pack_variants_unpriced(package, monkeypatch, capsys):
+    import json
+
+    source = mod.PILOT_SAMPLE_PRODUCTS["amp"]
+    variant = source[:6]
+    if package is not None:
+        variant += (package,)
+    monkeypatch.setitem(mod.PILOT_SAMPLE_PRODUCTS, "amp", variant)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--format", "pilot-cart-json"])
+    assert mod.main() == 0
+    cart = json.loads(capsys.readouterr().out)
+    row = next(item for item in cart["items"] if item["id"] == "amp")
+    assert row["quantity"] == row["requested_quantity"] == 1
+    assert row["historical_line_quote_usd"] is None
+    assert cart["historical_priced_partial_subtotal_usd"] == 37.06
+    assert "MAX98357A-BGA" in cart["unpriced_skus"]
+    if package is None or package["units_per_package"] is None:
+        assert row["units_per_package"] is None
+        assert row["quantity_packages"] is None
+        assert row["delivered_quantity"] is None
+        assert row["surplus_quantity"] is None
+        assert cart["delivered_component_quantity"] is None
+    else:
+        assert row["quantity_packages"] == 1
+        assert row["delivered_quantity"] == 3
+        assert row["surplus_quantity"] == 2
+    assert not cart["landed_total_verified"]
+    assert not cart["complete_robot_purchase_approved"]
+
+
+@pytest.mark.parametrize("index,replacement", [
+    (2, "UNKNOWN-PACK-VARIANT"),
+    (3, "https://www.aliexpress.com/item/unreviewed-pack.html"),
+])
+def test_pilot_cli_changed_listing_cannot_inherit_pack_quote(
+        index, replacement, monkeypatch, capsys):
+    import json
+
+    variant = list(mod.PILOT_SAMPLE_PRODUCTS["amp"])
+    variant[index] = replacement
+    monkeypatch.setitem(mod.PILOT_SAMPLE_PRODUCTS, "amp", tuple(variant))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--format", "pilot-cart-json"])
+    assert mod.main() == 0
+    cart = json.loads(capsys.readouterr().out)
+    row = next(item for item in cart["items"] if item["id"] == "amp")
+    assert row["units_per_package"] is None
+    assert row["package_price_usd"] is None
+    assert row["historical_line_quote_usd"] is None
+    assert row["delivered_quantity"] is None
+    assert row["sku"] in cart["unpriced_skus"]
+
+
+def test_pilot_cli_rounds_requested_parts_up_to_whole_packages(monkeypatch, capsys):
+    import json
+
+    source = mod.PILOT_SAMPLE_PRODUCTS["cliff_obstacle"]
+    monkeypatch.setitem(mod.PILOT_SAMPLE_PRODUCTS, "cliff_obstacle",
+                        (*source[:4], 3, *source[5:]))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--format", "pilot-cart-json"])
+    assert mod.main() == 0
+    cart = json.loads(capsys.readouterr().out)
+    row = next(item for item in cart["items"] if item["id"] == "cliff_obstacle")
+    assert row["requested_quantity"] == 3
+    assert row["quantity_packages"] == 2
+    assert row["delivered_quantity"] == 4
+    assert row["surplus_quantity"] == 1
+    assert row["historical_line_quote_usd"] == 5.98
+    assert cart["historical_priced_partial_subtotal_usd"] == 42.64
 
 
 def test_pilot_catalog_changes_leave_canonical_release_views_unchanged(monkeypatch):
@@ -1870,7 +1945,7 @@ def test_known_supplier_conflicts_are_quote_only_in_both_pilot_views():
     cart = mod.pilot_supplier_cart(report)
     assert cart["exact_sku_count"] == 13
     assert cart["component_quantity"] == 17
-    assert cart["historical_priced_partial_subtotal_usd"] == 36.43
+    assert cart["historical_priced_partial_subtotal_usd"] == 39.65
     assert sorted(cart["supplier_quote_hold_skus"]) == ["BOB-13282", "COM-05-067"]
     by_sku = {item["sku"]: item for item in cart["items"]}
     assert all(not item["purchase_actionable_from_pilot_listing"]
@@ -1921,9 +1996,9 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     cart = mod.pilot_supplier_cart(mod.generate(plan))
     assert cart["exact_sku_count"] == 13
     assert cart["component_quantity"] == 17
-    assert cart["historical_priced_partial_subtotal_usd"] == 36.43
+    assert cart["historical_priced_partial_subtotal_usd"] == 39.65
     assert cart["historical_first_unit_budget"]["reported_prior_spend_usd"] == 13.67
-    assert cart["historical_first_unit_budget"]["historical_combined_before_tax_shipping_usd"] == 50.10
+    assert cart["historical_first_unit_budget"]["historical_combined_before_tax_shipping_usd"] == 53.32
     assert cart["historical_first_unit_budget"]["historical_over_cap_before_tax_shipping_usd"] == 0.0
     assert cart["historical_first_unit_budget"]["historical_over_cap_is_hypothetical"]
     assert not cart["historical_first_unit_budget"]["all_previous_project_spend_reconciled"]
@@ -1970,13 +2045,13 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert "cap_power" in cart["unresolved_roles"]
     assert "dock_contacts" in cart["unresolved_roles"]
     rendered = mod.render_pilot_supplier_cart(mod.generate(plan))
-    assert "13 SKUs; 17 items." in rendered
+    assert "13 SKUs; 17 requested parts; 20 parts in quoted packs." in rendered
     assert "Priced-only historical subtotal" in rendered
     assert "6 listing storefronts" in rendered
     assert "| DigiKey | Challenge Electronics | CS20-02P110-04-1X |" in rendered
     assert "| DigiKey | Vishay | TSOP38438 |" in rendered
     assert "shared DigiKey listings do NOT verify a single shipment" in rendered
-    assert "13.67" in rendered and "50.10" in rendered and "0.00" in rendered
+    assert "13.67" in rendered and "53.32" in rendered and "0.00" in rendered
     assert "hypothetical excess for this incomplete sample selection" in rendered
     assert "NOT PURCHASED sample merchandise" in rendered
     assert "amount already above cap" not in rendered
