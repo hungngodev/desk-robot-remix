@@ -10,6 +10,13 @@
 #include "ReplyTxQueue.h"
 #include "ServoCenterBenchGate.h"
 
+#if !DESK_ROBOT_STEPPER
+#error Servo bench must neutralize the entire eight-phase actuator harness
+#else
+static_assert(body_pins::kMotorPinsCoverDcHarness,
+              "Servo bench must hold both motor harness alternatives low");
+#endif
+
 namespace {
 desk_robot::ServoCenterBenchGate gate;
 desk_robot::ReplyTxQueue<256> replies;
@@ -59,8 +66,7 @@ void service_deadline() {
 }  // namespace
 
 void setup() {
-  // Even a miswired connected DRV8833 receives BOTH inputs LOW; physical
-  // motor disconnection is mandatory and is not software-verifiable.
+  // Drive both harness alternatives LOW as a precaution. Motor disconnection is mandatory.
   for (const int pin : body_pins::kMotorPins) {
     digitalWrite(pin, LOW);
     pinMode(pin, OUTPUT);

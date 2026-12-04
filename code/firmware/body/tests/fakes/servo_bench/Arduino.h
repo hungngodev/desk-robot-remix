@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,8 @@ extern std::uint32_t clock_ms;
 extern int attached_pin;
 extern std::uint32_t attached_at, detached_at;
 extern unsigned writes;
+extern unsigned failed_pwm_channels;
+extern std::array<bool, 40> low, outputs;
 }
 
 struct FakeServoSerial {
@@ -24,7 +27,11 @@ struct FakeServoSerial {
   int free = 0;
   unsigned blocking_prints = 0;
   unsigned rx_read_ms = 0;
-  void begin(int) {}
+  void begin(int) {
+    for (int pin : {13, 14, 25, 26, 27, 32, 33, 23, 18, 19}) {
+      if (!servo_bench_fake::outputs[pin]) std::abort();
+    }
+  }
   int available() { return static_cast<int>(rx.size()); }
   int read() {
     if (rx.empty()) return -1;
@@ -55,9 +62,13 @@ struct FakeServoSerial {
 };
 extern FakeServoSerial Serial;
 inline std::uint32_t millis() { return servo_bench_fake::clock_ms; }
-inline void pinMode(int, int) {}
-inline void digitalWrite(int, int value) {
+inline void pinMode(int pin, int mode) {
+  if (mode != OUTPUT || !servo_bench_fake::low.at(pin)) std::abort();
+  servo_bench_fake::outputs.at(pin) = true;
+}
+inline void digitalWrite(int pin, int value) {
   if (value != LOW) std::abort();
+  servo_bench_fake::low.at(pin) = true;
 }
 // Independent fixture contract: 50 Hz, 16-bit, 1500 us center command.
 // Do not derive expected duty or channel mapping from the production helper.
@@ -65,10 +76,10 @@ inline int& programmed_servo_channel() {
   static int channel = -1;
   return channel;
 }
-inline double ledcSetup(int channel, int frequency, int resolution) {
+inline std::uint32_t ledcSetup(int channel, int frequency, int resolution) {
   if ((channel != 4 && channel != 5) || frequency != 50 || resolution != 16)
     std::abort();
-  return 50;
+  return servo_bench_fake::failed_pwm_channels & (1U << channel) ? 0U : 50U;
 }
 inline void ledcWrite(int channel, unsigned duty) {
   if ((channel != 4 && channel != 5) || duty != 4915U ||

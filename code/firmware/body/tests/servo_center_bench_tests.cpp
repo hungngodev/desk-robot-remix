@@ -13,6 +13,8 @@ namespace servo_bench_fake {
 std::uint32_t clock_ms = 0, attached_at = 0, detached_at = 0;
 int attached_pin = -1;
 unsigned writes = 0;
+unsigned failed_pwm_channels = 0;
+std::array<bool, 40> low{}, outputs{};
 }
 FakeServoSerial Serial;
 #include "../src/servo_center_bench.cpp"
@@ -54,6 +56,31 @@ static void test_out_of_order_steps() {
   CHECK(ready.active() == Channel::None);
   CHECK(ready.already_used(Channel::Grip));
   CHECK(!ready.already_used(Channel::Lift));
+}
+
+static void test_setup_pwm_failure() {
+  using namespace servo_bench_fake;
+  for (unsigned mask : {1U << 4, 1U << 5, (1U << 4) | (1U << 5)}) {
+    failed_pwm_channels = mask;
+    low.fill(false);
+    outputs.fill(false);
+    setup();
+    Serial.feed("CENTER LIFT\nCENTER GRIP\n");
+    for (int i = 0; i < 10; ++i) {
+      Serial.free = 32;
+      loop();
+    }
+    CHECK(Serial.rx.empty());
+    CHECK(writes == 0 && attached_pin == -1);
+    CHECK(Serial.sent.find("ERR LEDC setup_no_servo_output") != std::string::npos);
+    CHECK(Serial.sent.find("OK CENTER") == std::string::npos);
+    CHECK(!gate.already_used(Gate::Channel::Lift));
+    CHECK(!gate.already_used(Gate::Channel::Grip));
+    gate = Gate{};
+    replies = {};
+    Serial = {};
+  }
+  failed_pwm_channels = 0;
 }
 
 static void test_live_loop() {
@@ -290,6 +317,7 @@ int main() {
   CHECK(wrapped.active() == Gate::Channel::None);
   CHECK(!wrapped.should_detach(0x00000400U));
   test_out_of_order_steps();
+  test_setup_pwm_failure();
   test_live_loop();
   return 0;
 }
