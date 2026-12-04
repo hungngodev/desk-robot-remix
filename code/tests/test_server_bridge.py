@@ -21,6 +21,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture
 def bridge(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))
+    # Legacy bridge tests provide a native adapter explicitly when they need one.
+    monkeypatch.setitem(sys.modules, "desk_robot_native_omni", None)
     spec = importlib.util.spec_from_file_location(
         "test_desk_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
     )
@@ -2324,8 +2327,9 @@ def test_authenticated_vad_invalidates_old_tool_requests_but_not_speech_end(brid
         bridge.tool_turn_cancel_event("mac-01")
 
 
+@pytest.mark.parametrize("reason", ["revoke_initiative", "monitor_unavailable"])
 async def test_operator_interrupt_reuses_native_generation_flush_not_duplicate_stop(
-    bridge, monkeypatch,
+    bridge, monkeypatch, reason,
 ):
     """Operator quiet must cancel model PCM, not just send one TTS STOP."""
     stopped = []
@@ -2338,22 +2342,30 @@ async def test_operator_interrupt_reuses_native_generation_flush_not_duplicate_s
 
     first.websocket = WebSocket()
     bridge.register(first)
+    peer = conn("mac-02")
+    bridge.register(peer)
+    tool_signal = bridge.tool_turn_cancel_event(first.device_id)
+    peer_signal = bridge.tool_turn_cancel_event(peer.device_id)
 
     async def suspend(current):
         assert current is first
+        assert tool_signal.is_set()
         stopped.append({
             "source": "native_cancelled_generation",
             "device": current.device_id,
         })
         return True
 
-    native = SimpleNamespace(suspend_proactive_for_operator=suspend)
+    native = SimpleNamespace(
+        suspend_proactive_for_operator=suspend,
+        suspend_proactive_for_monitor_loss=suspend,
+    )
     monkeypatch.setitem(sys.modules, "desk_robot_native_omni", native)
     headers = {"Authorization": "Bearer " + "s" * 40}
     async with TestClient(TestServer(bridge.create_app())) as client:
         response = await client.post(
             "/interrupt", headers=headers, json={
-                "device_id": "mac-01", "revoke_initiative": True,
+                "device_id": "mac-01", reason: True,
             }
         )
         assert response.status == 200
@@ -2368,6 +2380,9 @@ async def test_operator_interrupt_reuses_native_generation_flush_not_duplicate_s
     }]
     assert bridge.interrupt_generation["mac-01"] == 1
     assert first.client_abort is True
+    assert bridge.tool_turn_cancel_event(first.device_id) is not tool_signal
+    assert not bridge.tool_turn_cancel_event(first.device_id).is_set()
+    assert not peer_signal.is_set()
 
 
 @pytest.mark.parametrize("failure", [RuntimeError, ValueError, TimeoutError])

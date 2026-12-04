@@ -1342,6 +1342,8 @@ async def _handle_interrupt(request):
         raise RuntimeError("Robot is offline")
     interrupt_generation[device] = interrupt_generation.get(device, 0) + 1
     connection.client_abort = True
+    if revoke or monitor_lost:
+        _invalidate_tool_turn(device)
     # A normal VAD barge cancels just this response generation. An
     # operator explicitly revokes future unsolicited initiative. These
     # intents must never share a hidden quiet-mode side effect.
