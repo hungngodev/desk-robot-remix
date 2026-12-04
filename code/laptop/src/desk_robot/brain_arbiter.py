@@ -35,16 +35,22 @@ _LITERAL_QUALITATIVE_BATTERY_RE = re.compile(
 )
 _SOCIAL_METAPHOR_RE = re.compile(
     r"\b(?:social\s+battery|in\s+charge\s+of|charged\s+atmosphere"
-    r"|low[-\s]?key|take\s+charge|free\s+of\s+charge)\b",
+    r"|low[-\s]?key|take\s+charge|free\s+of\s+charge"
+    r"|i\s+(?:can\s+)?see\s+(?:what\s+you\s+mean|your\s+point|(?:why|how)\s+you\b))\b",
     re.IGNORECASE,
 )
 _EXACT_DISTANCE_CLAIM_RE = re.compile(
-    r"\b(?:\d+(?:\.\d+)?)\s*(?:mm|millimeters?|cm|centimeters?|m|meters?)\s+"
-    r"(?:away|from|ahead|close|far)\b",
+    r"(?<![\w.,])(?P<value>[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[-+−]?\.\d+)\s*"
+    r"(?P<unit>mm|millimeters?|cm|centimeters?|m|meters?)\s+"
+    r"(?:away|from|ahead|close|closer|far|farther)\b",
     re.IGNORECASE,
 )
 _PRESENT_SIGHT_RE = re.compile(
-    r"\b(?:i\s+(?:can\s+)?see|looking\s+at|i\s+spot)\b.*\bright\s+now\b",
+    r"\b(?:i(?:'m|\s+am)\s+seeing|i\s+(?:can\s+)?see|i\s+spot(?:ted)?|looking\s+at)\b",
+    re.IGNORECASE,
+)
+_COMPLETED_GRASP_RE = re.compile(
+    r"\bi(?:'ve|\s+have)?\s+(?:just\s+)?(?:picked\s+up|grasped|lifted|grabbed)\b",
     re.IGNORECASE,
 )
 
@@ -550,6 +556,34 @@ def claim_grant_allows(
     return True
 
 
+def _battery_claim_violates_grant(claimed: str, fields: Mapping[str, object]) -> bool:
+    pct = fields.get("percent")
+    if pct is None and type(fields.get("soc_centi")) is int:
+        pct = fields["soc_centi"] / 100.0
+    if "full" in claimed:
+        return fields.get("charge_state") != "full"
+    if claimed == "charging":
+        return not (fields.get("charging") is True or fields.get("charge_state") == "charging")
+    return not (
+        fields.get("battery_low") is True
+        or fields.get("charge_state") == "low"
+        or (is_finite_number(pct) and pct <= 25)
+    )
+
+
+def _distance_claim_violates_grant(distance: re.Match[str], measured: object) -> bool:
+    unit = distance.group("unit").lower()
+    scale = 1 if unit.startswith("mm") or unit.startswith("milli") else (
+        10 if unit.startswith("c") else 1000
+    )
+    claimed_mm = float(distance.group("value").replace("−", "-").replace(",", "")) * scale
+    return (
+        not is_finite_number(measured)
+        or measured < 0
+        or not math.isclose(claimed_mm, measured, rel_tol=0.0, abs_tol=1e-6)
+    )
+
+
 def qualitative_claim_violates_grant(
     text: str,
     grant: EvidenceClaimGrant | None,
@@ -566,45 +600,30 @@ def qualitative_claim_violates_grant(
     if not normalized:
         return False
     cleaned_for_idiom = _SOCIAL_METAPHOR_RE.sub("", normalized)
-    battery_match = _LITERAL_QUALITATIVE_BATTERY_RE.search(cleaned_for_idiom)
-    if battery_match:
-        if grant is None or not claim_grant_allows(
-            grant, robot_id=robot_id, now=now,
-            consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
-        ):
+    scope = dict(
+        robot_id=robot_id, now=now, consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
+    )
+    for battery_match in _LITERAL_QUALITATIVE_BATTERY_RE.finditer(cleaned_for_idiom):
+        if not claim_grant_allows(grant, **scope) or grant.kind not in {
+            "battery_low", "status", "aux_status", "fuel_gauge",
+        }:
             return True
-        if grant.kind not in {"battery_low", "status", "aux_status", "fuel_gauge"}:
+        state = battery_match.group("state").lower()
+        if _battery_claim_violates_grant(state, grant.measured_fields):
             return True
-        fields = grant.measured_fields
-        claimed = battery_match.group("state").lower()
-        pct = fields.get("percent")
-        if pct is None and type(fields.get("soc_centi")) is int:
-            pct = fields["soc_centi"] / 100.0
-        if "full" in claimed:
-            if not (fields.get("charge_state") == "full" or (is_finite_number(pct) and pct >= 90)):
-                return True
-        elif claimed == "charging":
-            if not (fields.get("charging") is True or fields.get("charge_state") == "charging"):
-                return True
-        else:
-            if not (
-                fields.get("battery_low") is True
-                or fields.get("charge_state") == "low"
-                or (is_finite_number(pct) and pct <= 25)
-            ):
-                return True
-    if _EXACT_DISTANCE_CLAIM_RE.search(normalized):
-        if grant is None or not claim_grant_allows(
-            grant, robot_id=robot_id, now=now, consent_epoch=consent_epoch,
-            logical_turn_id=logical_turn_id, required_field="tof_range_mm",
-        ):
+    for distance in _EXACT_DISTANCE_CLAIM_RE.finditer(normalized):
+        if not claim_grant_allows(grant, **scope, required_field="tof_range_mm"):
             return True
-    if _PRESENT_SIGHT_RE.search(normalized):
-        if grant is None or grant.kind == "memory" or not claim_grant_allows(
-            grant, robot_id=robot_id, now=now,
-            consent_epoch=consent_epoch, logical_turn_id=logical_turn_id,
-        ):
+        if _distance_claim_violates_grant(distance, grant.measured_fields["tof_range_mm"]):
             return True
-        if not is_finite_number(grant.acquired_at):
+    if _PRESENT_SIGHT_RE.search(cleaned_for_idiom):
+        if not claim_grant_allows(grant, **scope, required_field="visual_observation"):
+            return True
+        observation = grant.measured_fields["visual_observation"]
+        if not isinstance(observation, str) or not observation.strip():
+            return True
+    if _COMPLETED_GRASP_RE.search(normalized):
+        if (not claim_grant_allows(grant, **scope, required_field="physical_grasp_verified")
+                or grant.measured_fields["physical_grasp_verified"] is not True):
             return True
     return False

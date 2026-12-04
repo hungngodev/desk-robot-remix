@@ -796,3 +796,36 @@ before JPEG preprocessing as well. Direct visual questions still have a
 separate six-second oldest-selected-frame limit through VLM inference and
 answer admission. None of these bounds measures device exposure age,
 network capture latency or physical audible interruption.
+
+## Conversation repair and evidence scope
+
+- **Overlap classification (`duplex_turn_arbiter.py`):** Short listener
+  acknowledgments stay revisable without dropping unsolicited P3 suppression,
+  and punctuation/hyphen-only chunks stay unresolved. If a listener
+  backchannel expires without correction, the window settles as `backchannel`
+  without committing a turn interrupt. A later transcript for that same current
+  candidate can still correct it; expiry only releases P3 suppression.
+  Unresolved `pending_overlap`,
+  safety, and classifier failures still fail safe to `interrupt`.
+- **Async tool retirement & revocation (`async_tool_scheduler.py`):** Pre-start
+  cancellation reconciles via the task completion callback and synchronously
+  before capacity/deduplication checks. Each task receives at most one scheduler
+  cancellation, so repeated preemption cannot interrupt its awaited cleanup.
+  Timeout and preemption share that cancellation boundary and retain capacity
+  until the underlying tool finishes cleanup, including timeout/P0 races.
+  Expired leases exit
+  before calling the factory, and `cancel_turn` / `p0_preempt_robot` mark items
+  logically revoked so a cancellation-resistant worker cannot publish results.
+- **Proactive evidence grants (`pet.py`, `brain_arbiter.py`):** Decisions carry
+  a per-turn `ProactiveEvidence` carrier (`500 ms` consumption freshness cap on
+  `fuel_gauge`, `max_observation_age` otherwise), preserve `battery_low`
+  qualification across non-battery receipts, and validate every sight, grasp,
+  battery, and unit-converted distance clause before speech.
+
+Regression coverage lives in `code/tests/test_sota_duplex_turn_arbiter.py`,
+`code/tests/test_sota_memory_and_async_tools.py`, and
+`code/tests/test_conversation_repair_regressions.py`. The native microphone/ASR
+path in `code/tests/test_native_omni_xiaozhi.py` also verifies late and duplicate
+final transcripts, stale turns, and isolation of other robots/coordinator work.
+Immediate VAD preemption remains independent of overlap classification; physical fitted-head
+A2 audio acceptance remains open.
