@@ -123,6 +123,7 @@ class _TrackedToolWork:
     state: ToolExecutionState
     dedup_key: tuple[str, int, str, str]
     task: asyncio.Task[object] | None = None
+    execution: asyncio.Task[object] | None = None
     result: object = None
     error: str | None = None
     revoked: bool = False
@@ -163,13 +164,17 @@ class AsyncToolScheduler:
         item.exited.set()
 
     @staticmethod
-    def _revoke(item: _TrackedToolWork) -> bool:
-        item.revoked = True
-        if item.task is None or item.task.done() or item.cancellation_requested:
+    def _request_cancellation(item: _TrackedToolWork) -> bool:
+        task = item.execution if item.execution is not None else item.task
+        if task is None or task.done() or item.cancellation_requested:
             return False
         item.cancellation_requested = True
-        item.task.cancel()
+        task.cancel()
         return True
+
+    def _revoke(self, item: _TrackedToolWork) -> bool:
+        item.revoked = True
+        return self._request_cancellation(item)
 
     def _active_items(self) -> list[_TrackedToolWork]:
         return [
@@ -247,12 +252,20 @@ class AsyncToolScheduler:
                     item.error = "deadline_exceeded"
                     return
                 coro = factory()
+                execution = asyncio.create_task(coro)
+                item.execution = execution
                 try:
-                    item.result = await asyncio.wait_for(coro, timeout=remaining)
+                    item.result = await asyncio.wait_for(
+                        asyncio.shield(execution), timeout=remaining,
+                    )
                 except asyncio.TimeoutError:
+                    self._request_cancellation(item)
+                    await asyncio.gather(execution, return_exceptions=True)
                     item.state = "timed_out"
                     item.error = "deadline_exceeded"
                 except asyncio.CancelledError:
+                    self._request_cancellation(item)
+                    await asyncio.gather(execution, return_exceptions=True)
                     item.state = "cancelled"
                     raise
                 except Exception as exc:

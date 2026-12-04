@@ -811,6 +811,8 @@ network capture latency or physical audible interruption.
   cancellation reconciles via the task completion callback and synchronously
   before capacity/deduplication checks. Each task receives at most one scheduler
   cancellation, so repeated preemption cannot interrupt its awaited cleanup.
+  Timeout and preemption share that cancellation boundary and retain capacity
+  until the underlying tool finishes cleanup, including timeout/P0 races.
   Expired leases exit
   before calling the factory, and `cancel_turn` / `p0_preempt_robot` mark items
   logically revoked so a cancellation-resistant worker cannot publish results.
