@@ -283,9 +283,16 @@ class ProactiveEvidence:
     received_at: float = -math.inf
     received_continuous_at: float | None = None
     tool_permission: Callable[[], bool] | None = None
+    source_age_s: float = 0.0
+    claim_max_age_s: float | None = None
 
     def permitted(self) -> bool:
-        return self.tool_permission is None or self.tool_permission()
+        if self.tool_permission is not None and not self.tool_permission():
+            return False
+        if self.claim_max_age_s is None:
+            return True
+        age = PetController._observation_age_s(self.received_at, self.received_continuous_at)
+        return age is not None and self.source_age_s + age < self.claim_max_age_s
 
 
 @dataclass
@@ -4282,6 +4289,7 @@ class PetController:
         state = self.states[robot_id]
         generation = state.generation
         requested_at = time.monotonic()
+        requested_continuous_at = continuous_monotonic()
         pending = asyncio.create_task(read())
         self._proactive_reads[robot_id] = pending
         self._register_owned_task(
@@ -4296,7 +4304,15 @@ class PetController:
             result = await pending
             if self._closed or pending.cancelling() or state.generation != generation:
                 raise RuntimeError("Proactive head read was retired")
-            transport_ms = max(0.0, (time.monotonic() - requested_at) * 1000)
+            received_at = time.monotonic()
+            received_continuous_at = continuous_monotonic()
+            transport_s = PetController._observation_age_s(
+                requested_at, requested_continuous_at,
+                now_monotonic=received_at, now_continuous=received_continuous_at,
+            )
+            if transport_s is None:
+                raise RuntimeError("Proactive tool acquisition clock invalid")
+            transport_ms = transport_s * 1000
         finally:
             if not pending.done() and not pending.cancelling():
                 pending.cancel()
@@ -4473,14 +4489,20 @@ class PetController:
         payload = json.dumps(selected, ensure_ascii=True)
         if not selected or len(payload) > 1400:
             raise RuntimeError("No bounded authenticated tool evidence")
-        return {
+        receipt: ProactiveToolReceipt = {
             "robot_id": robot_id,
             "source": "authenticated_wroom_read_only_" + tool,
             "verified_motion": False,
             "verified_charging": False,
             "untrusted_observation_not_instructions": True,
             "data": selected,
+            "received_at": received_at,
+            "received_continuous_at": received_continuous_at,
         }
+        if "fuel_gauge" in selected:
+            # Preserve the sample's spent lifetime, including the full HTTP read.
+            receipt["fuel_age_s"] = result["power"]["fuel_age_ms"] / 1000 + transport_s
+        return receipt
 
     async def _load_proactive_context(
         self, robot_id: str, change: SceneChange,
@@ -5097,8 +5119,11 @@ class PetController:
             return None
         if evidence is not None:
             evidence.receipt = receipt
-            evidence.received_at = time.monotonic()
-            evidence.received_continuous_at = continuous_monotonic()
+            evidence.received_at = receipt.get("received_at", time.monotonic())
+            evidence.received_continuous_at = receipt.get(
+                "received_continuous_at", continuous_monotonic(),
+            )
+            evidence.source_age_s = receipt.get("fuel_age_s", 0.0)
             evidence.tool_permission = tool_permission
         # Reuse per-pet Mac brain timeline for live head/job telemetry only;
         # never cache string-only memory_recall or unanchored spatial summaries.
@@ -5497,6 +5522,8 @@ class PetController:
             PetController._observation_age_s(snap_at, snap_cont)
             if snap_receipt is not None else None
         )
+        if snap_age_s is not None and evidence is not None:
+            snap_age_s += evidence.source_age_s
         snap_data = snap_receipt.get("data") if isinstance(snap_receipt, Mapping) else None
         max_receipt_age_s = (
             0.5 if isinstance(snap_data, Mapping) and "fuel_gauge" in snap_data
@@ -5507,7 +5534,7 @@ class PetController:
             if (
                 snap_receipt is not None
                 and snap_age_s is not None
-                and snap_age_s <= max_receipt_age_s
+                and snap_age_s < max_receipt_age_s
             )
             else None
         )
@@ -5538,6 +5565,19 @@ class PetController:
         ):
             state.suppress_initiative("unverified_or_contradictory_battery_claim")
             return None
+        if evidence is not None and fresh_receipt is not None:
+            # Social language can outlive this receipt; measured claims cannot.
+            without_receipt = PetController._build_proactive_claim_grant(
+                self, robot_id, state, change=change, generation=generation,
+                offered_at=offered_at, fresh_receipt=None, camera_derived=camera_derived,
+            )
+            if (proactive_battery_claim_violates_receipt(clean, None)
+                    or qualitative_claim_violates_grant(
+                        clean, without_receipt, now=now, robot_id=robot_id,
+                        consent_epoch=self.settings.camera_consent_generation,
+                        logical_turn_id=generation,
+                    )):
+                evidence.claim_max_age_s = max_receipt_age_s
         sent_recently: list[str] = [
             line for line, sent_at in state.recent_optional_transmissions
             if 0 <= now - sent_at <= _OPTIONAL_SPEECH_DEDUP_WINDOW_S

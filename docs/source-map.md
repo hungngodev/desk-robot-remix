@@ -100,7 +100,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [observation_policy.py](../code/laptop/src/desk_robot/observation_policy.py) | Pure receipt freshness and camera receipt calculations |
 | [operations.py](../code/laptop/src/desk_robot/operations.py) | Shared bounded asynchronous command operations |
 | [personality_policy.py](../code/laptop/src/desk_robot/personality_policy.py) | Cosmetic personality and optional initiative timing |
-| [pet.py](../code/laptop/src/desk_robot/pet.py) | Explicitly enabled pet initiative and speech orchestration |
+| [pet.py](../code/laptop/src/desk_robot/pet.py) | Explicitly enabled pet initiative, source-aged fuel claims and speech orchestration |
 | [private_files.py](../code/laptop/src/desk_robot/private_files.py) | Private file, directory and SQLite path utilities |
 | [proactive_brain.py](../code/laptop/src/desk_robot/proactive_brain.py) | Modular proactive deliberation and read-only context receipts |
 | [range_context.py](../code/laptop/src/desk_robot/range_context.py) | Nearby range evidence caveats for visual guesses |
@@ -109,7 +109,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [route_planner.py](../code/laptop/src/desk_robot/route_planner.py) | Bounded read-only occupancy-grid route proposals |
 | [runtime.py](../code/laptop/src/desk_robot/runtime.py) | Shared Mac runtime composition and resource ownership |
 | [scene_motion.py](../code/laptop/src/desk_robot/scene_motion.py) | Exposure-compensated camera motion scoring |
-| [sensor_event_contract.py](../code/laptop/src/desk_robot/sensor_event_contract.py) | Shared sensor event registry and typed receipt validation |
+| [sensor_event_contract.py](../code/laptop/src/desk_robot/sensor_event_contract.py) | Shared sensor event registry and typed receipts with acquisition clocks |
 | [serial_device.py](../code/laptop/src/desk_robot/serial_device.py) | Local USB serial device admission |
 | [side_ranging.py](../code/laptop/src/desk_robot/side_ranging.py) | Debounced read-only side and rear range events |
 | [simulator.py](../code/laptop/src/desk_robot/simulator.py) | Synthetic mock head and images, never physical evidence |
