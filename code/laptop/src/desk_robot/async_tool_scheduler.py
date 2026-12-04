@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import deque
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -145,20 +144,27 @@ class AsyncToolScheduler:
         self.max_per_robot = max_per_robot
         self.max_fleet = max_fleet
         self._clock = clock
-        self._items: dict[str, _TrackedToolWork] = {}
-        self._order: deque[str] = deque()
+        self._active: dict[str, _TrackedToolWork] = {}
+        self._retired: dict[str, _TrackedToolWork] = {}
 
-    @staticmethod
-    def _reconcile_terminal(item: _TrackedToolWork) -> None:
+    def _reconcile_terminal(self, item: _TrackedToolWork) -> None:
+        tool_id = item.lease.tool_call_id
         task = item.task
-        if task is None or not task.done():
+        if self._active.get(tool_id) is not item or task is None or not task.done():
             return
         if task.cancelled():
             item.state = "cancelled"
         elif (failure := task.exception()) is not None:
             item.state = "failed"
             item.error = type(failure).__name__
+        del self._active[tool_id]
+        self._retired[tool_id] = item
+        if len(self._retired) > self.MAX_RETAINED_RETIRED:
+            del self._retired[next(iter(self._retired))]
         item.exited.set()
+
+    def _find(self, tool_call_id: str) -> _TrackedToolWork | None:
+        return self._active.get(tool_call_id) or self._retired.get(tool_call_id)
 
     @staticmethod
     def _request_cancellation(item: _TrackedToolWork) -> bool:
@@ -172,25 +178,6 @@ class AsyncToolScheduler:
     def _revoke(self, item: _TrackedToolWork) -> bool:
         item.revoked = True
         return self._request_cancellation(item)
-
-    def _active_items(self) -> list[_TrackedToolWork]:
-        return [
-            item
-            for item in self._items.values()
-            if item.state in ("queued", "running")
-        ]
-
-    def _prune_retired(self) -> None:
-        while len(self._items) > self.MAX_RETAINED_RETIRED and self._order:
-            candidate = self._order[0]
-            item = self._items.get(candidate)
-            if item is None:
-                self._order.popleft()
-                continue
-            if item.state in ("queued", "running") or not item.exited.is_set():
-                break
-            self._order.popleft()
-            self._items.pop(candidate, None)
 
     def admit(
         self,
@@ -219,59 +206,54 @@ class AsyncToolScheduler:
 
         sig = request_signature or lease.tool_call_id
         dedup_key = (lease.robot_id, lease.turn_gen, lease.route, sig)
-        for existing_id, existing in self._items.items():
+        for existing in tuple(self._active.values()):
             self._reconcile_terminal(existing)
-            if existing_id == lease.tool_call_id or (
-                existing.state in ("queued", "running")
-                and existing.dedup_key == dedup_key
-            ):
+        if self._find(lease.tool_call_id) is not None:
+            return lease.tool_call_id
+        for existing_id, existing in self._active.items():
+            if existing.dedup_key == dedup_key:
                 return existing_id
 
-        active = self._active_items()
-        robot_active = sum(1 for item in active if item.lease.robot_id == lease.robot_id)
-        if robot_active >= self.max_per_robot or len(active) >= self.max_fleet:
+        robot_active = sum(
+            item.lease.robot_id == lease.robot_id for item in self._active.values()
+        )
+        if robot_active >= self.max_per_robot or len(self._active) >= self.max_fleet:
             raise RuntimeError("Async tool scheduler capacity reached")
 
-        self._prune_retired()
         item = _TrackedToolWork(lease=lease, state="queued", dedup_key=dedup_key)
-        self._items[lease.tool_call_id] = item
-        self._order.append(lease.tool_call_id)
+        self._active[lease.tool_call_id] = item
 
         async def _runner() -> None:
             item.state = "running"
+            if item.revoked:
+                item.state = "cancelled"
+                return
+            remaining = lease.deadline_at - self._clock()
+            if remaining <= 0:
+                item.state = "timed_out"
+                item.error = "deadline_exceeded"
+                return
+            execution = asyncio.create_task(factory())
+            item.execution = execution
             try:
-                if item.revoked:
-                    item.state = "cancelled"
-                    return
-                remaining = lease.deadline_at - self._clock()
-                if remaining <= 0:
-                    item.state = "timed_out"
-                    item.error = "deadline_exceeded"
-                    return
-                coro = factory()
-                execution = asyncio.create_task(coro)
-                item.execution = execution
-                try:
-                    item.result = await asyncio.wait_for(
-                        asyncio.shield(execution), timeout=remaining,
-                    )
-                except asyncio.TimeoutError:
-                    self._request_cancellation(item)
-                    await asyncio.gather(execution, return_exceptions=True)
-                    item.state = "timed_out"
-                    item.error = "deadline_exceeded"
-                except asyncio.CancelledError:
-                    self._request_cancellation(item)
-                    await asyncio.gather(execution, return_exceptions=True)
-                    item.state = "cancelled"
-                    raise
-                except Exception as exc:
-                    item.state = "failed"
-                    item.error = type(exc).__name__
-                else:
-                    item.state = "cancelled" if item.revoked else "succeeded"
-            finally:
-                item.exited.set()
+                item.result = await asyncio.wait_for(
+                    asyncio.shield(execution), timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                self._request_cancellation(item)
+                await asyncio.gather(execution, return_exceptions=True)
+                item.state = "timed_out"
+                item.error = "deadline_exceeded"
+            except asyncio.CancelledError:
+                self._request_cancellation(item)
+                await asyncio.gather(execution, return_exceptions=True)
+                item.state = "cancelled"
+                raise
+            except Exception as exc:
+                item.state = "failed"
+                item.error = type(exc).__name__
+            else:
+                item.state = "cancelled" if item.revoked else "succeeded"
 
         task = asyncio.create_task(_runner())
         item.task = task
@@ -280,13 +262,13 @@ class AsyncToolScheduler:
         return lease.tool_call_id
 
     def state(self, tool_call_id: str) -> ToolExecutionState | None:
-        item = self._items.get(tool_call_id)
+        item = self._find(tool_call_id)
         if item is not None:
             self._reconcile_terminal(item)
         return item.state if item is not None else None
 
     def result(self, tool_call_id: str) -> object | None:
-        item = self._items.get(tool_call_id)
+        item = self._find(tool_call_id)
         if item is None or item.revoked or item.state != "succeeded":
             return None
         return item.result
@@ -300,28 +282,28 @@ class AsyncToolScheduler:
     ) -> list[str]:
         """Cancel turn-scoped work; coordinator jobs survive unless requested."""
         cancelled: list[str] = []
-        for tool_id, item in self._items.items():
+        for item in (*self._active.values(), *self._retired.values()):
             if (
                 item.lease.robot_id == robot_id
                 and item.lease.turn_gen <= older_than_or_equal_turn
                 and (include_coordinator_jobs or not item.lease.coordinator_owned)
             ):
                 if self._revoke(item):
-                    cancelled.append(tool_id)
+                    cancelled.append(item.lease.tool_call_id)
         return cancelled
 
     def p0_preempt_robot(self, robot_id: str) -> list[str]:
         """Immediately cancel and revoke optional turn reads on P0 safety preemption."""
         cancelled: list[str] = []
-        for tool_id, item in self._items.items():
+        for item in (*self._active.values(), *self._retired.values()):
             if item.lease.robot_id == robot_id and not item.lease.coordinator_owned:
                 if self._revoke(item):
-                    cancelled.append(tool_id)
+                    cancelled.append(item.lease.tool_call_id)
         return cancelled
 
     async def await_retired(self, tool_call_id: str, *, timeout: float = 1.0) -> bool:
         """Observe actual task exit rather than treating cancel() as termination."""
-        item = self._items.get(tool_call_id)
+        item = self._find(tool_call_id)
         if item is None:
             return True
         self._reconcile_terminal(item)
@@ -342,7 +324,7 @@ class AsyncToolScheduler:
         current_connection_id: str,
         current_consent_epoch: int,
     ) -> bool:
-        item = self._items.get(tool_call_id)
+        item = self._find(tool_call_id)
         if item is None or item.revoked or item.state != "succeeded" or not _valid_monotonic(now):
             return False
         lease = item.lease
@@ -376,7 +358,9 @@ class AsyncToolScheduler:
             current_consent_epoch=current_consent_epoch,
         ):
             return False
-        lease = self._items[tool_call_id].lease
+        item = self._find(tool_call_id)
+        assert item is not None
+        lease = item.lease
         if lease.delivery_policy == "SILENT":
             return False
         if lease.delivery_policy == "WHEN_IDLE":

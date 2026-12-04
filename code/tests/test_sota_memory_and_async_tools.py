@@ -863,6 +863,48 @@ async def test_terminal_task_releases_capacity_before_done_callback_runs():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("draining", [False, True])
+async def test_tool_history_evicts_oldest_retired_results_while_cleanup_drains(draining):
+    scheduler = AsyncToolScheduler(max_per_robot=1, max_fleet=2, clock=lambda: 100.0)
+    slow = AsyncToolLease(
+        "slow", "look", "robot-01", "connection", 1, 1, "WHEN_IDLE", 100.0, 110.0,
+    )
+    started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def cleanup():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    if draining:
+        scheduler.admit(slow, cleanup)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert scheduler.p0_preempt_robot(slow.robot_id) == ["slow"]
+        await asyncio.wait_for(cleaning.wait(), timeout=1)
+    try:
+        limit = scheduler.MAX_RETAINED_RETIRED
+        for i in range(limit + 8):
+            tool_id = f"fast-{i}"
+            lease = replace(slow, tool_call_id=tool_id, robot_id="robot-02")
+            scheduler.admit(lease, lambda: asyncio.sleep(0, result="current"))
+            assert await scheduler.await_retired(tool_id)
+            assert scheduler.result(tool_id) == "current"
+        assert scheduler.state("fast-7") is None
+        assert scheduler.result("fast-8") == "current"
+        if draining:
+            assert scheduler.state("slow") == "running"
+            assert scheduler.p0_preempt_robot(slow.robot_id) == []
+            with pytest.raises(RuntimeError, match="capacity"):
+                scheduler.admit(replace(slow, tool_call_id="replacement"), cleanup)
+    finally:
+        release.set()
+        assert await scheduler.await_retired("slow")
+
+
+@pytest.mark.asyncio
 async def test_repeated_preemption_preserves_awaited_tool_cleanup():
     scheduler = AsyncToolScheduler(max_per_robot=1, max_fleet=1, clock=lambda: 100.0)
     lease = AsyncToolLease(
