@@ -8,8 +8,16 @@ an analytical rejection screen, never a physical qualification or servo limit.
 """
 import argparse
 import json
-from math import ceil, cos, floor, isfinite, radians, sin
+import sys
+from math import ceil, cos, floor, radians, sin
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "code/laptop/src"))
+from desk_robot.json_strict import (  # noqa: E402
+    is_finite_number,
+    loads_strict,
+    make_finite_float_parser,
+)
 
 REQUIRED_KEEPOUTS = frozenset({f"tof_{lane}" for lane in range(8)} | {"battery_cover"})
 
@@ -19,7 +27,7 @@ def sweep_bounds(pivot, reach, start_deg, end_deg, z_span, margin):
     x, y = pivot
     low_z, high_z = z_span
     values = (x, y, reach, start_deg, end_deg, low_z, high_z, margin)
-    if not all(isfinite(v) for v in values):
+    if not all(is_finite_number(v) for v in values):
         raise ValueError("Sweep dimensions must be finite")
     if not (reach > 0 and margin > 0 and low_z < high_z
             and -360 <= start_deg <= end_deg <= 360 and end_deg - start_deg <= 360):
@@ -38,7 +46,7 @@ def overlapping_keepouts(sweep, keepouts):
         raise ValueError("All eight ToF keepouts and the battery cover are required")
     for lower, upper in [sweep, *keepouts.values()]:
         if (len(lower) != 3 or len(upper) != 3
-                or not all(isfinite(v) for v in (*lower, *upper))
+                or not all(is_finite_number(v) for v in (*lower, *upper))
                 or not all(a < b for a, b in zip(lower, upper, strict=True))):
             raise ValueError("Invalid assembly bounding box")
     low, high = sweep
@@ -75,7 +83,10 @@ def main():
     parser.add_argument("record", type=Path, help="Measured aligned assembly JSON")
     args = parser.parse_args()
     try:
-        result = screen_assembly_record(json.loads(args.record.read_text(encoding="utf-8")))
+        record = loads_strict(
+            args.record.read_text(encoding="utf-8"), parse_float=make_finite_float_parser(),
+        )
+        result = screen_assembly_record(record)
     except (OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
         parser.error(f"MG90S assembly screen HOLD: {exc}")
     print(json.dumps(result, indent=2))

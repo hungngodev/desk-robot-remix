@@ -99,3 +99,59 @@ def test_incomplete_assembly_record_never_returns_clear_receipt(tmp_path, missin
     assert result.returncode == 2
     assert not result.stdout
     assert "HOLD" in result.stderr
+
+
+@pytest.mark.parametrize("field", [
+    "pivot_mm", "reach_mm", "start_deg", "end_deg", "z_span_mm", "margin_mm",
+    "keepouts_mm",
+])
+def test_boolean_geometry_never_returns_clear_receipt(tmp_path, field):
+    record = assembly_record()
+    frame = record["jaw"]
+    if field == "keepouts_mm":
+        frame[field]["tof_0"] = [[True, 100, 100], [101, 101, 101]]
+    elif field in {"pivot_mm", "z_span_mm"}:
+        frame[field][0] = True
+    else:
+        frame[field] = True
+    path = tmp_path / "boolean.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    result = subprocess.run([sys.executable, str(SOURCE), str(path)],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "HOLD" in result.stderr
+
+
+@pytest.mark.parametrize("duplicate", ["servo", "geometry", "keepout"])
+def test_duplicate_keys_never_hide_collisions(tmp_path, duplicate):
+    record = assembly_record()
+    record["jaw"]["keepouts_mm"]["tof_7"] = [[0, 0, 2], [1, 1, 3]]
+    raw = json.dumps(record)
+    if duplicate == "servo":
+        clear = json.dumps(assembly_record()["jaw"])
+        raw = raw[:-1] + ', "jaw": ' + clear + '}'
+    elif duplicate == "geometry":
+        raw = raw.replace('"margin_mm": 0.5', '"margin_mm": 0.1, "margin_mm": 0.5')
+    else:
+        collision = '"tof_7": [[0, 0, 2], [1, 1, 3]]'
+        raw = raw.replace(collision, collision + ', "tof_7": [[100, 100, 100], [101, 101, 101]]')
+    path = tmp_path / "duplicate.json"
+    path.write_text(raw, encoding="utf-8")
+    result = subprocess.run([sys.executable, str(SOURCE), str(path)],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "Duplicate" in result.stderr
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e500"])
+def test_nonfinite_geometry_never_returns_receipt(tmp_path, number):
+    raw = json.dumps(assembly_record()).replace('"margin_mm": 0.5', '"margin_mm": ' + number)
+    path = tmp_path / "nonfinite.json"
+    path.write_text(raw, encoding="utf-8")
+    result = subprocess.run([sys.executable, str(SOURCE), str(path)],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "HOLD" in result.stderr
