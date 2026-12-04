@@ -12,7 +12,13 @@ The [source map](docs/source-map.md) identifies implementation owners and upstre
 - Reuse the existing implementation and pinned upstream before adding a dependency.
 - Keep one coherent change per commit. Record the actual command, source SHA and result.
 - Preserve the full Git tree, hidden files, source licenses and required build inputs.
-  A Git Database tree update must use the current base tree.
+  Before publication, fetch the live head and root tree. A Git Database update must
+  use that root as `base_tree`; a Contents update must use the current file blob SHA.
+  Inspect the candidate root and compare every changed path, mode and deletion
+  against the authorized changes before committing. Advance refs without force and
+  with expected-head protection where supported; abort and reconcile if head moves.
+  Read back the published commit and verify no unintended removals or mode changes.
+  Preserve the [partial-tree recovery reference](https://github.com/hungngodev/desk-robot-remix/commit/46561a373011be5eaa4fd184e9832de2c3225294).
 - Check all required CI jobs against the proposed head. A historical pass establishes
   evidence for its recorded revision.
 - Update the canonical record when a fact changes. Retired source material remains
