@@ -856,14 +856,14 @@ This table is extracted from the **actual uploaded HTML structure**, rather than
 | 40 | `diy-shopping-list` | Nested DIY shopping block | Historical, not purchase ready | [View](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/hardware/archive/budget-audit.md) |
 | 41 | `repos` | Older open source starter projects | Research only | [View](source-map.md) |
 
-**Important:** Section IDs and link set are source provenance. The table does **not** imply each external article has been visited, that an old wiring example is safe, or that every speculative sensor fits the current chassis and $50 cap. Use the full 131 URL list and feature IDs for deeper source inspection. Do not reinstate deprecated Xiaozhi era pinouts or the interactive simulator's cliff reversal.
+**Important:** Section IDs and link set are source provenance. The table does **not** imply each external article has been visited, that an old wiring example is safe, or that every speculative sensor fits the selected chassis and approved budget. Use the [machine plan](hardware/full-feature-plan.json) for current selections and costs, and the full 131 URL list and feature IDs for deeper source inspection. Do not reinstate deprecated Xiaozhi era pinouts or the interactive simulator's cliff reversal.
 
 
 ## Ten detailed integration reviews of the full five-robot product, November 10, 2026
 
-This is an engineering audit of the **complete requested system**, not a
-reduced beginner robot. See the same consolidated draft PR #17 for executable
-changes. Reviewed first-party source boundaries were compared before code reuse:
+This historical engineering audit covered the **complete requested system**.
+Its changes were developed on [PR #17](https://github.com/hungngodev/desk-robot-remix/pull/17),
+which is now merged. Reviewed first-party source boundaries were compared before code reuse:
 
 1. The already existing WROOM local cliff fault and Mac one-use permit had
    independent stop handlers. Connected the Mac pet status fault transition to
