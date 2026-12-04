@@ -275,6 +275,13 @@ def _admit_boot_epoch(
 
 
 @dataclass
+class ProactiveEvidence:
+    receipt: ProactiveToolReceipt | ProactiveContextReceipt | None = None
+    received_at: float = -math.inf
+    received_continuous_at: float | None = None
+
+
+@dataclass
 class PetState:
     enabled: bool = False
     quiet: bool = False
@@ -294,9 +301,6 @@ class PetState:
     activity_silences: int = 0
     last_activity_decision: str | None = None
     personality_wait_anchor: float | None = None
-    _proactive_receipt_snapshot: tuple[ProactiveToolReceipt | None, float] = field(
-        default=(None, -math.inf), repr=False,
-    )
     stale_camera_events: int = 0
     last_event: str | None = None
     last_scene_frame_at: float | None = None  # latest processed Mac receipt, this robot only
@@ -384,7 +388,6 @@ class PetState:
     deferred_speech_turn_gen: int | None = field(default=None, repr=False)
     last_imu_at: float | None = field(default=None, repr=False)
     last_imu_continuous_at: float | None = field(default=None, repr=False)
-    _proactive_receipt_continuous_at: float | None = field(default=None, repr=False)
     touch_task: asyncio.Task[None] | None = field(default=None, repr=False)
     gate: VisualChangeGate = field(default_factory=VisualChangeGate, repr=False)
     receptivity_snapshot: ReceptivitySnapshot | None = field(default=None, repr=False)
@@ -5007,6 +5010,7 @@ class PetController:
         *,
         model_context_permitted: Callable[[], bool],
         query_hint: str = "",
+        evidence: ProactiveEvidence | None = None,
     ) -> ProactiveToolReceipt | ProactiveContextReceipt | None:
         """Run one bounded read-only tool inspection and append its receipt to history."""
         if not model_context_permitted():
@@ -5026,12 +5030,14 @@ class PetController:
             state.suppressed += 1
             state.last_initiative_suppression = "read_only_tool_unavailable"
             return None
-        state._proactive_receipt_snapshot = (receipt, time.monotonic())
-        state._proactive_receipt_continuous_at = continuous_monotonic()
         if not model_context_permitted():
             state.suppressed += 1
             state.last_initiative_suppression = "tool_result_superseded"
             return None
+        if evidence is not None:
+            evidence.receipt = receipt
+            evidence.received_at = time.monotonic()
+            evidence.received_continuous_at = continuous_monotonic()
         # Reuse per-pet Mac brain timeline for live head/job telemetry only;
         # never cache string-only memory_recall or unanchored spatial summaries.
         if (tool in {"status", "aux_status", "pickup_status"}
@@ -5162,6 +5168,7 @@ class PetController:
         self, robot_id: str, change: SceneChange, context,
         *, offered_at: float, model_context_permitted: Callable[[], bool],
         offered_continuous_at: float | None = None,
+        evidence: ProactiveEvidence | None = None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> str | None:
         """Bound the existing local model and optional read-only tool decision."""
@@ -5175,8 +5182,6 @@ class PetController:
             available_tools=first_tools,
         )
         inspected_receipt: ProactiveToolReceipt | ProactiveContextReceipt | None = None
-        state._proactive_receipt_snapshot = (None, -math.inf)
-        state._proactive_receipt_continuous_at = None
 
         if not callable(decide):
             return await PetController._generate_unstructured_proactive_line(
@@ -5201,7 +5206,7 @@ class PetController:
             inspected_receipt = await PetController._execute_proactive_inspect(
                 self, robot_id, state, choice["tool"], history,
                 model_context_permitted=model_context_permitted,
-                query_hint=change.description,
+                query_hint=change.description, evidence=evidence,
             )
             if inspected_receipt is None:
                 return None
@@ -5319,31 +5324,34 @@ class PetController:
         generation: int,
         offered_at: float,
         fresh_receipt: Mapping[str, object] | None,
-        now: float,
+        camera_derived: bool = False,
     ) -> EvidenceClaimGrant | None:
         """Construct an evidence-scoped grant from fresh receipts or battery_low triggers."""
         fields: dict[str, object] = {}
+        is_battery_trigger = change.kind == "battery_low"
         kind = change.kind
         acquired_at = offered_at
-        if kind == "battery_low":
+        if camera_derived and _initiative_evidence(change):
+            fields["visual_observation"] = change.description
+        if is_battery_trigger:
             fields["battery_low"] = True
             fields["charge_state"] = "low"
         if isinstance(fresh_receipt, Mapping):
             data = fresh_receipt.get("data")
             if isinstance(data, Mapping):
-                kind = "aux_status" if "fuel_gauge" in data else "status"
                 battery = data.get("battery")
-                if isinstance(battery, Mapping) and "percent" in battery:
-                    fields["percent"] = battery["percent"]
                 fuel = data.get("fuel_gauge")
                 if isinstance(fuel, Mapping):
+                    if not is_battery_trigger:
+                        kind = "aux_status"
                     for key in ("soc_centi", "cell_mv", "qualified"):
                         if key in fuel:
                             fields[key] = fuel[key]
-                prox = data.get("proximity")
-                if isinstance(prox, Mapping) and prox.get("valid") and "range_mm" in prox:
-                    fields["tof_range_mm"] = prox["range_mm"]
-        elif kind != "battery_low":
+                elif isinstance(battery, Mapping) and not is_battery_trigger:
+                    kind = "status"
+                if isinstance(battery, Mapping) and "percent" in battery:
+                    fields["percent"] = battery["percent"]
+        if not is_battery_trigger and not fields:
             return None
         return EvidenceClaimGrant(
             robot_id=robot_id,
@@ -5352,10 +5360,10 @@ class PetController:
             source_boot=None,
             acquisition_id=generation,
             acquired_at=acquired_at,
-            field_expires_at=now + self.max_observation_age,
+            field_expires_at=offered_at + self.max_observation_age,
             consent_epoch=self.settings.camera_consent_generation,
             logical_turn_id=generation,
-            qualified=kind == "battery_low",
+            qualified=is_battery_trigger,
             measured_fields=fields,
         )
 
@@ -5379,6 +5387,7 @@ class PetController:
         camera_context_generation: int | None,
         non_focus_exempt: bool,
         newer_human_turn: Callable[[], bool],
+        evidence: ProactiveEvidence | None = None,
     ) -> str | None:
         """Apply final conciseness, dedup, battery-claim, consent, and VAD gates before TTS."""
         if offered_at < state.quiet_changed_at:
@@ -5405,20 +5414,24 @@ class PetController:
             state.suppressed += 1
             state.last_initiative_suppression = "model_reply_not_concise"
             return None
-        snap_receipt, snap_at = getattr(
-            state, "_proactive_receipt_snapshot", (None, -math.inf),
-        )
-        snap_cont = getattr(state, "_proactive_receipt_continuous_at", None)
+        snap_receipt = evidence.receipt if evidence is not None else None
+        snap_at = evidence.received_at if evidence is not None else -math.inf
+        snap_cont = evidence.received_continuous_at if evidence is not None else None
         snap_age_s = (
             PetController._observation_age_s(snap_at, snap_cont)
             if snap_receipt is not None else None
+        )
+        snap_data = snap_receipt.get("data") if isinstance(snap_receipt, Mapping) else None
+        max_receipt_age_s = (
+            0.5 if isinstance(snap_data, Mapping) and "fuel_gauge" in snap_data
+            else self.max_observation_age
         )
         fresh_receipt = (
             snap_receipt
             if (
                 snap_receipt is not None
                 and snap_age_s is not None
-                and snap_age_s <= self.max_observation_age
+                and snap_age_s <= max_receipt_age_s
             )
             else None
         )
@@ -5428,7 +5441,8 @@ class PetController:
         now = time.monotonic()
         claim_grant = PetController._build_proactive_claim_grant(
             self, robot_id, state, change=change, generation=generation,
-            offered_at=offered_at, fresh_receipt=fresh_receipt, now=now,
+            offered_at=offered_at, fresh_receipt=fresh_receipt,
+            camera_derived=camera_derived,
         )
         if (
             claim_grant is not None
@@ -5774,9 +5788,10 @@ class PetController:
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
     ) -> None:
         """Generate, validate, speak, and record a single-robot proactive remark."""
+        evidence = ProactiveEvidence()
         text = await self._generate_proactive_line(
             robot_id, change, context, offered_at=offered_at,
-            offered_continuous_at=offered_continuous_at,
+            offered_continuous_at=offered_continuous_at, evidence=evidence,
             model_context_permitted=permitted, person_cue_fallback=person_cue_fallback,
         )
         if text is None:
@@ -5790,6 +5805,7 @@ class PetController:
             camera_derived=camera_derived, camera_generation=camera_generation,
             camera_context_generation=camera_context_generation,
             non_focus_exempt=non_focus_exempt, newer_human_turn=newer_human_turn,
+            evidence=evidence,
         )
         if clean is not None and await self.conversation.say_proactive(
             robot, clean, permission_check=permitted,

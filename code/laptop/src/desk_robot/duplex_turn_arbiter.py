@@ -77,7 +77,7 @@ class OverlapDecisionArbiter:
         if not _valid_stamp(now):
             return True
         for key, entry in self._entries.items():
-            if key.robot_id == robot_id and entry.state == "pending_overlap":
+            if key.robot_id == robot_id and not entry.committed:
                 if now <= entry.deadline_at:
                     return True
         return False
@@ -113,24 +113,27 @@ class OverlapDecisionArbiter:
             entry.state = "interrupt"
             entry.committed = True
             return "interrupt", True
-        if timed_out or now > entry.deadline_at:
-            entry.state = "interrupt"
-            entry.committed = True
-            return "interrupt", True
         cleaned = " ".join((transcript or "").casefold().split())
-        if not cleaned:
+        stripped = re.sub(r"[^\w\s-]", "", cleaned).strip()
+        words = stripped.split()
+        if not words or not any(ch.isalnum() for ch in stripped):
+            if timed_out or now > entry.deadline_at:
+                if entry.state == "backchannel":
+                    return "backchannel", False
+                entry.state = "interrupt"
+                entry.committed = True
+                return "interrupt", True
             return entry.state, False
         if not robot_speaking or _EXPLICIT_STOP_RE.search(cleaned):
             entry.state = "interrupt"
             entry.committed = True
             return "interrupt", True
-        stripped = re.sub(r"[^\w\s-]", "", cleaned).strip()
-        words = stripped.split()
         if len(words) <= 2 and (stripped in _BACKCHANNEL_TOKENS or all(
             w in _BACKCHANNEL_TOKENS for w in words
         )):
             entry.state = "backchannel"
-            entry.committed = True
+            # ASR may extend an acknowledgment into a correction. Only an
+            # interruption retires this candidate and advances the human turn.
             return "backchannel", False
         entry.state = "interrupt"
         entry.committed = True
