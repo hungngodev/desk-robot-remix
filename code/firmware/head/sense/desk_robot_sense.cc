@@ -725,7 +725,8 @@ public:
                 local_eye_display_->SetLocalStatus(desk_robot::FaceStatus::kFaceUnavailable);
             }
         }
-        robot_bridge.SetFaceConsumerAvailable(face_task_ != nullptr);
+        robot_bridge.SetFaceConsumerAvailable(
+            face_task_ != nullptr && local_eye_display_ != nullptr);
         if (!body_poll_task_ &&
             xTaskCreate(BodyPollTask, "sense_body_poll", 4096, this, 1, &body_poll_task_) != pdPASS) {
             body_poll_task_ = nullptr;

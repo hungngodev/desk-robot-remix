@@ -28,6 +28,8 @@ def load_module(name, path):
 
 overlay = load_module("waveshare_overlay", HEAD / "install_overlay.py")
 private = load_module("waveshare_private", HEAD / "private_config.py")
+test_overlay = load_module("test_overlay", Path(__file__).with_name("test_overlay.py"))
+native_cpp_env = test_overlay.native_cpp_env
 
 
 @unittest.skipUnless(UPSTREAM.is_dir(), "Pinned upstream fixture unavailable")
@@ -572,7 +574,10 @@ int main() {{
                     compiled = subprocess.run(
                         [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                          str(probe), "-o", str(binary)],
-                        capture_output=True, text=True,
+                        capture_output=True, text=True, env=native_cpp_env(), timeout=60,
                     )
                     self.assertEqual(compiled.returncode, 0, compiled.stderr)
-                    subprocess.run([str(binary)], check=True, capture_output=True, timeout=10)
+                    subprocess.run(
+                        [str(binary)], check=True, capture_output=True,
+                        env=native_cpp_env(), timeout=10,
+                    )

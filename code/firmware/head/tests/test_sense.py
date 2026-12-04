@@ -3607,6 +3607,14 @@ int main() {
     board.StartNetwork();
     assert(attempts == 5 && errors == 3 && starts == 1);
     assert(board.face_behavior_.seeds == 1 && board.eye_animator_.seeds == 1);
+    board.local_eye_display_ = nullptr;
+    board.StartNetwork();
+    assert(board.face_task_ && board.body_poll_task_);
+    assert(!board.body_bridge_->face_available);
+    board.local_eye_display_ = &board.screen;
+    board.StartNetwork();
+    assert(board.body_bridge_->face_available);
+    assert(attempts == 5 && errors == 3 && starts == 1);
 }
 """)
     pie_flags = [] if sys.platform == "darwin" else ["-fno-pie", "-no-pie"]
@@ -3948,9 +3956,11 @@ int main() {
     binary = tmp_path / "optional_display"
     subprocess.run(
         [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(probe), "-o", str(binary)],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, env=native_cpp_env(), timeout=60,
     )
-    subprocess.run([str(binary)], check=True, capture_output=True, timeout=10)
+    subprocess.run(
+        [str(binary)], check=True, capture_output=True, env=native_cpp_env(), timeout=10,
+    )
 
 
 def test_sense_headless_face_task_skips_lvgl_and_null_status(tmp_path):
@@ -4101,6 +4111,8 @@ int main() {
     binary = tmp_path / "headless_face_task"
     subprocess.run(
         [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(probe), "-o", str(binary)],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, env=native_cpp_env(), timeout=60,
     )
-    subprocess.run([str(binary)], check=True, capture_output=True, timeout=10)
+    subprocess.run(
+        [str(binary)], check=True, capture_output=True, env=native_cpp_env(), timeout=10,
+    )
