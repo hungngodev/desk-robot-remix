@@ -255,6 +255,7 @@ def overlay_sources() -> dict[str, str]:
     overlay = HERE / "overlay"
     names = {
         "desk_robot_bridge.py",
+        "desk_robot_json_strict.py",
         "desk_robot_native_omni.py",
         "desk_robot_omni_audio.py",
         "desk_robot_omni_http_protocol.py",
