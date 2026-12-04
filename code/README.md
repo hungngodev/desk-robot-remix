@@ -8,7 +8,9 @@
 - `upstream/` holds local copies of the pinned source projects.
 
 Run development commands from this folder. From the repository root, use
-`cd code`. Run the main test suite with `uv run --extra dev pytest -q`.
+`cd code`. Install the locked environment with
+`uv sync --extra dev --python 3.11 --locked`, then run the main suite with
+`uv run --no-sync pytest -q`.
 See the [firmware build guide](../docs/guides/build.md) for board-specific steps.
 
 Read the [handbook](../docs/README.md) for the build order, parts and
@@ -16,13 +18,14 @@ Read the [handbook](../docs/README.md) for the build order, parts and
 
 ## Generated records
 
-Run these from the repository root for read-only views.
+After the locked setup above, run these from `code/` for read-only views.
 
 ```sh
-python3 code/scripts/procurement_release.py --format first-robot-markdown
-python3 code/scripts/procurement_release.py --format markdown
-python3 code/scripts/procurement_release.py --format csv
-python3 code/scripts/emit_wiring_manifest.py
+uv run --no-sync python scripts/procurement_release.py --format first-robot-markdown
+uv run --no-sync python scripts/procurement_release.py --format pilot-cart-markdown
+uv run --no-sync python scripts/procurement_release.py --format markdown
+uv run --no-sync python scripts/procurement_release.py --format csv
+uv run --no-sync python scripts/emit_wiring_manifest.py
 ```
 
 The machine plan owns component allocation. CI compares the generated shopping
@@ -31,18 +34,31 @@ for the locked dependencies, OpenCV fixture, sanitizer and firmware commands.
 
 ## Updating generated shopping views
 
-With the locked development environment active, run from the repository root.
+After the locked setup above, run from `code/`.
 Generate both views before replacing either tracked output; a generator failure
 keeps the existing records intact.
 
 ```sh
-tmp_md="$(mktemp docs/hardware/.complete-shopping-checklist.md.XXXXXX)" && \
-tmp_csv="$(mktemp docs/hardware/.fleet-components.csv.XXXXXX)" && \
-trap 'rm -f "$tmp_md" "$tmp_csv"' EXIT && \
-python3 code/scripts/procurement_release.py --format markdown > "$tmp_md" && \
-python3 code/scripts/procurement_release.py --format csv > "$tmp_csv" && \
-mv "$tmp_md" docs/hardware/complete-shopping-checklist.md && \
-mv "$tmp_csv" docs/hardware/fleet-components.csv && \
-trap - EXIT && \
-python3 -m pytest code/tests/test_procurement_release.py
+(
+set -eu
+tmp_md=''
+tmp_csv=''
+trap 'rm -f "$tmp_md" "$tmp_csv"' EXIT
+tmp_md="$(mktemp ../docs/hardware/.complete-shopping-checklist.md.XXXXXX)"
+tmp_csv="$(mktemp ../docs/hardware/.fleet-components.csv.XXXXXX)"
+uv run --no-sync python scripts/procurement_release.py --format markdown > "$tmp_md"
+uv run --no-sync python scripts/procurement_release.py --format csv > "$tmp_csv"
+if mv "$tmp_md" ../docs/hardware/complete-shopping-checklist.md &&
+   mv "$tmp_csv" ../docs/hardware/fleet-components.csv &&
+   uv run --no-sync python -m pytest tests/test_procurement_release.py; then
+    :
+else
+    printf '%s\n' 'Review both generated files; restore or regenerate the pair before committing.' >&2
+    exit 1
+fi
+)
 ```
+
+Each replacement is atomic separately; the pair is not a transaction. A move or
+post-replacement validation failure requires reviewing both files. Preserve intended
+edits before restoring from Git, or fix the cause and rerun the complete block.

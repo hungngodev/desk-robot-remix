@@ -3,6 +3,9 @@
 An expressive desk robot with camera, speech, OLED eyes, tracks and a lifting claw.
 A shared Mac coordinates five individual pets. The WROOM body owns local motion safety.
 
+First-unit qualification is unfinished; complete-system purchasing and physical
+release remain on HOLD under the linked gates.
+
 - [Build one complete robot](docs/guides/one-complete-robot.md)
 - [Read the handbook](docs/README.md)
 - [Run and develop the code](code/README.md)

@@ -2680,8 +2680,12 @@ def test_dock_kit_and_station_aliases_require_exact_parent_binding():
     ))
 
 
-def test_documented_atomic_regeneration_preserves_existing_views_on_failure(tmp_path):
-    """Failed documented regeneration must leave existing artifacts intact."""
+@pytest.mark.parametrize("stage", [
+    "allocate_md", "allocate_csv", "generate_md", "generate_csv",
+    "move_md", "move_csv", "validate", "success",
+])
+def test_documented_regeneration_failure_boundaries(tmp_path, monkeypatch, stage):
+    """Execute the documented command with real files and injected shell failures."""
     import re
 
     root = mod.PLAN.parents[2]
@@ -2698,30 +2702,58 @@ def test_documented_atomic_regeneration_preserves_existing_views_on_failure(tmp_
     md_path.write_bytes(sentinel_md)
     csv_path.write_bytes(sentinel_csv)
 
-    (tmp_path / "code/scripts").mkdir(parents=True)
-    (tmp_path / "code/tests").mkdir(parents=True)
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
     marker = tmp_path / "pytest_ran"
-    (tmp_path / "code/scripts/procurement_release.py").write_text(
-        "import sys\nsys.stderr.write('simulated generator failure\\n')\nraise SystemExit(2)\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "code/tests/test_procurement_release.py").write_text(
-        f"open({str(marker)!r}, 'w').write('ran')\n",
-        encoding="utf-8",
-    )
-    (tmp_path / "fakebin").mkdir()
-    # Provide python3 wrapper that forwards to sys.executable cleanly.
+    monkeypatch.setenv("FAILURE_STAGE", stage)
+    monkeypatch.setenv("VALIDATION_MARKER", str(marker))
+    shell = r'''
+python3() {
+    case "$*" in
+        *"-m pytest"*)
+            touch "$VALIDATION_MARKER"
+            [ "$FAILURE_STAGE" != validate ] || return 19 ;;
+        *"--format markdown"*)
+            [ "$FAILURE_STAGE" != generate_md ] || return 19
+            printf '# generated checklist\n' ;;
+        *"--format csv"*)
+            [ "$FAILURE_STAGE" != generate_csv ] || return 19
+            printf 'role,quantity\nrobot,1\n' ;;
+        *) return 90 ;;
+    esac
+}
+uv() { shift 3; python3 "$@"; }
+mktemp() {
+    case "$FAILURE_STAGE:$1" in
+        allocate_md:*complete-shopping*|allocate_csv:*fleet-components*) return 17 ;;
+    esac
+    command mktemp "$@"
+}
+mv() {
+    case "$FAILURE_STAGE:$2" in
+        move_md:*complete-shopping*|move_csv:*fleet-components*) return 18 ;;
+    esac
+    command mv "$@"
+}
+'''
     result = subprocess.run(
-        ["bash", "-c", regen],
-        cwd=tmp_path,
+        ["bash", "-c", shell + regen],
+        cwd=tmp_path if "python3 code/scripts/" in regen else code_dir,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert result.returncode != 0
-    assert md_path.read_bytes() == sentinel_md
-    assert csv_path.read_bytes() == sentinel_csv
-    assert not marker.exists()
+    assert (result.returncode == 0) is (stage == "success"), result.stderr
+    assert md_path.read_bytes() == (
+        b"# generated checklist\n" if stage in {"move_csv", "validate", "success"}
+        else sentinel_md
+    )
+    assert csv_path.read_bytes() == (
+        b"role,quantity\nrobot,1\n" if stage in {"validate", "success"} else sentinel_csv
+    )
+    assert marker.exists() is (stage in {"validate", "success"})
+    if stage in {"move_md", "move_csv", "validate"}:
+        assert "Review both generated files" in result.stderr
     leftover_temps = [p.name for p in hw_dir.iterdir() if p.name.startswith(".")]
     assert leftover_temps == []
 
