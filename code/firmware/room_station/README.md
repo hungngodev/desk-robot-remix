@@ -1,4 +1,4 @@
-# Shared desk room station: one owned Feather, not five extra controllers
+# Shared desk room station with Seeed XIAO nRF52840
 
 This is one opt-in station for all five pets, never a motor or charger owner.
 Firmware: `src/main.cpp`. Mac decoding and opt-in shared context:
@@ -6,12 +6,26 @@ Firmware: `src/main.cpp`. Mac decoding and opt-in shared context:
 `code/laptop/src/desk_robot/runtime.py` and
 `code/laptop/src/desk_robot/soil_calibration.py`.
 
-## Source-mapped signals
+## Selected XIAO station wiring
 
-The `feather_nrf52840_room_bench` and `feather_nrf52840_room_full` targets share the **reported owned**
-Adafruit Feather nRF52840. Reusing that board and open source Arduino libraries
-does **not** require buying any new Adafruit-branded hardware. Check the exact
-owned PCB revision and pinned PlatformIO core before wiring.
+The 2026-12-04 stock audit established that no Adafruit Feather nRF52840 is physically owned (`0` owned; no new Adafruit hardware purchases). The selected shared room-station controller is now **Seeed Studio XIAO nRF52840 (`102010448`, `$10.99`)** while the historical `feather_nrf52840_room_*` PlatformIO profiles remain pinned for CI regression continuity.
+
+| Function | XIAO nRF52840 (`xiaoble`) pin | Electrical & power requirement |
+| --- | --- | --- |
+| I2C (`Wire`: SCD40 `0x62`, BME688 `0x77`/`0x76`, optional AMG8833 `0x69`) | `SDA = D4 / P0.04`, `SCL = D5 / P0.05` | 3.3 V logic only; verify parallel breakout pullups; **power sensors from external `>=500 mA` 3.3 V regulator, NEVER XIAO `3V3` pin** |
+| LD2410C radar (`Serial1`, 256000 baud) | `TX = D6 / P1.11` (to radar RX), `RX = D7 / P1.12` (from radar TX) | 3.3 V UART logic only; radar VCC powered from separate verified `>200 mA` 5 V USB VBUS branch with common GND |
+| Optional capacitive soil probe (`SEN0193`, deferred per D351) | `A0 = D0 / P0.02` | Only in `ROOM_SOIL_FITTED=1` builds; probe powered from external 3.3 V rail so AOUT never exceeds 3.3 V |
+| Mac host link | Native USB-C CDC (`115200` / `SYNC <nonce>`) | Read-only shared room context; never grants motion or charging authority |
+
+**CRITICAL 3.3 V LDO POWER TRAP:** The XIAO nRF52840's onboard 3.3 V LDO (`SGM2040-3.3`) is rated for **250 mA max**, which is **insufficient** to power the XIAO MCU plus the **SCD40 (up to 205 mA peak at 3.3 V)** and **BME688 (up to 12 mA gas heater)** simultaneously. You **MUST** supply the I2C sensor rail from an **external `>=500 mA` low-dropout 3.3 V regulator** (e.g., `AP2112K-3.3`, `XC6220B331`, or `AMS1117-3.3` with input/output decoupling caps) fed from USB `5 V VBUS`, sharing a solid common `GND` with the XIAO nRF52840. Keep station purchase and energization on **HOLD** until loaded 3.3 V and 5 V rail droop and regulator thermals are measured on the bench.
+
+
+## Legacy Feather wiring reference
+
+The four `feather_nrf52840_room_*` targets retain compatibility coverage for the
+historical Feather design. The December 4 stock audit records zero owned
+Feathers. Use the XIAO route above for the selected build. The physical pin
+numbers in this historical table apply only to a verified Feather PCB.
 
 | Function | Physical Feather connection | Source behavior |
 | --- | --- | --- |
@@ -31,7 +45,7 @@ common ground. Check the exact carrier pin order and pullups to 3.3 V;
 the Feather Express has no default I2C pullups. Parallel breakout pullups
 must be assessed together, not blindly duplicated. Check effective pullup
 resistance and rise time with all fitted carriers before release. Do not
-assume the owned Feather has a native JST-SH connector: use a verified
+assume the legacy Feather has a native JST-SH connector: use a verified
 header-to-JST-SH harness if needed. See the
 [Feather pinout](https://learn.adafruit.com/introducing-the-adafruit-nrf52840-feather/pinouts)
 and [Qwiic compatibility](https://learn.adafruit.com/introducing-adafruit-stemma-qt/sparkfun-qwiic).
@@ -45,7 +59,7 @@ documents the module supply and 3.3 V UART I/O. Hi-Link's
 [LD2410C product reference](https://www.hlktech.net/index.php?id=65)
 specifies 5 V supply and 3.3 V serial output; do not infer a higher allowed
 supply voltage for the exact fitted carrier.
-The owned Feather's official pinout documents its USB power pin as only
+The legacy Feather's official pinout documents its USB power pin as only
 nominally 4.5 to 5.2 V, so that pin is a **candidate source, not a qualified
 5 V rail**. Do not connect LD2410C VCC to Feather 3V and do not assume the
 USB pin meets the exact carrier's minimum voltage/current under cable and
@@ -211,22 +225,22 @@ A recorded USB frame is not physical authentication of the station, sensor
 accuracy, 3.3 V or 5 V rail qualification, actual charging or motion authority.
 The report explicitly keeps those physical flags `false`.
 
-## Real build and test sequence
+## Selected XIAO build and test sequence
 
-1. Use the existing owned Feather alone on USB (confirm the exact local `/dev/`
+1. Use the selected XIAO nRF52840 alone on USB (confirm the exact local `/dev/`
    port and DFU/UF2 bootloader readiness; keep EXP-033 bootloader HOLD intact and
    do **not** assume OTA rollback or PCB revision). Build with
-   `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_bench`.
+   `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_bench`.
    Run the committed C++ soil host test and thermal tests first, then flash the
    bench profile to the verified board with
-   `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_bench -t upload --upload-port <CONFIRMED_PORT>`
+   `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_bench -t upload --upload-port <CONFIRMED_PORT>`
    (STOP immediately on upload/bootloader error). Observe post-boot firmware
    banner and USB CDC enumeration before any sensor reads.
 2. Check the actual I2C carrier rails/pullups and address scan, then validate
-   SCD40 and BME688 one module at a time. For a fitted, consented optional
-   AMG8833 use the explicit bench thermal profile described below. Add LD2410C at the
+   SCD40 and BME688 one module at a time. The selected XIAO bench/full profiles leave AMG8833 disabled. The thermal
+   profiles below remain legacy Feather references. Add LD2410C at the
    exact 256000 baud on UART1 after confirming board supply and logic levels.
-3. Soil remains **OFF** in the safe default `feather_nrf52840_room_bench`, but the full required profile `feather_nrf52840_room_full` now compiles the actual A0 ADC code with `ROOM_SOIL_FITTED=1`. Select the full build ONLY when the installed probe is fed from the 3.3V rail, its AOUT maximum is under 3.3V across its operating conditions, its ground is common and no 5V output reaches A0, and explicitly reflash it with `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>` after stopping on any failed port/upload check.
+3. Soil remains **OFF** in the safe default `xiao_nrf52840_room_bench`; the optional soil profile `xiao_nrf52840_room_full` now compiles the actual A0 ADC code with `ROOM_SOIL_FITTED=1`. Select the full build ONLY when the installed probe is fed from the 3.3V rail, its AOUT maximum is under 3.3V across its operating conditions, its ground is common and no 5V output reaches A0, and explicitly reflash it with `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>` after stopping on any failed port/upload check.
    Reject saturated and unstable ADC readings; floating A0 can still look
    plausible, so software alone does not prove a connected probe.
 4. Measure the **same probe** in physically dry and wet reference media.
@@ -281,17 +295,4 @@ moisture percentage without explicit qualified continuity evidence. A fitted
 disconnect discriminator and unplug/reconnect trials are still needed.
 
 The pinned Feather nRF52840 Arduino core compiles the optional `ROOM_SOIL_FITTED=1` source under an older C++ language mode. `soil_sample.h` uses explicit member assignment to construct accepted `SoilSample` values. The exact committed header and fake ADC test were independently compiled and executed with C++11, C++14, and C++17 with address/undefined behavior sanitizers; verification details and blob hashes are in `docs/records/verification.md`. The November 17 room full PlatformIO job initially failed compilation due to C++11 aggregate rules, and the subsequent complete PlatformIO rebuild was not yet observed. The source filter cannot establish real probe calibration, analog 3.3 V input safety, soil moisture percent, or electrical suitability.
-
-## Selected station controller: Seeed Studio XIAO nRF52840 (2026-12-04)
-
-The 2026-12-04 stock audit established that no Adafruit Feather nRF52840 is physically owned (`0` owned; no new Adafruit hardware purchases). The selected shared room-station controller is now **Seeed Studio XIAO nRF52840 (`102010448`, `$10.99`)** while the historical `feather_nrf52840_room_*` PlatformIO profiles remain pinned for CI regression continuity.
-
-| Function | XIAO nRF52840 (`xiaoble`) pin | Electrical & power requirement |
-| --- | --- | --- |
-| I2C (`Wire`: SCD40 `0x62`, BME688 `0x77`/`0x76`, optional AMG8833 `0x69`) | `SDA = D4 / P0.04`, `SCL = D5 / P0.05` | 3.3 V logic only; verify parallel breakout pullups; **power sensors from external `>=500 mA` 3.3 V regulator, NEVER XIAO `3V3` pin** |
-| LD2410C radar (`Serial1`, 256000 baud) | `TX = D6 / P1.11` (to radar RX), `RX = D7 / P1.12` (from radar TX) | 3.3 V UART logic only; radar VCC powered from separate verified `>200 mA` 5 V USB VBUS branch with common GND |
-| Optional capacitive soil probe (`SEN0193`, deferred per D351) | `A0 = D0 / P0.02` | Only in `ROOM_SOIL_FITTED=1` builds; probe powered from external 3.3 V rail so AOUT never exceeds 3.3 V |
-| Mac host link | Native USB-C CDC (`115200` / `SYNC <nonce>`) | Read-only shared room context; never grants motion or charging authority |
-
-**CRITICAL 3.3 V LDO POWER TRAP:** The XIAO nRF52840's onboard 3.3 V LDO (`SGM2040-3.3`) is rated for **250 mA max**, which is **insufficient** to power the XIAO MCU plus the **SCD40 (up to 205 mA peak at 3.3 V)** and **BME688 (up to 12 mA gas heater)** simultaneously. You **MUST** supply the I2C sensor rail from an **external `>=500 mA` low-dropout 3.3 V regulator** (e.g., `AP2112K-3.3`, `XC6220B331`, or `AMS1117-3.3` with input/output decoupling caps) fed from USB `5 V VBUS`, sharing a solid common `GND` with the XIAO nRF52840. Keep station purchase and energization on **HOLD** until loaded 3.3 V and 5 V rail droop and regulator thermals are measured on the bench.
 
