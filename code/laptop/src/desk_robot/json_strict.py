@@ -7,10 +7,8 @@ import math
 from typing import Any, Callable, NoReturn
 
 
-def is_finite_number(value: object, *, allow_bool: bool = False) -> bool:
+def is_finite_number(value: object) -> bool:
     """Return True for int/float that converts to a finite IEEE-754 float."""
-    if type(value) is bool and not allow_bool:
-        return False
     if type(value) not in (int, float):
         return False
     try:
