@@ -21,10 +21,13 @@ def test_owned_feather_allocated_once_to_required_shared_station():
         if row["id"] == "room_controller"
     )
     assert plan["target_robots"] == 5
-    assert controller["owned_count"] == station["reported_owned_total"] == 1
+    # 2026-12-04 stock audit: Feather is not owned (0) and replaced by Seeed XIAO nRF52840.
+    assert controller["owned_count"] == station["reported_owned_total"] == 0
     assert controller["needed_per_robot"] == 0
-    assert controller["needed_for_shared_station"] == station["quantity_per_room"] == 1
-    assert controller["needed_for_five"] == 1  # ONE station for five pets
+    assert controller["needed_for_shared_station"] == 0
+    assert controller["needed_for_five"] == 0
+    assert station["quantity_per_room"] == 1  # ONE station for five pets
+    assert "XIAO nRF52840" in station["name"]
     assert "uninspected" in controller["usage"]
     assert "read-only USB room station" in controller["usage"]
 
@@ -34,6 +37,8 @@ def test_owned_feather_allocated_once_to_required_shared_station():
     assert "board = adafruit_feather_nrf52840" in profiles
     assert "default_envs = feather_nrf52840_room_bench" in profiles
     assert "[env:feather_nrf52840_room_full]" in profiles
+    assert "[env:xiao_nrf52840_room_bench]" in profiles
+    assert "[env:xiao_nrf52840_room_full]" in profiles
     # A selected firmware target is not an inspected PCB or power qualification.
     assert station["location"].endswith("not yet an approved controller")
 

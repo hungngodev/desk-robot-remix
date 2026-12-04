@@ -34,8 +34,9 @@ def test_active_plan_rejects_new_brand_but_preserves_owned_station():
     for role in plan["linked_subassemblies"]:
         assert not adafruit_new_hardware(role, role["fleet_quantity"]), role["id"]
     controller = next(r for r in plan["room_pod"]["modules"] if r["id"] == "room_controller")
-    assert controller["quantity_per_room"] == controller["reported_owned_total"] == 1
-    assert "Feather nRF52840" in controller["name"]
+    assert controller["quantity_per_room"] == 1
+    assert controller["reported_owned_total"] == 0
+    assert "XIAO nRF52840" in controller["name"]
     owned = dict(controller, brand="Adafruit")
     assert not adafruit_new_hardware(owned, 0)
     assert adafruit_new_hardware(owned, 1)

@@ -3,6 +3,8 @@
 > **Current selected five robot shopping and wiring design:** [Complete full feature plan](full-feature-wiring-and-shopping.md) and [exact per-robot quantities](full-feature-plan.json). This file is an older combined ownership/prototype audit, not the purchase basket for all advanced add-ons. The $50 delivered cap still applies to the complete first prototype, including the previously paid XIAO; the full design has no approved costed checkout.
 
 > 2026-11-10 inventory correction: user reports using the popular **MPU6050**. The matching existing WROOM driver, Mac preflight, USB diagnostics and test family are now implemented. The old BerryIMU first choice references later in this document are superseded. Count/measure the user's MPU6050 before any replacement order.
+>
+> **2026-12-04 stock audit correction:** Neither an **MPU6050** nor an **Adafruit Feather nRF52840** is physically owned (`0` owned for both). Buy one generic GY-521 MPU6050 (`3.3 V` I2C `0x68`) for unit 1, and use **Seeed Studio XIAO nRF52840 (`102010448`, `$10.99`)** plus an external `>=500 mA` `3.3 V` regulator off USB `5 V` for the shared room station (never buy new Adafruit hardware). Historical rows below are preserved for audit traceability; see [full-feature-plan.json](full-feature-plan.json) and [first-robot-order-review.md](first-robot-order-review.md) for current authoritative quantities.
 
 # Combined electronics inventory and build gaps
 

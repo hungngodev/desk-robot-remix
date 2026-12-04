@@ -281,3 +281,17 @@ moisture percentage without explicit qualified continuity evidence. A fitted
 disconnect discriminator and unplug/reconnect trials are still needed.
 
 The pinned Feather nRF52840 Arduino core compiles the optional `ROOM_SOIL_FITTED=1` source under an older C++ language mode. `soil_sample.h` uses explicit member assignment to construct accepted `SoilSample` values. The exact committed header and fake ADC test were independently compiled and executed with C++11, C++14, and C++17 with address/undefined behavior sanitizers; verification details and blob hashes are in `docs/records/verification.md`. The November 17 room full PlatformIO job initially failed compilation due to C++11 aggregate rules, and the subsequent complete PlatformIO rebuild was not yet observed. The source filter cannot establish real probe calibration, analog 3.3 V input safety, soil moisture percent, or electrical suitability.
+
+## Selected station controller: Seeed Studio XIAO nRF52840 (2026-12-04)
+
+The 2026-12-04 stock audit established that no Adafruit Feather nRF52840 is physically owned (`0` owned; no new Adafruit hardware purchases). The selected shared room-station controller is now **Seeed Studio XIAO nRF52840 (`102010448`, `$10.99`)** while the historical `feather_nrf52840_room_*` PlatformIO profiles remain pinned for CI regression continuity.
+
+| Function | XIAO nRF52840 (`xiaoble`) pin | Electrical & power requirement |
+| --- | --- | --- |
+| I2C (`Wire`: SCD40 `0x62`, BME688 `0x77`/`0x76`, optional AMG8833 `0x69`) | `SDA = D4 / P0.04`, `SCL = D5 / P0.05` | 3.3 V logic only; verify parallel breakout pullups; **power sensors from external `>=500 mA` 3.3 V regulator, NEVER XIAO `3V3` pin** |
+| LD2410C radar (`Serial1`, 256000 baud) | `TX = D6 / P1.11` (to radar RX), `RX = D7 / P1.12` (from radar TX) | 3.3 V UART logic only; radar VCC powered from separate verified `>200 mA` 5 V USB VBUS branch with common GND |
+| Optional capacitive soil probe (`SEN0193`, deferred per D351) | `A0 = D0 / P0.02` | Only in `ROOM_SOIL_FITTED=1` builds; probe powered from external 3.3 V rail so AOUT never exceeds 3.3 V |
+| Mac host link | Native USB-C CDC (`115200` / `SYNC <nonce>`) | Read-only shared room context; never grants motion or charging authority |
+
+**CRITICAL 3.3 V LDO POWER TRAP:** The XIAO nRF52840's onboard 3.3 V LDO (`SGM2040-3.3`) is rated for **250 mA max**, which is **insufficient** to power the XIAO MCU plus the **SCD40 (up to 205 mA peak at 3.3 V)** and **BME688 (up to 12 mA gas heater)** simultaneously. You **MUST** supply the I2C sensor rail from an **external `>=500 mA` low-dropout 3.3 V regulator** (e.g., `AP2112K-3.3`, `XC6220B331`, or `AMS1117-3.3` with input/output decoupling caps) fed from USB `5 V VBUS`, sharing a solid common `GND` with the XIAO nRF52840. Keep station purchase and energization on **HOLD** until loaded 3.3 V and 5 V rail droop and regulator thermals are measured on the bench.
+

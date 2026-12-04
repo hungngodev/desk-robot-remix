@@ -589,9 +589,9 @@ def test_canonical_full_fleet_plan_has_all_forty_nine_roles():
     assert robots["mg90s"]["remaining_if_reported_stock_works"] == 0
     assert robots["max30102"]["estimated_owned_not_verified"] == 5
     assert robots["max30102"]["remaining_if_reported_stock_works"] == 0
-    assert room["room_controller"]["reported_owned_not_verified"] == 1
+    assert room["room_controller"]["reported_owned_not_verified"] == 0
     assert room["room_controller"]["estimated_owned_not_verified"] == 0
-    assert room["room_controller"]["remaining_if_reported_stock_works"] == 0
+    assert room["room_controller"]["remaining_if_reported_stock_works"] == 1
     assert robots["stepper"]["shopping_decision"].startswith("hold_until_drivetrain")
     assert not report["order_released"]
 
@@ -627,7 +627,7 @@ def test_reviewed_optional_deferral_still_prints_shopping_hold():
         row["id"]: row for row in report["supplemental_decisions"]
         if row["disposition"] == "deferred_optional"
     }
-    assert set(deferred) == {"room_amg8833", "room_nfc_game_tokens"}
+    assert set(deferred) == {"room_amg8833", "room_nfc_game_tokens", "room_soil_probe"}
     assert all(row["reviewed"] is True for row in deferred.values())
     rendered = mod.render_markdown(report)
     for row in deferred.values():
@@ -916,7 +916,7 @@ def test_full_feature_scope_cannot_be_deleted_for_release():
                 # Explicitly deferred optional thermal and NFC parts must
                 # not appear as selected receipts in an otherwise complete
                 # synthetic cart. The generator preserves both decisions.
-                if ident not in ("room_amg8833", "room_nfc_game_tokens")
+                if ident not in ("room_amg8833", "room_nfc_game_tokens", "room_soil_probe")
             },
         }
 
@@ -1167,14 +1167,14 @@ def test_supplemental_decisions_reject_unresolved_real_subparts():
                    "decision_receipt": receipt,
                    **dict(approved_part)}
             for name, (parent, qty) in mod.SUPPLEMENTAL_DECISIONS.items()
-            if name not in ("room_amg8833", "room_nfc_game_tokens")
+            if name not in ("room_amg8833", "room_nfc_game_tokens", "room_soil_probe")
         },
     }
-    assert len(evidence["supplemental_decisions"]) == 12
+    assert len(evidence["supplemental_decisions"]) == 11
     complete = mod.generate(plan, evidence)
     assert complete["order_released"]  # test fixture only
     assert len(complete["supplemental_decisions"]) == 14
-    for linked_id in ("room_amg8833", "room_nfc_game_tokens"):
+    for linked_id in ("room_amg8833", "room_nfc_game_tokens", "room_soil_probe"):
         deferred = next(
             item for item in complete["supplemental_decisions"]
             if item["id"] == linked_id

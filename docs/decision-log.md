@@ -162,3 +162,16 @@ The full product profile retains its selected motion and charging gates.
 Missing optional peripherals are assessed independently from local motion
 qualification. Software builds and simulated trials establish software
 evidence. Physical acceptance requires measured assembly results.
+
+## 2026-12-04 Hardware & Cart Audit Supersessions
+
+All seven open cart/specification discrepancies were resolved in canonical machine data (`docs/hardware/full-feature-plan.json`), generated order review (`docs/hardware/first-robot-order-review.md`), and shopping guide (`docs/hardware/modular-priority-shopping-guide.md`) while keeping physical/charging/purchase **HOLD** intact:
+
+1. **Soil probe (`SEN0193`, D351 contradiction resolved):** Deferred as `conditional_optional` / `deferred_optional` (`cost_binding: "none"`, removed from Wave-1 priced subset) while retaining `ROOM_SOIL_FITTED=1` source support in `room_full`.
+2. **Charger (`MCP73871` vs. `BQ24075`):** Hard rejected `MCP73871` (200 mΩ / ~1.0–1.8 A BAT→OUT limit and fixed-THERM generic modules). Retained TI `BQ24075` (50 mΩ / 4.5 A, real pack NTC on `TS`, no duplicate `BQ27441` gauge).
+3. **Battery fit (`18650` vs. `86×35×14 mm` CAD tray) & NTC beta:** Locked thermistor spec to **Semitec `103AT-2` (`10 kΩ @ 25 °C`, `B25/85 = 3435 K`)**. Primary fit remains a `<=14 mm` protected flat LiPo pouch (`>=5 A` continuous PCM); cylindrical `18650` (`Ø18.2 mm`) requires a `>=22 mm` tray redesign + `>=5 A` PCM + Kapton-strapped `103AT-2`.
+4. **5 V Buck-Boost (`XL63070`/`TPS63070` clones vs. Pololu `#4082`):** Rejected generic `XL63070`/`TPS63070` clones (3.6 A switch limit droops at 3.0 V→5.0 V) and removed the misleading `TPS63070` AliExpress hint; retained **Pololu `#4082` (`S13V30F5`)** pending low-VIN bench qualification.
+5. **Speaker (`2030` 4 Ω vs. `2016` 8 Ω `CS20-02P110-04-1X`):** Rejected `2030` 4 Ω cart swap (3.2 W peak load and breaks locked 20×16 CAD pocket/grille); retained **Challenge `CS20-02P110-04-1X`** (live DigiKey `$4.44` qty-1 reference quote observed 2026-12-04).
+6. **Dock contacts (magnetic pogo vs. recessed spring contacts):** Retained non-magnetic recessed spring contacts as preferred; gated any magnetic pogo set on recessed ferrous-debris shroud, hardware default-OFF seat interlock, and measured breakaway pull force `< 28BYJ-48` stepper undock traction.
+7. **Stock audit corrections (`imu` & `room_controller`) + XIAO nRF52840 Room Station:** Corrected `reported_owned_total` to `0` for both `imu` (buy generic GY-521 MPU6050 3.3 V I2C `0x68`) and `room_controller` (Feather nRF52840 is not owned; do not buy new Adafruit hardware). Selected **Seeed Studio XIAO nRF52840 (`102010448`, `$10.99`)** for the shared room station, explicitly gated on an **external `>=500 mA` 3.3 V regulator** off USB 5 V (onboard SGM2040-3.3 is 250 mA max < SCD40 205 mA peak + BME688) plus a separate `>200 mA` 5 V VBUS radar branch. Updated priced Wave-1 subset is **`$232.18`** (`+$13.67` prior Sense floor = `$245.85` under the `$300.00` cap, leaving `$54.15` ceiling headroom for unpriced roles, passives, shipping, and tax).
+

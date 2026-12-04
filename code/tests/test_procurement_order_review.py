@@ -115,8 +115,8 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     result = review()
     lines = result["priced_purchase_lines"]
     assert len({line["cost_role_key"] for line in lines}) == len(lines)
-    assert sum(line["line_price_cents"] for line in lines) == 22265
-    assert result["listed_priced_partial_subtotal_usd"] == "222.65"
+    assert sum(line["line_price_cents"] for line in lines) == 23218
+    assert result["listed_priced_partial_subtotal_usd"] == "232.18"
     assert result["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert result["exact_overage_for_user_approval_usd"] is None
     assert result["prototype_cap_usd"] == "300.00"
@@ -129,7 +129,9 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     assert sum(line["sku"] == "ES-13522" for line in lines) == 1
     assert sum(line["sku"] == "GST18A05-P1J" for line in lines) == 1
     assert sum(line["sku"] == "HLK-LD2410C" for line in lines) == 1
-    assert not any(line["id"] in ("room_controller", "amg8833", "nfc_game_props")
+    assert sum(line["sku"] == "102010448" for line in lines) == 1
+    assert sum(line["sku"] == "CS20-02P110-04-1X" for line in lines) == 1
+    assert not any(line["id"] in ("soil_probe", "amg8833", "nfc_game_props")
                    for line in lines)
 
 
@@ -155,8 +157,10 @@ def test_unknown_pack_charger_and_shunt_carrier_are_genuine_sourcing_blockers():
     assert by_id["bme688"]["sku"] == "24244"
     assert by_id["bme688"]["listed_unit_price_usd"] == "21.99"
     assert by_id["bme688"]["order_review_status"] == "SOURCE_REVIEWED_CONFIRM_CHECKOUT"
-    assert by_id["room_controller"]["new_purchase_quantity_if_reported_stock_works"] == 0
-    assert "Feather nRF52840 Express" in by_id["room_controller"]["selection_summary"]
+    assert by_id["room_controller"]["new_purchase_quantity_if_reported_stock_works"] == 1
+    assert "XIAO nRF52840" in by_id["room_controller"]["selection_summary"]
+    assert by_id["soil_probe"]["required_first_unit_quantity"] == 0
+    assert by_id["room_soil_probe"]["additional_purchase_quantity"] == 0
     assert by_id["amg8833"]["required_first_unit_quantity"] == 0
     assert by_id["room_amg8833"]["additional_purchase_quantity"] == 0
 
@@ -228,7 +232,7 @@ def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
 
     parsed = json.loads(json_runs[0].stdout)
     assert parsed["prototype_cap_usd"] == "300.00"
-    assert parsed["listed_priced_partial_subtotal_usd"] == "222.65"
+    assert parsed["listed_priced_partial_subtotal_usd"] == "232.18"
     assert parsed["known_prior_paid_usd"] == "13.67"
     assert parsed["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert parsed["exact_overage_for_user_approval_usd"] is None
@@ -263,5 +267,5 @@ def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
     assert md_runs[0].stdout == md_runs[1].stdout
     assert md_runs[0].stdout.startswith("# First robot, dock and shared station: ordering review")
     assert "$300.00" in md_runs[0].stdout
-    assert "$222.65" in md_runs[0].stdout
+    assert "$232.18" in md_runs[0].stdout
     assert md_runs[0].stdout == release.render_first_robot_order_review(parsed)

@@ -162,7 +162,7 @@ def test_original_known_hardware_corrections_are_not_lost():
     assert items["max30102"]["per_robot"] == 1
     assert items["max30102"]["reported_owned_total"] == 0
     assert items["head_touch"]["reported_owned_total"] >= 1
-    assert items["imu"]["reported_owned_total"] >= 1
+    assert items["imu"]["reported_owned_total"] == 0
     assert plan["bus"]["mux_extras"]["channels"][0]["devices"] == [
         # Default 0x29 CAP1188 now shares an address with VL53L0X only
         # ACROSS isolated muxes. Firmware first closes range 0x70, selects

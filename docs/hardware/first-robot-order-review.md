@@ -2,11 +2,11 @@
 
 Generated from `full-feature-plan.json` with `python code/scripts/procurement_release.py --format order-review-markdown`.
 
-Source review date: 2026-11-30. Selected drivetrain: guarded stepper. One fuel gauge. Optional thermal and NFC extras stay deferred.
+Source review date: 2026-12-04. Selected drivetrain: guarded stepper. One fuel gauge. Optional thermal, soil probe (D351) and NFC extras stay deferred.
 
 This is the complete role inventory for choosing orders before delivery. Listing prices and reported stock do not prove received stock, delivered cost, physical qualification, or purchase approval.
 
-**Priced subset only: $222.65.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
+**Priced subset only: $232.18.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
 
 ## Required checkout work
 
@@ -26,13 +26,13 @@ This is the complete role inventory for choosing orders before delivery. Listing
 | robot:stepper | 2 | 0 | Reuse two of five reported-owned 5V 28BYJ48 motors and matching ULN2003 drivers; user-selected stepper architecture. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:uln2003 | 2 | 0 | Reuse two of five reported-owned 5V 28BYJ48 motors and matching ULN2003 drivers; user-selected stepper architecture. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:mg90s | 2 | 0 | About 10 estimated owned; recount before buying | ESTIMATED_STOCK_RECOUNT_PENDING |
-| robot:imu | 1 | 0 | At least one reported; BerryIMU preserved as spare | REPORTED_STOCK_INSPECTION_PENDING |
+| robot:imu | 1 | 1 | Generic GY-521 MPU6050 six-axis breakout (3.3V logic, I2C 0x68); stock audit 2026-12-04 confirmed zero owned. | EXACT_CARRIER_REQUIRED |
 | robot:head_touch | 1 | 0 | At least one photographed; retain as independent local stop | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:max30102 | 1 | 0 | Original user HTML says this is APPROVED as a robot-mounted paw pad and claims about five are already owned. Independent photo audit did not establish exact stock. No purchase before recount and module voltage check. Use WROOM I2C 0x57, not Sense GPIO41/42 PDM mic. | ESTIMATED_STOCK_RECOUNT_PENDING |
 | robot:cliff_obstacle | 8 | 8 | Eight TENSTAR CJVL53L0XV2 double-hole GY-530 VL53L0X positions. Obtain one 2-piece sample pack first and match its PCB revision for the remaining boards. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:i2c_mux | 2 | 2 | Two SparkFun BOB-16784 TCA9548A red boards. Leave the range mux at 0x70 and close ADR0 for accessory mux 0x71. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:amp | 1 | 1 | TENSTAR ROBOT MAX98357A I2S mono amplifier (3-piece BGA/WLP-9 pack, $2.59 = $0.86/pc) for the Sense head. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| robot:speaker | 1 | 1 | Challenge CS20-02P110-04-1X, rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W. DigiKey 2603-CS20-02P110-04-1X-ND. | CURRENT_QUOTE_REQUIRED |
+| robot:speaker | 1 | 1 | Challenge CS20-02P110-04-1X, rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W. DigiKey 2603-CS20-02P110-04-1X-ND (2030 4 Ω rejected for 3.2 W peak load and CAD pocket mismatch). | INDEXED_QUOTE_RECONFIRM |
 | robot:cap1188 | 1 | 1 | ElectroPeak SEN-25-020 assembled eight-input CAP1188 touch controller. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:touch_electrodes | 1 | 1 | Eight zones per pet, not more controllers | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:apds9960 | 1 | 1 | ElectroPeak SEN-24-027 APDS9960 for proximity and gesture. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
@@ -46,7 +46,7 @@ This is the complete role inventory for choosing orders before delivery. Listing
 | robot:max17048 | 1 | 1 | 7Semi BO-10143 MAX17048 LiPoly/LiIon Fuel Gauge Mini Breakout; single standalone 0x36 fuel gauge with no second charger-integrated BQ27441/MAX17048 gauge. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:cap_power | 1 | 1 | Protected 1S pack with real 10k NTC to BQ24075 TS, Pololu #4082 fixed 5V and one MAX17048; separate components. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:sensor_3v3 | 1 | 1 | Pololu #2873 S9V11F3S5C3 for the dedicated 3.3 V expansion sensor rail. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| robot:switch_power | 1 | 1 | One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients. | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:switch_power | 1 | 1 | One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, and Kapton insulating backing for touch foil. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:bumper | 2 | 2 | Two exact D2F-01L3 low-current SPDT simulated-roller switches. Wire COM and NC in the GPIO35 series loop. | INDEXED_QUOTE_RECONFIRM |
 | robot:reed | 1 | 0 | One owned; optional read-only MCP23017 GPIOB0 active-low reed input on mux 0x71 lane 5. WROOM GPIO36 is reserved exclusively for left terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:pir | 1 | 0 | One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. WROOM GPIO39 is reserved exclusively for right terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
@@ -55,36 +55,36 @@ This is the complete role inventory for choosing orders before delivery. Listing
 | robot:pn532 | 1 | 1 | Seeed Grove NFC PN532 113020006, set the carrier to I2C mode for accessory lane 5. | INDEXED_QUOTE_RECONFIRM |
 | robot:mcp23017 | 1 | 1 | DFRobot DFR0626 MCP23017 expander at 0x20 on accessory lane 5. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:haptic_motor | 1 | 0 | One photographed; buy further units after count | REPORTED_STOCK_INSPECTION_PENDING |
-| robot:haptic_driver | 1 | 1 | MCP23017 GPB2 triggers a generic 3.3V HC123 hardware one-shot into a MOSFET motor stage; CAP1188 local petting event, dock-first source gating and OLATB readback are implemented in opt-in esp32_full_haptic_lab and esp32_dc_integrated_lab, NOT production power-qualified. Verify exact timer board, pulse bound, motor current/thermal and fail-off during I2C stall. See docs/hardware/haptic-one-shot-wiring.md. | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:haptic_driver | 1 | 1 | MCP23017 GPB2 triggers a generic 3.3V CD74HC123 hardware one-shot into an AO3400 low-side MOSFET stage (requires exact RC/bias passives: 180kOhm timing R, 1uF timing C, 100nF VCC decoupling, 10kOhm GPB2 pulldown, 100kOhm gate pulldown, gate series R, 1N4148 flyback diode). See docs/hardware/haptic-one-shot-wiring.md. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:dock_ir_receivers | 2 | 2 | Two Vishay TSOP38438 through-hole 38 kHz receivers for the left and right dock channels. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:dock_ir_beacon_controller | 1 | 1 | Selected classic Arduino Nano ATmega328P 5V; exact reference SKU A000005 for one dock. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:dock_ir_emitter_channels | 2 | 2 | Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| robot:dock_contacts | 1 | 1 | Matched protected 1S charger INPUT only, never directly to bare cell. Include two independent normally closed seat/position switches and independently sampled charger PGOOD, with protected unpowered recessed contacts until safe charger netlist is reviewed. | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:dock_contacts | 1 | 1 | Non-magnetic recessed keyed spring contacts preferred (charger INPUT only, never bare cell), paired with two independent NC seat switches and hardware default-OFF dock interlock. Magnetic pogo sets require shrouding against ferrous desk debris AND measured breakaway pull force strictly below 28BYJ-48 stepper undock traction. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:dock_fixture | 1 | 1 | Physical autonomous docking unqualified; separately mounted dock per pet | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:assembly | 1 | 1 | Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | station:scd40 | 1 | 1 | Selected 7Semi SCD40 breakout mini ES-12129-v1 for shared station. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | station:bme688 | 1 | 1 | Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | station:ld2410c | 1 | 1 | Selected genuine Hi-Link HLK-LD2410C, not LD2410B or an unidentified clone. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| station:soil_probe | 1 | 1 | Selected DFRobot Gravity capacitive soil probe SEN0193, one shared external plant accessory. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| station:soil_probe | 0 | 0 | DFRobot Gravity capacitive soil probe SEN0193 ($5.90 ref) deferred per D351 hold for Wave 1; retain role visibility and firmware A0 ADC support (ROOM_SOIL_FITTED=1) without first-robot checkout. | DEFERRED_OPTIONAL |
 | station:nfc_game_props | 0 | 0 | New purchase deferred by user; retain role visibility without first-robot checkout. | DEFERRED_OPTIONAL |
 | station:amg8833 | 0 | 0 | New purchase deferred by user; retain role visibility without first-robot checkout. | DEFERRED_OPTIONAL |
-| station:room_controller | 1 | 0 | Reuse reported-owned Adafruit Feather nRF52840 Express #4062; no new Adafruit purchase. | REPORTED_STOCK_INSPECTION_PENDING |
+| station:room_controller | 1 | 1 | Selected Seeed Studio XIAO nRF52840 (XIAO BLE, SKU 102010448) for shared room station (stock audit 2026-12-04 confirmed Feather nRF52840 is NOT owned). MUST pair with an external >=500 mA 3.3 V regulator off USB 5 V for SCD40/BME688 (onboard SGM2040-3.3 is 250 mA max) and a >200 mA 5 V VBUS branch for LD2410C. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 
 ## Fourteen linked component decisions
 
 - **n20_motor_candidate**: Not selected: reuse the user-approved owned 5V 28BYJ48 + ULN2003 pair.. Additional quantity 0; REJECTED_ALTERNATIVE. Parent: `robot:stepper`.
 - **drv8833_driver_candidate**: Not selected: reuse the user-approved owned 5V 28BYJ48 + ULN2003 pair.. Additional quantity 0; REJECTED_ALTERNATIVE. Parent: `robot:uln2003`.
-- **bq24075_charger_candidate**: BQ24075 power-path selected at IC level with real pack 10k NTC to TS and no second fuel gauge; exact carrier unresolved.. Additional quantity 1; EXACT_CARRIER_REQUIRED. Parent: `robot:cap_power`.
-- **boost_5v_candidate**: Selected Pololu S13V30F5 #4082 fixed 5V buck-boost, one for the first robot.. Additional quantity 1; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:cap_power`.
-- **protected_ntc_pack**: Protected 1S pack with real 10k NTC and rated complete connector/lead harness; exact pack not selected.. Additional quantity 1; EXACT_CARRIER_REQUIRED. Parent: `robot:cap_power`.
+- **bq24075_charger_candidate**: BQ24075 power-path selected at IC level (50 mOhm / 4.5 A BAT-to-OUT, real Semitec 103AT-2 B25/85=3435K 10k NTC to TS, no second fuel gauge); MCP73871 is REJECTED (200 mOhm / ~1.0-1.8 A BAT-to-OUT fails depleted-cell load, generic boards tie fixed 10k THERM). Exact compact carrier unresolved.. Additional quantity 1; EXACT_CARRIER_REQUIRED. Parent: `robot:cap_power`.
+- **boost_5v_candidate**: Selected Pololu S13V30F5 #4082 fixed 5V buck-boost, one for the first robot (XL63070/TPS63070 clones REJECTED for depleted 3.0V->5.0V droop and loaded startup hiccup).. Additional quantity 1; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:cap_power`.
+- **protected_ntc_pack**: Protected 1S flat pouch pack (<=86 x 35 x 14 mm CAD envelope, >=5 A continuous PCM, >=22 AWG rated connector) with real Semitec 103AT-2 NTC (10 kOhm @ 25 C, B25/85 = 3435 K per TI BQ24075 SLUS810N 9.3.6). Cylindrical 18650 (dia 18.2 mm, ~21-22 mm w/ holder) does NOT fit the 14 mm tray without deepening tray to >=22 mm + >=5 A PCM + Kapton-strapped 103AT-2 NTC.. Additional quantity 1; EXACT_CARRIER_REQUIRED. Parent: `robot:cap_power`.
 - **dock_5v_adapter**: Selected MEAN WELL GST18A05-P1J; grounded C13 mains lead and matching center-positive DC harness also required.. Additional quantity 1; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:dock_fixture`.
 - **dock_ir_transistor_channels**: Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.. Additional quantity 2; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:dock_ir_emitter_channels`.
-- **shared_room_controller**: Reuse reported-owned Adafruit Feather nRF52840 Express #4062; no new Adafruit purchase.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:room_controller`.
+- **shared_room_controller**: Selected Seeed Studio XIAO nRF52840 (XIAO BLE, SKU 102010448) for shared room station (stock audit 2026-12-04 confirmed Feather nRF52840 is NOT owned). MUST pair with an external >=500 mA 3.3 V regulator off USB 5 V for SCD40/BME688 (onboard SGM2040-3.3 is 250 mA max) and a >200 mA 5 V VBUS branch for LD2410C.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:room_controller`.
 - **room_scd40**: Selected 7Semi SCD40 breakout mini ES-12129-v1 for shared station.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:scd40`.
 - **room_bme688**: Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:bme688`.
 - **room_ld2410c**: Selected genuine Hi-Link HLK-LD2410C, not LD2410B or an unidentified clone.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:ld2410c`.
 - **room_amg8833**: New purchase deferred by user; retain role visibility without first-robot checkout.. Additional quantity 0; DEFERRED_OPTIONAL. Parent: `station:amg8833`.
-- **room_soil_probe**: Selected DFRobot Gravity capacitive soil probe SEN0193, one shared external plant accessory.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:soil_probe`.
+- **room_soil_probe**: DFRobot Gravity capacitive soil probe SEN0193 ($5.90 ref) deferred per D351 hold for Wave 1; retain role visibility and firmware A0 ADC support (ROOM_SOIL_FITTED=1) without first-robot checkout.. Additional quantity 0; DEFERRED_OPTIONAL. Parent: `station:soil_probe`.
 - **room_nfc_game_tokens**: New purchase deferred by user; retain role visibility without first-robot checkout.. Additional quantity 0; DEFERRED_OPTIONAL. Parent: `station:nfc_game_props`.
 
 ## Source, compatibility and remaining checks by role
@@ -153,13 +153,19 @@ State: **ESTIMATED_STOCK_RECOUNT_PENDING**. Vendor/SKU: unselected / unselected.
 
 ### robot:imu
 
-At least one reported; BerryIMU preserved as spare
+Generic GY-521 MPU6050 six-axis breakout (3.3V logic, I2C 0x68); stock audit 2026-12-04 confirmed zero owned.
 
-State: **REPORTED_STOCK_INSPECTION_PENDING**. Vendor/SKU: unselected / unselected.
+State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
+
+WROOM upstream I2C bus expects 3.3V-safe MPU6050 at 0x68 (WHO_AM_I 0x75=0x68). Generic GY-521 carriers include an onboard 3.3V LDO and pull-ups; verify pull-up voltage and genuine MPU6050 die before energizing.
 
 - Source owner: [code/firmware/body/lib/BerryImu/BerryImu.cpp](../../code/firmware/body/lib/BerryImu/BerryImu.cpp)
 - Verification source: [code/firmware/body/tests/berry_imu_tests.cpp](../../code/firmware/body/tests/berry_imu_tests.cpp)
 - Source classification: `identity_and_readonly_source`. These are source references; this generator does not run tests or qualify the received part.
+- [Compatibility source 1](https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6000-Datasheet1.pdf)
+- Sourcing: Confirm exact generic GY-521 seller listing, landed checkout price, and 3.3V I2C pull-up domain (do not expose WROOM SDA/SCL to 5V).
+- Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- After delivery: Measure SDA/SCL pull-up voltage at 3.3V, verify WHO_AM_I 0x68 and axis orientation on bench before mounting.
 
 ### robot:head_touch
 
@@ -244,21 +250,22 @@ The ~19 × 18 mm purple MAX98357A module accepts 2.5–5.5 V supply, defaults to
 
 ### robot:speaker
 
-Challenge CS20-02P110-04-1X, rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W. DigiKey 2603-CS20-02P110-04-1X-ND.
+Challenge CS20-02P110-04-1X, rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W. DigiKey 2603-CS20-02P110-04-1X-ND (2030 4 Ω rejected for 3.2 W peak load and CAD pocket mismatch).
 
-State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Challenge Electronics / CS20-02P110-04-1X.
+State: **INDEXED_QUOTE_RECONFIRM**. Vendor/SKU: Challenge Electronics / CS20-02P110-04-1X.
 
 [Selected product](https://www.digikey.com/en/products/detail/challenge-electronics/CS20-02P110-04-1X/30407069)
 
-This is the exact rectangular speaker named by the accepted audio design. The nominal 2 W rating accommodates the selected amp listing’s 8 Ω output rating. The published acoustic reference is a 1 cc sealed enclosure.
+Listed unit price $4.44 observed 2026-12-04: DigiKey 2603-CS20-02P110-04-1X-ND indexed live stock (~999 in stock at $4.44 qty 1 / $3.38 qty 10); reconfirm checkout shipping.. Reconfirm the actual variant, quantity and checkout total.
+
+Exact rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W speaker locked to the head CAD pocket and MAX98357A 5 V / 1.8 W nominal output. Reject 2030 4 Ω speakers (up to 3.2 W peak load and incompatible 20 × 30 mm enclosure).
 
 - Source owner: [docs/cad/remixes/speaker_rect_fit_gauge.scad](../../docs/cad/remixes/speaker_rect_fit_gauge.scad)
 - Verification source: [code/tests/test_export_fit_kit.py](../../code/tests/test_export_fit_kit.py)
 - Source classification: `speaker_fit_reference_only`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.digikey.com/en/products/detail/challenge-electronics/CS20-02P110-04-1X/30407069)
 - [Compatibility source 2](https://www.challengeelectronics.com/speakers/pdf/CS20-02P110-04-1X.pdf)
-- Sourcing: Refresh the seller quote. Confirm the final enclosure drawing around the rectangular frame before cutting or printing.
-- Sourcing: Current seller price, availability and delivered quote required.
+- Sourcing: Reconfirm live DigiKey qty-1 price ($4.44 observed 2026-12-04, ~$3.38 at qty 10) and shipping/tax at checkout; confirm final enclosure baffle around rectangular frame.
 - After delivery: Check printed rectangular pocket and lead exit, keep both speaker terminals differential, and qualify fitted SPL, temperature and echo.
 
 ### robot:cap1188
@@ -488,14 +495,14 @@ Use the default 3.3 V output and the protected regulated 5 V input already alloc
 
 ### robot:switch_power
 
-One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients.
+One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, and Kapton insulating backing for touch foil.
 
 State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [code/scripts/emit_wiring_manifest.py](../../code/scripts/emit_wiring_manifest.py)
 - Verification source: [code/tests/test_xiao_power_integrity.py](../../code/tests/test_xiao_power_integrity.py)
 - Source classification: `power_harness_signal_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Complete the measured or specified branch-current budget, switch and fuse ratings, mating connectors, wire gauge and isolation hardware.
+- Sourcing: Source missing passives kit: 470uF >=10V servo bulk cap, 0.1uF + 10uF MAX98357A decoupling, 1N5817 Schottky, main power switch, rated fuse/holder, 10k bumper pull-up, Kapton backing, and >=22AWG keyed power leads.
 
 ### robot:bumper
 
@@ -621,14 +628,14 @@ State: **REPORTED_STOCK_INSPECTION_PENDING**. Vendor/SKU: unselected / unselecte
 
 ### robot:haptic_driver
 
-MCP23017 GPB2 triggers a generic 3.3V HC123 hardware one-shot into a MOSFET motor stage; CAP1188 local petting event, dock-first source gating and OLATB readback are implemented in opt-in esp32_full_haptic_lab and esp32_dc_integrated_lab, NOT production power-qualified. Verify exact timer board, pulse bound, motor current/thermal and fail-off during I2C stall. See docs/hardware/haptic-one-shot-wiring.md.
+MCP23017 GPB2 triggers a generic 3.3V CD74HC123 hardware one-shot into an AO3400 low-side MOSFET stage (requires exact RC/bias passives: 180kOhm timing R, 1uF timing C, 100nF VCC decoupling, 10kOhm GPB2 pulldown, 100kOhm gate pulldown, gate series R, 1N4148 flyback diode). See docs/hardware/haptic-one-shot-wiring.md.
 
 State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [docs/hardware/haptic-one-shot-wiring.md](../../docs/hardware/haptic-one-shot-wiring.md)
 - Verification source: [code/tests/test_haptic_wiring_contract.py](../../code/tests/test_haptic_wiring_contract.py)
 - Source classification: `external_hardware_timing_unverified`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: List the exact CD74HC123/MOSFET package variants, timed passives, flyback diode, PCB or carrier and rated 3 V motor feed in one assembly BOM.
+- Sourcing: Source CD74HC123 (HC not HCT), AO3400, 1N4148 flyback, and exact one-shot passives (180kOhm, 1uF, 100nF, 10kOhm, 100kOhm, 100-330 Ohm gate R) plus rated 3V motor feed.
 
 ### robot:dock_ir_receivers
 
@@ -692,14 +699,14 @@ Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select t
 
 ### robot:dock_contacts
 
-Matched protected 1S charger INPUT only, never directly to bare cell. Include two independent normally closed seat/position switches and independently sampled charger PGOOD, with protected unpowered recessed contacts until safe charger netlist is reviewed.
+Non-magnetic recessed keyed spring contacts preferred (charger INPUT only, never bare cell), paired with two independent NC seat switches and hardware default-OFF dock interlock. Magnetic pogo sets require shrouding against ferrous desk debris AND measured breakaway pull force strictly below 28BYJ-48 stepper undock traction.
 
 State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/tests/test_dock_charge_pins.py](../../code/tests/test_dock_charge_pins.py)
 - Source classification: `readonly_contact_detection_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Choose the paired recessed contacts, return polarity, independent normally closed seat switches and current-limited input harness.
+- Sourcing: Choose recessed unpowered contacts (non-magnetic spring contacts preferred; if magnetic pogo, require recessed shroud, independent hardware default-OFF interlock, and measured breakaway force below 28BYJ-48 stepper traction), two NC seat switches, and current-limited input harness.
 
 ### robot:dock_fixture
 
@@ -782,21 +789,13 @@ Manufacturer manual specifies 5V supply with capacity above 200mA, 3.3V IO and d
 
 ### station:soil_probe
 
-Selected DFRobot Gravity capacitive soil probe SEN0193, one shared external plant accessory.
+DFRobot Gravity capacitive soil probe SEN0193 ($5.90 ref) deferred per D351 hold for Wave 1; retain role visibility and firmware A0 ADC support (ROOM_SOIL_FITTED=1) without first-robot checkout.
 
-State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: DFRobot / SEN0193.
-
-[Selected product](https://www.dfrobot.com/product-1385.html)
-
-Listed unit price $5.90 observed 2026-11-30: Manufacturer catalog reports In Stock; quantity and checkout delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
-
-Manufacturer lists 3.3-5.5V supply, analog 1.2-2.5V output and included PH2.0 3-pin cable; use pod analog input at 3.3V.
+State: **DEFERRED_OPTIONAL**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [code/firmware/room_station/src/soil_sample.h](../../code/firmware/room_station/src/soil_sample.h)
 - Verification source: [code/tests/test_room_station_full_profile.py](../../code/tests/test_room_station_full_profile.py)
 - Source classification: `full_profile_soil_source`. These are source references; this generator does not run tests or qualify the received part.
-- [Compatibility source 1](https://www.dfrobot.com/product-1385.html)
-- After delivery: Measure output against Feather ADC limits; calibrate dry/wet substrate and keep electronics above soil/water line.
 
 ### station:nfc_game_props
 
@@ -820,19 +819,23 @@ State: **DEFERRED_OPTIONAL**. Vendor/SKU: unselected / unselected.
 
 ### station:room_controller
 
-Reuse reported-owned Adafruit Feather nRF52840 Express #4062; no new Adafruit purchase.
+Selected Seeed Studio XIAO nRF52840 (XIAO BLE, SKU 102010448) for shared room station (stock audit 2026-12-04 confirmed Feather nRF52840 is NOT owned). MUST pair with an external >=500 mA 3.3 V regulator off USB 5 V for SCD40/BME688 (onboard SGM2040-3.3 is 250 mA max) and a >200 mA 5 V VBUS branch for LD2410C.
 
-State: **REPORTED_STOCK_INSPECTION_PENDING**. Vendor/SKU: Adafruit / 4062.
+State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Seeed Studio / 102010448.
 
-[Selected product](https://www.adafruit.com/product/4062)
+[Selected product](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html)
 
-3.3V logic controller; supply/USB budgets must include simultaneous sensor peaks. LD2410C needs a qualified 5V supply branch.
+Listed unit price $10.99 observed 2026-12-04: Seeed Studio official store lists $10.99 qty 1 ($9.99 at 10+); checkout quantity and shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
+
+3.3 V nRF52840 USB CDC controller with Wire (D4/D5), Serial1 (D6/D7), and A0 (D0). Onboard 3.3 V LDO (SGM2040-3.3) is 250 mA max (<100 mA recommended external load) and CANNOT power SCD40 (205 mA peak); supply 3.3 V I2C sensors from an external >=500 mA 3.3 V regulator off USB 5 V and LD2410C from a separate >200 mA 5 V VBUS branch.
 
 - Source owner: [code/firmware/room_station/src/main.cpp](../../code/firmware/room_station/src/main.cpp)
 - Verification source: [code/tests/test_room_station.py](../../code/tests/test_room_station.py)
 - Source classification: `station_usb_source`. These are source references; this generator does not run tests or qualify the received part.
-- [Compatibility source 1](https://www.adafruit.com/product/4062)
-- After delivery: Inspect owned board and USB cable; measure simultaneous pod rail/USB peaks, resets, warmup and serial continuity.
+- [Compatibility source 1](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html)
+- [Compatibility source 2](https://wiki.seeedstudio.com/XIAO_BLE/)
+- Sourcing: Include an external >=500 mA 3.3 V regulator (e.g., AMS1117-3.3/buck off USB 5 V) and USB-C data cable in the room station assembly BOM; confirm shipping at checkout.
+- After delivery: Verify XIAO nRF52840 pinout (D4/D5 I2C, D6/D7 Serial1, A0), external 3.3 V regulator rail during SCD40 205 mA peaks, 5 V LD2410C branch, resets, and USB CDC continuity.
 
 ### n20_motor_candidate
 
@@ -856,24 +859,24 @@ State: **REJECTED_ALTERNATIVE**. Vendor/SKU: unselected / unselected.
 
 ### bq24075_charger_candidate
 
-BQ24075 power-path selected at IC level with real pack 10k NTC to TS and no second fuel gauge; exact carrier unresolved.
+BQ24075 power-path selected at IC level (50 mOhm / 4.5 A BAT-to-OUT, real Semitec 103AT-2 B25/85=3435K 10k NTC to TS, no second fuel gauge); MCP73871 is REJECTED (200 mOhm / ~1.0-1.8 A BAT-to-OUT fails depleted-cell load, generic boards tie fixed 10k THERM). Exact compact carrier unresolved.
 
 State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 
-TI BQ24075 supports 1S Li-ion power path and external NTC. Carrier must expose usable TS, CHG, PGOOD and controls with rated BAT-to-OUT path; fixed TS resistor is not a pack thermistor.
+TI BQ24075 supports 1S Li-ion power path (50 mOhm, up to 4.5 A BAT-to-OUT) and Semitec 103AT-2 (10k @ 25C, B25/85=3435K) external NTC on TS. Microchip MCP73871 is electrically unsuitable (200 mOhm BAT-to-OUT pass FET, ~1.0-1.8 A limit browns out undocked). Carrier must expose usable TS, CHG, PGOOD; fixed TS resistor is not a pack thermistor.
 
 - Source owner: [code/scripts/power_preflight.py](../../code/scripts/power_preflight.py)
 - Verification source: [code/tests/test_power_preflight.py](../../code/tests/test_power_preflight.py)
 - Source classification: `charger_paper_screen_only`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.ti.com/lit/ds/symlink/bq24075.pdf)
-- Sourcing: No exact purchasable non-Adafruit carrier with verified schematic, TS wiring, PCB revision and compatible current/thermal behavior established.
-- Sourcing: SparkFun PRT-13777 includes BQ27441 and duplicates the selected MAX17048; do not substitute.
+- Sourcing: No compact off-the-shelf non-Adafruit BQ24075 carrier with verified schematic, real TS wiring, and compatible current/thermal behavior established (use TI BQ24075EVM-656 for bench or JLCPCB open-source compact BQ24075 breakout).
+- Sourcing: REJECTED: Microchip MCP73871 (fails 4.5 A BAT-to-OUT / depleted-cell draw; generic modules lack real pack-NTC TS) and SparkFun PRT-13777 (duplicates MAX17048 with BQ27441).
 - Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
-- After delivery: Verify pack NTC-to-TS continuity, hot/cold open/short inhibition, CHG/PGOOD, input limiting and load-sharing faults.
+- After delivery: Verify pack 103AT-2 NTC-to-TS continuity, hot/cold open/short inhibition, CHG/PGOOD, input limiting and load-sharing faults.
 
 ### boost_5v_candidate
 
-Selected Pololu S13V30F5 #4082 fixed 5V buck-boost, one for the first robot.
+Selected Pololu S13V30F5 #4082 fixed 5V buck-boost, one for the first robot (XL63070/TPS63070 clones REJECTED for depleted 3.0V->5.0V droop and loaded startup hiccup).
 
 State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Pololu / 4082.
 
@@ -881,7 +884,7 @@ State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Pololu / 4082.
 
 Listed unit price $17.95 observed 2026-11-30: Rationed (Active and Preferred); backorders allowed. Immediate quantity not guaranteed.. Reconfirm the actual variant, quantity and checkout total.
 
-Published input 2.8-22V spans intended BQ24075 OUT voltage range. Continuous output depends on VIN, temperature and load; 3A headline is not a 1S loaded-robot guarantee.
+Published input 2.8-22V spans BQ24075 OUT (3.0V depleted cell to 5.6V docked). Do NOT substitute TPS63070/XL63070 clones (3.6A switch limit derates to ~0.5-1.0A at 3.0V->5.0V and hiccups on loaded startup). Continuous output still depends on VIN, temperature and load.
 
 - Source owner: [code/scripts/power_preflight.py](../../code/scripts/power_preflight.py)
 - Verification source: [code/tests/test_power_preflight.py](../../code/tests/test_power_preflight.py)
@@ -892,7 +895,7 @@ Published input 2.8-22V spans intended BQ24075 OUT voltage range. Continuous out
 
 ### protected_ntc_pack
 
-Protected 1S pack with real 10k NTC and rated complete connector/lead harness; exact pack not selected.
+Protected 1S flat pouch pack (<=86 x 35 x 14 mm CAD envelope, >=5 A continuous PCM, >=22 AWG rated connector) with real Semitec 103AT-2 NTC (10 kOhm @ 25 C, B25/85 = 3435 K per TI BQ24075 SLUS810N 9.3.6). Cylindrical 18650 (dia 18.2 mm, ~21-22 mm w/ holder) does NOT fit the 14 mm tray without deepening tray to >=22 mm + >=5 A PCM + Kapton-strapped 103AT-2 NTC.
 
 State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 
@@ -900,11 +903,12 @@ State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 - Verification source: [code/tests/test_vendor_battery_harness.py](../../code/tests/test_vendor_battery_harness.py)
 - Source classification: `pack_paper_screen_only`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.batteryspace.com/custom-polymer-li-ion-battery-3-7v-2000mah-7-4-wh-4a-rate-with-10k-thermistor.aspx)
-- Sourcing: Existing manufacturer variants do not establish assembled envelope, continuous plus transient current, connector ampacity, NTC characteristic and polarity together.
-- Sourcing: Resolve canonical protected-pack/harness audit and obtain exact protected assembled pack quote; do not assume any third wire is a compatible NTC.
+- [Compatibility source 2](https://www.ti.com/lit/ds/symlink/bq24075.pdf)
+- Sourcing: Existing manufacturer variants do not establish assembled envelope, continuous plus transient current (>=5 A PCM), connector ampacity, Semitec 103AT-2 (10 kOhm @ 25 C, B25/85 = 3435 K) NTC characteristic and polarity together.
+- Sourcing: Cylindrical 18650 cells (18.2 mm OD) fail the 86 x 35 x 14 mm CAD cavity; either source a <=14 mm protected 3-wire pouch (103AT-2 3435 K) or deliberately redesign the CAD tray to >=22 mm depth with >=5 A 1S PCM and Kapton-taped 103AT-2 NTC.
 - Sourcing: Compare the complete protected pack, connector and bend relief with the current 86 × 35 × 14 mm CAD cavity. The 86 mm LPHD7430085 already uses the full cavity length before lead exit and clearance.
 - Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
-- After delivery: Inspect actual dimensions, protection, lead/connector identity and NTC characteristic; qualify current, thermal limits and clearance.
+- After delivery: Inspect actual dimensions, protection, lead/connector identity and Semitec 103AT-2 (B25/85 = 3435 K) NTC resistance vs temperature; qualify current, thermal limits and clearance.
 
 ### dock_5v_adapter
 
@@ -949,20 +953,23 @@ Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within ga
 
 ### shared_room_controller
 
-Reuse reported-owned Adafruit Feather nRF52840 Express #4062; no new Adafruit purchase.
+Selected Seeed Studio XIAO nRF52840 (XIAO BLE, SKU 102010448) for shared room station (stock audit 2026-12-04 confirmed Feather nRF52840 is NOT owned). MUST pair with an external >=500 mA 3.3 V regulator off USB 5 V for SCD40/BME688 (onboard SGM2040-3.3 is 250 mA max) and a >200 mA 5 V VBUS branch for LD2410C.
 
-State: **INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE**. Vendor/SKU: Adafruit / 4062.
+State: **INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE**. Vendor/SKU: Seeed Studio / 102010448.
 
-[Selected product](https://www.adafruit.com/product/4062)
+[Selected product](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html)
 
-3.3V logic controller; supply/USB budgets must include simultaneous sensor peaks. LD2410C needs a qualified 5V supply branch.
+Listed unit price $10.99 observed 2026-12-04: Seeed Studio official store lists $10.99 qty 1 ($9.99 at 10+); checkout quantity and shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
+
+3.3 V nRF52840 USB CDC controller with Wire (D4/D5), Serial1 (D6/D7), and A0 (D0). Onboard 3.3 V LDO (SGM2040-3.3) is 250 mA max (<100 mA recommended external load) and CANNOT power SCD40 (205 mA peak); supply 3.3 V I2C sensors from an external >=500 mA 3.3 V regulator off USB 5 V and LD2410C from a separate >200 mA 5 V VBUS branch.
 
 - Source owner: [code/firmware/room_station/platformio.ini](../../code/firmware/room_station/platformio.ini)
 - Verification source: [code/tests/test_room_station_full_profile.py](../../code/tests/test_room_station_full_profile.py)
 - Source classification: `shared_feather_firmware_only`. These are source references; this generator does not run tests or qualify the received part.
-- [Compatibility source 1](https://www.adafruit.com/product/4062)
-- Sourcing: Current seller price, availability and delivered quote required.
-- After delivery: Inspect owned board and USB cable; measure simultaneous pod rail/USB peaks, resets, warmup and serial continuity.
+- [Compatibility source 1](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html)
+- [Compatibility source 2](https://wiki.seeedstudio.com/XIAO_BLE/)
+- Sourcing: Include an external >=500 mA 3.3 V regulator (e.g., AMS1117-3.3/buck off USB 5 V) and USB-C data cable in the room station assembly BOM; confirm shipping at checkout.
+- After delivery: Verify XIAO nRF52840 pinout (D4/D5 I2C, D6/D7 Serial1, A0), external 3.3 V regulator rail during SCD40 205 mA peaks, 5 V LD2410C branch, resets, and USB CDC continuity.
 
 ### room_scd40
 
@@ -1033,21 +1040,13 @@ State: **DEFERRED_OPTIONAL**. Vendor/SKU: unselected / unselected.
 
 ### room_soil_probe
 
-Selected DFRobot Gravity capacitive soil probe SEN0193, one shared external plant accessory.
+DFRobot Gravity capacitive soil probe SEN0193 ($5.90 ref) deferred per D351 hold for Wave 1; retain role visibility and firmware A0 ADC support (ROOM_SOIL_FITTED=1) without first-robot checkout.
 
-State: **INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE**. Vendor/SKU: DFRobot / SEN0193.
-
-[Selected product](https://www.dfrobot.com/product-1385.html)
-
-Listed unit price $5.90 observed 2026-11-30: Manufacturer catalog reports In Stock; quantity and checkout delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
-
-Manufacturer lists 3.3-5.5V supply, analog 1.2-2.5V output and included PH2.0 3-pin cable; use pod analog input at 3.3V.
+State: **DEFERRED_OPTIONAL**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [code/firmware/room_station/src/soil_sample.h](../../code/firmware/room_station/src/soil_sample.h)
 - Verification source: [code/tests/test_soil_calibration.py](../../code/tests/test_soil_calibration.py)
 - Source classification: `station_soil_source`. These are source references; this generator does not run tests or qualify the received part.
-- [Compatibility source 1](https://www.dfrobot.com/product-1385.html)
-- After delivery: Measure output against Feather ADC limits; calibrate dry/wet substrate and keep electronics above soil/water line.
 
 ### room_nfc_game_tokens
 

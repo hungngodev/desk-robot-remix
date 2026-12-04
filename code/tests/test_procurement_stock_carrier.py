@@ -204,7 +204,7 @@ def test_inspected_first_unit_inventory_is_separate_from_reported_stock():
     projection = release.first_robot_projection(attached)
     by_id = {x["id"]: x for x in projection["roles"]}
     assert by_id["imu"]["verified_inspected_first_unit"] == 1
-    assert by_id["imu"]["fleet_reported_owned_not_verified"] == 1
+    assert by_id["imu"]["fleet_reported_owned_not_verified"] == 0
     assert by_id["room_controller"]["verified_inspected_first_unit"] == 1
     assert by_id["cap_power"]["verified_inspected_first_unit"] == 0
     assert projection["verified_linked_power_stock"] == [{
@@ -216,14 +216,16 @@ def test_inspected_first_unit_inventory_is_separate_from_reported_stock():
     output = release.render_first_robot_markdown(attached)
     first_list = output.split("## 2. First-unit remaining slots")[0]
     assert "Inspected usable for first unit" in first_list
-    assert f"| {by_id['imu']['name']} | 1 | 1 |" in first_list
+    assert f"| {by_id['imu']['name']} | 1 | 0 |" in first_list
     assert f"| {by_id['room_controller']['name']} | 1 |" in first_list
     assert projection["verified_linked_power_stock"][0]["name"] in first_list
 
     # Reported stock is not silently upgraded for the normal preview.
     preview = release.render_first_robot_markdown(source)
-    assert "Inspected usable for first unit" in preview
-    assert f"| {by_id['imu']['name']} | 0 | 1 |" in preview
+    preview_first_list = preview.split("## 2. First-unit remaining slots")[0]
+    assert "Inspected usable for first unit" in preview_first_list
+    assert f"| {by_id['head_touch']['name']} | 0 | 1 |" in preview_first_list
+    assert f"| {by_id['imu']['name']} |" not in preview_first_list
 
 
 def test_checkout_attachment_rejects_bad_inspected_quantities():

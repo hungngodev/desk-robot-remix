@@ -174,12 +174,12 @@ REQUIRED_ROOM_PER_STATION = {
     "scd40": 1,
     "bme688": 1,
     "ld2410c": 1,
-    "soil_probe": 1,
     "room_controller": 1,
 }
 CONDITIONAL_ROOM_PER_STATION = {
     # Visible current options, not default first-unit or fleet purchases.
     "amg8833": 1,
+    "soil_probe": 1,
     "nfc_game_props": 10,
 }
 
@@ -1109,7 +1109,7 @@ def render_first_robot_order_review(review: dict) -> str:
         "Generated from `full-feature-plan.json` with "
         "`python code/scripts/procurement_release.py --format order-review-markdown`.", "",
         f"Source review date: {review['reviewed_on']}. Selected drivetrain: guarded stepper. "
-        "One fuel gauge. Optional thermal and NFC extras stay deferred.", "",
+        "One fuel gauge. Optional thermal, soil probe (D351) and NFC extras stay deferred.", "",
         "This is the complete role inventory for choosing orders before delivery. "
         "Listing prices and reported stock do not prove received stock, delivered cost, "
         "physical qualification, or purchase approval.", "",
@@ -2382,9 +2382,9 @@ def render_markdown(report: dict) -> str:
         "",
         "Other reported spares are not interchangeable with chosen modules: "
         "BerryIMU, MAX9814, an extra camera, GY61, PAM8403, spare DRV8833 "
-        "and assorted IR sensors. The reported-owned Feather nRF52840 "
-        "still needs carrier inspection, firmware, power and USB qualification "
-        "before it becomes the approved station controller.",
+        "and assorted IR sensors. The selected Seeed XIAO nRF52840 room controller "
+        "requires an external >=500 mA 3.3 V regulator, carrier inspection, firmware, "
+        "power and USB qualification before it becomes the approved station controller.",
         "",
         "## 2. Remaining components or unqualified roles",
         "",

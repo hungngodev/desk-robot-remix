@@ -18,16 +18,14 @@ For the first-unit landed-cost cap and prior payment reconciliation, use [the fi
 | 28BYJ48 5V stepper motor | 5 | 0 | 0 |
 | ULN2003 driver for 28BYJ48 | 5 | 0 | 0 |
 | MG90S positional servo | 0 | 10 | 0 |
-| MPU6050 GY521 compatible six axis breakout | 1 | 0 | 0 |
 | AT42QT1010 momentary capacitive head touch | 1 | 0 | 0 |
 | MAX30102 optical heartbeat paw pad breakout | 0 | 5 | 0 |
 | Magnetic reed switch | 1 | 0 | 0 |
 | PIR thermal motion sensor | 1 | 0 | 0 |
 | BMP280 pressure and temperature module | 1 | 0 | 0 |
 | 3V coin vibration motor | 1 | 0 | 0 |
-| Station controller with timestamped USB serial protocol, reuse owned Feather nRF52840 if feasible | 1 | 0 | 0 |
 
-Other reported spares are not interchangeable with chosen modules: BerryIMU, MAX9814, an extra camera, GY61, PAM8403, spare DRV8833 and assorted IR sensors. The reported-owned Feather nRF52840 still needs carrier inspection, firmware, power and USB qualification before it becomes the approved station controller.
+Other reported spares are not interchangeable with chosen modules: BerryIMU, MAX9814, an extra camera, GY61, PAM8403, spare DRV8833 and assorted IR sensors. The selected Seeed XIAO nRF52840 room controller requires an external >=500 mA 3.3 V regulator, carrier inspection, firmware, power and USB qualification before it becomes the approved station controller.
 
 ## 2. Remaining components or unqualified roles
 
@@ -39,7 +37,7 @@ Other reported spares are not interchangeable with chosen modules: BerryIMU, MAX
 | pet or dock | 28BYJ48 5V stepper motor | 10 | 5 | HOLD MOTOR CHOICE | 5 reported owned; do not order missing five until loaded drivetrain selection |  |  |
 | pet or dock | ULN2003 driver for 28BYJ48 | 10 | 5 | HOLD MOTOR CHOICE | 5 reported owned; do not order missing five until loaded drivetrain selection |  |  |
 | pet or dock | MG90S positional servo | 10 | 0 | HOLD | About 10 estimated owned; recount before buying |  |  |
-| pet or dock | MPU6050 GY521 compatible six axis breakout | 5 | 4 | HOLD | At least one reported; BerryIMU preserved as spare |  |  |
+| pet or dock | MPU6050 GY521 compatible six axis breakout | 5 | 5 | HOLD | Stock audit 2026-12-04: MPU6050 is NOT owned; purchase generic GY-521 MPU6050 (3.3V I2C, WHO_AM_I 0x68). BerryIMU preserved as photographed spare only. |  |  |
 | pet or dock | AT42QT1010 momentary capacitive head touch | 5 | 4 | HOLD | At least one photographed; retain as independent local stop |  |  |
 | pet or dock | MAX30102 optical heartbeat paw pad breakout | 5 | 0 | HOLD | Original user HTML says this is APPROVED as a robot-mounted paw pad and claims about five are already owned. Independent photo audit did not establish exact stock. No purchase before recount and module voltage check. Use WROOM I2C 0x57, not Sense GPIO41/42 PDM mic. |  |  |
 | pet or dock | VL53L0X GY-530 double-hole carrier candidate TENSTAR CJVL53L0XV2 | 40 | 40 | HOLD | TENSTAR ROBOT CJVL53L0XV2: https://www.aliexpress.com/item/1005008660297436.html |  |  |
@@ -78,10 +76,10 @@ Other reported spares are not interchangeable with chosen modules: BerryIMU, MAX
 | shared station | SCD40 real CO2 | 1 | 1 | HOLD | ventilated stationary desk | 3.3 V candidate rail; 205 mA peak max; 18 mA periodic average max; exact fitted current unqualified |  |
 | shared station | BME688 VOC gas and ambient | 1 | 1 | HOLD | ventilated stationary desk | 3.3 V candidate rail; 12 mA custom mode max; exact fitted current unqualified |  |
 | shared station | LD2410C mmWave presence module | 1 | 1 | HOLD | fixed room pod UART | 5 V candidate rail; 79 mA reference average; supply capacity > 200 mA; exact fitted current unqualified |  |
-| shared station | Capacitive soil probe | 1 | 1 | HOLD | external plant accessory | 3.3 V candidate rail; exact fitted current unqualified |  |
+| shared station | Capacitive soil probe | 0 | 0 | OPTIONAL NOT SELECTED, DO NOT BUY | conditional optional external plant accessory (deferred per D351 hold for Wave 1; firmware room_full retains A0 ADC support when later fitted) | 3.3 V candidate rail; exact fitted current unqualified |  |
 | shared station | NFC game tags and magnets | 0 | 0 | OPTIONAL NOT SELECTED, DO NOT BUY | conditional optional shared game props; preserve the game feature but do not add loose tags to the default checkout |  |  |
 | shared station | AMG8833 thermal array | 0 | 0 | OPTIONAL NOT SELECTED, DO NOT BUY | conditional optional separate thermal station; not selected for the core first robot or default fleet checkout | 3.3 V candidate rail; 4.5 mA reference typical; exact fitted current unqualified |  |
-| shared station | Station controller with timestamped USB serial protocol, reuse owned Feather nRF52840 if feasible | 1 | 0 | HOLD | ventilated stationary USB enclosure; no motor or charge authority; reported-owned Feather nRF52840 is a candidate, not yet an approved controller | 3.3 V regulator 500 mA peak; exact fitted current unqualified |  |
+| shared station | Station controller with timestamped USB serial protocol, Seeed Studio XIAO nRF52840 (XIAO BLE) | 1 | 1 | HOLD | ventilated stationary USB enclosure; no motor or charge authority; Seeed XIAO nRF52840 (with external >=500 mA 3.3V regulator) is a candidate, not yet an approved controller | 3.3 V regulator 500 mA peak; exact fitted current unqualified |  |
 | linked detail (not additive) | N20 100:1 MP 6V motor alternative | 10 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent stepper; disposition unresolved; see the canonical 14-row source register before buying | | |
 | linked detail (not additive) | DRV8833 dual H bridge alternative | 5 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent uln2003; disposition unresolved; see the canonical 14-row source register before buying | | |
 | linked detail (not additive) | BQ24075 power path plus BQ27441 gauge alternative | 5 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent cap_power; disposition unresolved; see the canonical 14-row source register before buying | | |
@@ -94,7 +92,7 @@ Other reported spares are not interchangeable with chosen modules: BerryIMU, MAX
 | linked detail (not additive) | Shared station BME688 | 1 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent bme688; disposition unresolved; see the canonical 14-row source register before buying | | |
 | linked detail (not additive) | Shared station LD2410C | 1 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent ld2410c; disposition unresolved; see the canonical 14-row source register before buying | | |
 | linked detail (not additive) | Shared station AMG8833 | 1 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent amg8833; disposition deferred_optional; see the canonical 14-row source register before buying | | |
-| linked detail (not additive) | Shared station soil probe | 1 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent soil_probe; disposition unresolved; see the canonical 14-row source register before buying | | |
+| linked detail (not additive) | Shared station soil probe | 1 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent soil_probe; disposition deferred_optional; see the canonical 14-row source register before buying | | |
 | linked detail (not additive) | Shared NFC toy tokens | 10 if selected | not independently counted | HOLD SUBASSEMBLY DECISION | Linked parent nfc_game_props; disposition deferred_optional; see the canonical 14-row source register before buying | | |
 
 A zero remaining quantity can mean a component is estimated owned or ordered, NOT physically counted, delivered or qualified. Recount the estimated ten MG90S and five MAX30102 and verify arrival of the one ordered XIAO Sense before buying duplicates.

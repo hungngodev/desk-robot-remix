@@ -45,6 +45,13 @@ no new component or charge-enable implementation is selected here.
 PGOOD, CHG, an AprilTag, NEC reception, and even signed pack current are
 not substitutes for independently safe contact energization.
 
+### Magnetic pogo contact gate (2026-12-04)
+
+Non-magnetic recessed spring contacts remain the preferred cold-contact choice. If a magnetic pogo contact pair is evaluated instead, it is **blocked from assembly or energizing** unless all three gates are independently measured and recorded:
+1. **Recessed/shrouded geometry** preventing ferrous desk staples, paperclips, or metallic shavings from bridging exposed pins.
+2. **Hardware default-OFF dock-side interlock** (seat switches + current limit + reverse/backfeed protection) so pins stay unenergized when unseated or faulted.
+3. **Measured breakaway pull force strictly below `28BYJ-48` stepper undock traction** on the actual desk surface so the robot can reliably back away from the dock without wheel slip or stalling.
+
 ## November 11 replay safe physical sample path
 
 The original three HTTP responses were **not proof of three independent physical reads**. The same cached WROOM auxiliary UART line could have been returned repeatedly and labelled `stable_three_samples=true`. The corrected source requires genuine hardware acquisition identity.
