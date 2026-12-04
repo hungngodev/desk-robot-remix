@@ -2202,6 +2202,7 @@ async def test_older_idle_stop_success_cannot_clear_newer_failed_stop(settings):
 
 @pytest.mark.parametrize("halt_fails", [False, True])
 async def test_job_result_not_published_before_terminal_halt_receipt(settings, halt_fails):
+    """Hold the terminal receipt to verify publication order, rather than elapsed setup time."""
     from desk_robot.transport import HeadError
 
     c, head = make(settings)
@@ -2221,12 +2222,12 @@ async def test_job_result_not_published_before_terminal_halt_receipt(settings, h
     await c.operator_arm("robot-01")
     job = c.manual("robot-01", "drive 0 0 10")
     try:
-        await asyncio.wait_for(entered.wait(), timeout=0.5)
+        await asyncio.wait_for(entered.wait(), timeout=2)
         assert job.state == "running"
         assert job.result is None
         assert c._fleet_motion_owner == job.id
         release.set()
-        await asyncio.wait_for(c.tasks[job.id], timeout=0.5)
+        await asyncio.wait_for(c.tasks[job.id], timeout=2)
         if halt_fails:
             assert job.state == "failed"
             assert job.result is None

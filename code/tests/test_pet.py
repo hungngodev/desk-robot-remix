@@ -922,13 +922,17 @@ async def test_continuous_stream_changes_reach_real_pet_scene_memory_without_pol
         def __init__(self):
             self.snapshot_calls = 0
             self.emitted = 0
+            self.connections = 0
 
         async def snapshot(self):
             self.snapshot_calls += 1
             raise AssertionError("Proactive pet must not poll a live camera stream")
 
         async def stream_frames(self):
-            for frame in (WHITE, WHITE, WHITE, RED, RED, RED, RED, RED):
+            self.connections += 1
+            baseline = iter((WHITE, WHITE, WHITE))
+            while True:
+                frame = next(baseline, RED)
                 self.emitted += 1
                 yield frame, time.monotonic()
                 await asyncio.sleep(0.29)
@@ -972,6 +976,7 @@ async def test_continuous_stream_changes_reach_real_pet_scene_memory_without_pol
             )
         assert scene.calls == 1 and state.events == 1
         assert head.snapshot_calls == 0
+        assert head.connections == 1
         assert memory.count("robot-01") == 1
         remembered = memory.recent("robot-01")[0]
         assert remembered.kind == "key" and remembered.witnessed
