@@ -86,6 +86,27 @@ gap and its pose; do not substitute an arbitrary generic tolerance for a
 supplier constraint or measured manufacturing stack-up. Start these trials
 unpowered and retain all existing physical safety and release gates.
 
+## MAX98357A-BGA amplifier carrier fit record
+
+Use the selected TENSTAR MAX98357A-BGA carrier in the
+[order review](../hardware/first-robot-order-review.md). Record seller SKU,
+received PCB revision, board markings, sample ID and photo reference with the
+measurements below. The amplifier IC package and the speaker dimensions do not
+establish the carrier's installed size. Each field is **unmeasured**.
+
+| Carrier interface | Measured mm | Fusion parameter |
+| --- | --- | --- |
+| PCB outline and thickness | | amp_pcb_l / amp_pcb_w / amp_pcb_h |
+| Mount-hole centers and diameters, if fitted | | amp_mount_holes |
+| Tallest component and installed height above the mounting plane | | amp_installed_h |
+| Speaker terminals, solder joints and fitted header bounds | | amp_terminal_bounds / amp_header_bounds |
+| Mating connector, wire exit and minimum bend/service clearance | | amp_connector_clearance / amp_wire_bend_r / amp_service_clearance |
+| Clearance to head walls, speaker cup, microphone inlet, OLED and camera | | amp_head_clearances |
+
+Check the carrier, mated leads and mounting hardware in the head assembly before
+recording fit acceptance. Electrical gain, supply and acoustic measurements
+remain recorded in the playback qualification record.
+
 ## CJVL53L0XV2 mount datum record
 
 Record the received board's seller SKU, PCB revision, photo reference and sample
