@@ -30,6 +30,8 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
         "room-feather_nrf52840_room_full",
         "room-feather_nrf52840_room_bench_thermal",
         "room-feather_nrf52840_room_full_thermal",
+        "room-xiao_nrf52840_room_bench",
+        "room-xiao_nrf52840_room_full",
         "dock-01", "dock-02", "dock-03", "dock-04", "dock-05",
     ]
     assert verify.steps("body", tmp_path)[-1][0] == "body-ctest"
@@ -38,11 +40,13 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
         "room-feather_nrf52840_room_full",
         "room-feather_nrf52840_room_bench_thermal",
         "room-feather_nrf52840_room_full_thermal",
+        "room-xiao_nrf52840_room_bench",
+        "room-xiao_nrf52840_room_full",
     ]
     assert [job[0] for job in verify.steps("dock", tmp_path)] == [
         "dock-01", "dock-02", "dock-03", "dock-04", "dock-05"
     ]
-    assert len(names) == len(set(names)) == 27
+    assert len(names) == len(set(names)) == 29
     with pytest.raises(ValueError):
         verify.steps("physical-accepted-by-a-badge", tmp_path)
 

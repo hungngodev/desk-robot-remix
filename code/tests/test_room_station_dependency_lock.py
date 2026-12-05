@@ -1,6 +1,8 @@
 """Ensure room station source pins and resolved dependencies cannot drift silently."""
 
 import configparser
+import copy
+import hashlib
 import json
 import re
 import subprocess
@@ -12,7 +14,11 @@ import pytest
 
 CODE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CODE / 'scripts'))
-from verify_room_station_dependencies import install_transitives, verify_inventory  # noqa: E402
+from verify_room_station_dependencies import (  # noqa: E402
+    install_transitives,
+    verify_inventory,
+    verify_xiao_toolchain,
+)
 
 LOCK = json.loads((CODE / 'toolchain-lock.json').read_text())['room_station']
 
@@ -30,9 +36,31 @@ def test_room_station_source_pins():
     }
     assert len(ini['env']['lib_deps'].split()) == len(direct)
     assert not (direct.keys() & LOCK['transitive_libraries'].keys())
+    assert {line.strip() for line in ini['env']['platform_packages'].splitlines() if line.strip()} == {
+        f'{name} @ {version}' for name, version in LOCK['platform_packages'].items()
+    }
     for section in ini.sections():
-        if section.startswith('env:'):
-            assert not {'lib_deps', 'platform', 'board', 'framework'} & ini[section].keys()
+        if section.startswith('env:feather_'):
+            assert not {'lib_deps', 'platform', 'board', 'framework', 'platform_packages'} & ini[section].keys()
+
+
+def test_xiao_station_target_pins():
+    ini = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
+    ini.read(CODE / 'firmware/room_station/platformio.ini')
+    target = LOCK['xiao_nrf52840']
+    assert re.fullmatch(r'[0-9a-f]{40}', target['platform']['commit'])
+    assert re.fullmatch(r'[0-9a-f]{40}', target['core']['commit'])
+    for profile in ('bench', 'full'):
+        profile_options = ini[f'env:xiao_nrf52840_room_{profile}']
+        assert profile_options['extends'] == 'xiao_nrf52840'
+        assert not {'platform', 'board', 'framework', 'platform_packages', 'lib_deps'} & profile_options.keys()
+        options = ini['xiao_nrf52840']
+        assert options['platform'] == f"{target['platform']['url']}#{target['platform']['commit']}"
+        assert options['board'] == target['board'] == 'seeed-xiao-afruitnrf52-nrf52840'
+        assert ini['env']['framework'] == 'arduino'
+        assert {line.strip() for line in options['platform_packages'].splitlines() if line.strip()} == {
+            f'{name} @ {version}' for name, version in target['platform_packages'].items()
+        }
 
 
 def test_dock_source_pins():
@@ -45,6 +73,57 @@ def test_dock_source_pins():
     assert set(ini['env']['lib_deps'].split()) == {
         f"{item['url']}#{item['commit']}" for item in direct.values()
     }
+
+
+@pytest.mark.parametrize('fault', ['none', 'revision', 'compiler', 'source', 'board'])
+def test_xiao_resolved_toolchain(tmp_path, fault):
+    target = copy.deepcopy(LOCK['xiao_nrf52840'])
+    xiao_core = tmp_path / 'packages/framework-arduinoadafruitnrf52@src-reviewed'
+    for storage, name, source in [
+        ('platforms', 'SeeedStudio', target['platform']),
+        ('packages', 'framework-arduinoadafruitnrf52', target['core']),
+    ]:
+        directory = xiao_core if storage == 'packages' else tmp_path / storage / name
+        directory.mkdir(parents=True)
+        metadata = {'name': name, 'version': f"{source['version']}+sha.{source['commit'][:8]}",
+                    'spec': {'uri': f"git+{source['url']}#{source['commit']}"}}
+        if fault == 'revision' and storage == 'packages':
+            metadata['spec']['uri'] = f"git+{source['url']}#main"
+        (directory / '.piopm').write_text(json.dumps(metadata))
+    for name, version in target['platform_packages'].items():
+        if version.startswith('https://'):
+            continue
+        directory = tmp_path / 'packages' / name.split('/', 1)[1]
+        directory.mkdir()
+        if fault == 'compiler' and 'toolchain-' in name:
+            version = '99.0.0'
+        (directory / '.piopm').write_text(json.dumps({
+            'name': directory.name, 'version': version, 'spec': {'owner': 'platformio'},
+        }))
+    legacy = tmp_path / 'packages/framework-arduinoadafruitnrf52'
+    legacy.mkdir()
+    (legacy / '.piopm').write_text(json.dumps({
+        'name': legacy.name, 'version': '1.10601.0', 'spec': {'owner': 'platformio'},
+    }))
+    paths = {xiao_core / path: path
+             for path in target['source_sha256']}
+    for path, relative in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('reviewed source')
+        target['source_sha256'][relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    board = tmp_path / 'platforms/SeeedStudio/boards' / f"{target['board']}.json"
+    board.parent.mkdir()
+    board.write_text('reviewed board')
+    target['platform']['board_manifest_sha256'] = hashlib.sha256(board.read_bytes()).hexdigest()
+    if fault == 'source':
+        next(iter(paths)).write_text('unexpected source')
+    elif fault == 'board':
+        board.write_text('unexpected board')
+    if fault == 'none':
+        assert verify_xiao_toolchain(tmp_path, target) == xiao_core
+    else:
+        with pytest.raises(ValueError):
+            verify_xiao_toolchain(tmp_path, target)
 
 
 @pytest.mark.parametrize('fault', ['none', 'missing', 'extra', 'duplicate', 'version', 'uri', 'sha'])

@@ -199,8 +199,13 @@ def test_imu_role_tracks_selected_mpu6050_without_physical_qualification():
     plan, owners = _sources()
     selected = next(part for part in plan["parts"] if part["id"] == "imu")
     assert selected["per_robot"] == 1
+    assert selected["reported_owned_total"] == 0
     assert "MPU6050" in selected["name"]
-    assert "BerryIMU preserved as spare" in selected["notes"]
+    inventory = json.loads((ROOT / "docs/hardware/fleet-inventory.json").read_text())
+    spare = next(part for part in inventory["components"]
+                 if part["component"].startswith("OzzMaker BerryIMU"))
+    assert spare["needed_per_robot"] == spare["needed_for_five"] == 0
+    assert spare["functionality_tested"] is False
     owner = owners["pet_roles"]["imu"]
     assert owner["source"] == "code/firmware/body/lib/BerryImu/BerryImu.cpp"
     assert owner["host_test"] == "code/firmware/body/tests/berry_imu_tests.cpp"

@@ -80,7 +80,9 @@ def steps(suite: str, build: Path) -> list[tuple[str, list[str], Path, int]]:
             for env in ("feather_nrf52840_room_bench",
                         "feather_nrf52840_room_full",
                         "feather_nrf52840_room_bench_thermal",
-                        "feather_nrf52840_room_full_thermal")
+                        "feather_nrf52840_room_full_thermal",
+                        "xiao_nrf52840_room_bench",
+                        "xiao_nrf52840_room_full")
         ]
     if suite in ("dock", "all"):
         jobs += [

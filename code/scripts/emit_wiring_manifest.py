@@ -623,7 +623,8 @@ def render(plan: dict, body: str, head: str) -> str:
     row("Protected PACK- and 10k NTC lead (Semitec 103AT-2, B25/85=3435 K)",
         "Charger VSS and TS pin 1 respectively",
         "NTC returns to PACK-; no 10k fixed TS bypass in active charge circuit",
-        "Semitec 103AT-2 (10k @ 25 C, B25/85=3435 K) specified; pack pin order and TS open/short abort fault TEST REQUIRED")
+        "Semitec 103AT-2 (10k @ 25 C, B25/85=3435 K) specified; "
+        "pack pin order and TS open/short abort fault TEST REQUIRED")
     row("INA226 0x40 on accessory TCA9548A 0x71 CH4",
         "Kelvin sense across protected pack current shunt",
         "Opt-in signed 5mOhm current, fresh I2C seq, 3.3V logic",

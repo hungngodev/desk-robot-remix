@@ -62,6 +62,16 @@ before compilation and rejects resolved library inventory drift. Registry
 archive bytes and the full binary redistribution bundle are not yet verified;
 retain the actual notices and satisfy the LGPL obligations before distribution.
 
+The selected XIAO station target additionally pins Seeed's
+[Apache-2.0 PlatformIO platform](https://github.com/Seeed-Studio/platform-seeedboards/blob/b791542c0c85ba67ba434df11d0612fe92fe0a2d/LICENSE)
+and [LGPL-2.1-or-later nRF52 Arduino core](https://github.com/Seeed-Studio/Adafruit_nRF52_Arduino/blob/667f05fdaafd01a05d8027d7dbbf1f4e0b137047/LICENSE).
+The core's USB CDC implementation comes from its pinned
+[Adafruit TinyUSB MIT submodule](https://github.com/adafruit/Adafruit_TinyUSB_Arduino/blob/e58ed11de15e2cfbd71f1a79cf84a2372ba27e08/LICENSE).
+These sources retain their upstream notices; the room-station source and
+relinking distribution hold above also applies to the linked core.
+The XIAO profiles use immutable core source instead of Seeed's mutable hosted
+archive; the four Feather profiles retain their separate existing platform and core pins.
+
 Keep dependency and model notices from the exact distributed revisions.
 Research references are not automatically incorporated dependencies.
 Generated concept layouts retain upstream mesh provenance and are not
