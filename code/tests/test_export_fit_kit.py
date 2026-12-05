@@ -21,6 +21,30 @@ def module():
     return source
 
 
+def test_exporter_help_works_without_installed_application(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", str(SCRIPT), "--help"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--verify" in result.stdout
+
+
+def test_fusion_topology_preflight_works_without_installed_application(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c",
+         "import pathlib, runpy, sys; "
+         "root = pathlib.Path(sys.argv[1]); "
+         "scaffold = runpy.run_path(str(root / "
+         "'docs/cad/remixes/fusion_one_robot_scaffold.py')); "
+         "print(scaffold['jaw_topology_warning'](root))", str(ROOT)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "JAW TOPOLOGY HOLD" in result.stdout
+    assert "unaligned references only" in result.stdout
+
+
 def tetra_stl(*, flip_one_face: bool = False) -> bytes:
     vertices = ((0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1))
     faces = [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)]
