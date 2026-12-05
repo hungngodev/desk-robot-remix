@@ -79,7 +79,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [dock_runtime.py](../code/laptop/src/desk_robot/dock_runtime.py) | Live docking camera observation runtime |
 | [dock_timing.py](../code/laptop/src/desk_robot/dock_timing.py) | Shared dock observation freshness policy |
 | [dock_vision.py](../code/laptop/src/desk_robot/dock_vision.py) | Calibrated AprilTag geometry and observation |
-| [duplex_turn_arbiter.py](../code/laptop/src/desk_robot/duplex_turn_arbiter.py) | Full-duplex overlap arbitration, bounded mic pre-roll and STOP latency trace |
+| [duplex_turn_arbiter.py](../code/laptop/src/desk_robot/duplex_turn_arbiter.py) | Full-duplex overlap arbitration, bounded mic pre-roll and STOP evidence; unknown milestones remain unset and socket send does not establish head receipt or cutoff |
 | [expression_policy.py](../code/laptop/src/desk_robot/expression_policy.py) | Optional OLED cue admission and settlement |
 | [fleet_dialogue_budget.py](../code/laptop/src/desk_robot/fleet_dialogue_budget.py) | Rolling group dialogue allowance |
 | [fleet_identity.py](../code/laptop/src/desk_robot/fleet_identity.py) | Portable identity validation and comparison keys |

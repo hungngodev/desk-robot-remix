@@ -850,20 +850,18 @@ def _fallback_device_send_lock(device_id: str) -> asyncio.Lock:
 
 async def _send_urgent_flush_stop(conn, native) -> None:
     """Serialize urgent STOP flush with either the native or fallback send lock."""
-    onset_at = time.monotonic()
+    enqueued_at = time.monotonic()
     device = getattr(conn, "device_id", None)
-    turn_gen = voice_turn_generation.get(device, 0) if device is not None else 0
-    stop_gen = interrupt_generation.get(device, 0) if device is not None else 0
-    conn_id = str(getattr(conn, "session_id", None) or id(conn))
+    turn_gen = voice_turn_generation.get(device)
+    stop_gen = interrupt_generation.get(device)
+    conn_id = getattr(conn, "session_id", None)
     robot_id = robot_for_device(device) if device is not None else None
-    confirmed = False
     sent_at: float | None = None
     try:
         urgent = getattr(native, "send_external_urgent_stop", None)
         if callable(urgent):
             await urgent(conn)
             sent_at = time.monotonic()
-            confirmed = True
             return
 
         async def _locked_stop():
@@ -875,26 +873,23 @@ async def _send_urgent_flush_stop(conn, native) -> None:
 
         await asyncio.wait_for(_locked_stop(), timeout=0.4)
         sent_at = time.monotonic()
-        confirmed = True
     finally:
         if _bridge_stop_latency_recorder is not None and StopLatencyTrace is not None:
             try:
-                done_at = sent_at if sent_at is not None else time.monotonic()
                 _bridge_stop_latency_recorder.record(
                     StopLatencyTrace(
-                        robot_id=robot_id or str(device or "unknown")[:40],
+                        robot_id=robot_id,
                         connection_id=conn_id,
                         turn_gen=turn_gen,
-                        playback_gen=0,
+                        playback_gen=None,
                         stop_gen=stop_gen,
-                        onset_at=onset_at,
-                        vad_commit_at=onset_at,
-                        fence_at=onset_at,
-                        stop_enqueued_at=onset_at,
-                        stop_sent_at=sent_at if confirmed else None,
-                        head_received_at=done_at if confirmed else None,
-                        digital_cutoff_at=done_at if confirmed else None,
-                        confirmed_delivery=confirmed,
+                        onset_at=None,
+                        vad_commit_at=None,
+                        fence_at=None,
+                        stop_enqueued_at=enqueued_at,
+                        stop_sent_at=sent_at,
+                        # Socket completion proves neither a head receipt nor
+                        # a decoder cutoff. No STOP ACK exists on this path.
                     )
                 )
             except Exception:

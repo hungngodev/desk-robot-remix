@@ -283,18 +283,85 @@ async def test_duplex_arbiter_and_stop_latency_wired_in_overlay_and_bridge(monke
     assert native.passive_speech_allowed("robot-01") is True
     st = native.status("mac-01")
     assert st["stop_traces_recorded"] >= 1
-    assert st["stop_unconfirmed_deliveries"] == 0
+    assert st["stop_unconfirmed_deliveries"] == 1
+    trace = native._stop_latency_recorder.recent()[-1]
+    assert trace.robot_id == "robot-01"
+    assert trace.connection_id == session._head_session_id
+    assert trace.stop_sent_at is not None
+    assert trace.onset_at is trace.vad_commit_at is trace.fence_at is None
+    assert trace.head_received_at is trace.digital_cutoff_at is None
+    assert trace.confirmed_delivery is trace.confirmed_drain is False
+    assert all(value is None for value in trace.hop_durations_ms().values())
 
     fail_send[0] = True
     with pytest.raises(OSError):
         await native.flush_head(session, force=True)
     st_fail = native.status("mac-01")
-    assert st_fail["stop_unconfirmed_deliveries"] == 1
+    assert st_fail["stop_unconfirmed_deliveries"] == 2
+    assert native._stop_latency_recorder.recent()[-1].stop_sent_at is None
 
     fail_send[0] = False
-    await bridge._send_urgent_flush_stop(conn, None)
-    assert bridge._bridge_stop_latency_recorder.total_recorded >= 1
-    assert bridge._bridge_stop_latency_recorder.recent()[-1].confirmed_delivery is True
+    for adapter in (None, native):
+        await bridge._send_urgent_flush_stop(conn, adapter)
+        bridge_trace = bridge._bridge_stop_latency_recorder.recent()[-1]
+        assert bridge_trace.robot_id == "robot-01"
+        assert bridge_trace.connection_id == conn.session_id
+        assert bridge_trace.stop_sent_at is not None
+        assert bridge_trace.playback_gen is None
+        assert bridge_trace.onset_at is bridge_trace.vad_commit_at is bridge_trace.fence_at is None
+        assert bridge_trace.head_received_at is bridge_trace.digital_cutoff_at is None
+        assert bridge_trace.confirmed_delivery is bridge_trace.confirmed_drain is False
+        assert all(value is None for value in bridge_trace.hop_durations_ms().values())
+        fail_send[0] = True
+        with pytest.raises(OSError):
+            await bridge._send_urgent_flush_stop(conn, adapter)
+        assert bridge._bridge_stop_latency_recorder.recent()[-1].stop_sent_at is None
+        fail_send[0] = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_send", [False, True])
+@pytest.mark.parametrize("entrypoint", ["barge", "_reserve_tool_speech"])
+async def test_native_stop_attempts_head_flush_when_wire_bookkeeping_fails(
+    monkeypatch, tokens, fail_send, entrypoint,
+):
+    bridge = _load_bridge(monkeypatch)
+    native, _ = _load_native(monkeypatch, bridge=bridge)
+    sent = []
+
+    class FakeWs:
+        async def send(self, message):
+            sent.append(message)
+            if fail_send:
+                raise OSError("head disconnected")
+
+    conn = SimpleNamespace(
+        device_id="mac-01", session_id="wire-failure", client_is_speaking=True,
+        client_listen_mode="realtime", conn_from_mqtt_gateway=False, websocket=FakeWs(),
+    )
+    bridge.connections["mac-01"] = conn
+    session = native.NativeOmniSession(
+        conn, url="ws://127.0.0.1:9001/v1/realtime?duplex=1", model="openbmb/MiniCPM-o-4_5",
+        token=tokens["DESK_ROBOT_TOOL_TOKEN"],
+    )
+    native._sessions["mac-01"] = session
+    native._output_owner = "mac-01"
+    before_generation = session._generation
+
+    def failed_interrupt():
+        raise RuntimeError("Retiring response ledger exhausted")
+
+    monkeypatch.setattr(session.wire, "interrupt", failed_interrupt)
+    with pytest.raises((RuntimeError, OSError)):
+        await getattr(session, entrypoint)()
+    assert session._generation > before_generation
+    assert len(sent) == 1
+    assert '"state": "stop"' in sent[0]
+    assert native._output_owner == native._output_owner_unverified == "mac-01"
+    trace = native._stop_latency_recorder.recent()[-1]
+    assert (trace.stop_sent_at is None) is fail_send
+    assert trace.head_received_at is trace.digital_cutoff_at is None
+    assert trace.confirmed_delivery is False
 
 
 @pytest.mark.asyncio
