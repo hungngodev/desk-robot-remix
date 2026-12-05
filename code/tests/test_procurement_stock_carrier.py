@@ -15,6 +15,26 @@ spec.loader.exec_module(release)
 IMU = {"vendor": "Generic", "sku": "GY-521", "pcb_revision": "rev-a"}
 
 
+@pytest.mark.parametrize("disposition", [
+    "accepted_for_installation", "reserved_test_only", "rejected", "uninspected",
+])
+def test_tof_only_installation_credit_requires_the_signed_carrier(disposition):
+    signed = {"vendor": "TENSTAR ROBOT", "sku": "CJVL53L0XV2", "pcb_revision": "rev-a"}
+    record = {"parts": {"cliff_obstacle": signed}, "costs": {"inventory": [{
+        "role_key": "robot:cliff_obstacle", **signed,
+        "quantity": 1,
+        "usable_allocated": int(disposition == "accepted_for_installation"),
+        "installation_disposition": disposition,
+    }]}}
+    assert release.stock_carrier_failures(record) == []
+    record["costs"]["inventory"][0]["sku"] = "UNQUALIFIED-OTHER-VARIANT"
+    failures = release.stock_carrier_failures(record)
+    if disposition == "accepted_for_installation":
+        assert failures and "differs from signed carrier" in failures[0]
+    else:
+        assert failures == []
+
+
 def evidence():
     return {
         "parts": {"imu": dict(IMU), "cap_power": {

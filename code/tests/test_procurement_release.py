@@ -2564,6 +2564,7 @@ def _synthetic_first_unit_net_order(report, *, inspected_role, inspected,
     synthetic_evidence = {
         "power_package_mode": power_mode,
         "inventory": [{"role_key": inspected_role,
+                       "installation_disposition": "accepted_for_installation",
                        "usable_allocated": inspected}],
         "lines": [], "seller_charges": [],
     }
@@ -3094,6 +3095,7 @@ def test_full_checkout_cannot_price_away_required_scope(scope, mutation):
     inventory = [
         {
             "role_key": role, "usable_allocated": qty,
+            "installation_disposition": "accepted_for_installation",
             "acquisition_kind": "already_owned",
             "inspection_receipt_url": "https://example.org/fixture/" + role,
         }
@@ -3255,6 +3257,7 @@ def test_paid_in_flight_power_kit_requires_all_component_identities(scope, valid
         if remaining > 0:
             row = {
                 "role_key": role, "usable_allocated": remaining,
+                "installation_disposition": "accepted_for_installation",
                 "acquisition_kind": "already_owned",
                 "inspection_receipt_url": "https://example.org/fixture/" + role,
             }

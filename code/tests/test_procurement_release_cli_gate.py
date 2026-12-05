@@ -7,6 +7,60 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "code/scripts/procurement_release.py"
 
 
+def test_tof_installation_cli_credits_only_accepted_samples(tmp_path):
+    import json
+
+    for accepted, expected in ((0, 8), (1, 7), (2, 6)):
+        inventory = []
+        for disposition, quantity in (("accepted_for_installation", accepted),
+                                      ("reserved_test_only", 2 - accepted)):
+            if quantity:
+                inventory.append({
+                    "role_key": "robot:cliff_obstacle", "quantity": quantity,
+                    "usable_allocated": (
+                        quantity if disposition == "accepted_for_installation" else 0
+                    ),
+                    "installation_disposition": disposition, "acquisition_kind": "already_owned",
+                    "inspection_receipt_url": "https://operator.example/pilot-inspection",
+                })
+        path = tmp_path / "inspection.json"
+        path.write_text(json.dumps({"costs": {
+            "scope": "first_robot", "currency": "USD", "inventory": inventory,
+        }}))
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--evidence", str(path),
+             "--format", "landed-cost-json"],
+            cwd=ROOT / "code", text=True, capture_output=True, check=False, timeout=20,
+        )
+        assert result.returncode == 0, result.stderr
+        output = json.loads(result.stdout)
+        assert output["remaining_installation_demand_by_role"]["robot:cliff_obstacle"] == expected
+        counts = output["installation_stock_by_role"]["robot:cliff_obstacle"]
+        assert counts["accepted_for_installation"] == accepted
+        assert counts["reserved_test_only"] == 2 - accepted
+        assert output["payable_now_cents"] is None
+        assert output["calculation_complete_not_physical_approval"] is False
+        rendered = subprocess.run(
+            [sys.executable, str(SCRIPT), "--evidence", str(path),
+             "--format", "landed-cost-markdown"],
+            cwd=ROOT / "code", text=True, capture_output=True, check=False, timeout=20,
+        )
+        assert rendered.returncode == 0, rendered.stderr
+        assert f"demand remaining after accepted stock: {expected}." in rendered.stdout
+        assert f"accepted_for_installation={accepted}" in rendered.stdout
+        assert f"reserved_test_only={2 - accepted}" in rendered.stdout
+        assert "Payable now: unknown" in rendered.stdout
+
+    strict = subprocess.run(
+        [sys.executable, str(SCRIPT), "--evidence", str(path),
+         "--require-first-robot", "--format", "first-robot-json"],
+        cwd=ROOT / "code", text=True, capture_output=True, check=False, timeout=20,
+    )
+    assert strict.returncode == 2
+    assert strict.stdout == ""
+    assert "HOLD" in strict.stderr
+
+
 def test_pilot_cart_cli_prices_whole_two_and_three_piece_packs():
     import json
 

@@ -30,6 +30,7 @@ from landed_cost import (
     account_landed_cost,
     cents,
     evidence_https_url,
+    inventory_installation_allocation,
     sum_line_cost_cents,
 )
 from procurement_policy import adafruit_new_hardware as _ad_fruit_new_hardware
@@ -2771,6 +2772,16 @@ def stock_carrier_failures(evidence: dict) -> list[str]:
             if prefix not in ("robot", "dock", "station") or not ident:
                 errors.append(f"{label}: invalid role identity")
                 continue
+            if group_name == "inventory" and (
+                role == "robot:cliff_obstacle" or "installation_disposition" in row
+            ):
+                try:
+                    _, usable, _ = inventory_installation_allocation(row)
+                except ValueError as exc:
+                    errors.append(f"{label}: {exc}")
+                    continue
+                if not usable:
+                    continue
             if role.startswith("robot:cap_power:"):
                 component = ident.split(":", 1)[1]
                 if (costs.get("power_package_mode") != "separate_components"
@@ -3066,9 +3077,12 @@ def attach_verified_checkout_evidence(
         if not isinstance(stock, dict):
             raise ValueError("Inspected first-unit stock must be an object")
         role = stock.get("role_key")
-        quantity = stock.get("usable_allocated")
-        if type(quantity) is not int or quantity < 1:
-            raise ValueError("Inspected first-unit quantity must be positive")
+        try:
+            _, quantity, _ = inventory_installation_allocation(stock)
+        except ValueError as exc:
+            raise ValueError("Inspected first-unit quantity must be positive and accepted") from exc
+        if not quantity:
+            continue
         if role in rows:
             rows[role]["verified_inspected_first_unit"] = (
                 rows[role].get("verified_inspected_first_unit", 0) + quantity
@@ -3162,6 +3176,23 @@ def cost_quote_markdown(cost: dict) -> str:
         "These amounts are input calculations, not independently checked "
         "supplier stock, receipt, device fit or permission to buy.",
     ]
+    tof_role = "robot:cliff_obstacle"
+    demands = cost.get("remaining_installation_demand_by_role", {})
+    if cost["scope"] in ("first_robot", "fleet") and tof_role in demands:
+        counts = cost.get("installation_stock_by_role", {}).get(tof_role, {})
+        lines.append(
+            "ToF installed-lane demand remaining after accepted stock: "
+            + str(demands[tof_role]) + ". Retail pack quantities and surplus are separate."
+        )
+        lines.append(
+            "Recorded ToF stock: "
+            + ", ".join(
+                f"{key}={counts.get(key, 0)}" for key in (
+                    "accepted_for_installation", "reserved_test_only", "rejected", "uninspected",
+                )
+            )
+            + "."
+        )
     for category, subtotal in cost["material_subtotals_cents"].items():
         # A missing quote can yield a numeric zero from an empty line list.
         # Never present that partial accounting as a fully priced category.
