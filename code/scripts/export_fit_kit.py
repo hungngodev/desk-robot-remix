@@ -12,6 +12,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections import Counter
 from hashlib import sha256
@@ -20,9 +21,14 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from struct import unpack_from
 
-from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
-
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "code/laptop/src"))
+
+from desk_robot.json_strict import (  # noqa: E402
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
+
 ADAPTERS = (
     "head_bridge", "tof_adjustable", "oled_bezel", "speaker_grille",
     "fsr_jaw_pocket", "dock_tag_backplate", "wire_clip",
