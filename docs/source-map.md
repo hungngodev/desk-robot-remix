@@ -128,6 +128,10 @@ API and policy helpers are part of the same runtime, not additional services.
 | [vision.py](../code/laptop/src/desk_robot/vision.py) | Local visual inference and observation interfaces |
 | [vision_admission.py](../code/laptop/src/desk_robot/vision_admission.py) | Fair latest-only optional JPEG preprocessing admission |
 
+`OverlapDecisionArbiter` checks ambiguous-input deadlines during admission and
+resolution. Expired ambiguity keeps optional speech vetoed until its owner
+receives the one terminal interrupt decision; late text cannot downgrade it.
+
 ### Firmware
 
 Production sources and build/configuration inputs, excluding test fixtures and

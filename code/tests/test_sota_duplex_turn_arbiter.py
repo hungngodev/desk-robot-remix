@@ -863,9 +863,85 @@ def test_late_final_acknowledgment_and_retired_connection():
     arbiter = OverlapDecisionArbiter()
     key = OverlapKey("old-connection", "robot-01", 1, 1)
     arbiter.begin_overlap(key, now=10.0)
-    assert arbiter.resolve(key, now=10.6, transcript="yeah") == ("backchannel", False)
+    assert arbiter.resolve(key, now=10.6, transcript="yeah") == ("interrupt", True)
     assert not arbiter.suppress_unsolicited_p3("robot-01", now=10.6)
     assert arbiter.resolve(
         key, now=10.7, transcript="actually stop", connection_current=False,
     ) == ("unknown", False)
     assert arbiter.resolve(key, now=10.8, transcript="actually stop") == ("unknown", False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("admission", ["predicate", "native", "external"])
+async def test_expired_overlap_veto_survives_until_owner_resolves(monkeypatch, admission):
+    native, bridge = _load_native(monkeypatch)
+    conn = SimpleNamespace(
+        device_id="mac-01", session_id="deadline", client_listen_mode="realtime",
+        client_is_speaking=False,
+    )
+    bridge.connections["mac-01"] = conn
+    session = native.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    native._sessions["mac-01"] = session
+    clock = [10.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+    ))
+    assert session.note_voice_overlap() == "pending_overlap"
+    key = session._active_overlap_key
+
+    async def allowed():
+        if admission == "native":
+            return await native.claim_speaker(session, passive=True)
+        if admission == "external":
+            return await native.begin_external_speech(conn, passive=True)
+        return native.passive_speech_allowed("robot-01")
+
+    assert await allowed() is False
+    for clock[0] in (10.45, 10.46, 20.0):
+        assert await allowed() is False
+    assert native._overlap_arbiter.begin_overlap(key, now=clock[0]) == "interrupt"
+    assert native.passive_speech_allowed("robot-02") is True
+    assert native._overlap_arbiter.resolve(key, now=clock[0], transcript="yeah") == (
+        "interrupt", True,
+    )
+    assert native._overlap_arbiter.resolve(key, now=clock[0], transcript="actually stop") == (
+        "interrupt", False,
+    )
+    assert native.passive_speech_allowed("robot-01") is True
+    # The optional veto never delays the existing higher-priority speech path.
+    assert await native.claim_speaker(session, passive=False) is True
+
+
+@pytest.mark.parametrize("read_first", [False, True])
+def test_overlap_deadline_resolution_is_order_independent_and_commits_once(read_first):
+    arbiter = OverlapDecisionArbiter(max_pending_s=0.5)
+    key = OverlapKey("connection", "robot-01", 1, 1)
+    arbiter.begin_overlap(key, now=10.0)
+    if read_first:
+        assert arbiter.suppress_unsolicited_p3("robot-01", now=10.5) is True
+    assert arbiter.resolve(key, now=10.5, transcript="yeah") == ("interrupt", True)
+    assert arbiter.resolve(key, now=10.5, timed_out=True) == ("interrupt", False)
+    assert arbiter.resolve(key, now=11.0, transcript="yeah") == ("interrupt", False)
+    assert not arbiter.suppress_unsolicited_p3("robot-01", now=11.0)
+
+
+def test_overlap_revocation_is_a_scope_fence_without_a_new_human_turn():
+    arbiter = OverlapDecisionArbiter()
+    key = OverlapKey("connection", "robot-01", 1, 1)
+    arbiter.begin_overlap(key, now=10.0)
+    for at in (10.1, 10.2):
+        assert arbiter.resolve(key, now=at, consent_revoked=True) == ("interrupt", False)
+    assert arbiter.resolve(key, now=10.3, transcript="stop") == ("unknown", False)
+
+
+def test_settled_backchannel_still_yields_to_current_safety_once():
+    arbiter = OverlapDecisionArbiter()
+    key = OverlapKey("connection", "robot-01", 1, 1)
+    arbiter.begin_overlap(key, now=10.0)
+    assert arbiter.resolve(key, now=10.1, transcript="yeah") == ("backchannel", False)
+    assert not arbiter.suppress_unsolicited_p3("robot-01", now=10.6)
+    assert arbiter.resolve(key, now=10.6, safety_active=True) == ("interrupt", True)
+    assert arbiter.resolve(key, now=10.6, safety_active=True) == ("interrupt", False)
