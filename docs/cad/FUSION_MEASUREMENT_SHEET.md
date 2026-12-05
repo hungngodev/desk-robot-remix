@@ -86,6 +86,27 @@ gap and its pose; do not substitute an arbitrary generic tolerance for a
 supplier constraint or measured manufacturing stack-up. Start these trials
 unpowered and retain all existing physical safety and release gates.
 
+## CJVL53L0XV2 mount datum record
+
+Record the received board's seller SKU, PCB revision, photo reference and sample
+ID with these measurements. Use the component-side view, with the PCB's lower
+left corner as `(0, 0, 0)`, X along its length and Z above the PCB. Record the
+chosen connector edge and board orientation so the Fusion mount uses the same
+frame. All fields below are **unmeasured** and the current mount is provisional.
+
+| Measurement | Measured mm | Fusion parameter |
+| --- | --- | --- |
+| PCB length, width and thickness | | tof_l / tof_w / tof_pcb_h |
+| First mounting-hole center X/Y and bore diameter | | tof_hole_0_x / tof_hole_0_y / tof_hole_0_d |
+| Second mounting-hole center X/Y and bore diameter | | tof_hole_1_x / tof_hole_1_y / tof_hole_1_d |
+| Hole center-to-center pitch | | tof_hole_pitch |
+| Optical aperture center X/Y/Z, including the fitted sensor package | | tof_lens_x / tof_lens_y / tof_lens_z |
+| Installed header/connector X/Y/Z bounds, mating plug and cable bend clearance | | tof_connector_bounds / tof_cable_clearance |
+
+Transfer these datums to the carrier mount and optical keepout in the
+[Fusion assembly](FUSION_ONE_ROBOT_ASSEMBLY.md). Check the exported hole centers,
+aperture and connector opening against this record before marking fit accepted.
+
 ## Supplier reference envelopes, not measured fit (November 21)
 
 These are verified seller or manufacturer **nominal board dimensions**, not
