@@ -115,8 +115,8 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     result = review()
     lines = result["priced_purchase_lines"]
     assert len({line["cost_role_key"] for line in lines}) == len(lines)
-    assert sum(line["line_price_cents"] for line in lines) == 23218
-    assert result["listed_priced_partial_subtotal_usd"] == "232.18"
+    assert sum(line["line_price_cents"] for line in lines) == 23387
+    assert result["listed_priced_partial_subtotal_usd"] == "233.87"
     assert result["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert result["exact_overage_for_user_approval_usd"] is None
     assert result["prototype_cap_usd"] == "300.00"
@@ -232,7 +232,7 @@ def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
 
     parsed = json.loads(json_runs[0].stdout)
     assert parsed["prototype_cap_usd"] == "300.00"
-    assert parsed["listed_priced_partial_subtotal_usd"] == "232.18"
+    assert parsed["listed_priced_partial_subtotal_usd"] == "233.87"
     assert parsed["known_prior_paid_usd"] == "13.67"
     assert parsed["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert parsed["exact_overage_for_user_approval_usd"] is None
@@ -267,5 +267,92 @@ def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
     assert md_runs[0].stdout == md_runs[1].stdout
     assert md_runs[0].stdout.startswith("# First robot, dock and shared station: ordering review")
     assert "$300.00" in md_runs[0].stdout
-    assert "$232.18" in md_runs[0].stdout
+    assert "$233.87" in md_runs[0].stdout
     assert md_runs[0].stdout == release.render_first_robot_order_review(parsed)
+
+
+@pytest.mark.parametrize(
+    ("amp_demand", "packs", "delivered", "surplus", "line_cents"),
+    [(1, 1, 3, 2, 259), (5, 2, 6, 1, 518)],
+)
+def test_order_review_cli_prices_whole_packs_without_inventory_credit(
+    tmp_path, amp_demand, packs, delivered, surplus, line_cents,
+):
+    source = plan()
+    # The five-part fixture exercises the listing arithmetic, not a different
+    # accepted robot installation or physical release.
+    next(part for part in source["parts"] if part["id"] == "amp")["per_robot"] = amp_demand
+    fixture = tmp_path / "full-feature-plan.json"
+    fixture.write_text(json.dumps(source), encoding="utf-8")
+    outputs = {}
+    for output in ("json", "markdown"):
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--plan", str(fixture),
+             "--format", "order-review-" + output],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stderr == ""
+        outputs[output] = run.stdout
+    parsed = json.loads(outputs["json"])
+    lines = {row["id"]: row for row in parsed["priced_purchase_lines"]}
+    amp = lines["amp"]
+    assert amp["quantity"] == amp["requested_quantity"] == amp_demand
+    assert amp["units_per_package"] == 3
+    assert amp["quantity_packages"] == packs
+    assert amp["delivered_quantity"] == delivered
+    assert amp["surplus_quantity"] == surplus
+    assert amp["package_price_usd"] == "2.59"
+    assert amp["line_price_cents"] == line_cents
+    tof = lines["cliff_obstacle"]
+    assert tof["quantity"] == 8
+    assert tof["units_per_package"] == 2
+    assert tof["quantity_packages"] == 4
+    assert tof["delivered_quantity"] == 8
+    assert tof["surplus_quantity"] == 0
+    assert tof["line_price_cents"] == 1196
+    assert lines["i2c_mux"]["quantity"] == 2
+    assert lines["i2c_mux"]["line_price_cents"] == 1390
+    roles = {row["id"]: row for row in parsed["roles"]}
+    assert roles["amp"]["reported_owned_total"] == 0
+    assert roles["amp"]["new_purchase_quantity_if_reported_stock_works"] == amp_demand
+    assert parsed["complete_robot_purchase_approved"] is False
+    assert parsed["strict_physical_release_approved"] is False
+    assert parsed["landed_total_verified"] is False
+    markdown = outputs["markdown"]
+    assert (f"| robot:amp | {amp_demand} | 3 | {packs} | {delivered} | {surplus} | $2.59 |"
+            in markdown)
+    assert "| robot:cliff_obstacle | 8 | 2 | 4 | 8 | 0 | $2.99 | $11.96 |" in markdown
+    assert "Projected surplus is not received or inspected stock" in markdown
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["sku", "product_url", "listing_identity", "units_per_package",
+     "package_price_usd", "price_basis"],
+)
+def test_order_review_cli_keeps_unknown_pack_variant_unpriced(tmp_path, mutation):
+    source = plan()
+    selection = next(part for part in source["parts"] if part["id"] == "amp")["order_review"]
+    if mutation in ("sku", "product_url"):
+        selection[mutation] += "-unverified-variant"
+    else:
+        del selection["quote"][mutation]
+    fixture = tmp_path / "full-feature-plan.json"
+    fixture.write_text(json.dumps(source), encoding="utf-8")
+    run = subprocess.run(
+        [sys.executable, str(SCRIPT), "--plan", str(fixture), "--format", "order-review-json"],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert run.returncode == 0, run.stderr
+    parsed = json.loads(run.stdout)
+    assert not any(row["id"] == "amp" for row in parsed["priced_purchase_lines"])
+    amp = next(row for row in parsed["roles"] if row["id"] == "amp")
+    assert amp["order_review_status"] == "PACKAGE_QUOTE_REQUIRED"
+    assert amp["listed_purchase_projection"]["line_price_cents"] is None
+    assert amp["new_purchase_quantity_if_reported_stock_works"] == 1
+    assert amp["sourcing_blockers"]
+    assert parsed["listed_priced_partial_subtotal_usd"] == "231.28"
+    assert parsed["complete_robot_purchase_approved"] is False
+    assert parsed["strict_physical_release_approved"] is False
+    assert parsed["landed_total_verified"] is False

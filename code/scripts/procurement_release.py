@@ -947,6 +947,51 @@ def _order_review_source(selection: dict) -> dict:
     return source
 
 
+def _package_quantities(requested: int, units: int | None) -> dict:
+    """Project orderable pack contents, never received installation stock."""
+    packages = delivered = surplus = None
+    if units is not None:
+        units = _count(units, "units per package")
+        if not units:
+            raise ValueError("Units per package must be positive")
+        packages = (requested + units - 1) // units
+        delivered = packages * units
+        surplus = delivered - requested
+    return {
+        "requested_quantity": requested,
+        "units_per_package": units,
+        "quantity_packages": packages,
+        "delivered_quantity": delivered,
+        "surplus_quantity": surplus,
+    }
+
+
+def _order_listing_package_projection(source: dict, requested: int) -> dict:
+    """Use exact selected listing packs; retain unit quotes for comparison."""
+    quote = source["quote"]
+    units, price_cents = 1, cents(quote["unit_price_usd"], "order listing")
+    if (quote.get("price_basis", "unit") != "unit"
+            or any(key in quote for key in (
+                "units_per_package", "package_price_usd", "listing_identity"))):
+        identity = quote.get("listing_identity")
+        matched = (quote.get("price_basis") == "package"
+                   and isinstance(identity, dict)
+                   and all(identity.get(key) == source.get(key)
+                           for key in ("vendor", "sku", "product_url")))
+        units = quote.get("units_per_package") if matched else None
+        price = quote.get("package_price_usd") if matched else None
+        price_cents = cents(price, "order package listing") if price is not None else None
+    quantities = _package_quantities(requested, units)
+    packages = quantities["quantity_packages"]
+    return {
+        **quantities,
+        "package_price_usd": f"{price_cents / 100:.2f}" if price_cents is not None else None,
+        "package_price_cents": price_cents,
+        "line_price_cents": (packages * price_cents
+                             if packages is not None and price_cents is not None else None),
+    }
+
+
 def first_robot_order_review(plan: dict, report: dict) -> dict:
     """Review orders before delivery, independently of strict physical release.
 
@@ -1061,12 +1106,18 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
         quantity = row.get("additional_purchase_quantity", row.get(
             "new_purchase_quantity_if_reported_stock_works", 0))
         if quantity and row.get("listed_unit_price_usd") is not None:
-            unit_cents = cents(row["listed_unit_price_usd"], "order listing")
+            package = _order_listing_package_projection(row, quantity)
+            row["listed_purchase_projection"] = package
+            if package["line_price_cents"] is None:
+                row["order_review_status"] = "PACKAGE_QUOTE_REQUIRED"
+                row["sourcing_blockers"].append(
+                    "Exact listing identity, units per package and package price required.")
+                continue
             lines.append({
                 "id": row["id"], "cost_role_key": row["cost_role_key"],
                 "vendor": row.get("vendor"), "sku": row.get("sku"),
                 "quantity": quantity, "unit_price_usd": row["listed_unit_price_usd"],
-                "line_price_cents": quantity * unit_cents,
+                **package,
                 "product_url": row.get("product_url"),
                 "evidence_kind": row["quote"]["evidence_kind"],
                 "observed_on": row["quote"]["observed_on"]})
@@ -1121,6 +1172,19 @@ def render_first_robot_order_review(review: dict) -> str:
            if review["budget_change_approved"]
            else f"The unchanged cap is ${review['prototype_cap_usd']}. ")
         + "The exact full-cart total and overage are still unknown.", "",
+        "## Listed order quantities", "",
+        "Demand is separate from whole packages and their projected contents. "
+        "Projected surplus is not received or inspected stock. "
+        "Listed subtotals exclude shipping and tax.", "",
+        "| Role | New demand | Units per pack | Packs | Transacted units | Surplus "
+        "| Listed pack USD | Listed line USD |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        *["| " + " | ".join(str(value) for value in (
+            line["cost_role_key"], line["requested_quantity"],
+            line["units_per_package"], line["quantity_packages"],
+            line["delivered_quantity"], line["surplus_quantity"],
+            "$" + line["package_price_usd"], f"${line['line_price_cents'] / 100:.2f}",
+        )) + " |" for line in review["priced_purchase_lines"]], "",
         "## Required checkout work", "",
         *["- " + text for text in review["checkout_blockers"]], "",
         "## All 49 parent roles", "",
@@ -1554,24 +1618,14 @@ def _pilot_package_projection(ident: str, source: tuple | None, requested: int) 
     ) else {}
     units = package.get("units_per_package")
     price = package.get("package_price_usd")
-    packages = delivered = surplus = subtotal = None
+    subtotal = None
     if price is not None:
         price_cents = _historical_usd_cents(price, "sample package quote")
-    if units is not None:
-        units = _count(units, "sample units per package")
-        if not units:
-            raise ValueError("Sample units per package must be positive")
-        packages = (requested + units - 1) // units
-        delivered = packages * units
-        surplus = delivered - requested
-        if price is not None:
-            subtotal = packages * price_cents / 100
+    quantities = _package_quantities(requested, units)
+    if quantities["quantity_packages"] is not None and price is not None:
+        subtotal = quantities["quantity_packages"] * price_cents / 100
     return {
-        "requested_quantity": requested,
-        "units_per_package": units,
-        "quantity_packages": packages,
-        "delivered_quantity": delivered,
-        "surplus_quantity": surplus,
+        **quantities,
         "package_price_usd": price,
         "historical_line_quote_usd": subtotal,
     }
