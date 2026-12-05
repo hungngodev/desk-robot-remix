@@ -234,6 +234,7 @@ entry points; executing a script alone does not release any physical gate.
 * [verify_room_station_dependencies.py](../code/scripts/verify_room_station_dependencies.py)
   checks the complete room library inventory and, for XIAO profiles, the pinned
   Seeed platform/core, compiler/CMSIS versions and reviewed peripheral source hashes.
+  Its adapted-driver option uses the verified selected core path for each profile.
   [Toolchain and source notices](../code/toolchain-lock.json) keep XIAO separate
   from the retained Feather profiles; see [third-party notices](../THIRD_PARTY_NOTICES.md).
 * [verify_room_station_host.py](../code/scripts/verify_room_station_host.py)

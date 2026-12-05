@@ -78,11 +78,12 @@ def test_dock_source_pins():
 @pytest.mark.parametrize('fault', ['none', 'revision', 'compiler', 'source', 'board'])
 def test_xiao_resolved_toolchain(tmp_path, fault):
     target = copy.deepcopy(LOCK['xiao_nrf52840'])
+    xiao_core = tmp_path / 'packages/framework-arduinoadafruitnrf52@src-reviewed'
     for storage, name, source in [
         ('platforms', 'SeeedStudio', target['platform']),
         ('packages', 'framework-arduinoadafruitnrf52', target['core']),
     ]:
-        directory = tmp_path / storage / name
+        directory = xiao_core if storage == 'packages' else tmp_path / storage / name
         directory.mkdir(parents=True)
         metadata = {'name': name, 'version': f"{source['version']}+sha.{source['commit'][:8]}",
                     'spec': {'uri': f"git+{source['url']}#{source['commit']}"}}
@@ -99,7 +100,12 @@ def test_xiao_resolved_toolchain(tmp_path, fault):
         (directory / '.piopm').write_text(json.dumps({
             'name': directory.name, 'version': version, 'spec': {'owner': 'platformio'},
         }))
-    paths = {tmp_path / 'packages/framework-arduinoadafruitnrf52' / path: path
+    legacy = tmp_path / 'packages/framework-arduinoadafruitnrf52'
+    legacy.mkdir()
+    (legacy / '.piopm').write_text(json.dumps({
+        'name': legacy.name, 'version': '1.10601.0', 'spec': {'owner': 'platformio'},
+    }))
+    paths = {xiao_core / path: path
              for path in target['source_sha256']}
     for path, relative in paths.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -114,7 +120,7 @@ def test_xiao_resolved_toolchain(tmp_path, fault):
     elif fault == 'board':
         board.write_text('unexpected board')
     if fault == 'none':
-        verify_xiao_toolchain(tmp_path, target)
+        assert verify_xiao_toolchain(tmp_path, target) == xiao_core
     else:
         with pytest.raises(ValueError):
             verify_xiao_toolchain(tmp_path, target)

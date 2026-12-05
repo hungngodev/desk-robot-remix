@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 CODE = Path(__file__).resolve().parents[1]
@@ -61,6 +62,7 @@ def verify_xiao_toolchain(core_directory, target):
     for path, expected in sources.items():
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise ValueError(f'Changed XIAO board/peripheral source: {path}')
+    return core
 
 
 def install_transitives(environments, lock):
@@ -113,6 +115,8 @@ def verify_inventory(directory, lock):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--install-transitives', action='store_true')
+    parser.add_argument('--verify-adapted-drivers', action='store_true',
+                        help='Exercise adapted drivers against each selected environment core')
     parser.add_argument(
         '--core-dir', type=Path,
         default=Path(os.environ.get('PLATFORMIO_CORE_DIR', Path.home() / '.platformio')),
@@ -127,9 +131,19 @@ def main():
         directory = CODE / 'firmware/room_station/.pio/libdeps' / environment
         verify_inventory(directory, lock)
         print(f'Room station library inventory verified: {environment}')
+    xiao_core = None
     if any(environment.startswith('xiao_nrf52840_room_') for environment in args.environment):
-        verify_xiao_toolchain(args.core_dir, lock['xiao_nrf52840'])
+        xiao_core = verify_xiao_toolchain(args.core_dir, lock['xiao_nrf52840'])
         print('XIAO source pins, compiler/CMSIS and board/peripheral definitions verified')
+    if args.verify_adapted_drivers:
+        for environment in args.environment:
+            core = (xiao_core if environment.startswith('xiao_nrf52840_room_') else
+                    args.core_dir / 'packages/framework-arduinoadafruitnrf52')
+            subprocess.run([
+                sys.executable, str(CODE / 'firmware/room_station/verify_adapted_drivers.py'),
+                '--framework', str(core), '--environment', environment,
+            ], check=True)
+            print(f'Room station adapted drivers verified: {environment} ({core})')
 
 
 if __name__ == '__main__':
