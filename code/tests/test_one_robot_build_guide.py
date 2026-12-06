@@ -237,7 +237,7 @@ def test_documented_procurement_views_execute_without_release_authority():
 
 
 _PILOT_SKUS = {
-    "CJVL53L0XV2", "COM-05-067", "SEN-25-020", "SEN-24-027", "COM-05-045",
+    "CJVL53L0XV2", "BOB-16784", "SEN-25-020", "SEN-24-027", "COM-05-045",
     "COM-05-093", "MAX98357A-BGA", "D2F-01L3", "CS20-02P110-04-1X", "2873",
     "BOB-13282", "TSOP38438", "TSAL6200",
 }
@@ -279,7 +279,7 @@ def _assert_pilot_sku_rows(markdown, expected):
 
 def _assert_pilot_quote_mutations(markdown, expected):
     lines = markdown.splitlines()
-    row = next(line for line in lines if "| COM-05-067 |" in line)
+    row = next(line for line in lines if "| BOB-16784 |" in line)
     cells = [cell.strip() for cell in row.strip("|").split("|")]
     for column, invalid in ((4, "1"), (11, "https://example.invalid/wrong-board")):
         mutated = cells.copy()

@@ -626,8 +626,11 @@ def test_default_budget_cli_uses_canonical_first_unit_not_historical_bom():
     assert len(current["first_robot"]["linked_decisions"]) == 14
     assert current["evaluation_cart"]["exact_sku_count"] == 13
     assert current["evaluation_cart"]["component_quantity"] == 17
-    assert current["evaluation_cart"]["historical_priced_partial_subtotal_usd"] == 39.65
+    assert current["evaluation_cart"]["historical_priced_partial_subtotal_usd"] == 52.61
     samples = {row["id"]: row for row in current["evaluation_cart"]["items"]}
+    assert samples["i2c_mux"]["sku"] == "BOB-16784"
+    assert samples["i2c_mux"]["quantity"] == 2
+    assert samples["i2c_mux"]["historical_line_quote_usd"] == 13.90
     assert samples["amp"]["quantity"] == 1
     assert samples["amp"]["delivered_quantity"] == 3
     assert samples["amp"]["historical_line_quote_usd"] == 2.59
@@ -637,7 +640,7 @@ def test_default_budget_cli_uses_canonical_first_unit_not_historical_bom():
     budget = current["evaluation_cart"]["historical_first_unit_budget"]
     assert budget["first_unit_cap_usd"] == 300
     assert budget["reported_prior_spend_usd"] == 13.67
-    assert budget["historical_combined_before_tax_shipping_usd"] == 53.32
+    assert budget["historical_combined_before_tax_shipping_usd"] == 66.28
     assert budget["historical_over_cap_before_tax_shipping_usd"] == 0
     assert budget["historical_over_cap_is_hypothetical"] is True
     assert "WARNING: hypothetical historical sample selection" not in completed.stderr

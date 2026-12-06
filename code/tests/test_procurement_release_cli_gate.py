@@ -82,7 +82,11 @@ def test_pilot_cart_cli_prices_whole_two_and_three_piece_packs():
         assert row["delivered_quantity"] == units
         assert row["surplus_quantity"] == surplus
         assert row["package_price_usd"] == row["historical_line_quote_usd"] == price
-    assert cart["historical_priced_partial_subtotal_usd"] == 39.65
+    assert cart["historical_priced_partial_subtotal_usd"] == 52.61
+    assert rows["i2c_mux"]["sku"] == "BOB-16784"
+    assert rows["i2c_mux"]["quantity"] == 2
+    assert rows["i2c_mux"]["historical_line_quote_usd"] == 13.90
+    assert not any(item["sku"] == "COM-05-067" for item in cart["items"])
     assert cart["component_quantity"] == 17
     assert cart["delivered_component_quantity"] == 20
     assert cart["landed_total_verified"] is False
@@ -100,8 +104,10 @@ def test_pilot_cart_markdown_cli_displays_requested_and_delivered_pack_totals():
     assert "Requested | Units per pack | Packs | Delivered | Surplus |" in result.stdout
     assert "1 | 2 | 1 | 2 | 1 | $2.99 | $2.99 |" in result.stdout
     assert "1 | 3 | 1 | 3 | 2 | $2.59 | $2.59 |" in result.stdout
+    assert "| SparkFun | SparkFun | BOB-16784 |" in result.stdout
+    assert "| 2 | 1 | 2 | 2 | 0 | $6.95 | $13.90 |" in result.stdout
     assert "17 requested parts; 20 parts in quoted packs" in result.stdout
-    assert "subtotal USD 39.65" in result.stdout
+    assert "subtotal USD 52.61" in result.stdout
     assert "There is no verified landed total" in result.stdout
 
 

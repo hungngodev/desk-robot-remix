@@ -1518,11 +1518,12 @@ PILOT_SAMPLE_PRODUCTS = {
     # double-hole pack; qualify a sample first, then remaining units.
     "i2c_mux": (
         "TCA9548A 8 channel 3.3V compatible I2C multiplexer",
-        "ElectroPeak", "COM-05-067",
-        "https://electropeak.com/tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board",
-        2, 0.47,
-        # USD product quote checked 2026-11-18; not landed.
-        {"units_per_package": 1, "package_price_usd": 0.47}),
+        "SparkFun", "BOB-16784",
+        "https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html",
+        2, 6.95,
+        # Canonical paired 0x70/0x71 selection (observed 2026-11-30; not landed).
+        # Use qty 1 for single-lane evaluation; qty 2 only for paired 0x70/0x71 evaluation.
+        {"units_per_package": 1, "package_price_usd": 6.95}),
     "cap1188": (
         "CAP1188 8 zone capacitive touch breakout",
         "ElectroPeak", "SEN-25-020",
@@ -1600,6 +1601,7 @@ PILOT_SAMPLE_PRODUCTS = {
 # manufacturer here; leave that fact unknown until a board/package is verified.
 PILOT_IDENTIFIED_BRANDS = {
     "cliff_obstacle": "TENSTAR ROBOT",
+    "i2c_mux": "SparkFun",
     "amp": "TENSTAR ROBOT",
     "speaker": "Challenge Electronics",
     "sensor_3v3": "Pololu",
@@ -1609,14 +1611,54 @@ PILOT_IDENTIFIED_BRANDS = {
 }
 
 PILOT_SUPPLIER_QUOTE_HOLDS = {
-    "i2c_mux": (
-        "HOLD: COM-05-067 seller image indicates PCA9548A/PD548A; "
-        "confirm actual PCB IC, revision and reviewed TCA-role compatibility"
-    ),
     "rgb": (
         "HOLD: BOB-13282 product-page status is not a verified checkout; "
         "confirm stock, missing headers, 5V level shifting, fit and landed charges"
     ),
+}
+
+# Retained solely as historical/experimental comparison outside selected pilot
+# lines and totals. ElectroPeak COM-05-067 stays HOLD because its listing photo
+# indicates PCA9548A/PD548A instead of the selected TCA9548A.
+PILOT_HISTORICAL_CANDIDATE_COMPARISONS = {
+    "i2c_mux": {
+        "id": "i2c_mux",
+        "status": "HISTORICAL_EXPERIMENTAL_COMPARISON_ONLY",
+        "included_in_selected_pilot_lines": False,
+        "included_in_pilot_totals": False,
+        "vendor": "ElectroPeak",
+        "sku": "COM-05-067",
+        "product_url": (
+            "https://electropeak.com/"
+            "tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board"
+        ),
+        "historical_unit_quote_usd": 0.47,
+        "supplier_quote_only_reason": (
+            "HOLD: COM-05-067 seller image indicates PCA9548A/PD548A; "
+            "historical/experimental comparison only, excluded from selected "
+            "BOB-16784 pilot lines and totals"
+        ),
+    },
+}
+
+PILOT_BENCH_SCOPE_REQUIREMENTS = {
+    "i2c_mux": {
+        "single_lane_evaluation_quantity": 1,
+        "paired_mux_evaluation_quantity": 2,
+        "paired_address_setup": (
+            "Leave optical mux at 0x70 and close ADR0 jumper on second BOB-16784 "
+            "for accessory mux 0x71"
+        ),
+        "required_accessories": [
+            "upstream Qwiic-to-header pigtails",
+            "downstream channel cables/headers",
+        ],
+        "pre_purchase_and_bench_checks": [
+            "confirm delivered PCB revision and TCA9548A silicon",
+            "confirm pull-up configuration and live SparkFun stock/delivered price",
+            "verify 0x70/0x71 addressing and single-lane isolation before full assembly",
+        ],
+    },
 }
 
 PILOT_PHYSICAL_SELECTION_HOLDS = frozenset({
@@ -1785,6 +1827,10 @@ def first_robot_pilot_samples(report: dict) -> dict:
                  "38khz_modulation_and_wiring_validation"]
                 if ident == "dock_ir_emitter_channels" else []
             ),
+            "pilot_scope_requirements": (
+                copy.deepcopy(PILOT_BENCH_SCOPE_REQUIREMENTS[ident])
+                if source and ident in PILOT_BENCH_SCOPE_REQUIREMENTS else None
+            ),
         })
     subtotal_cents = sum_line_cost_cents(
         (1, _historical_usd_cents(
@@ -1805,6 +1851,9 @@ def first_robot_pilot_samples(report: dict) -> dict:
         "unresolved_linked_decisions": [
             item["id"] for item in one["linked_decisions"] if not item["reviewed"]
         ],
+        "historical_candidate_comparisons": copy.deepcopy(
+            list(PILOT_HISTORICAL_CANDIDATE_COMPARISONS.values())
+        ),
         "roles": decisions,
     }
 
@@ -1903,6 +1952,7 @@ def pilot_supplier_cart(report: dict) -> dict:
                 role["sample_is_complete_functional_channel"],
             "missing_for_functional_channel":
                 role["missing_for_functional_channel"],
+            "pilot_scope_requirements": role["pilot_scope_requirements"],
         })
     items.sort(key=lambda x: (
         x["checkout_seller_candidate"].casefold(), x["sku"]
@@ -1956,6 +2006,9 @@ def pilot_supplier_cart(report: dict) -> dict:
             x["id"] for x in pilot["roles"]
             if x["conditional_remaining"] > x["pilot_sample_quantity"]
         ],
+        "historical_candidate_comparisons": copy.deepcopy(
+            pilot["historical_candidate_comparisons"]
+        ),
         "items": items,
     }
 
@@ -2117,6 +2170,12 @@ def render_pilot_supplier_cart(report: dict) -> str:
         + ", ".join(cart["supplier_quote_hold_skus"])
         + ". These are historical comparison lines, not immediately orderable "
           "bench samples; confirm real SKU identity and current checkout stock.",
+        "Selected mux BOB-16784: qty 1 for single-lane evaluation, qty 2 only for "
+        "paired 0x70/0x71 mux evaluation (leave range mux at 0x70, close ADR0 for 0x71); "
+        "include Qwiic-to-header pigtails/leads and confirm delivered PCB revision, "
+        "pull-ups, live stock and landed price.",
+        "Historical/experimental comparison excluded from selected pilot lines and totals: "
+        "ElectroPeak COM-05-067 (HOLD: seller image indicates PCA9548A/PD548A).",
         "Bare TSAL6200 IR emitters are NOT complete driven dock channels. "
         "They need separate rated transistors and current limiting.",
         "Unlisted parts remain required in the canonical full-feature plan. "
@@ -2200,6 +2259,12 @@ def render_first_robot_pilot_samples(report: dict) -> str:
         + str(p["pilot_historical_quoted_subtotal_usd"])
         + " before tax and shipping.",
         _pilot_budget_summary(p["historical_first_unit_budget"]),
+        "Selected mux BOB-16784: qty 1 for single-lane evaluation, qty 2 only for "
+        "paired 0x70/0x71 evaluation (close ADR0 for 0x71); include Qwiic-to-header "
+        "pigtails/leads and confirm delivered PCB revision, pull-ups, live stock "
+        "and landed price.",
+        "Historical/experimental comparison excluded from selected pilot lines and totals: "
+        "ElectroPeak COM-05-067 (HOLD: seller image indicates PCA9548A/PD548A).",
         "Do not add the 14 linked subassemblies as duplicate line items. "
         "Full one-robot or five-robot purchasing still requires receipt "
         "evidence and exact assembled electrical and mechanical decisions.",
