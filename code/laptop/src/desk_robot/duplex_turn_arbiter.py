@@ -297,16 +297,19 @@ class MicPreRollBuffer:
 
 @dataclass(frozen=True)
 class StopLatencyTrace:
-    """Scoped per-hop barge-in and STOP latency telemetry without raw audio."""
+    """Scoped STOP evidence; absent identities/milestones stay unknown (None).
 
-    robot_id: str
-    connection_id: str
-    turn_gen: int
-    playback_gen: int
-    stop_gen: int
-    onset_at: float
-    vad_commit_at: float
-    fence_at: float
+    A completed transport send is not a head receipt or a digital cutoff.
+    """
+
+    robot_id: str | None
+    connection_id: str | None
+    turn_gen: int | None
+    playback_gen: int | None
+    stop_gen: int | None
+    onset_at: float | None
+    vad_commit_at: float | None
+    fence_at: float | None
     stop_enqueued_at: float | None = None
     stop_sent_at: float | None = None
     head_received_at: float | None = None

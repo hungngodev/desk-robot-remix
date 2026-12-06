@@ -1481,8 +1481,7 @@ class NativeOmniSession:
         for entry in queued:
             self._readonly_queue.put_nowait(entry)
         self._drain_outgoing()
-        events = self.wire.interrupt()
-        await flush_head(self)
+        events = await self._interrupt_wire_and_flush()
         self._schedule_remote_cancel(events)
 
     async def _current_tool_scene(
@@ -3174,7 +3173,17 @@ class NativeOmniSession:
         self._last_video_selected_at = float("-inf")
         if self._user_was_talking:
             self._camera_wakeup.set()
-        events = self.wire.interrupt()  # even without a connected backend
+        return await self._interrupt_wire_and_flush(force_flush=force_flush)
+
+    async def _interrupt_wire_and_flush(self, *, force_flush: bool = False) -> tuple[dict, ...]:
+        """A broken retirement ledger must never skip the urgent head STOP."""
+        try:
+            events = self.wire.interrupt()  # even without a connected backend
+        except (Exception, asyncio.CancelledError):
+            # Keep the failed local owner fenced even if the socket send
+            # succeeds: bookkeeping did not establish safe retirement.
+            await flush_head(self, force=True, retain_uncertain=True)
+            raise
         await flush_head(self, force=force_flush)
         return events
 
@@ -3756,17 +3765,19 @@ async def claim_speaker(
             return True
 
 
-async def flush_head(session: NativeOmniSession, *, force: bool = False) -> None:
+async def flush_head(
+    session: NativeOmniSession, *, force: bool = False, retain_uncertain: bool = False,
+) -> None:
     """Bound urgent XIAO STOP; preserve fleet ownership on uncertain delivery."""
     global _output_owner, _output_owner_unverified
     if not force and not session.conn.client_is_speaking:
         return
     import desk_robot_bridge as bridge
-    onset_at = time.monotonic()
+    enqueued_at = time.monotonic()
     turn_gen = session._readonly_turn
-    playback_gen = session._generation
-    conn_id = str(getattr(session, "_head_session_id", None) or id(session))
-    confirmed = False
+    playback = getattr(session, "_head_playback", None)
+    playback_gen = playback.generation if playback is not None else None
+    conn_id = getattr(session, "_head_session_id", None)
     sent_at: float | None = None
     try:
         async def stop_under_device_lock():
@@ -3786,12 +3797,17 @@ async def flush_head(session: NativeOmniSession, *, force: bool = False) -> None
             stop_under_device_lock(), timeout=_URGENT_FLUSH_TIMEOUT_S,
         )
         sent_at = time.monotonic()
-        confirmed = True
         async with _output_owner_lock:
-            if _output_owner == session.device:
-                _output_owner = None
-            if _output_owner_unverified == session.device:
-                _output_owner_unverified = None
+            if retain_uncertain:
+                if (_output_owner in (None, session.device)
+                        and _output_owner_unverified in (None, session.device)):
+                    _output_owner = session.device
+                    _output_owner_unverified = session.device
+            else:
+                if _output_owner == session.device:
+                    _output_owner = None
+                if _output_owner_unverified == session.device:
+                    _output_owner_unverified = None
     except (Exception, asyncio.CancelledError):
         # Barge cancellation, socket failure or timeout is never proof that
         # the existing XIAO decoder stopped. Block all future pet speech
@@ -3805,7 +3821,6 @@ async def flush_head(session: NativeOmniSession, *, force: bool = False) -> None
     finally:
         if _stop_latency_recorder is not None and StopLatencyTrace is not None:
             try:
-                done_at = sent_at if sent_at is not None else time.monotonic()
                 _stop_latency_recorder.record(
                     StopLatencyTrace(
                         robot_id=session.robot,
@@ -3813,14 +3828,13 @@ async def flush_head(session: NativeOmniSession, *, force: bool = False) -> None
                         turn_gen=turn_gen,
                         playback_gen=playback_gen,
                         stop_gen=session._generation,
-                        onset_at=onset_at,
-                        vad_commit_at=onset_at,
-                        fence_at=onset_at,
-                        stop_enqueued_at=onset_at,
-                        stop_sent_at=sent_at if confirmed else None,
-                        head_received_at=done_at if confirmed else None,
-                        digital_cutoff_at=done_at if confirmed else None,
-                        confirmed_delivery=confirmed,
+                        onset_at=None,
+                        vad_commit_at=None,
+                        fence_at=None,
+                        stop_enqueued_at=enqueued_at,
+                        stop_sent_at=sent_at,
+                        # The current protocol has no correlated STOP ACK.
+                        # Keep head receipt and digital/acoustic cutoff unknown.
                     )
                 )
             except Exception:
