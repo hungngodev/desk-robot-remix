@@ -155,18 +155,7 @@ def _valid_release_evidence(record):
         return False
     if record["gate"] in {"MEASURED", "QUALIFIED"}:
         measured = record["physical_measurement_receipt"]
-        if (not isinstance(measured, dict)
-                or measured.get("result") != "pass"
-                or not isinstance(measured.get("operator"), str)
-                or not measured["operator"].strip()
-                or measured["operator"].strip().casefold() in {
-                    "bench engineer", "operator", "tester", "unknown", "tbd",
-                }
-                or not isinstance(measured.get("device_revision"), str)
-                or not measured["device_revision"].strip()
-                or measured["device_revision"].strip().casefold() in {
-                    "received carrier revision", "unknown", "tbd", "generic",
-                }
+        if (not _POLICY.valid_physical_signoff(measured, procedure_id=identifier)
                 or not _physical_record_url_is_traceable(
                     measured.get("raw_data_url"), sha, measured)):
             return False
@@ -318,6 +307,10 @@ def _physical_receipt_fixture():
     row["physical_measurement_receipt"] = {
         "result": "pass", "operator": "fixture_operator_001",
         "device_revision": "fixture_pcb_rev_A",
+        "evidence_scope": "fitted_unit",
+        "robot_id": "robot-01",
+        "assembly_id": "robot-01-assy-001",
+        "run_id": "first-unit-run-001",
         "raw_data_url": ("https://github.com/hungngodev/desk-robot-remix/"
                          "blob/" + sha + "/docs/records/bench.csv"),
     }
@@ -599,3 +592,67 @@ def test_rows_17_to_24_bind_requirement_specific_tests_without_placeholder_reuse
             else "cd code && python -m pytest -q tests/test_unrelated_placeholder_target.py",
         }
         assert not _valid_release_evidence(mismatched), proc_id
+
+
+def test_offline_ledger_validator_enforces_fitted_unit_fixture_fleet_and_historical_scopes():
+    rows = _load_ledger()["procedures"]
+    sha = "a" * 40
+    raw_url = f"https://github.com/hungngodev/desk-robot-remix/blob/{sha}/docs/records/bench.json"
+
+    def promote(proc_id, receipt):
+        row = rows[proc_id - 1].copy()
+        row.update(
+            gate="MEASURED",
+            last_verified_sha=sha,
+            executed_test_receipt={
+                "sha": sha,
+                "exit_code": 0,
+                "command": row["verification_command"],
+                "url": "https://github.com/hungngodev/desk-robot-remix/actions/runs/1",
+            },
+            physical_measurement_receipt=receipt,
+        )
+        return row
+
+    # Legacy/historical receipt lacking fitted-unit binding fails on procedure 90.
+    legacy = {
+        "result": "pass",
+        "operator": "fixture_operator_001",
+        "device_revision": "wroom-carrier-revB",
+        "raw_data_url": raw_url,
+    }
+    assert not _valid_release_evidence(promote(90, legacy))
+
+    # Fitted-unit procedure 90 requires robot_id, assembly_id, run_id, firmware, and calibration.
+    fitted_90 = {
+        **legacy,
+        "evidence_scope": "fitted_unit",
+        "robot_id": "robot-01",
+        "assembly_id": "robot-01-assy-001",
+        "run_id": "first-unit-run-01",
+        "firmware_profile": "esp32_full+xiao_sense",
+        "firmware_image_sha256": "1" * 64,
+        "calibration_id": "cal-robot-01-r1",
+        "calibration_sha256": "2" * 64,
+    }
+    assert _valid_release_evidence(promote(90, fitted_90))
+    assert not _valid_release_evidence(promote(90, {**fitted_90, "evidence_scope": "historical"}))
+    assert not _valid_release_evidence(promote(90, {**fitted_90, "robot_id": "robot-02"}))
+
+    # Fixture procedure 77 preserves fixture scope without requiring a fitted unit.
+    fixture_77 = {
+        **legacy,
+        "evidence_scope": "fixture",
+        "fixture_id": "bench-vl53l0x-rig-01",
+    }
+    assert _valid_release_evidence(promote(77, fixture_77))
+
+    # Fleet procedure 94 preserves multi-robot fleet scope and rejects single fitted unit.
+    fleet_94 = {
+        **legacy,
+        "evidence_scope": "fleet",
+        "fleet_id": "five-pet-fleet-01",
+        "robot_ids": ["robot-01", "robot-02", "robot-03", "robot-04", "robot-05"],
+    }
+    assert _valid_release_evidence(promote(94, fleet_94))
+    assert not _valid_release_evidence(promote(94, fitted_90))
