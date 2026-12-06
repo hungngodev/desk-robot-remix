@@ -1,6 +1,7 @@
 """Consolidated stepper wroom contract tests."""
 
 import configparser
+import copy
 import importlib.util
 import json
 import re
@@ -75,6 +76,53 @@ _STACKS = {
     }),
 }
 _EXACT = re.compile(r"\d+\.\d+\.\d+(?:\+[A-Za-z0-9.-]+)?")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+_XIAO_TEMPLATE = "xiao_nrf52840"
+_XIAO_PROFILE_PREFIX = "env:xiao_nrf52840_"
+_PROFILE_LOCKED_KEYS = {"platform", "framework", "platform_packages", "board"}
+
+
+def _assert_xiao_template_locked(config, xiao_lock, required):
+    assert _XIAO_TEMPLATE in config
+    template = config[_XIAO_TEMPLATE]
+    assert not {"extends", "framework"} & template.keys(), _XIAO_TEMPLATE
+    assert {"platform", "board", "platform_packages"} <= template.keys(), _XIAO_TEMPLATE
+    assert isinstance(xiao_lock["board"], str) and xiao_lock["board"]
+    assert template["board"] == xiao_lock["board"]
+
+    xiao_platform = xiao_lock["platform"]
+    assert xiao_platform["url"].startswith("https://") and "#" not in xiao_platform["url"]
+    assert _COMMIT.fullmatch(xiao_platform["commit"])
+    assert template["platform"] == f"{xiao_platform['url']}#{xiao_platform['commit']}"
+
+    xiao_core = xiao_lock["core"]
+    assert xiao_core["url"].startswith("https://") and "#" not in xiao_core["url"]
+    assert _COMMIT.fullmatch(xiao_core["commit"])
+    expected_core = f"{xiao_core['url']}#{xiao_core['commit']}"
+
+    xiao_packages = xiao_lock["platform_packages"]
+    assert required <= xiao_packages.keys()
+    assert sum(spec == expected_core for spec in xiao_packages.values()) == 1
+    assert all(
+        spec == expected_core or _EXACT.fullmatch(spec)
+        for spec in xiao_packages.values()
+    )
+    actual = [line.strip() for line in template["platform_packages"].splitlines() if line.strip()]
+    expected = [f"{name} @ {spec}" for name, spec in xiao_packages.items()]
+    assert sorted(actual) == sorted(expected)
+
+
+def _ancestors(section, direct_parents):
+    seen = set()
+    stack = list(direct_parents[section])
+    while stack:
+        parent = stack.pop()
+        assert parent != section, f"Inheritance cycle in {section}"
+        if parent in seen:
+            continue
+        seen.add(parent)
+        stack.extend(direct_parents.get(parent, ()))
+    return seen
 
 
 def _assert_locked(source, lock, platform, required):
@@ -83,7 +131,10 @@ def _assert_locked(source, lock, platform, required):
     assert not config.defaults()
     assert not config.has_option("platformio", "extra_configs")
     assert _EXACT.fullmatch(lock[platform])
+    assert "env" in config
     common = config["env"]
+    assert "extends" not in common
+    assert {"platform", "framework", "platform_packages"} <= common.keys()
     assert common["platform"] == f"{platform}@{lock[platform]}"
     assert common["framework"] == "arduino"
     packages = lock["platform_packages"]
@@ -91,13 +142,38 @@ def _assert_locked(source, lock, platform, required):
     assert all(_EXACT.fullmatch(version) for version in packages.values())
     actual = [line.strip() for line in common["platform_packages"].splitlines() if line.strip()]
     assert sorted(actual) == sorted(f"{name} @ {version}" for name, version in packages.items())
+
+    allowed_templates = set()
+    if _XIAO_TEMPLATE in lock:
+        _assert_xiao_template_locked(config, lock[_XIAO_TEMPLATE], required)
+        allowed_templates.add(_XIAO_TEMPLATE)
+
     profiles = {section for section in config.sections() if section.startswith("env:")}
     assert profiles
+    assert set(config.sections()) <= {"platformio", "env"} | profiles | allowed_templates
+
+    direct_parents = {}
     for section in profiles:
         options = config[section]
-        assert not {"platform", "framework", "platform_packages"} & options.keys(), section
+        assert not _PROFILE_LOCKED_KEYS & options.keys(), section
         parents = options.get("extends", "").replace(",", " ").split()
-        assert set(parents) <= profiles, section
+        assert set(parents) <= profiles | allowed_templates, section
+        direct_parents[section] = parents
+
+    for section in profiles:
+        ancestors = _ancestors(section, direct_parents)
+        if section.startswith(_XIAO_PROFILE_PREFIX):
+            assert _XIAO_TEMPLATE in allowed_templates, section
+            assert _XIAO_TEMPLATE in ancestors, section
+            assert all(
+                parent == _XIAO_TEMPLATE or parent.startswith(_XIAO_PROFILE_PREFIX)
+                for parent in direct_parents[section]
+            ), section
+        else:
+            assert _XIAO_TEMPLATE not in ancestors, section
+
+    if _XIAO_TEMPLATE in allowed_templates:
+        assert any(section.startswith(_XIAO_PROFILE_PREFIX) for section in profiles)
 
 
 @pytest.mark.parametrize("stack", _STACKS)
@@ -107,6 +183,34 @@ def test_firmware_profiles_inherit_exact_toolchain_lock(stack):
     platform, required = _STACKS[stack]
     source = (code / "firmware" / stack / "platformio.ini").read_text()
     _assert_locked(source, lock[stack], platform, required)
+
+
+def test_room_station_declares_both_xiao_and_all_four_feather_profiles():
+    code = Path(__file__).resolve().parents[1]
+    source = (code / "firmware/room_station/platformio.ini").read_text()
+    lock = json.loads((code / "toolchain-lock.json").read_text())["room_station"]
+    platform, required = _STACKS["room_station"]
+    _assert_locked(source, lock, platform, required)
+    config = configparser.ConfigParser(interpolation=None)
+    config.read_string(source)
+    profiles = {section for section in config.sections() if section.startswith("env:")}
+    assert profiles == {
+        "env:feather_nrf52840_room_bench",
+        "env:feather_nrf52840_room_full",
+        "env:feather_nrf52840_room_bench_thermal",
+        "env:feather_nrf52840_room_full_thermal",
+        "env:xiao_nrf52840_room_bench",
+        "env:xiao_nrf52840_room_full",
+    }
+    for name in ("env:xiao_nrf52840_room_bench", "env:xiao_nrf52840_room_full"):
+        assert config[name]["extends"] == _XIAO_TEMPLATE
+    for name in (
+        "env:feather_nrf52840_room_bench",
+        "env:feather_nrf52840_room_full",
+        "env:feather_nrf52840_room_bench_thermal",
+        "env:feather_nrf52840_room_full_thermal",
+    ):
+        assert "extends" not in config[name]
 
 
 @pytest.mark.parametrize("fault", ["range", "missing", "override", "external", "mismatch"])
@@ -135,6 +239,163 @@ def test_toolchain_lock_rejects_drift(fault):
         source = source.replace(version, "3.20017.0")
     with pytest.raises(AssertionError):
         _assert_locked(source, lock, platform, {package})
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_template",
+        "xiao_missing_extends",
+        "unexpected_parent",
+        "unexpected_template_section",
+        "extra_section",
+        "feather_extends_xiao",
+        "feather_extends_xiao_profile",
+        "xiao_extends_feather",
+        "inheritance_cycle",
+        "template_extends",
+        "template_framework",
+        "wrong_board",
+        "changed_platform_sha",
+        "non_hex_platform_sha",
+        "short_platform_sha",
+        "changed_core_sha",
+        "non_hex_core_sha",
+        "floating_package",
+        "missing_required_package",
+        "child_override_platform",
+        "child_override_framework",
+        "child_override_packages",
+        "child_override_board",
+        "feather_override_board",
+        "extra_configs",
+    ],
+)
+def test_xiao_toolchain_lock_rejects_drift(fault):
+    code = Path(__file__).resolve().parents[1]
+    platform, required = _STACKS["room_station"]
+    lock = copy.deepcopy(json.loads((code / "toolchain-lock.json").read_text())["room_station"])
+    original_source = (code / "firmware/room_station/platformio.ini").read_text()
+    source = original_source
+    _assert_locked(source, lock, platform, required)
+
+    xiao = lock[_XIAO_TEMPLATE]
+    platform_sha = xiao["platform"]["commit"]
+    core_sha = xiao["core"]["commit"]
+    toolchain_pkg = "platformio/toolchain-gccarmnoneeabi"
+    toolchain_ver = xiao["platform_packages"][toolchain_pkg]
+
+    if fault == "missing_template":
+        prefix, rest = source.split("[xiao_nrf52840]\n", 1)
+        marker = "[env:xiao_nrf52840_room_bench]\n"
+        source = prefix + marker + rest.split(marker, 1)[1]
+    elif fault == "xiao_missing_extends":
+        source = source.replace("extends = xiao_nrf52840\n", "", 1)
+    elif fault == "unexpected_parent":
+        source = source.replace("extends = xiao_nrf52840\n", "extends = custom_template\n", 1)
+    elif fault == "unexpected_template_section":
+        source += "\n[custom_template]\nboard = seeed-xiao-afruitnrf52-nrf52840\n"
+        source = source.replace("extends = xiao_nrf52840\n", "extends = custom_template\n", 1)
+    elif fault == "extra_section":
+        source += "\n[unpinned_helper]\nbuild_flags = -DEXTRA=1\n"
+    elif fault == "feather_extends_xiao":
+        source = source.replace(
+            "[env:feather_nrf52840_room_bench]\n",
+            "[env:feather_nrf52840_room_bench]\nextends = xiao_nrf52840\n",
+            1,
+        )
+    elif fault == "feather_extends_xiao_profile":
+        source = source.replace(
+            "[env:feather_nrf52840_room_bench]\n",
+            "[env:feather_nrf52840_room_bench]\nextends = env:xiao_nrf52840_room_bench\n",
+            1,
+        )
+    elif fault == "xiao_extends_feather":
+        source = source.replace(
+            "extends = xiao_nrf52840\n",
+            "extends = xiao_nrf52840, env:feather_nrf52840_room_bench\n",
+            1,
+        )
+    elif fault == "inheritance_cycle":
+        source = source.replace(
+            "extends = xiao_nrf52840\n",
+            "extends = env:xiao_nrf52840_room_full\n",
+            1,
+        ).replace(
+            "extends = xiao_nrf52840\n",
+            "extends = env:xiao_nrf52840_room_bench\n",
+            1,
+        )
+    elif fault == "template_extends":
+        source = source.replace(
+            "[xiao_nrf52840]\n",
+            "[xiao_nrf52840]\nextends = env:feather_nrf52840_room_bench\n",
+            1,
+        )
+    elif fault == "template_framework":
+        source = source.replace(
+            "[xiao_nrf52840]\n",
+            "[xiao_nrf52840]\nframework = mbed\n",
+            1,
+        )
+    elif fault == "wrong_board":
+        source = source.replace(
+            f"board = {xiao['board']}\n",
+            "board = adafruit_feather_nrf52840\n",
+            1,
+        )
+    elif fault == "changed_platform_sha":
+        source = source.replace(platform_sha, "0" * 40, 1)
+    elif fault == "non_hex_platform_sha":
+        xiao["platform"]["commit"] = "main"
+        source = source.replace(platform_sha, "main", 1)
+    elif fault == "short_platform_sha":
+        short_sha = platform_sha[:12]
+        xiao["platform"]["commit"] = short_sha
+        source = source.replace(platform_sha, short_sha, 1)
+    elif fault == "changed_core_sha":
+        source = source.replace(core_sha, "f" * 40, 1)
+    elif fault == "non_hex_core_sha":
+        xiao["core"]["commit"] = "main"
+        xiao["platform_packages"]["platformio/framework-arduinoadafruitnrf52"] = (
+            f"{xiao['core']['url']}#main"
+        )
+        source = source.replace(core_sha, "main", 1)
+    elif fault == "floating_package":
+        floating = f"~{toolchain_ver}"
+        xiao["platform_packages"][toolchain_pkg] = floating
+        marker = "[xiao_nrf52840]\n"
+        head, tail = source.split(marker, 1)
+        source = head + marker + tail.replace(
+            f"  {toolchain_pkg} @ {toolchain_ver}\n",
+            f"  {toolchain_pkg} @ {floating}\n",
+            1,
+        )
+    elif fault == "missing_required_package":
+        del xiao["platform_packages"][toolchain_pkg]
+        marker = "[xiao_nrf52840]\n"
+        head, tail = source.split(marker, 1)
+        source = head + marker + tail.replace(f"  {toolchain_pkg} @ {toolchain_ver}\n", "", 1)
+    elif fault == "child_override_platform":
+        source += "platform = nordicnrf52@10.6.0\n"
+    elif fault == "child_override_framework":
+        source += "framework = arduino\n"
+    elif fault == "child_override_packages":
+        source += f"platform_packages = {toolchain_pkg} @ {toolchain_ver}\n"
+    elif fault == "child_override_board":
+        source += f"board = {xiao['board']}\n"
+    elif fault == "feather_override_board":
+        source = source.replace(
+            "[env:feather_nrf52840_room_bench]\n",
+            "[env:feather_nrf52840_room_bench]\nboard = adafruit_feather_nrf52840\n",
+            1,
+        )
+    elif fault == "extra_configs":
+        source = source.replace("[platformio]\n", "[platformio]\nextra_configs = override.ini\n", 1)
+
+    assert source != original_source
+    with pytest.raises(AssertionError):
+        _assert_locked(source, lock, platform, required)
 
 
 # --- Merged from test_stepper_arithmetic_contract.py ---
