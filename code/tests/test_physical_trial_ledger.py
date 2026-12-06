@@ -221,3 +221,545 @@ def test_release_rejects_nonphysical_passing_population(tmp_path, field, label):
     write_ledger(tmp_path, rows=rows, patch={**score, "physical_trial_count": 20})
     with pytest.raises(ValueError, match=f"Nonphysical trial provenance: {field}"):
         ledger.require_recorded_physical_trials(tmp_path, check_trials.summarize, 20)
+
+
+def _load_check_trials():
+    check_spec = importlib.util.spec_from_file_location(
+        "check_trials", SCRIPT.parent / "check_trials.py",
+    )
+    assert check_spec is not None and check_spec.loader is not None
+    check_trials = importlib.util.module_from_spec(check_spec)
+    check_spec.loader.exec_module(check_trials)
+    return check_trials
+
+
+def _real_run_rows(
+    *,
+    run_id: str | None,
+    assembly_id: str,
+    firmware: str,
+    calibration: str,
+    trial_date: str,
+    key_successes: int,
+    candy_successes: int,
+    robot_id: str = "robot-01",
+    key_trials: range = range(1, 11),
+    candy_trials: range = range(1, 11),
+) -> list[dict[str, str]]:
+    rows = []
+    for category, successes, numbers in (
+        ("key", key_successes, key_trials),
+        ("candy", candy_successes, candy_trials),
+    ):
+        for idx, number in enumerate(numbers, start=1):
+            passed = idx <= successes
+            row = {
+                "robot_id": robot_id,
+                "assembly_id": assembly_id,
+                "category": category,
+                "trial": str(number),
+                "object_description": (
+                    "brass house key" if category == "key" else "mint candy"
+                ),
+                "mass_g": "5.2",
+                "date": trial_date,
+                "firmware": firmware,
+                "calibration": calibration,
+                "flat_start": "true",
+                "lift_mm": "12.0" if passed else "3.0",
+                "hold_seconds": "3.5" if passed else "0.8",
+                "placed_under_control": "true",
+                "assisted": "false",
+                "notes": "Measured physical bench attempt",
+            }
+            if run_id is not None:
+                row = {"run_id": run_id, **row}
+            rows.append(row)
+    return rows
+
+
+def _run_manifest(
+    *,
+    run_id: str,
+    assembly_id: str,
+    firmware: str,
+    calibration: str,
+    csv_sha256: str,
+    acceptance_state: str = "bench_passed",
+    robot_id: str = "robot-01",
+) -> dict:
+    return {
+        "run_id": run_id,
+        "commit_sha": "c" * 40,
+        "robot_id": robot_id,
+        "assembly_id": assembly_id,
+        "firmware": firmware,
+        "calibration": calibration,
+        "calibration_sha": "d" * 40,
+        "objective_evidence_path": f"docs/records/runs/{run_id}.json",
+        "reviewer": "operator_hana",
+        "acceptance_state": acceptance_state,
+        "trials_csv_sha256": csv_sha256,
+    }
+
+
+def _write_multi_run_ledger(
+    tmp_path: Path,
+    *,
+    rows: list[dict[str, str]],
+    headers: tuple[str, ...],
+    selector: dict | None,
+    manifests: dict[str, dict],
+    summary: dict,
+) -> tuple[Path, str]:
+    import hashlib
+
+    records = tmp_path / "docs/records"
+    (records / "reports").mkdir(parents=True, exist_ok=True)
+    (records / "runs").mkdir(parents=True, exist_ok=True)
+    csv_path = records / "physical-trials.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=headers)
+        writer.writeheader()
+        writer.writerows(rows)
+    csv_sha = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+    for rel_name, payload in manifests.items():
+        rendered = {
+            key: (csv_sha if val == "<CURRENT_CSV_SHA>" else val)
+            for key, val in payload.items()
+        }
+        (records / "runs" / rel_name).write_text(json.dumps(rendered), encoding="utf-8")
+    if selector is not None:
+        rendered_selector = {
+            key: (csv_sha if val == "<CURRENT_CSV_SHA>" else val)
+            for key, val in selector.items()
+        }
+        (records / ledger.CURRENT_RUN_SELECTOR).write_text(
+            json.dumps(rendered_selector), encoding="utf-8",
+        )
+    (records / "reports/physical-summary.json").write_text(
+        json.dumps(summary), encoding="utf-8",
+    )
+    return csv_path, csv_sha
+
+
+def test_a08_canonical_ledger_passing_old_run_plus_failed_current_run_fails(tmp_path):
+    check_trials = _load_check_trials()
+    old_pass = _real_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        trial_date="2026-11-20", key_successes=10, candy_successes=10,
+    )
+    current_fail = _real_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=6, candy_successes=7,
+    )
+    rows = old_pass + current_fail
+    expected_fail = {
+        **check_trials.summarize(
+            rows, "robot-01", run_id="run-a5-002", assembly_id="pet1-revB",
+        ),
+        "physical_trial_count": 20,
+    }
+    selector = {
+        "schema_version": 1,
+        "robot_id": "robot-01",
+        "run_id": "run-a5-002",
+        "assembly_id": "pet1-revB",
+        "firmware": "wroom-rev2",
+        "calibration": "jaw-cal-2",
+        "trials_csv_sha256": "<CURRENT_CSV_SHA>",
+        "manifest_path": "docs/records/runs/run-a5-002.json",
+        "archived_runs": [
+            {
+                "run_id": "run-a5-001",
+                "assembly_id": "pet1-revA",
+                "manifest_path": "docs/records/runs/run-a5-001.json",
+            }
+        ],
+    }
+    manifests = {
+        "run-a5-001.json": _run_manifest(
+            run_id="run-a5-001", assembly_id="pet1-revA",
+            firmware="wroom-rev1", calibration="jaw-cal-1",
+            csv_sha256="1" * 64, acceptance_state="bench_passed",
+        ),
+        "run-a5-002.json": _run_manifest(
+            run_id="run-a5-002", assembly_id="pet1-revB",
+            firmware="wroom-rev2", calibration="jaw-cal-2",
+            csv_sha256="<CURRENT_CSV_SHA>", acceptance_state="bench_failed",
+        ),
+    }
+    _write_multi_run_ledger(
+        tmp_path, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector=selector, manifests=manifests, summary=expected_fail,
+    )
+    assert expected_fail["physical_acceptance_pass"] is False
+    assert expected_fail["evidence_status"] == "HOLD"
+    assert ledger.validate_canonical_ledger(tmp_path, check_trials.summarize) == 20
+
+    # Claiming physical_acceptance_pass=True in summary must fail.
+    bad_summary = {**expected_fail, "physical_acceptance_pass": True}
+    (tmp_path / "docs/records/reports/physical-summary.json").write_text(
+        json.dumps(bad_summary), encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="disagrees with CSV: physical_acceptance_pass"):
+        ledger.validate_canonical_ledger(tmp_path, check_trials.summarize)
+
+    # Pointing current-run selector to the archived passing run-a5-001 must fail
+    # because run-a5-002 is newer AND run-a5-001 manifest digest is stale.
+    stale_selector = {
+        **selector,
+        "run_id": "run-a5-001",
+        "assembly_id": "pet1-revA",
+        "firmware": "wroom-rev1",
+        "calibration": "jaw-cal-1",
+        "manifest_path": None,
+        "archived_runs": [{"run_id": "run-a5-002", "assembly_id": "pet1-revB"}],
+    }
+    _write_multi_run_ledger(
+        tmp_path, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector=stale_selector, manifests=manifests, summary=expected_fail,
+    )
+    with pytest.raises(ValueError, match="older than an archived run"):
+        ledger.validate_canonical_ledger(tmp_path, check_trials.summarize)
+
+
+def test_a08_canonical_ledger_failed_old_plus_passing_current_preserves_history(tmp_path):
+    check_trials = _load_check_trials()
+    old_fail = _real_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        trial_date="2026-11-20", key_successes=4, candy_successes=5,
+    )
+    current_pass = _real_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=9, candy_successes=8,
+    )
+    rows = old_fail + current_pass
+    # Write first to compute the exact CSV SHA-256.
+    selector = {
+        "schema_version": 1,
+        "robot_id": "robot-01",
+        "run_id": "run-a5-002",
+        "assembly_id": "pet1-revB",
+        "firmware": "wroom-rev2",
+        "calibration": "jaw-cal-2",
+        "trials_csv_sha256": "<CURRENT_CSV_SHA>",
+        "manifest_path": "docs/records/runs/run-a5-002.json",
+        "archived_runs": [
+            {
+                "run_id": "run-a5-001",
+                "assembly_id": "pet1-revA",
+                "manifest_path": "docs/records/runs/run-a5-001.json",
+            }
+        ],
+    }
+    manifests = {
+        "run-a5-001.json": _run_manifest(
+            run_id="run-a5-001", assembly_id="pet1-revA",
+            firmware="wroom-rev1", calibration="jaw-cal-1",
+            csv_sha256="2" * 64, acceptance_state="bench_failed",
+        ),
+        "run-a5-002.json": _run_manifest(
+            run_id="run-a5-002", assembly_id="pet1-revB",
+            firmware="wroom-rev2", calibration="jaw-cal-2",
+            csv_sha256="<CURRENT_CSV_SHA>", acceptance_state="bench_passed",
+        ),
+    }
+    _, csv_sha = _write_multi_run_ledger(
+        tmp_path, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector=selector, manifests=manifests, summary={},
+    )
+    curr_manifest = {**manifests["run-a5-002.json"], "trials_csv_sha256": csv_sha}
+    expected_pass = {
+        **check_trials.summarize(
+            rows, "robot-01", run_id="run-a5-002", assembly_id="pet1-revB",
+            run_manifest=curr_manifest, csv_sha256=csv_sha,
+        ),
+        "physical_trial_count": 20,
+    }
+    (tmp_path / "docs/records/reports/physical-summary.json").write_text(
+        json.dumps(expected_pass), encoding="utf-8",
+    )
+
+    assert expected_pass["physical_acceptance_pass"] is True
+    assert expected_pass["run_manifest_verified"] is True
+    assert expected_pass["evidence_status"] == "MANIFEST_VERIFIED_PENDING_SIGNOFF"
+    assert ledger.validate_canonical_ledger(tmp_path, check_trials.summarize) == 20
+    ledger.require_recorded_physical_trials(tmp_path, check_trials.summarize, 20)
+    # Archived rows cannot inflate physical_trial_count from 20 to 40.
+    with pytest.raises(ValueError, match="positive canonical ledger count"):
+        ledger.require_recorded_physical_trials(tmp_path, check_trials.summarize, 40)
+
+    # Also verify legacy 15-column rebuild history (distinct assembly_ids, no run_id col).
+    legacy_root = tmp_path / "legacy"
+    legacy_rows = (
+        _real_run_rows(
+            run_id=None, assembly_id="pet1-revA",
+            firmware="wroom-rev1", calibration="jaw-cal-1",
+            trial_date="2026-11-20", key_successes=4, candy_successes=5,
+        )
+        + _real_run_rows(
+            run_id=None, assembly_id="pet1-revB",
+            firmware="wroom-rev2", calibration="jaw-cal-2",
+            trial_date="2026-11-25", key_successes=9, candy_successes=9,
+        )
+    )
+    _, legacy_sha = _write_multi_run_ledger(
+        legacy_root, rows=legacy_rows, headers=ledger.COLUMNS,
+        selector=selector, manifests=manifests, summary={},
+    )
+    legacy_manifest = {**manifests["run-a5-002.json"], "trials_csv_sha256": legacy_sha}
+    legacy_summary = {
+        **check_trials.summarize(
+            legacy_rows, "robot-01", assembly_id="pet1-revB",
+            run_manifest=legacy_manifest, csv_sha256=legacy_sha,
+        ),
+        "run_id": "run-a5-002",
+        "physical_trial_count": 20,
+    }
+    (legacy_root / "docs/records/reports/physical-summary.json").write_text(
+        json.dumps(legacy_summary), encoding="utf-8",
+    )
+    assert ledger.validate_canonical_ledger(legacy_root, check_trials.summarize) == 20
+
+
+def test_a08_canonical_ledger_rejects_stale_digest_mismatches_and_unarchived_runs(tmp_path):
+    check_trials = _load_check_trials()
+    old_pass = _real_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        trial_date="2026-11-20", key_successes=10, candy_successes=10,
+    )
+    current_pass = _real_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=9, candy_successes=9,
+    )
+    rows = old_pass + current_pass
+    base_selector = {
+        "schema_version": 1,
+        "robot_id": "robot-01",
+        "run_id": "run-a5-002",
+        "assembly_id": "pet1-revB",
+        "firmware": "wroom-rev2",
+        "calibration": "jaw-cal-2",
+        "trials_csv_sha256": "<CURRENT_CSV_SHA>",
+        "manifest_path": "docs/records/runs/run-a5-002.json",
+        "archived_runs": [
+            {
+                "run_id": "run-a5-001",
+                "assembly_id": "pet1-revA",
+                "manifest_path": "docs/records/runs/run-a5-001.json",
+            }
+        ],
+    }
+    base_manifests = {
+        "run-a5-001.json": _run_manifest(
+            run_id="run-a5-001", assembly_id="pet1-revA",
+            firmware="wroom-rev1", calibration="jaw-cal-1",
+            csv_sha256="3" * 64, acceptance_state="bench_passed",
+        ),
+        "run-a5-002.json": _run_manifest(
+            run_id="run-a5-002", assembly_id="pet1-revB",
+            firmware="wroom-rev2", calibration="jaw-cal-2",
+            csv_sha256="<CURRENT_CSV_SHA>", acceptance_state="bench_passed",
+        ),
+    }
+
+    # 1. Missing current-run selector on multi-run history fails closed.
+    case_no_sel = tmp_path / "no_selector"
+    _write_multi_run_ledger(
+        case_no_sel, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector=None, manifests=base_manifests,
+        summary={"robot_id": "robot-01"},
+    )
+    with pytest.raises(ValueError, match="Multiple A5 runs recorded"):
+        ledger.validate_canonical_ledger(case_no_sel, check_trials.summarize)
+
+    # 2. Mutated selector fields (stale digest, wrong firmware/cal/assembly,
+    #    unlisted archived run, path traversal, stale old manifest).
+    mutations = [
+        ("stale_csv_digest", {"trials_csv_sha256": "0" * 64}, "disagrees with trial CSV"),
+        ("wrong_firmware", {"firmware": "wroom-rev1"}, "firmware disagrees"),
+        ("wrong_calibration", {"calibration": "jaw-cal-1"}, "calibration disagrees"),
+        ("wrong_assembly", {"assembly_id": "pet1-revC"}, "assembly_id disagrees"),
+        ("unlisted_archive", {"archived_runs": []}, "Unarchived A5 runs"),
+        ("path_traversal", {"manifest_path": "../outside.json"}, "path traversal"),
+        (
+            "stale_old_manifest",
+            {"manifest_path": "docs/records/runs/run-a5-001.json"},
+            "run_id disagrees",
+        ),
+    ]
+    for name, patch, err_match in mutations:
+        case_dir = tmp_path / name
+        _write_multi_run_ledger(
+            case_dir, rows=rows, headers=ledger.RUN_COLUMNS,
+            selector={**base_selector, **patch},
+            manifests=base_manifests,
+            summary={"robot_id": "robot-01"},
+        )
+        with pytest.raises(ValueError, match=err_match):
+            ledger.validate_canonical_ledger(case_dir, check_trials.summarize)
+
+    # 3. Rebuilt robot with 0 current trials cannot pass release using archived run.
+    zero_current = tmp_path / "zero_current"
+    _write_multi_run_ledger(
+        zero_current, rows=old_pass, headers=ledger.RUN_COLUMNS,
+        selector={**base_selector, "manifest_path": None},
+        manifests=base_manifests,
+        summary={
+            **check_trials.summarize(
+                old_pass, "robot-01", run_id="run-a5-002", assembly_id="pet1-revB",
+            ),
+            "run_id": "run-a5-002",
+            "physical_trial_count": 0,
+        },
+    )
+    assert ledger.validate_canonical_ledger(zero_current, check_trials.summarize) == 0
+    with pytest.raises(ValueError, match="positive canonical ledger count"):
+        ledger.require_recorded_physical_trials(zero_current, check_trials.summarize, 20)
+
+    # 4. Mixed assemblies inside selected run-a5-002 must reject in canonical ledger.
+    mixed_current = [dict(r) for r in current_pass]
+    mixed_current[10]["assembly_id"] = "pet1-revC"
+    mixed_dir = tmp_path / "mixed_current"
+    _write_multi_run_ledger(
+        mixed_dir, rows=old_pass + mixed_current, headers=ledger.RUN_COLUMNS,
+        selector={**base_selector, "manifest_path": None},
+        manifests=base_manifests,
+        summary={"robot_id": "robot-01"},
+    )
+    with pytest.raises(ValueError, match="same firmware and calibration and physical assembly"):
+        ledger.validate_canonical_ledger(mixed_dir, check_trials.summarize)
+
+    # 5. Incomplete 18/20 current run cannot use archived passing rows to certify manifest.
+    incomplete_current = _real_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=8, candy_successes=10,
+        key_trials=range(1, 9), candy_trials=range(1, 11),
+    )
+    inc_dir = tmp_path / "incomplete_current"
+    _write_multi_run_ledger(
+        inc_dir, rows=old_pass + incomplete_current, headers=ledger.RUN_COLUMNS,
+        selector=base_selector,
+        manifests=base_manifests,
+        summary={"robot_id": "robot-01"},
+    )
+    with pytest.raises(ValueError, match="complete 10/10 passing setup"):
+        ledger.validate_canonical_ledger(inc_dir, check_trials.summarize)
+
+    # 6. Archived run with placeholder identity or mismatched archived_runs assembly_id rejects.
+    bad_arch_dir = tmp_path / "bad_archived_assembly"
+    _write_multi_run_ledger(
+        bad_arch_dir, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector={
+            **base_selector,
+            "archived_runs": [{"run_id": "run-a5-001", "assembly_id": "pet1-wrong"}],
+        },
+        manifests=base_manifests,
+        summary={"robot_id": "robot-01"},
+    )
+    with pytest.raises(ValueError, match="assembly_id disagrees with trial CSV"):
+        ledger.validate_canonical_ledger(bad_arch_dir, check_trials.summarize)
+
+    placeholder_arch = [{**r, "firmware": "unknown"} for r in old_pass]
+    placeholder_dir = tmp_path / "placeholder_archived"
+    _write_multi_run_ledger(
+        placeholder_dir, rows=placeholder_arch + current_pass, headers=ledger.RUN_COLUMNS,
+        selector={**base_selector, "manifest_path": None},
+        manifests=base_manifests,
+        summary={"robot_id": "robot-01"},
+    )
+    with pytest.raises(ValueError, match="Archived physical trial contains placeholder"):
+        ledger.validate_canonical_ledger(placeholder_dir, check_trials.summarize)
+
+    # 7. Duplicate key or non-finite number in physical-current-run.json rejects.
+    dup_dir = tmp_path / "dup_selector_key"
+    _write_multi_run_ledger(
+        dup_dir, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector={**base_selector, "manifest_path": None},
+        manifests=base_manifests,
+        summary={"robot_id": "robot-01"},
+    )
+    sel_file = dup_dir / "docs/records" / ledger.CURRENT_RUN_SELECTOR
+    sel_file.write_text(
+        sel_file.read_text(encoding="utf-8").replace("{", '{"run_id": "run-a5-001", ', 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate current-run selector key"):
+        ledger.validate_canonical_ledger(dup_dir, check_trials.summarize)
+
+
+def test_a08_canonical_cli_cannot_bypass_physical_current_run_selector(tmp_path):
+    scripts = tmp_path / "code/scripts"
+    scripts.mkdir(parents=True)
+    for name in ("check_trials.py", "physical_trial_ledger.py"):
+        shutil.copyfile(SCRIPT.parent / name, scripts / name)
+    old_pass = _real_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        trial_date="2026-11-20", key_successes=10, candy_successes=10,
+    )
+    current_fail = _real_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=6, candy_successes=6,
+    )
+    selector = {
+        "schema_version": 1,
+        "robot_id": "robot-01",
+        "run_id": "run-a5-002",
+        "assembly_id": "pet1-revB",
+        "firmware": "wroom-rev2",
+        "calibration": "jaw-cal-2",
+        "trials_csv_sha256": "<CURRENT_CSV_SHA>",
+        "manifest_path": None,
+        "archived_runs": [{"run_id": "run-a5-001", "assembly_id": "pet1-revA"}],
+    }
+    _write_multi_run_ledger(
+        tmp_path, rows=old_pass + current_fail, headers=ledger.RUN_COLUMNS,
+        selector=selector, manifests={}, summary={"robot_id": "robot-01"},
+    )
+    # Default canonical run uses physical-current-run.json and FAILS --require-pass.
+    res = subprocess.run(
+        [sys.executable, str(scripts / "check_trials.py"), "--robot", "robot-01", "--require-pass"],
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode != 0
+    cli_report = json.loads(res.stdout)
+    assert cli_report["physical_acceptance_pass"] is False
+    # Exact CLI output matches validate_canonical_ledger verbatim.
+    (tmp_path / "docs/records/reports/physical-summary.json").write_text(
+        res.stdout, encoding="utf-8",
+    )
+    assert ledger.validate_canonical_ledger(tmp_path, _load_check_trials().summarize) == 20
+
+    # Passing --run-id run-a5-001 against canonical CSV cannot bypass physical-current-run.json.
+    bypass = subprocess.run(
+        [
+            sys.executable, str(scripts / "check_trials.py"),
+            "--robot", "robot-01", "--run-id", "run-a5-001", "--require-pass",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert bypass.returncode != 0
+    assert "disagrees with current-run selector" in bypass.stderr
+
+
+def test_a08_canonical_repo_remains_at_zero_measured_trials():
+    check_trials = _load_check_trials()
+    repo_root = SCRIPT.parents[2]
+    with (repo_root / "docs/records/physical-trials.csv").open(
+        newline="", encoding="utf-8",
+    ) as stream:
+        rows = list(csv.DictReader(stream, strict=True))
+    assert rows == []
+    assert ledger.validate_canonical_ledger(repo_root, check_trials.summarize) == 0
+    with pytest.raises(ValueError, match="positive canonical ledger count"):
+        ledger.require_recorded_physical_trials(repo_root, check_trials.summarize, 0)

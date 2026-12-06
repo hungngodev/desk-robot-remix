@@ -28,6 +28,12 @@ _PLACEHOLDER_LABELS = frozenset({
 _PLACEHOLDER_PATTERNS = (
     "unit test", "test fixture", "not a real", "synthetic", "placeholder",
 )
+_ROBOT_ID_RE = re.compile(r"[a-zA-Z0-9_-]{1,40}")
+_CANONICAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
+
+
+def _is_canonical_id(value: object) -> bool:
+    return type(value) is str and _CANONICAL_ID_RE.fullmatch(value) is not None
 
 
 def _finite_measurement(row, field, *, positive=False, max_value=None):
@@ -63,6 +69,7 @@ def _validate_run_manifest(
     assembly_id: str,
     firmware: str,
     calibration: str,
+    run_id: str | None = None,
     csv_sha256: str | None = None,
 ) -> dict:
     """Bind scored CSV trials to an immutable commit, calibration, and reviewer record."""
@@ -77,6 +84,13 @@ def _validate_run_manifest(
                or not manifest[key].strip()]
     if missing:
         raise ValueError(f"Incomplete A5 run manifest fields: {', '.join(missing)}")
+    manifest_run_id = manifest["run_id"].strip()
+    if not _is_canonical_id(manifest_run_id):
+        raise ValueError("A5 run manifest run_id must be a canonical identifier")
+    if _is_placeholder_label(manifest_run_id):
+        raise ValueError("A5 run manifest run_id uses a placeholder identity")
+    if run_id is not None and manifest_run_id != run_id:
+        raise ValueError("A5 run manifest run_id disagrees with selected trial run")
     for key in ("commit_sha", "calibration_sha"):
         sha = manifest[key].strip()
         if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
@@ -109,7 +123,7 @@ def _validate_run_manifest(
         ):
             raise ValueError("A5 run manifest elapsed_ms must be finite and nonnegative")
     return {
-        "run_id": manifest["run_id"].strip(),
+        "run_id": manifest_run_id,
         "commit_sha": manifest["commit_sha"].strip(),
         "calibration_sha": manifest["calibration_sha"].strip(),
         "reviewer": manifest["reviewer"].strip(),
@@ -118,24 +132,98 @@ def _validate_run_manifest(
     }
 
 
-def summarize(rows, robot_id, *, run_manifest=None, csv_sha256=None):
+def _scope_robot_rows(
+    rows: list[dict],
+    robot_rows: list[dict],
+    robot_id: str,
+    *,
+    run_id: str | None,
+    assembly_id: str | None,
+) -> tuple[list[dict], list[dict], str, bool]:
+    """Select one explicit run while keeping archived runs separate and non-interfering."""
+    has_run_id = any("run_id" in r for r in robot_rows)
+    if run_id is not None:
+        if robot_rows and any("run_id" not in r for r in robot_rows):
+            raise ValueError("A5 trial requires a canonical run_id when selecting by run_id")
+        if any(not _is_canonical_id(r.get("run_id")) for r in robot_rows):
+            raise ValueError("A5 trial requires a canonical run_id")
+        if any(r.get("run_id") == run_id and r["robot_id"] != robot_id for r in rows):
+            raise ValueError("Selected A5 run_id belongs to multiple robot_ids")
+        # Scope ONLY by run_id (never also filter by assembly_id) so mixed
+        # assemblies within one selected run remain visible and are rejected.
+        scoped = [r for r in robot_rows if r["run_id"] == run_id]
+        archived = [r for r in robot_rows if r["run_id"] != run_id]
+        return scoped, archived, "run_id", has_run_id
+    if assembly_id is not None:
+        if any(not _is_canonical_id(r.get("assembly_id")) for r in robot_rows):
+            raise ValueError("A5 trial requires a canonical physical assembly_id")
+        if has_run_id and any(not _is_canonical_id(r.get("run_id")) for r in robot_rows):
+            raise ValueError("A5 trial requires a canonical run_id")
+        scoped = [r for r in robot_rows if r["assembly_id"] == assembly_id]
+        archived = [r for r in robot_rows if r["assembly_id"] != assembly_id]
+        if has_run_id and len({r["run_id"] for r in scoped}) > 1:
+            raise ValueError(
+                "Multiple A5 runs exist for selected assembly; select an explicit run_id"
+            )
+        return scoped, archived, "assembly_id", has_run_id
+    if has_run_id:
+        if any(not _is_canonical_id(r.get("run_id")) for r in robot_rows):
+            raise ValueError("A5 trial requires a canonical run_id")
+        if len({r["run_id"] for r in robot_rows}) > 1:
+            raise ValueError(
+                "Multiple A5 runs recorded for robot; select an explicit current run_id"
+            )
+    return robot_rows, [], "single_run", has_run_id
+
+
+def summarize(
+    rows,
+    robot_id,
+    *,
+    run_id=None,
+    assembly_id=None,
+    run_manifest=None,
+    csv_sha256=None,
+):
     # Match RobotConfig.id. A blank or misspelled source label must never
     # certify a physical gripper as a configured robot or silently discard
     # a failed attempt from that robot's population.
     def valid_robot_id(value: object) -> bool:
-        return (
-            type(value) is str
-            and re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", value) is not None
-        )
+        return type(value) is str and _ROBOT_ID_RE.fullmatch(value) is not None
+
     if not valid_robot_id(robot_id) or any(
         not valid_robot_id(row.get("robot_id")) for row in rows
     ):
         raise ValueError("Invalid A5 trial robot identity")
+    if run_id is not None and not _is_canonical_id(run_id):
+        raise ValueError("Invalid A5 run selector: run_id")
+    if assembly_id is not None and not _is_canonical_id(assembly_id):
+        raise ValueError("Invalid A5 run selector: assembly_id")
+    if run_manifest is not None:
+        if not isinstance(run_manifest, dict):
+            raise ValueError("Invalid A5 run manifest")
+        if (
+            run_id is not None
+            and isinstance(run_manifest.get("run_id"), str)
+            and run_manifest["run_id"].strip() != run_id
+        ):
+            raise ValueError("A5 run manifest run_id disagrees with selected trial run")
+        if (
+            assembly_id is not None
+            and isinstance(run_manifest.get("assembly_id"), str)
+            and run_manifest["assembly_id"].strip() != assembly_id
+        ):
+            raise ValueError("A5 run manifest assembly_id disagrees with selected assembly_id")
+
+    robot_rows = [r for r in rows if r["robot_id"] == robot_id]
     # Every recorded attempt for this robot belongs to an A5 population.
     # An unexpected category cannot silently vanish from the denominator.
-    if any(r["robot_id"] == robot_id and r["category"] not in ("key", "candy")
-           for r in rows):
+    if any(r.get("category") not in ("key", "candy") for r in robot_rows):
         raise ValueError("Unrecognized physical trial category for selected robot")
+
+    scoped_rows, archived_rows, selector_mode, has_run_id = _scope_robot_rows(
+        rows, robot_rows, robot_id, run_id=run_id, assembly_id=assembly_id,
+    )
     result = {}
     # A5 is one acceptance run for one fitted robot, not an average of
     # attempts from different firmware images or jaw calibrations.
@@ -144,7 +232,7 @@ def summarize(rows, robot_id, *, run_manifest=None, csv_sha256=None):
     # Same configured ID can survive a chassis, gripper or power rebuild.
     # A5 counts a single fitted physical assembly, not mixed hardware trials.
     for category in ("key", "candy"):
-        selected = [r for r in rows if r["robot_id"] == robot_id and r["category"] == category]
+        selected = [r for r in scoped_rows if r["category"] == category]
         # CSV evidence names exactly ten attempts. Python int() silently
         # accepts "0_1", "01", whitespace, booleans and fractional numeric
         # values; none are an unambiguous physical trial label.
@@ -166,7 +254,10 @@ def summarize(rows, robot_id, *, run_manifest=None, csv_sha256=None):
                 raise ValueError(
                     "Record real object, mass, date and configuration for every attempt"
                 )
-            for k in ("object_description", "firmware", "calibration", "assembly_id"):
+            identity_keys = ("object_description", "firmware", "calibration", "assembly_id")
+            if "run_id" in r:
+                identity_keys += ("run_id",)
+            for k in identity_keys:
                 val = r.get(k)
                 if isinstance(val, str) and _is_placeholder_label(val):
                     placeholder_fields.add(k)
@@ -179,11 +270,10 @@ def summarize(rows, robot_id, *, run_manifest=None, csv_sha256=None):
             # A future-dated record cannot prove a completed physical trial.
             if trial_date > date.today():
                 raise ValueError("Future physical trial date")
-            assembly_id = r.get("assembly_id")
-            if (type(assembly_id) is not str or re.fullmatch(
-                    r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", assembly_id) is None):
+            row_assembly_id = r.get("assembly_id")
+            if not _is_canonical_id(row_assembly_id):
                 raise ValueError("A5 trial requires a canonical physical assembly_id")
-            setup = (r["firmware"].strip(), r["calibration"].strip(), assembly_id)
+            setup = (r["firmware"].strip(), r["calibration"].strip(), row_assembly_id)
             if accepted_setup is None:
                 accepted_setup = setup
             elif setup != accepted_setup:
@@ -220,7 +310,15 @@ def summarize(rows, robot_id, *, run_manifest=None, csv_sha256=None):
     outcome_pass = all(r["passed"] for r in result.values())
     firmware = accepted_setup[0] if accepted_setup is not None else None
     calibration = accepted_setup[1] if accepted_setup is not None else None
-    assembly_id = accepted_setup[2] if accepted_setup is not None else None
+    scored_assembly_id = accepted_setup[2] if accepted_setup is not None else None
+    if assembly_id is not None and scored_assembly_id is not None:
+        if scored_assembly_id != assembly_id:
+            raise ValueError("Selected A5 run assembly_id disagrees with selector")
+    scored_run_id = (
+        run_id
+        if run_id is not None
+        else (scoped_rows[0]["run_id"] if scoped_rows and has_run_id else None)
+    )
 
     manifest_summary = None
     manifest_verified = False
@@ -235,18 +333,35 @@ def summarize(rows, robot_id, *, run_manifest=None, csv_sha256=None):
         manifest_summary = _validate_run_manifest(
             run_manifest,
             robot_id=robot_id,
-            assembly_id=assembly_id,
+            assembly_id=scored_assembly_id,
             firmware=firmware,
             calibration=calibration,
+            run_id=scored_run_id,
             csv_sha256=csv_sha256,
         )
         manifest_verified = True
 
+    archived_run_ids = sorted({
+        r["run_id"] for r in archived_rows if _is_canonical_id(r.get("run_id"))
+    })
+    archived_assembly_ids = sorted({
+        r["assembly_id"] for r in archived_rows if _is_canonical_id(r.get("assembly_id"))
+    })
+
     return {
         "robot_id": robot_id,
-        "assembly_id": assembly_id,
+        "run_id": scored_run_id,
+        "assembly_id": scored_assembly_id,
         "firmware": firmware,
         "calibration": calibration,
+        "run_selector": {
+            "mode": selector_mode,
+            "run_id": run_id,
+            "assembly_id": assembly_id,
+        },
+        "archived_trial_count": len(archived_rows),
+        "archived_run_ids": archived_run_ids,
+        "archived_assembly_ids": archived_assembly_ids,
         "categories": result,
         # Outcome score is distinct from manifest-backed qualification evidence.
         "outcome_score_only": not manifest_verified,
@@ -270,6 +385,9 @@ if __name__ == "__main__":
     p.add_argument("--file", type=Path, default=None)
     p.add_argument("--config", type=Path, default=None)
     p.add_argument("--robot", default="robot-01")
+    p.add_argument("--run-id", default=None)
+    p.add_argument("--assembly-id", default=None)
+    p.add_argument("--current-run", type=Path, default=None)
     p.add_argument("--run-manifest", type=Path, default=None)
     p.add_argument("--require-pass", action="store_true")
     p.add_argument("--require-manifest", action="store_true")
@@ -296,8 +414,15 @@ if __name__ == "__main__":
             parse_constant=_finite_json_float,
             parse_float=_finite_json_float,
         )
-    if args.require_manifest and manifest_data is None:
-        raise ValueError("Qualified A5 evidence requires --run-manifest")
+    canonical_selector = default_trials.parent / "physical-current-run.json"
+    selector_path = args.current_run
+    if (
+        selector_path is None
+        and canonical
+        and args.robot == "robot-01"
+        and canonical_selector.exists()
+    ):
+        selector_path = canonical_selector
     with args.file.open(newline="", encoding="utf-8") as stream:
         reader = csv.DictReader(stream, strict=True)
         headers = reader.fieldnames
@@ -311,18 +436,51 @@ if __name__ == "__main__":
         if any(None in row or any(value is None for value in row.values())
                for row in rows):
             raise ValueError("A5 physical trial CSV row length differs from header")
-        if canonical or manifest_data is not None:
+        if canonical or manifest_data is not None or selector_path is not None:
             from physical_trial_ledger import validate_physical_rows
 
             validate_physical_rows(headers, rows)
-        result = summarize(
-            rows, args.robot,
-            run_manifest=manifest_data, csv_sha256=csv_digest,
-        )
-    if canonical:
-        if result["placeholder_identities"]:
-            raise ValueError("Canonical physical trial contains placeholder identities")
-        result["physical_trial_count"] = sum(row["robot_id"] == args.robot for row in rows)
+        if selector_path is not None:
+            from physical_trial_ledger import score_selected_current_run
+
+            selector_root = (
+                selector_path.resolve().parents[2]
+                if (
+                    selector_path.resolve().parent.name == "records"
+                    and selector_path.resolve().parent.parent.name == "docs"
+                )
+                else selector_path.resolve().parent
+            )
+            result = score_selected_current_run(
+                root=selector_root,
+                selector_path=selector_path,
+                rows=rows,
+                headers=headers,
+                csv_sha256=csv_digest,
+                summarize=summarize,
+                robot_id=args.robot,
+                explicit_run_id=args.run_id,
+                explicit_assembly_id=args.assembly_id,
+                explicit_manifest=manifest_data,
+                require_manifest=args.require_manifest,
+            )
+        else:
+            if args.require_manifest and manifest_data is None:
+                raise ValueError("Qualified A5 evidence requires --run-manifest")
+            result = summarize(
+                rows,
+                args.robot,
+                run_id=args.run_id,
+                assembly_id=args.assembly_id,
+                run_manifest=manifest_data,
+                csv_sha256=csv_digest,
+            )
+            if canonical:
+                if result["placeholder_identities"]:
+                    raise ValueError("Canonical physical trial contains placeholder identities")
+                result["physical_trial_count"] = sum(
+                    cat["attempts"] for cat in result["categories"].values()
+                )
     print(json.dumps(result, indent=2))
     if args.require_pass and not result["physical_acceptance_pass"]:
         p.exit(1, "Physical trial target has not been met.\n")

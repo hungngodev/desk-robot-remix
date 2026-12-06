@@ -966,7 +966,7 @@ Keep optional module reports separate from physical core acceptance. No physical
 
 ## Evidence record contract and template
 
-Use `docs/records/physical-trials.csv` for actual trial rows; do not overwrite its schema. A useful accompanying run manifest records:
+Use `docs/records/physical-trials.csv` for actual trial rows; do not overwrite its schema with ad hoc columns (the canonical 15-column schema or the exact 16-column `run_id`-prefixed multi-run schema are accepted by `physical_trial_ledger.py`). When the same robot is rebuilt or retested, retain prior measured rows in `docs/records/physical-trials.csv` and prior manifests under `docs/records/runs/`, and make exactly one current run explicit via `docs/records/physical-current-run.json` (binding `schema_version: 1`, `robot_id`, `run_id`, `assembly_id`, `firmware`, `calibration`, the current `trials_csv_sha256`, optional `manifest_path`, and `archived_runs`). Archived runs remain audited for provenance and chronology and can never fill the current run's 20-attempt denominator, conceal a failed current attempt, or certify a rebuilt robot. A useful accompanying run manifest records:
 
 ```text
 run_id, timestamp, commit_sha, robot_id, build_and_tool_versions, board_revisions,

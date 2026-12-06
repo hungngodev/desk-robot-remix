@@ -77,6 +77,22 @@ CSV SHA-256, firmware, calibration, assembly, commit and named reviewer. The
 script reports `MANIFEST_VERIFIED_PENDING_SIGNOFF`, not completed physical
 signoff, even when the manifest and outcome score pass.
 
+When the same robot (for example `robot-01`) is rebuilt or retested, keep all
+prior measured rows in `docs/records/physical-trials.csv` and keep each prior
+run manifest under `docs/records/runs/` instead of deleting or overwriting
+earlier history. Prefix the CSV header with `run_id` when multiple runs share
+the same `assembly_id` (for example after a firmware or calibration retest);
+distinct `assembly_id`s across rebuilds are also accepted on the 15-column
+header. Designate the single commissioned current run explicitly in
+`docs/records/physical-current-run.json` (binding `schema_version`, `robot_id`,
+`run_id`, `assembly_id`, `firmware`, `calibration`, `trials_csv_sha256`,
+optional `manifest_path`, and `archived_runs`), or pass `--run-id`,
+`--assembly-id`, or `--current-run PATH` to `check_trials.py`. Scoring a
+multi-run CSV without an explicit selector fails closed; archived runs can never
+fill a missing or failed current run's 20-attempt denominator, conceal a failed
+current attempt, or count as signoff after a rebuild. Mixed assemblies or
+repeated trial numbers `1..10` within the selected run are always rejected.
+
 Allowed remedies are small jaw tips, clearances, spacers and brackets. Fusion MCP
 must be available before CAD editing; inspect the active design and preserve
 originals. No CAD changes have been made. A new arm/chassis is outside this plan.
