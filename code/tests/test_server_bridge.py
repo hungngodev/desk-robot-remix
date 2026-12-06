@@ -4751,3 +4751,492 @@ async def test_create_app_uses_module_handlers_isolates_tokens_and_reports_drain
         assert int_body["flush_generation"] == bridge.interrupt_generation["mac-01"]
         assert int_body["audible_stop_verified"] is False
         assert len(sent_frames) >= 1
+
+
+def _load_real_native_omni_for_bridge(monkeypatch):
+    """Load real desk_robot_native_omni bound to the active test bridge module."""
+    overlay_dir = Path(__file__).resolve().parents[1] / "laptop/server/overlay"
+    monkeypatch.syspath_prepend(str(overlay_dir))
+    spec = importlib.util.spec_from_file_location(
+        "desk_robot_native_omni", overlay_dir / "desk_robot_native_omni.py",
+    )
+    omni = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "desk_robot_native_omni", omni)
+    spec.loader.exec_module(omni)
+    return omni
+
+
+def _make_claim_grant(
+    bridge, *, device_id: str, lease_id: str, started_mono: float,
+    started_cont: float | None, source_age_s: float = 0.1, max_age_s: float = 0.5,
+) -> dict[str, object]:
+    return {
+        "claim_kind": "fuel_receipt",
+        "device_id": device_id,
+        "lease_id": lease_id,
+        "source_age_s": source_age_s,
+        "max_age_s": max_age_s,
+        "started_mono": started_mono,
+        **(
+            {"started_cont": started_cont}
+            if bridge.continuous_clock_supported()
+            else {}
+        ),
+    }
+
+
+@pytest.mark.parametrize("stage", [
+    "bad_schema", "bad_timing", "mismatch", "pre_expired",
+    "speaker_lock", "encoding", "non_measured",
+])
+async def test_b03_speak_claim_grant_validation_and_queue_encode_expiry(
+    bridge, monkeypatch, stage,
+):
+    """B03/#604: /speak validates claim_grant and enforces expiry in queue & encode."""
+    base_mono = time.monotonic
+    base_cont = bridge.continuous_monotonic
+    offsets = [0.0, 0.0]
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: base_mono() + offsets[0])
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: base_cont() + offsets[1])
+
+    ids, handlers = fleet_handlers(bridge, monkeypatch)
+    monkeypatch.setattr(bridge, "_native_adapter", lambda: None)
+    monkeypatch.setattr(bridge, "wav_audio", lambda value: b"RIFF")
+
+    encode_entered, encode_release = asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    async def fake_encode(audio):
+        encode_entered.set()
+        if stage == "encoding":
+            await encode_release.wait()
+        return [b"opus-frame"]
+
+    async def fake_transmit(connection, text, frames, *, passive=False, claim_grant=None):
+        _ = connection, frames, passive
+        delivered.append((text, claim_grant))
+
+    monkeypatch.setattr(bridge, "encode_opus_owned", fake_encode)
+    monkeypatch.setattr(bridge, "transmit", fake_transmit)
+
+    app = bridge.create_app()
+    headers = {"Authorization": "Bearer " + bridge.os.environ["DESK_ROBOT_SPEECH_TOKEN"]}
+    async with TestClient(TestServer(app)) as client:
+        lease_id = secrets.token_hex(16)
+        resp = await client.post("/session", headers=headers, json={
+            "device_ids": ids, "enabled": True, "lease_id": lease_id,
+        })
+        assert resp.status == 200
+
+        now_mono, now_cont = bridge.time.monotonic(), bridge.continuous_monotonic()
+        if stage == "bad_schema":
+            for bad in (
+                "not-a-dict",
+                {"claim_kind": "fuel_receipt", "device_id": ids[0]},
+                {**_make_claim_grant(
+                    bridge, device_id=ids[0], lease_id=lease_id,
+                    started_mono=now_mono, started_cont=now_cont,
+                ), "extra": 1},
+                {**_make_claim_grant(
+                    bridge, device_id=ids[0], lease_id=lease_id,
+                    started_mono=now_mono, started_cont=now_cont,
+                ), "turn_id": True},
+            ):
+                bad_resp = await client.post("/speak", headers=headers, json={
+                    "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
+                    "wav_base64": "", "claim_grant": bad,
+                })
+                assert bad_resp.status == 400
+            assert delivered == []
+            return
+
+        if stage == "bad_timing":
+            bad_clock = _make_claim_grant(
+                bridge, device_id=ids[0], lease_id=lease_id,
+                started_mono=-1.0, started_cont=now_cont,
+            )
+            bad_resp = await client.post("/speak", headers=headers, json={
+                "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
+                "wav_base64": "", "claim_grant": bad_clock,
+            })
+            assert bad_resp.status == 400
+            if bridge.continuous_clock_supported():
+                missing_cont = _make_claim_grant(
+                    bridge, device_id=ids[0], lease_id=lease_id,
+                    started_mono=now_mono, started_cont=now_cont,
+                )
+                del missing_cont["started_cont"]
+                bad_resp2 = await client.post("/speak", headers=headers, json={
+                    "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
+                    "wav_base64": "", "claim_grant": missing_cont,
+                })
+                assert bad_resp2.status == 400
+            assert delivered == []
+            return
+
+        if stage == "mismatch":
+            wrong_dev = _make_claim_grant(
+                bridge, device_id=ids[1], lease_id=lease_id,
+                started_mono=now_mono, started_cont=now_cont,
+            )
+            r1 = await client.post("/speak", headers=headers, json={
+                "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
+                "wav_base64": "", "claim_grant": wrong_dev,
+            })
+            assert r1.status == 409
+            wrong_lease = _make_claim_grant(
+                bridge, device_id=ids[0], lease_id=secrets.token_hex(16),
+                started_mono=now_mono, started_cont=now_cont,
+            )
+            r2 = await client.post("/speak", headers=headers, json={
+                "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
+                "wav_base64": "", "claim_grant": wrong_lease,
+            })
+            assert r2.status == 409
+            assert delivered == []
+            return
+
+        if stage == "pre_expired":
+            grant = _make_claim_grant(
+                bridge, device_id=ids[0], lease_id=lease_id,
+                started_mono=now_mono - 0.5, started_cont=now_cont - 0.5,
+            )
+            r = await client.post("/speak", headers=headers, json={
+                "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
+                "wav_base64": "", "claim_grant": grant,
+            })
+            assert r.status == 409
+            assert delivered == []
+            return
+
+        if stage == "non_measured":
+            offsets[0] += 1.0
+            offsets[1] += 1.0
+            r = await client.post("/speak", headers=headers, json={
+                "device_id": ids[0], "lease_id": lease_id, "text": "Desk looks quiet.",
+                "wav_base64": "",
+            })
+            assert r.status == 200
+            assert delivered == [("Desk looks quiet.", None)]
+            return
+
+        grant = _make_claim_grant(
+            bridge, device_id=ids[0], lease_id=lease_id,
+            started_mono=now_mono, started_cont=now_cont,
+        )
+        if stage == "speaker_lock":
+            await bridge.speaker_lock.acquire()
+            try:
+                pending = asyncio.create_task(client.post("/speak", headers=headers, json={
+                    "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
+                    "wav_base64": "", "claim_grant": grant,
+                }))
+                await asyncio.sleep(0.05)
+                offsets[0] += 0.45
+                offsets[1] += 0.45
+            finally:
+                bridge.speaker_lock.release()
+            r = await asyncio.wait_for(pending, timeout=2)
+            assert r.status == 409
+            assert not encode_entered.is_set()
+            assert delivered == []
+            return
+
+        pending = asyncio.create_task(client.post("/speak", headers=headers, json={
+            "device_id": ids[0], "lease_id": lease_id, "text": "Battery 12%",
+            "wav_base64": "", "claim_grant": grant,
+        }))
+        try:
+            await asyncio.wait_for(encode_entered.wait(), timeout=2)
+            offsets[0] += 0.45
+            offsets[1] += 0.45
+            encode_release.set()
+            r = await asyncio.wait_for(pending, timeout=2)
+            assert r.status == 409
+            assert delivered == []
+        finally:
+            encode_release.set()
+
+
+@pytest.mark.parametrize("stage", [
+    "cutover", "start_lock", "sentence_start", "first_opus",
+    "opus_packet_2", "suspend_only", "fresh_positive",
+])
+async def test_b03_transmit_and_native_send_lock_enforce_claim_deadline(
+    bridge, monkeypatch, stage,
+):
+    """B03/#604: bridge.transmit and real native device lock reject expired claims atomically."""
+    base_mono = time.monotonic
+    base_cont = bridge.continuous_monotonic
+    offsets = [0.0, 0.0]
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: base_mono() + offsets[0])
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: base_cont() + offsets[1])
+
+    monkeypatch.setenv(
+        "DESK_ROBOT_DEVICE_MAP",
+        json.dumps({"robot-01": "mac-01", "robot-02": "mac-02"}),
+    )
+    omni = _load_real_native_omni_for_bridge(monkeypatch)
+    monkeypatch.setattr(omni.time, "monotonic", lambda: base_mono() + offsets[0])
+    monkeypatch.setattr(bridge, "_native_adapter", lambda: omni)
+
+    sent = []
+    lock_entered, lock_release = asyncio.Event(), asyncio.Event()
+    current = conn("mac-01")
+    current.conn_from_mqtt_gateway = False
+    current.session_id = "s-b03"
+    cleared = []
+    current.clearSpeakStatus = lambda: cleared.append(True)
+
+    class Socket:
+        async def send(self, payload):
+            sent.append(payload)
+
+    current.websocket = Socket()
+    bridge.register(current)
+    bridge.register(conn("mac-02"))
+    bridge.lease_ids = frozenset({"mac-01"})
+    bridge.lease_token = "t" * 32
+    bridge.lease_until = bridge.time.monotonic() + 30
+
+    async def send_tts(connection, state, text=None):
+        await connection.websocket.send(json.dumps({
+            "type": "tts", "state": state,
+            **({"text": text} if text is not None else {}),
+        }))
+
+    monkeypatch.setitem(
+        sys.modules, "core.handle.sendAudioHandle",
+        SimpleNamespace(send_tts_message=send_tts),
+    )
+
+    # Cutover barrier holds native.begin_external_speech while claim expires.
+    if stage == "cutover":
+        orig_begin = omni.begin_external_speech
+
+        async def blocked_begin(c, *, passive=False):
+            ok = await orig_begin(c, passive=passive)
+            offsets[0] += 0.45
+            offsets[1] += 0.45
+            return ok
+
+        monkeypatch.setattr(omni, "begin_external_speech", blocked_begin)
+    elif stage == "start_lock":
+        # Hold the actual native device send lock before START arrives,
+        # advance the clock while contended, then release the lock.
+        await omni._external_device_send_lock(current).acquire()
+        orig_ctrl = omni.send_external_tts_control
+
+        async def contended_ctrl(c, generation, send, *, terminal=False, pre_send_check=None):
+            if not terminal and not lock_entered.is_set():
+                lock_entered.set()
+
+                async def release_after_expiry():
+                    await asyncio.sleep(0.02)
+                    offsets[0] += 0.45
+                    offsets[1] += 0.45
+                    omni._external_device_send_lock(c).release()
+
+                asyncio.create_task(release_after_expiry())
+            return await orig_ctrl(
+                c, generation, send, terminal=terminal, pre_send_check=pre_send_check,
+            )
+
+        monkeypatch.setattr(omni, "send_external_tts_control", contended_ctrl)
+    elif stage == "sentence_start":
+        orig_ctrl = omni.send_external_tts_control
+        calls = [0]
+
+        async def sentence_ctrl(c, generation, send, *, terminal=False, pre_send_check=None):
+            if not terminal:
+                calls[0] += 1
+                if calls[0] == 2:
+                    offsets[0] += 0.45
+                    offsets[1] += 0.45
+            return await orig_ctrl(
+                c, generation, send, terminal=terminal, pre_send_check=pre_send_check,
+            )
+
+        monkeypatch.setattr(omni, "send_external_tts_control", sentence_ctrl)
+    elif stage in {"first_opus", "opus_packet_2", "suspend_only"}:
+        orig_opus = omni.send_external_opus
+        opus_calls = [0]
+        target_call = 1 if stage == "first_opus" else 2
+
+        async def contended_opus(c, packet, generation, *, pre_send_check=None):
+            opus_calls[0] += 1
+            if opus_calls[0] == target_call:
+                # Hold the actual device send lock while the deadline expires.
+                await omni._external_device_send_lock(c).acquire()
+
+                async def release_after_expiry():
+                    await asyncio.sleep(0.02)
+                    if stage == "suspend_only":
+                        offsets[1] += 0.45
+                    else:
+                        offsets[0] += 0.45
+                        offsets[1] += 0.45
+                    lock_release.set()
+                    omni._external_device_send_lock(c).release()
+
+                asyncio.create_task(release_after_expiry())
+            return await orig_opus(
+                c, packet, generation, pre_send_check=pre_send_check,
+            )
+
+        monkeypatch.setattr(omni, "send_external_opus", contended_opus)
+
+    grant = _make_claim_grant(
+        bridge, device_id="mac-01", lease_id=bridge.lease_token,
+        started_mono=bridge.time.monotonic(),
+        started_cont=bridge.continuous_monotonic(),
+    )
+    if stage == "fresh_positive":
+        await bridge.transmit(current, "Battery at 12%", [b"pkt1", b"pkt2"], claim_grant=grant)
+        states = [json.loads(item)["state"] for item in sent if isinstance(item, str)]
+        opus = [item for item in sent if isinstance(item, bytes)]
+        assert states == ["start", "sentence_start", "stop"]
+        assert opus == [b"pkt1", b"pkt2"]
+    else:
+        with pytest.raises(RuntimeError, match="expired"):
+            await bridge.transmit(
+                current, "Battery at 12%", [b"pkt1", b"pkt2"], claim_grant=grant,
+            )
+        states = [json.loads(item)["state"] for item in sent if isinstance(item, str)]
+        opus = [item for item in sent if isinstance(item, bytes)]
+        if stage == "cutover":
+            assert sent == []
+            assert cleared == []
+        elif stage == "start_lock":
+            assert states == ["stop"]
+            assert opus == []
+        elif stage == "sentence_start":
+            assert states == ["start", "stop"]
+            assert opus == []
+        elif stage == "first_opus":
+            assert states == ["start", "sentence_start", "stop"]
+            assert opus == []
+        else:
+            assert states == ["start", "sentence_start", "stop"]
+            assert opus == [b"pkt1"]
+    assert omni._external_speaker_owner is None
+    assert bridge.active_device_id is None
+
+
+async def test_b03_expired_claim_stop_failure_retains_owner_and_preserves_peer_p2(
+    bridge, monkeypatch,
+):
+    """STOP failure on expired claim keeps owner blocked; passive expiry spares P2 & budget."""
+    base_mono = time.monotonic
+    base_cont = bridge.continuous_monotonic
+    offsets = [0.0, 0.0]
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: base_mono() + offsets[0])
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: base_cont() + offsets[1])
+
+    monkeypatch.setenv(
+        "DESK_ROBOT_DEVICE_MAP",
+        json.dumps({"robot-01": "mac-01", "robot-02": "mac-02"}),
+    )
+    omni = _load_real_native_omni_for_bridge(monkeypatch)
+    monkeypatch.setattr(omni.time, "monotonic", lambda: base_mono() + offsets[0])
+    monkeypatch.setattr(bridge, "_native_adapter", lambda: omni)
+
+    sent = []
+    fail_stop = True
+
+    class Socket:
+        async def send(self, payload):
+            if isinstance(payload, str) and '"stop"' in payload and fail_stop:
+                raise ConnectionError("stop timed out")
+            sent.append(payload)
+
+    def make_dev(dev_id: str):
+        c = conn(dev_id)
+        c.conn_from_mqtt_gateway = False
+        c.session_id = f"sess-{dev_id}"
+        c.clearSpeakStatus = lambda: None
+        c.websocket = Socket()
+        return c
+
+    c1, c2 = make_dev("mac-01"), make_dev("mac-02")
+    bridge.register(c1)
+    bridge.register(c2)
+    bridge.lease_ids = frozenset({"mac-01"})
+    bridge.lease_token = "t" * 32
+    bridge.lease_until = bridge.time.monotonic() + 30
+
+    async def send_tts(connection, state, text=None):
+        await connection.websocket.send(json.dumps({
+            "type": "tts", "state": state,
+            **({"text": text} if text is not None else {}),
+        }))
+
+    monkeypatch.setitem(
+        sys.modules, "core.handle.sendAudioHandle",
+        SimpleNamespace(send_tts_message=send_tts),
+    )
+
+    # 1. Failed terminal STOP on expired claim preserves _output_owner_unverified.
+    orig_opus = omni.send_external_opus
+
+    async def expire_before_opus(c, packet, generation, *, pre_send_check=None):
+        offsets[0] += 0.45
+        offsets[1] += 0.45
+        return await orig_opus(c, packet, generation, pre_send_check=pre_send_check)
+
+    monkeypatch.setattr(omni, "send_external_opus", expire_before_opus)
+    grant1 = _make_claim_grant(
+        bridge, device_id="mac-01", lease_id=bridge.lease_token,
+        started_mono=bridge.time.monotonic(),
+        started_cont=bridge.continuous_monotonic(),
+    )
+    with pytest.raises(ConnectionError, match="stop timed out"):
+        await bridge.transmit(c1, "Battery 12%", [b"pkt1"], claim_grant=grant1)
+    assert omni._output_owner_unverified == "mac-01"
+    assert await omni.begin_external_speech(c1) is False
+
+    # Recover uncertain owner via bounded human preemption STOP once transport works.
+    fail_stop = False
+    await omni.preempt_others_for_human(c2)
+    assert omni._output_owner_unverified is None
+
+    # 2. Passive claim expiring at start lock never burns passive budget or preempts peer P2.
+    monkeypatch.setattr(omni, "send_external_opus", orig_opus)
+    c2.client_listen_mode = "realtime"
+    peer = omni.NativeOmniSession(
+        c2, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    omni._sessions["mac-02"] = peer
+    peer._tool_speech_turn = peer._readonly_turn
+    grant2 = _make_claim_grant(
+        bridge, device_id="mac-01", lease_id=bridge.lease_token,
+        started_mono=bridge.time.monotonic(),
+        started_cont=bridge.continuous_monotonic(),
+    )
+    with pytest.raises(RuntimeError, match="Live human/native tool speech"):
+        await bridge.transmit(
+            c1, "Battery 12%", [b"pkt1"], passive=True, claim_grant=grant2,
+        )
+    assert omni._last_passive_speech_started_at == float("-inf")
+    assert peer._tool_speech_turn == peer._readonly_turn
+
+    # 3. Clear peer P2, then simulate real VAD during expired passive claim: urgent flush fires.
+    peer._tool_speech_turn = None
+    sent.clear()
+    c1.client_listen_mode = "realtime"
+    c1.device_aec_measured = True
+    assert bridge.record_human_voice(c1, "speech_start")
+    offsets[0] += 0.45
+    offsets[1] += 0.45
+    grant3 = _make_claim_grant(
+        bridge, device_id="mac-01", lease_id=bridge.lease_token,
+        started_mono=bridge.time.monotonic() - 0.5,
+        started_cont=bridge.continuous_monotonic() - 0.5,
+    )
+    with pytest.raises(RuntimeError, match="expired"):
+        await bridge.transmit(
+            c1, "Battery 12%", [b"pkt1"], passive=True, claim_grant=grant3,
+        )
+    assert omni._last_passive_speech_started_at == float("-inf")
+    assert bridge.human_speech_active()

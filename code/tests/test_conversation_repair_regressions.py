@@ -65,6 +65,11 @@ async def test_completed_fuel_transmission_remains_deduped_after_receipt_expiry(
 
     class Speaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
+        supports_claim_deadlines = True
+
+        async def say(self, robot, text, *, permission_check=None, claim_deadline=None):
+            _ = claim_deadline
+            await super().say(robot, text, permission_check=permission_check)
 
         @asynccontextmanager
         async def session(self, robots, *, passive=False):
@@ -705,3 +710,268 @@ async def test_proactive_entrypoint_keeps_grounded_sight_and_blocks_wrong_range(
         assert len(speaker.spoken) == int(camera_derived and phrase == "I see a key.")
     finally:
         await pet.close()
+
+
+@pytest.mark.asyncio
+async def test_b03_hardware_speaker_without_claim_deadline_fails_closed(fleet, tmp_path):
+    """Hardware speaker lacking supports_claim_deadlines refuses measured fuel speech."""
+    fleet.mode = "hardware"
+    fleet.voice_memory_tools_enabled = True
+
+    class Head:
+        async def aux_status(self):
+            return {
+                "robot_id": "robot-01",
+                "force": {"boot_id": 7},
+                "proximity": {"boot_id": 7},
+                "power": {
+                    "fuel_valid": True, "fuel_seq": 1,
+                    "fuel_age_ms": 100, "soc_centi": 1200, "cell_mv": 3700,
+                },
+            }
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if tools:
+                return {"action": "inspect", "text": "", "tool": "aux_status"}
+            return {"action": "speak", "text": "My battery is at 12%.", "tool": "none"}
+
+    class UnawareSpeaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
+        @asynccontextmanager
+        async def session(self, robots, *, passive=False):
+            _ = passive
+            yield
+
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    speaker = UnawareSpeaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {"robot-01": Head()}, conversation, memory, SimulatedScene())
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    try:
+        await pet._speak(
+            "robot-01", SceneChange("key", "A key appeared", 0.99), 1,
+            offered_at=time.monotonic(),
+        )
+        await conversation.memory_admission.drain()
+        assert speaker.spoken == []
+        assert memory.count("robot-01") == 0
+        assert "claim deadline" in (state.last_error or "").lower()
+    finally:
+        await pet.close()
+        await conversation.memory_admission.drain()
+
+
+def _silence_wav_bytes(duration_ms: int = 180) -> bytes:
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(b"\x00\x00" * (24 * duration_ms))
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["fresh_fuel", "packet_2_expiry", "suspend_expiry", "non_measured_slow"],
+)
+async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
+    fleet, tmp_path, monkeypatch, scenario,
+):
+    """E2E: PetController -> KokoroHeadSpeaker -> HTTP /speak -> real bridge+native lock."""
+    import importlib.util
+    import json
+    import sys
+    from pathlib import Path
+    from queue import Queue
+
+    import httpx
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from desk_robot import pet as pet_module
+    from desk_robot.speech_adapters import KokoroHeadSpeaker
+
+    overlay_dir = Path(__file__).resolve().parents[1] / "laptop/server/overlay"
+    monkeypatch.syspath_prepend(str(overlay_dir))
+    for name in ("desk_robot_voice_intents", "desk_robot_bridge", "desk_robot_native_omni"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", "s" * 40)
+    monkeypatch.setenv(
+        "DESK_ROBOT_DEVICE_MAP",
+        json.dumps({"robot-01": "mac-01", "robot-02": "mac-02"}),
+    )
+
+    bridge_spec = importlib.util.spec_from_file_location(
+        "desk_robot_bridge", overlay_dir / "desk_robot_bridge.py",
+    )
+    bridge = importlib.util.module_from_spec(bridge_spec)
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    bridge_spec.loader.exec_module(bridge)
+
+    omni_spec = importlib.util.spec_from_file_location(
+        "desk_robot_native_omni", overlay_dir / "desk_robot_native_omni.py",
+    )
+    omni = importlib.util.module_from_spec(omni_spec)
+    monkeypatch.setitem(sys.modules, "desk_robot_native_omni", omni)
+    omni_spec.loader.exec_module(omni)
+
+    sent = []
+
+    class Socket:
+        async def send(self, payload):
+            sent.append(payload)
+
+    def make_head_conn(dev_id: str):
+        return SimpleNamespace(
+            device_id=dev_id,
+            client_is_speaking=False,
+            calling=False,
+            tts=SimpleNamespace(tts_text_queue=Queue(), tts_audio_queue=Queue()),
+            client_abort=False,
+            conn_from_mqtt_gateway=False,
+            session_id=f"sess-{dev_id}",
+            websocket=Socket(),
+            clearSpeakStatus=lambda: None,
+        )
+
+    bridge.register(make_head_conn("mac-01"))
+    bridge.register(make_head_conn("mac-02"))
+
+    async def send_tts(connection, state, text=None):
+        await connection.websocket.send(json.dumps({
+            "type": "tts", "state": state,
+            **({"text": text} if text is not None else {}),
+        }))
+
+    for mod_name, mod_obj in (
+        ("core", SimpleNamespace()),
+        ("core.utils", SimpleNamespace()),
+        (
+            "core.utils.util",
+            SimpleNamespace(
+                audio_bytes_to_data_stream=lambda _a, _f, _o, cb, **_kw: (
+                    cb(b"opus-1"), cb(b"opus-2"),
+                ),
+            ),
+        ),
+        ("core.handle", SimpleNamespace()),
+        ("core.handle.sendAudioHandle", SimpleNamespace(send_tts_message=send_tts)),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    base_mono = time.monotonic
+    base_cont = pet_module.continuous_monotonic
+    offsets = [0.0, 0.0]
+    monkeypatch.setattr(pet_module.time, "monotonic", lambda: base_mono() + offsets[0])
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: base_cont() + offsets[1])
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: base_cont() + offsets[1])
+
+    orig_opus = omni.send_external_opus
+    opus_calls = [0]
+
+    async def instrumented_opus(c, packet, generation, *, pre_send_check=None):
+        opus_calls[0] += 1
+        if opus_calls[0] == 2:
+            if scenario == "packet_2_expiry":
+                offsets[0] += 0.45
+                offsets[1] += 0.45
+            elif scenario == "suspend_expiry":
+                offsets[1] += 0.45
+        return await orig_opus(c, packet, generation, pre_send_check=pre_send_check)
+
+    monkeypatch.setattr(omni, "send_external_opus", instrumented_opus)
+
+    wav_bytes = _silence_wav_bytes(180)
+
+    async def kokoro_speech(request):
+        _ = await request.json()
+        if scenario == "non_measured_slow":
+            offsets[0] += 0.70
+            offsets[1] += 0.70
+        return web.Response(body=wav_bytes, content_type="audio/wav")
+
+    kokoro_app = web.Application()
+    kokoro_app.router.add_post("/v1/audio/speech", kokoro_speech)
+
+    class Head:
+        async def aux_status(self):
+            return {
+                "robot_id": "robot-01",
+                "force": {"boot_id": 7},
+                "proximity": {"boot_id": 7},
+                "power": {
+                    "fuel_valid": True, "fuel_seq": 1,
+                    "fuel_age_ms": 100, "soc_centi": 1200, "cell_mv": 3700,
+                },
+            }
+
+    phrase = (
+        "Desk looks quiet."
+        if scenario == "non_measured_slow"
+        else "My battery is at 12%."
+    )
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if tools and scenario != "non_measured_slow":
+                return {"action": "inspect", "text": "", "tool": "aux_status"}
+            return {"action": "speak", "text": phrase, "tool": "none"}
+
+    async with (
+        TestServer(kokoro_app) as kokoro_srv,
+        TestServer(bridge.create_app()) as bridge_srv,
+        httpx.AsyncClient(timeout=10.0) as client,
+    ):
+        fleet.mode = "hardware"
+        fleet.voice_memory_tools_enabled = True
+        fleet.kokoro_url = str(kokoro_srv.make_url("")).rstrip("/")
+        fleet.speech_bridge_url = str(bridge_srv.make_url("")).rstrip("/")
+        fleet.speech_bridge_token_env = "DESK_ROBOT_SPEECH_TOKEN"
+        fleet.robot("robot-01").device_id = "mac-01"
+        fleet.robot("robot-02").device_id = "mac-02"
+
+        memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+        speaker = KokoroHeadSpeaker(fleet, client)
+        conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+        pet = PetController(
+            fleet, {"robot-01": Head()}, conversation, memory, SimulatedScene(),
+        )
+        pet.voice_monitor_ready = True
+        state = pet.states["robot-01"]
+        state.enabled, state.generation = True, 1
+        try:
+            await pet._speak(
+                "robot-01", SceneChange("key", "A key appeared", 0.99), 1,
+                offered_at=pet_module.time.monotonic(),
+                offered_continuous_at=pet_module.continuous_monotonic(),
+            )
+            await conversation.memory_admission.drain()
+            states = [json.loads(item)["state"] for item in sent if isinstance(item, str)]
+            opus_pkts = [item for item in sent if isinstance(item, bytes)]
+            if scenario in {"fresh_fuel", "non_measured_slow"}:
+                assert state.last_error is None
+                assert states == ["start", "sentence_start", "stop"]
+                assert len(opus_pkts) >= 2
+                assert [item.summary for item in memory.recent("robot-01")] == [phrase]
+            else:
+                assert states[:2] == ["start", "sentence_start"]
+                assert len(states) >= 3
+                assert all(item == "stop" for item in states[2:])
+                assert len(opus_pkts) == 1
+                assert memory.count("robot-01") == 0
+                assert state.spoken == 0
+                assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
+                assert pet.proactive_bids.streak("robot-01", "key") == 0
+                assert "409" in (state.last_error or "")
+            assert omni._external_speaker_owner is None
+        finally:
+            await pet.close()
+            await conversation.memory_admission.drain()

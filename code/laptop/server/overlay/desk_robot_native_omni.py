@@ -3900,7 +3900,12 @@ async def send_external_urgent_stop(conn) -> None:
 
 
 async def send_external_tts_control(
-    conn, generation: int, send, *, terminal: bool = False,
+    conn,
+    generation: int,
+    send,
+    *,
+    terminal: bool = False,
+    pre_send_check=None,
 ) -> None:
     """Order Mac TTS controls with Opus and the actual human STOP.
 
@@ -3924,8 +3929,9 @@ async def send_external_tts_control(
                     ).get(conn.device_id, 0)
                     or bridge.human_speech_active()
                     or (_external_speaker_passive
-                        and _peer_has_active_higher_priority_work(conn.device_id)))):
-                raise RuntimeError("Mac TTS control interrupted before device send")
+                        and _peer_has_active_higher_priority_work(conn.device_id))
+                    or (callable(pre_send_check) and not pre_send_check()))):
+                raise RuntimeError("Mac TTS control interrupted or expired before device send")
             await send()
             if bridge.connections.get(conn.device_id) is not conn:
                 raise RuntimeError("Head replaced during Mac TTS control")
@@ -3934,7 +3940,9 @@ async def send_external_tts_control(
     await asyncio.wait_for(protected_send(), timeout=0.8)
 
 
-async def send_external_opus(conn, packet: bytes, generation: int) -> None:
+async def send_external_opus(
+    conn, packet: bytes, generation: int, *, pre_send_check=None,
+) -> None:
     """Send existing Mac Opus through the native head's actual send lock.
 
     Both the packet and peer human VAD STOP use this same lock. A packet
@@ -3954,8 +3962,9 @@ async def send_external_opus(conn, packet: bytes, generation: int) -> None:
                     or generation != bridge.interrupt_generation.get(conn.device_id, 0)
                     or bridge.human_speech_active()
                     or (_external_speaker_passive
-                        and _peer_has_active_higher_priority_work(conn.device_id))):
-                raise RuntimeError("Mac speech interrupted before device Opus send")
+                        and _peer_has_active_higher_priority_work(conn.device_id))
+                    or (callable(pre_send_check) and not pre_send_check())):
+                raise RuntimeError("Mac speech interrupted or expired before device Opus send")
             # This Mac voice shares the same physical decoder lock as native
             # speech. Bound each packet so an urgent STOP can meet 120 ms.
             await asyncio.wait_for(

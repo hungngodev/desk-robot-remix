@@ -15,7 +15,67 @@ import httpx
 from .config import RobotConfig, Settings, secret
 from .json_strict import reject_nonfinite_json, unique_json_pairs
 from .proactive_brain import PROACTIVE_DEFAULT_TOOLS, PROACTIVE_EXTENDED_TOOLS
+from .sleep_clock import continuous_clock_supported, is_valid_clock_sample
 from .streamed_ollama import ollama_speech_segments
+
+_MAX_SPEECH_CLAIM_AGE_S = 60.0
+_ALLOWED_CLAIM_KEYS = frozenset({
+    "claim_kind",
+    "source_age_s",
+    "max_age_s",
+    "started_mono",
+    "started_cont",
+    "turn_id",
+})
+
+
+def _validated_speak_claim_grant(
+    claim_deadline: object,
+    *,
+    device_id: str,
+    lease_id: str,
+) -> dict[str, object]:
+    """Validate original source-clock claim metadata without resetting age."""
+    if type(claim_deadline) is not dict:
+        raise RuntimeError("Speech claim deadline must be a JSON object")
+    if set(claim_deadline) - _ALLOWED_CLAIM_KEYS or not (
+        {"claim_kind", "source_age_s", "max_age_s", "started_mono"} <= set(claim_deadline)
+    ):
+        raise RuntimeError("Invalid speech claim deadline schema")
+    kind = claim_deadline["claim_kind"]
+    if type(kind) is not str or not kind:
+        raise RuntimeError("Invalid speech claim kind")
+    source_age_s = claim_deadline["source_age_s"]
+    max_age_s = claim_deadline["max_age_s"]
+    started_mono = claim_deadline["started_mono"]
+    started_cont = claim_deadline.get("started_cont")
+    if (
+        not is_valid_clock_sample(source_age_s)
+        or not is_valid_clock_sample(max_age_s)
+        or not 0.0 < float(max_age_s) <= _MAX_SPEECH_CLAIM_AGE_S
+        or not is_valid_clock_sample(started_mono)
+    ):
+        raise RuntimeError("Invalid or non-finite speech claim timing")
+    if continuous_clock_supported():
+        if not is_valid_clock_sample(started_cont):
+            raise RuntimeError("Missing suspend-aware clock for speech claim deadline")
+    elif started_cont is not None and not is_valid_clock_sample(started_cont):
+        raise RuntimeError("Invalid continuous clock for speech claim deadline")
+    payload: dict[str, object] = {
+        "claim_kind": kind,
+        "device_id": device_id,
+        "lease_id": lease_id,
+        "source_age_s": float(source_age_s),
+        "max_age_s": float(max_age_s),
+        "started_mono": float(started_mono),
+        "started_cont": float(started_cont) if started_cont is not None else None,
+    }
+    if "turn_id" in claim_deadline:
+        turn_id = claim_deadline["turn_id"]
+        if type(turn_id) is not int or turn_id < 0:
+            raise RuntimeError("Invalid speech claim turn identity")
+        payload["turn_id"] = turn_id
+    return payload
 
 
 def validate_head_drain_receipt(
@@ -244,6 +304,7 @@ class KokoroHeadSpeaker:
 
     supports_permission_checks = True
     supports_passive_speech_budget = True
+    supports_claim_deadlines = True
 
     def __init__(
         self,
@@ -400,10 +461,18 @@ class KokoroHeadSpeaker:
         text: str,
         *,
         permission_check: Callable[[], bool] | None = None,
+        claim_deadline: dict[str, object] | None = None,
     ):
         lease_id = self._lease_context.get()
         if lease_id is None:
             raise RuntimeError("No owned Xiaozhi speaker lease for speech")
+        claim_payload = (
+            _validated_speak_claim_grant(
+                claim_deadline, device_id=robot.device_id, lease_id=lease_id,
+            )
+            if claim_deadline is not None
+            else None
+        )
         # A revoked utterance must not occupy the one shared speech floor
         # while Kokoro performs potentially long synthesis. Recheck again
         # after synthesis and after the bridge transport below.
@@ -428,15 +497,15 @@ class KokoroHeadSpeaker:
         # must not become a private utterance when the WAV is finally ready.
         if permission_check is not None and not permission_check():
             raise RuntimeError("Speech permission revoked during synthesis")
-        result = await self._bridge(
-            "/speak",
-            {
-                "device_id": robot.device_id,
-                "lease_id": lease_id,
-                "text": text,
-                "wav_base64": base64.b64encode(response.content).decode(),
-            },
-        )
+        speak_body: dict[str, object] = {
+            "device_id": robot.device_id,
+            "lease_id": lease_id,
+            "text": text,
+            "wav_base64": base64.b64encode(response.content).decode(),
+        }
+        if claim_payload is not None:
+            speak_body["claim_grant"] = claim_payload
+        result = await self._bridge("/speak", speak_body)
         # Permission can change while the bridge is sending queued Opus.
         # The conversation owner catches this failure and requests physical
         # decoder STOP before releasing the shared speaker floor.

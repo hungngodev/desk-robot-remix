@@ -889,6 +889,14 @@ def native_grounded_fact(route: str, result: dict) -> dict | None:
 _FUEL_MAX_AGE_S = 0.5
 
 
+def continuous_clock_supported() -> bool:
+    """Return True when the host exposes a suspend-inclusive monotonic clock."""
+    return (
+        (sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"))
+        or hasattr(time, "CLOCK_BOOTTIME")
+    )
+
+
 def continuous_monotonic() -> float:
     """Return suspend-inclusive monotonic seconds matching desk_robot.sleep_clock."""
     if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):

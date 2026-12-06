@@ -305,6 +305,25 @@ class ProactiveEvidence:
         age = PetController._observation_age_s(self.received_at, self.received_continuous_at)
         return age is not None and self.source_age_s + age < self.claim_max_age_s
 
+    def speech_claim_deadline(self, *, turn_id: int | None = None) -> dict[str, object] | None:
+        """Return immutable source clock bounds for measured-evidence speech, or None."""
+        if self.claim_max_age_s is None:
+            return None
+        payload: dict[str, object] = {
+            "claim_kind": "fuel_receipt",
+            "source_age_s": float(self.source_age_s),
+            "max_age_s": float(self.claim_max_age_s),
+            "started_mono": float(self.received_at),
+            "started_cont": (
+                float(self.received_continuous_at)
+                if self.received_continuous_at is not None
+                else None
+            ),
+        }
+        if turn_id is not None:
+            payload["turn_id"] = turn_id
+        return payload
+
 
 @dataclass
 class PetState:
@@ -6190,9 +6209,15 @@ class PetController:
             def still_current() -> bool:
                 return current_context() and evidence.permitted()
 
+            claim_deadline = evidence.speech_claim_deadline(turn_id=generation)
             if clean is not None and await self.conversation.say_proactive(
                 robot, clean, permission_check=still_current,
                 deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
+                **(
+                    {"claim_deadline": claim_deadline}
+                    if claim_deadline is not None
+                    else {}
+                ),
             ):
                 transmitted = True
                 if bid_id is not None:

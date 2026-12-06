@@ -476,6 +476,7 @@ class Conversation:
         self, robot: RobotConfig, text: str,
         permission_check: Callable[[], bool] | None,
         *, transmission_started: Callable[[], None] | None = None,
+        claim_deadline: dict[str, object] | None = None,
     ) -> None:
         """One consent-aware entry for every hardware speaker implementation.
 
@@ -487,6 +488,9 @@ class Conversation:
         aware = getattr(self.speaker, "supports_permission_checks", False) is True
         if self.settings.mode == "hardware" and not aware:
             raise RuntimeError("Hardware speaker lacks permission-aware speech contract")
+        deadline_aware = getattr(self.speaker, "supports_claim_deadlines", False) is True
+        if claim_deadline is not None and self.settings.mode == "hardware" and not deadline_aware:
+            raise RuntimeError("Hardware speaker lacks claim deadline enforcement contract")
         # A revoked model output before this point never entered the decoder.
         # Mark risk synchronously at the real speaker call boundary, not when
         # we merely acquire a session or start generating model text.
@@ -498,9 +502,15 @@ class Conversation:
         if transmission_started is not None:
             transmission_started()
         if aware:
-            await self.speaker.say(
-                robot, text, permission_check=permission_check,
-            )
+            if claim_deadline is not None and deadline_aware:
+                await self.speaker.say(
+                    robot, text, permission_check=permission_check,
+                    claim_deadline=claim_deadline,
+                )
+            else:
+                await self.speaker.say(
+                    robot, text, permission_check=permission_check,
+                )
         else:
             await self.speaker.say(robot, text)
         if permission_check is not None and not permission_check():
@@ -1285,6 +1295,7 @@ class Conversation:
         self, robot: RobotConfig, text: str, *,
         permission_check: Callable[[], bool] | None = None,
         deliberate: bool = False,
+        claim_deadline: dict[str, object] | None = None,
     ) -> bool:
         """Reuse exactly one speaker/session owner for optional autonomous remarks.
 
@@ -1294,6 +1305,8 @@ class Conversation:
         """
         if type(deliberate) is not bool:
             raise ValueError("Deliberate interaction flag must be boolean")
+        if claim_deadline is not None and type(claim_deadline) is not dict:
+            raise ValueError("Speech claim deadline must be a dictionary")
         caller_permission = permission_check
         # A STOP retires optional speech admitted before the speaker lease wait.
         stop_generation = self.stop_generation
@@ -1352,6 +1365,7 @@ class Conversation:
                         await self._say_with_permission(
                             robot, text, permission_check,
                             transmission_started=mark_transmission,
+                            claim_deadline=claim_deadline,
                         )
                         # Simulated and alternate speakers may yield during say.
                         # Never report a completed proactive remark after opt-out.
