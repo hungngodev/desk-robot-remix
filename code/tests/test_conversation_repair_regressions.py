@@ -66,12 +66,22 @@ async def test_proactive_memory_permission_dispatch_failure_is_closed_and_recove
     ("release", "human"), ("write", "human"), ("cancel", "human"), (None, "human"),
     ("release", "regrant"), ("write", "regrant"),
     ("release", "memory_revision"), ("write", "memory_revision"),
+    ("release", "camera_regrant"), ("write", "camera_regrant"),
+    ("release", "suspend"), ("write", "suspend"),
 ])
 async def test_proactive_history_requires_current_turn_after_transmission(
     fleet, tmp_path, monkeypatch, retire_at, invalidate,
 ):
+    from desk_robot import pet as pet_module
+
     fleet.mode = "hardware"
     fleet.voice_memory_tools_enabled = True
+    camera_derived = invalidate == "camera_regrant"
+    cam_grant = None
+    if camera_derived:
+        fleet.voice_vision_tools_enabled = True
+        cam_grant = fleet.camera_consent_generation
+
     class Chat:
         async def proactive_decision(self, history, *, tools=None):
             return {"action": "speak", "text": "A quiet moment.", "mood": "none"}
@@ -80,6 +90,9 @@ async def test_proactive_history_requires_current_turn_after_transmission(
     allow_write = threading.Event()
     turn = [1]
     loop = asyncio.get_running_loop()
+    cont_offset = [0.0]
+    base_cont = pet_module.continuous_monotonic
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: base_cont() + cont_offset[0])
 
     class Speaker(SimulatedSpeaker):
         supports_passive_speech_budget = True
@@ -93,6 +106,10 @@ async def test_proactive_history_requires_current_turn_after_transmission(
                 await allow_session_exit.wait()
 
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    memory.remember(
+        "robot-01", "prior-valid", "Earlier valid fact.",
+        kind="own_utterance", source_robot="robot-01", witnessed=True,
+    )
     original_remember = memory.remember
 
     def remember(*args, **kwargs):
@@ -126,7 +143,11 @@ async def test_proactive_history_requires_current_turn_after_transmission(
     state.generation = 1
     task = asyncio.create_task(pet._speak(
         "robot-01", SceneChange("key", "A key appeared", 0.99),
-        1, offered_at=time.monotonic(),
+        1,
+        offered_at=time.monotonic(),
+        offered_continuous_at=pet_module.continuous_monotonic(),
+        camera_derived=camera_derived,
+        camera_consent_generation=cam_grant,
     ))
     try:
         signal = asyncio.create_task(sent.wait())
@@ -147,6 +168,11 @@ async def test_proactive_history_requires_current_turn_after_transmission(
             elif invalidate == "regrant":
                 fleet.voice_memory_tools_enabled = False
                 fleet.voice_memory_tools_enabled = True
+            elif invalidate == "camera_regrant":
+                fleet.voice_vision_tools_enabled = False
+                fleet.voice_vision_tools_enabled = True
+            elif invalidate == "suspend":
+                cont_offset[0] += pet.max_observation_age + 5.0
             else:
                 revisions = conversation._private_memory_generation
                 revisions["robot-01"] = revisions.get("robot-01", 0) + 1
@@ -157,16 +183,95 @@ async def test_proactive_history_requires_current_turn_after_transmission(
         await conversation.memory_admission.drain()
         assert state.last_error is None
         assert len(speaker.spoken) == state.spoken == 1
-        assert memory.count("robot-01") == len(hub.spoken_history["robot-01"]) == int(
-            retire_at is None
+        assert (
+            memory.count("robot-01") - 1
+            == len(hub.spoken_history["robot-01"])
+            == int(retire_at is None)
         )
         turn[0] += 1
-        assert memory.count("robot-01") == int(retire_at is None)
+        assert memory.count("robot-01") == 1 + int(retire_at is None)
     finally:
         allow_session_exit.set()
         allow_write.set()
         await asyncio.gather(task, return_exceptions=True)
         await pet.close()
+        await conversation.memory_admission.drain()
+
+
+@pytest.mark.asyncio
+async def test_pet_close_cancels_pending_proactive_write_bounded_and_blocks_post_close_commit(
+    fleet, tmp_path, monkeypatch,
+):
+    fleet.mode = "hardware"
+    fleet.voice_memory_tools_enabled = True
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            return {"action": "speak", "text": "A quiet moment.", "mood": "none"}
+
+    writing = asyncio.Event()
+    allow_write = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    class Speaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
+        @asynccontextmanager
+        async def session(self, robots, *, passive=False):
+            assert passive is True
+            yield
+
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    memory.remember(
+        "robot-01", "prior-valid", "Earlier valid fact.",
+        kind="own_utterance", source_robot="robot-01", witnessed=True,
+    )
+    original_remember = memory.remember
+
+    def hold_remember(*args, **kwargs):
+        original_guard = kwargs.get("can_commit")
+
+        def hold_before_commit():
+            loop.call_soon_threadsafe(writing.set)
+            assert allow_write.wait(3)
+            return True if original_guard is None else original_guard()
+
+        kwargs["can_commit"] = hold_before_commit
+        return original_remember(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "remember", hold_remember)
+    speaker = Speaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled = True
+    state.generation = 1
+    try:
+        admitted = pet._consider_speech(
+            "robot-01", SceneChange("key", "A key appeared", 0.99),
+            1, received_at=time.monotonic(),
+        )
+        assert admitted is True
+        await asyncio.wait_for(writing.wait(), timeout=2)
+        assert conversation.memory_admission.has_pending()
+        # Closing PetController while SQLite worker is blocked must retire
+        # promptly instead of stalling on SQLite I/O.
+        await asyncio.wait_for(pet.close(), timeout=0.5)
+        assert len(speaker.spoken) == 1
+        # Even if a caller directly invokes persistence after close, no post-close
+        # row may be admitted or committed once released.
+        await pet._persist_transmitted_proactive_speech(
+            "robot-01", "Late post-close remark", time.monotonic(), lambda: True,
+        )
+        allow_write.set()
+        settled = await conversation.memory_admission.seal_and_drain(timeout_s=2.0)
+        assert settled is True
+        assert [item.summary for item in memory.recent("robot-01")] == [
+            "Earlier valid fact."
+        ]
+    finally:
+        allow_write.set()
         await conversation.memory_admission.drain()
 
 
