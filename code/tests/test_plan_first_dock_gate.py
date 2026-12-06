@@ -1,4 +1,5 @@
 """Docking is a first robot release gate, not an optional fleet expansion."""
+import json
 import re
 from pathlib import Path
 
@@ -93,13 +94,23 @@ def test_cad_register_rejects_obsolete_power_bank_assembly_instructions():
 
 def test_builder_plan_consistently_selects_mpu6050_with_berryimu_as_spare():
     plan_text = PLAN.read_text(encoding="utf-8")
-    feature_plan_json = (ROOT / "docs/hardware/full-feature-plan.json").read_text(encoding="utf-8")
+    feature_plan = json.loads(
+        (ROOT / "docs/hardware/full-feature-plan.json").read_text(encoding="utf-8")
+    )
     parts_md = (ROOT / "docs/hardware/parts.md").read_text(encoding="utf-8")
 
     # 1. Feature plan JSON freezes MPU6050 GY521 with BerryIMU as spare
-    assert '"id": "imu"' in feature_plan_json
-    assert "MPU6050 GY521 compatible six axis breakout" in feature_plan_json
-    assert "BerryIMU preserved as spare" in feature_plan_json
+    selected = next(part for part in feature_plan["parts"] if part["id"] == "imu")
+    assert selected["name"] == "MPU6050 GY521 compatible six axis breakout"
+    assert selected["per_robot"] == 1
+    assert selected["reported_owned_total"] == 0
+    inventory = json.loads(
+        (ROOT / "docs/hardware/fleet-inventory.json").read_text(encoding="utf-8")
+    )
+    spare = next(part for part in inventory["components"]
+                 if part["component"].startswith("OzzMaker BerryIMU"))
+    assert spare["needed_per_robot"] == spare["needed_for_five"] == 0
+    assert spare["functionality_tested"] is False
 
     # 2. parts.md confirms supersession
     assert "MPU6050" in parts_md
@@ -124,7 +135,7 @@ def test_builder_plan_consistently_selects_mpu6050_with_berryimu_as_spare():
     body = (ROOT / "code/firmware/body/src/main.cpp").read_text(
         encoding="utf-8",
     )
-    assert "MPU6050 GY521 compatible six axis breakout" in feature_plan_json
+    assert "MPU6050" in selected["name"]
     assert "**Selected first robot and fleet IMU**" in guide
     assert "BerryIMU remains an optional spare" in guide
     assert "BerryImu::decode_mpu6050" in guide

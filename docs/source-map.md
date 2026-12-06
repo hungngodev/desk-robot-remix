@@ -232,9 +232,18 @@ entry points; executing a script alone does not release any physical gate.
 * [verify_playbook_receipts.py](../code/scripts/verify_playbook_receipts.py)
 * [verify_procurement_receipts.py](../code/scripts/verify_procurement_receipts.py)
 * [verify_room_station_dependencies.py](../code/scripts/verify_room_station_dependencies.py)
+  checks the complete room library inventory and, for XIAO profiles, the pinned
+  Seeed platform/core, compiler/CMSIS versions and reviewed peripheral source hashes.
+  Its adapted-driver option uses the verified selected core path for each profile.
 * [verify_room_station_host.py](../code/scripts/verify_room_station_host.py)
 * [verify_safety_suite_order.py](../code/scripts/verify_safety_suite_order.py)
 * [verify_system.py](../code/scripts/verify_system.py)
+
+## Toolchain and source notices
+
+[Toolchain lock metadata](../code/toolchain-lock.json) keeps the selected XIAO
+room-station platform and core pins separate from the retained Feather profiles;
+see [third-party notices](../THIRD_PARTY_NOTICES.md).
 
 ## Requirements that govern reuse
 

@@ -115,6 +115,53 @@
       "Adafruit TouchScreen": "https://github.com/adafruit/Adafruit_TouchScreen/blob/b64e777d8f6e321ba2ed726412955dd2ae8d26e0/license.txt",
       "Adafruit TSC2007": "https://github.com/adafruit/Adafruit_TSC2007/blob/99a91e05758fd7aa440773562f9506e94655c788/license.txt",
       "Adafruit SH110X": "https://github.com/adafruit/Adafruit_SH110x/blob/f29762e0c2de7d31364acb427b3b69efc7b8913e/license.txt"
+    },
+    "xiao_nrf52840": {
+      "board": "seeed-xiao-afruitnrf52-nrf52840",
+      "platform": {
+        "url": "https://github.com/Seeed-Studio/platform-seeedboards.git",
+        "commit": "b791542c0c85ba67ba434df11d0612fe92fe0a2d",
+        "version": "1.1.2",
+        "notice": "https://github.com/Seeed-Studio/platform-seeedboards/blob/b791542c0c85ba67ba434df11d0612fe92fe0a2d/LICENSE",
+        "board_manifest_sha256": "9065dc644196f3b88ab83c69647f16a661d3b91d06e0759bc451fadd0e342db5"
+      },
+      "core": {
+        "url": "https://github.com/Seeed-Studio/Adafruit_nRF52_Arduino.git",
+        "commit": "667f05fdaafd01a05d8027d7dbbf1f4e0b137047",
+        "version": "1.11300.0",
+        "notice": "https://github.com/Seeed-Studio/Adafruit_nRF52_Arduino/blob/667f05fdaafd01a05d8027d7dbbf1f4e0b137047/cores/nRF5/Arduino.h",
+        "additional_notices": [
+          "https://github.com/Seeed-Studio/Adafruit_nRF52_Arduino/blob/667f05fdaafd01a05d8027d7dbbf1f4e0b137047/LICENSE",
+          "https://github.com/adafruit/Adafruit_TinyUSB_Arduino/blob/e58ed11de15e2cfbd71f1a79cf84a2372ba27e08/LICENSE"
+        ],
+        "tinyusb_commit": "e58ed11de15e2cfbd71f1a79cf84a2372ba27e08"
+      },
+      "platform_packages": {
+        "platformio/framework-arduinoadafruitnrf52": "https://github.com/Seeed-Studio/Adafruit_nRF52_Arduino.git#667f05fdaafd01a05d8027d7dbbf1f4e0b137047",
+        "platformio/framework-cmsis": "2.50700.210515",
+        "platformio/toolchain-gccarmnoneeabi": "1.70201.0"
+      },
+      "variant": "Seeed_XIAO_nRF52840",
+      "pins": {
+        "PIN_WIRE_SDA": 4,
+        "PIN_WIRE_SCL": 5,
+        "PIN_SERIAL1_TX": 6,
+        "PIN_SERIAL1_RX": 7,
+        "PIN_A0": 0
+      },
+      "native_usb": {
+        "vid": "0x2886",
+        "pid": "0x8044",
+        "product": "XIAO nRF52840"
+      },
+      "source_sha256": {
+        "variants/Seeed_XIAO_nRF52840/variant.h": "a74818f54005de7f6002b6e2b143686edb9d99a6b98411f469a50960c9d31a0d",
+        "variants/Seeed_XIAO_nRF52840/variant.cpp": "e4293e433980627dfe871a5c46115462774ec36a4efbf61fd1f025e7c66dab90",
+        "cores/nRF5/Arduino.h": "32f38ad9eedc5a20f31178ead65fea446a2a6b920ee3ecce8ffcdc675805353d",
+        "cores/nRF5/Uart.cpp": "333e4763ca774e8e532e7abb623f0bd98fcbd5c493db684586956935a3e524eb",
+        "libraries/Wire/Wire_nRF52.cpp": "632afe79ff0a458e57fdb11685d100e738db54a9296682476c3d2951f57929a1",
+        "libraries/Adafruit_TinyUSB_Arduino/src/arduino/Adafruit_USBD_CDC.h": "481916d179d33e3068498a10fa80e2364d80c4e7db62e909e86e63b04afd4f67"
+      }
     }
   }
 }

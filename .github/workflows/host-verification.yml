@@ -357,6 +357,18 @@ jobs:
         run: python3 code/scripts/verify_room_station_dependencies.py feather_nrf52840_room_bench feather_nrf52840_room_full feather_nrf52840_room_bench_thermal feather_nrf52840_room_full_thermal
       - name: Exercise adapted pinned Wire and BME source with fault injection
         run: python3 code/firmware/room_station/verify_adapted_drivers.py
+      - name: Preinstall locked selected XIAO room station dependencies
+        run: >-
+          python3 code/scripts/verify_room_station_dependencies.py --install-transitives
+          xiao_nrf52840_room_bench xiao_nrf52840_room_full
+      - name: Compile selected XIAO room station bench profile
+        run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_bench
+      - name: Compile selected XIAO room station full soil profile
+        run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full
+      - name: Verify selected XIAO inventory and adapted pinned core drivers
+        run: >-
+          python3 code/scripts/verify_room_station_dependencies.py --verify-adapted-drivers
+          xiao_nrf52840_room_bench xiao_nrf52840_room_full
       - name: Compile hornless one-shot WROOM MG90S centering fixture
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_servo_center_bench
       - name: Compile preserved DC reference

@@ -293,27 +293,48 @@ async def test_real_aiohttp_delayed_interrupt_remains_fenced_until_settled(
     from desk_robot.conversation import KokoroHeadSpeaker
     from desk_robot.simulator import SimulatedChat
 
-    monkeypatch.setattr("desk_robot.conversation._SPEAKER_ABORT_TIMEOUT_S", 0.05)
-    monkeypatch.setattr("desk_robot.conversation._CONVERSATION_STOP_TIMEOUT_S", 0.25)
     first_started = asyncio.Event()
     release_first = asyncio.Event()
+    first_handler_done = asyncio.Event()
+    second_started = asyncio.Event()
+    allow_second_ack = asyncio.Event()
     interrupt_calls = 0
+    session_requests: list[bool] = []
 
     async def interrupt_handler(request):
         nonlocal interrupt_calls
         interrupt_calls += 1
+        call_no = interrupt_calls
         body = await request.json()
-        if interrupt_calls == 1:
+        if call_no == 1:
             first_started.set()
-            await asyncio.wait_for(release_first.wait(), timeout=2)
+            try:
+                await asyncio.wait_for(release_first.wait(), timeout=5)
+            finally:
+                first_handler_done.set()
+        elif call_no == 2:
+            second_started.set()
+            await asyncio.wait_for(allow_second_ack.wait(), timeout=5)
         return web.json_response({
             "device_id": body["device_id"],
             "interrupted": True,
             "head_flush_requested": True,
         })
 
+    async def session_handler(request):
+        body = await request.json()
+        enabled = bool(body["enabled"])
+        session_requests.append(enabled)
+        return web.json_response({
+            "device_ids": sorted(body["device_ids"]),
+            "enabled": enabled,
+            "expires_in_seconds": 30 if enabled else 0,
+            "lease_id": body["lease_id"],
+        })
+
     app = web.Application()
     app.router.add_post("/interrupt", interrupt_handler)
+    app.router.add_post("/session", session_handler)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -330,18 +351,72 @@ async def test_real_aiohttp_delayed_interrupt_remains_fenced_until_settled(
         speaker = KokoroHeadSpeaker(settings, client)
         conversation = Conversation(settings, SimulatedChat(), speaker)
         conversation.speaker_stop_unconfirmed = True
+
+        # Synchronize the first abort timeout deterministically after the real HTTP POST
+        # reaches aiohttp, avoiding wall-clock races against localhost TCP under load.
+        real_wait = asyncio.wait
+        first_abort_timed_out = False
+
+        async def controlled_wait(fs, *, timeout=None, **kwargs):
+            nonlocal first_abort_timed_out
+            tasks = set(fs)
+            if not first_abort_timed_out and tasks & conversation._unsettled_speaker_aborts:
+                await asyncio.wait_for(first_started.wait(), timeout=5)
+                first_abort_timed_out = True
+                return await real_wait(tasks, timeout=0, **kwargs)
+            return await real_wait(tasks, timeout=timeout, **kwargs)
+
+        monkeypatch.setattr("desk_robot.conversation.asyncio.wait", controlled_wait)
         try:
             with pytest.raises(RuntimeError, match="STOP unconfirmed"):
                 await conversation.recover_speaker_stop()
-            await asyncio.wait_for(first_started.wait(), timeout=1)
+            assert first_started.is_set()
             assert conversation.speaker_stop_unconfirmed is True
+            assert conversation._has_unsettled_speaker_abort() is True
+
+            # Fence must refuse speech both while the cancelled abort task is winding down
+            # and after it settles without a fresh confirmed STOP receipt.
             with pytest.raises(RuntimeError, match="STOP unconfirmed"):
                 async with conversation._confirmed_speaker_session([robot]):
                     pytest.fail("Timeout on real aiohttp /interrupt admitted session")
+            assert session_requests == []
+
             release_first.set()
-            await conversation.recover_speaker_stop()
+            await asyncio.wait_for(first_handler_done.wait(), timeout=5)
+            # Late completion of the timed-out server handler cannot clear the fence.
+            assert conversation.speaker_stop_unconfirmed is True
+            with pytest.raises(RuntimeError, match="STOP unconfirmed"):
+                async with conversation._confirmed_speaker_session([robot]):
+                    pytest.fail("Late handler completion prematurely cleared STOP fence")
+            assert session_requests == []
+
+            # Recovery #2 must stay fenced until aiohttp actually acknowledges /interrupt.
+            recovery = asyncio.create_task(conversation.recover_speaker_stop())
+            try:
+                await asyncio.wait_for(second_started.wait(), timeout=5)
+                assert conversation.speaker_stop_unconfirmed is True
+                assert conversation._has_unsettled_speaker_abort() is True
+                with pytest.raises(RuntimeError, match="STOP unconfirmed"):
+                    async with conversation._confirmed_speaker_session([robot]):
+                        pytest.fail("Unacknowledged recovery /interrupt admitted session")
+                assert session_requests == []
+
+                allow_second_ack.set()
+                await asyncio.wait_for(recovery, timeout=5)
+            finally:
+                allow_second_ack.set()
+                if not recovery.done():
+                    recovery.cancel()
+                await asyncio.gather(recovery, return_exceptions=True)
+
             assert conversation.speaker_stop_unconfirmed is False
+            assert not conversation._has_unsettled_speaker_abort()
             assert interrupt_calls == 2
+
+            async with conversation._confirmed_speaker_session([robot]):
+                assert session_requests == [True]
+            assert session_requests == [True, False]
         finally:
             release_first.set()
+            allow_second_ack.set()
             await runner.cleanup()

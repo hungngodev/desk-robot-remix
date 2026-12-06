@@ -64,6 +64,16 @@ def test_inventory_does_not_count_historical_links() -> None:
     assert _inventory_paths(document) == ["code/scripts/new.py"]
 
 
+def test_toolchain_notices_live_outside_implementation_inventory() -> None:
+    document = (ROOT / "docs/source-map.md").read_text(encoding="utf-8")
+    notices_heading = "## Toolchain and source notices\n"
+    assert notices_heading in document
+    notices = document.split(notices_heading, 1)[1].split("\n## ", 1)[0]
+    assert "(../code/toolchain-lock.json)" in notices
+    assert "(../THIRD_PARTY_NOTICES.md)" in notices
+    assert "code/toolchain-lock.json" not in _inventory_paths(document)
+
+
 def test_source_discovery_excludes_tests_and_generated_builds(tmp_path: Path) -> None:
     included = {
         "code/laptop/src/desk_robot/new.py",
