@@ -14,6 +14,11 @@ class PulsePad {
   // Maximum four red+IR FIFO records (24B) per call, 60ms polling cadence.
   // No access to motor pins, arm, safety guard, or lift servo.
   bool poll(std::uint32_t now_ms);
+  bool consume_mux_fault() {
+    const bool fault = mux_fault_;
+    mux_fault_ = false;
+    return fault;
+  }
   const OpticalRaw& sample() const { return sample_; }
   void invalidate_bus() {
     sample_.valid = false;
@@ -31,6 +36,7 @@ class PulsePad {
   // After ambiguous I2C FIFO consumption, discard old records before reuse.
   bool fifo_unsynced_ = false;
   bool recovering_ = false;
+  bool mux_fault_ = false;
   std::uint8_t recovery_step_ = 0;
   bool configure_setting(std::uint8_t step);
   void recover_configuration();
