@@ -670,31 +670,57 @@ class MemoryStore:
                          DELETE FROM camera_provenance WHERE event_id=old.event_id;
                        END;"""
         )
+        db.execute("DROP TRIGGER IF EXISTS semantic_facts_episode_delete")
         db.execute(
-            """CREATE TRIGGER IF NOT EXISTS semantic_facts_episode_delete
+            """CREATE TRIGGER semantic_facts_episode_delete
                        AFTER DELETE ON memories BEGIN
                          DELETE FROM semantic_fact_sources WHERE event_id=old.event_id;
                          UPDATE semantic_facts
-                            SET status='forgotten'
-                          WHERE status='active'
-                            AND NOT EXISTS (
-                              SELECT 1 FROM semantic_fact_sources s
-                               WHERE s.fact_key = semantic_facts.fact_key
-                            );
+                            SET observation_count = CASE
+                                  WHEN EXISTS (
+                                    SELECT 1 FROM semantic_fact_sources s
+                                     WHERE s.fact_key = semantic_facts.fact_key
+                                  ) THEN (
+                                    SELECT COUNT(*) FROM semantic_fact_sources s
+                                     WHERE s.fact_key = semantic_facts.fact_key
+                                  )
+                                  ELSE observation_count
+                                END,
+                                status = CASE
+                                  WHEN EXISTS (
+                                    SELECT 1 FROM semantic_fact_sources s
+                                     WHERE s.fact_key = semantic_facts.fact_key
+                                  ) THEN status
+                                  ELSE 'forgotten'
+                                END
+                          WHERE status='active';
                        END;"""
         )
+        db.execute("DROP TRIGGER IF EXISTS semantic_facts_episode_correction")
         db.execute(
-            """CREATE TRIGGER IF NOT EXISTS semantic_facts_episode_correction
+            """CREATE TRIGGER semantic_facts_episode_correction
                        AFTER UPDATE OF summary ON memories
                        WHEN new.summary <> old.summary BEGIN
                          DELETE FROM semantic_fact_sources WHERE event_id=old.event_id;
                          UPDATE semantic_facts
-                            SET status='superseded'
-                          WHERE status='active'
-                            AND NOT EXISTS (
-                              SELECT 1 FROM semantic_fact_sources s
-                               WHERE s.fact_key = semantic_facts.fact_key
-                            );
+                            SET observation_count = CASE
+                                  WHEN EXISTS (
+                                    SELECT 1 FROM semantic_fact_sources s
+                                     WHERE s.fact_key = semantic_facts.fact_key
+                                  ) THEN (
+                                    SELECT COUNT(*) FROM semantic_fact_sources s
+                                     WHERE s.fact_key = semantic_facts.fact_key
+                                  )
+                                  ELSE observation_count
+                                END,
+                                status = CASE
+                                  WHEN EXISTS (
+                                    SELECT 1 FROM semantic_fact_sources s
+                                     WHERE s.fact_key = semantic_facts.fact_key
+                                  ) THEN status
+                                  ELSE 'superseded'
+                                END
+                          WHERE status='active';
                        END;"""
         )
 
@@ -1591,6 +1617,125 @@ class MemoryStore:
         ):
             raise ValueError("Invalid verification timestamp")
 
+    def _consolidate_semantic_fact_tx(
+        self,
+        db: sqlite3.Connection,
+        robot_id: str,
+        *,
+        fact_key: str,
+        predicate: str,
+        value: str,
+        source_event_ids: list[str] | tuple[str, ...],
+        confidence: float,
+        consent_epoch: int,
+        verified_at: float,
+    ) -> SemanticFact | None:
+        self._validate_semantic_inputs(
+            fact_key, predicate, value, confidence, consent_epoch, verified_at
+        )
+        unique_ids = [
+            eid for eid in dict.fromkeys(source_event_ids)
+            if type(eid) is str and _EVENT_ID.fullmatch(eid)
+        ]
+        if not unique_ids:
+            return None
+        clean_value = " ".join(value.split())[:200]
+        placeholders = ",".join("?" for _ in unique_ids)
+        excluded_kinds = FICTIONAL_MEMORY_KINDS + PEER_MEMORY_KINDS
+        kind_placeholders = ",".join("?" for _ in excluded_kinds)
+        qualified = [
+            row[0]
+            for row in db.execute(
+                f"""SELECT event_id FROM memories
+                     WHERE event_id IN ({placeholders})
+                       AND source_robot=?
+                       AND witnessed=1
+                       AND kind NOT IN ({kind_placeholders})
+                       AND NOT EXISTS (
+                         SELECT 1 FROM deleted_episode_ids d
+                          WHERE d.event_id = memories.event_id
+                       )""",
+                (*unique_ids, robot_id, *excluded_kinds),
+            ).fetchall()
+        ]
+        if not qualified:
+            return None
+        existing = db.execute(
+            """SELECT first_verified_at, last_verified_at, status,
+                      predicate, value, consent_epoch
+                 FROM semantic_facts WHERE fact_key=?""",
+            (fact_key,),
+        ).fetchone()
+        if existing is not None:
+            if str(existing[2]) == "superseded":
+                return None
+            if (str(existing[3]), str(existing[4]), int(existing[5])) != (
+                predicate, clean_value, consent_epoch
+            ):
+                return None
+        for eid in qualified:
+            db.execute(
+                "INSERT OR IGNORE INTO semantic_fact_sources(fact_key, event_id) VALUES (?, ?)",
+                (fact_key, eid),
+            )
+        obs_count = int(
+            db.execute(
+                "SELECT COUNT(*) FROM semantic_fact_sources WHERE fact_key=?",
+                (fact_key,),
+            ).fetchone()[0]
+        )
+        if existing is None:
+            total = int(db.execute("SELECT COUNT(*) FROM semantic_facts").fetchone()[0])
+            if total >= 64:
+                evict = db.execute(
+                    "SELECT fact_key FROM semantic_facts "
+                    "ORDER BY last_verified_at ASC, fact_key ASC LIMIT 1"
+                ).fetchone()
+                if evict is not None:
+                    db.execute(
+                        "DELETE FROM semantic_fact_sources WHERE fact_key=?",
+                        (evict[0],),
+                    )
+                    db.execute("DELETE FROM semantic_facts WHERE fact_key=?", (evict[0],))
+            first_at = float(verified_at)
+            last_at = float(verified_at)
+        else:
+            first_at = min(float(existing[0]), float(verified_at))
+            last_at = max(float(existing[1]), float(verified_at))
+        db.execute(
+            """INSERT INTO semantic_facts (
+                   fact_key, predicate, value, status, confidence, consent_epoch,
+                   first_verified_at, last_verified_at, observation_count, superseded_by
+               ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL)
+               ON CONFLICT(fact_key) DO UPDATE SET
+                   predicate=excluded.predicate,
+                   value=excluded.value,
+                   status='active',
+                   confidence=excluded.confidence,
+                   consent_epoch=excluded.consent_epoch,
+                   first_verified_at=excluded.first_verified_at,
+                   last_verified_at=excluded.last_verified_at,
+                   observation_count=excluded.observation_count,
+                   superseded_by=NULL""",
+            (
+                fact_key,
+                predicate,
+                clean_value,
+                float(confidence),
+                consent_epoch,
+                first_at,
+                last_at,
+                obs_count,
+            ),
+        )
+        row = db.execute(
+            """SELECT fact_key, predicate, value, status, confidence, consent_epoch,
+                      first_verified_at, last_verified_at, observation_count, superseded_by
+                 FROM semantic_facts WHERE fact_key=?""",
+            (fact_key,),
+        ).fetchone()
+        return self._semantic_fact_row(robot_id, row) if row is not None else None
+
     def consolidate_semantic_fact(
         self,
         robot_id: str,
@@ -1607,102 +1752,19 @@ class MemoryStore:
         self._validate_semantic_inputs(
             fact_key, predicate, value, confidence, consent_epoch, verified_at
         )
-        unique_ids = [
-            eid for eid in dict.fromkeys(source_event_ids)
-            if type(eid) is str and _EVENT_ID.fullmatch(eid)
-        ]
-        if not unique_ids:
-            return None
-        clean_value = " ".join(value.split())[:200]
-        placeholders = ",".join("?" for _ in unique_ids)
-        excluded_kinds = FICTIONAL_MEMORY_KINDS + PEER_MEMORY_KINDS
-        kind_placeholders = ",".join("?" for _ in excluded_kinds)
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
-            qualified = [
-                row[0]
-                for row in db.execute(
-                    f"""SELECT event_id FROM memories
-                         WHERE event_id IN ({placeholders})
-                           AND source_robot=?
-                           AND witnessed=1
-                           AND kind NOT IN ({kind_placeholders})
-                           AND NOT EXISTS (
-                             SELECT 1 FROM deleted_episode_ids d
-                              WHERE d.event_id = memories.event_id
-                           )""",
-                    (*unique_ids, robot_id, *excluded_kinds),
-                ).fetchall()
-            ]
-            if not qualified:
-                return None
-            existing = db.execute(
-                """SELECT first_verified_at, last_verified_at, status
-                     FROM semantic_facts WHERE fact_key=?""",
-                (fact_key,),
-            ).fetchone()
-            for eid in qualified:
-                db.execute(
-                    "INSERT OR IGNORE INTO semantic_fact_sources(fact_key, event_id) VALUES (?, ?)",
-                    (fact_key, eid),
-                )
-            obs_count = int(
-                db.execute(
-                    "SELECT COUNT(*) FROM semantic_fact_sources WHERE fact_key=?",
-                    (fact_key,),
-                ).fetchone()[0]
+            return self._consolidate_semantic_fact_tx(
+                db,
+                robot_id,
+                fact_key=fact_key,
+                predicate=predicate,
+                value=value,
+                source_event_ids=source_event_ids,
+                confidence=confidence,
+                consent_epoch=consent_epoch,
+                verified_at=verified_at,
             )
-            if existing is None:
-                total = int(db.execute("SELECT COUNT(*) FROM semantic_facts").fetchone()[0])
-                if total >= 64:
-                    evict = db.execute(
-                        "SELECT fact_key FROM semantic_facts "
-                        "ORDER BY last_verified_at ASC, fact_key ASC LIMIT 1"
-                    ).fetchone()
-                    if evict is not None:
-                        db.execute(
-                            "DELETE FROM semantic_fact_sources WHERE fact_key=?",
-                            (evict[0],),
-                        )
-                        db.execute("DELETE FROM semantic_facts WHERE fact_key=?", (evict[0],))
-                first_at = float(verified_at)
-                last_at = float(verified_at)
-            else:
-                first_at = min(float(existing[0]), float(verified_at))
-                last_at = max(float(existing[1]), float(verified_at))
-            db.execute(
-                """INSERT INTO semantic_facts (
-                       fact_key, predicate, value, status, confidence, consent_epoch,
-                       first_verified_at, last_verified_at, observation_count, superseded_by
-                   ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL)
-                   ON CONFLICT(fact_key) DO UPDATE SET
-                       predicate=excluded.predicate,
-                       value=excluded.value,
-                       status='active',
-                       confidence=excluded.confidence,
-                       consent_epoch=excluded.consent_epoch,
-                       first_verified_at=excluded.first_verified_at,
-                       last_verified_at=excluded.last_verified_at,
-                       observation_count=excluded.observation_count,
-                       superseded_by=NULL""",
-                (
-                    fact_key,
-                    predicate,
-                    clean_value,
-                    float(confidence),
-                    consent_epoch,
-                    first_at,
-                    last_at,
-                    obs_count,
-                ),
-            )
-            row = db.execute(
-                """SELECT fact_key, predicate, value, status, confidence, consent_epoch,
-                          first_verified_at, last_verified_at, observation_count, superseded_by
-                     FROM semantic_facts WHERE fact_key=?""",
-                (fact_key,),
-            ).fetchone()
-            return self._semantic_fact_row(robot_id, row) if row is not None else None
 
     def contract_semantic_fact(self, robot_id: str, *, fact_key: str) -> bool:
         """AGM contraction: retire an active derived belief without inventing a replacement."""
@@ -1733,28 +1795,39 @@ class MemoryStore:
         consent_epoch: int,
         verified_at: float,
     ) -> SemanticFact | None:
-        """Retire prior belief while consolidating verified replacement (preserves history)."""
-        replacement = self.consolidate_semantic_fact(
-            robot_id,
-            fact_key=new_fact_key,
-            predicate=predicate,
-            value=value,
-            source_event_ids=source_event_ids,
-            confidence=confidence,
-            consent_epoch=consent_epoch,
-            verified_at=verified_at,
+        """Retire prior belief while consolidating replacement in one transaction."""
+        if (
+            type(old_fact_key) is not str
+            or not re.fullmatch(r"[a-z0-9_.:-]{1,64}", old_fact_key)
+        ):
+            raise ValueError("Invalid semantic fact key")
+        self._validate_semantic_inputs(
+            new_fact_key, predicate, value, confidence, consent_epoch, verified_at
         )
-        if replacement is None:
+        if new_fact_key == old_fact_key:
             return None
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            replacement = self._consolidate_semantic_fact_tx(
+                db,
+                robot_id,
+                fact_key=new_fact_key,
+                predicate=predicate,
+                value=value,
+                source_event_ids=source_event_ids,
+                confidence=confidence,
+                consent_epoch=consent_epoch,
+                verified_at=verified_at,
+            )
+            if replacement is None:
+                return None
             db.execute(
                 """UPDATE semantic_facts
                       SET status='superseded', superseded_by=?
-                    WHERE fact_key=? AND fact_key<>?""",
+                    WHERE fact_key=? AND fact_key<>? AND status='active'""",
                 (new_fact_key, old_fact_key, new_fact_key),
             )
-        return replacement
+            return replacement
 
     def active_semantic_facts(
         self,

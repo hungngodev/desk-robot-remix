@@ -561,6 +561,110 @@ async def test_memory_commit_invalidation_barrier_and_agm_belief_revision(tmp_pa
     assert sup is not None and sup.value == "oolong"
     assert [f.value for f in store.active_semantic_facts("robot-01")] == ["oolong"]
 
+    # Contradictory value or altered consent epoch on the same fact_key cannot
+    # inherit existing source provenance or reactivate a superseded claim (#307).
+    assert store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="tea.pref.v2",
+        predicate="favorite_tea",
+        value="matcha",
+        source_event_ids=["ev_tea_old"],
+        confidence=0.9,
+        consent_epoch=1,
+        verified_at=210.0,
+    ) is None
+    assert store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="tea.pref.v2",
+        predicate="favorite_tea",
+        value="oolong",
+        source_event_ids=["ev_tea_old"],
+        confidence=0.9,
+        consent_epoch=2,
+        verified_at=210.0,
+    ) is None
+    assert store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="tea.pref.v1",
+        predicate="favorite_tea",
+        value="green tea",
+        source_event_ids=["ev_tea_old"],
+        confidence=0.9,
+        consent_epoch=1,
+        verified_at=210.0,
+    ) is None
+    assert [f.fact_key for f in store.active_semantic_facts("robot-01")] == ["tea.pref.v2"]
+
+    # Partial source deletion recomputes observation_count while active,
+    # then deactivates when no verified source remains.
+    store.remember(
+        "robot-01",
+        event_id="ev_tea_second",
+        source_robot="robot-01",
+        witnessed=True,
+        kind="user_statement",
+        summary="Confirmed oolong again",
+        observed_at=220.0,
+        confidence=0.96,
+    )
+    reinforced = store.consolidate_semantic_fact(
+        "robot-01",
+        fact_key="tea.pref.v2",
+        predicate="favorite_tea",
+        value="oolong",
+        source_event_ids=["ev_tea_second"],
+        confidence=0.96,
+        consent_epoch=1,
+        verified_at=220.0,
+    )
+    assert reinforced is not None and reinforced.observation_count == 2
+    del_gen = store.reserve_episode_mutation("robot-01", "ev_tea_second")
+    store.forget_episode("robot-01", "ev_tea_second", mutation_generation=del_gen)
+    remaining = store.active_semantic_facts("robot-01")
+    assert len(remaining) == 1 and remaining[0].observation_count == 1
+
+    # Atomic supersession: concurrent reader outside BEGIN IMMEDIATE never
+    # observes both old and new fact keys active simultaneously.
+    store.remember(
+        "robot-01",
+        event_id="ev_tea_v3",
+        source_robot="robot-01",
+        witnessed=True,
+        kind="user_statement",
+        summary="Now prefers chamomile",
+        observed_at=230.0,
+        confidence=0.97,
+    )
+    observed_active_sets: list[list[str]] = []
+    writer_done = threading.Event()
+
+    def _run_supersede() -> None:
+        try:
+            res = store.supersede_semantic_fact(
+                "robot-01",
+                old_fact_key="tea.pref.v2",
+                new_fact_key="tea.pref.v3",
+                predicate="favorite_tea",
+                value="chamomile",
+                source_event_ids=["ev_tea_v3"],
+                confidence=0.97,
+                consent_epoch=1,
+                verified_at=230.0,
+            )
+            assert res is not None and res.fact_key == "tea.pref.v3"
+        finally:
+            writer_done.set()
+
+    worker = threading.Thread(target=_run_supersede)
+    worker.start()
+    while not writer_done.is_set():
+        observed_active_sets.append(
+            [f.fact_key for f in store.active_semantic_facts("robot-01")]
+        )
+    worker.join()
+    assert all(len(keys) <= 1 for keys in observed_active_sets)
+    assert [f.fact_key for f in store.active_semantic_facts("robot-01")] == ["tea.pref.v3"]
+
 
 def test_validated_observation_plan_and_planner_route(settings):
     """#221: unified observation validation, dedup, capacity telemetry & FastAPI wiring."""
