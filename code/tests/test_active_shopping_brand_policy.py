@@ -16,7 +16,8 @@ def test_active_catalogs_do_not_reference_new_adafruit_parts():
         assert not adafruit_new_hardware(
             {"vendor": vendor, "sku": sku, "product_url": url}, 1
         ), role
-    for role, (name, vendor, sku, url, qty, _) in release.PILOT_SAMPLE_PRODUCTS.items():
+    for role, source in release.PILOT_SAMPLE_PRODUCTS.items():
+        name, vendor, sku, url, qty = source[:5]
         assert not adafruit_new_hardware(
             {"name": name, "vendor": vendor, "sku": sku, "product_url": url,
              "brand": release.PILOT_IDENTIFIED_BRANDS.get(role)}, qty

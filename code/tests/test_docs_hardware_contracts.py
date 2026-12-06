@@ -9,6 +9,7 @@ import re
 import runpy
 import shlex
 import subprocess
+import sys
 from decimal import Decimal
 from pathlib import Path
 
@@ -489,7 +490,7 @@ def test_modular_priority_table_is_concise_and_single_table():
     assert text.count("| Priority / Module |") == 1
     assert "full-feature-plan.json" in text
     assert "first-robot-order-review.md" in text
-    for token in ("$300.00", "$232.18", "$13.67", "HOLD"):
+    for token in ("$300.00", "$233.87", "$13.67", "HOLD"):
         assert token in text
 
     no_code = re.sub(r"`[^`\n]+`", "", text)
@@ -501,19 +502,32 @@ def test_modular_priority_table_matches_canonical_skus_and_totals():
     text = GUIDE_2.read_text(encoding="utf-8")
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     order_review = ORDER_REVIEW.read_text(encoding="utf-8")
-    assert "$232.18" in order_review and "$300.00" in order_review
+    run = subprocess.run(
+        [sys.executable, str(ROOT_4 / "code/scripts/procurement_release.py"),
+         "--format", "order-review-json"],
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    current = json.loads(run.stdout)
+    expected_total = current["listed_priced_partial_subtotal_usd"]
+    assert f"${expected_total}" in order_review and "$300.00" in order_review
 
     for sku in sorted(_priced_skus(plan)):
         assert sku in text, f"missing priced SKU {sku}"
 
-    # Verify all row prices in column 7 sum to $232.18 without buying new Adafruit parts.
+    # A ToF pack is assigned once: P0 buys three packs; A2 adds one pack
+    # alongside P0's projected spare. Neither projection is inspected stock.
+    assert "| `$8.97` |" in text and "| `$2.59` |" in text
+    assert "| `$2.99` |" in text
+    assert "3 packs for 5 positions + 1 projected A2 spare" in text
+    assert "no stock credit before inspection" in text
+    # Verify row totals against the actual canonical order entry point.
     total = Decimal("0.00")
     for line in text.splitlines():
         if not line.startswith("|") or line.startswith(("| Priority / Module |", "| :---")):
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if cells[0] == "**Total**":
-            assert "$232.18" in cells[6]
+            assert f"${expected_total}" in cells[6]
             continue
         assert "adafruit.com" not in line.lower()
         if "adafruit" in line.lower():
@@ -521,4 +535,4 @@ def test_modular_priority_table_matches_canonical_skus_and_totals():
         match = re.search(r"\$([0-9]+\.[0-9]{2})", cells[6])
         if match:
             total += Decimal(match.group(1))
-    assert total == Decimal("232.18")
+    assert total == Decimal(expected_total)

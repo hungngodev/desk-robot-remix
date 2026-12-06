@@ -1,6 +1,6 @@
 # Which distance sensor to buy first
 
-Updated 2026-11-24. The November 3 comparison of GODIYMODULES VL53L1X
+Updated 2026-12-04. The November 3 comparison of GODIYMODULES VL53L1X
 and TENSTAR VL53L0X CJVL53L0XV2 was historical, not the current purchase list.
 
 **Current selection:** follow [full-feature-plan.json](full-feature-plan.json).
@@ -8,8 +8,33 @@ The selected inexpensive range chip is VL53L0X. The exact pilot source candidate
 is TENSTAR ROBOT CJVL53L0XV2 double-hole purple GY-530 (nominal 24.6 by 12.0 mm PCB,
 modeled in CAD with a 25.0 by 12.0 mm envelope), not an approved
 installed carrier (superseding the earlier compact ElectroPeak SEN-19-006
-10.5 by 13.3 mm candidate). Obtain one **2-piece sample pack** for stationary qualification;
-seven additional first-robot modules and the fleet order remain on HOLD.
+10.5 by 13.3 mm candidate). Obtain one **2-piece sample pack** for stationary qualification.
+Buying or receiving that pack gives no installation credit. Record the disposition
+of both boards in the existing checkout `costs.inventory` records, retaining the
+original paid-order reference and inspection evidence:
+
+| `installation_disposition` | Installation credit |
+| --- | --- |
+| `accepted_for_installation` | `usable_allocated` equals the accepted `quantity`; an inspection receipt and exact signed carrier identity are required |
+| `reserved_test_only` | `usable_allocated: 0`; keep the board for bench work |
+| `rejected` | `usable_allocated: 0`; the board does not qualify |
+| `uninspected` | `usable_allocated: 0`; arrival or a paid receipt alone proves no suitability |
+
+Split boards with different dispositions into separate inventory rows. The two
+rows may share one inspection receipt; their combined quantity must still fit
+the original paid-order allocation. Historical purchases and test records stay
+recorded even when a board gets no installation credit.
+
+| Accepted pilot boards | Remaining demand for eight installed lanes | Additional 2-piece packs | Parts in those packs | Retail surplus |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 8 | 4 | 8 | 0 |
+| 1 | 7 | 4 | 8 | 1 |
+| 2 | 6 | 3 | 6 | 0 |
+
+The accountant subtracts accepted, inspected stock before applying retail pack
+rounding; surplus is not an installed lane. Until inspection establishes the
+dispositions, eight installed boards remain required. Additional first-robot
+modules and the fleet order remain on HOLD.
 The selected handling IMU is MPU6050 / GY-521; retain the reported BerryIMU
 only as a spare, not a second installed IMU or a reason to alter the chassis.
 Do not substitute either sensor without the existing engineering decision and

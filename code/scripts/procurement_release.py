@@ -30,6 +30,7 @@ from landed_cost import (
     account_landed_cost,
     cents,
     evidence_https_url,
+    inventory_installation_allocation,
     sum_line_cost_cents,
 )
 from procurement_policy import adafruit_new_hardware as _ad_fruit_new_hardware
@@ -905,18 +906,37 @@ def _order_review_source(selection: dict) -> dict:
     if quote is not None:
         if not isinstance(quote, dict):
             raise ValueError("Ordering quote must be an object")
-        value = cents(quote.get("unit_price_usd"), "ordering listing quote")
-        try:
-            observed = date.fromisoformat(quote.get("observed_on", ""))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Ordering quote requires an ISO observation date") from exc
-        if observed > date.today():
-            raise ValueError("Ordering quote observation cannot be in the future")
-        quoted = (isinstance(quote.get("availability"), str)
-                  and bool(quote["availability"].strip())
-                  and quote.get("evidence_kind") in {
-                      "manufacturer_listing", "indexed_manufacturer_listing", "seller_listing"})
-        source["listed_unit_price_usd"] = f"{value / 100:.2f}"
+        if quote:
+            raw_price = quote.get("unit_price_usd")
+            value = (cents(raw_price, "ordering listing quote")
+                     if raw_price is not None and raw_price != "" else None)
+            raw_observed = quote.get("observed_on")
+            observed_valid = False
+            if raw_observed is not None and raw_observed != "":
+                try:
+                    observed = date.fromisoformat(raw_observed)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "Ordering quote requires an ISO observation date"
+                    ) from exc
+                if observed > date.today():
+                    raise ValueError(
+                        "Ordering quote observation cannot be in the future"
+                    )
+                observed_valid = True
+            quoted = (
+                value is not None
+                and observed_valid
+                and isinstance(quote.get("availability"), str)
+                and bool(quote["availability"].strip())
+                and quote.get("evidence_kind") in {
+                    "manufacturer_listing",
+                    "indexed_manufacturer_listing",
+                    "seller_listing",
+                }
+            )
+            if quoted:
+                source["listed_unit_price_usd"] = f"{value / 100:.2f}"
     disposition = source.get("disposition")
     if disposition == "deferred_optional":
         status = "DEFERRED_OPTIONAL"
@@ -944,6 +964,85 @@ def _order_review_source(selection: dict) -> dict:
                   availability_is_listing_claim_only=True,
                   owned_stock_verified=False, checkout_verified=False)
     return source
+
+
+def _package_quantities(requested: int, units: int | None) -> dict:
+    """Project orderable pack contents, never received installation stock."""
+    packages = delivered = surplus = None
+    if units is not None:
+        units = _count(units, "units per package")
+        if not units:
+            raise ValueError("Units per package must be positive")
+        packages = (requested + units - 1) // units
+        delivered = packages * units
+        surplus = delivered - requested
+    return {
+        "requested_quantity": requested,
+        "units_per_package": units,
+        "quantity_packages": packages,
+        "delivered_quantity": delivered,
+        "surplus_quantity": surplus,
+    }
+
+
+def _optional_cents(value: object, label: str) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return cents(value, label)
+    except ValueError:
+        return None
+
+
+def _order_listing_package_projection(source: dict, requested: int) -> dict:
+    """Use exact selected listing packs; retain unit quotes for comparison."""
+    quote = source.get("quote")
+    if not isinstance(quote, dict):
+        quote = {}
+    listing_identity = (source.get("vendor"), source.get("sku"), source.get("product_url"))
+    known_multipack = (
+        listing_identity in _KNOWN_MULTIPACK_LISTING_IDENTITIES
+        or source.get("product_url") in _KNOWN_MULTIPACK_LISTING_URLS
+    )
+    has_pack_marker = (
+        quote.get("price_basis", "unit") != "unit"
+        or any(key in quote for key in (
+            "units_per_package", "package_price_usd", "listing_identity"))
+    )
+    unit_price_cents = _optional_cents(quote.get("unit_price_usd"), "order listing")
+    if known_multipack or has_pack_marker or unit_price_cents is None:
+        identity = quote.get("listing_identity")
+        exact_source = all(
+            isinstance(source.get(key), str) and source[key].strip()
+            for key in ("vendor", "sku", "product_url")
+        )
+        matched = (
+            exact_source
+            and quote.get("price_basis") == "package"
+            and isinstance(identity, dict)
+            and all(identity.get(key) == source.get(key)
+                    for key in ("vendor", "sku", "product_url"))
+        )
+        units = quote.get("units_per_package") if matched else None
+        price_cents = (
+            _optional_cents(quote.get("package_price_usd"), "order package listing")
+            if matched else None
+        )
+        try:
+            quantities = _package_quantities(requested, units)
+        except ValueError:
+            quantities = _package_quantities(requested, None)
+    else:
+        quantities = _package_quantities(requested, 1)
+        price_cents = unit_price_cents
+    packages = quantities["quantity_packages"]
+    return {
+        **quantities,
+        "package_price_usd": f"{price_cents / 100:.2f}" if price_cents is not None else None,
+        "package_price_cents": price_cents,
+        "line_price_cents": (packages * price_cents
+                             if packages is not None and price_cents is not None else None),
+    }
 
 
 def first_robot_order_review(plan: dict, report: dict) -> dict:
@@ -1056,21 +1155,51 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
         row["implementation_source_is_code"] = row["implementation_source"].startswith("code/")
         row["tests_executed_by_order_generator"] = False
     lines = []
+    incomplete_quote_roles = []
     for row in [*roles, *decisions]:
         quantity = row.get("additional_purchase_quantity", row.get(
             "new_purchase_quantity_if_reported_stock_works", 0))
-        if quantity and row.get("listed_unit_price_usd") is not None:
-            unit_cents = cents(row["listed_unit_price_usd"], "order listing")
+        if not quantity:
+            continue
+        if row.get("listed_unit_price_usd") is not None:
+            package = _order_listing_package_projection(row, quantity)
+            row["listed_purchase_projection"] = package
+            if package["line_price_cents"] is None:
+                row["order_review_status"] = "PACKAGE_QUOTE_REQUIRED"
+                row["sourcing_blockers"].append(
+                    "Exact listing identity, units per package and package price required.")
+                incomplete_quote_roles.append(row["cost_role_key"])
+                continue
             lines.append({
                 "id": row["id"], "cost_role_key": row["cost_role_key"],
                 "vendor": row.get("vendor"), "sku": row.get("sku"),
                 "quantity": quantity, "unit_price_usd": row["listed_unit_price_usd"],
-                "line_price_cents": quantity * unit_cents,
+                **package,
                 "product_url": row.get("product_url"),
                 "evidence_kind": row["quote"]["evidence_kind"],
                 "observed_on": row["quote"]["observed_on"]})
+        elif row["order_review_status"] == "CURRENT_QUOTE_REQUIRED":
+            row["listed_purchase_projection"] = _order_listing_package_projection(
+                {**row, "quote": {}}, quantity
+            )
+            incomplete_quote_roles.append(row["cost_role_key"])
     subtotal = sum(line["line_price_cents"] for line in lines)
     prior = _documented_prior_spend_baseline()
+    checkout_blockers = [
+        "Unpriced required carriers, harnesses, protection and assembly items remain.",
+        "Listing stock is not reserved stock; confirm variants, quantities and ship dates.",
+        "Shipping, tax, duties and discounts require seller/destination checkout quotes.",
+        "Reconcile all prior spending; known Sense payment is not the entire history.",
+        (
+            f"Keep the approved ${PROTOTYPE_CAP_CENTS / 100:.2f} cap until "
+            "a complete exact landed total and overage are verified."
+        ),
+    ]
+    if incomplete_quote_roles:
+        checkout_blockers.append(
+            "Incomplete or unverified listing/package quotes excluded from "
+            "priced subtotal: " + ", ".join(incomplete_quote_roles) + "."
+        )
     return {
         "source": "full-feature-plan.json order_review metadata; existing pilot references only",
         "reviewed_on": contract["reviewed_on"],
@@ -1085,16 +1214,7 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
             f"{max(0, subtotal - PROTOTYPE_CAP_CENTS) / 100:.2f}",
         "known_prior_paid_usd": f"{prior['known_paid_cents'] / 100:.2f}",
         "all_prior_spending_reconciled": prior["all_prior_spending_reconciled"],
-        "checkout_blockers": [
-            "Unpriced required carriers, harnesses, protection and assembly items remain.",
-            "Listing stock is not reserved stock; confirm variants, quantities and ship dates.",
-            "Shipping, tax, duties and discounts require seller/destination checkout quotes.",
-            "Reconcile all prior spending; known Sense payment is not the entire history.",
-            (
-                f"Keep the approved ${PROTOTYPE_CAP_CENTS / 100:.2f} cap until "
-                "a complete exact landed total and overage are verified."
-            ),
-        ],
+        "checkout_blockers": checkout_blockers,
         "post_delivery_checks": copy.deepcopy(contract["post_delivery_checks"]),
         "priced_purchase_lines": lines, "roles": roles, "linked_decisions": decisions}
 
@@ -1120,6 +1240,19 @@ def render_first_robot_order_review(review: dict) -> str:
            if review["budget_change_approved"]
            else f"The unchanged cap is ${review['prototype_cap_usd']}. ")
         + "The exact full-cart total and overage are still unknown.", "",
+        "## Listed order quantities", "",
+        "Demand is separate from whole packages and their projected contents. "
+        "Projected surplus is not received or inspected stock. "
+        "Listed subtotals exclude shipping and tax.", "",
+        "| Role | New demand | Units per pack | Packs | Transacted units | Surplus "
+        "| Listed pack USD | Listed line USD |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        *["| " + " | ".join(str(value) for value in (
+            line["cost_role_key"], line["requested_quantity"],
+            line["units_per_package"], line["quantity_packages"],
+            line["delivered_quantity"], line["surplus_quantity"],
+            "$" + line["package_price_usd"], f"${line['line_price_cents'] / 100:.2f}",
+        )) + " |" for line in review["priced_purchase_lines"]], "",
         "## Required checkout work", "",
         *["- " + text for text in review["checkout_blockers"]], "",
         "## All 49 parent roles", "",
@@ -1373,67 +1506,87 @@ def first_robot_projection(report: dict) -> dict:
 # Original choices derive from the November 16 register. Added inexpensive
 # ElectroPeak carrier samples are independently linked product candidates.
 # None of these listings verifies PCB revision, shipping, or US landed price.
+# The first six tuple fields retain the requested sample cap and comparative
+# per-part quote. Package quotes use the landed-cost accountant's representation;
+# the rounded per-part reference must never price a fraction of a seller pack.
 PILOT_SAMPLE_PRODUCTS = {
     "cliff_obstacle": ("VL53L0X GY-530 double-hole carrier candidate TENSTAR CJVL53L0XV2",
                        "TENSTAR ROBOT", "CJVL53L0XV2",
-                       "https://www.aliexpress.com/item/1005008660297436.html", 1, 1.50),
+                       "https://www.aliexpress.com/item/1005008660297436.html", 1, 1.50,
+        {"units_per_package": 2, "package_price_usd": 2.99}),
     # Source checked 2026-12-04: $2.99 / 2pcs ($1.50/pc) purple CJVL53L0XV2
     # double-hole pack; qualify a sample first, then remaining units.
     "i2c_mux": (
         "TCA9548A 8 channel 3.3V compatible I2C multiplexer",
         "ElectroPeak", "COM-05-067",
         "https://electropeak.com/tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board",
-        2, 0.47),  # USD product quote checked 2026-11-18; not landed.
+        2, 0.47,
+        # USD product quote checked 2026-11-18; not landed.
+        {"units_per_package": 1, "package_price_usd": 0.47}),
     "cap1188": (
         "CAP1188 8 zone capacitive touch breakout",
         "ElectroPeak", "SEN-25-020",
-        "https://electropeak.com/cap1188-capacitive-touch-module", 1, 6.95),
+        "https://electropeak.com/cap1188-capacitive-touch-module", 1, 6.95,
+        {"units_per_package": 1, "package_price_usd": 6.95}),
     "apds9960": (
         "APDS9960 gesture proximity color light module",
         "ElectroPeak", "SEN-24-027",
         "https://electropeak.com/apds-9960-infrared-gesture-sensor-module",
-        1, 2.25),
+        1, 2.25,
+        {"units_per_package": 1, "package_price_usd": 2.25}),
     "ads1115": (
         "ADS1115 4 channel ADC breakout",
         "ElectroPeak", "COM-05-045",
         "https://electropeak.com/ads1115-16-bit-adc-4-channel-programmable-gain-amplifier-b00soy52cu",
-        1, 1.50),  # USD product quote checked 2026-11-18; not landed.
+        1, 1.50,
+        # USD product quote checked 2026-11-18; not landed.
+        {"units_per_package": 1, "package_price_usd": 1.50}),
     "mcp23017": (
         "MCP23017 16 channel I2C GPIO expander",
         "ElectroPeak", "COM-05-093",
         "https://electropeak.com/mcp23017-e-ss-16-channel-i-o-expansion-module-i2c-interface",
-        1, 4.50),
+        1, 4.50,
+        {"units_per_package": 1, "package_price_usd": 4.50}),
 
     "amp": (
         "MAX98357A I2S mono amplifier", "TENSTAR ROBOT", "MAX98357A-BGA",
         "https://www.aliexpress.com/item/1005008660121858.html",
-        1, 0.86),  # $2.59 / 3pcs ($0.86/pc) observed 2026-12-04; verify SD/GAIN & decoupling.
+        1, 0.86,
+        # Observed 2026-12-04; verify SD/GAIN and decoupling.
+        {"units_per_package": 3, "package_price_usd": 2.59}),
     "bumper": (
         "Normally closed micro bumper switch",
         "Newark", "D2F-01L3",
         "https://www.newark.com/aratas/d2f-01l3/microswitch-d2f-01l3/dp/45Y5018",
-        2, 2.48),  # USD exact-SKU quote 2026-11-18; NC/COM and fit untested.
+        2, 2.48,
+        # USD exact-SKU quote 2026-11-18; NC/COM and fit untested.
+        {"units_per_package": 1, "package_price_usd": 2.48}),
     "speaker": ("Challenge Electronics CS20-02P110-04-1X 8 ohm 2 watt 20 x 16 mm speaker",
                 "Challenge Electronics", "CS20-02P110-04-1X",
                 "https://www.digikey.com/en/products/detail/"
-                "challenge-electronics/CS20-02P110-04-1X/30407069", 1, 3.24),
+                "challenge-electronics/CS20-02P110-04-1X/30407069", 1, 3.24,
+        {"units_per_package": 1, "package_price_usd": 3.24}),
     "sensor_3v3": ("Dedicated regulated 3.3V expansion sensor supply",
                    "Pololu", "2873", "https://www.pololu.com/product/2873",
-                   1, 5.95),  # Single unit; $5.47 at >= 5.
+                   1, 5.95,
+        {"units_per_package": 1, "package_price_usd": 5.95}),  # Single unit; $5.47 at >= 5.
     "rgb": ("Single diffused WS2812B RGB pixel", "SparkFun", "BOB-13282",
-            "https://www.sparkfun.com/sparkfun-rgb-led-breakout-ws2812b.html", 1, 1.50),
+            "https://www.sparkfun.com/sparkfun-rgb-led-breakout-ws2812b.html", 1, 1.50,
+        {"units_per_package": 1, "package_price_usd": 1.50}),
     "dock_ir_receivers": (
         "Two 38 kHz demodulated IR receivers, Vishay TSOP38438 reference, "
         "mounted behind separate directional baffles",
         "Vishay", "TSOP38438",
         "https://www.digikey.com/en/products/detail/"
-        "vishay-semiconductor-opto-division/TSOP38438/4073478", 2, 0.79),
+        "vishay-semiconductor-opto-division/TSOP38438/4073478", 2, 0.79,
+        {"units_per_package": 1, "package_price_usd": 0.79}),
     "dock_ir_emitter_channels": (
         "Two independently aimed 940 nm 38 kHz infrared LED emitter channels "
         "with rated transistor driver and current limiting per dock",
         "Vishay", "TSAL6200",
         "https://www.digikey.com/en/products/detail/"
-        "vishay-semiconductor-opto-division/TSAL6200/1681339", 2, 0.35),
+        "vishay-semiconductor-opto-division/TSAL6200/1681339", 2, 0.35,
+        {"units_per_package": 1, "package_price_usd": 0.35}),
 }
 
 # Keep historical pilot quote rows visible, but do not present uncertain
@@ -1471,6 +1624,21 @@ PILOT_PHYSICAL_SELECTION_HOLDS = frozenset({
     "max17048", "dock_contacts", "dock_fixture", "assembly",
     "as5600", "encoder_magnets", "haptic_driver", "dock_ir_beacon_controller",
 })
+
+# Package metadata is valid only for the exact listing identity it documents.
+_PILOT_PACKAGE_SOURCE_IDENTITIES = {
+    ident: source[1:4] for ident, source in PILOT_SAMPLE_PRODUCTS.items()
+}
+_KNOWN_MULTIPACK_LISTING_IDENTITIES = frozenset(
+    source[1:4]
+    for source in PILOT_SAMPLE_PRODUCTS.values()
+    if len(source) > 6 and isinstance(source[6], dict)
+    and type(source[6].get("units_per_package")) is int
+    and source[6]["units_per_package"] > 1
+)
+_KNOWN_MULTIPACK_LISTING_URLS = frozenset(
+    ident[2] for ident in _KNOWN_MULTIPACK_LISTING_IDENTITIES
+)
 
 
 def _historical_pilot_budget(sample_subtotal_usd: float) -> dict:
@@ -1517,6 +1685,28 @@ def _pilot_budget_summary(budget: dict) -> str:
         "unpriced parts remain unknown. Historical references are "
         "NOT a current landed quote or purchase approval."
     )
+
+
+def _pilot_package_projection(ident: str, source: tuple | None, requested: int) -> dict:
+    """Project historical pack contents without recording an order or receipt."""
+    package = source[6] if (
+        source and len(source) > 6
+        and source[1:4] == _PILOT_PACKAGE_SOURCE_IDENTITIES.get(ident)
+        and isinstance(source[6], dict)
+    ) else {}
+    units = package.get("units_per_package")
+    price = package.get("package_price_usd")
+    subtotal = None
+    if price is not None:
+        price_cents = _historical_usd_cents(price, "sample package quote")
+    quantities = _package_quantities(requested, units)
+    if quantities["quantity_packages"] is not None and price is not None:
+        subtotal = quantities["quantity_packages"] * price_cents / 100
+    return {
+        **quantities,
+        "package_price_usd": price,
+        "historical_line_quote_usd": subtotal,
+    }
 
 
 def first_robot_pilot_samples(report: dict) -> dict:
@@ -1576,6 +1766,7 @@ def first_robot_pilot_samples(report: dict) -> dict:
             "possible_stock_not_verified": part["prototype_target"] - remaining,
             "conditional_remaining": remaining, "pilot_action": action,
             "pilot_sample_quantity": qty,
+            **_pilot_package_projection(ident, source, qty),
             "source_vendor": source[1] if source else None,
             "source_sku": source[2] if source else None,
             "source_url": source[3] if source else None,
@@ -1596,11 +1787,11 @@ def first_robot_pilot_samples(report: dict) -> dict:
             ),
         })
     subtotal_cents = sum_line_cost_cents(
-        (x["pilot_sample_quantity"], _historical_usd_cents(
-            x["historical_unit_quote_usd"], "sample unit quote"
+        (1, _historical_usd_cents(
+            x["historical_line_quote_usd"], "sample line quote"
         ))
         for x in decisions if x["pilot_sample_quantity"]
-        and x["historical_unit_quote_usd"] is not None
+        and x["historical_line_quote_usd"] is not None
     )
     subtotal = subtotal_cents / 100
     return {
@@ -1703,10 +1894,11 @@ def pilot_supplier_cart(report: dict) -> dict:
             "supplier_quote_only_reason": role["supplier_quote_only_reason"],
             "purchase_actionable_from_pilot_listing": False,
             "historical_unit_quote_usd": quote,
-            "historical_line_quote_usd": (
-                qty * _historical_usd_cents(quote, "sample unit quote") / 100
-                if quote is not None else None
-            ),
+            **{key: role[key] for key in (
+                "requested_quantity", "units_per_package", "quantity_packages",
+                "delivered_quantity", "surplus_quantity", "package_price_usd",
+                "historical_line_quote_usd",
+            )},
             "sample_is_complete_functional_channel":
                 role["sample_is_complete_functional_channel"],
             "missing_for_functional_channel":
@@ -1717,10 +1909,10 @@ def pilot_supplier_cart(report: dict) -> dict:
     ))
     qty_sum = sum(x["quantity"] for x in items)
     known_subtotal_cents = sum_line_cost_cents(
-        (x["quantity"], _historical_usd_cents(
-            x["historical_unit_quote_usd"], "sample unit quote"
+        (1, _historical_usd_cents(
+            x["historical_line_quote_usd"], "sample line quote"
         ))
-        for x in items if x["historical_unit_quote_usd"] is not None
+        for x in items if x["historical_line_quote_usd"] is not None
     )
     known_subtotal = known_subtotal_cents / 100
     if qty_sum != pilot["pilot_sample_count"] or (
@@ -1732,6 +1924,10 @@ def pilot_supplier_cart(report: dict) -> dict:
         "source": "first_robot_pilot_samples",
         "exact_sku_count": len(items),
         "component_quantity": qty_sum,
+        "delivered_component_quantity": (
+            sum(x["delivered_quantity"] for x in items)
+            if all(x["delivered_quantity"] is not None for x in items) else None
+        ),
         # Group source listings by seller host, never by manufacturer brand.
         # Checkout, carrier and combined shipping are still unverified.
         "checkout_storefront_groups": [
@@ -1748,7 +1944,7 @@ def pilot_supplier_cart(report: dict) -> dict:
         "historical_priced_partial_subtotal_usd": known_subtotal,
         "historical_first_unit_budget": pilot["historical_first_unit_budget"],
         "unpriced_skus": [x["sku"] for x in items
-                          if x["historical_unit_quote_usd"] is None],
+                          if x["historical_line_quote_usd"] is None],
         "supplier_quote_hold_skus": [
             x["sku"] for x in items if x["supplier_quote_only_reason"]
         ],
@@ -1863,36 +2059,52 @@ def pilot_landed_cost(report: dict, evidence: dict) -> dict:
 def render_pilot_supplier_cart(report: dict) -> str:
     """A single copyable purchase worksheet for bench samples."""
     cart = pilot_supplier_cart(report)
+    delivered = cart["delivered_component_quantity"]
+    delivered_label = str(delivered) if delivered is not None else "unknown"
     lines = [
         "# Source-locked first robot evaluation cart",
         "",
         "Not a ready-to-assemble robot or a fleet order. Historical prices are "
         "not live checkout quotes and exclude tax, shipping, conversion and "
-        "stock checks. Source and test paths are real files, NOT executed tests "
+        "stock checks. Delivered and surplus counts project quoted pack contents, "
+        "not received or inspected stock. Source and test paths are real files, NOT executed tests "
         "or proof that optional firmware is enabled. No lithium charging or "
         "motor motion is authorized.",
         "",
         (
             "| Candidate checkout seller | Brand or manufacturer | SKU | Part "
-            "| Qty | Historical USD each | Link | Engineering source | Supplier status |"
+            "| Requested | Units per pack | Packs | Delivered | Surplus "
+            "| Historical USD per pack | Quoted line USD "
+            "| Link | Engineering source | Supplier status |"
         ),
-        "| --- | --- | --- | --- | ---: | ---: | --- | --- | --- |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: "
+        "| ---: | ---: | --- | --- | --- |",
     ]
     for x in cart["items"]:
-        quote = ("$" + format(x["historical_unit_quote_usd"], ".2f")
-                 if x["historical_unit_quote_usd"] is not None
+        quote = ("$" + format(x["package_price_usd"], ".2f")
+                 if x["package_price_usd"] is not None
                  else "not verified")
+        line_quote = ("$" + format(x["historical_line_quote_usd"], ".2f")
+                      if x["historical_line_quote_usd"] is not None
+                      else "not verified")
+        pack_quantities = " | ".join(
+            str(x[key]) if x[key] is not None else "unknown"
+            for key in ("units_per_package", "quantity_packages",
+                        "delivered_quantity", "surplus_quantity")
+        )
         lines.append(
             f"| {x['checkout_seller_candidate']} | "
             f"{x['manufacturer_or_brand'] or 'unverified'} | {x['sku']} | "
             f"{str(x['name']).replace('|', '/')} | "
-            f"{x['quantity']} | {quote} | {x['product_url']} | "
+            f"{x['quantity']} | {pack_quantities} | {quote} | {line_quote} | "
+            f"{x['product_url']} | "
             f"{x['implementation_source']} ({x['implementation_state']}) | "
             f"{x['supplier_quote_only_reason'] or 'Unqualified bench candidate'} |"
         )
     lines += [
         "",
-        f"{cart['exact_sku_count']} SKUs; {cart['component_quantity']} items.",
+        f"{cart['exact_sku_count']} SKUs; {cart['component_quantity']} requested parts; "
+        f"{delivered_label} parts in quoted packs.",
         f"{len(cart['checkout_storefront_groups'])} listing storefronts; "
         "shared DigiKey listings do NOT verify a single shipment, "
         "shipping charge, live stock or combined checkout.",
@@ -1962,9 +2174,18 @@ def render_first_robot_pilot_samples(report: dict) -> str:
         else:
             source = "Exact PCB, harness or mechanical selection still required"
         if x["pilot_sample_quantity"]:
-            quote = (f"USD {x['historical_unit_quote_usd']:.2f} per unit, old quote"
-                     if x["historical_unit_quote_usd"] is not None
-                     else "currency or landed USD quote not verified")
+            quote = (f"USD {x['package_price_usd']:.2f} per pack, old quote"
+                     if x["package_price_usd"] is not None
+                     else "pack price not verified")
+            if x["quantity_packages"] is not None:
+                quote += (
+                    f"; {x['quantity_packages']} packs of {x['units_per_package']}, "
+                    f"{x['delivered_quantity']} delivered, {x['surplus_quantity']} surplus"
+                )
+            else:
+                quote += "; pack quantity unknown"
+            if x["historical_line_quote_usd"] is not None:
+                quote += f"; quoted line USD {x['historical_line_quote_usd']:.2f}"
             source = (f"{x['source_vendor']} {x['source_sku']}: "
                       f"{x['source_url']} ({quote})")
             if x["supplier_quote_only_reason"]:
@@ -2683,6 +2904,16 @@ def stock_carrier_failures(evidence: dict) -> list[str]:
             if prefix not in ("robot", "dock", "station") or not ident:
                 errors.append(f"{label}: invalid role identity")
                 continue
+            if group_name == "inventory" and (
+                role == "robot:cliff_obstacle" or "installation_disposition" in row
+            ):
+                try:
+                    _, usable, _ = inventory_installation_allocation(row)
+                except ValueError as exc:
+                    errors.append(f"{label}: {exc}")
+                    continue
+                if not usable:
+                    continue
             if role.startswith("robot:cap_power:"):
                 component = ident.split(":", 1)[1]
                 if (costs.get("power_package_mode") != "separate_components"
@@ -2978,9 +3209,12 @@ def attach_verified_checkout_evidence(
         if not isinstance(stock, dict):
             raise ValueError("Inspected first-unit stock must be an object")
         role = stock.get("role_key")
-        quantity = stock.get("usable_allocated")
-        if type(quantity) is not int or quantity < 1:
-            raise ValueError("Inspected first-unit quantity must be positive")
+        try:
+            _, quantity, _ = inventory_installation_allocation(stock)
+        except ValueError as exc:
+            raise ValueError("Inspected first-unit quantity must be positive and accepted") from exc
+        if not quantity:
+            continue
         if role in rows:
             rows[role]["verified_inspected_first_unit"] = (
                 rows[role].get("verified_inspected_first_unit", 0) + quantity
@@ -3074,6 +3308,23 @@ def cost_quote_markdown(cost: dict) -> str:
         "These amounts are input calculations, not independently checked "
         "supplier stock, receipt, device fit or permission to buy.",
     ]
+    tof_role = "robot:cliff_obstacle"
+    demands = cost.get("remaining_installation_demand_by_role", {})
+    if cost["scope"] in ("first_robot", "fleet") and tof_role in demands:
+        counts = cost.get("installation_stock_by_role", {}).get(tof_role, {})
+        lines.append(
+            "ToF installed-lane demand remaining after accepted stock: "
+            + str(demands[tof_role]) + ". Retail pack quantities and surplus are separate."
+        )
+        lines.append(
+            "Recorded ToF stock: "
+            + ", ".join(
+                f"{key}={counts.get(key, 0)}" for key in (
+                    "accepted_for_installation", "reserved_test_only", "rejected", "uninspected",
+                )
+            )
+            + "."
+        )
     for category, subtotal in cost["material_subtotals_cents"].items():
         # A missing quote can yield a numeric zero from an empty line list.
         # Never present that partial accounting as a fully priced category.

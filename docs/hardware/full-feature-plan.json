@@ -204,6 +204,14 @@
         ],
         "quote": {
           "unit_price_usd": "1.50",
+          "price_basis": "package",
+          "units_per_package": 2,
+          "package_price_usd": "2.99",
+          "listing_identity": {
+            "vendor": "TENSTAR ROBOT",
+            "sku": "CJVL53L0XV2",
+            "product_url": "https://www.aliexpress.com/item/1005008660297436.html"
+          },
           "observed_on": "2026-12-04",
           "availability": "Seller page lists 2pcs CJVL53L0X option in stock at $2.99 ($1.50/pc) without a reserved quantity",
           "evidence_kind": "seller_listing"
@@ -268,6 +276,14 @@
         ],
         "quote": {
           "unit_price_usd": "0.86",
+          "price_basis": "package",
+          "units_per_package": 3,
+          "package_price_usd": "2.59",
+          "listing_identity": {
+            "vendor": "TENSTAR ROBOT",
+            "sku": "MAX98357A-BGA",
+            "product_url": "https://www.aliexpress.com/item/1005008660121858.html"
+          },
           "observed_on": "2026-12-04",
           "availability": "AliExpress listing shows 3pcs MAX98357 BGA pack at $2.59 ($0.86/pc) in stock without reserved fleet quantity",
           "evidence_kind": "seller_listing"

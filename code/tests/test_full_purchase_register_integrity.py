@@ -355,7 +355,9 @@ _EXPECTED_PILOT_ROWS = {
 def _assert_pilot_cart_markdown(markdown: str, expected_by_sku: dict[str, tuple[int, str]]) -> None:
     header = (
         "| Candidate checkout seller | Brand or manufacturer | SKU | Part "
-        "| Qty | Historical USD each | Link | Engineering source | Supplier status |"
+        "| Requested | Units per pack | Packs | Delivered | Surplus "
+        "| Historical USD per pack | Quoted line USD "
+        "| Link | Engineering source | Supplier status |"
     )
     lines = markdown.splitlines()
     starts = [i for i, line in enumerate(lines) if line == header]
@@ -365,10 +367,17 @@ def _assert_pilot_cart_markdown(markdown: str, expected_by_sku: dict[str, tuple[
         if not line.startswith("|"):
             break
         cells = [cell.strip() for cell in line.strip("|").split("|")]
-        assert len(cells) == 9, line
+        assert len(cells) == 14, line
         sku = cells[2]
         assert sku not in rows, f"Duplicate pilot row for SKU {sku}"
-        rows[sku] = (int(cells[4]), cells[6])
+        requested = int(cells[4])
+        rows[sku] = (requested, cells[11])
+        if sku == "CJVL53L0XV2":
+            assert cells[5:11] == ["2", "1", "2", "1", "$2.99", "$2.99"]
+        elif sku == "MAX98357A-BGA":
+            assert cells[5:11] == ["3", "1", "3", "2", "$2.59", "$2.59"]
+        else:
+            assert cells[5:9] == ["1", str(requested), str(requested), "0"]
     assert rows == expected_by_sku
 
 
@@ -436,12 +445,20 @@ def test_first_unit_shopping_scopes_and_pilot_source_links():
             markdown.replace(mux_row, "| " + " | ".join(bad_qty) + " |", 1), expected_by_sku,
         )
     bad_url = mux_cells.copy()
-    bad_url[6] = "https://example.invalid/wrong"
+    bad_url[11] = "https://example.invalid/wrong"
     with pytest.raises(AssertionError):
         _assert_pilot_cart_markdown(
             markdown.replace(mux_row, "| " + " | ".join(bad_url) + " |", 1), expected_by_sku,
         )
     amp_row = next(line for line in lines if "| MAX98357A-BGA |" in line)
+    amp_cells = [cell.strip() for cell in amp_row.strip("|").split("|")]
+    bad_pack_price = amp_cells.copy()
+    bad_pack_price[10] = "$0.86"
+    with pytest.raises(AssertionError):
+        _assert_pilot_cart_markdown(
+            markdown.replace(amp_row, "| " + " | ".join(bad_pack_price) + " |", 1),
+            expected_by_sku,
+        )
     with pytest.raises(AssertionError):
         _assert_pilot_cart_markdown(
             markdown.replace(amp_row, amp_row + "\n" + amp_row, 1), expected_by_sku,

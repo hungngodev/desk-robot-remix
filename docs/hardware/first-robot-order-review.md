@@ -6,7 +6,41 @@ Source review date: 2026-12-04. Selected drivetrain: guarded stepper. One fuel g
 
 This is the complete role inventory for choosing orders before delivery. Listing prices and reported stock do not prove received stock, delivered cost, physical qualification, or purchase approval.
 
-**Priced subset only: $232.18.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
+**Priced subset only: $233.87.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
+
+## Listed order quantities
+
+Demand is separate from whole packages and their projected contents. Projected surplus is not received or inspected stock. Listed subtotals exclude shipping and tax.
+
+| Role | New demand | Units per pack | Packs | Transacted units | Surplus | Listed pack USD | Listed line USD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| robot:cliff_obstacle | 8 | 2 | 4 | 8 | 0 | $2.99 | $11.96 |
+| robot:i2c_mux | 2 | 1 | 2 | 2 | 0 | $6.95 | $13.90 |
+| robot:amp | 1 | 3 | 1 | 3 | 2 | $2.59 | $2.59 |
+| robot:speaker | 1 | 1 | 1 | 1 | 0 | $4.44 | $4.44 |
+| robot:cap1188 | 1 | 1 | 1 | 1 | 0 | $6.95 | $6.95 |
+| robot:apds9960 | 1 | 1 | 1 | 1 | 0 | $2.25 | $2.25 |
+| robot:fsr | 2 | 1 | 2 | 2 | 0 | $9.35 | $18.70 |
+| robot:ads1115 | 1 | 1 | 1 | 1 | 0 | $1.50 | $1.50 |
+| robot:rgb | 1 | 1 | 1 | 1 | 0 | $1.50 | $1.50 |
+| robot:logic_level | 1 | 1 | 1 | 1 | 0 | $0.12 | $0.12 |
+| robot:as5600 | 3 | 1 | 3 | 3 | 0 | $1.08 | $3.24 |
+| robot:max17048 | 1 | 1 | 1 | 1 | 0 | $4.70 | $4.70 |
+| robot:sensor_3v3 | 1 | 1 | 1 | 1 | 0 | $5.95 | $5.95 |
+| robot:bumper | 2 | 1 | 2 | 2 | 0 | $2.35 | $4.70 |
+| robot:sht41 | 1 | 1 | 1 | 1 | 0 | $3.20 | $3.20 |
+| robot:pn532 | 1 | 1 | 1 | 1 | 0 | $17.50 | $17.50 |
+| robot:mcp23017 | 1 | 1 | 1 | 1 | 0 | $5.90 | $5.90 |
+| robot:dock_ir_receivers | 2 | 1 | 2 | 2 | 0 | $0.90 | $1.80 |
+| robot:dock_ir_beacon_controller | 1 | 1 | 1 | 1 | 0 | $17.99 | $17.99 |
+| robot:dock_ir_emitter_channels | 2 | 1 | 2 | 2 | 0 | $0.18 | $0.36 |
+| station:scd40 | 1 | 1 | 1 | 1 | 0 | $33.00 | $33.00 |
+| station:bme688 | 1 | 1 | 1 | 1 | 0 | $21.99 | $21.99 |
+| station:ld2410c | 1 | 1 | 1 | 1 | 0 | $2.46 | $2.46 |
+| station:room_controller | 1 | 1 | 1 | 1 | 0 | $10.99 | $10.99 |
+| robot:cap_power:boost_5v_candidate | 1 | 1 | 1 | 1 | 0 | $17.95 | $17.95 |
+| robot:dock_fixture:dock_5v_adapter | 1 | 1 | 1 | 1 | 0 | $18.07 | $18.07 |
+| robot:dock_ir_emitter_channels:dock_ir_transistor_channels | 2 | 1 | 2 | 2 | 0 | $0.08 | $0.16 |
 
 ## Required checkout work
 

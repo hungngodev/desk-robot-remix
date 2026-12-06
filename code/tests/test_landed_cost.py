@@ -56,6 +56,132 @@ def calculate(evidence):
                                    expected_scope="evaluation")
 
 
+@pytest.mark.parametrize("accepted,remaining,packs,surplus", [
+    (0, 8, 4, 0), (1, 7, 4, 1), (2, 6, 3, 0),
+])
+def test_tof_installation_credit_precedes_retail_pack_rounding(
+        accepted, remaining, packs, surplus):
+    ev = sample()
+    role = "robot:cliff_obstacle"
+    line = ev["lines"][0]
+    line.update(quantity_packages=packs, units_per_package=2, package_price_usd="2.99")
+    if surplus:
+        line["minimum_pack_review"] = {
+            "extra_units": 1, "seller_minimum_pack_url": "https://supplier.example/two-pack",
+            "reviewed": True,
+        }
+    ev["inventory"] = []
+    for disposition, quantity in (("accepted_for_installation", accepted),
+                                  ("reserved_test_only", 2 - accepted)):
+        if quantity:
+            ev["inventory"].append({
+                "role_key": role, "quantity": quantity,
+                "usable_allocated": quantity if disposition == "accepted_for_installation" else 0,
+                "installation_disposition": disposition,
+                "acquisition_kind": "already_owned",
+                "inspection_receipt_url": "https://operator.example/pilot-inspection",
+            })
+    out = mod.account_landed_cost(
+        ev, {role: 8, "robot:i2c_mux": 1}, CATEGORIES, expected_scope="evaluation",
+    )
+    assert out["errors"] == []
+    assert out["remaining_installation_demand_by_role"][role] == remaining
+    assert out["quoted_units_applied_to_roles"][role] == remaining
+    assert out["installation_stock_by_role"][role]["accepted_for_installation"] == accepted
+    assert out["installation_stock_by_role"][role]["reserved_test_only"] == 2 - accepted
+    assert out["material_subtotals_cents"]["robot"] == {4: 1243, 3: 944}[packs]
+    assert out["reviewed_pack_surplus_units"].get(role, 0) == surplus
+
+
+@pytest.mark.parametrize("disposition", ["reserved_test_only", "rejected", "uninspected"])
+def test_noninstallation_tof_samples_never_reduce_eight_lane_demand(disposition):
+    ev = sample()
+    role = "robot:cliff_obstacle"
+    ev["lines"][0].update(quantity_packages=4, units_per_package=2, package_price_usd="2.99")
+    ev["inventory"] = [{
+        "role_key": role, "quantity": 2, "usable_allocated": 0,
+        "installation_disposition": disposition, "acquisition_kind": "already_owned",
+    }]
+    out = mod.account_landed_cost(
+        ev, {role: 8, "robot:i2c_mux": 1}, CATEGORIES, expected_scope="evaluation",
+    )
+    assert out["errors"] == []
+    assert out["remaining_installation_demand_by_role"][role] == 8
+    assert out["installation_stock_by_role"][role][disposition] == 2
+    assert out["quoted_units_applied_to_roles"][role] == 8
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda stock: stock.pop("installation_disposition"),
+    lambda stock: stock.pop("inspection_receipt_url"),
+    lambda stock: stock.update(installation_disposition="reserved_test_only"),
+    lambda stock: stock.update(quantity=2),
+])
+def test_tof_installation_credit_requires_explicit_acceptance_and_inspection(mutation):
+    ev = sample()
+    role = "robot:cliff_obstacle"
+    stock = {
+        "role_key": role, "quantity": 1, "usable_allocated": 1,
+        "installation_disposition": "accepted_for_installation",
+        "acquisition_kind": "already_owned",
+        "inspection_receipt_url": "https://operator.example/pilot-inspection",
+    }
+    mutation(stock)
+    ev["inventory"] = [stock]
+    out = mod.account_landed_cost(
+        ev, {role: 8, "robot:i2c_mux": 1}, CATEGORIES, expected_scope="evaluation",
+    )
+    assert any(error.startswith("inventory 0:") for error in out["errors"])
+    assert out["remaining_installation_demand_by_role"][role] == 8
+    assert out["payable_now_cents"] is None
+
+
+def test_paid_pilot_pack_and_noninstallation_stock_cannot_create_installation_credit():
+    ev = sample()
+    role = "robot:cliff_obstacle"
+    ev["lines"][0].update(quantity_packages=4, units_per_package=2, package_price_usd="2.99")
+    ev["paid_orders"][0]["allocations"] = [{"role_key": role, "quantity": 2}]
+    out = mod.account_landed_cost(
+        ev, {role: 8, "robot:i2c_mux": 1}, CATEGORIES, expected_scope="evaluation",
+    )
+    assert out["errors"] == []
+    assert out["remaining_installation_demand_by_role"][role] == 8
+    assert out["prior_paid_orders_cents"] == 1250
+
+    ev["inventory"] = [{
+        "role_key": role, "quantity": 2, "usable_allocated": 0,
+        "installation_disposition": "rejected", "acquisition_kind": "paid_order",
+        "order_reference": "already-paid",
+    }]
+    rejected = mod.account_landed_cost(
+        ev, {role: 8, "robot:i2c_mux": 1}, CATEGORIES, expected_scope="evaluation",
+    )
+    assert rejected["errors"] == []
+    assert rejected["remaining_installation_demand_by_role"][role] == 8
+    assert rejected["prior_paid_orders_cents"] == 1250
+    ev["paid_in_flight"] = [{
+        "role_key": role, "quantity": 1, "order_reference": "already-paid",
+    }]
+    duplicated = mod.account_landed_cost(
+        ev, {role: 8, "robot:i2c_mux": 1}, CATEGORIES, expected_scope="evaluation",
+    )
+    assert any("already consumed" in error for error in duplicated["errors"])
+    assert duplicated["payable_now_cents"] is None
+
+
+@pytest.mark.parametrize("reference", [{}, []])
+def test_noninstallation_stock_rejects_malformed_paid_reference(reference):
+    ev = sample()
+    ev["inventory"] = [{
+        "role_key": "robot:cliff_obstacle", "quantity": 2, "usable_allocated": 0,
+        "installation_disposition": "uninspected", "acquisition_kind": "paid_order",
+        "order_reference": reference,
+    }]
+    out = calculate(ev)
+    assert any(error.startswith("inventory 0:") for error in out["errors"])
+    assert out["payable_now_cents"] is None
+
+
 def test_unavoidable_single_retail_pack_surplus_is_charged_once_and_reported():
     ev = sample()
     line = ev["lines"][0]
@@ -522,6 +648,7 @@ def test_one_inspection_receipt_cannot_create_two_allocations():
     ev["lines"].pop(0)
     stock = {
         "role_key": "robot:cliff_obstacle", "usable_allocated": 1,
+        "installation_disposition": "accepted_for_installation",
         "acquisition_kind": "already_owned",
         "inspection_receipt_url": "https://github.com/org/real-inspection",
     }
@@ -613,6 +740,7 @@ def test_one_inspection_can_cover_distinct_roles_without_double_counting():
     receipt = "https://github.com/org/combined-inspection"
     ev["inventory"] = [
         {"role_key": role, "usable_allocated": 1,
+         "installation_disposition": "accepted_for_installation",
          "acquisition_kind": "already_owned",
          "inspection_receipt_url": receipt}
         for role in REQUIRED
@@ -808,6 +936,7 @@ def test_enormous_stock_allocation_fails_closed(source):
         ev["inventory"] = [{
             "role_key": "robot:cliff_obstacle",
             "usable_allocated": huge,
+            "installation_disposition": "accepted_for_installation",
             "acquisition_kind": "already_owned",
             "inspection_receipt_url": "https://supplier.example/inspection",
         }]

@@ -316,12 +316,40 @@ def _collect_paid_orders(
     return paid_orders, paid_order_allocations
 
 
+INSTALLATION_DISPOSITIONS = (
+    "accepted_for_installation", "reserved_test_only", "rejected", "uninspected",
+)
+
+
+def inventory_installation_allocation(stock: dict) -> tuple[int, int, str]:
+    """Keep sample disposition distinct from inspected installation credit."""
+    disposition = stock.get("installation_disposition")
+    if disposition is None and stock.get("role_key") != "robot:cliff_obstacle":
+        quantity = positive_count(stock.get("usable_allocated"), "inventory units")
+        return quantity, quantity, "accepted_for_installation"
+    if type(disposition) is not str or disposition not in INSTALLATION_DISPOSITIONS:
+        raise ValueError("ToF inventory requires an explicit installation disposition")
+    quantity = positive_count(
+        stock.get("quantity", stock.get("usable_allocated")), "inventory quantity",
+    )
+    usable = stock.get("usable_allocated", 0)
+    if type(usable) is not int or usable < 0:
+        raise ValueError("inventory usable allocation must be a nonnegative integer")
+    if disposition == "accepted_for_installation":
+        if usable != quantity:
+            raise ValueError("accepted inventory quantity must equal usable allocation")
+    elif usable:
+        raise ValueError("noninstallation inventory cannot claim usable allocation")
+    return quantity, usable, disposition
+
+
 def _collect_inventory(
     evidence: dict, required_roles: dict[str, int], paid_orders: dict[str, int],
     paid_order_allocations: dict[str, dict[str, int]], errors: list[str],
-) -> tuple[defaultdict[str, int], defaultdict[tuple[str, str], int]]:
+) -> tuple[defaultdict[str, int], defaultdict[tuple[str, str], int], dict]:
     allocated = defaultdict(int)
-    inventory_claims: set[tuple[str, str]] = set()
+    inventory_claims: set[tuple[str, str, str]] = set()
+    dispositions: dict[str, dict[str, int]] = {}
     inspected_from_paid_order: dict[tuple[str, str], int] = defaultdict(int)
     inventory = evidence.get("inventory", [])
     if not isinstance(inventory, list):
@@ -332,19 +360,20 @@ def _collect_inventory(
             role = _nonempty(stock.get("role_key"), "inventory role")
             if role not in required_roles:
                 raise ValueError("unknown inventory role")
-            quantity = positive_count(stock.get("usable_allocated"), "inventory units")
+            quantity, usable, disposition = inventory_installation_allocation(stock)
             receipt = stock.get("inspection_receipt_url")
-            if not _url(receipt):
+            if (usable or receipt is not None) and not _url(receipt):
                 raise ValueError("missing stock inspection receipt URL")
-            claim = (role, receipt)
+            origin = stock.get("acquisition_kind")
+            ref = (_nonempty(stock.get("order_reference"), "inspected order")
+                   if origin == "paid_order" else "already_owned")
+            claim = (role, receipt or ref, disposition)
             if claim in inventory_claims:
                 raise ValueError("duplicate inspection receipt for same role")
-            origin = stock.get("acquisition_kind")
             if origin == "already_owned":
                 if stock.get("order_reference") is not None:
                     raise ValueError("already owned stock cannot claim a paid order")
             elif origin == "paid_order":
-                ref = _nonempty(stock.get("order_reference"), "inspected order")
                 if ref not in paid_orders:
                     raise ValueError("inspected paid stock lacks an order record")
                 paid_claim = (ref, role)
@@ -355,10 +384,12 @@ def _collect_inventory(
             else:
                 raise ValueError("inventory acquisition_kind must be already_owned or paid_order")
             inventory_claims.add(claim)
-            allocated[role] += quantity
+            allocated[role] += usable
+            counts = dispositions.setdefault(role, dict.fromkeys(INSTALLATION_DISPOSITIONS, 0))
+            counts[disposition] += quantity
         except (AttributeError, ValueError) as exc:
             errors.append(f"inventory {index}: {exc}")
-    return allocated, inspected_from_paid_order
+    return allocated, inspected_from_paid_order, dispositions
 
 
 def _collect_incoming(
@@ -530,7 +561,7 @@ def _accounting_result(
     errors: list[str], quotes: _QuoteTotals, allocated: defaultdict[str, int],
     awaiting: defaultdict[str, int], pending_roles: list[str],
     reviewed_pack_surplus_units: dict[str, int], seller_totals: dict[str, int],
-    already_paid: int | None,
+    already_paid: int | None, installation_stock: dict,
 ) -> dict:
     complete = (not errors and bool(required_roles)
                 and any(q > 0 for q in required_roles.values()))
@@ -551,6 +582,11 @@ def _accounting_result(
         "errors": errors,
         "unaccounted_roles": sorted(pending_roles),
         "reviewed_pack_surplus_units": dict(sorted(reviewed_pack_surplus_units.items())),
+        "installation_stock_by_role": installation_stock,
+        "remaining_installation_demand_by_role": {
+            role: max(0, need - allocated[role])
+            for role, need in sorted(required_roles.items())
+        },
         # These quantities, not retail pack quantities, count toward roles.
         # Spare units remain physical leftovers, never a second free order.
         "quoted_units_applied_to_roles": {
@@ -615,6 +651,9 @@ def account_landed_cost(
     A seller charge has explicit shipping_usd, tax_usd,
     duties_usd, discount_usd. Inspected inventory must identify acquisition_kind
     as already_owned or paid_order and include an inspection_receipt_url.
+    ToF inventory additionally requires installation_disposition: only
+    accepted_for_installation gets usable_allocated credit. Other dispositions
+    record quantity with zero usable allocation and need no inspection claim.
     Paid-order inventory also needs its order_reference. The same paid order's
     role allocation must cover inspected AND still-in-flight units together;
     a paid total alone proves no item.
@@ -626,7 +665,7 @@ def account_landed_cost(
     )
     quotes = _collect_quotes(evidence, required_roles, role_categories, expected_scope, errors)
     paid_orders, paid_order_allocations = _collect_paid_orders(evidence, errors)
-    allocated, inspected_from_paid_order = _collect_inventory(
+    allocated, inspected_from_paid_order, installation_stock = _collect_inventory(
         evidence, required_roles, paid_orders, paid_order_allocations, errors
     )
     awaiting = _collect_incoming(
@@ -644,4 +683,5 @@ def account_landed_cost(
         errors=errors, quotes=quotes, allocated=allocated, awaiting=awaiting,
         pending_roles=pending_roles, reviewed_pack_surplus_units=reviewed_pack_surplus_units,
         seller_totals=seller_totals, already_paid=_prior_paid_total(evidence, paid_orders, errors),
+        installation_stock=installation_stock,
     )
