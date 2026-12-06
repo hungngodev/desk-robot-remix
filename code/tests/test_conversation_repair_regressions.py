@@ -24,6 +24,117 @@ def grant(kind="aux_status", **fields):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("barrier", ["release", "write"])
+@pytest.mark.parametrize(("retirement", "keep_dedup", "keep_memory"), [
+    ("fresh", True, True),
+    ("fuel_expiry", True, False),
+    ("suspend", True, False),
+    ("stop", False, False),
+    ("turn", False, False),
+    ("private_revision", False, False),
+    ("closed", False, False),
+])
+async def test_completed_fuel_transmission_remains_deduped_after_receipt_expiry(
+    fleet, tmp_path, monkeypatch, barrier, retirement, keep_dedup, keep_memory,
+):
+    from desk_robot import pet as pet_module
+
+    fleet.mode = "hardware"
+    fleet.voice_memory_tools_enabled = True
+    monotonic = time.monotonic
+    offsets = [0.0, 0.0]
+    monkeypatch.setattr(pet_module.time, "monotonic", lambda: monotonic() + offsets[0])
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: monotonic() + offsets[1])
+    entered, release = asyncio.Event(), asyncio.Event()
+    phrase = "My battery is at 12%."
+
+    class Head:
+        async def aux_status(self):
+            return {
+                "robot_id": "robot-01", "force": {"boot_id": 7},
+                "proximity": {"boot_id": 7},
+                "power": {"fuel_valid": True, "fuel_seq": 1,
+                          "fuel_age_ms": 100, "soc_centi": 1200, "cell_mv": 3700},
+            }
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if tools:
+                return {"action": "inspect", "text": "", "tool": "aux_status"}
+            return {"action": "speak", "text": phrase, "tool": "none"}
+
+    class Speaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
+        @asynccontextmanager
+        async def session(self, robots, *, passive=False):
+            assert passive is True
+            yield
+            if barrier == "release":
+                entered.set()
+                await release.wait()
+
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    memory.remember(
+        "robot-01", "prior-valid", "Earlier valid fact.",
+        kind="own_utterance", source_robot="robot-01", witnessed=True,
+    )
+    speaker = Speaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {"robot-01": Head()}, conversation, memory, SimulatedScene())
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    persist = pet._persist_transmitted_proactive_speech
+
+    async def gated_persist(*args):
+        if barrier == "write":
+            entered.set()
+            await release.wait()
+        await persist(*args)
+
+    monkeypatch.setattr(pet, "_persist_transmitted_proactive_speech", gated_persist)
+    task = asyncio.create_task(pet._speak(
+        "robot-01", SceneChange("key", "A key appeared", 0.99), 1,
+        offered_at=time.monotonic(), offered_continuous_at=pet_module.continuous_monotonic(),
+    ))
+    signal = asyncio.create_task(entered.wait())
+    try:
+        await asyncio.wait({signal, task}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+        assert entered.is_set(), (state.last_error, state.last_initiative_suppression)
+        assert speaker.spoken == [("robot-01", phrase)]
+        if retirement == "fuel_expiry":
+            offsets[0] += 0.41
+            offsets[1] += 0.41
+        elif retirement == "suspend":
+            offsets[1] += 0.41
+        elif retirement == "stop":
+            conversation.stop_generation += 1
+        elif retirement == "turn":
+            state.generation += 1
+        elif retirement == "private_revision":
+            revisions = conversation._private_memory_generation
+            revisions["robot-01"] = revisions.get("robot-01", 0) + 1
+        elif retirement == "closed":
+            await pet.close()
+        release.set()
+        await asyncio.wait_for(task, timeout=1)
+        await conversation.memory_admission.drain()
+        assert state.last_error is None
+        assert [text for text, _ in state.recent_optional_transmissions] == (
+            [phrase] if keep_dedup else []
+        )
+        assert memory.count("robot-01") == 1 + int(keep_memory)
+        assert any(item.summary == "Earlier valid fact." for item in memory.recent("robot-01"))
+    finally:
+        release.set()
+        signal.cancel()
+        await asyncio.gather(signal, task, return_exceptions=True)
+        await pet.close()
+        await conversation.memory_admission.drain()
+
+
+@pytest.mark.asyncio
 async def test_proactive_memory_permission_dispatch_failure_is_closed_and_recoverable(
     fleet, tmp_path, monkeypatch, recwarn,
 ):
