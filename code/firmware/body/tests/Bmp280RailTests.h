@@ -125,4 +125,12 @@ static void check_bmp280_invalid_blocks() {
   words[2] = 0;
   CHECK(desk_robot::bmp280_trim(words, sizeof(words), decoded));
   CHECK(decoded.t1 == 65535U && decoded.p1 == 65535U && decoded.t2 == -256);
+  // Full accuracy covers 0..65 C and 300..1100 hPa; plausibility goes up to 1200 hPa / -40..85 C.
+  CHECK(desk_robot::bmp280_full_accuracy(0, 30000U));
+  CHECK(desk_robot::bmp280_full_accuracy(6500, 110000U));
+  CHECK(!desk_robot::bmp280_full_accuracy(-1, 100000U));
+  CHECK(!desk_robot::bmp280_full_accuracy(6501, 100000U));
+  CHECK(!desk_robot::bmp280_full_accuracy(2500, 29999U));
+  CHECK(!desk_robot::bmp280_full_accuracy(2500, 110001U));
+  CHECK(!desk_robot::bmp280_full_accuracy(2500, 120000U));
 }

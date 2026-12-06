@@ -39,6 +39,19 @@ class TwoWire {
   std::uint16_t fuel_version = 0x0011U;
   int fail_ina_read_register = -1;
   bool fail_sht_command = false;
+  bool bmp_connected = false; // explicit opt-in; partial bus default omits BMP280
+  std::uint8_t bmp_address = 0x76U;
+  std::uint8_t bmp_chip_id = 0x58U;
+  std::uint8_t bmp_ctrl_meas = 0U;
+  std::uint8_t bmp_config = 0U;
+  bool fail_bmp_config_write = false;
+  bool fail_bmp_read = false;
+  // Valid Bosch DS001 calibration trim (t1=16384, p1=6250) + raw ADC words
+  // giving 0.00 C and 100000 Pa inside full-accuracy bounds.
+  std::uint8_t bmp_trim[24]{
+      0x00, 0x40, 0, 0, 0, 0, 106, 24,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  std::uint8_t bmp_raw[6]{0xE7, 0x96, 0x00, 0x40, 0x00, 0x00};
   std::uint16_t ina226_bus_raw = 0x1000U;
   std::uint16_t ina226_shunt_raw = 0x0010U;
   // Normal fake cadence has a new conversion each poll; fault injection
@@ -283,7 +296,7 @@ class TwoWire {
       case 1: return (addr == 0x28 && !cap_uses_0x29 && cap_connected) || addr == 0x57;
       case 2: return addr == 0x39 || addr == 0x36;
       case 4: return addr == 0x48;
-      case 8: return addr == 0x44;
+      case 8: return addr == 0x44 || (bmp_connected && addr == bmp_address);
       case 16: return addr == 0x36 || addr == 0x40;
       case 32: return addr == 0x20 || (nfc_connected && addr == 0x24);
       case 64: return addr == 0x36;
@@ -438,6 +451,12 @@ class TwoWire {
         pending_sht = true;
       if (current_address == 0x48 && outbound.size() == 3 &&
           outbound[0] == 0x01) ads_config_high = outbound[1];
+      if (extras == 8 && bmp_connected && current_address == bmp_address &&
+          outbound.size() == 2) {
+        if (fail_bmp_config_write) return 4;
+        if (outbound[0] == 0xF5U) bmp_config = outbound[1];
+        else if (outbound[0] == 0xF4U) bmp_ctrl_meas = outbound[1];
+      }
     }
     return 0;
   }
@@ -613,6 +632,17 @@ class TwoWire {
                  humidity[0], humidity[1],
                  desk_robot::sensirion_crc(humidity, 2)};
       pending_sht = false;
+    } else if (extras == 8 && bmp_connected && addr == bmp_address) {
+      if (fail_bmp_read) return 0;
+      if (register_address == 0xD0U && count == 1U) {
+        inbound = {bmp_chip_id};
+      } else if (register_address == 0x88U && count == 12U) {
+        inbound.assign(bmp_trim, bmp_trim + 12U);
+      } else if (register_address == 0x94U && count == 12U) {
+        inbound.assign(bmp_trim + 12U, bmp_trim + 24U);
+      } else if (register_address == 0xF7U && count == 6U) {
+        inbound.assign(bmp_raw, bmp_raw + 6U);
+      }
     } else if (addr == 0x28 && register_address == 0xFD) inbound = {cap_product_id};
     else if (addr == 0x28 && register_address == 0xFE) inbound = {cap_manufacturer_id};
     else if (addr == 0x28 && register_address == 0x03)

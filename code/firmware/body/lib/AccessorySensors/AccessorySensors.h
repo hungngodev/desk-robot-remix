@@ -38,6 +38,7 @@ class AccessorySensors {
   void invalidate_bus() { invalidate_cached(); }
   // Independent of successful downstream initialization and final close.
   bool mux_present() const { return mux_present_; }
+  bool init_complete() const { return init_complete_; }
   // Local CAP1188 transition only. No speech/network motor commands.
   // Available solely in the isolated hardware one-shot lab build.
   bool request_haptic(std::uint32_t now_ms) {
@@ -81,6 +82,7 @@ class AccessorySensors {
   bool bus_blocked_ = false;
   bool bus_available();
   bool mux_present_ = false;
+  bool init_complete_ = false;
   std::uint8_t next_lane_ = 1;
   std::uint32_t last_ms_ = 0;
   bool started_ = false;
@@ -104,6 +106,7 @@ class AccessorySensors {
   NfcStage nfc_stage_ = NfcStage::Disabled;
   bool nfc_collection_enabled_ = false;
   bool nfc_pending_probe_ = false;
+  bool nfc_probe_attempted_ = false;
   std::uint32_t nfc_phase_at_ms_ = 0;
   std::uint32_t nfc_last_scan_at_ms_ = 0;
   Bmp280Trim bmp_trim_{};

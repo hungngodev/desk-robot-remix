@@ -80,6 +80,12 @@ inline bool bmp280_compensate(const Bmp280Trim& d, std::uint32_t raw_t,
   pressure_pa = static_cast<unsigned>(std::round(p));
   return true;
 }
+// Bosch DS001 rev 1.26 section 1 / table 1 full-accuracy range (0..65 C and
+// 300..1100 hPa), distinct from diagnostic plausibility (-40..85 C, <=1200 hPa).
+constexpr bool bmp280_full_accuracy(int temp_centi, unsigned pressure_pa) {
+  return temp_centi >= 0 && temp_centi <= 6500 &&
+         pressure_pa >= 30000U && pressure_pa <= 110000U;
+}
 inline std::uint32_t bmp280_raw20(const std::uint8_t* b, std::size_t size) {
   // Use the existing disabled-conversion sentinel for an incomplete word.
   if (!b || size < 3U) return 0x80000U;
