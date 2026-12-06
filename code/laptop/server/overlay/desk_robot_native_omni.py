@@ -3941,6 +3941,28 @@ async def end_external_speech(
             _output_owner_unverified = conn.device_id
 
 
+def _peer_has_active_higher_priority_work(device: str) -> bool:
+    """Return True if any other live native peer owns P1/P2 speech or tool work."""
+    for peer_device, peer in list(_sessions.items()):
+        if peer_device == device or getattr(peer, "closed", True):
+            continue
+        conn = getattr(peer, "conn", None)
+        readonly_q = getattr(peer, "_readonly_queue", None)
+        readonly_inflight = getattr(peer, "_readonly_inflight", None)
+        if (
+            getattr(conn, "client_is_speaking", False)
+            or getattr(peer, "_user_was_talking", False)
+            or getattr(peer, "_direct_reply_active", False)
+            or getattr(peer, "_tool_speech_turn", None) is not None
+            or bool(getattr(peer, "_pending_audio_commits", None))
+            or bool(getattr(peer, "_asr_item_turns", None))
+            or (readonly_q is not None and not readonly_q.empty())
+            or (readonly_inflight is not None and not readonly_inflight.done())
+        ):
+            return True
+    return False
+
+
 async def claim_speaker(
     session: NativeOmniSession, *, passive: bool = False,
 ) -> bool:
@@ -3958,9 +3980,15 @@ async def claim_speaker(
                     or bridge.lease_stopping
                     or (bridge.lease_ids and time.monotonic() < bridge.lease_until)):
                 return False
-            # An ineligible passive candidate must not interrupt an active peer.
-            if passive and not passive_speech_allowed(session.robot):
-                return False
+            # Eligibility and permission to preempt another pet are distinct:
+            # optional P3 passive speech never preempts an active peer or its P2 work.
+            if passive:
+                if not passive_speech_allowed(session.robot):
+                    return False
+                if (_output_owner is not None and _output_owner != session.device) or (
+                    _peer_has_active_higher_priority_work(session.device)
+                ):
+                    return False
             other_id = _output_owner
             previous = (
                 _sessions.get(other_id)
@@ -3998,7 +4026,11 @@ async def claim_speaker(
                 # The old STOP may fail while we awaited its flush.
                 # Never grant another pet a decoder with uncertain state.
                 return False
-            if passive and not passive_speech_allowed(session.robot):
+            if passive and (
+                not passive_speech_allowed(session.robot)
+                or (_output_owner is not None and _output_owner != session.device)
+                or _peer_has_active_higher_priority_work(session.device)
+            ):
                 return False
             _output_owner = session.device
             return True
