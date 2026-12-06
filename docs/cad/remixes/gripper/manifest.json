@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "title": "SMARS Gripper Arm — topology-repaired print derivatives",
+  "author": "bluino",
+  "license": "CC-BY-4.0",
+  "license_url": "https://creativecommons.org/licenses/by/4.0/",
+  "upstream_source_url": "https://www.thingiverse.com/thing:4253681/files",
+  "upstream_manifest": "../../originals/gripper/source.json",
+  "unit_convention": "millimeter (unmarked STL source coordinates; confirm against measured servo before slicing)",
+  "topology_repaired": true,
+  "physical_fit_verified": false,
+  "slicer_fit_qualified": false,
+  "unpowered_fit_qualified": false,
+  "hold_reasons": [
+    "Topological closure and zero-area/nonmanifold cleanup do not qualify slicer extrusion tolerances, shrinkage, servo case pocket clearance, horn spline engagement, gear backlash, or loaded key/candy pickup.",
+    "Print mg90s_pocket_fit_gauges.scad and run unpowered dry-fit and docs/guides/first-gripper-test.md before servo assembly."
+  ],
+  "siblings": {
+    "pinion_gear.stl": {
+      "path": "../../originals/gripper/pinion_gear.stl",
+      "sha256": "3a1ab8d022be25b2e0e70b4d8b43f1d7bc68f4034b9a27c08f6e88cacd832bcb",
+      "triangles": 1364,
+      "closed_edges": 2046,
+      "repaired_copy_needed": false
+    }
+  },
+  "files": [
+    {
+      "file": "arm_rack_repaired.stl",
+      "source_file": "../../originals/gripper/arm_rack.stl",
+      "source_sha256": "aca898edb877ccff70208c1365b9489ab678bc0b21739d73bfcbb2405569a0fb",
+      "sha256": "9c585ef9a7c4c6f6fefa272dda4d09fe26f3ff0442a6f874ded1508bd5363c73",
+      "bytes": 16784,
+      "format": "binary STL",
+      "triangles": 334,
+      "closed_edges": 501,
+      "euler_characteristic": 2,
+      "dimensions_mm": [
+        36.333,
+        8.6,
+        27.497
+      ],
+      "geometry_checks": {
+        "tooth_region_vertices_checked": 95,
+        "tooth_region_max_deviation_mm": 6e-08,
+        "source_bounding_box_preserved": true
+      },
+      "changes": "Removed 41 zero-area collinear T-junction sliver facets by fanning across adjacent off-line triangles, removed internal overlapping corner sliver at guide tail, and verified single closed watertight oriented manifold without altering gear teeth or outer bounds."
+    },
+    {
+      "file": "servo_case_arm_repaired.stl",
+      "source_file": "../../originals/gripper/servo_case_arm.stl",
+      "source_sha256": "967180304dc4a7de40526a07d593237bb6fd750bd714deb512c3466072335163",
+      "sha256": "e5ed4e909e02603e4a76e7ce23a08cf72625ab4fe097147320355819c5d06e07",
+      "bytes": 401484,
+      "format": "binary STL",
+      "triangles": 8028,
+      "closed_edges": 12042,
+      "euler_characteristic": -4,
+      "dimensions_mm": [
+        36.0,
+        29.5,
+        64.764
+      ],
+      "geometry_checks": {
+        "servo_pocket_x_mm": [
+          7.6937,
+          31.1937
+        ],
+        "servo_pocket_y_mm": [
+          -4.66,
+          7.19
+        ],
+        "servo_pocket_span_mm": [
+          23.5,
+          11.85
+        ],
+        "mounting_flange_vertices_checked": 3713,
+        "mounting_flange_max_deviation_mm": 8e-06,
+        "source_bounding_box_preserved": true
+      },
+      "changes": "Removed internal baffle partitions, isolated fin faces, one pinched 3.4 mm fillet spike needle, and zero-area binary32 sliver; closed nine boundary holes while decomposing pinched vertex fans; oriented normals outward and verified closed manifold vertex links without altering servo pocket or flange mounting coordinates."
+    }
+  ]
+}

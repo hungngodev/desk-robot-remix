@@ -17,6 +17,7 @@ floor clearance and gripping ability are unproven.
 1. The original `servo_case_arm.stl`, `arm_rack.stl` and `pinion_gear.stl` are
    [saved locally](../cad/originals/gripper/README.md) from
    [Bluino's files page](https://www.thingiverse.com/thing:4253681/files), CC BY 4.0.
+   Because the original `servo_case_arm.stl` and `arm_rack.stl` fail the closed-mesh check, use the separately validated CC BY 4.0 print derivatives [servo_case_arm_repaired.stl](../cad/remixes/gripper/servo_case_arm_repaired.stl) and [arm_rack_repaired.stl](../cad/remixes/gripper/arm_rack_repaired.stl) (plus passing original `pinion_gear.stl`), documented in [the derivative register](../cad/remixes/gripper/README.md), when slicing test prints. Topology closure does not qualify slicer tolerances or mechanical fit.
 2. The two linked lift files and assembly PDF are also
    [saved locally](../cad/originals/forklift/README.md). Their original source is
    [Forklift module for SMARS #3027255](https://www.thingiverse.com/thing:3027255),
