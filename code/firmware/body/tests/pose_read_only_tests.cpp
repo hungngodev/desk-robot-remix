@@ -876,6 +876,154 @@ void verify_slow_external_encoder_motion() {
         fixture.pose.state().heading_quality == desk_robot::WheelPoseIntegrator::Quality::Valid &&
         fixture.pose.state().xy_quality == desk_robot::WheelPoseIntegrator::Quality::Unavailable);
 }
+
+void verify_external_traction_attestation_gate() {
+  using Quality = desk_robot::WheelPoseIntegrator::Quality;
+  desk_robot::BodyControl body;
+  desk_robot::LineReceiver receiver;
+  body.set_boot_epoch(701);
+  body.require_imu_for_motion(true);
+  body.set_imu_identity(4, 0x68, 0);
+  desk_robot::ImuYawCapture::Calibration yaw{};
+  yaw.axis = 2; yaw.sign = 1;
+  yaw.max_rate_raw = 500; yaw.bias_uncertainty_raw = 20;
+  yaw.scale_error_ppm = 20000;
+  yaw.accel_norm_min_raw = 12000; yaw.accel_norm_max_raw = 20000;
+  yaw.temp_min_raw = -1000; yaw.temp_max_raw = 1000;
+  yaw.max_gap_ms = 200; yaw.max_age_ms = 150;
+  yaw.max_yaw_error_urad = 500000;
+  check(body.configure_imu_yaw_capture(yaw));
+  check(body.configure_wheel_angle_capture(4000, 4000, 200, 150));
+  check(body.configure_wheel_pair_skew(25));
+  desk_robot::WheelPoseIntegrator::Calibration geom{};
+  geom.left_nm_per_count = geom.right_nm_per_count = 100000;
+  geom.left_forward_sign = 1; geom.right_forward_sign = -1;
+  geom.track_width_mm = 100; geom.max_pair_step_mm = 25;
+  geom.max_pair_skew_ms = 25; geom.max_imu_skew_ms = 50;
+  geom.max_age_ms = 200; geom.wheel_error_ppm = 10000;
+  geom.imu_alignment_error_urad = 1000;
+  geom.max_wheel_gyro_residual_urad = 50000;
+  geom.max_xy_error_mm = 30; geom.max_yaw_error_urad = 500000;
+  geom.stationary_gyro_step_urad = 500; geom.stationary_pairs_required = 3;
+  check(body.configure_wheel_pose(geom));
+
+  desk_robot::BerryReading imu{};
+  imu.model = desk_robot::BerryModel::Mpu6050;
+  imu.valid = imu.low_g_status_valid = true;
+  imu.accel[2] = 16384;
+  imu.temperature_raw = 100;
+  desk_robot::AccessoryReadings angles{};
+  for (unsigned i = 1; i <= 2; ++i) {
+    angles.angle[i].present = angles.angle[i].valid = true;
+    angles.angle[i].magnet_status = 0x20;
+    angles.angle[i].angle = 100;
+  }
+  for (std::uint32_t seq = 1; seq <= 4; ++seq) {
+    const auto at = seq * 100U;
+    imu.at_ms = at + 5;
+    body.set_imu(imu);
+    angles.angle[1].at_ms = at;
+    angles.angle[2].at_ms = at + 10;
+    angles.angle[1].sample_seq = angles.angle[2].sample_seq = seq;
+    body.set_accessories(angles, at + 10);
+  }
+  check(body.start_local_pose_origin(410));
+  check(body.wheel_pose_state().origin == 1);
+  check(!body.ground_traction_fresh(410));
+
+  // Reject missing qualification, wrong boot, wrong origin, zero/overlong window,
+  // stale timestamp, and any UART forgery attempt.
+  desk_robot::GroundTractionAttestation bad{};
+  check(!body.attest_ground_traction(bad, 415));
+  bad.ground_contact_qualified = true;
+  bad.boot_epoch = 700; bad.origin = 1; bad.attested_at_ms = 415; bad.valid_for_ms = 120;
+  check(!body.attest_ground_traction(bad, 415));
+  bad.boot_epoch = 701; bad.origin = 2;
+  check(!body.attest_ground_traction(bad, 415));
+  bad.origin = 1; bad.valid_for_ms = desk_robot::BodyControl::kMaxGroundTractionWindowMs + 1;
+  check(!body.attest_ground_traction(bad, 415));
+  bad.valid_for_ms = 120; bad.attested_at_ms = 200;
+  check(!body.attest_ground_traction(bad, 415));
+  check(request(body, receiver, "traction 1\r\n", 415, 415000) ==
+        "ERR input unknown_command");
+
+  // Valid external attestation bounded to (boot=701, origin=1, window=120ms)
+  // permits qualified XY translation on the next paired wheel step.
+  desk_robot::GroundTractionAttestation ok{701, 1, 420, 120, true};
+  check(body.attest_ground_traction(ok, 420));
+  check(body.ground_traction_fresh(500));
+  imu.at_ms = 495;
+  body.set_imu(imu);
+  angles.angle[1].at_ms = 490;
+  angles.angle[2].at_ms = 500;
+  angles.angle[1].sample_seq = angles.angle[2].sample_seq = 5;
+  angles.angle[1].angle = 110;
+  angles.angle[2].angle = 90;
+  body.set_accessories(angles, 500);
+  check(body.wheel_pose_state().x_mm == 1);
+  check(body.wheel_pose_state().xy_quality == Quality::Valid &&
+        body.wheel_pose_state().heading_quality == Quality::Valid &&
+        body.wheel_pose_state().quality == Quality::Valid);
+  const auto ok_wire = request(body, receiver, "pose\r\n", 500, 500000);
+  check(ok_wire.find("\"xy_quality\":\"valid\"") != std::string::npos);
+
+  // Expiry of the traction window leaves the next wheel translation unverified
+  // (xy_quality returns to Unavailable even with valid IMU yaw agreement).
+  imu.at_ms = 595;
+  body.set_imu(imu);
+  angles.angle[1].at_ms = 590;
+  angles.angle[2].at_ms = 600;
+  angles.angle[1].sample_seq = angles.angle[2].sample_seq = 6;
+  angles.angle[1].angle = 120;
+  angles.angle[2].angle = 80;
+  check(!body.ground_traction_fresh(600));
+  body.set_accessories(angles, 600);
+  check(body.wheel_pose_state().xy_quality == Quality::Unavailable &&
+        body.wheel_pose_state().heading_quality == Quality::Valid &&
+        body.wheel_pose_state().quality == Quality::Degraded);
+  const auto slipped_wire = request(body, receiver, "pose\r\n", 600, 600000);
+  check(slipped_wire.find("\"xy_quality\":\"unavailable\"") != std::string::npos);
+
+  // Re-attesting after unverified translation cannot clear the origin's slip lock;
+  // recovering via a new stationary origin clears only while safe and revokes on pickup.
+  check(body.attest_ground_traction({701, 1, 605, 120, true}, 605));
+  imu.at_ms = 695;
+  body.set_imu(imu);
+  angles.angle[1].at_ms = 690;
+  angles.angle[2].at_ms = 700;
+  angles.angle[1].sample_seq = angles.angle[2].sample_seq = 7;
+  angles.angle[1].angle = 130;
+  angles.angle[2].angle = 70;
+  body.set_accessories(angles, 700);
+  check(body.wheel_pose_state().xy_quality == Quality::Unavailable);
+
+  angles.angle[1].valid = false;
+  body.set_accessories(angles, 710);
+  check(body.wheel_pose_state().origin == 0);
+  angles.angle[1].valid = true;
+
+  for (std::uint32_t seq = 8; seq <= 11; ++seq) {
+    const auto at = seq * 100U;
+    imu.at_ms = at + 5;
+    body.set_imu(imu);
+    angles.angle[1].at_ms = at;
+    angles.angle[2].at_ms = at + 10;
+    angles.angle[1].sample_seq = angles.angle[2].sample_seq = seq;
+    body.set_accessories(angles, at + 10);
+  }
+  check(body.start_local_pose_origin(1110));
+  check(body.wheel_pose_state().origin == 2);
+  check(!body.ground_traction_fresh(1110));
+  check(!body.attest_ground_traction({701, 1, 1120, 120, true}, 1120));
+  check(body.attest_ground_traction({701, 2, 1120, 120, true}, 1120));
+  check(body.ground_traction_fresh(1120));
+  imu.low_g_irq = true;
+  imu.low_g_event_seq = 1;
+  imu.at_ms = 1130;
+  body.set_imu(imu);
+  check(!body.ground_traction_fresh(1130));
+  check(!body.attest_ground_traction({701, 2, 1135, 120, true}, 1135));
+}
 }  // namespace
 
 int main() {
@@ -892,5 +1040,6 @@ int main() {
   verify_commanded_motion_requires_measured_travel(false);
   verify_commanded_motion_requires_measured_travel(true);
   verify_slow_lift_invalidates_origin_without_low_g();
+  verify_external_traction_attestation_gate();
   return 0;
 }
