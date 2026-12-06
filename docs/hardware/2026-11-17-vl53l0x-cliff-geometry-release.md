@@ -1,8 +1,13 @@
 # Eight low cost VL53L0X: actual cliff geometry release contract
 
+The build uses **3.3 V carrier VIN, 3.3 V TCA9548A power and 3.3 V SDA/SCL
+pull-up rails** on all eight isolated lanes. The selected carrier remains on
+electrical qualification HOLD until its actual PCB revision, pin order,
+regulator, pull-up rail and powered I2C edges have been checked.
+
 **No five robot purchase approval.** The source selected is a particular
 [TENSTAR CJVL53L0XV2 GY-530](https://www.aliexpress.com/item/1005008660297436.html)
-rather than the premium VL53L4CD board or the earlier compact SEN-19-006 carrier. The seller lists USD 2.99 for a 2-piece pack (USD 1.50 per module) on 2026-12-04 before shipping and tax, ~24.6 x 12.0 mm double-hole outline (modeled with a 25.0 x 12.0 mm candidate envelope), 2.8 to 5 V supply, 30 mm
+rather than the premium VL53L4CD board or the earlier compact SEN-19-006 carrier. The seller lists USD 2.99 for a 2-piece pack on 2026-12-04 before shipping and tax, ~24.6 x 12.0 mm double-hole outline (modeled with a 25.0 x 12.0 mm candidate envelope), 30 mm
 to 2 m sensing and I2C. This is a source candidate, not a schematic or tested
 logic level. The frozen purchasing role is 8 per robot, 40 total.
 
@@ -209,10 +214,16 @@ substitute for those observations. Retain physical checkout hold.
 
 ## Exact breakout electronics, no inferred five volt tolerance
 
-The [TENSTAR CJVL53L0XV2 product listing](https://www.aliexpress.com/item/1005008660297436.html)
-and [CJVL53L0XV2 reference pinout](https://www.espboards.dev/sensors/vl53l0xv2/)
-describe a 2.6 to 5.5 V supply via an onboard 2.8 V LDO regulator and
-level-shifted SDA/SCL with 10 kOhm pull-ups, while individual third-party batches still require bench verification of the actual regulator, pull-up voltage, and I2C rise times.
+The source claims below describe candidate boards. The delivered carrier's
+electrical envelope remains unqualified. Use the 3.3 V build rule above.
+
+| Source | Advertised supply | Evidence status |
+| --- | --- | --- |
+| [TENSTAR listing captured December 4](https://www.aliexpress.com/item/1005008660297436.html) | 2.8–5 V | Unverified seller claim |
+| [CJVL53L0XV2 reference pinout](https://www.espboards.dev/sensors/vl53l0xv2/) | 2.6–5.5 V, with a 2.8 V LDO and level-shifted SDA/SCL with 10 kOhm pull-ups | Unverified reference-board claim |
+
+Measure the actual regulator, pull-up voltage and I2C rise times for the received
+PCB revision before recording electrical acceptance.
 A different [ElectroPeak GY-53](https://electropeak.com/gy-53-vl53l0x-laser-ranging-sensor-module)
 explicitly documents I2C high = VIN. Do **not** assume these two modules
 have the same PCB or safe input voltage; nor assume all generic GY-530
