@@ -15,6 +15,7 @@ import json
 import math
 import os
 import random
+import re
 import sqlite3
 import time
 import uuid
@@ -157,6 +158,16 @@ _PHYSICAL_INITIATIVE_KINDS = PHYSICAL_INITIATIVE_KINDS
 
 _OPTIONAL_SPEECH_DEDUP_WINDOW_S = 600.0
 _BODY_STATUS_TIMEOUT_SECONDS = 2.5
+_PROACTIVE_BID_DECLINE_RE = re.compile(
+    r"\b(?:not\s+now|no\s+thanks|no\s+thank\s+you|leave\s+me\s+alone|"
+    r"be\s+quiet|quiet\s+please|shut\s+up|stop\s+talking|don't\s+bother|"
+    r"dont\s+bother|later|maybe\s+later|busy\s+right\s+now)\b",
+    re.IGNORECASE,
+)
+_PROACTIVE_BACKCHANNEL_ONLY = frozenset({
+    "yeah", "yes", "yep", "uh", "huh", "uh-huh", "mm", "mhm",
+    "mm-hm", "mm-hmm", "okay", "ok", "right", "sure",
+})
 PeerBatchResult: TypeAlias = bool | BaseException
 _T = TypeVar("_T")
 
@@ -564,6 +575,8 @@ class PetController:
         self._speech_participants: frozenset[str] = frozenset()
         self._speech_non_focus_exempt: bool = True
         self.proactive_bids = ProactiveBidTracker()
+        self._bid_seq = 0
+        self._bid_fences: dict[str, tuple[bool, int, int]] = {}
         self._group_last_spoken = -math.inf
         self._social_last_started = -math.inf
         self._social_round = 0
@@ -596,7 +609,7 @@ class PetController:
         self._restore_fleet_cooldowns()
 
     @staticmethod
-    def _write_fleet_cooldowns_sync(path: Any, payload: dict[str, float]) -> None:
+    def _write_fleet_cooldowns_sync(path: Any, payload: dict[str, Any]) -> None:
         if not payload or not path.parent.is_dir() or path.parent.is_symlink():
             return
         try:
@@ -610,17 +623,21 @@ class PetController:
         except OSError:
             return
 
-    def _build_fleet_cooldown_payload(self) -> tuple[Any, dict[str, float]] | None:
+    def _build_fleet_cooldown_payload(self) -> tuple[Any, dict[str, Any]] | None:
         path = self._cooldown_state_path()
         if path is None:
             return None
         wall_now = time.time()
         mono_now = time.monotonic()
-        payload: dict[str, float] = {}
+        payload: dict[str, Any] = {}
         if math.isfinite(self._group_last_spoken) and mono_now >= self._group_last_spoken:
             payload["group_last_spoken_wall"] = wall_now - (mono_now - self._group_last_spoken)
         if math.isfinite(self._social_last_started) and mono_now >= self._social_last_started:
             payload["social_last_started_wall"] = wall_now - (mono_now - self._social_last_started)
+        if self.proactive_bids.has_persisted_state():
+            meta = self.proactive_bids.export_metadata(wall_now=wall_now, mono_now=mono_now)
+            if meta:
+                payload["proactive_bids"] = meta
         if not payload:
             return None
         return path, payload
@@ -782,6 +799,11 @@ class PetController:
                 and 0 <= wall_now - stamp <= cap
             ):
                 setattr(self, attr, mono_now - (wall_now - float(stamp)))
+        bid_meta = data.get("proactive_bids")
+        if bid_meta is not None:
+            self.proactive_bids.import_metadata(
+                bid_meta, wall_now=wall_now, mono_now=mono_now,
+            )
 
     def _persist_fleet_cooldowns(self) -> None:
         built = self._build_fleet_cooldown_payload()
@@ -936,6 +958,9 @@ class PetController:
         if type(ready) is not bool:
             raise ValueError("Voice monitor readiness must be boolean")
         self.voice_monitor_ready = ready
+        if not ready:
+            for robot_id in getattr(self, "_states", {}):
+                self._cancel_pending_bids(robot_id, reason="voice_monitor_unavailable")
         if not ready and self.settings.mode == "hardware":
             # This task also owns an optional two-pet conversation. Cancel
             # synthesis immediately rather than letting a delayed WAV start
@@ -943,6 +968,150 @@ class PetController:
             task = self._speech_task
             if task is not None and not task.done() and not task.cancelling():
                 task.cancel()
+
+    def _next_bid_id(self, robot_id: str, generation: int, category: str) -> str:
+        self._bid_seq += 1
+        return f"{robot_id}:{generation}:{category}:{self._bid_seq}"
+
+    @staticmethod
+    def _is_response_seeking_text(text: str) -> bool:
+        return "?" in text
+
+    def _speaker_confirmed_playback(self) -> bool:
+        # Queued/sent audio packets never prove the user heard the bid.
+        return getattr(self.conversation.speaker, "last_playback_confirmed", False) is True
+
+    def _user_present_for_bid(
+        self, robot_id: str, *, change: SceneChange, now: float,
+    ) -> bool:
+        if change.kind in {"person", "hand", "touch_tap", "squeeze", "pickup", "putdown"}:
+            return True
+        state = self.states[robot_id]
+        if state.last_scene_frame_at is not None and 0 <= now - state.last_scene_frame_at <= 30.0:
+            return True
+        if state.receptivity_snapshot is not None and now <= state.receptivity_snapshot.expires_at:
+            return True
+        latest_human = getattr(self.multimodal, "latest_fleet_human_turn_at", None)
+        return callable(latest_human) and 0 <= now - latest_human() <= 120.0
+
+    def _cancel_pending_bids(self, robot_id: str, *, reason: str) -> int:
+        cancelled = self.proactive_bids.cancel_pending_for_robot(robot_id, reason=reason)
+        for bid_id in list(self._bid_fences):
+            if bid_id.startswith(f"{robot_id}:"):
+                self._bid_fences.pop(bid_id, None)
+        return cancelled
+
+    def _bid_fence_valid(self, robot_id: str, bid_id: str) -> bool:
+        state = self.states[robot_id]
+        if self._closed or not state.enabled or state.quiet or state.deep_focus:
+            return False
+        if not self.voice_monitor_ready:
+            return False
+        fence = self._bid_fences.get(bid_id)
+        if fence is None:
+            return True
+        camera_derived, cam_consent_gen, stop_gen = fence
+        if self.conversation.stop_generation != stop_gen:
+            return False
+        if camera_derived and self.settings.mode == "hardware":
+            if (not self.settings.voice_vision_tools_enabled
+                    or self.settings.camera_consent_generation != cam_consent_gen):
+                return False
+        return True
+
+    def sweep_proactive_bids(self, now: float | None = None) -> int:
+        """Finalize expired proactive bids neutrally on revoked fences, or advance once."""
+        ts = time.monotonic() if now is None else now
+        for bid_id in list(self._bid_fences):
+            robot_id = bid_id.split(":", 1)[0]
+            if robot_id in self._states and not self._bid_fence_valid(robot_id, bid_id):
+                self.proactive_bids.cancel_neutral(bid_id, reason="fence_revoked")
+                self._bid_fences.pop(bid_id, None)
+        generations = {rid: st.generation for rid, st in self._states.items()}
+        advanced = self.proactive_bids.sweep_expired(ts, generation_for=generations)
+        for bid_id in list(self._bid_fences):
+            bid = self.proactive_bids._bids.get(bid_id)
+            if bid is None or bid.finalized:
+                self._bid_fences.pop(bid_id, None)
+        if advanced > 0:
+            self._schedule_persist_fleet_cooldowns()
+        return advanced
+
+    def confirm_proactive_delivery(
+        self, robot_id: str, *, bid_id: str | None = None, now: float | None = None,
+    ) -> bool:
+        """Record verified playback evidence (never inferred from a queued packet)."""
+        if robot_id not in self._states:
+            return False
+        target = (
+            self.proactive_bids._bids.get(bid_id)
+            if bid_id is not None
+            else self.proactive_bids.active_bid_for_robot(robot_id)
+        )
+        if target is None or target.finalized or target.robot_id != robot_id:
+            return False
+        if not self._bid_fence_valid(robot_id, target.bid_id):
+            self.proactive_bids.cancel_neutral(target.bid_id, reason="fence_revoked")
+            self._bid_fences.pop(target.bid_id, None)
+            return False
+        return self.proactive_bids.confirm_delivery(target.bid_id, confirmed_at=now)
+
+    def observe_human_response(
+        self,
+        robot_id: str,
+        transcript: str,
+        *,
+        now: float | None = None,
+        bid_id: str | None = None,
+    ) -> str | None:
+        """Attribute a human reply or explicit decline to an open proactive bid."""
+        if robot_id not in self._states or not isinstance(transcript, str):
+            return None
+        cleaned = " ".join(transcript.split())
+        if not cleaned or "\x00" in cleaned:
+            return None
+        ts = time.monotonic() if now is None else now
+        self.sweep_proactive_bids(ts)
+        target = (
+            self.proactive_bids._bids.get(bid_id)
+            if bid_id is not None
+            else self.proactive_bids.active_bid_for_robot(robot_id)
+        )
+        if target is None or target.finalized or target.robot_id != robot_id:
+            return None
+        state = self._states[robot_id]
+        if target.generation != state.generation or ts > target.response_window_end:
+            return None
+        if not self._bid_fence_valid(robot_id, target.bid_id):
+            self.proactive_bids.cancel_neutral(target.bid_id, reason="fence_revoked")
+            self._bid_fences.pop(target.bid_id, None)
+            return None
+        if _PROACTIVE_BID_DECLINE_RE.search(cleaned):
+            wait = self.proactive_bids.record_decline(
+                robot_id,
+                target.category,
+                ts,
+                bid_id=target.bid_id,
+                current_generation=state.generation,
+            )
+            self._bid_fences.pop(target.bid_id, None)
+            if wait > 0:
+                self._schedule_persist_fleet_cooldowns()
+                return "decline"
+            return None
+        stripped = re.sub(r"[^\w\s-]", "", cleaned.casefold()).strip()
+        if stripped in _PROACTIVE_BACKCHANNEL_ONLY:
+            return None
+        if self.proactive_bids.record_engagement(
+            robot_id,
+            target.category,
+            bid_id=target.bid_id,
+            current_generation=state.generation,
+        ):
+            self._bid_fences.pop(target.bid_id, None)
+            self._schedule_persist_fleet_cooldowns()
+            return "engagement"
+        return None
 
     def is_dock_charging_inhibited(self, robot_id: str) -> bool:
         """True while read-only dock contact or charger flags inhibit roaming.
@@ -1203,6 +1372,7 @@ class PetController:
         state = self.states[robot_id]
         state.generation += 1
         state.enabled = False
+        self._cancel_pending_bids(robot_id, reason="paused")
         state.gate.reset()  # Pause must forget the previous private JPEG.
         state.camera_habituation.reset()
         state.last_scene_frame_at = None
@@ -1259,6 +1429,7 @@ class PetController:
             state.quiet_changed_at = time.monotonic()
         state.quiet = quiet
         if quiet:
+            self._cancel_pending_bids(robot_id, reason="manual_quiet")
             self._clear_deferred_speech(state)
             self._cancel_face_cue(state)
             await self._cancel_speech(robot_id)
@@ -1273,6 +1444,7 @@ class PetController:
             state.deep_focus_changed_at = time.monotonic()
         state.deep_focus = active
         if active:
+            self._cancel_pending_bids(robot_id, reason="deep_focus")
             self._clear_deferred_speech(state)
             self._cancel_face_cue(state)
             if self._speech_non_focus_exempt:
@@ -3915,6 +4087,7 @@ class PetController:
             break
         else:
             return
+        self.sweep_proactive_bids(now)
         state.last_initiative_gate_reason = first_initiative_veto(
             ("voice_monitor_unavailable", lambda: not self.voice_monitor_ready),
             ("human_floor_busy", lambda: self._human_active_in_fleet(now)),
@@ -4103,6 +4276,7 @@ class PetController:
                     self._clear_deferred_speech(state)
                     state.suppress_initiative(rec_reason)
                     return False
+            self.sweep_proactive_bids(now)
             bid_backoff = self.proactive_bids.blocked_reason(robot_id, change.kind, now)
             if bid_backoff is not None:
                 state.suppress_initiative(bid_backoff)
@@ -5955,42 +6129,79 @@ class PetController:
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
     ) -> None:
         """Generate, validate, speak, and record a single-robot proactive remark."""
-        evidence = ProactiveEvidence()
-        text = await self._generate_proactive_line(
-            robot_id, change, context, offered_at=offered_at,
-            offered_continuous_at=offered_continuous_at, evidence=evidence,
-            model_context_permitted=permitted, person_cue_fallback=person_cue_fallback,
-        )
-        if text is None:
-            return
-        clean = PetController._validate_proactive_candidate_before_tts(
-            self, robot_id, state, text, change=change, generation=generation,
-            offered_at=offered_at, offered_continuous_at=offered_continuous_at,
-            recent_memory=recent_memory, grants=grants,
-            private_memory_allowed=private_memory_allowed,
-            live_context_used=live_context_used, room_context_used=room_context_used,
-            camera_derived=camera_derived, camera_generation=camera_generation,
-            camera_context_generation=camera_context_generation,
-            non_focus_exempt=non_focus_exempt, newer_human_turn=newer_human_turn,
-            evidence=evidence,
-        )
-        stop_generation = self.conversation.stop_generation
-
-        def still_current() -> bool:
-            return (
-                self.conversation.stop_generation == stop_generation
-                and permitted() and evidence.permitted()
+        bid_id: str | None = None
+        if non_focus_exempt:
+            bid_id = self._next_bid_id(robot_id, generation, change.kind)
+            bid_issued_at = time.monotonic()
+            self.proactive_bids.record_bid(
+                bid_id=bid_id,
+                robot_id=robot_id,
+                category=change.kind,
+                generation=generation,
+                response_seeking=False,
+                delivery_confirmed=False,
+                voice_monitored=bool(self.voice_monitor_ready),
+                user_present=self._user_present_for_bid(
+                    robot_id, change=change, now=bid_issued_at,
+                ),
+                issued_at=bid_issued_at,
             )
-
-        if clean is not None and await self.conversation.say_proactive(
-            robot, clean, permission_check=still_current,
-            deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
-        ):
-            await PetController._record_transmitted_proactive_speech(
-                self, robot_id, state, clean, change=change, generation=generation,
-                scheduled_activity=scheduled_activity, room_context_used=room_context_used,
-                permitted=still_current,
+            self._bid_fences[bid_id] = (
+                camera_derived, grants.camera_grant, self.conversation.stop_generation,
             )
+        transmitted = False
+        try:
+            evidence = ProactiveEvidence()
+            text = await self._generate_proactive_line(
+                robot_id, change, context, offered_at=offered_at,
+                offered_continuous_at=offered_continuous_at, evidence=evidence,
+                model_context_permitted=permitted, person_cue_fallback=person_cue_fallback,
+            )
+            if text is None:
+                return
+            clean = PetController._validate_proactive_candidate_before_tts(
+                self, robot_id, state, text, change=change, generation=generation,
+                offered_at=offered_at, offered_continuous_at=offered_continuous_at,
+                recent_memory=recent_memory, grants=grants,
+                private_memory_allowed=private_memory_allowed,
+                live_context_used=live_context_used, room_context_used=room_context_used,
+                camera_derived=camera_derived, camera_generation=camera_generation,
+                camera_context_generation=camera_context_generation,
+                non_focus_exempt=non_focus_exempt, newer_human_turn=newer_human_turn,
+                evidence=evidence,
+            )
+            stop_generation = self.conversation.stop_generation
+
+            def still_current() -> bool:
+                return (
+                    self.conversation.stop_generation == stop_generation
+                    and permitted() and evidence.permitted()
+                )
+
+            if clean is not None and await self.conversation.say_proactive(
+                robot, clean, permission_check=still_current,
+                deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
+            ):
+                transmitted = True
+                if bid_id is not None:
+                    bid_rec = self.proactive_bids._bids.get(bid_id)
+                    if bid_rec is not None and not bid_rec.finalized:
+                        bid_rec.response_seeking = self._is_response_seeking_text(clean)
+                        tx_now = time.monotonic()
+                        bid_rec.issued_at = tx_now
+                        bid_rec.response_window_end = tx_now + 60.0
+                        bid_rec.voice_monitored = bool(self.voice_monitor_ready)
+                        if self._speaker_confirmed_playback():
+                            self.proactive_bids.confirm_delivery(bid_id, confirmed_at=tx_now)
+                await PetController._record_transmitted_proactive_speech(
+                    self, robot_id, state, clean, change=change, generation=generation,
+                    scheduled_activity=scheduled_activity, room_context_used=room_context_used,
+                    permitted=still_current,
+                )
+        finally:
+            if bid_id is not None and not transmitted:
+                self.proactive_bids.cancel_neutral(bid_id, reason="not_transmitted")
+                self._bid_fences.pop(bid_id, None)
 
     async def _speak(
         self, robot_id: str, change: SceneChange, generation: int, *, offered_at: float,
@@ -6079,7 +6290,8 @@ class PetController:
 
     async def close(self) -> None:
         self._closed = True
-        for state in self.states.values():
+        for robot_id, state in self.states.items():
+            self._cancel_pending_bids(robot_id, reason="closed")
             state.recent_optional_transmissions.clear()
             self._clear_deferred_speech(state)
         activity_task = self._activity_task

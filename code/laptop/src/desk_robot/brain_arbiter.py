@@ -281,10 +281,18 @@ class ProactiveBidTracker:
         self._bid_order.append(bid_id)
         return record
 
-    def confirm_delivery(self, bid_id: str) -> bool:
+    def confirm_delivery(
+        self, bid_id: str, *, confirmed_at: float | None = None,
+    ) -> bool:
         bid = self._bids.get(bid_id)
         if bid is None or bid.finalized:
             return False
+        if confirmed_at is not None:
+            if not _valid_stamp(confirmed_at):
+                return False
+            window = max(0.0, bid.response_window_end - bid.issued_at)
+            bid.issued_at = float(confirmed_at)
+            bid.response_window_end = float(confirmed_at) + window
         bid.delivery_confirmed = True
         return True
 
@@ -297,8 +305,31 @@ class ProactiveBidTracker:
         bid.finalized = True
         return True
 
+    def cancel_pending_for_robot(self, robot_id: str, reason: str = "neutral") -> int:
+        """Neutrally finalize all unfinalized bids belonging to robot_id."""
+        cancelled = 0
+        for bid_id in list(self._bid_order):
+            bid = self._bids.get(bid_id)
+            if bid is not None and not bid.finalized and bid.robot_id == robot_id:
+                if self.cancel_neutral(bid_id, reason=reason):
+                    cancelled += 1
+        return cancelled
+
+    def active_bid_for_robot(self, robot_id: str) -> ProactiveBidRecord | None:
+        """Return the most recent unfinalized bid for robot_id, if any."""
+        for bid_id in reversed(self._bid_order):
+            bid = self._bids.get(bid_id)
+            if bid is not None and not bid.finalized and bid.robot_id == robot_id:
+                return bid
+        return None
+
     def record_engagement(
-        self, robot_id: str, category: str | None = None, *, bid_id: str | None = None,
+        self,
+        robot_id: str,
+        category: str | None = None,
+        *,
+        bid_id: str | None = None,
+        current_generation: int | None = None,
     ) -> bool:
         """Recover backoff on genuine attributable human engagement."""
         changed = False
@@ -306,8 +337,12 @@ class ProactiveBidTracker:
             bid = self._bids.get(bid_id)
             if bid is None or bid.finalized or bid.robot_id != robot_id:
                 return False
+            if category is not None and category != bid.category:
+                return False
+            if current_generation is not None and bid.generation != current_generation:
+                return False
             bid.finalized = True
-            category = category or bid.category
+            category = bid.category
             changed = True
         for key in list(self._streaks):
             if key[0] == robot_id and (category is None or key[1] == category):
@@ -323,20 +358,39 @@ class ProactiveBidTracker:
         return changed
 
     def record_decline(
-        self, robot_id: str, category: str, now: float, *, bid_id: str | None = None,
+        self,
+        robot_id: str,
+        category: str,
+        now: float,
+        *,
+        bid_id: str | None = None,
+        current_generation: int | None = None,
     ) -> float:
         """Explicit user decline immediately advances backoff."""
         if not _valid_stamp(now):
             raise ValueError("Invalid decline timestamp")
         if bid_id is not None:
             bid = self._bids.get(bid_id)
-            if bid is not None:
-                if bid.finalized:
-                    return 0.0
-                bid.finalized = True
+            if (
+                bid is None
+                or bid.finalized
+                or bid.robot_id != robot_id
+                or bid.category != category
+                or (current_generation is not None and bid.generation != current_generation)
+            ):
+                return 0.0
+            bid.finalized = True
         return self._apply_penalty((robot_id, category), now)
 
     def _apply_penalty(self, key: tuple[str, str], now: float) -> float:
+        if key not in self._streaks and len(self._streaks) >= self.MAX_RECORDS:
+            oldest_key = min(
+                self._streaks,
+                key=lambda k: self._last_penalty_at.get(k, -math.inf),
+            )
+            self._streaks.pop(oldest_key, None)
+            self._blocked_until.pop(oldest_key, None)
+            self._last_penalty_at.pop(oldest_key, None)
         streak = self._streaks.get(key, 0)
         wait = backoff_seconds(streak)
         self._streaks[key] = min(streak + 1, 5)
@@ -418,31 +472,46 @@ class ProactiveBidTracker:
     def streak(self, robot_id: str, category: str) -> int:
         return self._streaks.get((robot_id, category), 0)
 
+    def has_persisted_state(self) -> bool:
+        return self._fleet_streak > 0 or any(s > 0 for s in self._streaks.values())
+
     def export_metadata(self, *, wall_now: float, mono_now: float) -> dict[str, object]:
         """Export bounded wall-clock-relative penalty metadata without pending bids."""
         if not (_valid_stamp(wall_now) and _valid_stamp(mono_now)):
             return {}
+        max_idle = self._idle_decay_interval_s * 5.0
         pets: list[dict[str, object]] = []
         for (robot_id, category), streak in sorted(self._streaks.items())[:32]:
             if streak <= 0:
                 continue
             until = self._blocked_until.get((robot_id, category), -math.inf)
             rem = max(0.0, until - mono_now) if math.isfinite(until) else 0.0
+            last_pen = self._last_penalty_at.get((robot_id, category), mono_now)
+            idle_elapsed = (
+                min(max(0.0, mono_now - last_pen), max_idle)
+                if math.isfinite(last_pen) else 0.0
+            )
             pets.append({
                 "robot_id": robot_id[:40],
                 "category": category[:40],
                 "streak": min(int(streak), 5),
                 "remaining_s": min(round(rem, 3), 1800.0),
+                "idle_elapsed_s": round(idle_elapsed, 3),
             })
         fleet_rem = (
             min(max(0.0, self._fleet_blocked_until - mono_now), 1800.0)
             if math.isfinite(self._fleet_blocked_until) else 0.0
+        )
+        fleet_idle = (
+            min(max(0.0, mono_now - self._fleet_last_penalty_at), max_idle)
+            if math.isfinite(self._fleet_last_penalty_at) else 0.0
         )
         return {
             "version": 1,
             "exported_wall_at": float(wall_now),
             "fleet_streak": min(int(self._fleet_streak), 5),
             "fleet_remaining_s": round(fleet_rem, 3),
+            "fleet_idle_elapsed_s": round(fleet_idle, 3),
             "pets": pets,
         }
 
@@ -464,16 +533,19 @@ class ProactiveBidTracker:
         age = wall_now - float(exported)
         if age < 0 or age > max_age_s:
             return False
+        max_idle = self._idle_decay_interval_s * 5.0
         fleet_streak = payload.get("fleet_streak", 0)
         fleet_rem = payload.get("fleet_remaining_s", 0.0)
+        fleet_idle = payload.get("fleet_idle_elapsed_s", 0.0)
         pets = payload.get("pets", [])
         if (
             type(fleet_streak) is not int or not 0 <= fleet_streak <= 5
             or not _valid_stamp(fleet_rem) or fleet_rem > 1800.0
+            or not _valid_stamp(fleet_idle) or fleet_idle > max_idle
             or not isinstance(pets, list) or len(pets) > 32
         ):
             return False
-        parsed_pets: list[tuple[tuple[str, str], int, float]] = []
+        parsed_pets: list[tuple[tuple[str, str], int, float, float]] = []
         for entry in pets:
             if not isinstance(entry, Mapping):
                 return False
@@ -481,27 +553,59 @@ class ProactiveBidTracker:
             cat = entry.get("category")
             streak = entry.get("streak")
             rem = entry.get("remaining_s")
+            idle_el = entry.get("idle_elapsed_s", 0.0)
             if (
                 not isinstance(rid, str) or not 1 <= len(rid) <= 40
                 or not isinstance(cat, str) or not 1 <= len(cat) <= 40
                 or type(streak) is not int or not 0 <= streak <= 5
                 or not _valid_stamp(rem) or rem > 1800.0
+                or not _valid_stamp(idle_el) or idle_el > max_idle
             ):
                 return False
+            total_idle = float(idle_el) + age
+            decay_steps = (
+                int(total_idle // self._idle_decay_interval_s)
+                if self._idle_decay_interval_s > 0 else 0
+            )
+            decayed_streak = max(0, streak - decay_steps)
+            rem_idle = (
+                total_idle % self._idle_decay_interval_s
+                if self._idle_decay_interval_s > 0 else 0.0
+            )
             rem_left = float(rem) - age
-            until = mono_now + rem_left if rem_left > 0 else -math.inf
-            parsed_pets.append(((rid, cat), streak, until))
-        self._fleet_streak = fleet_streak
+            until = (
+                mono_now + rem_left if (decayed_streak > 0 and rem_left > 0) else -math.inf
+            )
+            parsed_pets.append(((rid, cat), decayed_streak, until, mono_now - rem_idle))
+        fleet_total_idle = float(fleet_idle) + age
+        fleet_decay = (
+            int(fleet_total_idle // self._idle_decay_interval_s)
+            if self._idle_decay_interval_s > 0 else 0
+        )
+        self._fleet_streak = max(0, fleet_streak - fleet_decay)
         adjusted_fleet = float(fleet_rem) - age
         self._fleet_blocked_until = (
-            mono_now + adjusted_fleet if adjusted_fleet > 0 else -math.inf
+            mono_now + adjusted_fleet
+            if (self._fleet_streak > 0 and adjusted_fleet > 0)
+            else -math.inf
         )
-        if fleet_streak > 0:
-            self._fleet_last_penalty_at = mono_now
-        for key, streak, until in parsed_pets:
-            self._streaks[key] = streak
-            self._blocked_until[key] = until
-            self._last_penalty_at[key] = mono_now
+        if self._fleet_streak > 0:
+            fleet_rem_idle = (
+                fleet_total_idle % self._idle_decay_interval_s
+                if self._idle_decay_interval_s > 0 else 0.0
+            )
+            self._fleet_last_penalty_at = mono_now - fleet_rem_idle
+        else:
+            self._fleet_last_penalty_at = -math.inf
+        for key, streak, until, last_pen in parsed_pets:
+            if streak > 0:
+                self._streaks[key] = streak
+                self._blocked_until[key] = until
+                self._last_penalty_at[key] = last_pen
+            else:
+                self._streaks.pop(key, None)
+                self._blocked_until.pop(key, None)
+                self._last_penalty_at.pop(key, None)
         return True
 
 

@@ -277,6 +277,11 @@ def register_native_omni_routes(
                     ephemeral = remember(
                         robot_id, request.event_id, spoken[:240], audio_at
                     )
+        if live_source_current:
+            pet = getattr(app.state.runtime, "pet", None)
+            observe = getattr(pet, "observe_human_response", None)
+            if callable(observe):
+                observe(robot_id, spoken[:240], now=audio_at)
         memory_opt_in = (
             settings.voice_transcript_memory_enabled
             and settings.voice_memory_tools_enabled
