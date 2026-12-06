@@ -133,12 +133,13 @@ them into a second shopping list or hand-edit generated pin tables.
     electrical enable. Stop before powered contact if seating, protection,
     pack temperature, voltage/current or measured net-charge evidence is missing.
 
-    **One shared read-only room station:** follow the [Feather station build and
-    measurement procedure](../../code/firmware/room_station/README.md). Start
-    with the reported owned Feather alone on USB and the
-    `feather_nrf52840_room_bench` target; qualify exact carrier supplies,
+    **One shared read-only room station:** follow the [selected XIAO station build
+    and measurement procedure](../../code/firmware/room_station/README.md). The
+    selected controller is Seeed XIAO nRF52840 (SKU `102010448`); zero Feathers
+    are owned. Start with the XIAO alone on USB and the default
+    `xiao_nrf52840_room_bench` target; qualify the external sensor rail, exact carrier supplies,
     3.3 V logic and pull-ups before attaching modules. Use
-    `feather_nrf52840_room_full` only after the installed soil probe's analog
+    `xiao_nrf52840_room_full` only after the installed soil probe's analog
     output is verified. Run the documented `bench_room_station.py` capture
     with a new private report outside the checkout; record board/carrier IDs,
     supply minima, current, regulator temperature, and USB/sensor freshness.

@@ -2,6 +2,7 @@
 
 These are source contract checks, not physically applied 5V/3.3V tests.
 """
+import configparser
 import json
 import platform
 import shutil
@@ -33,7 +34,15 @@ def test_station_bench_guide_uses_actual_private_receipt_destination():
 
 def test_station_has_both_full_soil_and_safe_bench_profiles():
     ini = (ROOT / "code/firmware/room_station/platformio.ini").read_text()
-    assert "default_envs = feather_nrf52840_room_bench" in ini
+    config = configparser.ConfigParser(interpolation=None)
+    config.read_string(ini)
+    assert config["platformio"]["default_envs"] == "xiao_nrf52840_room_bench"
+    for profile, soil in (("bench", 0), ("full", 1)):
+        selected = config[f"env:xiao_nrf52840_room_{profile}"]
+        assert selected["extends"] == "xiao_nrf52840"
+        flags = selected["build_flags"].split()
+        assert f"-DROOM_SOIL_FITTED={soil}" in flags
+        assert "-DROOM_AMG_FITTED=0" in flags
     assert ini.count("[env:feather_nrf52840_room_full]") == 1
     assert ini.count("[env:feather_nrf52840_room_bench]") == 1
     assert "[env]\n" in ini
@@ -203,7 +212,13 @@ def test_ci_builds_complete_station_not_just_sensor_disabled_stub():
     ci = (ROOT / ".github/workflows/host-verification.yml").read_text()
     assert "pio run -d code/firmware/room_station -e feather_nrf52840_room_full" in ci
     assert "pio run -d code/firmware/room_station -e feather_nrf52840_room_bench" in ci
+    for profile in ("bench", "full"):
+        assert f"pio run -d code/firmware/room_station -e xiao_nrf52840_room_{profile}" in ci
     note = (ROOT / "code/firmware/room_station/README.md").read_text()
+    selected, legacy = note.split("## Legacy Feather wiring reference", 1)
+    assert "## Selected XIAO station wiring" in selected
+    assert "seeed-xiao-afruitnrf52-nrf52840" in selected
+    assert "historical Feather design" in legacy
     assert "A0" in note
     assert "3.3V" in note
     assert "room_full" in note
@@ -220,11 +235,11 @@ def test_ci_builds_complete_station_not_just_sensor_disabled_stub():
     assert "run the exact fitted" in note
     assert (
         "uvx --from platformio==6.1.18 pio run -d code/firmware/room_station "
-        "-e feather_nrf52840_room_bench -t upload --upload-port <CONFIRMED_PORT>"
+        "-e xiao_nrf52840_room_bench -t upload --upload-port <CONFIRMED_PORT>"
     ) in note
     assert (
         "uvx --from platformio==6.1.18 pio run -d code/firmware/room_station "
-        "-e feather_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>"
+        "-e xiao_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>"
     ) in note
     assert "DFU/UF2 bootloader readiness; keep EXP-033 bootloader HOLD intact" in note
     assert "STOP immediately on upload/bootloader error" in note

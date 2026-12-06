@@ -24,7 +24,7 @@ cd code && python3 scripts/procurement_release.py --format pilot-cart-markdown
 
 The current bench pilot preview covers thirteen candidate SKUs, seventeen individual sample items and USD 36.43 of historical merchandise quotes, **excluding shipping, tax, previous spending and unknown mandatory hardware**. It is not a safe to buy finished robot, charger or five pet kit. Check seller stock, exact PCB revision and actual delivered totals before any optional sample order. The first **complete** prototype has a USD 300 delivered cap **including previously paid items** (raised from USD 50 on 2026-11-30). An unquoted mandatory part or unknown historical payment means no approved total.
 
-Do not buy a lithium pack, powered docking contacts, five sets of VL53L0X, or either motor alternative until the specific electrical and physical gates below have receipts. Count owned MG90S, MAX30102, steppers, drivers, XIAO in transit and the Feather by actual revision before declaring a checkout balance.
+Do not buy a lithium pack, powered docking contacts, five sets of VL53L0X, or either motor alternative until the specific electrical and physical gates below have receipts. Count owned MG90S, MAX30102, steppers, drivers and XIAO in transit by actual revision before declaring a checkout balance. The room station selects Seeed XIAO nRF52840 (SKU `102010448`); the corrected stock audit records zero owned Feathers.
 
 ## 2. Print only reversible fit pieces before releasing final numbered parts
 
@@ -61,7 +61,7 @@ Review [the BQ24075 candidate power architecture and actual tests](../hardware/c
 
 Use the [current firmware build guide](build.md) for selected WROOM `esp32_full`, experimental guarded DC `esp32_dc_full` and XIAO Sense overlay, not the historical Freenove or CoreS3 sections. Record the board revision, source SHA, pinned upstream versions, exact command, result and binary hash in [the verification ledger](../records/verification.md).
 
-The room station has [its own pin map, safe bench and full soil PlatformIO profiles](../../code/firmware/room_station/README.md). The safe default leaves the analog soil probe off. Before enabling the full profile, verify actual 3.3 V probe output and analog A0, SCD40 and BME688 I2C carriers, optional AMG8833, and a separate qualified 5 V supply for the LD2410C with **3.3 V UART**. The station uses the existing owned Feather if its actual board qualifies. Confirm a new USB reader session and real sampling freshness; a mock frame cannot qualify a rail.
+The selected XIAO room station has [its own pin map, bench and full soil PlatformIO profiles](../../code/firmware/room_station/README.md). The default `xiao_nrf52840_room_bench` leaves the analog soil probe and AMG8833 off; the retained Feather profiles are legacy regression references. Before enabling `xiao_nrf52840_room_full`, verify actual 3.3 V probe output and analog A0, SCD40 and BME688 I2C carriers on the external sensor rail, and a separate qualified 5 V supply for the LD2410C with **3.3 V UART**. The selected XIAO's power, bootloader and sensors remain unqualified. Confirm a new USB reader session and real sampling freshness; a mock frame cannot qualify a rail.
 
 The already committed source and host tests cover room SCD40 readiness bus errors, BME688 range contracts, staged thermal frames, radar sample time, soil ADC and the Mac decoder. Run the existing repository CI and the room station physical evidence procedure. Do not call a canceled CI run a pass or substitute passing synthetic frames for measured sensor output.
 
