@@ -270,14 +270,21 @@ def clear_preroll_for_device(device: str, reason: str = "reset") -> None:
 
 def mark_human_onset_for_preroll(device: str) -> bool:
     """Freeze staged pre-roll at confirmed human onset for once-ordered flush."""
-    buf = _preroll_buffers.get(device)
-    if buf is None:
-        return False
     import desk_robot_bridge as bridge
 
     conn = bridge.connections.get(device)
     if conn is None or getattr(conn, "microphone_privacy_muted", False):
         clear_preroll_for_device(device, "no_conn_or_muted")
+        session = _sessions.get(device)
+        if (session is not None and conn is not None
+                and getattr(session, "conn", None) is conn
+                and getattr(conn, "microphone_privacy_muted", False)):
+            clear_overlap = getattr(session, "_clear_overlap_state", None)
+            if callable(clear_overlap):
+                clear_overlap(revoke_consent=True)
+        return False
+    buf = _preroll_buffers.get(device)
+    if buf is None:
         return False
     conn_id, robot_id, consent_epoch = _preroll_scope(conn, device)
     return buf.commit_onset(
@@ -612,6 +619,10 @@ class NativeOmniSession:
         self._tool_call_seq = 0
         self._last_tool_ack_eligible = False
         self._active_overlap_key = None
+        self._overlap_candidate_seq = 0
+        self._overlap_privacy_epoch = 0
+        self._overlap_timer: asyncio.TimerHandle | None = None
+        self._overlap_deadline_task: asyncio.Task | None = None
         self.native_readonly_tools_completed = 0
         self.native_readonly_tools_dropped = 0
         self._tool_speech_turn: tuple[int, int] | None = None
@@ -679,36 +690,224 @@ class NativeOmniSession:
             # that the model heard the complete utterance.
             self.fail("Microphone backlog overflow; native stream stopped")
 
+    def _overlap_consent_revoked(self) -> bool:
+        return (
+            bool(getattr(self.conn, "microphone_privacy_muted", False))
+            or int(getattr(self.conn, "microphone_privacy_epoch", 0))
+            != self._overlap_privacy_epoch
+        )
+
+    def _should_hold_overlap_ambiguity(self) -> bool:
+        return (
+            _overlap_arbiter is not None
+            and OverlapKey is not None
+            and not self.closed
+            and bool(getattr(self.conn, "client_is_speaking", False))
+            and not self._external_speech_active
+            and not getattr(self.conn, "microphone_privacy_muted", False)
+        )
+
+    def _cancel_overlap_timer(self) -> None:
+        timer = self._overlap_timer
+        self._overlap_timer = None
+        if timer is not None:
+            timer.cancel()
+        task = self._overlap_deadline_task
+        self._overlap_deadline_task = None
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+
+    def _schedule_overlap_deadline(self, key: OverlapKey, *, delay: float) -> None:
+        self._cancel_overlap_timer()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        bounded_delay = max(0.0, float(delay))
+
+        def _fire() -> None:
+            if self._overlap_timer is handle:
+                self._overlap_timer = None
+            if self.closed or self._active_overlap_key != key:
+                return
+            task = loop.create_task(self._handle_overlap_deadline(key))
+            self._overlap_deadline_task = task
+
+            def _cleanup(done: asyncio.Task) -> None:
+                if self._overlap_deadline_task is done:
+                    self._overlap_deadline_task = None
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_cleanup)
+
+        handle = loop.call_later(bounded_delay, _fire)
+        self._overlap_timer = handle
+
+    def _retire_settled_backchannel(self) -> None:
+        key = self._active_overlap_key
+        if key is None or _overlap_arbiter is None:
+            return
+        if _overlap_arbiter.entry_state(key) == "backchannel":
+            self._clear_overlap_state(retire_active=True)
+
+    def _advance_human_turn(self) -> None:
+        """Retire prior turn's camera/tool/input state for a committed human turn."""
+        self._direct_reply_available = True
+        # No image from the preceding spoken turn may be sent
+        # with this voice. Wake the camera without HTTP in VAD.
+        self._video_turn += 1
+        self._video_turn_started_us = max(
+            self._video_turn_started_us, time.monotonic_ns() // 1000
+        )
+        self._readonly_turn += 1
+        scheduler = getattr(self, "_tool_scheduler", None)
+        if scheduler is not None:
+            scheduler.cancel_turn(
+                self.robot,
+                older_than_or_equal_turn=self._readonly_turn - 1,
+            )
+        self._input_generation += 1
+        self._clear_obsolete_tool_turn()
+        self.latest_jpeg = None
+        self._latest_frame_receipt_us = None
+        self._last_video_sent_receipt_us = None
+        self._last_video_selected_at = float("-inf")
+        self._camera_wakeup.set()
+        pending = self._readonly_inflight
+        if pending is not None and not pending.done():
+            pending.cancel()  # Superseded optional Mac tool.
+
+    async def _commit_overlap_interruption(
+        self, key: OverlapKey, *, transcript: str | None = None,
+    ) -> None:
+        """Consume one terminal overlap interruption in the native owner."""
+        if self._active_overlap_key == key:
+            self._cancel_overlap_timer()
+            self._active_overlap_key = None
+        events = await self._invalidate_head_first(force_flush=True)
+        self._schedule_remote_cancel(events)
+        if not self.closed and not (
+            transcript is not None
+            and withdraws_readonly_request(
+                transcript,
+                robot_name=self._robot_name,
+                fleet_names=self._fleet_pet_names,
+            )
+        ):
+            self._direct_reply_available = True
+
+    async def _handle_overlap_deadline(self, key: OverlapKey) -> bool:
+        """Consume one bounded ambiguity timeout for the exact current candidate."""
+        if _overlap_arbiter is None or self.closed or self._active_overlap_key != key:
+            return False
+        import desk_robot_bridge as bridge
+        if bridge.connections.get(self.device) is not self.conn:
+            _overlap_arbiter.resolve(
+                key, now=time.monotonic(), connection_current=False,
+            )
+            self._clear_overlap_state()
+            return False
+        if self._overlap_consent_revoked():
+            self._clear_overlap_state(revoke_consent=True)
+            clear_preroll_for_device(self.device, "privacy_revoked")
+            return False
+        if key.output_generation != self._generation:
+            self._clear_overlap_state(retire_active=True)
+            return False
+        decision, committed = _overlap_arbiter.resolve(
+            key,
+            now=time.monotonic(),
+            timed_out=True,
+            robot_speaking=bool(getattr(self.conn, "client_is_speaking", False)),
+        )
+        if committed:
+            await self._commit_overlap_interruption(key)
+            return True
+        if decision == "unknown":
+            self._clear_overlap_state()
+        return False
+
     def note_voice_overlap(
         self,
         *,
         onset_at: float | None = None,
         candidate_generation: int | None = None,
+        deadline_s: float | None = None,
     ) -> str | None:
         if _overlap_arbiter is None or OverlapKey is None:
             return None
+        if self.closed or getattr(self.conn, "microphone_privacy_muted", False):
+            self._clear_overlap_state(revoke_consent=True)
+            return None
         ts = time.monotonic() if onset_at is None else onset_at
-        cand_gen = (
-            self._input_generation
-            if candidate_generation is None
-            else candidate_generation
-        )
+        conn_id = str(getattr(self, "_head_session_id", None) or id(self))
+        privacy_epoch = int(getattr(self.conn, "microphone_privacy_epoch", 0))
+        previous = self._active_overlap_key
+        if previous is not None:
+            if (previous.connection_id == conn_id
+                    and previous.robot_id == self.robot
+                    and previous.output_generation == self._generation
+                    and self._overlap_privacy_epoch == privacy_epoch
+                    and (candidate_generation is None
+                         or previous.candidate_generation == candidate_generation)):
+                prev_state = _overlap_arbiter.begin_overlap(previous, now=ts)
+                if prev_state == "pending_overlap":
+                    return "pending_overlap"
+                if prev_state == "interrupt":
+                    return "interrupt"
+            self._clear_overlap_state(retire_active=True)
+        if candidate_generation is None:
+            self._overlap_candidate_seq += 1
+            cand_gen = self._overlap_candidate_seq
+        else:
+            cand_gen = candidate_generation
         key = OverlapKey(
-            connection_id=str(getattr(self, "_head_session_id", None) or id(self)),
+            connection_id=conn_id,
             robot_id=self.robot,
             output_generation=self._generation,
             candidate_generation=cand_gen,
         )
+        state = _overlap_arbiter.begin_overlap(key, now=ts, deadline_s=deadline_s)
         self._active_overlap_key = key
-        return _overlap_arbiter.begin_overlap(key, now=ts)
+        self._overlap_privacy_epoch = privacy_epoch
+        if state == "pending_overlap":
+            window = (
+                _overlap_arbiter._max_pending_s
+                if deadline_s is None
+                else float(deadline_s)
+            )
+            self._schedule_overlap_deadline(key, delay=window)
+        return state
 
-    def _clear_overlap_state(self, *, invalidate_connection: bool = False) -> None:
-        if _overlap_arbiter is not None and invalidate_connection:
+    def _clear_overlap_state(
+        self,
+        *,
+        invalidate_connection: bool = False,
+        revoke_consent: bool = False,
+        retire_active: bool = False,
+    ) -> None:
+        self._cancel_overlap_timer()
+        key = self._active_overlap_key
+        self._active_overlap_key = None
+        if _overlap_arbiter is None:
+            return
+        if revoke_consent and key is not None:
+            _overlap_arbiter.resolve(key, now=time.monotonic(), consent_revoked=True)
+            return
+        if invalidate_connection:
             _overlap_arbiter.invalidate_connection(
                 str(getattr(self, "_head_session_id", None) or id(self)),
                 robot_id=self.robot,
             )
-        self._active_overlap_key = None
+            return
+        if retire_active and key is not None:
+            _overlap_arbiter.retire_key(key)
 
     def fail(self, reason: str) -> None:
         # Failure is a one-way transition. Repeated notifications must not
@@ -1459,6 +1658,7 @@ class NativeOmniSession:
             return
         old = (self._generation, self._readonly_turn)
         self._generation += 1  # invalidates already queued native PCM
+        self._clear_overlap_state(retire_active=True)
         if self._readonly_capacity_exceeded == old:
             # Preserve the truthful incomplete-request receipt when the
             # native model is interrupted to reserve real tool-result audio.
@@ -2485,37 +2685,37 @@ class NativeOmniSession:
             # reached the duplex thinker. Tool chat uses an explicit turn.
             if self.wire.model == "openbmb/MiniCPM-o-4_5":
                 self._context_update_unsupported = True
+            if (self._active_overlap_key is not None
+                    and self._overlap_consent_revoked()):
+                self._clear_overlap_state(revoke_consent=True)
+                clear_preroll_for_device(self.device, "privacy_revoked")
             was_talking = self._user_was_talking
             if packet.speech:
                 self._last_human_speech_at = time.monotonic()
                 self._user_was_talking = True
                 if not was_talking:
-                    if getattr(self.conn, "client_is_speaking", False):
-                        self.note_voice_overlap(onset_at=self._last_human_speech_at)
-                    self._direct_reply_available = True
-                    # No image from the preceding spoken turn may be sent
-                    # with this voice. Wake the camera without HTTP in VAD.
-                    self._video_turn += 1
-                    self._video_turn_started_us = max(
-                        self._video_turn_started_us, time.monotonic_ns() // 1000
-                    )
-                    self._readonly_turn += 1
-                    scheduler = getattr(self, "_tool_scheduler", None)
-                    if scheduler is not None:
-                        scheduler.cancel_turn(
-                            self.robot,
-                            older_than_or_equal_turn=self._readonly_turn - 1,
+                    if self._should_hold_overlap_ambiguity():
+                        overlap_state = self.note_voice_overlap(
+                            onset_at=self._last_human_speech_at
                         )
-                    self._input_generation += 1
-                    self._clear_obsolete_tool_turn()
-                    self.latest_jpeg = None
-                    self._latest_frame_receipt_us = None
-                    self._last_video_sent_receipt_us = None
-                    self._last_video_selected_at = float("-inf")
-                    self._camera_wakeup.set()
-                    pending = self._readonly_inflight
-                    if pending is not None and not pending.done():
-                        pending.cancel()  # Superseded optional Mac tool.
+                        if overlap_state == "pending_overlap":
+                            pass
+                        elif self._active_overlap_key is not None:
+                            await self._handle_overlap_deadline(
+                                self._active_overlap_key
+                            )
+                        else:
+                            self._advance_human_turn()
+                    else:
+                        self._clear_overlap_state(retire_active=True)
+                        self._advance_human_turn()
+                elif (self._active_overlap_key is not None
+                      and _overlap_arbiter is not None
+                      and _overlap_arbiter.is_expired_pending(
+                          self._active_overlap_key,
+                          now=self._last_human_speech_at,
+                      )):
+                    await self._handle_overlap_deadline(self._active_overlap_key)
             jpeg, age, receipt = None, None, None
             # A proactive model sees selected live images alongside
             # continuous microphone PCM, including genuine quiet-room audio.
@@ -2567,11 +2767,12 @@ class NativeOmniSession:
                     )
                     self._silent_pcm_ms = 0
                     self._user_was_talking = False
-                    self._video_turn += 1
-                    if self._live_transcript_enabled:
-                        self._context_wakeup.set()
-                    self.latest_jpeg = None
-                    self._latest_frame_receipt_us = None
+                    if self._active_overlap_key is None:
+                        self._video_turn += 1
+                        if self._live_transcript_enabled:
+                            self._context_wakeup.set()
+                        self.latest_jpeg = None
+                        self._latest_frame_receipt_us = None
 
     async def _receive_model(self) -> None:
         terminal_response: tuple[int, str] | None = None
@@ -2647,19 +2848,51 @@ class NativeOmniSession:
             elif kind == "conversation.item.input_audio_transcription.completed":
                 if self._accept_current_audio_item(event):
                     raw_heard = event.get("transcript")
-                    if isinstance(raw_heard, str) and "\x00" not in raw_heard:
-                        self._last_human_transcript = " ".join(raw_heard.split())[:180]
+                    heard = (
+                        " ".join(raw_heard.split())[:180]
+                        if isinstance(raw_heard, str) and "\x00" not in raw_heard
+                        else ""
+                    )
                     overlap_key = getattr(self, "_active_overlap_key", None)
                     if overlap_key is not None and _overlap_arbiter is not None:
-                        _overlap_arbiter.resolve(
+                        import desk_robot_bridge as bridge
+                        if self._overlap_consent_revoked():
+                            self._clear_overlap_state(revoke_consent=True)
+                            clear_preroll_for_device(self.device, "privacy_revoked")
+                            continue
+                        decision, committed = _overlap_arbiter.resolve(
                             overlap_key,
                             now=time.monotonic(),
-                            transcript=self._last_human_transcript,
+                            transcript=heard,
                             robot_speaking=bool(
                                 getattr(self.conn, "client_is_speaking", False)
                             ),
+                            connection_current=(
+                                bridge.connections.get(self.device) is self.conn
+                            ),
                         )
-                        self._active_overlap_key = None
+                        if decision == "backchannel":
+                            # Timely backchannel preserves active speech/tools.
+                            # Cancel deadline timer; keep key so a later
+                            # correction on this same turn can still interrupt once.
+                            self._cancel_overlap_timer()
+                            continue
+                        if decision == "pending_overlap":
+                            continue
+                        if decision == "unknown":
+                            self._clear_overlap_state()
+                            continue
+                        if committed:
+                            await self._commit_overlap_interruption(
+                                overlap_key, transcript=heard,
+                            )
+                            if self.closed or not self.connected:
+                                break
+                        else:
+                            self._clear_overlap_state()
+                            continue
+                    if heard:
+                        self._last_human_transcript = heard
                     self._accept_heard_transcript(event)
                     if self._queue_readonly_tool(event):
                         self._voice_timing.intent(
@@ -3067,6 +3300,7 @@ class NativeOmniSession:
         if state == "stop":
             self._direct_reply_active = False
             self.conn.client_is_speaking = False
+            self._retire_settled_backchannel()
             async with _output_owner_lock:
                 if _output_owner == self.device:
                     _output_owner = None
@@ -3144,6 +3378,7 @@ class NativeOmniSession:
 
     async def _invalidate_head_first(self, *, force_flush: bool = False) -> tuple[dict, ...]:
         """Local audio generation, queued PCM and actual head flush first."""
+        self._clear_overlap_state(retire_active=True)
         self._generation += 1
         self._policy_revision += 1
         self._clear_head_playback()
@@ -3211,6 +3446,7 @@ class NativeOmniSession:
     async def barge(self) -> None:
         """The actual XIAO gets its flush before remote model cancellation."""
         # A false host speaking flag is not proof that the head has drained.
+        self._cancel_overlap_timer()
         overlap_key = getattr(self, "_active_overlap_key", None)
         if overlap_key is not None and _overlap_arbiter is not None:
             _overlap_arbiter.resolve(
@@ -3240,7 +3476,10 @@ class NativeOmniSession:
                 self._request_worker_cancellation()
 
     def _request_worker_cancellation(self) -> list[asyncio.Task]:
+        self._cancel_overlap_timer()
         workers = [*self._tasks, *self._pending_cancels]
+        if self._overlap_deadline_task is not None:
+            workers.append(self._overlap_deadline_task)
         current = asyncio.current_task()
         for task in workers:
             if task is not current and not task.done() and not task.cancelling():
@@ -4086,6 +4325,12 @@ def route_audio(conn, pcm_frame: bytes, have_voice: bool) -> bool:
             return True
     if session.conn is not conn or session.closed:
         clear_preroll_for_device(device, "session_closed_or_replaced")
+        return True
+    if getattr(conn, "microphone_privacy_muted", False):
+        clear_preroll_for_device(device, "privacy_muted")
+        clear_overlap = getattr(session, "_clear_overlap_state", None)
+        if callable(clear_overlap):
+            clear_overlap(revoke_consent=True)
         return True
     buf = _preroll_buffers.pop(device, None)
     _preroll_seq.pop(device, None)

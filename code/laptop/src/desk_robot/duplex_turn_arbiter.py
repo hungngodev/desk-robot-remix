@@ -12,7 +12,7 @@ OverlapState = Literal["idle", "pending_overlap", "backchannel", "interrupt", "u
 
 _BACKCHANNEL_TOKENS = frozenset({
     "yeah", "yes", "yep", "uh", "huh", "uh-huh", "mm", "mhm",
-    "mm-hmm", "okay", "ok", "right", "sure", "gotcha", "i see",
+    "mm-hm", "mm-hmm", "okay", "ok", "right", "sure", "gotcha", "i see",
 })
 _EXPLICIT_STOP_RE = re.compile(
     r"\b(?:stop|halt|wait|hold\s+on|cancel|quiet|shut\s+up|be\s+quiet"
@@ -62,6 +62,7 @@ class OverlapDecisionArbiter:
             raise ValueError("Invalid overlap deadline window")
         existing = self._entries.get(key)
         if existing is not None:
+            self._expire_pending(existing, now=now)
             return existing.state
         while len(self._order) >= self.MAX_ENTRIES:
             oldest = self._order.popleft()
@@ -72,13 +73,21 @@ class OverlapDecisionArbiter:
         self._order.append(key)
         return "pending_overlap"
 
+    @staticmethod
+    def _expire_pending(entry: _OverlapEntry, *, now: float, timed_out: bool = False) -> None:
+        if entry.state == "pending_overlap" and (timed_out or now >= entry.deadline_at):
+            # The decision is terminal, but only resolve() may report its
+            # one human interrupt to the owner. Admission cannot consume it.
+            entry.state = "interrupt"
+
     def suppress_unsolicited_p3(self, robot_id: str, *, now: float) -> bool:
-        """Pending overlap pauses new P3 initiative without clearing active tasks."""
+        """Veto unresolved overlap until its owner receives the interrupt decision."""
         if not _valid_stamp(now):
             return True
         for key, entry in self._entries.items():
             if key.robot_id == robot_id and not entry.committed:
-                if now <= entry.deadline_at:
+                self._expire_pending(entry, now=now)
+                if entry.state != "backchannel" or now < entry.deadline_at:
                     return True
         return False
 
@@ -102,14 +111,19 @@ class OverlapDecisionArbiter:
         """
         if not connection_current or consent_revoked:
             self.invalidate_connection(key.connection_id, robot_id=key.robot_id)
-            return ("unknown", False) if not consent_revoked else ("interrupt", True)
+            # Revoking source authority is a scope fence, not evidence that
+            # a new human turn was committed. Repeated revocation stays inert.
+            return ("unknown", False) if not consent_revoked else ("interrupt", False)
         entry = self._entries.get(key)
         if entry is None:
             return "unknown", False
         if entry.committed:
             # Already committed once for this exact key: never double-commit.
             return entry.state, False
-        if not _valid_stamp(now) or safety_active or classifier_failed:
+        if _valid_stamp(now):
+            self._expire_pending(entry, now=now, timed_out=timed_out)
+        if (not _valid_stamp(now) or safety_active or classifier_failed
+                or entry.state == "interrupt"):
             entry.state = "interrupt"
             entry.committed = True
             return "interrupt", True
@@ -117,12 +131,6 @@ class OverlapDecisionArbiter:
         stripped = re.sub(r"[^\w\s-]", "", cleaned).strip()
         words = stripped.split()
         if not words or not any(ch.isalnum() for ch in stripped):
-            if timed_out or now > entry.deadline_at:
-                if entry.state == "backchannel":
-                    return "backchannel", False
-                entry.state = "interrupt"
-                entry.committed = True
-                return "interrupt", True
             return entry.state, False
         if not robot_speaking or _EXPLICIT_STOP_RE.search(cleaned):
             entry.state = "interrupt"
@@ -138,6 +146,25 @@ class OverlapDecisionArbiter:
         entry.state = "interrupt"
         entry.committed = True
         return "interrupt", True
+
+    def entry_state(self, key: OverlapKey) -> OverlapState | None:
+        """Inspect current state of an overlap candidate without mutating it."""
+        entry = self._entries.get(key)
+        return entry.state if entry is not None else None
+
+    def is_expired_pending(self, key: OverlapKey, *, now: float) -> bool:
+        """Return True when an uncommitted candidate has reached its deadline."""
+        entry = self._entries.get(key)
+        if entry is None or entry.committed or not _valid_stamp(now):
+            return False
+        self._expire_pending(entry, now=now)
+        return entry.state == "interrupt"
+
+    def retire_key(self, key: OverlapKey) -> None:
+        """Retire an uncommitted candidate when its turn/output generation ends."""
+        entry = self._entries.get(key)
+        if entry is not None and not entry.committed:
+            self._entries.pop(key, None)
 
     def invalidate_connection(self, connection_id: str, *, robot_id: str | None = None) -> None:
         for key in list(self._order):

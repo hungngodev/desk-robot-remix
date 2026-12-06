@@ -10950,19 +10950,18 @@ async def test_native_late_overlap_correction_fences_previous_tools(
                 await asyncio.sleep(0)
         key = session._active_overlap_key
         assert key is not None
-        assert session._readonly_turn == 1
-        assert await scheduler.await_retired("old")
-        assert scheduler.result("old") is None
-        assert not scheduler.can_publish_context(
-            "old", now=100.0, current_turn_gen=1,
-            current_connection_id=conn.session_id, current_consent_epoch=0,
-        )
+        # Pending overlap holds active tools until classification or deadline.
+        assert session._readonly_turn == 0
+        if not completed_tool:
+            assert scheduler.state("old") == "running"
         assert module._overlap_arbiter.resolve(
             key, now=100.05, transcript="yeah",
         ) == ("backchannel", False)
         assert module._overlap_arbiter.resolve(
             key, now=100.5, timed_out=True,
         ) == ("backchannel", False)
+        assert session._readonly_turn == 0
+        assert sent == []
         clock[0] = 100.6
         if stale_final:
             session._input_generation += 1
@@ -10989,15 +10988,27 @@ async def test_native_late_overlap_correction_fences_previous_tools(
         assert module._overlap_arbiter.resolve(key, now=100.7) == (
             "backchannel" if stale_final else "interrupt", False,
         )
-        assert session._readonly_turn == 1
+        if stale_final:
+            assert session._readonly_turn == 0
+            assert sent == []
+        else:
+            assert session._readonly_turn == 1
+            assert await scheduler.await_retired("old")
+            assert scheduler.result("old") is None or completed_tool
+            assert not scheduler.can_publish_context(
+                "old", now=100.6, current_turn_gen=1,
+                current_connection_id=conn.session_id, current_consent_epoch=0,
+            )
+            assert len(sent) == 1 and '"state": "stop"' in sent[0]
         assert session._readonly_queue.empty()
-        assert session.outgoing.empty() and sent == []
+        assert session.outgoing.empty()
         release.set()
         for tool_id in ("other", "coordinator"):
             assert await scheduler.await_retired(tool_id)
             assert scheduler.result(tool_id) == "old tool result"
     finally:
         release.set()
+        session._clear_overlap_state(invalidate_connection=True)
         mic.cancel()
         await asyncio.gather(mic, return_exceptions=True)
         for tool_id in ("old", "other", "coordinator"):
