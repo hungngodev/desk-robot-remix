@@ -240,9 +240,10 @@ def jaw_topology_warning(root: Path) -> str:
     if failures:
         return (
             "JAW TOPOLOGY HOLD: " + "; ".join(failures)
-            + ". Import as unaligned references only. Repair a separate "
-            "attributed copy and recheck tooth profile, shaft and rack fit "
-            "before conversion, slicing or printing."
+            + ". Import as unaligned references only. Use the validated "
+            "attributed copies under docs/cad/remixes/gripper/ (or repair a "
+            "separate attributed copy) and recheck tooth profile, shaft and "
+            "rack fit before slicing or printing."
         )
     return (
         "Jaw meshes passed only the source topology screen; actual backlash, "
