@@ -7,7 +7,10 @@ read-only decisions. Keep the router conservative and unit-test directly.
 from __future__ import annotations
 
 import json
+import math
 import re
+import sys
+import time
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import NamedTuple
@@ -881,3 +884,185 @@ def native_grounded_fact(route: str, result: dict) -> dict | None:
         return None
     handler = _GROUNDED_FACT_HANDLERS.get(route)
     return handler(result) if handler is not None else None
+
+
+_FUEL_MAX_AGE_S = 0.5
+
+
+def continuous_monotonic() -> float:
+    """Return suspend-inclusive monotonic seconds matching desk_robot.sleep_clock."""
+    if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):
+        return time.clock_gettime(time.CLOCK_MONOTONIC)
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
+def _valid_clock(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0.0
+
+
+def elapsed_with_sleep(
+    started_mono: float,
+    started_cont: float | None = None,
+    *,
+    now_mono: float | None = None,
+    now_cont: float | None = None,
+) -> float | None:
+    """Compute elapsed seconds across both awake and sleep-inclusive clocks."""
+    mono_now = time.monotonic() if now_mono is None else now_mono
+    if not _valid_clock(started_mono) or not _valid_clock(mono_now):
+        return None
+    awake = mono_now - started_mono
+    if not math.isfinite(awake) or awake < 0.0:
+        return None
+    if started_cont is None:
+        return awake
+    cont_now = continuous_monotonic() if now_cont is None else now_cont
+    if not _valid_clock(started_cont) or not _valid_clock(cont_now):
+        return None
+    cont = cont_now - started_cont
+    if not math.isfinite(cont) or cont < 0.0:
+        return None
+    return max(awake, cont)
+
+
+def tool_receipt_fuel_age_ms(route: str, result: object) -> int | None:
+    """Extract WROOM fuel-gauge source age (ms) when a receipt carries a sample."""
+    if not isinstance(route, str) or not isinstance(result, dict):
+        return None
+    if (
+        route == "power-status"
+        and result.get("source") == "wroom_aux_fuel_gauge_raw_unqualified"
+        and result.get("gauge_available") is True
+    ):
+        age = result.get("raw_fuel_age_ms")
+        return age if _measured(age, 0, 499) else None
+    if route == "aux-status":
+        power = result.get("power")
+        if (
+            isinstance(power, dict)
+            and power.get("fuel_valid") is True
+            and _measured(power.get("fuel_age_ms"), 0, 499)
+        ):
+            return power["fuel_age_ms"]
+    return None
+
+
+def fuel_sample_fresh(
+    source_age_s: float,
+    started_mono: float,
+    started_cont: float | None,
+    *,
+    now_mono: float | None = None,
+    now_cont: float | None = None,
+    max_age_s: float = _FUEL_MAX_AGE_S,
+) -> bool:
+    """True only when WROOM age + transport/model/queue/sleep < max_age_s."""
+    if not _valid_clock(source_age_s) or not _valid_clock(max_age_s):
+        return False
+    elapsed = elapsed_with_sleep(
+        started_mono, started_cont, now_mono=now_mono, now_cont=now_cont,
+    )
+    return elapsed is not None and (source_age_s + elapsed) < max_age_s
+
+
+def strip_expired_fuel_from_fact(fact: dict) -> dict:
+    """Replace or strip an expired fuel-gauge measurement before model speech."""
+    if fact.get("source") == "unqualified_wroom_gauge":
+        return {
+            "source": "wroom_fuel_gauge",
+            "available": False,
+            "stale_reading_discarded": True,
+        }
+    obs = fact.get("observed")
+    if isinstance(obs, dict) and "fuel_gauge" in obs:
+        trimmed_obs = {k: v for k, v in obs.items() if k != "fuel_gauge"}
+        if not trimmed_obs:
+            return {
+                "source": "wroom_fuel_gauge",
+                "available": False,
+                "stale_reading_discarded": True,
+            }
+        updated = dict(fact)
+        updated["observed"] = trimmed_obs
+        return updated
+    return fact
+
+
+def _synthetic_fuel_receipt(facts: list[dict]) -> dict | None:
+    """Build a synthetic ProactiveToolReceipt shell for policy claim checks."""
+    data: dict[str, dict] = {}
+    for fact in facts:
+        if not isinstance(fact, Mapping):
+            continue
+        if fact.get("source") == "unqualified_wroom_gauge":
+            pct = fact.get("estimated_percent")
+            mv = fact.get("cell_mv")
+            if type(pct) in (int, float) and math.isfinite(pct) and type(mv) is int:
+                data["fuel_gauge"] = {"soc_centi": round(pct * 100), "cell_mv": mv}
+        obs = fact.get("observed")
+        if isinstance(obs, Mapping):
+            fg = obs.get("fuel_gauge")
+            if isinstance(fg, Mapping):
+                soc = fg.get("reported_soc_centi")
+                mv = fg.get("reported_cell_mv")
+                if type(soc) is int and type(mv) is int:
+                    data["fuel_gauge"] = {"soc_centi": soc, "cell_mv": mv}
+            sht = obs.get("sht41")
+            if isinstance(sht, Mapping) and type(sht.get("rh_centi")) is int:
+                data["sht41"] = {"rh_centi": sht["rh_centi"]}
+    if not data:
+        return None
+    return {
+        "source": "authenticated_wroom_read_only_aux_status",
+        "data": data,
+    }
+
+
+def native_tool_speech_violates_facts(
+    text: str, facts: list[dict],
+) -> bool:
+    """Reject native tool-speech text that contradicts or fabricates fuel claims."""
+    if not isinstance(text, str):
+        return True
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return False
+    receipt = _synthetic_fuel_receipt(facts)
+    try:
+        from desk_robot.personality_policy import proactive_battery_claim_violates_receipt
+    except ModuleNotFoundError:
+        expected_pct = None
+        expected_mv = None
+        if isinstance(receipt, dict):
+            fg = receipt.get("data", {}).get("fuel_gauge", {})
+            if isinstance(fg, dict):
+                if type(fg.get("soc_centi")) is int:
+                    expected_pct = fg["soc_centi"] / 100.0
+                if type(fg.get("cell_mv")) is int:
+                    expected_mv = fg["cell_mv"]
+        if re.search(
+            r"\b(?:fully\s+charged|full\s+(?:charge|battery)|charge\s+complete|"
+            r"charged\s+(?:to\s+)?100%|charging\s+(?:verified|confirmed|active))\b",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            return True
+        for match in re.finditer(r"(-?\d+(?:\.\d+)?)\s*%", cleaned):
+            val = float(match.group(1))
+            if expected_pct is None or abs(val - expected_pct) > 0.55:
+                return True
+        for match in re.finditer(
+            r"(-?\d+(?:\.\d+)?)\s*(mv|millivolts?|volts?|v)\b", cleaned, re.IGNORECASE,
+        ):
+            val = float(match.group(1))
+            unit = match.group(2).lower()
+            if expected_mv is None:
+                return True
+            if unit.startswith("m") and abs(val - expected_mv) > 0.5:
+                return True
+            if not unit.startswith("m") and abs(val * 1000.0 - expected_mv) > 10.0:
+                return True
+        return False
+    return proactive_battery_claim_violates_receipt(cleaned, receipt)

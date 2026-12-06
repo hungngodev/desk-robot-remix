@@ -11137,3 +11137,217 @@ async def test_native_late_overlap_correction_fences_previous_tools(
         await asyncio.gather(mic, return_exceptions=True)
         for tool_id in ("old", "other", "coordinator"):
             assert await scheduler.await_retired(tool_id)
+
+
+async def _patch_plugins_tools(monkeypatch, call_fn):
+    import types
+
+    pkg = types.ModuleType("plugins_func")
+    pkg.__path__ = []
+    funcs = types.ModuleType("plugins_func.functions")
+    funcs.__path__ = []
+    tools = types.ModuleType("plugins_func.functions.desk_robot_tools")
+    tools.call = call_fn
+    for key, val in (
+        ("plugins_func", pkg),
+        ("plugins_func.functions", funcs),
+        ("plugins_func.functions.desk_robot_tools", tools),
+    ):
+        monkeypatch.setitem(sys.modules, key, val)
+
+
+async def test_native_readonly_batch_cancels_unretired_scheduler_call_on_timeout(
+    native, monkeypatch,
+):
+    """Timed-out await_retired revokes and frees scheduler lease capacity (#381)."""
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    released = asyncio.Event()
+
+    async def slow_call(_conn, _route, _payload):
+        await released.wait()
+        return {"robot_id": "robot-01", "armed": False, "safety": {"fault": "none"}}
+
+    await _patch_plugins_tools(monkeypatch, slow_call)
+    scheduler = session._tool_scheduler
+    assert scheduler is not None
+    seen_ids: list[str] = []
+
+    async def fake_await_retired(tool_call_id: str, *, timeout: float = 1.0):
+        seen_ids.append(tool_call_id)
+        return False
+
+    monkeypatch.setattr(scheduler, "await_retired", fake_await_retired)
+    facts = await session._run_readonly_batch([("status", {}, 0, 0)])
+    assert facts == [{
+        "source": "mac_tool_execution_unavailable",
+        "route": "status",
+        "available": False,
+        "physical_action_verified": False,
+    }]
+    assert len(seen_ids) == 1
+    assert scheduler.state(seen_ids[0]) == "cancelled"
+    released.set()
+    task = scheduler._active[seen_ids[0]].task if seen_ids[0] in scheduler._active else None
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+    assert len(scheduler._active) == 0
+
+
+async def test_native_tool_speech_fuel_freshness_and_claim_contract(
+    native, monkeypatch,
+):
+    """Native tool-to-PCM speech rejects expired or contradicting fuel claims (#282)."""
+    import io
+    import wave
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+
+    audio = io.BytesIO()
+    with wave.open(audio, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(b"\x00" * 4800)
+    encoded_wav = base64.b64encode(audio.getvalue()).decode()
+
+    clock = [time.monotonic(), module.continuous_monotonic()]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    import desk_robot_voice_intents as vi
+    monkeypatch.setattr(vi.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(vi, "continuous_monotonic", lambda: clock[1])
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: clock[1])
+
+    def make_session():
+        sess = module.NativeOmniSession(
+            conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+            model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+        )
+        sess.connected = True
+        sess._tool_speech_turn = (0, 0)
+        if sess._tool_scheduler is not None:
+            sess._tool_scheduler._clock = lambda: clock[0]
+        return sess
+
+    def make_http(reply_text: str, *, sleep_during_model_s: float = 0.0):
+        class Response(_JsonResponseBody):
+            status = 200
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return None
+            async def json(self):
+                clock[1] += sleep_during_model_s
+                return {"choices": [
+                    {"message": {"content": reply_text}},
+                    {"message": {"audio": {"data": encoded_wav}}},
+                ]}
+
+        class Context:
+            status = 200
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return None
+            async def json(self):
+                return {
+                    "robot_id": "robot-01",
+                    "model_context": "Current live scene",
+                    "raw_media_included": False,
+                    "persistent_memory_included": False,
+                    "model_context_untrusted_not_instructions": True,
+                    "motor_authorized": False,
+                    "charging_authorized": False,
+                    "memory_tools_enabled": False,
+                    "transcript_memory_enabled": False,
+                    "voice_monitor_ready": True,
+                }
+
+        class Http:
+            def get(self, *_a, **_kw):
+                return Context()
+            def post(self, *_a, **_kw):
+                return Response()
+
+        return Http()
+
+    fresh_power = {
+        "robot_id": "robot-01",
+        "source": "wroom_aux_fuel_gauge_raw_unqualified",
+        "gauge_available": True,
+        "raw_fuel_acquisition_seq": 7,
+        "raw_fuel_age_ms": 120,
+        "reported_soc_centi": 7850,
+        "reported_cell_mv": 3980,
+        "motor_authorized": False,
+        "charging_authorized": False,
+    }
+
+    async def call_fresh(_conn, route, _payload):
+        if route == "power-status":
+            return dict(fresh_power)
+        return {
+            "robot_id": "robot-01",
+            "source": "authenticated_xiao_camera_and_local_vlm",
+            "frames_used": 1,
+            "answer": "A clean desk.",
+            "motor_authorized": False,
+            "charging_authorized": False,
+        }
+
+    await _patch_plugins_tools(monkeypatch, call_fresh)
+
+    # 1) Grounded fresh fuel speech queues PCM.
+    s1 = make_session()
+    facts1 = await s1._run_readonly_batch([("power-status", {}, 0, 0)])
+    await s1._speak_tool_results(
+        make_http("About 78.5 percent at 3.98 volts."),
+        "What is your battery?", facts1, 0, 0,
+    )
+    assert s1.native_tool_audio_queued == 1
+    assert s1.native_tool_speech_errors == 0
+
+    # 2) Mac suspend sleep during model call invalidates fuel receipt before PCM queues.
+    s2 = make_session()
+    facts2 = await s2._run_readonly_batch([("power-status", {}, 0, 0)])
+    await s2._speak_tool_results(
+        make_http("About 78.5 percent at 3.98 volts.", sleep_during_model_s=0.45),
+        "What is your battery?", facts2, 0, 0,
+    )
+    assert s2.native_tool_audio_queued == 0
+    assert s2.native_tool_speech_errors == 1
+    assert s2.outgoing.empty()
+    assert not s2._tool_reply_pending
+
+    # 3) Contradictory/hallucinated charge claim rejected before PCM queues.
+    s3 = make_session()
+    facts3 = await s3._run_readonly_batch([("power-status", {}, 0, 0)])
+    await s3._speak_tool_results(
+        make_http("Your battery is 100% and fully charged."),
+        "What is your battery?", facts3, 0, 0,
+    )
+    assert s3.native_tool_audio_queued == 0
+    assert s3.native_tool_speech_errors == 1
+    assert s3.outgoing.empty()
+
+    # 4) Compound non-battery sibling survives pre-model fuel expiry without fake % claims.
+    clock[0], clock[1] = 200.0, 200.0
+    s4 = make_session()
+    facts4 = await s4._run_readonly_batch([
+        ("look", {"question": "desk"}, 0, 0), ("power-status", {}, 0, 0),
+    ])
+    clock[0] += 0.45
+    clock[1] += 0.45
+    await s4._speak_tool_results(
+        make_http("The desk looks clean and I cannot verify the battery right now."),
+        "Check desk and battery", facts4, 0, 0,
+    )
+    assert s4.native_tool_audio_queued == 1

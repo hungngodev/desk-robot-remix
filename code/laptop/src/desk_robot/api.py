@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import secrets
 import time
@@ -698,9 +699,15 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         if visual is None:
             raise OperationError("No physically connected multimodal vision runtime")
         marked_receipt = http_request.headers.get("x-desk-robot-tool-receipt") == "1"
+        voice_turn_gen: int | None = None
         if marked_receipt:
             owner = requested_tool_context(http_request, robot_id)
             current_tool_context(owner, robot_id, "Voice visual tool receipt missing or superseded")
+            generations = getattr(app.state.runtime, "_voice_turn_generations", None)
+            if isinstance(generations, Mapping):
+                gen_val = generations.get(robot_id)
+                if type(gen_val) is int and gen_val >= 0:
+                    voice_turn_gen = gen_val
 
             def turn_is_current() -> bool:
                 try:
@@ -709,13 +716,29 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                     return False
                 return True
 
+        def _accepts_voice_turn_gen() -> bool:
+            try:
+                sig = inspect.signature(visual.look)
+            except (TypeError, ValueError):
+                return False
+            return (
+                "voice_turn_generation" in sig.parameters
+                or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            )
+
         try:
             if not marked_receipt:
                 return await visual.look(robot_id, request.question)
             # The owner must remain valid inside the VLM path, before it
             # publishes a visual receipt, not just after the HTTP response.
+            kwargs: dict[str, object] = {"turn_is_current": turn_is_current}
+            if voice_turn_gen is not None and _accepts_voice_turn_gen():
+                kwargs["voice_turn_generation"] = voice_turn_gen
             answer = await visual.look(
-                robot_id, request.question, turn_is_current=turn_is_current,
+                robot_id, request.question, **kwargs,
             )
             current_tool_context(owner, robot_id, "Voice visual tool superseded")
             return answer

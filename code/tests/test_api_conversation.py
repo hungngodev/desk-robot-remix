@@ -3069,3 +3069,54 @@ async def test_group_model_adapter_cannot_mutate_retained_history(settings, stre
         assert c.histories[robot_id][1] == {
             "role": "user", "content": "Discuss this with your robot peers: Original topic",
         }
+
+
+async def test_legacy_dialogue_carries_visual_question_provenance_and_blocks_stale_consent(
+    settings,
+):
+    """Legacy group dialogue preserves look question provenance and fences stale grants (#383)."""
+    settings.mode = "hardware"
+    settings.fleet_text_sharing_enabled = True
+    settings.voice_vision_tools_enabled = True
+    consent_gen = settings.camera_consent_generation
+    hub = CameraFrameHub(["robot-01", "robot-02"])
+    hub.remember_tool(
+        "robot-02", "visual_look", "A brass key by the cup",
+        time.monotonic(),
+        question="What is next to the mug?",
+        camera_consent_generation=consent_gen,
+        voice_turn_generation=5,
+    )
+
+    prompts: list[str] = []
+
+    class RecordingChat:
+        async def reply(self, history):
+            prompts.append(str(history))
+            return "We saw it earlier."
+
+    voice_gens = {"robot-01": 5, "robot-02": 5}
+    speaker = SimulatedSpeaker()
+    conv = Conversation(settings, RecordingChat(), speaker)
+    conv.multimodal = SimpleNamespace(hub=hub)
+    conv._voice_turn_generations_fn = lambda: dict(voice_gens)
+
+    # Current consent & turn carries both interpretation and question provenance.
+    await conv.run(["robot-01", "robot-02"], "Follow up", 2)
+    assert "A brass key by the cup" in prompts[1]
+    assert "asked: What is next to the mug?" in prompts[1]
+
+    # Advancing turn generation drops stale visual answer even within TTL.
+    prompts.clear()
+    voice_gens["robot-02"] = 6
+    await conv.run(["robot-01", "robot-02"], "Next question", 2)
+    assert "A brass key by the cup" not in prompts[1]
+
+    # Re-granting camera consent (OFF -> ON) bumps consent generation and excludes old look.
+    prompts.clear()
+    voice_gens["robot-02"] = 5
+    settings.voice_vision_tools_enabled = False
+    settings.voice_vision_tools_enabled = True
+    assert settings.camera_consent_generation > consent_gen
+    await conv.run(["robot-01", "robot-02"], "After regrant", 2)
+    assert "A brass key by the cup" not in prompts[1]

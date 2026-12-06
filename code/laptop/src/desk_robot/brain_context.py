@@ -646,6 +646,13 @@ def _camera_cue(item: dict) -> str:
 def _tool_cue(item: dict, kind: str | None, bounded_timeline: Sequence[dict]) -> str:
     phrase = _format_tool_receipt(kind, item.get("content"))
     if phrase and kind == "visual_look":
+        question = item.get("question")
+        if (
+            isinstance(question, str)
+            and question.strip()
+            and item.get("content") != "observation_unavailable"
+        ):
+            phrase += f" (asked: {_tool_excerpt(question, limit=45)})"
         phrase = visual_range_caveat(item, bounded_timeline) + phrase
     return phrase
 

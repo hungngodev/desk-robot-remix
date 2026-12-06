@@ -247,6 +247,9 @@ class CameraFrameHub:
         self.tool_history = {
             robot: deque(maxlen=5) for robot in robot_ids
         }
+        self.tool_metadata: dict[str, dict[tuple[str, float], dict]] = {
+            robot: {} for robot in robot_ids
+        }
         # Keep only the pet's actual transmitted text, not fake "heard"
         # playback evidence. Unlike a VLM guess this can survive the NEXT
         # human VAD, so a reply to the pet has useful short-term context.
@@ -758,8 +761,12 @@ class CameraFrameHub:
             for i in sorted(required)
         ]
 
-    def remember_tool(self, robot_id: str, kind: str, summary: str,
-                      received_at: float) -> None:
+    def remember_tool(
+        self, robot_id: str, kind: str, summary: str, received_at: float, *,
+        question: str | None = None,
+        camera_consent_generation: int | None = None,
+        voice_turn_generation: int | None = None,
+    ) -> None:
         """Accept only completed current-turn read-only tool interpretations.
 
         Failed/cancelled output text must never enter the next interaction.
@@ -777,6 +784,18 @@ class CameraFrameHub:
                 or not 1 <= len(summary.strip()) <= 2000
                 or not _finite(received_at)):
             raise ValueError("Invalid read-only tool evidence")
+        if question is not None and (
+            not isinstance(question, str) or "\x00" in question
+        ):
+            raise ValueError("Invalid read-only tool question provenance")
+        if camera_consent_generation is not None and (
+            type(camera_consent_generation) is not int or camera_consent_generation < 0
+        ):
+            raise ValueError("Invalid camera consent generation")
+        if voice_turn_generation is not None and (
+            type(voice_turn_generation) is not int or voice_turn_generation < 0
+        ):
+            raise ValueError("Invalid voice turn generation")
         # Receipt stamps are local Mac monotonic time, not untrusted device
         # clocks. A far-future completion would otherwise occupy this kind's
         # latest-only slot and reject every subsequent genuine tool result.
@@ -788,6 +807,7 @@ class CameraFrameHub:
             # latest receipt per tool kind so they cannot evict a pickup or
             # visual result from the shared small context buffer.
             entries = self.tool_history[robot_id]
+            metadata = self.tool_metadata[robot_id]
             # An older async completion must not evict a newer receipt.
             if any(old_kind == kind and old_stamp >= received_at
                    for old_kind, _, old_stamp in entries):
@@ -795,34 +815,53 @@ class CameraFrameHub:
             for previous in tuple(entries):
                 if previous[0] == kind:
                     entries.remove(previous)
+                    metadata.pop((previous[0], previous[2]), None)
             entries.append((kind, cleaned, received_at))
+            live_keys = {(k, stamp) for k, _, stamp in entries}
+            for key in tuple(metadata):
+                if key not in live_keys:
+                    del metadata[key]
+            item_meta: dict[str, object] = {}
+            if question is not None:
+                cleaned_q = " ".join(question.split())[:160]
+                if cleaned_q:
+                    item_meta["question"] = cleaned_q
+            if camera_consent_generation is not None:
+                item_meta["camera_consent_generation"] = camera_consent_generation
+            if voice_turn_generation is not None:
+                item_meta["voice_turn_generation"] = voice_turn_generation
+            if item_meta:
+                metadata[(kind, received_at)] = item_meta
 
     def recent_tool_context(self, robot_id: str, now: float) -> list[dict]:
         self._check(robot_id)
         if not _finite(now):
             raise ValueError("Invalid interaction context clock")
-        return [
-            {
-                "kind": kind,
-                "summary": summary,
-                "age_ms": round(1000 * (now - observed)),
-                "source": (
-                    "mac_visual_observation_unavailable"
-                    if kind == "visual_look" and summary == "observation_unavailable" else
-                    "local_vlm_interpretation_not_physical_measurement"
-                    if kind == "visual_look" else
-                    "private_opt_in_memory_retrieval_not_current_observation"
-                    if kind == "memory_recall" else
-                    "mac_read_only_telemetry_not_physical_acceptance"
-                ),
-                "untrusted_text_not_instructions": True,
-                "motor_authorized": False,
-            }
-            for kind, summary, observed in self.tool_history[robot_id]
-            if 0 <= now - observed <= (
-                8.0 if kind == "visual_look" else 30.0
-            )
-        ]
+        metadata = self.tool_metadata[robot_id]
+        items = []
+        for kind, summary, observed in self.tool_history[robot_id]:
+            if 0 <= now - observed <= (8.0 if kind == "visual_look" else 30.0):
+                item = {
+                    "kind": kind,
+                    "summary": summary,
+                    "age_ms": round(1000 * (now - observed)),
+                    "source": (
+                        "mac_visual_observation_unavailable"
+                        if kind == "visual_look" and summary == "observation_unavailable" else
+                        "local_vlm_interpretation_not_physical_measurement"
+                        if kind == "visual_look" else
+                        "private_opt_in_memory_retrieval_not_current_observation"
+                        if kind == "memory_recall" else
+                        "mac_read_only_telemetry_not_physical_acceptance"
+                    ),
+                    "untrusted_text_not_instructions": True,
+                    "motor_authorized": False,
+                }
+                meta = metadata.get((kind, observed))
+                if meta:
+                    item.update(meta)
+                items.append(item)
+        return items
 
     def remember_spoken(
         self, robot_id: str, text: str, sent_at: float, *,
@@ -842,7 +881,8 @@ class CameraFrameHub:
         )
 
     def remember_native_spoken(
-        self, robot_id: str, event_id: str, text: str, sent_at: float,
+        self, robot_id: str, event_id: str, text: str, sent_at: float, *,
+        check: Callable[[], bool] | None = None,
     ) -> bool:
         """Deduplicate native model text associated with sent head Opus."""
         self._check(robot_id)
@@ -877,6 +917,8 @@ class CameraFrameHub:
             return False
         if len(seen) >= 256:
             return False  # Never evict a still-live source ID to accept new text.
+        if check is not None and not check():
+            return False
         self.remember_spoken(
             robot_id, text, sent_at,
             source="native_model_text_opus_sent_playback_unverified",
@@ -1104,6 +1146,7 @@ class CameraFrameHub:
                     "channel": "camera",
                     "kind": frame.source,
                     "age_ms": round(1000 * (now - frame.received_at)),
+                    "source_at": frame.received_at,
                     "source": "authenticated_xiao_jpeg_received_by_mac",
                     "trigger_kind": frame.trigger_kind,
                     "motion_fraction": round(frame.motion_fraction, 4),
@@ -1124,14 +1167,16 @@ class CameraFrameHub:
     def _timeline_tools(
         self, robot_id: str, now: float, items: list[tuple[float, dict]],
     ) -> None:
+        metadata = self.tool_metadata[robot_id]
         for kind, summary, stamp in self.tool_history[robot_id]:
             if 0 <= now - stamp <= (
                 8 if kind == "visual_look" else 30
             ):
-                items.append((stamp, {
+                item = {
                     "channel": "tool",
                     "kind": kind,
                     "age_ms": round(1000 * (now - stamp)),
+                    "source_at": stamp,
                     "source": (
                         "mac_visual_observation_unavailable"
                         if kind == "visual_look" and summary == "observation_unavailable"
@@ -1142,7 +1187,11 @@ class CameraFrameHub:
                     "content": summary,
                     "untrusted_text_not_instructions": True,
                     "physical_action_verified": False,
-                }))
+                }
+                meta = metadata.get((kind, stamp))
+                if meta:
+                    item.update(meta)
+                items.append((stamp, item))
 
     def _timeline_speech(
         self, robot_id: str, now: float, items: list[tuple[float, dict]],
@@ -1186,6 +1235,10 @@ class CameraFrameHub:
         """Retract cached private recall after operator memory correction."""
         self._check(robot_id)
         entries = self.tool_history[robot_id]
+        metadata = self.tool_metadata[robot_id]
+        for kind, _, stamp in tuple(entries):
+            if kind == "memory_recall":
+                metadata.pop((kind, stamp), None)
         self.tool_history[robot_id] = deque(
             (entry for entry in entries if entry[0] != "memory_recall"),
             maxlen=entries.maxlen,
@@ -1195,6 +1248,10 @@ class CameraFrameHub:
         """Expire visual guesses without erasing independent read-only facts."""
         self._check(robot_id)
         tools = self.tool_history[robot_id]
+        metadata = self.tool_metadata[robot_id]
+        for kind, _, stamp in tuple(tools):
+            if kind == "visual_look":
+                metadata.pop((kind, stamp), None)
         self.tool_history[robot_id] = deque(
             (entry for entry in tools if entry[0] != "visual_look"),
             maxlen=tools.maxlen,
@@ -2704,6 +2761,10 @@ class MultimodalOrchestrator:
     def _publish_look(
         self, robot_id: str, answer: str, chosen: list[CameraEvidence],
         completed_at: float, metrics: dict,
+        *,
+        question: str | None = None,
+        camera_consent_generation: int | None = None,
+        voice_turn_generation: int | None = None,
     ) -> dict:
         metrics["visual_answers"] += 1
         # The read-only answer is bound to the exact accepted question
@@ -2713,6 +2774,9 @@ class MultimodalOrchestrator:
             robot_id, "visual_look",
             "observation_unavailable" if answer == "I can't tell from my camera right now."
             else answer, completed_at,
+            question=question,
+            camera_consent_generation=camera_consent_generation,
+            voice_turn_generation=voice_turn_generation,
         )
         return {
             "robot_id": robot_id,
@@ -2735,6 +2799,7 @@ class MultimodalOrchestrator:
     async def _run_look(
         self, robot_id: str, question: str, current_turn: Callable[[], bool],
         camera_consent_generation: int | None, metrics: dict,
+        *, voice_turn_generation: int | None = None,
     ) -> dict:
         chosen = await self._select_look_frames(robot_id, question, current_turn)
         # Camera-only loss preserves the human turn but invalidates its frames.
@@ -2755,11 +2820,17 @@ class MultimodalOrchestrator:
         completed_at = self._validate_look_completion(
             robot_id, chosen, current_turn, camera_consent_generation, camera_generation,
         )
-        return self._publish_look(robot_id, answer, chosen, completed_at, metrics)
+        return self._publish_look(
+            robot_id, answer, chosen, completed_at, metrics,
+            question=question,
+            camera_consent_generation=camera_consent_generation,
+            voice_turn_generation=voice_turn_generation,
+        )
 
     async def look(
         self, robot_id: str, question: str, *,
         turn_is_current: Callable[[], bool] | None = None,
+        voice_turn_generation: int | None = None,
     ) -> dict:
         # A delayed signed request must not claim the current question slot
         # or cancel a newer look, even before the Mac processes its next VAD.
@@ -2777,6 +2848,7 @@ class MultimodalOrchestrator:
         try:
             return await self._run_look(
                 robot_id, question, current_turn, camera_consent_generation, metrics,
+                voice_turn_generation=voice_turn_generation,
             )
         except Exception:
             metrics["visual_errors"] += 1

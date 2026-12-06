@@ -41,11 +41,16 @@ from desk_robot_voice_intents import (
     _advice_only_request,
     addressed_to_other_pet,
     append_prompt_data,
+    continuous_monotonic,
+    fuel_sample_fresh,
     native_grounded_fact,
     native_readonly_request,
     native_readonly_requests_with_capacity,
+    native_tool_speech_violates_facts,
     pack_grounded_facts,
     prompt_data_json,
+    strip_expired_fuel_from_fact,
+    tool_receipt_fuel_age_ms,
     withdraws_readonly_request,
 )
 from desk_robot_voice_intents import (
@@ -650,6 +655,9 @@ class NativeOmniSession:
         )
         self._spoken_meta: dict[
             str, tuple[str, int | None, str | None]
+        ] = {}
+        self._turn_fuel_deadlines: dict[
+            tuple[int, int], dict[int, tuple[float, float, float]]
         ] = {}
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
@@ -1813,6 +1821,59 @@ class NativeOmniSession:
             )
             self._queue_sent_text(response_id, spoken_text)
 
+    def _fuel_deadlines_expired(
+        self, deadlines: list[tuple[float, float, float]],
+    ) -> bool:
+        if not deadlines:
+            return False
+        now_mono = time.monotonic()
+        now_cont = continuous_monotonic()
+        return any(
+            not fuel_sample_fresh(
+                source_age_s, started_mono, started_cont,
+                now_mono=now_mono, now_cont=now_cont,
+            )
+            for source_age_s, started_mono, started_cont in deadlines
+        )
+
+    def _fresh_facts_for_speech(
+        self,
+        facts: list[dict],
+        epoch: int,
+        request_turn: int,
+    ) -> tuple[list[dict], list[tuple[float, float, float]], bool]:
+        """Drop or fail stale fuel readings before synthesis and speech."""
+        deadlines = getattr(self, "_turn_fuel_deadlines", {}).get(
+            (epoch, request_turn), {},
+        )
+        fresh_deadlines: list[tuple[float, float, float]] = []
+        filtered: list[dict] = []
+        kept_non_expired = False
+        now_mono = time.monotonic()
+        now_cont = continuous_monotonic()
+        for fact in facts:
+            timing = deadlines.get(id(fact))
+            if timing is None:
+                filtered.append(fact)
+                kept_non_expired = True
+                continue
+            source_age_s, started_mono, started_cont = timing
+            if fuel_sample_fresh(
+                source_age_s, started_mono, started_cont,
+                now_mono=now_mono, now_cont=now_cont,
+            ):
+                filtered.append(fact)
+                fresh_deadlines.append(timing)
+                kept_non_expired = True
+                continue
+            stripped = strip_expired_fuel_from_fact(fact)
+            if not stripped.get("stale_reading_discarded"):
+                kept_non_expired = True
+            filtered.append(stripped)
+        if not kept_non_expired:
+            return [], [], True
+        return filtered, fresh_deadlines, False
+
     async def _speak_tool_results(
         self, http: aiohttp.ClientSession, transcript: str,
         facts: list[dict], epoch: int, request_turn: int,
@@ -1829,6 +1890,14 @@ class NativeOmniSession:
             return
         self._tool_answer_started_turn = (epoch, request_turn)
         audio_queued = False
+        facts, fresh_fuel_deadlines, pure_fuel_expired = (
+            self._fresh_facts_for_speech(facts, epoch, request_turn)
+        )
+        if pure_fuel_expired or not facts:
+            self.native_tool_speech_errors += 1
+            if self._tool_speech_turn == (epoch, request_turn):
+                self._tool_speech_turn = None
+            return
         endpoint = chat_completion_endpoint(self.url)
         # Keep current physical sensor and camera-tool cues alongside the
         # human question; don't force the next model to invent continuity.
@@ -1910,6 +1979,12 @@ class NativeOmniSession:
             if (not self._tool_head_current() or self.closed or not self.connected
                     or self._tool_speech_turn != (epoch, request_turn)):
                 return
+            if self._fuel_deadlines_expired(fresh_fuel_deadlines):
+                self.native_tool_speech_errors += 1
+                return
+            if native_tool_speech_violates_facts(generated_text, facts):
+                self.native_tool_speech_errors += 1
+                return
             response_id = "tool_" + uuid.uuid4().hex
             self._tool_audio_response_id = response_id
             timing = self._voice_timing
@@ -1929,6 +2004,9 @@ class NativeOmniSession:
                 if (not self._tool_head_current()
                         or self._tool_speech_turn != (epoch, request_turn)):
                     return
+                if self._fuel_deadlines_expired(fresh_fuel_deadlines):
+                    self.native_tool_speech_errors += 1
+                    return
                 await self._put_outgoing(response_id, pcm[offset:offset + 9600])
             await self._put_outgoing(response_id, None)
             self.native_tool_audio_queued += 1
@@ -1939,6 +2017,9 @@ class NativeOmniSession:
                 RuntimeError):
             self.native_tool_speech_errors += 1
         finally:
+            deadlines_map = getattr(self, "_turn_fuel_deadlines", None)
+            if isinstance(deadlines_map, dict):
+                deadlines_map.pop((epoch, request_turn), None)
             # A failed backend text+audio request must not retain the
             # speaker floor forever. Preserve the one-answer-per-human-turn
             # fence; never retry stale tools or claim phantom audio.
@@ -2146,6 +2227,8 @@ class NativeOmniSession:
         batch_routes = allowed | {"plan-readonly"}
 
         async def invoke(index: int, route: str, payload: dict):
+            started_mono = time.monotonic()
+            started_cont = continuous_monotonic()
             scheduler = getattr(self, "_tool_scheduler", None)
             if (
                 scheduler is not None
@@ -2154,7 +2237,7 @@ class NativeOmniSession:
             ):
                 self._tool_call_seq += 1
                 seq = self._tool_call_seq
-                created_at = time.monotonic()
+                created_at = started_mono
                 conn_id = str(getattr(self, "_head_session_id", None) or id(self))
                 lease = AsyncToolLease(
                     tool_call_id=f"{self.robot}:{epoch}:{request_turn}:{seq}:{route}",
@@ -2175,16 +2258,19 @@ class NativeOmniSession:
                         now=created_at,
                     )
                 except Exception:
-                    return index, route, None, True
+                    return index, route, None, True, started_mono, started_cont
                 try:
                     retired = await scheduler.await_retired(admitted_id, timeout=24.5)
                 except asyncio.CancelledError:
+                    cancel_call = getattr(scheduler, "cancel_call", None)
+                    if callable(cancel_call):
+                        cancel_call(admitted_id)
                     scheduler.cancel_turn(
                         self.robot, older_than_or_equal_turn=request_turn,
                     )
                     if asyncio.current_task().cancelling():
                         raise
-                    return index, route, None, True
+                    return index, route, None, True, started_mono, started_cont
                 ack_policy = getattr(self, "_tool_ack_policy", None)
                 if ack_policy is not None:
                     self._last_tool_ack_eligible = ack_policy.should_emit_ack(
@@ -2197,7 +2283,11 @@ class NativeOmniSession:
                         already_acked=False,
                     )
                 if not retired or scheduler.state(admitted_id) != "succeeded":
-                    return index, route, None, True
+                    if not retired:
+                        cancel_call = getattr(scheduler, "cancel_call", None)
+                        if callable(cancel_call):
+                            cancel_call(admitted_id)
+                    return index, route, None, True, started_mono, started_cont
                 if not scheduler.can_publish_context(
                     admitted_id,
                     now=time.monotonic(),
@@ -2205,8 +2295,14 @@ class NativeOmniSession:
                     current_connection_id=conn_id,
                     current_consent_epoch=0,
                 ):
-                    return index, route, None, True
-                return index, route, scheduler.result(admitted_id), False
+                    cancel_call = getattr(scheduler, "cancel_call", None)
+                    if callable(cancel_call):
+                        cancel_call(admitted_id)
+                    return index, route, None, True, started_mono, started_cont
+                return (
+                    index, route, scheduler.result(admitted_id), False,
+                    started_mono, started_cont,
+                )
             try:
                 result = await asyncio.wait_for(
                     call(self.conn, route, payload), timeout=24,
@@ -2214,12 +2310,12 @@ class NativeOmniSession:
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
-                return index, route, None, True
+                return index, route, None, True, started_mono, started_cont
             except Exception:
                 # The route was attempted but produced no trustworthy fact.
                 # Keep this distinct from foreign/malformed HTTP 200 data.
-                return index, route, None, True
-            return index, route, result, False
+                return index, route, None, True, started_mono, started_cont
+            return index, route, result, False, started_mono, started_cont
         # Defense in depth at the last boundary before the shared tool bridge.
         # A rejected queue item must not become a model-visible observation.
         accepted = []
@@ -2242,7 +2338,7 @@ class NativeOmniSession:
         try:
             for completed in asyncio.as_completed(tasks):
                 try:
-                    index, route, result, failed = await completed
+                    index, route, result, failed, started_mono, started_cont = await completed
                 except asyncio.CancelledError:
                     # An individual optional Mac HTTP may be cancelled or
                     # disconnected without changing the human turn. Keep
@@ -2340,6 +2436,16 @@ class NativeOmniSession:
                 fact = native_grounded_fact(route, result)
                 if fact is not None:
                     facts[index] = fact
+                    fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
+                    if fuel_age_ms is not None:
+                        deadlines_map = self.__dict__.setdefault(
+                            "_turn_fuel_deadlines", {},
+                        )
+                        deadlines_map.setdefault((epoch, request_turn), {})[id(fact)] = (
+                            fuel_age_ms / 1000.0,
+                            started_mono,
+                            started_cont,
+                        )
                 elif route != "plan-readonly":
                     # Do not voice the unqualified payload. A valid sibling
                     # fact may only accompany an explicit unavailable clause.
