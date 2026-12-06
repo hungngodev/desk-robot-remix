@@ -619,3 +619,394 @@ def test_a5_cli_rejects_ambiguous_manifest_json(tmp_path, invalid_prefix):
     )
     assert result.returncode != 0
     assert '"run_manifest_verified": true' not in result.stdout
+
+
+def _commissioned_run_rows(
+    *,
+    robot_id: str = "robot-01",
+    run_id: str | None = "run-a5-001",
+    assembly_id: str = "pet1-revA",
+    firmware: str = "wroom-build-rev1",
+    calibration: str = "jaw-profile-rev1",
+    trial_date: str = "2026-11-21",
+    key_successes: int = 9,
+    candy_successes: int = 9,
+    key_trials: range | tuple[int, ...] = range(1, 11),
+    candy_trials: range | tuple[int, ...] = range(1, 11),
+) -> list[dict[str, str]]:
+    rows = []
+    for category, successes, trial_nums in (
+        ("key", key_successes, key_trials),
+        ("candy", candy_successes, candy_trials),
+    ):
+        for index, number in enumerate(trial_nums, start=1):
+            passed = index <= successes
+            row = {
+                "robot_id": robot_id,
+                "assembly_id": assembly_id,
+                "category": category,
+                "trial": str(number),
+                "object_description": (
+                    "brass house key" if category == "key" else "mint candy"
+                ),
+                "mass_g": "4.3",
+                "date": trial_date,
+                "firmware": firmware,
+                "calibration": calibration,
+                "flat_start": "true",
+                "lift_mm": "11.5" if passed else "4.0",
+                "hold_seconds": "3.5" if passed else "1.0",
+                "placed_under_control": "true",
+                "assisted": "false",
+                "notes": "Measured bench lift and placement",
+            }
+            if run_id is not None:
+                row = {"run_id": run_id, **row}
+            rows.append(row)
+    return rows
+
+
+def _make_manifest(
+    *,
+    run_id: str,
+    assembly_id: str,
+    firmware: str,
+    calibration: str,
+    csv_sha256: str,
+    robot_id: str = "robot-01",
+    acceptance_state: str = "bench_passed",
+) -> dict:
+    return {
+        "run_id": run_id,
+        "commit_sha": "a" * 40,
+        "robot_id": robot_id,
+        "assembly_id": assembly_id,
+        "firmware": firmware,
+        "calibration": calibration,
+        "calibration_sha": "b" * 40,
+        "objective_evidence_path": f"docs/records/runs/{run_id}.json",
+        "reviewer": "operator_hana",
+        "acceptance_state": acceptance_state,
+        "trials_csv_sha256": csv_sha256,
+    }
+
+
+def test_a08_passing_old_run_plus_failed_current_run_fails_current_score():
+    old_pass = _commissioned_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        trial_date="2026-11-20", key_successes=10, candy_successes=10,
+    )
+    current_fail = _commissioned_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=6, candy_successes=7,
+    )
+    history = old_pass + current_fail
+
+    # Without an explicit selector, multi-run history for robot-01 fails closed.
+    with pytest.raises(ValueError, match="Multiple A5 runs recorded"):
+        check_trials.summarize(history, "robot-01")
+
+    report = check_trials.summarize(history, "robot-01", run_id="run-a5-002")
+    assert report["physical_acceptance_pass"] is False
+    assert report["run_id"] == "run-a5-002"
+    assert report["assembly_id"] == "pet1-revB"
+    assert report["firmware"] == "wroom-rev2"
+    assert report["calibration"] == "jaw-cal-2"
+    assert report["categories"]["key"] == {"attempts": 10, "successes": 6, "passed": False}
+    assert report["categories"]["candy"] == {"attempts": 10, "successes": 7, "passed": False}
+    assert report["archived_trial_count"] == 20
+    assert report["archived_run_ids"] == ["run-a5-001"]
+    assert report["archived_assembly_ids"] == ["pet1-revA"]
+    assert report["evidence_status"] == "HOLD"
+
+    # Same scenario on legacy 15-column rebuild rows (no run_id column).
+    legacy_history = (
+        _commissioned_run_rows(
+            run_id=None, assembly_id="pet1-revA",
+            key_successes=10, candy_successes=10,
+        )
+        + _commissioned_run_rows(
+            run_id=None, assembly_id="pet1-revB",
+            firmware="wroom-rev2", calibration="jaw-cal-2",
+            key_successes=6, candy_successes=7,
+        )
+    )
+    with pytest.raises(ValueError, match="distinct trial numbers 1..10"):
+        check_trials.summarize(legacy_history, "robot-01")
+    legacy_report = check_trials.summarize(
+        legacy_history, "robot-01", assembly_id="pet1-revB",
+    )
+    assert legacy_report["physical_acceptance_pass"] is False
+    assert legacy_report["assembly_id"] == "pet1-revB"
+    assert legacy_report["archived_trial_count"] == 20
+    assert legacy_report["archived_assembly_ids"] == ["pet1-revA"]
+
+
+def test_a08_failed_old_run_plus_passing_current_run_passes_and_retains_history():
+    import hashlib
+
+    old_fail = _commissioned_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        trial_date="2026-11-20", key_successes=4, candy_successes=5,
+    )
+    current_pass = _commissioned_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=9, candy_successes=8,
+    )
+    history = old_fail + current_pass
+    digest = hashlib.sha256(b"combined-40-row-csv").hexdigest()
+    manifest = _make_manifest(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        csv_sha256=digest,
+    )
+
+    report = check_trials.summarize(
+        history, "robot-01", run_id="run-a5-002",
+        run_manifest=manifest, csv_sha256=digest,
+    )
+    assert report["physical_acceptance_pass"] is True
+    assert report["run_manifest_verified"] is True
+    assert report["outcome_score_only"] is False
+    assert report["evidence_status"] == "MANIFEST_VERIFIED_PENDING_SIGNOFF"
+    assert report["assembly_identity_physically_verified"] is False
+    assert report["run_id"] == "run-a5-002"
+    assert report["assembly_id"] == "pet1-revB"
+    assert report["archived_trial_count"] == 20
+    assert report["archived_run_ids"] == ["run-a5-001"]
+    assert report["archived_assembly_ids"] == ["pet1-revA"]
+
+    # Retest on identical assembly_id (new firmware/calibration) with distinct run_id.
+    retest_pass = _commissioned_run_rows(
+        run_id="run-a5-003", assembly_id="pet1-revA",
+        firmware="wroom-rev3", calibration="jaw-cal-3",
+        trial_date="2026-11-26", key_successes=9, candy_successes=9,
+    )
+    retest_history = old_fail + retest_pass
+    retest_manifest = _make_manifest(
+        run_id="run-a5-003", assembly_id="pet1-revA",
+        firmware="wroom-rev3", calibration="jaw-cal-3",
+        csv_sha256=digest,
+    )
+    retest_report = check_trials.summarize(
+        retest_history, "robot-01", run_id="run-a5-003",
+        run_manifest=retest_manifest, csv_sha256=digest,
+    )
+    assert retest_report["physical_acceptance_pass"] is True
+    assert retest_report["run_manifest_verified"] is True
+    assert retest_report["assembly_id"] == "pet1-revA"
+    assert retest_report["archived_run_ids"] == ["run-a5-001"]
+    # Selecting only assembly_id when multiple run_ids share it fails closed.
+    with pytest.raises(ValueError, match="Multiple A5 runs exist for selected assembly"):
+        check_trials.summarize(retest_history, "robot-01", assembly_id="pet1-revA")
+
+
+def test_a08_rejects_mixed_assemblies_and_repeated_trials_within_selected_run():
+    old_run = _commissioned_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        key_successes=9, candy_successes=9,
+    )
+    mixed_run = _commissioned_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        key_successes=9, candy_successes=9,
+    )
+    for row in mixed_run:
+        if row["category"] == "candy":
+            row["assembly_id"] = "pet1-revC"
+    # Mixed assemblies inside run-a5-002 must reject even when assembly_id is also passed.
+    with pytest.raises(ValueError, match="same firmware and calibration and physical assembly"):
+        check_trials.summarize(old_run + mixed_run, "robot-01", run_id="run-a5-002")
+    with pytest.raises(ValueError, match="same firmware and calibration and physical assembly"):
+        check_trials.summarize(
+            old_run + mixed_run, "robot-01",
+            run_id="run-a5-002", assembly_id="pet1-revB",
+        )
+
+    # Repeated trial number within one selected run must reject.
+    dup_run = _commissioned_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        key_successes=9, candy_successes=9,
+    )
+    dup_run[9]["trial"] = "3"
+    with pytest.raises(ValueError, match="distinct trial numbers 1..10"):
+        check_trials.summarize(old_run + dup_run, "robot-01", run_id="run-a5-002")
+
+
+def test_a08_archived_rows_cannot_fill_omitted_or_incomplete_current_denominator():
+    import hashlib
+
+    old_pass = _commissioned_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        key_successes=10, candy_successes=10,
+    )
+    # Current run omitted failed key attempts 9 and 10 (only 8/8 key, 10/10 candy).
+    incomplete_key = _commissioned_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        key_successes=8, candy_successes=10,
+        key_trials=range(1, 9), candy_trials=range(1, 11),
+    )
+    report = check_trials.summarize(old_pass + incomplete_key, "robot-01", run_id="run-a5-002")
+    assert report["categories"]["key"] == {"attempts": 8, "successes": 8, "passed": False}
+    assert report["categories"]["candy"] == {"attempts": 10, "successes": 10, "passed": True}
+    assert report["physical_acceptance_pass"] is False
+    assert report["evidence_status"] == "HOLD"
+
+    digest = hashlib.sha256(b"incomplete-csv").hexdigest()
+    manifest = _make_manifest(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        csv_sha256=digest,
+    )
+    with pytest.raises(ValueError, match="complete 10/10 passing setup"):
+        check_trials.summarize(
+            old_pass + incomplete_key, "robot-01",
+            run_id="run-a5-002", run_manifest=manifest, csv_sha256=digest,
+        )
+
+    # Omitted candy attempt (19/20) on legacy 15-col rebuild also cannot pull from archived revA.
+    legacy_old = _commissioned_run_rows(
+        run_id=None, assembly_id="pet1-revA",
+        key_successes=10, candy_successes=10,
+    )
+    legacy_incomplete = _commissioned_run_rows(
+        run_id=None, assembly_id="pet1-revB",
+        key_successes=10, candy_successes=9,
+        key_trials=range(1, 11), candy_trials=range(1, 10),
+    )
+    legacy_report = check_trials.summarize(
+        legacy_old + legacy_incomplete, "robot-01", assembly_id="pet1-revB",
+    )
+    assert legacy_report["categories"]["candy"] == {
+        "attempts": 9, "successes": 9, "passed": False,
+    }
+    assert legacy_report["physical_acceptance_pass"] is False
+
+
+def test_a08_rejects_stale_manifest_and_mismatched_run_firmware_calibration_or_digest():
+    import hashlib
+
+    old_pass = _commissioned_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        key_successes=10, candy_successes=10,
+    )
+    current_pass = _commissioned_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        key_successes=9, candy_successes=9,
+    )
+    history = old_pass + current_pass
+    digest = hashlib.sha256(b"current-csv").hexdigest()
+    good_manifest = _make_manifest(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        csv_sha256=digest,
+    )
+
+    for patch, expected_err in (
+        ({"run_id": "run-a5-001"}, "run_id disagrees"),
+        ({"assembly_id": "pet1-revA"}, "assembly_id disagrees"),
+        ({"firmware": "wroom-rev1"}, "firmware disagrees"),
+        ({"calibration": "jaw-cal-1"}, "calibration disagrees"),
+        ({"trials_csv_sha256": "0" * 64}, "trials_csv_sha256 disagrees"),
+    ):
+        with pytest.raises(ValueError, match=expected_err):
+            check_trials.summarize(
+                history, "robot-01",
+                run_id="run-a5-002",
+                run_manifest={**good_manifest, **patch},
+                csv_sha256=digest,
+            )
+
+
+def test_a08_cli_current_run_selector_and_stale_manifest_enforcement(tmp_path):
+    import hashlib
+
+    old_fail = _commissioned_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        trial_date="2026-11-20", key_successes=5, candy_successes=6,
+    )
+    current_pass = _commissioned_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=9, candy_successes=8,
+    )
+    csv_path = tmp_path / "physical-trials.csv"
+    all_rows = old_fail + current_pass
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(all_rows[0]))
+        writer.writeheader()
+        writer.writerows(all_rows)
+    digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    old_manifest = _make_manifest(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        csv_sha256="1" * 64, acceptance_state="bench_failed",
+    )
+    (runs_dir / "run-a5-001.json").write_text(json.dumps(old_manifest), encoding="utf-8")
+    curr_manifest = _make_manifest(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        csv_sha256=digest, acceptance_state="bench_passed",
+    )
+    (runs_dir / "run-a5-002.json").write_text(json.dumps(curr_manifest), encoding="utf-8")
+
+    selector = {
+        "schema_version": 1,
+        "robot_id": "robot-01",
+        "run_id": "run-a5-002",
+        "assembly_id": "pet1-revB",
+        "firmware": "wroom-rev2",
+        "calibration": "jaw-cal-2",
+        "trials_csv_sha256": digest,
+        "manifest_path": "runs/run-a5-002.json",
+        "archived_runs": [
+            {
+                "run_id": "run-a5-001",
+                "assembly_id": "pet1-revA",
+                "manifest_path": "runs/run-a5-001.json",
+            }
+        ],
+    }
+    selector_path = tmp_path / "physical-current-run.json"
+    selector_path.write_text(json.dumps(selector), encoding="utf-8")
+
+    ok = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--file", str(csv_path),
+            "--current-run", str(selector_path),
+            "--require-pass", "--require-manifest",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+    parsed = json.loads(ok.stdout)
+    assert parsed["physical_acceptance_pass"] is True
+    assert parsed["run_manifest_verified"] is True
+    assert parsed["evidence_status"] == "MANIFEST_VERIFIED_PENDING_SIGNOFF"
+    assert parsed["physical_trial_count"] == 20
+    assert parsed["archived_trial_count"] == 20
+    assert parsed["archived_run_ids"] == ["run-a5-001"]
+
+    # Overriding --run-id to the archived run while using --current-run must fail.
+    override = subprocess.run(
+        [
+            sys.executable, str(SCRIPT),
+            "--file", str(csv_path),
+            "--current-run", str(selector_path),
+            "--run-id", "run-a5-001",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert override.returncode != 0
+    assert "disagrees with current-run selector" in override.stderr
