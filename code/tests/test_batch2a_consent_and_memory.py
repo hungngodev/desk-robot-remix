@@ -72,46 +72,135 @@ def test_camera_evidence_repr_omits_jpeg_payload():
 
 
 @pytest.mark.asyncio
-async def test_nfc_qualified_gate_excludes_unqualified_nfc_from_context(tmp_path):
+async def test_nfc_qualified_gate_excludes_unqualified_nfc_from_context(tmp_path, monkeypatch):
+    from desk_robot import pet as pet_module
+
     settings = Settings(mode="simulation", robots=_robots(1))
     robot_id = settings.robots[0].id
     assert settings.robot(robot_id).nfc_interactions_qualified is False
 
-    heads = {
-        robot_id: SimpleNamespace(
-            aux_status=AsyncMock(return_value={
-                "robot_id": robot_id,
-                "force": {
-                    "adc": [100, 100], "valid": False, "calibrated": False,
-                    "jaw_seq": 1, "boot_id": 1,
-                },
-                "proximity": {
-                    "raw": 10, "valid": False, "gesture": 0,
-                    "gesture_events": 0, "boot_id": 1, "physically_qualified": False,
-                },
-                "climate": {
-                    "temp_centi": 2300, "rh_centi": 4500, "valid": True,
-                    "seq": 10, "age_ms": 10,
-                },
-                "nfc": {"v": True, "e": 5, "s": 2, "t": 0xAABB},
-                "power": {
-                    "fuel_valid": True, "fuel_seq": 10, "fuel_age_ms": 10,
-                    "cell_mv": 3900, "soc_centi": 8000,
-                },
-            })
-        )
-    }
+    mono_t = [100.0]
+    cont_t = [500.0]
+    monkeypatch.setattr(pet_module.time, "monotonic", lambda: mono_t[0])
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: cont_t[0])
+    seqs = {"fuel": 10, "climate": 10}
+
+    async def aux_status():
+        mono_t[0] += 0.125
+        cont_t[0] += 0.125
+        return {
+            "robot_id": robot_id,
+            "force": {
+                "adc": [100, 100], "valid": False, "calibrated": False,
+                "jaw_seq": 1, "boot_id": 1,
+            },
+            "proximity": {
+                "raw": 10, "valid": False, "gesture": 0,
+                "gesture_events": 0, "boot_id": 1, "physically_qualified": False,
+            },
+            "climate": {
+                "temp_centi": 2300, "rh_centi": 4500, "valid": True,
+                "seq": seqs["climate"], "age_ms": 10,
+            },
+            "nfc": {"v": True, "e": 5, "s": 2, "t": 0xAABB},
+            "power": {
+                "fuel_valid": True, "fuel_seq": seqs["fuel"], "fuel_age_ms": 10,
+                "cell_mv": 3900, "soc_centi": 8000,
+            },
+        }
+
+    async def status():
+        mono_t[0] += 0.05
+        cont_t[0] += 0.05
+        return {
+            "robot_id": robot_id,
+            "safety": {"required": True, "ready": True},
+            "battery": {"percent": 82},
+            "data": {"docked": False},
+        }
+
+    heads = {robot_id: SimpleNamespace(aux_status=aux_status, status=status)}
     memory = MemoryStore(tmp_path, [robot_id])
     conversation = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(settings, heads, conversation, memory, SimulatedScene())
     try:
         receipt = await pet._proactive_tool_receipt(robot_id, "aux_status")
+        assert receipt["received_at"] == pytest.approx(mono_t[0])
+        assert receipt["received_continuous_at"] == pytest.approx(cont_t[0])
         assert "nfc" not in receipt["data"]
         assert "fuel_gauge" in receipt["data"]
+        assert receipt["fuel_age_s"] == pytest.approx(0.135)
 
         settings.robots[0].nfc_interactions_qualified = True
         receipt_enabled = await pet._proactive_tool_receipt(robot_id, "aux_status")
+        assert receipt_enabled["received_at"] == pytest.approx(mono_t[0])
+        assert receipt_enabled["received_continuous_at"] == pytest.approx(cont_t[0])
         assert receipt_enabled["data"]["nfc"] == {"event_count": 5}
+        assert "fuel_gauge" not in receipt_enabled["data"]
+        assert "fuel_age_s" not in receipt_enabled
+
+        seqs["fuel"] = 11
+        seqs["climate"] = 11
+        receipt_fresh = await pet._proactive_tool_receipt(robot_id, "aux_status")
+        assert receipt_fresh["received_at"] == pytest.approx(mono_t[0])
+        assert receipt_fresh["received_continuous_at"] == pytest.approx(cont_t[0])
+        assert "fuel_gauge" in receipt_fresh["data"]
+        assert receipt_fresh["fuel_age_s"] == pytest.approx(0.135)
+
+        status_receipt = await pet._proactive_tool_receipt(robot_id, "status")
+        assert status_receipt["received_at"] == pytest.approx(mono_t[0])
+        assert status_receipt["received_continuous_at"] == pytest.approx(cont_t[0])
+        assert "fuel_age_s" not in status_receipt
+    finally:
+        await pet.close()
+
+
+@pytest.mark.asyncio
+async def test_drx3759_mixed_receipt_fuel_age_mutants(tmp_path, monkeypatch):
+    """Mutant witness: replayed NFC fuel or unguarded fuel_age_s fails receipt invariants."""
+    settings = Settings(mode="simulation", robots=_robots(1))
+    robot_id = settings.robots[0].id
+    settings.robots[0].nfc_interactions_qualified = True
+    payload = {
+        "robot_id": robot_id,
+        "force": {
+            "adc": [100, 100], "valid": False, "calibrated": False,
+            "jaw_seq": 1, "boot_id": 1,
+        },
+        "proximity": {
+            "raw": 10, "valid": False, "gesture": 0,
+            "gesture_events": 0, "boot_id": 1, "physically_qualified": False,
+        },
+        "climate": {"temp_centi": 2300, "rh_centi": 4500, "valid": True, "seq": 10, "age_ms": 10},
+        "nfc": {"v": True, "e": 5, "s": 2, "t": 0xAABB},
+        "power": {
+            "fuel_valid": True, "fuel_seq": 10, "fuel_age_ms": 10,
+            "cell_mv": 3900, "soc_centi": 8000,
+        },
+    }
+    pet = PetController(
+        settings,
+        {robot_id: SimpleNamespace(aux_status=AsyncMock(return_value=payload))},
+        Conversation(settings, SimulatedChat(), SimulatedSpeaker()),
+        MemoryStore(tmp_path, [robot_id]),
+        SimulatedScene(),
+    )
+    try:
+        first = await pet._proactive_tool_receipt(robot_id, "aux_status")
+        assert "fuel_gauge" in first["data"] and "fuel_age_s" in first
+        second = await pet._proactive_tool_receipt(robot_id, "aux_status")
+        assert "fuel_gauge" not in second["data"] and "fuel_age_s" not in second
+
+        # Mutant 1: clearing/bypassing novelty cursor allows replayed fuel onto NFC receipt.
+        pet._proactive_aux_cursors.clear()
+        mutated_cursor = await pet._proactive_tool_receipt(robot_id, "aux_status")
+        with pytest.raises(AssertionError):
+            assert "fuel_gauge" not in mutated_cursor["data"]
+
+        # Mutant 2: attaching fuel_age_s outside selected["fuel_gauge"] breaks invariant.
+        with pytest.raises(AssertionError):
+            second_mutated = dict(second, fuel_age_s=0.01)
+            assert "fuel_age_s" not in second_mutated
     finally:
         await pet.close()
 
@@ -436,6 +525,9 @@ async def test_invalid_gauge_cell_mv_stays_diagnostic_and_preserves_siblings(tmp
     try:
         receipt = await pet._proactive_tool_receipt("robot-01", "aux_status")
         assert "fuel_gauge" not in receipt["data"]
+        assert "fuel_age_s" not in receipt
+        assert isinstance(receipt["received_at"], float)
+        assert isinstance(receipt["received_continuous_at"], float)
         assert receipt["data"]["sht41"]["temp_centi"] == 2300
     finally:
         await pet.close()
