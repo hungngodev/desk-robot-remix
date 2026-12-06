@@ -18,12 +18,12 @@ Use the current machine plan, product definition, wiring records, and GitHub Iss
 - [Verification evidence](../records/verification.md)
 - [Open issues](https://github.com/hungngodev/desk-robot-remix/issues)
 
-## Current continuation — 2026-12-06 06:29 EST
+## Current continuation — 2026-12-06 06:51 EST
 
 Read this update before the dated December 5 findings below. The source baseline for this
-continuation is `d0cbf0be8c07539c496d673508eb79294b1bdb67`. The default now contains
-923 tracked files. The prior 291-issue inventory has changed to 383 open issues
-in the refreshed snapshot. The register retains all original entries, marks 42
+continuation is `9b755bef0b94eb556b25690b24e0f57678568ad7`. The default contains
+924 tracked files, including this audit. The prior 291-issue inventory changed to
+383 open issues in the 06:29 snapshot. The register retains all original entries, marks 42
 that are now closed on GitHub, and adds 134 new open reports. A title indexed
 in that register still requires current-source verification.
 
@@ -34,6 +34,8 @@ It read current local branch heads, staged/unstaged states, untracked paths, and
 diffs. The original main checkout still has 349 pending paths including untracked
 material. The older maintenance checkout still has its two modified Python files.
 Those working files were preserved.
+Their heads and pending path states were checked again at 06:50 without changing
+the original checkouts. The traction checkout's five pending files also remain intact.
 
 The default had already incorporated 29 first-parent changes since `ac5be55e` before
 this continuation. Several formerly local fixes therefore already existed remotely.
@@ -66,14 +68,16 @@ Two local contributions still require explicit disposition:
 | Build-bound measured receipts A09 | #560 merged | Structured build identity integrated |
 | Signed-current stepper test profile A12 | #547 merged | Guarded shunt lab profile exists, exact carrier and physical current evidence remain open |
 | AS5600 integrity A14 | #537 merged | Raw register-integrity rejection integrated |
-| Native passive peer admission B01 | #552 merged | External Mac admission is a distinct remaining path |
+| Native passive peer admission B01 | #552 merged; external Mac path repaired by #688 | Current peer predicate reused at lease, START and Opus boundaries |
 | Proactive lifecycle B02 | #561 merged | Bid lifecycle and persistent backoff now have production calls |
 | Fuel deadline B03 | #553 merged | Actual decoder expiry still tracked by #604 |
 | Post-close memory B04 | #582 merged in this run | Exact six checks green, combined candidate passed 99 focused tests |
 | Gripper derivatives | #577 merged in this run | Exact six checks green, originals/geometry/attribution checked in the same 99-test candidate |
-| Post-send dedup | #680, head `7e4246e3`, awaiting CI/merge | Real PetController/Conversation red reproduction, 14 guarded cases, 902 related tests passed |
-| Local commissioning guidance | #681, head `3d36aaed`, awaiting CI/merge | 95 harness/builder/GPIO tests and Ruff passed |
-| Mac passive peer priority | #688, head `b5b02950`, awaiting CI/merge | Lease/START/Opus failures reproduced, 6 entrypoint cases and 782 related tests passed |
+| Post-send dedup | #680 merged as `caaee2e5` after all six checks passed | Real PetController/Conversation red reproduction, 14 guarded cases, 902 related tests passed |
+| Local commissioning guidance | #681 merged as `41abfe6c` after all six checks passed | 95 harness/builder/GPIO tests and Ruff passed |
+| Mac passive peer priority | #688 merged as `1bcce354` after all six checks passed | Lease/START/Opus failures reproduced, 6 entrypoint cases and 782 related tests passed |
+| Superseded native PCM | Implemented in #703; code tested at `dc6f982a` | Actual sender failures reproduced; 17 response/transport cases and 939 related tests passed |
+| Scheduler lifecycle reports #333/#334 | Original capacity witnesses no longer reproduce | 26 current repository regressions passed; five synchronous factory failures retired and a replacement succeeded |
 
 The new dedup repair keeps a completed transport send in bounded duplicate suppression
 when only its fuel receipt expires. Private history still requires the receipt and
@@ -86,12 +90,28 @@ external lease admission and under the device lock before nonterminal controls a
 Opus packets. Direct-speech and terminal-STOP controls are covered. It addresses the
 three production boundaries from #575 without adding a second speech owner.
 
-PRs [#680](https://github.com/hungngodev/desk-robot-remix/pull/680),
+The repairs in [#680](https://github.com/hungngodev/desk-robot-remix/pull/680),
 [#681](https://github.com/hungngodev/desk-robot-remix/pull/681), and
-[#688](https://github.com/hungngodev/desk-robot-remix/pull/688) require successful checks
-at their proposed heads before merging. Related reviews on #582 were read. The combined
+[#688](https://github.com/hungngodev/desk-robot-remix/pull/688) were reviewed and merged
+after successful checks at their exact proposed heads. Related reviews on #582 were read. The combined
 bid/fuel/peer oracle remains in #625, actual decoder expiry in #604, and the competing
 SQLite-writer/session-occupancy experiment relates to #352.
+
+The replacement-response repair in
+[#703](https://github.com/hungngodev/desk-robot-remix/pull/703) binds START and Opus to
+the response identity before encoding and after acquiring the actual send lock. It
+retires old PCM after an awaited send, rejects obsolete terminal tails, flushes the
+old decoder, and wakes an idle sender when a replacement has no new PCM. Native and
+grounded-tool positive controls preserve normal completion. The tests use the real
+framer and sender with deterministic fake encoding and transport. No acoustic timing
+or physical playback was measured. That PR's exact-head CI and merge receipt record
+publication status; the separate encoder-reset investigation remains in #428.
+
+Current scheduler source and executed evidence were posted to
+[#333](https://github.com/hungngodev/desk-robot-remix/issues/333#issuecomment-7456861663)
+and [#334](https://github.com/hungngodev/desk-robot-remix/issues/334#issuecomment-7456861784).
+Those issues remain open for their distinct cross-owner fault, late-admission and
+consent/connection matrices. The capacity passes do not close those broader criteria.
 
 ### Current purchasing and next engineering work
 
@@ -101,7 +121,7 @@ components, 3 exact-carrier roles, 4 indexed quotes to reconfirm, and remaining 
 inspection/recount/reconciliation work. Full purchase approval, verified landed total,
 and strict physical release are false. Use that generated review for current identities.
 
-Complete the pending PR checks, then prioritize actual decoder-bound freshness (#604),
+Require exact-head CI for each repair, then prioritize actual decoder-bound freshness (#604),
 combined bid settlement (#625), the independent XY producer in A13, and unresolved exact
 power/dock/station assemblies. Original hardware qualification rows remain open where
 measurements are still required. Historical issue closure alone cannot establish a
