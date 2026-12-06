@@ -507,12 +507,69 @@ bool BodyControl::configure_wheel_angle_capture(
 }
 
 void BodyControl::invalidate_pose_continuity() {
+  revoke_ground_traction();
   if (wheel_pose_configured_) wheel_pose_.invalidate();
   if (wheel_pair_configured_) wheel_pairs_.discard_continuity();
   if (wheel_capture_configured_) {
     wheel_angles_[0].discard_continuity();
     wheel_angles_[1].discard_continuity();
   }
+}
+
+bool BodyControl::traction_safety_clear() const {
+  if (state_.touch_blocked() || state_.bumper_raw || state_.bumper_active ||
+      imu_provenance_bad_ || imu_attitude_latched_ || imu_low_g_latched_ ||
+      imu_sensor_fault_latched_ || motor_watchdog_latched_ ||
+      dock_power_lockout_ || dock_monitor_fault_latched_ ||
+      dc_fault_latched_ || bumper_fault_latched_ ||
+      battery_fault_latched_ || fuel_monitor_fault_latched_ ||
+      command_timeout_latched_) {
+    return false;
+  }
+  if (guard_ != nullptr) return guard_->fault() == CliffFault::None;
+  return !guarded_motion_profile();
+}
+
+bool BodyControl::ground_traction_fresh(std::uint32_t now_ms) const {
+  if (!ground_traction_active_ || boot_epoch_ == 0 ||
+      traction_boot_epoch_ != boot_epoch_ || !wheel_pose_configured_ ||
+      wheel_pose_.state().origin == 0 ||
+      traction_origin_ != wheel_pose_.state().origin ||
+      traction_valid_for_ms_ == 0 ||
+      traction_valid_for_ms_ > kMaxGroundTractionWindowMs ||
+      !traction_safety_clear()) {
+    return false;
+  }
+  const std::uint32_t elapsed = now_ms - traction_attested_at_ms_;
+  return elapsed < 0x80000000U && elapsed <= traction_valid_for_ms_;
+}
+
+bool BodyControl::attest_ground_traction(
+    const GroundTractionAttestation& attestation, std::uint32_t now_ms) {
+  const std::uint32_t age = now_ms - attestation.attested_at_ms;
+  const bool monotonic_ok =
+      !ground_traction_seen_ ||
+      ((attestation.attested_at_ms - traction_attested_at_ms_ < 0x80000000U) &&
+       (ground_traction_active_ ||
+        attestation.attested_at_ms != traction_attested_at_ms_));
+  if (!attestation.ground_contact_qualified || boot_epoch_ == 0 ||
+      attestation.boot_epoch != boot_epoch_ || !wheel_pose_configured_ ||
+      wheel_pose_.state().origin == 0 ||
+      attestation.origin != wheel_pose_.state().origin ||
+      attestation.valid_for_ms == 0 ||
+      attestation.valid_for_ms > kMaxGroundTractionWindowMs ||
+      age >= 0x80000000U || age > attestation.valid_for_ms ||
+      !monotonic_ok || !traction_safety_clear()) {
+    revoke_ground_traction();
+    return false;
+  }
+  ground_traction_seen_ = true;
+  ground_traction_active_ = true;
+  traction_boot_epoch_ = attestation.boot_epoch;
+  traction_origin_ = attestation.origin;
+  traction_attested_at_ms_ = attestation.attested_at_ms;
+  traction_valid_for_ms_ = attestation.valid_for_ms;
+  return true;
 }
 
 bool BodyControl::configure_wheel_pose(
@@ -601,6 +658,7 @@ void BodyControl::set_accessories(const AccessoryReadings& readings,
         sample.imu_yaw_urad = imu_yaw_.yaw_urad();
         sample.imu_step_urad = imu_yaw_.last_delta_urad();
         sample.imu_error_urad = imu_yaw_.error_bound_urad();
+        sample.ground_traction_verified = ground_traction_fresh(now_ms);
         if (!wheel_pose_.observe(sample, now_ms)) {
           // A rejected source step must revoke both raw histories and its
           // previously successful pair receipt *in the same sensor call*.

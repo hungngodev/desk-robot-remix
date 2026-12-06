@@ -63,6 +63,17 @@ struct JawForceLimits {
   int max_delta_adc = 0;
 };
 
+// External ground-contact / traction attestation from an independent qualifying
+// detector. Never synthesized from commanded drive steps or wheel-gyro yaw
+// agreement, and never accepted from UART or AI commands.
+struct GroundTractionAttestation {
+  std::uint32_t boot_epoch = 0;
+  std::uint32_t origin = 0;
+  std::uint32_t attested_at_ms = 0;
+  std::uint32_t valid_for_ms = 0;
+  bool ground_contact_qualified = false;
+};
+
 struct State {
   bool armed = false;
   bool servos_attached = false;
@@ -248,6 +259,16 @@ class BodyControl {
   // No UART or model command can configure or reanchor physical odometry.
   bool configure_wheel_pose(const WheelPoseIntegrator::Calibration& calibration);
   bool start_local_pose_origin(std::uint32_t now_ms);
+  static constexpr std::uint32_t kMaxGroundTractionWindowMs = 1000;
+  bool attest_ground_traction(const GroundTractionAttestation& attestation,
+                              std::uint32_t now_ms);
+  void revoke_ground_traction() {
+    ground_traction_active_ = false;
+    traction_boot_epoch_ = 0;
+    traction_origin_ = 0;
+    traction_valid_for_ms_ = 0;
+  }
+  bool ground_traction_fresh(std::uint32_t now_ms) const;
   const WheelPoseIntegrator::State& wheel_pose_state() const {
     return wheel_pose_.state();
   }
@@ -267,6 +288,9 @@ class BodyControl {
       wheel_pair_configured_ = false;
       wheel_capture_configured_ = false;
       haptic_pulse_busy_ = false;
+      revoke_ground_traction();
+      ground_traction_seen_ = false;
+      traction_attested_at_ms_ = 0;
     }
   }
   // Physical WROOM assembly requires a fresh identified 6-axis sample, even
@@ -365,6 +389,13 @@ class BodyControl {
   WheelPoseIntegrator wheel_pose_{};
   bool wheel_pose_configured_ = false;
   void invalidate_pose_continuity();
+  bool ground_traction_active_ = false;
+  bool ground_traction_seen_ = false;
+  std::uint32_t traction_boot_epoch_ = 0;
+  std::uint32_t traction_origin_ = 0;
+  std::uint32_t traction_attested_at_ms_ = 0;
+  std::uint32_t traction_valid_for_ms_ = 0;
+  bool traction_safety_clear() const;
   bool imu_yaw_configured_ = false;
   bool wheel_capture_configured_ = false;
   bool wheel_pair_configured_ = false;

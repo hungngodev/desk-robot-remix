@@ -16,6 +16,7 @@ from desk_robot.object_targets import ObjectEvidence
 from desk_robot.route_planner import SafetyEnvelope
 from desk_robot.spatial_grid import RangeCellBatch
 from desk_robot.spatial_memory import SpatialEvidence
+from desk_robot.spatial_pose import PoseError
 from desk_robot.vision import Detection
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -1911,5 +1912,46 @@ async def test_spatial_runtime_enforces_per_target_search_attempt_budget_and_coo
         # Rebinding or invalidating resets attempt counters immediately.
         rt.spatial.invalidate_robot("robot-01", reason="pickup")
         assert rt.spatial.state("robot-01").search_attempts == {}
+    finally:
+        await rt.close()
+
+
+async def test_unverified_traction_loss_invalidates_spatial_runtime_and_blocks_navigation(
+    settings,
+    tmp_path,
+):
+    from desk_robot.runtime import Runtime
+
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    robot = settings.robots[0]
+    robot.spatial_navigation_qualified = True
+    robot.motion_enabled = True
+    rt = Runtime(settings)
+    head = SpatialHead("robot-01")
+    rt.coordinator.heads["robot-01"] = head
+    rt.pet.heads["robot-01"] = head
+    try:
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        rt.spatial.observe_pose("robot-01", await head.pose_status())
+        valid_pose = rt.spatial.observe_pose("robot-01", await head.pose_status())
+        assert valid_pose.qualified_xy is True
+
+        # Body reports heading-valid but xy_quality="unavailable" (e.g. lifted spin
+        # or unverified slip without fresh GroundTractionAttestation). Mac must
+        # reject navigation continuity and never reuse prior XY pose.
+        slipped = await head.pose_status()
+        slipped.update({"xy_quality": "unavailable", "quality": "unavailable"})
+        with pytest.raises(
+            PoseError,
+            match="Pose origin, head boot or quality differs from anchored map",
+        ):
+            rt.spatial.observe_pose("robot-01", slipped)
+        state = rt.spatial.state("robot-01")
+        assert state.last_navigation_pose is None
+        assert state.grid.anchored is False
+        assert state.invalidated_reason is not None
+        with pytest.raises(OperationError, match="unanchored_or_stale_map"):
+            rt.coordinator.navigate("robot-01", goal=(5, 2), start=(2, 2), heading=0)
     finally:
         await rt.close()
