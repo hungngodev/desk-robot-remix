@@ -1455,14 +1455,16 @@ async def test_mac_speaker_refuses_other_pets_unverified_decoder_even_without_ow
     assert sent == []
 
 
-@pytest.mark.parametrize("elapsed, passive, granted", [
-    (20.0, True, False),
-    (119.999, True, False),
-    (120.0, True, True),
-    (20.0, False, True),
+@pytest.mark.parametrize("elapsed, passive, peer_owns, granted", [
+    (20.0, True, True, False),
+    (119.999, True, True, False),
+    (120.0, True, True, False),
+    (119.999, True, False, False),
+    (120.0, True, False, True),
+    (20.0, False, True, True),
 ])
 async def test_native_cooldown_rejects_before_peer_stop(
-    native, monkeypatch, elapsed, passive, granted,
+    native, monkeypatch, elapsed, passive, peer_owns, granted,
 ):
     module, bridge = native
     first, _ = connection()
@@ -1482,7 +1484,7 @@ async def test_native_cooldown_rejects_before_peer_stop(
         model="openbmb/MiniCPM-o-4_5", token="p" * 32,
     )
     module._sessions.update({"mac-01": previous, "mac-02": next_pet})
-    module._output_owner = "mac-01"
+    module._output_owner = "mac-01" if peer_owns else None
     module._last_passive_speech_started_at = 1000.0
     monkeypatch.setattr(module.time, "monotonic", lambda: 1000.0 + elapsed)
     calls = []
@@ -1494,8 +1496,130 @@ async def test_native_cooldown_rejects_before_peer_stop(
     previous._invalidate_head_first = old_flush
     previous._schedule_remote_cancel = lambda _events: calls.append("cancel")
     assert await module.claim_speaker(next_pet, passive=passive) is granted
-    assert calls == (["stop", "cancel"] if granted else [])
-    assert module._output_owner == ("mac-02" if granted else "mac-01")
+    expect_preempt = granted and peer_owns
+    assert calls == (["stop", "cancel"] if expect_preempt else [])
+    expected_owner = "mac-02" if granted else ("mac-01" if peer_owns else None)
+    assert module._output_owner == expected_owner
+
+
+async def test_b01_passive_bid_cannot_preempt_peer_p2_reply_or_tool_work(
+    native, monkeypatch,
+):
+    """DRX-2451 / #375: eligible P3 passive bid never preempts peer P2 reply/tools."""
+    module, bridge = native
+    first, sent_a = connection()
+    second, sent_b = connection()
+    second.device_id = "mac-02"
+    second.session_id = "second-robot"
+    bridge.connections.update({"mac-01": first, "mac-02": second})
+    bridge.robot_for_device = lambda dev: {
+        "mac-01": "robot-01", "mac-02": "robot-02",
+    }.get(dev)
+    peer_a = module.NativeOmniSession(
+        first, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    peer_b = module.NativeOmniSession(
+        second, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    module._sessions.update({"mac-01": peer_a, "mac-02": peer_b})
+    module._last_passive_speech_started_at = 1000.0
+    clock = [1200.0]  # Cooldown expired -> robot B is eligible for passive speech.
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    assert module.passive_speech_allowed("robot-02") is True
+
+    cancel_calls: list[str] = []
+    orig_invalidate = peer_a._invalidate_head_first
+
+    async def spy_invalidate(*args, **kwargs):
+        cancel_calls.append("invalidate")
+        return await orig_invalidate(*args, **kwargs)
+
+    peer_a._invalidate_head_first = spy_invalidate
+    peer_a._schedule_remote_cancel = lambda _events: cancel_calls.append("remote_cancel")
+
+    # 1. Peer A actively delivering a P2 direct reply with send lock held.
+    first.client_is_speaking = True
+    peer_a._direct_reply_active = True
+    module._output_owner = "mac-01"
+    gen_before = peer_a._generation
+    async with peer_a._device_send_lock:
+        assert await module.claim_speaker(peer_b, passive=True) is False
+    assert peer_a._generation == gen_before
+    assert module._output_owner == "mac-01"
+    assert first.client_is_speaking is True
+    assert cancel_calls == []
+    assert sent_a == [] and sent_b == []
+
+    # 2. Peer A has pending P2 tool response work even with _output_owner released.
+    first.client_is_speaking = False
+    peer_a._direct_reply_active = False
+    module._output_owner = None
+    peer_a._tool_speech_turn = (peer_a._generation, peer_a._readonly_turn)
+    assert await module.claim_speaker(peer_b, passive=True) is False
+    assert peer_a._generation == gen_before
+    assert module._output_owner is None
+    assert cancel_calls == []
+
+    # Pending inflight readonly task on peer A also blocks passive B.
+    peer_a._tool_speech_turn = None
+    release_tool = asyncio.Event()
+    inflight = asyncio.create_task(release_tool.wait())
+    peer_a._readonly_inflight = inflight
+    try:
+        assert await module.claim_speaker(peer_b, passive=True) is False
+        assert module._output_owner is None
+        assert cancel_calls == []
+    finally:
+        release_tool.set()
+        await inflight
+        peer_a._readonly_inflight = None
+
+    # 3. Ineligible passive bid (within cooldown) denied even when floor is free.
+    clock[0] = 1050.0
+    assert await module.claim_speaker(peer_b, passive=True) is False
+    assert module._output_owner is None
+
+    # 4. Eligible passive bid granted once peer A is idle and floor is free.
+    clock[0] = 1200.0
+    assert await module.claim_speaker(peer_b, passive=True) is True
+    assert module._output_owner == "mac-02"
+    module._output_owner = None
+
+    # 5. Direct (passive=False) claim still preempts peer A, while human cut-in
+    # during handoff and uncertain prior STOP both fence the grant.
+    first.client_is_speaking = True
+    module._output_owner = "mac-01"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def gated_invalidate():
+        cancel_calls.append("direct_invalidate")
+        entered.set()
+        await release.wait()
+        return ()
+
+    peer_a._invalidate_head_first = gated_invalidate
+    handoff = asyncio.create_task(module.claim_speaker(peer_b, passive=False))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=0.5)
+        monkeypatch.setattr(bridge, "human_speech_active", lambda: True)
+        release.set()
+        assert await asyncio.wait_for(handoff, timeout=0.5) is False
+        assert module._output_owner == "mac-01"
+    finally:
+        release.set()
+        await asyncio.gather(handoff, return_exceptions=True)
+
+    # Uncertain prior STOP blocks both passive and direct claims.
+    monkeypatch.setattr(bridge, "human_speech_active", lambda: False)
+    module._output_owner_unverified = "mac-01"
+    before_calls = len(cancel_calls)
+    assert await module.claim_speaker(peer_b, passive=True) is False
+    assert await module.claim_speaker(peer_b, passive=False) is False
+    assert len(cancel_calls) == before_calls
+    assert module._output_owner == "mac-01"
+    assert module._output_owner_unverified == "mac-01"
 
 
 async def test_native_handoff_rechecks_failed_stop_after_old_flush_await(native):
