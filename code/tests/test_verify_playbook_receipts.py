@@ -1246,3 +1246,798 @@ def test_open_procedure_cannot_remove_mandatory_review(identifier):
     errors = verify.audit(ledger, lambda _: pytest.fail("OPEN row made network request"))
     assert f"procedure {identifier}: manual review evidence is compulsory" in errors
 
+
+FW_DIGEST_A = "1" * 64
+FW_DIGEST_B = "2" * 64
+CAL_DIGEST_A = "3" * 64
+CAL_DIGEST_B = "4" * 64
+
+
+def _first_unit_release_target(**overrides):
+    target = {
+        "robot_id": "robot-01",
+        "assembly_id": "robot-01-assy-2026-11-20-r1",
+        "run_id": "first-unit-commissioning-01",
+        "firmware_profile": "esp32_full+xiao_sense",
+        "firmware_image_sha256": FW_DIGEST_A,
+        "calibration_id": "cal-robot-01-2026-11-20-r1",
+        "calibration_sha256": CAL_DIGEST_A,
+    }
+    target.update(overrides)
+    return target
+
+
+def _csv_from_records(records):
+    import csv as csv_mod
+    import io as io_mod
+
+    fieldnames = list(dict.fromkeys(key for rec in records for key in rec))
+    buf = io_mod.StringIO()
+    writer = csv_mod.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for rec in records:
+        row = {}
+        for key in fieldnames:
+            val = rec.get(key, "")
+            if isinstance(val, list):
+                row[key] = ";".join(val)
+            elif isinstance(val, dict):
+                row[key] = json.dumps(val, sort_keys=True)
+            elif val is None:
+                row[key] = ""
+            else:
+                row[key] = str(val)
+        writer.writerow(row)
+    return buf.getvalue().encode("utf-8")
+
+
+def _bound_procedure_bundle(
+    proc_id,
+    *,
+    gate="MEASURED",
+    record_format="json",
+    signoff_overrides=None,
+    record_overrides=None,
+    release_target=None,
+):
+    ledger = full_ledger_with()
+    base_row = ledger["procedures"][proc_id - 1]
+    ext = "csv" if record_format == "csv" else "json"
+    record_rel = f"docs/records/proc_{proc_id}.{ext}"
+    raw_url = f"https://github.com/{verify.REPO}/blob/{SHA}/{record_rel}"
+    review_url = f"https://github.com/{verify.REPO}/pull/17#issuecomment-{7000 + proc_id}"
+    target = _first_unit_release_target() if release_target is None else release_target
+
+    signoff = {
+        "result": "pass",
+        "raw_data_url": raw_url,
+        "operator": "bench_owner_001",
+        "device_revision": "wroom-carrier-revB",
+        "tested_on": "2026-11-20",
+        "evidence_scope": "fitted_unit",
+        "robot_id": target["robot_id"],
+        "assembly_id": target["assembly_id"],
+        "run_id": target["run_id"],
+    }
+    if proc_id in verify.FIRMWARE_IMAGE_PROCEDURE_IDS:
+        signoff["firmware_profile"] = target["firmware_profile"]
+        signoff["firmware_image_sha256"] = target["firmware_image_sha256"]
+    if proc_id in verify.CALIBRATION_PROCEDURE_IDS:
+        signoff["calibration_id"] = target["calibration_id"]
+        signoff["calibration_sha256"] = target["calibration_sha256"]
+    if signoff_overrides:
+        for key, val in signoff_overrides.items():
+            if val is _REMOVE:
+                signoff.pop(key, None)
+            else:
+                signoff[key] = val
+
+    record = {
+        "procedure_id": proc_id,
+        "source_sha": SHA,
+        "gate": gate,
+        "result": "pass",
+        "operator": signoff.get("operator", "bench_owner_001"),
+        "device_revision": signoff.get("device_revision", "wroom-carrier-revB"),
+        "tested_on": signoff.get("tested_on", "2026-11-20"),
+        "measurement": "measured_value=14.2mm" if record_format == "csv" else {"margin_mm": 14.2},
+    }
+    for key in (
+        "evidence_scope", "robot_id", "assembly_id", "run_id",
+        "firmware_profile", "firmware_image_sha256",
+        "calibration_id", "calibration_sha256",
+        "fixture_id", "fleet_id", "robot_ids", "assembly_ids",
+    ):
+        if key in signoff:
+            record[key] = signoff[key]
+    if record_overrides:
+        for key, val in record_overrides.items():
+            if val is _REMOVE:
+                record.pop(key, None)
+            else:
+                record[key] = val
+
+    row = {
+        **base_row,
+        "gate": gate,
+        "last_verified_sha": SHA,
+        "executed_test_receipt": {
+            "sha": SHA,
+            "exit_code": 0,
+            "url": RUN,
+            "command": base_row["verification_command"],
+        },
+        "manual_review_receipt": {
+            "sha": SHA,
+            "reviewer": "physical_owner",
+            "review_url": review_url,
+        },
+        "physical_measurement_receipt": signoff,
+    }
+    return row, record, record_rel, review_url
+
+
+_REMOVE = object()
+
+
+def _make_bundle_lookup(entries):
+    """Build a deterministic GitHub lookup for multiple promoted procedures."""
+    file_map = {}
+    review_map = {}
+    tree_entries = []
+    for proc_id, record, record_rel, review_url, record_format in entries:
+        raw = (
+            _csv_from_records([record])
+            if record_format == "csv"
+            else json.dumps({"receipts": [record]}).encode("utf-8")
+        )
+        file_map[record_rel] = {
+            "type": "file",
+            "size": len(raw),
+            "encoding": "base64",
+            "content": base64.b64encode(raw).decode("ascii"),
+        }
+        comment_id = review_url.rsplit("#issuecomment-", 1)[1]
+        review_map[comment_id] = {
+            "html_url": review_url,
+            "body": f"ACCEPTED procedure {proc_id} at {SHA}",
+            "author_association": "OWNER",
+            "user": {"login": "physical_owner", "type": "User"},
+        }
+        tree_entries.append({
+            "path": record_rel, "mode": "100644", "type": "blob", "sha": "e" * 40,
+        })
+
+    def bundle_lookup(url):
+        if url.endswith("/git/trees/" + "d" * 40 + "?recursive=1"):
+            return {"sha": "d" * 40, "truncated": False, "tree": tree_entries}
+        for comment_id, payload in review_map.items():
+            if url.endswith(f"/issues/comments/{comment_id}"):
+                return payload
+        for rel, payload in file_map.items():
+            if f"/contents/{rel}?ref=" in url:
+                return payload
+        return lookup(url)
+
+    return bundle_lookup
+
+
+def test_procedure_scope_partitions_cover_all_physical_and_mixed_procedures():
+    all_scoped = (
+        verify.FITTED_UNIT_PROCEDURE_IDS
+        | verify.FIXTURE_PROCEDURE_IDS
+        | verify.FLEET_PROCEDURE_IDS
+    )
+    assert all_scoped == (verify.PHYSICAL_PROCEDURE_IDS | verify.MIXED_PROCEDURE_IDS)
+    assert verify.FITTED_UNIT_PROCEDURE_IDS.isdisjoint(verify.FIXTURE_PROCEDURE_IDS)
+    assert verify.FITTED_UNIT_PROCEDURE_IDS.isdisjoint(verify.FLEET_PROCEDURE_IDS)
+    assert verify.FIXTURE_PROCEDURE_IDS.isdisjoint(verify.FLEET_PROCEDURE_IDS)
+    assert verify.CALIBRATION_PROCEDURE_IDS <= verify.FIRMWARE_IMAGE_PROCEDURE_IDS
+    assert verify.FIRMWARE_IMAGE_PROCEDURE_IDS <= verify.FITTED_UNIT_PROCEDURE_IDS
+    canonical = full_ledger_with()
+    assert canonical["release_target"] is None
+    assert verify.audit(canonical, lambda _: pytest.fail("OPEN ledger touched network")) == []
+
+
+@pytest.mark.parametrize("record_format", ["json", "csv"])
+def test_fitted_unit_correct_first_unit_passes_and_preserves_release_gates(record_format):
+    target = _first_unit_release_target()
+    ledger = full_ledger_with()
+    ledger["release_target"] = target
+    entries = []
+    # Mechanical-only (89), firmware-only (19), and firmware+calibration (28, 44, 70, 90).
+    for proc_id in (19, 28, 44, 70, 89, 90):
+        row, record, rel, review_url = _bound_procedure_bundle(
+            proc_id, record_format=record_format, release_target=target,
+        )
+        ledger["procedures"][proc_id - 1] = row
+        entries.append((proc_id, record, rel, review_url, record_format))
+
+    bundle_lookup = _make_bundle_lookup(entries)
+    assert verify.audit(ledger, bundle_lookup) == []
+
+    # Physical release gates remain mandatory even when build identity matches.
+    no_review = json.loads(json.dumps(ledger))
+    no_review["procedures"][89]["manual_review_receipt"] = None
+    assert any(
+        "procedure 90: manual review not verified" in err
+        for err in verify.audit(no_review, bundle_lookup)
+    )
+
+    def failed_ci(url):
+        result = bundle_lookup(url)
+        if "/actions/runs/42" in url and "/jobs?" not in url:
+            return {**result, "conclusion": "failure"}
+        return result
+
+    assert any(
+        "procedure 90: CI run not verified" in err
+        for err in verify.audit(ledger, failed_ci)
+    )
+
+
+@pytest.mark.parametrize("record_format", ["json", "csv"])
+@pytest.mark.parametrize("mismatch_mode", [
+    "both_other_assembly",
+    "record_other_assembly",
+    "carrier_revision_reused_as_assembly",
+    "two_gates_split_assemblies",
+])
+def test_same_carrier_revision_different_fitted_assembly_is_rejected(
+    record_format, mismatch_mode,
+):
+    target = _first_unit_release_target()
+    ledger = full_ledger_with()
+    ledger["release_target"] = target
+    other_assembly = "robot-01-assy-2026-11-20-r2"
+
+    if mismatch_mode == "both_other_assembly":
+        row, rec, rel, rev = _bound_procedure_bundle(
+            90,
+            record_format=record_format,
+            release_target=target,
+            signoff_overrides={"assembly_id": other_assembly},
+            record_overrides={"assembly_id": other_assembly},
+        )
+        ledger["procedures"][89] = row
+        entries = [(90, rec, rel, rev, record_format)]
+    elif mismatch_mode == "record_other_assembly":
+        row, rec, rel, rev = _bound_procedure_bundle(
+            90,
+            record_format=record_format,
+            release_target=target,
+            record_overrides={"assembly_id": other_assembly},
+        )
+        ledger["procedures"][89] = row
+        entries = [(90, rec, rel, rev, record_format)]
+    elif mismatch_mode == "carrier_revision_reused_as_assembly":
+        carrier = "wroom-carrier-revB"
+        target_bad = _first_unit_release_target(assembly_id=carrier)
+        ledger["release_target"] = target_bad
+        row, rec, rel, rev = _bound_procedure_bundle(
+            89,
+            record_format=record_format,
+            release_target=target_bad,
+            signoff_overrides={"device_revision": carrier, "assembly_id": carrier},
+            record_overrides={"device_revision": carrier, "assembly_id": carrier},
+        )
+        ledger["procedures"][88] = row
+        entries = [(89, rec, rel, rev, record_format)]
+    else:
+        row19, rec19, rel19, rev19 = _bound_procedure_bundle(
+            19, record_format=record_format, release_target=target,
+        )
+        row90, rec90, rel90, rev90 = _bound_procedure_bundle(
+            90,
+            record_format=record_format,
+            release_target=target,
+            signoff_overrides={"assembly_id": other_assembly},
+            record_overrides={"assembly_id": other_assembly},
+        )
+        ledger["procedures"][18] = row19
+        ledger["procedures"][89] = row90
+        entries = [
+            (19, rec19, rel19, rev19, record_format),
+            (90, rec90, rel90, rev90, record_format),
+        ]
+
+    bundle_lookup = _make_bundle_lookup(entries)
+    errors = verify.audit(ledger, bundle_lookup)
+    assert errors
+    assert any(
+        "incomplete physical signoff" in err or "immutable physical record not matched" in err
+        for err in errors
+    )
+    if mismatch_mode == "record_other_assembly":
+        assert not verify.verified_procedure_record(
+            ledger["procedures"][89], SHA, bundle_lookup, release_target=target,
+        )
+
+
+@pytest.mark.parametrize("record_format", ["json", "csv"])
+@pytest.mark.parametrize("defect", [
+    "different_profile_both",
+    "different_profile_record",
+    "different_image_digest_both",
+    "different_image_digest_record",
+    "missing_firmware_on_required_proc",
+    "git_commit_sha_stuffed_as_image_digest",
+    "optional_firmware_mismatch_on_mechanical_proc",
+])
+def test_same_source_commit_different_flashed_firmware_image_is_rejected(
+    record_format, defect,
+):
+    target = _first_unit_release_target()
+    ledger = full_ledger_with()
+    ledger["release_target"] = target
+    proc_id = 89 if defect == "optional_firmware_mismatch_on_mechanical_proc" else 19
+    sign_ovr = {}
+    rec_ovr = {}
+
+    if defect == "different_profile_both":
+        sign_ovr["firmware_profile"] = "esp32_dc_basic+xiao_sense"
+        rec_ovr["firmware_profile"] = "esp32_dc_basic+xiao_sense"
+    elif defect == "different_profile_record":
+        rec_ovr["firmware_profile"] = "esp32_dc_basic+xiao_sense"
+    elif defect == "different_image_digest_both":
+        sign_ovr["firmware_image_sha256"] = FW_DIGEST_B
+        rec_ovr["firmware_image_sha256"] = FW_DIGEST_B
+    elif defect == "different_image_digest_record":
+        rec_ovr["firmware_image_sha256"] = FW_DIGEST_B
+    elif defect == "missing_firmware_on_required_proc":
+        sign_ovr["firmware_profile"] = _REMOVE
+        sign_ovr["firmware_image_sha256"] = _REMOVE
+        rec_ovr["firmware_profile"] = _REMOVE
+        rec_ovr["firmware_image_sha256"] = _REMOVE
+    elif defect == "git_commit_sha_stuffed_as_image_digest":
+        sign_ovr["firmware_image_sha256"] = SHA
+        rec_ovr["firmware_image_sha256"] = SHA
+    elif defect == "optional_firmware_mismatch_on_mechanical_proc":
+        rec_ovr["firmware_profile"] = target["firmware_profile"]
+        rec_ovr["firmware_image_sha256"] = FW_DIGEST_B
+
+    row, rec, rel, rev = _bound_procedure_bundle(
+        proc_id,
+        record_format=record_format,
+        release_target=target,
+        signoff_overrides=sign_ovr,
+        record_overrides=rec_ovr,
+    )
+    ledger["procedures"][proc_id - 1] = row
+    bundle_lookup = _make_bundle_lookup([(proc_id, rec, rel, rev, record_format)])
+    errors = verify.audit(ledger, bundle_lookup)
+    assert errors
+    assert any(
+        f"procedure {proc_id}: " in err
+        and ("incomplete physical signoff" in err or "immutable physical record not matched" in err)
+        for err in errors
+    )
+
+
+@pytest.mark.parametrize("record_format", ["json", "csv"])
+@pytest.mark.parametrize("defect", [
+    "stale_calibration_id_both",
+    "stale_calibration_id_record",
+    "stale_calibration_digest_both",
+    "stale_calibration_digest_record",
+    "missing_calibration_on_required_proc",
+    "calibration_digest_copied_from_firmware",
+    "stale_calibration_hidden_in_non_cal_record",
+])
+def test_replaced_or_stale_calibration_identity_or_digest_is_rejected(
+    record_format, defect,
+):
+    target = _first_unit_release_target()
+    ledger = full_ledger_with()
+    ledger["release_target"] = target
+    proc_id = 19 if defect == "stale_calibration_hidden_in_non_cal_record" else 70
+    sign_ovr = {}
+    rec_ovr = {}
+
+    if defect == "stale_calibration_id_both":
+        sign_ovr["calibration_id"] = "cal-robot-01-2026-11-18-stale"
+        rec_ovr["calibration_id"] = "cal-robot-01-2026-11-18-stale"
+    elif defect == "stale_calibration_id_record":
+        rec_ovr["calibration_id"] = "cal-robot-01-2026-11-18-stale"
+    elif defect == "stale_calibration_digest_both":
+        sign_ovr["calibration_sha256"] = CAL_DIGEST_B
+        rec_ovr["calibration_sha256"] = CAL_DIGEST_B
+    elif defect == "stale_calibration_digest_record":
+        rec_ovr["calibration_sha256"] = CAL_DIGEST_B
+    elif defect == "missing_calibration_on_required_proc":
+        sign_ovr["calibration_id"] = _REMOVE
+        sign_ovr["calibration_sha256"] = _REMOVE
+        rec_ovr["calibration_id"] = _REMOVE
+        rec_ovr["calibration_sha256"] = _REMOVE
+    elif defect == "calibration_digest_copied_from_firmware":
+        target = _first_unit_release_target(calibration_sha256=FW_DIGEST_A)
+        ledger["release_target"] = target
+        sign_ovr["calibration_sha256"] = FW_DIGEST_A
+        rec_ovr["calibration_sha256"] = FW_DIGEST_A
+    elif defect == "stale_calibration_hidden_in_non_cal_record":
+        rec_ovr["calibration_id"] = "cal-robot-01-2026-11-18-stale"
+        rec_ovr["calibration_sha256"] = CAL_DIGEST_B
+
+    row, rec, rel, rev = _bound_procedure_bundle(
+        proc_id,
+        record_format=record_format,
+        release_target=target,
+        signoff_overrides=sign_ovr,
+        record_overrides=rec_ovr,
+    )
+    ledger["procedures"][proc_id - 1] = row
+    bundle_lookup = _make_bundle_lookup([(proc_id, rec, rel, rev, record_format)])
+    errors = verify.audit(ledger, bundle_lookup)
+    assert errors
+    assert any(
+        f"procedure {proc_id}: " in err
+        and ("incomplete physical signoff" in err or "immutable physical record not matched" in err)
+        for err in errors
+    )
+
+
+@pytest.mark.parametrize("record_format", ["json", "csv"])
+@pytest.mark.parametrize("historical_mode", [
+    "legacy_signoff_and_record",
+    "renewed_signoff_pointing_at_legacy_record",
+    "explicit_historical_scope_signoff",
+    "explicit_historical_snapshot_scope_signoff",
+    "explicit_historical_scope_record",
+])
+def test_historical_record_lacking_renewed_fitted_unit_binding_is_rejected(
+    record_format, historical_mode,
+):
+    target = _first_unit_release_target()
+    ledger = full_ledger_with()
+    ledger["release_target"] = target
+    legacy_removals = {
+        key: _REMOVE
+        for key in (
+            "evidence_scope", "robot_id", "assembly_id", "run_id",
+            "firmware_profile", "firmware_image_sha256",
+            "calibration_id", "calibration_sha256",
+        )
+    }
+
+    sign_ovr = {}
+    rec_ovr = {}
+    if historical_mode == "legacy_signoff_and_record":
+        sign_ovr = legacy_removals
+        rec_ovr = legacy_removals
+    elif historical_mode == "renewed_signoff_pointing_at_legacy_record":
+        rec_ovr = legacy_removals
+    elif historical_mode == "explicit_historical_scope_signoff":
+        sign_ovr = {"evidence_scope": "historical"}
+        rec_ovr = {"evidence_scope": "historical"}
+    elif historical_mode == "explicit_historical_snapshot_scope_signoff":
+        sign_ovr = {"evidence_scope": "historical_snapshot"}
+        rec_ovr = {"evidence_scope": "historical_snapshot"}
+    elif historical_mode == "explicit_historical_scope_record":
+        rec_ovr = {"evidence_scope": "historical"}
+
+    row, rec, rel, rev = _bound_procedure_bundle(
+        90,
+        record_format=record_format,
+        release_target=target,
+        signoff_overrides=sign_ovr,
+        record_overrides=rec_ovr,
+    )
+    ledger["procedures"][89] = row
+    bundle_lookup = _make_bundle_lookup([(90, rec, rel, rev, record_format)])
+    errors = verify.audit(ledger, bundle_lookup)
+    assert errors
+
+    if historical_mode in {
+        "legacy_signoff_and_record",
+        "explicit_historical_scope_signoff",
+        "explicit_historical_snapshot_scope_signoff",
+    }:
+        assert verify.is_historical_physical_receipt(row["physical_measurement_receipt"], 90)
+        assert any(
+            "historical record requires renewed fitted-unit binding" in err
+            for err in errors
+        )
+    else:
+        assert not verify.is_historical_physical_receipt(row["physical_measurement_receipt"], 90)
+        assert any(
+            "procedure 90: immutable physical record not matched" in err
+            for err in errors
+        )
+
+    # Historical evidence preserved on an OPEN row claims no current acceptance.
+    open_ledger = full_ledger_with()
+    open_ledger["procedures"][89]["gate"] = "OPEN"
+    open_ledger["procedures"][89]["physical_measurement_receipt"] = {
+        **row["physical_measurement_receipt"],
+        "evidence_scope": "historical_snapshot",
+    }
+    assert verify.audit(open_ledger, lambda _: pytest.fail("OPEN historical row touched network")) == []
+
+
+@pytest.mark.parametrize("defect", [
+    "wrong_robot_signoff",
+    "wrong_robot_record",
+    "wrong_robot_all_three",
+    "placeholder_robot",
+    "wrong_run_id_record",
+    "wrong_run_id_target",
+    "missing_release_target",
+])
+def test_wrong_robot_id_run_id_or_missing_release_target_is_rejected(defect):
+    target = _first_unit_release_target()
+    ledger = full_ledger_with()
+    ledger["release_target"] = target
+    sign_ovr = {}
+    rec_ovr = {}
+
+    if defect == "wrong_robot_signoff":
+        sign_ovr["robot_id"] = "robot-02"
+    elif defect == "wrong_robot_record":
+        rec_ovr["robot_id"] = "robot-02"
+    elif defect == "wrong_robot_all_three":
+        target = _first_unit_release_target(robot_id="robot-02")
+        ledger["release_target"] = target
+        sign_ovr["robot_id"] = "robot-02"
+        rec_ovr["robot_id"] = "robot-02"
+    elif defect == "placeholder_robot":
+        sign_ovr["robot_id"] = "unknown"
+        rec_ovr["robot_id"] = "unknown"
+    elif defect == "wrong_run_id_record":
+        rec_ovr["run_id"] = "first-unit-commissioning-99"
+    elif defect == "wrong_run_id_target":
+        ledger["release_target"] = _first_unit_release_target(
+            run_id="first-unit-commissioning-99",
+        )
+    elif defect == "missing_release_target":
+        ledger["release_target"] = None
+
+    row, rec, rel, rev = _bound_procedure_bundle(
+        90,
+        release_target=target,
+        signoff_overrides=sign_ovr,
+        record_overrides=rec_ovr,
+    )
+    ledger["procedures"][89] = row
+    bundle_lookup = _make_bundle_lookup([(90, rec, rel, rev, "json")])
+    errors = verify.audit(ledger, bundle_lookup)
+    assert errors
+    if defect == "wrong_robot_all_three":
+        assert any("invalid release_target" in err for err in errors)
+    if defect == "missing_release_target":
+        assert any("missing commissioned release_target" in err for err in errors)
+        assert not verify.verified_procedure_record(row, SHA, bundle_lookup, release_target=None)
+
+
+@pytest.mark.parametrize("record_format", ["json", "csv"])
+@pytest.mark.parametrize("with_release_target", [False, True])
+def test_explicit_fixture_and_fleet_scopes_preserved_without_forcing_one_unit(
+    record_format, with_release_target,
+):
+    ledger = full_ledger_with()
+    ledger["release_target"] = _first_unit_release_target() if with_release_target else None
+    fitted_removals = {
+        key: _REMOVE
+        for key in (
+            "robot_id", "assembly_id", "run_id",
+            "firmware_profile", "firmware_image_sha256",
+            "calibration_id", "calibration_sha256",
+        )
+    }
+
+    # Procedure 77 (VL53L0X carrier bench verification) uses explicit fixture scope.
+    fix_row, fix_rec, fix_rel, fix_rev = _bound_procedure_bundle(
+        77,
+        record_format=record_format,
+        signoff_overrides={
+            **fitted_removals,
+            "evidence_scope": "fixture",
+            "fixture_id": "bench-i2c-vl53l0x-rig-01",
+        },
+        record_overrides={
+            **fitted_removals,
+            "evidence_scope": "fixture",
+            "fixture_id": "bench-i2c-vl53l0x-rig-01",
+        },
+    )
+    # Procedure 94 (Fleet stress scenarios) uses explicit five-robot fleet scope.
+    fleet_robots = ["robot-01", "robot-02", "robot-03", "robot-04", "robot-05"]
+    fleet_assemblies = [f"robot-0{i}-assy-2026-12-01" for i in range(1, 6)]
+    fleet_row, fleet_rec, fleet_rel, fleet_rev = _bound_procedure_bundle(
+        94,
+        record_format=record_format,
+        signoff_overrides={
+            **fitted_removals,
+            "evidence_scope": "fleet",
+            "fleet_id": "five-pet-fleet-2026-12-01",
+            "robot_ids": fleet_robots,
+            "assembly_ids": fleet_assemblies,
+        },
+        record_overrides={
+            **fitted_removals,
+            "evidence_scope": "fleet",
+            "fleet_id": "five-pet-fleet-2026-12-01",
+            "robot_ids": fleet_robots,
+            "assembly_ids": fleet_assemblies,
+        },
+    )
+    ledger["procedures"][76] = fix_row
+    ledger["procedures"][93] = fleet_row
+    bundle_lookup = _make_bundle_lookup([
+        (77, fix_rec, fix_rel, fix_rev, record_format),
+        (94, fleet_rec, fleet_rel, fleet_rev, record_format),
+    ])
+    assert verify.audit(ledger, bundle_lookup) == []
+
+    # Reject mismatched fixture_id.
+    bad_fix = json.loads(json.dumps(ledger))
+    bad_fix["procedures"][76]["physical_measurement_receipt"]["fixture_id"] = "other-bench-rig"
+    assert any(
+        "procedure 77: immutable physical record not matched" in err
+        for err in verify.audit(bad_fix, bundle_lookup)
+    )
+
+    # Reject single-robot or duplicate-robot fleet receipts.
+    for bad_robots in (["robot-01"], ["robot-01", "robot-01"]):
+        bad_fleet = json.loads(json.dumps(ledger))
+        bad_fleet["procedures"][93]["physical_measurement_receipt"]["robot_ids"] = bad_robots
+        bad_fleet["procedures"][93]["physical_measurement_receipt"].pop("assembly_ids")
+        assert any(
+            "procedure 94: incomplete physical signoff" in err
+            for err in verify.audit(bad_fleet, bundle_lookup)
+        )
+
+
+def test_scope_confusion_cannot_bypass_fitted_unit_or_fleet_boundaries():
+    target = _first_unit_release_target()
+
+    # Fixture scope cannot satisfy a fitted-unit procedure (90).
+    ledger_fix_on_unit = full_ledger_with()
+    ledger_fix_on_unit["release_target"] = target
+    row90, rec90, rel90, rev90 = _bound_procedure_bundle(
+        90,
+        release_target=target,
+        signoff_overrides={
+            "evidence_scope": "fixture",
+            "fixture_id": "bench-rig-01",
+            "robot_id": _REMOVE,
+            "assembly_id": _REMOVE,
+            "run_id": _REMOVE,
+        },
+        record_overrides={
+            "evidence_scope": "fixture",
+            "fixture_id": "bench-rig-01",
+            "robot_id": _REMOVE,
+            "assembly_id": _REMOVE,
+            "run_id": _REMOVE,
+        },
+    )
+    ledger_fix_on_unit["procedures"][89] = row90
+    assert any(
+        "procedure 90: incomplete physical signoff" in err
+        for err in verify.audit(
+            ledger_fix_on_unit,
+            _make_bundle_lookup([(90, rec90, rel90, rev90, "json")]),
+        )
+    )
+
+    # Single fitted-unit scope cannot satisfy a fleet procedure (94).
+    ledger_unit_on_fleet = full_ledger_with()
+    ledger_unit_on_fleet["release_target"] = target
+    row94, rec94, rel94, rev94 = _bound_procedure_bundle(94, release_target=target)
+    ledger_unit_on_fleet["procedures"][93] = row94
+    assert any(
+        "procedure 94: incomplete physical signoff" in err
+        for err in verify.audit(
+            ledger_unit_on_fleet,
+            _make_bundle_lookup([(94, rec94, rel94, rev94, "json")]),
+        )
+    )
+
+
+def test_fitted_unit_later_evidence_commit_binds_build_identity_in_real_git(tmp_path):
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-C", str(tmp_path), *args], stderr=subprocess.PIPE,
+        ).decode().strip()
+
+    git("init", "-q")
+    git("config", "user.email", "fixture@example.test")
+    git("config", "user.name", "Receipt Fixture")
+    (tmp_path / "code").mkdir()
+    (tmp_path / "code/robot.py").write_text("SAFE = True\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "tested source")
+    source = git("rev-parse", "HEAD")
+
+    target = _first_unit_release_target()
+    record = {
+        "procedure_id": 90,
+        "source_sha": source,
+        "gate": "QUALIFIED",
+        "result": "pass",
+        "operator": "bench_owner_001",
+        "device_revision": "robot-01-stack-revB",
+        "tested_on": "2026-11-20",
+        "evidence_scope": "fitted_unit",
+        "robot_id": target["robot_id"],
+        "assembly_id": target["assembly_id"],
+        "run_id": target["run_id"],
+        "firmware_profile": target["firmware_profile"],
+        "firmware_image_sha256": target["firmware_image_sha256"],
+        "calibration_id": target["calibration_id"],
+        "calibration_sha256": target["calibration_sha256"],
+        "measurement": {"reanchors_within_20mm": 10, "false_arrivals": 0},
+    }
+    path = "docs/records/first_unit_acceptance.json"
+    (tmp_path / "docs/records").mkdir(parents=True)
+    raw = json.dumps({"receipts": [record]}, sort_keys=True).encode("utf-8")
+    (tmp_path / path).write_bytes(raw)
+    git("add", ".")
+    git("commit", "-qm", "record commissioned first-unit acceptance")
+    evidence = git("rev-parse", "HEAD")
+
+    signoff = {
+        "raw_data_url": f"https://github.com/{verify.REPO}/blob/{evidence}/{path}",
+        "source_sha": source,
+        "artifact_sha256": hashlib.sha256(raw).hexdigest(),
+        "result": "pass",
+        "operator": "bench_owner_001",
+        "device_revision": "robot-01-stack-revB",
+        "tested_on": "2026-11-20",
+        "evidence_scope": "fitted_unit",
+        "robot_id": target["robot_id"],
+        "assembly_id": target["assembly_id"],
+        "run_id": target["run_id"],
+        "firmware_profile": target["firmware_profile"],
+        "firmware_image_sha256": target["firmware_image_sha256"],
+        "calibration_id": target["calibration_id"],
+        "calibration_sha256": target["calibration_sha256"],
+    }
+    row = {"id": 90, "gate": "QUALIFIED", "physical_measurement_receipt": signoff}
+
+    def git_lookup(url):
+        parsed = urlsplit(url)
+        if "/git/commits/" in parsed.path:
+            revision = parsed.path.rsplit("/", 1)[1]
+            return {"sha": revision, "tree": {"sha": git("rev-parse", revision + "^{tree}")}}
+        if "/git/trees/" in parsed.path:
+            tree_sha = parsed.path.rsplit("/", 1)[1]
+            entries = []
+            for line in git("ls-tree", "-r", tree_sha).splitlines():
+                meta, name = line.split("\t")
+                mode, kind, blob_sha = meta.split()
+                entries.append({"path": name, "mode": mode, "type": kind, "sha": blob_sha})
+            return {"sha": tree_sha, "truncated": False, "tree": entries}
+        if "/contents/" in parsed.path:
+            revision = parsed.query.removeprefix("ref=")
+            data = subprocess.check_output(
+                ["git", "-C", str(tmp_path), "show", f"{revision}:{path}"],
+            )
+            return {
+                "type": "file", "size": len(data), "encoding": "base64",
+                "content": base64.b64encode(data).decode(),
+            }
+        if "/compare/" in parsed.path:
+            left, right = parsed.path.rsplit("/", 1)[1].split("...")
+            commits = git("rev-list", "--reverse", f"{left}..{right}").splitlines()
+            files = [
+                {"status": {"A": "added", "M": "modified"}.get(status, status), "filename": name}
+                for status, name in (
+                    line.split("\t") for line in git("diff", "--name-status", left, right).splitlines()
+                )
+            ]
+            base = git("merge-base", left, right)
+            return {
+                "status": "ahead" if base == left else "diverged",
+                "ahead_by": len(commits), "total_commits": len(commits),
+                "commits": [{"sha": sha} for sha in commits],
+                "merge_base_commit": {"sha": base}, "files": files,
+            }
+        raise AssertionError(url)
+
+    assert verify.verified_procedure_record(row, source, git_lookup, release_target=target)
+    assert verify.verified_regular_record_path(signoff["raw_data_url"], evidence, git_lookup)
+    # Changing target calibration invalidates the same immutable Git record.
+    recalibrated = {**target, "calibration_sha256": CAL_DIGEST_B}
+    assert not verify.verified_procedure_record(row, source, git_lookup, release_target=recalibrated)
+

@@ -978,6 +978,8 @@ acceptance_state, corrective_action
 
 Only measured evidence may transition to `bench_passed` or `assembled_robot_accepted`. Photograph/test fixtures and local records must not expose private credentials, raw personal audio/video without consent or unredacted user data.
 
+Playbook procedure receipts audited by `code/scripts/verify_playbook_receipts.py` bind every fitted first-unit procedure (`evidence_scope="fitted_unit"`) from signoff to the immutable `docs/records/` file and to the ledger's commissioned `release_target` (`robot_id="robot-01"`, unique fitted `assembly_id` distinct from shared carrier `device_revision`, `run_id`, plus `firmware_profile`/`firmware_image_sha256` and `calibration_id`/`calibration_sha256` where the procedure depends on flashed firmware or calibration). Bench/pre-purchase procedures preserve explicit `evidence_scope="fixture"` (`fixture_id`) and multi-robot procedures preserve explicit `evidence_scope="fleet"` (`fleet_id`, distinct `robot_ids`). Historical records (`evidence_scope="historical"`/`"historical_snapshot"` or legacy records lacking fitted-unit binding) remain historical and cannot silently satisfy current fitted-unit acceptance claims.
+
 ## Minimum CI needed to enforce full features
 
 The [existing host workflow](../../.github/workflows/host-verification.yml) already runs Python/head checks, body C++ sanitizer tests and WROOM PlatformIO compiles; it is NOT the complete final CI. Add new dedicated tests alongside implementation for:

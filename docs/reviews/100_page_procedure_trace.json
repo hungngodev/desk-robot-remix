@@ -11,6 +11,7 @@
     "QUALIFIED": "All mandatory gates signed"
   },
   "procedure_count": 96,
+  "release_target": null,
   "procedures": [
     {
       "id": 1,
@@ -1293,7 +1294,7 @@
       "evidence_class": "source"
     }
   ],
-  "evidence_policy": "Source tests never promote an inherently physical procedure. Physical outcomes require traceable real bench logs tied to the stated revision, with independent review beyond schema validation.",
+  "evidence_policy": "Source tests never promote an inherently physical procedure. Physical outcomes require traceable real bench logs tied to the stated revision, with independent review beyond schema validation. Fitted first-unit procedures must additionally bind evidence_scope='fitted_unit', robot_id, assembly_id, run_id, and applicable firmware image and calibration digests from signoff to the immutable record and ledger release_target; fixture and fleet scopes stay explicit, and historical records lacking renewed binding cannot satisfy current fitted-unit claims.",
   "evidence_classes": {
     "source": "Can be TESTED with an executed source receipt on exact commit",
     "mixed": "Software may be TESTED but physical acceptance requires a separate physical measurement",

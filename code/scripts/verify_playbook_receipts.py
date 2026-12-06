@@ -42,6 +42,39 @@ MIXED_PROCEDURE_IDS = frozenset({
     10, 11, 13, 14, 17, 18, 25, 26, 31, 32, 35, 36, 37, 38, 42, 46, 47,
     61, 64, 66, 73, 75, 76, 93, 95,
 })
+FIRST_UNIT_ROBOT_ID = "robot-01"
+EVIDENCE_SCOPES = frozenset({"fitted_unit", "fixture", "fleet"})
+HISTORICAL_EVIDENCE_SCOPES = frozenset({"historical", "historical_snapshot"})
+# Partition every physical and mixed procedure by the hardware scope its
+# measured acceptance evidence must represent. Fitted-unit procedures bind
+# to the commissioned first-unit release target; fixture and fleet scopes
+# stay explicit instead of being forced onto one finished robot.
+FITTED_UNIT_PROCEDURE_IDS = frozenset({
+    18, 19, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 35, 38, 42, 43, 44,
+    45, 46, 47, 61, 65, 68, 69, 70, 71, 72, 88, 89, 90, 91,
+})
+FIXTURE_PROCEDURE_IDS = frozenset({
+    10, 11, 13, 14, 17, 27, 36, 37, 66, 67, 73, 75, 76, 77, 78, 79, 80,
+    87, 92, 95,
+})
+FLEET_PROCEDURE_IDS = frozenset({64, 93, 94})
+FIRMWARE_IMAGE_PROCEDURE_IDS = frozenset({
+    18, 19, 22, 23, 24, 26, 28, 29, 30, 31, 32, 35, 38, 42, 43, 44, 45,
+    46, 47, 61, 70, 71, 88, 90, 91,
+})
+CALIBRATION_PROCEDURE_IDS = frozenset({
+    24, 28, 29, 30, 31, 38, 44, 45, 70, 71, 88, 90, 91,
+})
+ROBOT_ID_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
+BUILD_ID_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
+FIRMWARE_PROFILE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+:/-]{0,79}$")
+_IDENTITY_PLACEHOLDERS = frozenset({
+    "", "unknown", "tbd", "n/a", "na", "none", "null", "generic",
+    "placeholder", "sample", "example", "test", "testing", "dummy",
+    "synthetic", "mock", "default", "unassigned", "pending",
+    "assembly", "fitted_unit", "fixture", "fleet", "robot",
+    "firmware", "calibration", "run", "pass",
+})
 REQUIRED_PROCEDURE_COMMAND_TOKENS = {
     9: ("tests/test_complete_component_ownership.py",),
     10: (
@@ -465,7 +498,379 @@ def physical_record_revision(receipt: object, tested_sha: str) -> str | None:
     return evidence_sha
 
 
-def verified_procedure_record(row: dict, sha: str, lookup=github_json) -> bool:
+def _valid_identity_token(value: object, pattern: re.Pattern[str]) -> bool:
+    return (
+        type(value) is str
+        and pattern.fullmatch(value) is not None
+        and value.strip().casefold() not in _IDENTITY_PLACEHOLDERS
+    )
+
+
+def _valid_digest(value: object) -> bool:
+    return type(value) is str and EVIDENCE_DIGEST.fullmatch(value) is not None
+
+
+def _optional_record_field(record: dict, key: str, *, from_csv: bool) -> object:
+    value = record.get(key)
+    if from_csv and value == "":
+        return None
+    return value
+
+
+def _parse_fleet_ids(
+    value: object, *, from_csv: bool, pattern: re.Pattern[str],
+) -> tuple[str, ...] | None:
+    if from_csv:
+        if type(value) is not str or not value:
+            return None
+        items = value.split(";")
+    else:
+        if type(value) is not list:
+            return None
+        items = value
+    if len(items) < 2 or any(not _valid_identity_token(item, pattern) for item in items):
+        return None
+    if len(set(items)) != len(items):
+        return None
+    return tuple(items)
+
+
+def _valid_paired_build_fields(
+    mapping: dict,
+    *,
+    require_firmware: bool = False,
+    require_calibration: bool = False,
+    from_csv: bool = False,
+) -> bool:
+    fw_profile = _optional_record_field(mapping, "firmware_profile", from_csv=from_csv)
+    fw_sha = _optional_record_field(mapping, "firmware_image_sha256", from_csv=from_csv)
+    has_fw = fw_profile is not None or fw_sha is not None
+    if require_firmware or has_fw:
+        if not (
+            _valid_identity_token(fw_profile, FIRMWARE_PROFILE_TOKEN)
+            and _valid_digest(fw_sha)
+        ):
+            return False
+    cal_id = _optional_record_field(mapping, "calibration_id", from_csv=from_csv)
+    cal_sha = _optional_record_field(mapping, "calibration_sha256", from_csv=from_csv)
+    has_cal = cal_id is not None or cal_sha is not None
+    if require_calibration or has_cal:
+        if not (
+            _valid_identity_token(cal_id, BUILD_ID_TOKEN)
+            and _valid_digest(cal_sha)
+        ):
+            return False
+    return not (has_fw and has_cal and fw_sha == cal_sha)
+
+
+def valid_release_target(
+    target: object, *, require_firmware: bool = False, require_calibration: bool = False,
+) -> bool:
+    """Validate the commissioned first-unit build identity bound to a ledger."""
+    if type(target) is not dict:
+        return False
+    scope = target.get("evidence_scope")
+    if scope is not None and scope != "fitted_unit":
+        return False
+    robot_id = target.get("robot_id")
+    assembly_id = target.get("assembly_id")
+    run_id = target.get("run_id")
+    if (robot_id != FIRST_UNIT_ROBOT_ID
+            or not _valid_identity_token(assembly_id, BUILD_ID_TOKEN)
+            or assembly_id.casefold() == FIRST_UNIT_ROBOT_ID
+            or not _valid_identity_token(run_id, BUILD_ID_TOKEN)):
+        return False
+    return _valid_paired_build_fields(
+        target,
+        require_firmware=require_firmware,
+        require_calibration=require_calibration,
+    )
+
+
+def is_historical_physical_receipt(
+    receipt: object, procedure_id: int | None = None,
+) -> bool:
+    """Identify historical receipts that require renewed fitted-unit binding."""
+    if type(receipt) is not dict:
+        return False
+    scope = receipt.get("evidence_scope")
+    if scope in HISTORICAL_EVIDENCE_SCOPES:
+        return True
+    if procedure_id in FITTED_UNIT_PROCEDURE_IDS and scope is None:
+        binding_keys = (
+            "robot_id", "assembly_id", "run_id",
+            "fixture_id", "fleet_id", "robot_ids",
+        )
+        return not any(receipt.get(key) not in (None, "") for key in binding_keys)
+    return False
+
+
+def _fitted_unit_target_matches(
+    signoff: dict,
+    release_target: object,
+    *,
+    require_firmware: bool,
+    require_calibration: bool,
+) -> bool:
+    if not valid_release_target(
+        release_target,
+        require_firmware=require_firmware,
+        require_calibration=require_calibration,
+    ):
+        return False
+    if any(
+        signoff.get(key) != release_target.get(key)
+        for key in ("robot_id", "assembly_id", "run_id")
+    ):
+        return False
+    if require_firmware and (
+        signoff.get("firmware_profile") != release_target.get("firmware_profile")
+        or signoff.get("firmware_image_sha256")
+        != release_target.get("firmware_image_sha256")
+    ):
+        return False
+    if require_calibration and (
+        signoff.get("calibration_id") != release_target.get("calibration_id")
+        or signoff.get("calibration_sha256") != release_target.get("calibration_sha256")
+    ):
+        return False
+    return True
+
+
+def _valid_fitted_unit_signoff(
+    receipt: dict, procedure_id: int | None, release_target: object,
+) -> bool:
+    if any(
+        receipt.get(key) not in (None, "")
+        for key in ("fixture_id", "fleet_id", "robot_ids", "assembly_ids")
+    ):
+        return False
+    robot_id = receipt.get("robot_id")
+    assembly_id = receipt.get("assembly_id")
+    run_id = receipt.get("run_id")
+    device_revision = receipt["device_revision"].strip().casefold()
+    if (robot_id != FIRST_UNIT_ROBOT_ID
+            or not _valid_identity_token(assembly_id, BUILD_ID_TOKEN)
+            or assembly_id.casefold() in {FIRST_UNIT_ROBOT_ID, device_revision}
+            or not _valid_identity_token(run_id, BUILD_ID_TOKEN)):
+        return False
+    need_fw = (
+        procedure_id in FIRMWARE_IMAGE_PROCEDURE_IDS
+        or receipt.get("firmware_profile") is not None
+        or receipt.get("firmware_image_sha256") is not None
+    )
+    need_cal = (
+        procedure_id in CALIBRATION_PROCEDURE_IDS
+        or receipt.get("calibration_id") is not None
+        or receipt.get("calibration_sha256") is not None
+    )
+    if not _valid_paired_build_fields(
+        receipt, require_firmware=need_fw, require_calibration=need_cal,
+    ):
+        return False
+    if release_target is not None:
+        return _fitted_unit_target_matches(
+            receipt,
+            release_target,
+            require_firmware=need_fw,
+            require_calibration=need_cal,
+        )
+    return True
+
+
+def _valid_fixture_signoff(receipt: dict) -> bool:
+    if any(
+        receipt.get(key) not in (None, "")
+        for key in ("robot_id", "assembly_id", "fleet_id", "robot_ids", "assembly_ids")
+    ):
+        return False
+    fixture_id = receipt.get("fixture_id")
+    device_revision = receipt["device_revision"].strip().casefold()
+    if (not _valid_identity_token(fixture_id, BUILD_ID_TOKEN)
+            or fixture_id.casefold() == device_revision):
+        return False
+    run_id = receipt.get("run_id")
+    if run_id is not None and not _valid_identity_token(run_id, BUILD_ID_TOKEN):
+        return False
+    return _valid_paired_build_fields(receipt)
+
+
+def _valid_fleet_signoff(receipt: dict) -> bool:
+    if any(
+        receipt.get(key) not in (None, "")
+        for key in ("robot_id", "assembly_id", "fixture_id")
+    ):
+        return False
+    if not _valid_identity_token(receipt.get("fleet_id"), BUILD_ID_TOKEN):
+        return False
+    robots = _parse_fleet_ids(
+        receipt.get("robot_ids"), from_csv=False, pattern=ROBOT_ID_TOKEN,
+    )
+    if robots is None:
+        return False
+    assemblies = receipt.get("assembly_ids")
+    if assemblies is not None:
+        parsed_assemblies = _parse_fleet_ids(
+            assemblies, from_csv=False, pattern=BUILD_ID_TOKEN,
+        )
+        if parsed_assemblies is None or len(parsed_assemblies) != len(robots):
+            return False
+    run_id = receipt.get("run_id")
+    if run_id is not None and not _valid_identity_token(run_id, BUILD_ID_TOKEN):
+        return False
+    return _valid_paired_build_fields(receipt)
+
+
+def _optional_binding_matches(
+    signoff: dict,
+    record: dict,
+    *,
+    from_csv: bool,
+    release_target: dict | None = None,
+    require_firmware: bool = False,
+    require_calibration: bool = False,
+) -> bool:
+    rec_fw_profile = _optional_record_field(record, "firmware_profile", from_csv=from_csv)
+    rec_fw_sha = _optional_record_field(
+        record, "firmware_image_sha256", from_csv=from_csv,
+    )
+    sign_fw_profile = signoff.get("firmware_profile")
+    sign_fw_sha = signoff.get("firmware_image_sha256")
+    any_fw = require_firmware or any(
+        val is not None for val in (rec_fw_profile, rec_fw_sha, sign_fw_profile, sign_fw_sha)
+    )
+    if any_fw:
+        if not (
+            _valid_identity_token(rec_fw_profile, FIRMWARE_PROFILE_TOKEN)
+            and _valid_digest(rec_fw_sha)
+            and rec_fw_profile == sign_fw_profile
+            and rec_fw_sha == sign_fw_sha
+        ):
+            return False
+        if release_target is not None and (
+            not valid_release_target(release_target, require_firmware=True)
+            or rec_fw_profile != release_target["firmware_profile"]
+            or rec_fw_sha != release_target["firmware_image_sha256"]
+        ):
+            return False
+    rec_cal_id = _optional_record_field(record, "calibration_id", from_csv=from_csv)
+    rec_cal_sha = _optional_record_field(record, "calibration_sha256", from_csv=from_csv)
+    sign_cal_id = signoff.get("calibration_id")
+    sign_cal_sha = signoff.get("calibration_sha256")
+    any_cal = require_calibration or any(
+        val is not None for val in (rec_cal_id, rec_cal_sha, sign_cal_id, sign_cal_sha)
+    )
+    if any_cal:
+        if not (
+            _valid_identity_token(rec_cal_id, BUILD_ID_TOKEN)
+            and _valid_digest(rec_cal_sha)
+            and rec_cal_id == sign_cal_id
+            and rec_cal_sha == sign_cal_sha
+        ):
+            return False
+        if release_target is not None and (
+            not valid_release_target(release_target, require_calibration=True)
+            or rec_cal_id != release_target["calibration_id"]
+            or rec_cal_sha != release_target["calibration_sha256"]
+        ):
+            return False
+    return not (any_fw and any_cal and rec_fw_sha == rec_cal_sha)
+
+
+def _record_binding_matches(
+    identifier: object,
+    signoff: dict,
+    record: dict,
+    *,
+    release_target: object,
+    from_csv: bool,
+) -> bool:
+    """Bind signoff, immutable record, and release target by evidence scope."""
+    proc_id = identifier if type(identifier) is int else None
+    rec_scope = _optional_record_field(record, "evidence_scope", from_csv=from_csv)
+    sign_scope = signoff.get("evidence_scope")
+    if rec_scope in HISTORICAL_EVIDENCE_SCOPES or sign_scope in HISTORICAL_EVIDENCE_SCOPES:
+        return False
+    if proc_id in FITTED_UNIT_PROCEDURE_IDS or sign_scope == "fitted_unit":
+        if release_target is None or rec_scope != "fitted_unit":
+            return False
+        if not valid_physical_signoff(
+            signoff, procedure_id=proc_id, release_target=release_target,
+        ):
+            return False
+        if any(
+            _optional_record_field(record, key, from_csv=from_csv) is not None
+            for key in ("fixture_id", "fleet_id", "robot_ids", "assembly_ids")
+        ):
+            return False
+        if any(
+            record.get(key) != signoff.get(key)
+            or record.get(key) != release_target.get(key)
+            for key in ("robot_id", "assembly_id", "run_id")
+        ):
+            return False
+        return _optional_binding_matches(
+            signoff,
+            record,
+            from_csv=from_csv,
+            release_target=release_target,
+            require_firmware=proc_id in FIRMWARE_IMAGE_PROCEDURE_IDS,
+            require_calibration=proc_id in CALIBRATION_PROCEDURE_IDS,
+        )
+    if proc_id in FLEET_PROCEDURE_IDS or sign_scope == "fleet":
+        if rec_scope != "fleet" or not valid_physical_signoff(signoff, procedure_id=proc_id):
+            return False
+        if any(
+            _optional_record_field(record, key, from_csv=from_csv) is not None
+            for key in ("robot_id", "assembly_id", "fixture_id")
+        ):
+            return False
+        if record.get("fleet_id") != signoff.get("fleet_id"):
+            return False
+        sign_robots = _parse_fleet_ids(
+            signoff.get("robot_ids"), from_csv=False, pattern=ROBOT_ID_TOKEN,
+        )
+        rec_robots = _parse_fleet_ids(
+            record.get("robot_ids"), from_csv=from_csv, pattern=ROBOT_ID_TOKEN,
+        )
+        if sign_robots is None or rec_robots != sign_robots:
+            return False
+        rec_assemblies = _optional_record_field(record, "assembly_ids", from_csv=from_csv)
+        sign_assemblies = signoff.get("assembly_ids")
+        if rec_assemblies is not None or sign_assemblies is not None:
+            parsed_sign = _parse_fleet_ids(
+                sign_assemblies, from_csv=False, pattern=BUILD_ID_TOKEN,
+            )
+            parsed_rec = _parse_fleet_ids(
+                rec_assemblies, from_csv=from_csv, pattern=BUILD_ID_TOKEN,
+            )
+            if (parsed_sign is None or parsed_rec != parsed_sign
+                    or len(parsed_sign) != len(sign_robots)):
+                return False
+        rec_run = _optional_record_field(record, "run_id", from_csv=from_csv)
+        if rec_run != signoff.get("run_id"):
+            return False
+        return _optional_binding_matches(signoff, record, from_csv=from_csv)
+    if proc_id in FIXTURE_PROCEDURE_IDS or sign_scope == "fixture":
+        if rec_scope != "fixture" or not valid_physical_signoff(signoff, procedure_id=proc_id):
+            return False
+        if any(
+            _optional_record_field(record, key, from_csv=from_csv) is not None
+            for key in ("robot_id", "assembly_id", "fleet_id", "robot_ids", "assembly_ids")
+        ):
+            return False
+        if record.get("fixture_id") != signoff.get("fixture_id"):
+            return False
+        rec_run = _optional_record_field(record, "run_id", from_csv=from_csv)
+        if rec_run != signoff.get("run_id"):
+            return False
+        return _optional_binding_matches(signoff, record, from_csv=from_csv)
+    return rec_scope is None
+
+
+def verified_procedure_record(
+    row: dict, sha: str, lookup=github_json, *, release_target: object = None,
+) -> bool:
     """Require the immutable data file to identify the measured procedure.
 
     Existence of an unrelated nonempty docs/records file is insufficient.
@@ -489,6 +894,7 @@ def verified_procedure_record(row: dict, sha: str, lookup=github_json) -> bool:
             or not isinstance(file.get("content"), str)
             or not 0 < file.get("size", 0) <= 1_000_000):
         return False
+    is_csv = False
     try:
         raw = base64.b64decode("".join(file["content"].split()), validate=True)
         if len(raw) != file["size"]:
@@ -504,6 +910,7 @@ def verified_procedure_record(row: dict, sha: str, lookup=github_json) -> bool:
             return False
         content = raw.decode("utf-8-sig")
         if urlsplit(url).path.lower().endswith(".csv"):
+            is_csv = True
             reader = csv.DictReader(io.StringIO(content), strict=True)
             if (not reader.fieldnames
                     or any(not field or field != field.strip()
@@ -559,6 +966,13 @@ def verified_procedure_record(row: dict, sha: str, lookup=github_json) -> bool:
         and record.get("device_revision") == signoff.get("device_revision")
         and valid_date and tested_on == signoff.get("tested_on")
         and has_measurement
+        and _record_binding_matches(
+            identifier,
+            signoff,
+            record,
+            release_target=release_target,
+            from_csv=is_csv,
+        )
     )
 
 def verified_manual_review(row: dict, sha: str, lookup=github_json) -> bool:
@@ -599,11 +1013,16 @@ def verified_manual_review(row: dict, sha: str, lookup=github_json) -> bool:
     )
 
 
-def valid_physical_signoff(receipt: object) -> bool:
-    """Operator identity and actual carrier revision are mandatory metadata.
+def valid_physical_signoff(
+    receipt: object,
+    *,
+    procedure_id: int | None = None,
+    release_target: object = None,
+) -> bool:
+    """Validate operator, carrier revision, and scope-appropriate build identity.
 
-    Live record existence is checked separately; these string checks alone
-    cannot attest to an instrument, measured force, stopping distance or cell.
+    Live record existence is checked separately; these checks alone cannot
+    attest to an instrument, measured force, stopping distance or cell.
     """
     if not isinstance(receipt, dict) or receipt.get("result") != "pass":
         return False
@@ -615,7 +1034,35 @@ def valid_physical_signoff(receipt: object) -> bool:
         value = receipt.get(name)
         if not isinstance(value, str) or value.strip().casefold() in placeholders:
             return False
-    return True
+    scope = receipt.get("evidence_scope")
+    if scope in HISTORICAL_EVIDENCE_SCOPES:
+        return False
+    if procedure_id in FITTED_UNIT_PROCEDURE_IDS:
+        return scope == "fitted_unit" and _valid_fitted_unit_signoff(
+            receipt, procedure_id, release_target,
+        )
+    if procedure_id in FLEET_PROCEDURE_IDS:
+        return scope == "fleet" and _valid_fleet_signoff(receipt)
+    if procedure_id in FIXTURE_PROCEDURE_IDS:
+        if scope == "fixture":
+            return _valid_fixture_signoff(receipt)
+        if scope == "fitted_unit":
+            return _valid_fitted_unit_signoff(receipt, procedure_id, release_target)
+        return False
+    if scope is None:
+        binding_keys = (
+            "robot_id", "assembly_id", "run_id", "fixture_id", "fleet_id",
+            "robot_ids", "assembly_ids", "firmware_profile",
+            "firmware_image_sha256", "calibration_id", "calibration_sha256",
+        )
+        return not any(receipt.get(key) not in (None, "") for key in binding_keys)
+    if scope == "fitted_unit":
+        return _valid_fitted_unit_signoff(receipt, procedure_id, release_target)
+    if scope == "fixture":
+        return _valid_fixture_signoff(receipt)
+    if scope == "fleet":
+        return _valid_fleet_signoff(receipt)
+    return False
 
 
 def _procedure_policy_error(row: dict, identifier: int, gate: str) -> str | None:
@@ -647,6 +1094,9 @@ def audit(ledger: dict, lookup=github_json) -> list[str]:
     if type(rows) is not list:
         return ["incomplete procedure ledger: missing procedures array"]
     errors: list[str] = []
+    release_target = ledger.get("release_target")
+    if release_target is not None and not valid_release_target(release_target):
+        errors.append("incomplete procedure ledger: invalid release_target")
     states = {"OPEN", "TESTED", "MEASURED", "QUALIFIED"}
     for row in rows:
         if type(row) is not dict:
@@ -701,13 +1151,36 @@ def audit(ledger: dict, lookup=github_json) -> list[str]:
             errors.append(f"procedure {identifier}: CI lookup failed: {type(exc).__name__}")
         if row.get("gate") in {"MEASURED", "QUALIFIED"}:
             measurement = row.get("physical_measurement_receipt")
-            if not valid_physical_signoff(measurement):
+            needs_fitted_unit = (
+                identifier in FITTED_UNIT_PROCEDURE_IDS
+                or (isinstance(measurement, dict)
+                    and measurement.get("evidence_scope") == "fitted_unit")
+            )
+            if is_historical_physical_receipt(measurement, identifier):
+                binding = "fitted-unit" if needs_fitted_unit else "scope"
+                errors.append(
+                    f"procedure {identifier}: incomplete physical signoff: "
+                    f"historical record requires renewed {binding} binding"
+                )
+                continue
+            if needs_fitted_unit and release_target is None:
+                errors.append(
+                    f"procedure {identifier}: incomplete physical signoff: "
+                    "missing commissioned release_target for fitted-unit procedure"
+                )
+                continue
+            if not valid_physical_signoff(
+                measurement,
+                procedure_id=identifier,
+                release_target=release_target if needs_fitted_unit else None,
+            ):
                 errors.append(f"procedure {identifier}: incomplete physical signoff")
                 continue
             try:
                 signoff = row.get("physical_measurement_receipt")
                 evidence_sha = physical_record_revision(signoff, sha)
-                if (not verified_procedure_record(row, sha, lookup)
+                if (not verified_procedure_record(
+                        row, sha, lookup, release_target=release_target)
                         or not verified_regular_record_path(
                             signoff["raw_data_url"], evidence_sha, lookup)):
                     errors.append(f"procedure {identifier}: immutable physical record not matched")
