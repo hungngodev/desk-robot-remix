@@ -2922,6 +2922,14 @@ class NativeOmniSession:
                     self.wire.response_id, self._generation, time.monotonic(),
                 )
                 self._voice_timing.pcm_ready = None
+                playback = self._head_playback
+                if (previous_response is not None and playback is not None
+                        and playback.response_id == previous_response
+                        and self.conn.client_is_speaking):
+                    try:
+                        self._enqueue_outgoing_nowait(previous_response, None)
+                    except asyncio.QueueFull as exc:
+                        raise RuntimeError("Native replacement could not queue STOP") from exc
             if kind == "response.listen" and self.wire.model_listen_current(event):
                 # Only current native model silence counts. A reordered old
                 # listen decision must not describe this human/camera turn.
@@ -3107,6 +3115,12 @@ class NativeOmniSession:
             and playback.response_id == self.wire.response_id
         )
 
+    def _audio_response_current(self, response_id: str, generation: int) -> bool:
+        return (
+            not self.closed and generation == self._generation
+            and response_id in (self.wire.response_id, self._tool_audio_response_id)
+        )
+
     def accept_head_i2s_progress(self, event: dict) -> bool:
         """Admit current digital telemetry, never physical speaker playback."""
         import desk_robot_bridge as bridge
@@ -3161,11 +3175,24 @@ class NativeOmniSession:
                     continue
                 if response_id != current_response:
                     continue
+                if (current_response is not None
+                        and not self._audio_response_current(response_id, generation)):
+                    self._tool_reply_pending.pop(response_id, None)
+                    self._native_output_words.pop(response_id, None)
+                    if generation == self._generation:
+                        if await self._send_replacement_stop_state(generation) is False:
+                            raise RuntimeError("Superseded native audio could not stop")
+                    framer.reset()
+                    current_response = None
+                    sent_audio = False
+                    fully_sent = True
+                    continue
                 if current_response is not None and generation == self._generation:
                     tail = framer.padded_tail()
                     if tail:
                         delivered = await self._send_device_opus(
-                            encoder.encode(tail, FRAME_SAMPLES), generation
+                            encoder.encode(tail, FRAME_SAMPLES), generation,
+                            response_id=response_id,
                         )
                         if delivered and not sent_audio and generation == self._generation:
                             self._voice_timing.first_opus(
@@ -3174,7 +3201,12 @@ class NativeOmniSession:
                         sent_audio = delivered or sent_audio
                         fully_sent = fully_sent and delivered
                     stop_sent = await self._send_device_state("stop", generation)
-                    if (stop_sent is not False and generation == self._generation
+                    if (not self._audio_response_current(response_id, generation)
+                            and generation == self._generation):
+                        if await self._send_replacement_stop_state(generation) is False:
+                            raise RuntimeError("Superseded native audio could not stop")
+                    if (stop_sent is not False
+                            and self._audio_response_current(response_id, generation)
                             and current_response):
                         # A START and STOP without even one transmitted Opus
                         # packet is NOT speech. Do not put its model text in
@@ -3191,6 +3223,9 @@ class NativeOmniSession:
                         # of whether audio actually reached the head.
                         if current_response == self._tool_audio_response_id:
                             self._tool_speech_turn = None
+                    else:
+                        self._tool_reply_pending.pop(response_id, None)
+                        self._native_output_words.pop(response_id, None)
                 framer.reset()
                 current_response = None
                 sent_audio = False
@@ -3238,7 +3273,9 @@ class NativeOmniSession:
                 generation = self._generation
                 playback_id = self._begin_head_playback(response_id, generation)
                 playback = self._head_playback if playback_id else None
-                started = await self._send_device_state("start", generation)
+                started = await self._send_device_state(
+                    "start", generation, response_id=response_id,
+                )
                 if started is False:
                     if playback is not None and self._head_playback is playback:
                         self._clear_head_playback()
@@ -3250,22 +3287,29 @@ class NativeOmniSession:
                     continue
             framer.append(chunk24k)
             while framer.has_frame() and generation == self._generation:
-                frame = framer.pop_frame()
-                delivered = await self._send_device_opus(
-                    encoder.encode(frame, FRAME_SAMPLES), generation
-                )
+                delivered = False
+                if self._audio_response_current(response_id, generation):
+                    frame = framer.pop_frame()
+                    delivered = await self._send_device_opus(
+                        encoder.encode(frame, FRAME_SAMPLES), generation,
+                        response_id=response_id,
+                    )
                 if delivered and not sent_audio and generation == self._generation:
                     self._voice_timing.first_opus(response_id, generation, time.monotonic())
                 sent_audio = sent_audio or delivered
                 fully_sent = fully_sent and delivered
-                if not delivered:
+                obsolete = not self._audio_response_current(response_id, generation)
+                if not delivered or obsolete:
                     # Once a physical Opus frame is refused, never resume
                     # this same reply mid-sentence after VAD/consent changes.
                     # Human barge may already own STOP under a new generation.
                     if generation == self._generation:
-                        stopped = await self._send_device_state(
-                            "stop", generation
-                        )
+                        if obsolete:
+                            stopped = await self._send_replacement_stop_state(generation)
+                            if stopped is False:
+                                raise RuntimeError("Superseded native audio could not stop")
+                        else:
+                            stopped = await self._send_device_state("stop", generation)
                         if (stopped is not False
                                 and response_id == self._tool_audio_response_id):
                             self._tool_speech_turn = None
@@ -3290,9 +3334,12 @@ class NativeOmniSession:
 
     async def _send_device_state(
         self, state: str, generation: int, *, flush: bool = False,
+        response_id: str | None = None,
     ) -> bool:
         global _output_owner, _last_passive_speech_started_at
-        if self.closed or generation != self._generation:
+        if (self.closed or generation != self._generation
+                or (state == "start" and response_id is not None
+                    and not self._audio_response_current(response_id, generation))):
             return False
         import desk_robot_bridge as bridge
         if bridge.connections.get(self.device) is not self.conn:
@@ -3346,6 +3393,8 @@ class NativeOmniSession:
                 direct_required = self._pet_quiet or not self._pet_autonomy_enabled
                 if (self.closed or generation != self._generation
                         or self._external_speech_active
+                        or (state == "start" and response_id is not None
+                            and not self._audio_response_current(response_id, generation))
                         or (state == "start" and self._monitor_lost)
                         or (state == "start" and not passive_start
                             and not direct_reply)
@@ -3412,10 +3461,14 @@ class NativeOmniSession:
                     _output_owner = None
         return True
 
-    async def _send_device_opus(self, packet: bytes, generation: int) -> bool:
+    async def _send_device_opus(
+        self, packet: bytes, generation: int, *, response_id: str | None = None,
+    ) -> bool:
         global _output_owner
         if (self.closed
                 or generation != self._generation
+                or (response_id is not None
+                    and not self._audio_response_current(response_id, generation))
                 or self._external_speech_active
                 or self._monitor_lost
                 or ((self._pet_quiet or not self._pet_autonomy_enabled)
@@ -3434,6 +3487,8 @@ class NativeOmniSession:
                 # before every 60 ms packet, not just the TTS START frame.
                 if (self.closed
                         or generation != self._generation
+                        or (response_id is not None
+                            and not self._audio_response_current(response_id, generation))
                         or self._external_speech_active
                         or self._monitor_lost
                         or ((self._pet_quiet or not self._pet_autonomy_enabled)
