@@ -27,6 +27,11 @@ from io import BytesIO
 
 from aiohttp import web
 from desk_robot_json_strict import loads_strict
+from desk_robot_voice_intents import (
+    continuous_clock_supported,
+    continuous_monotonic,
+    fuel_sample_fresh,
+)
 
 try:
     from desk_robot.duplex_turn_arbiter import StopLatencyRecorder, StopLatencyTrace
@@ -969,12 +974,108 @@ def encode_opus(audio):
     return frames
 
 
-async def transmit(conn, text, frames, *, passive: bool = False):
+_MAX_CLAIM_GRANT_AGE_S = 60.0
+_ALLOWED_CLAIM_GRANT_KEYS = frozenset({
+    "claim_kind",
+    "device_id",
+    "lease_id",
+    "source_age_s",
+    "max_age_s",
+    "started_mono",
+    "started_cont",
+    "turn_id",
+})
+_REQUIRED_CLAIM_GRANT_KEYS = frozenset({
+    "claim_kind",
+    "device_id",
+    "lease_id",
+    "source_age_s",
+    "max_age_s",
+    "started_mono",
+})
+
+
+def _valid_claim_clock(value: object) -> bool:
+    return type(value) in (int, float) and math.isfinite(float(value)) and float(value) >= 0.0
+
+
+def validated_claim_grant(
+    raw: object, *, device_id: str, lease_id: str | None,
+) -> dict[str, object]:
+    """Validate an immutable measured-speech claim grant bound to device & lease."""
+    if type(raw) is not dict:
+        raise ValueError("Speech claim_grant must be a JSON object")
+    keys = set(raw)
+    if keys - _ALLOWED_CLAIM_GRANT_KEYS or not (_REQUIRED_CLAIM_GRANT_KEYS <= keys):
+        raise ValueError("Invalid speech claim_grant fields")
+    kind = raw["claim_kind"]
+    if type(kind) is not str or not kind:
+        raise ValueError("Invalid speech claim_grant kind")
+    if raw["device_id"] != device_id:
+        raise RuntimeError("Speech claim_grant device mismatch")
+    if type(raw["lease_id"]) is not str or not raw["lease_id"] or raw["lease_id"] != lease_id:
+        raise RuntimeError("Speech claim_grant lease mismatch")
+    if "turn_id" in raw and (type(raw["turn_id"]) is not int or raw["turn_id"] < 0):
+        raise ValueError("Invalid speech claim_grant turn_id")
+    source_age_s = raw["source_age_s"]
+    max_age_s = raw["max_age_s"]
+    started_mono = raw["started_mono"]
+    started_cont = raw.get("started_cont")
+    if (
+        not _valid_claim_clock(source_age_s)
+        or not _valid_claim_clock(max_age_s)
+        or not 0.0 < float(max_age_s) <= _MAX_CLAIM_GRANT_AGE_S
+        or not _valid_claim_clock(started_mono)
+    ):
+        raise ValueError("Invalid or non-finite speech claim_grant timing")
+    if continuous_clock_supported():
+        if not _valid_claim_clock(started_cont):
+            raise ValueError("Missing suspend-aware clock in speech claim_grant")
+    elif started_cont is not None and not _valid_claim_clock(started_cont):
+        raise ValueError("Invalid continuous clock in speech claim_grant")
+    return {
+        "claim_kind": kind,
+        "device_id": device_id,
+        "lease_id": lease_id,
+        "source_age_s": float(source_age_s),
+        "max_age_s": float(max_age_s),
+        "started_mono": float(started_mono),
+        "started_cont": float(started_cont) if started_cont is not None else None,
+        **({"turn_id": raw["turn_id"]} if "turn_id" in raw else {}),
+    }
+
+
+def claim_grant_fresh(grant: dict[str, object]) -> bool:
+    """True only while original source age + awake/sleep elapsed < max_age_s."""
+    return fuel_sample_fresh(
+        grant["source_age_s"],
+        grant["started_mono"],
+        grant["started_cont"],
+        now_mono=time.monotonic(),
+        now_cont=continuous_monotonic(),
+        max_age_s=grant["max_age_s"],
+    )
+
+
+async def transmit(
+    conn, text, frames, *, passive: bool = False, claim_grant: dict | None = None,
+):
     from core.handle.sendAudioHandle import send_tts_message
 
     global active_device_id
     if type(passive) is not bool:
         raise ValueError("Passive speech flag must be a boolean")
+    validated_claim = (
+        validated_claim_grant(claim_grant, device_id=conn.device_id, lease_id=lease_token)
+        if claim_grant is not None
+        else None
+    )
+
+    def claim_allows_send() -> bool:
+        return validated_claim is None or claim_grant_fresh(validated_claim)
+
+    if not claim_allows_send():
+        raise RuntimeError("Speech claim deadline expired before decoder transmission")
     if conn.conn_from_mqtt_gateway:
         raise ValueError("Speech bridge currently requires direct Xiaozhi WebSocket transport")
     # This is the SAME physical decoder used by native MiniCPM. Preserve
@@ -992,12 +1093,15 @@ async def transmit(conn, text, frames, *, passive: bool = False):
         if not leased:
             raise RuntimeError("Live human/native tool speech owns the Xiaozhi speaker")
     if (generation != interrupt_generation.get(conn.device_id, 0)
-            or coordinated_speech_preempted()):
-        # The lease succeeded, but a real human started speaking while
-        # awaiting it. Release it BEFORE raising; never reset that abort.
+            or coordinated_speech_preempted()
+            or not claim_allows_send()):
+        # The lease succeeded, but a real human started speaking or the
+        # measured claim expired while awaiting it. Release it BEFORE raising.
         if leased:
             await native.end_external_speech(conn)
-        raise RuntimeError("Speech interrupted before the speaker lease started")
+        raise RuntimeError(
+            "Speech interrupted or claim expired before the speaker lease started"
+        )
     active_device_id = conn.device_id
     voice_frames.pop(conn.device_id, None)
     voice_last_frame_at.pop(conn.device_id, None)
@@ -1014,11 +1118,24 @@ async def transmit(conn, text, frames, *, passive: bool = False):
             else:
                 await send_tts_message(conn, state, content)
         if leased and callable(control):
-            await control(conn, generation, deliver)
+            await control(
+                conn,
+                generation,
+                deliver,
+                **(
+                    {"pre_send_check": claim_allows_send}
+                    if validated_claim is not None
+                    else {}
+                ),
+            )
         else:
+            if not claim_allows_send():
+                raise RuntimeError("Speech claim deadline expired before TTS control send")
             await deliver()
 
     try:
+        if not claim_allows_send():
+            raise RuntimeError("Speech claim deadline expired before START")
         await send_control("start")
         if passive:
             record_passive = getattr(native, "record_external_passive_start", None)
@@ -1031,23 +1148,36 @@ async def transmit(conn, text, frames, *, passive: bool = False):
         # Never publish even the old caption or subsequent Opus in that case.
         if (conn.client_abort
                 or generation != interrupt_generation.get(conn.device_id, 0)
-                or not muted(conn.device_id) or coordinated_speech_preempted()):
-            raise RuntimeError("Speech interrupted before the first sentence")
+                or not muted(conn.device_id) or coordinated_speech_preempted()
+                or not claim_allows_send()):
+            raise RuntimeError("Speech interrupted or claim expired before the first sentence")
         await send_control("sentence_start", text)
         for packet in frames:
             if (conn.client_abort
                     or generation != interrupt_generation.get(conn.device_id, 0)
-                    or not muted(conn.device_id) or coordinated_speech_preempted()):
-                raise RuntimeError("Speech interrupted or session expired")
+                    or not muted(conn.device_id) or coordinated_speech_preempted()
+                    or not claim_allows_send()):
+                raise RuntimeError("Speech interrupted, expired or session closed")
             # Reuse the firmware's existing 16 kHz mono, 60 ms Opus
             # framing. The native adapter already owns the device send lock:
             # a human STOP must not race past an in-flight Mac Opus packet.
             send_native = getattr(native, "send_external_opus", None)
             packet_started = time.monotonic()
             if leased and callable(send_native):
-                await send_native(conn, packet, generation)
+                await send_native(
+                    conn,
+                    packet,
+                    generation,
+                    **(
+                        {"pre_send_check": claim_allows_send}
+                        if validated_claim is not None
+                        else {}
+                    ),
+                )
             else:
                 async with _fallback_device_send_lock(conn.device_id):
+                    if not claim_allows_send():
+                        raise RuntimeError("Speech claim deadline expired before Opus packet")
                     await conn.websocket.send(packet)
             conn.last_activity_time = time.time() * 1000
             # Transport time already consumed part of this 60 ms frame.
@@ -1289,6 +1419,15 @@ async def _handle_speak(request):
     if not isinstance(text, str) or not 1 <= len(text) <= 2000:
         raise ValueError("Speech text must be 1..2000 characters")
     audio = wav_audio(body.get("wav_base64"))
+    claim_grant = (
+        validated_claim_grant(
+            body["claim_grant"], device_id=device, lease_id=request_token,
+        )
+        if "claim_grant" in body
+        else None
+    )
+    if claim_grant is not None and not claim_grant_fresh(claim_grant):
+        raise RuntimeError("Speech claim deadline expired before queue admission")
     # Snapshot before the potentially long speaker queue and Opus encoding.
     # Never clear a more recent interrupt by beginning an obsolete request.
     generation = interrupt_generation.get(device, 0)
@@ -1296,21 +1435,27 @@ async def _handle_speak(request):
         if (lease_stopping or not muted(device) or connections.get(device) is not connection
                 or coordinated_speech_preempted()
                 or request_token != lease_token
-                or generation != interrupt_generation.get(device, 0)):
-            raise RuntimeError("Coordinated session stopped, interrupted or robot disconnected")
+                or generation != interrupt_generation.get(device, 0)
+                or (claim_grant is not None and not claim_grant_fresh(claim_grant))):
+            raise RuntimeError(
+                "Coordinated session stopped, interrupted, expired or robot disconnected"
+            )
         async with asyncio.timeout(40):
             frames = await encode_opus_owned(audio)
             if (lease_stopping or not muted(device) or connections.get(device) is not connection
                     or coordinated_speech_preempted()
                     or request_token != lease_token
-                    or generation != interrupt_generation.get(device, 0)):
+                    or generation != interrupt_generation.get(device, 0)
+                    or (claim_grant is not None and not claim_grant_fresh(claim_grant))):
                 raise RuntimeError(
-                    "Coordinated session stopped, interrupted or robot disconnected"
+                    "Coordinated session stopped, interrupted, expired or robot disconnected"
                 )
+            transmit_kwargs: dict[str, object] = {}
             if lease_passive:
-                await transmit(connection, text, frames, passive=True)
-            else:
-                await transmit(connection, text, frames)
+                transmit_kwargs["passive"] = True
+            if claim_grant is not None:
+                transmit_kwargs["claim_grant"] = claim_grant
+            await transmit(connection, text, frames, **transmit_kwargs)
     return web.json_response({
         "device_id": device, "transmitted": True,
         "physical_playback_verified": False,
