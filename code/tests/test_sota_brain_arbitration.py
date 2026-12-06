@@ -7,6 +7,7 @@ import time
 from io import BytesIO
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from desk_robot.brain_arbiter import (
     BrainRegionSnapshot,
@@ -752,11 +753,16 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
     from desk_robot.api import create_app
     from desk_robot.pet import SceneChange, continuous_monotonic
     from desk_robot.simulator import SimulatedSpeaker
-    from fastapi.testclient import TestClient
 
     fleet.memory_dir = tmp_path / "mem"
     app = create_app(fleet)
-    with TestClient(app) as client:
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
         rt = app.state.runtime
         settings = rt.settings
         settings.mode = "hardware"
@@ -832,7 +838,7 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         assert pet.proactive_bids.active_bid_for_robot("robot-01") is not None
         now_us = int(time_mod.monotonic() * 1_000_000)
         tool_headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
-        resp = client.post(
+        resp = await client.post(
             "/v1/pet/robot-01/omni-heard",
             headers=tool_headers,
             json={
@@ -859,7 +865,7 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
             camera_derived=False,
         )
         now3_us = int(time_mod.monotonic() * 1_000_000)
-        resp2 = client.post(
+        resp2 = await client.post(
             "/v1/pet/robot-01/omni-heard",
             headers=tool_headers,
             json={
@@ -957,7 +963,6 @@ async def _run_drx3218_schedule(
 
     from desk_robot import pet as pet_module
     from desk_robot.api import create_app
-    from fastapi.testclient import TestClient
 
     run_fleet = copy.deepcopy(fleet)
 
@@ -984,7 +989,14 @@ async def _run_drx3218_schedule(
     trace: list[tuple[object, ...]] = []
     tool_headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
 
-    with TestClient(app) as client:
+    # Keep lifespan and ASGI client on the active pytest-asyncio event loop.
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
         rt = app.state.runtime
         settings = rt.settings
         settings.mode = "hardware"
@@ -1337,7 +1349,7 @@ async def _run_drx3218_schedule(
                             else "Not now, stop asking."
                         )
                         us = int(now_mono() * 1_000_000)
-                        resp = client.post(
+                        resp = await client.post(
                             "/v1/pet/robot-01/omni-heard",
                             headers=tool_headers,
                             json={
@@ -1356,7 +1368,7 @@ async def _run_drx3218_schedule(
                                 == prior_streak + 1
                             )
                             event_id_seq[0] += 1
-                            late = client.post(
+                            late = await client.post(
                                 "/v1/pet/robot-01/omni-heard",
                                 headers=tool_headers,
                                 json={
@@ -1380,7 +1392,7 @@ async def _run_drx3218_schedule(
                         # Bare backchannel keeps bid open; sweep after 60s advances once.
                         event_id_seq[0] += 1
                         us = int(now_mono() * 1_000_000)
-                        bc = client.post(
+                        bc = await client.post(
                             "/v1/pet/robot-01/omni-heard",
                             headers=tool_headers,
                             json={
@@ -1579,3 +1591,77 @@ def test_drx3218_binary_exact_fuel_boundary_0499_0500_0501(
     # Suspend-only advance on continuous clock alone also trips exact 0.500 boundary.
     now_val[0] = 1000.0
     assert ev.permitted() is expected_permitted
+
+
+@pytest.mark.asyncio
+async def test_drx3218_pet_cross_loop_persist_and_close_regression(fleet, tmp_path, monkeypatch):
+    """Cross-loop _cooldown_persist_task must never crash another loop's schedule or close()."""
+    import copy
+    import json as json_mod
+    import threading
+
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
+
+    hw_fleet = copy.deepcopy(fleet)
+    hw_fleet.mode = "hardware"
+    hw_fleet.memory_dir = tmp_path / "cross_loop_mem"
+    hw_fleet.memory_dir.mkdir(parents=True, exist_ok=True)
+    memory = MemoryStore(hw_fleet.memory_dir, [r.id for r in hw_fleet.robots])
+    conversation = Conversation(hw_fleet, SimpleNamespace(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(hw_fleet, {}, conversation, memory, SimulatedScene())
+
+    entered = threading.Event()
+    release = threading.Event()
+    original_commit = pet._commit_fleet_cooldowns_sync
+    foreign_errors: list[BaseException] = []
+    foreign_started = threading.Event()
+
+    def gated_commit(write_seq, path, payload):
+        if threading.get_ident() != threading.main_thread().ident:
+            entered.set()
+            assert release.wait(timeout=5.0)
+        original_commit(write_seq, path, payload)
+
+    monkeypatch.setattr(pet, "_commit_fleet_cooldowns_sync", gated_commit)
+
+    def run_foreign_loop() -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            async def trigger() -> None:
+                pet._social_last_started = time.monotonic()
+                pet._schedule_persist_fleet_cooldowns()
+                foreign_started.set()
+                if pet._cooldown_persist_task is not None:
+                    await asyncio.gather(pet._cooldown_persist_task, return_exceptions=True)
+
+            loop.run_until_complete(trigger())
+        except BaseException as exc:  # pragma: no cover - asserted empty below
+            foreign_errors.append(exc)
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=run_foreign_loop, daemon=True)
+    thread.start()
+    assert foreign_started.wait(timeout=5.0)
+    assert entered.wait(timeout=5.0)
+    try:
+        # While foreign-loop _cooldown_persist_task is still in flight inside
+        # asyncio.to_thread, another loop must persist and close() without error.
+        assert pet._cooldown_persist_task is not None
+        assert not pet._cooldown_persist_task.done()
+        monkeypatch.setattr(pet, "_commit_fleet_cooldowns_sync", original_commit)
+        pet._group_last_spoken = time.monotonic()
+        pet._schedule_persist_fleet_cooldowns()
+        await pet.close()
+    finally:
+        release.set()
+        thread.join(timeout=5.0)
+
+    assert not foreign_errors
+    cooldown_file = hw_fleet.memory_dir / ".fleet_speech_cooldowns.json"
+    assert cooldown_file.is_file()
+    persisted = json_mod.loads(cooldown_file.read_text(encoding="utf-8"))
+    assert "group_last_spoken_wall" in persisted
