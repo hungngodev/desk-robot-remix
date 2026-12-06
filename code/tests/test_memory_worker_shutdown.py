@@ -237,3 +237,92 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
             await asyncio.gather(pending, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
+    monkeypatch, settings, tmp_path,
+):
+    """Blocked group memory reads outlive Conversation.stop() and drain at shutdown (#429)."""
+    from threading import Lock
+    from types import SimpleNamespace
+
+    from desk_robot import memory_worker
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.runtime import Runtime
+    from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+
+    writer = OptionalMemoryWriter(1)
+    monkeypatch.setattr(memory_worker, "optional_memory_writer", writer)
+    entered, release, finished = Event(), Event(), Event()
+    closed_order = []
+
+    class BlockingMemory(MemoryStore):
+        def search(self, robot_id: str, query: str, limit: int = 3):
+            entered.set()
+            assert release.wait(5), "Test did not release blocked group memory read"
+            finished.set()
+            return []
+
+    memory = BlockingMemory(tmp_path, [robot.id for robot in settings.robots])
+    conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+
+    async def run():
+        async def noop():
+            return None
+
+        runtime = Runtime.__new__(Runtime)
+        runtime.settings = settings
+        runtime.coordinator = SimpleNamespace(close=noop, shutdown_stop_failures={})
+        runtime.pet = SimpleNamespace(close=noop)
+        runtime.conversation = conv
+        runtime.client = SimpleNamespace(aclose=noop)
+        runtime.memory_admission = SimpleNamespace(
+            has_pending=lambda: False,
+            seal_and_drain=lambda **_kw: asyncio.sleep(0, result=True),
+            close=lambda: closed_order.append("mem_admission_closed"),
+        )
+        runtime.multimodal = None
+        runtime._voice_task = None
+        runtime._room_dispatch_lock = Lock()
+        runtime._room_dispatch_pending = None
+
+        real_wait = asyncio.wait
+
+        async def fast_memory_deadline(fs, *, timeout=None, **kwargs):
+            if timeout == 4.0 and getattr(runtime, "_unsettled_memory_drain", None) is not None:
+                timeout = 0.05
+            return await real_wait(fs, timeout=timeout, **kwargs)
+
+        monkeypatch.setattr("desk_robot.runtime.asyncio.wait", fast_memory_deadline)
+        task = asyncio.create_task(conv.run(["robot-01", "robot-02"], "hello", 2))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            # Conversation.stop() stays fast and does not wait on blocked SQLite read thread.
+            await asyncio.wait_for(conv.stop(), timeout=1.0)
+            assert conv.has_pending_memory_reads() is True
+            assert not finished.is_set()
+
+            with pytest.raises(
+                TimeoutError,
+                match="Optional memory writes shutdown unconfirmed; process shutdown unconfirmed",
+            ):
+                await runtime.close()
+            assert runtime.process_shutdown_confirmed is False
+            assert conv.has_pending_memory_reads() is True
+            assert closed_order == []
+
+            release.set()
+            await runtime.close()
+            assert finished.is_set()
+            assert conv.has_pending_memory_reads() is False
+            assert runtime.process_shutdown_confirmed is True
+            assert closed_order == ["mem_admission_closed"]
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.to_thread(writer.close)
+
+    asyncio.run(run())
