@@ -260,13 +260,17 @@ class BodyControl {
   bool configure_wheel_pose(const WheelPoseIntegrator::Calibration& calibration);
   bool start_local_pose_origin(std::uint32_t now_ms);
   static constexpr std::uint32_t kMaxGroundTractionWindowMs = 1000;
+  static constexpr std::uint32_t kMaxTractionCoverageHistoryMs = 60000;
   bool attest_ground_traction(const GroundTractionAttestation& attestation,
                               std::uint32_t now_ms);
   void revoke_ground_traction() {
     ground_traction_active_ = false;
+    traction_coverage_active_ = false;
     traction_boot_epoch_ = 0;
     traction_origin_ = 0;
     traction_valid_for_ms_ = 0;
+    traction_coverage_start_ms_ = 0;
+    traction_coverage_span_ms_ = 0;
   }
   bool ground_traction_fresh(std::uint32_t now_ms) const;
   const WheelPoseIntegrator::State& wheel_pose_state() const {
@@ -391,11 +395,19 @@ class BodyControl {
   void invalidate_pose_continuity();
   bool ground_traction_active_ = false;
   bool ground_traction_seen_ = false;
+  bool traction_coverage_active_ = false;
   std::uint32_t traction_boot_epoch_ = 0;
   std::uint32_t traction_origin_ = 0;
   std::uint32_t traction_attested_at_ms_ = 0;
   std::uint32_t traction_valid_for_ms_ = 0;
+  std::uint32_t traction_coverage_start_ms_ = 0;
+  std::uint32_t traction_coverage_span_ms_ = 0;
   bool traction_safety_clear() const;
+  void refresh_ground_traction(std::uint32_t now_ms);
+  bool ground_traction_covers_interval(std::uint32_t start_ms,
+                                       std::uint32_t end_ms) const;
+  bool ground_traction_covers_wheel_step(
+      std::uint32_t now_ms, const WheelPairCapture::Receipt& wheel) const;
   bool imu_yaw_configured_ = false;
   bool wheel_capture_configured_ = false;
   bool wheel_pair_configured_ = false;

@@ -947,8 +947,10 @@ void verify_external_traction_attestation_gate() {
   check(request(body, receiver, "traction 1\r\n", 415, 415000) ==
         "ERR input unknown_command");
 
-  // Valid external attestation bounded to (boot=701, origin=1, window=120ms)
-  // permits qualified XY translation on the next paired wheel step.
+  // External attestation covering [420, 630] must not qualify the pre-coverage
+  // [400..490, 410..500] interval. Sending a stationary baseline pair inside
+  // the covered window establishes fresh wheel bounds without triggering slip lock;
+  // subsequent covered translation qualifies valid XY.
   desk_robot::GroundTractionAttestation ok{701, 1, 420, 120, true};
   check(body.attest_ground_traction(ok, 420));
   check(body.ground_traction_fresh(500));
@@ -957,52 +959,64 @@ void verify_external_traction_attestation_gate() {
   angles.angle[1].at_ms = 490;
   angles.angle[2].at_ms = 500;
   angles.angle[1].sample_seq = angles.angle[2].sample_seq = 5;
-  angles.angle[1].angle = 110;
-  angles.angle[2].angle = 90;
   body.set_accessories(angles, 500);
-  check(body.wheel_pose_state().x_mm == 1);
-  check(body.wheel_pose_state().xy_quality == Quality::Valid &&
+  check(body.wheel_pose_state().x_mm == 0);
+  check(body.wheel_pose_state().xy_quality == Quality::Unavailable &&
         body.wheel_pose_state().heading_quality == Quality::Valid &&
         body.wheel_pose_state().quality == Quality::Valid);
-  const auto ok_wire = request(body, receiver, "pose\r\n", 500, 500000);
-  check(ok_wire.find("\"xy_quality\":\"valid\"") != std::string::npos);
 
-  // Expiry of the traction window leaves the next wheel translation unverified
-  // (xy_quality returns to Unavailable even with valid IMU yaw agreement).
+  check(body.attest_ground_traction({701, 1, 510, 120, true}, 510));
   imu.at_ms = 595;
   body.set_imu(imu);
   angles.angle[1].at_ms = 590;
   angles.angle[2].at_ms = 600;
   angles.angle[1].sample_seq = angles.angle[2].sample_seq = 6;
-  angles.angle[1].angle = 120;
-  angles.angle[2].angle = 80;
-  check(!body.ground_traction_fresh(600));
+  angles.angle[1].angle = 110;
+  angles.angle[2].angle = 90;
   body.set_accessories(angles, 600);
-  check(body.wheel_pose_state().xy_quality == Quality::Unavailable &&
+  check(body.wheel_pose_state().x_mm == 1);
+  check(body.wheel_pose_state().xy_quality == Quality::Valid &&
         body.wheel_pose_state().heading_quality == Quality::Valid &&
-        body.wheel_pose_state().quality == Quality::Degraded);
-  const auto slipped_wire = request(body, receiver, "pose\r\n", 600, 600000);
-  check(slipped_wire.find("\"xy_quality\":\"unavailable\"") != std::string::npos);
+        body.wheel_pose_state().quality == Quality::Valid);
+  const auto ok_wire = request(body, receiver, "pose\r\n", 600, 600000);
+  check(ok_wire.find("\"xy_quality\":\"valid\"") != std::string::npos);
 
-  // Re-attesting after unverified translation cannot clear the origin's slip lock;
-  // recovering via a new stationary origin clears only while safe and revokes on pickup.
-  check(body.attest_ground_traction({701, 1, 605, 120, true}, 605));
+  // Expiry of the traction window leaves the next wheel translation unverified
+  // (xy_quality returns to Unavailable even with valid IMU yaw agreement).
   imu.at_ms = 695;
   body.set_imu(imu);
   angles.angle[1].at_ms = 690;
   angles.angle[2].at_ms = 700;
   angles.angle[1].sample_seq = angles.angle[2].sample_seq = 7;
+  angles.angle[1].angle = 120;
+  angles.angle[2].angle = 80;
+  check(!body.ground_traction_fresh(700));
+  body.set_accessories(angles, 700);
+  check(body.wheel_pose_state().xy_quality == Quality::Unavailable &&
+        body.wheel_pose_state().heading_quality == Quality::Valid &&
+        body.wheel_pose_state().quality == Quality::Degraded);
+  const auto slipped_wire = request(body, receiver, "pose\r\n", 700, 700000);
+  check(slipped_wire.find("\"xy_quality\":\"unavailable\"") != std::string::npos);
+
+  // Re-attesting after unverified translation cannot clear the origin's slip lock;
+  // recovering via a new stationary origin clears only while safe and revokes on pickup.
+  check(body.attest_ground_traction({701, 1, 705, 120, true}, 705));
+  imu.at_ms = 795;
+  body.set_imu(imu);
+  angles.angle[1].at_ms = 790;
+  angles.angle[2].at_ms = 800;
+  angles.angle[1].sample_seq = angles.angle[2].sample_seq = 8;
   angles.angle[1].angle = 130;
   angles.angle[2].angle = 70;
-  body.set_accessories(angles, 700);
+  body.set_accessories(angles, 800);
   check(body.wheel_pose_state().xy_quality == Quality::Unavailable);
 
   angles.angle[1].valid = false;
-  body.set_accessories(angles, 710);
+  body.set_accessories(angles, 810);
   check(body.wheel_pose_state().origin == 0);
   angles.angle[1].valid = true;
 
-  for (std::uint32_t seq = 8; seq <= 11; ++seq) {
+  for (std::uint32_t seq = 9; seq <= 12; ++seq) {
     const auto at = seq * 100U;
     imu.at_ms = at + 5;
     body.set_imu(imu);
@@ -1011,18 +1025,189 @@ void verify_external_traction_attestation_gate() {
     angles.angle[1].sample_seq = angles.angle[2].sample_seq = seq;
     body.set_accessories(angles, at + 10);
   }
-  check(body.start_local_pose_origin(1110));
+  check(body.start_local_pose_origin(1210));
   check(body.wheel_pose_state().origin == 2);
-  check(!body.ground_traction_fresh(1110));
-  check(!body.attest_ground_traction({701, 1, 1120, 120, true}, 1120));
-  check(body.attest_ground_traction({701, 2, 1120, 120, true}, 1120));
-  check(body.ground_traction_fresh(1120));
+  check(!body.ground_traction_fresh(1210));
+  check(!body.attest_ground_traction({701, 1, 1220, 120, true}, 1220));
+  check(body.attest_ground_traction({701, 2, 1220, 120, true}, 1220));
+  check(body.ground_traction_fresh(1220));
   imu.low_g_irq = true;
   imu.low_g_event_seq = 1;
-  imu.at_ms = 1130;
+  imu.at_ms = 1230;
   body.set_imu(imu);
-  check(!body.ground_traction_fresh(1130));
-  check(!body.attest_ground_traction({701, 2, 1135, 120, true}, 1135));
+  check(!body.ground_traction_fresh(1230));
+  check(!body.attest_ground_traction({701, 2, 1235, 120, true}, 1235));
+}
+
+struct TractionCoverageRig {
+  desk_robot::BodyControl body{};
+  desk_robot::BerryReading imu{};
+  desk_robot::AccessoryReadings angles{};
+  std::uint32_t base_ms = 0;
+
+  explicit TractionCoverageRig(std::uint32_t boot_epoch,
+                               std::uint32_t clock_base_ms = 0)
+      : base_ms(clock_base_ms) {
+    body.set_boot_epoch(boot_epoch);
+    body.require_imu_for_motion(true);
+    body.set_imu_identity(4, 0x68, 0);
+    desk_robot::ImuYawCapture::Calibration yaw{};
+    yaw.axis = 2; yaw.sign = 1;
+    yaw.max_rate_raw = 500; yaw.bias_uncertainty_raw = 20;
+    yaw.scale_error_ppm = 20000;
+    yaw.accel_norm_min_raw = 12000; yaw.accel_norm_max_raw = 20000;
+    yaw.temp_min_raw = -1000; yaw.temp_max_raw = 1000;
+    yaw.max_gap_ms = 200; yaw.max_age_ms = 150;
+    yaw.max_yaw_error_urad = 500000;
+    check(body.configure_imu_yaw_capture(yaw));
+    check(body.configure_wheel_angle_capture(4000, 4000, 200, 150));
+    check(body.configure_wheel_pair_skew(25));
+    desk_robot::WheelPoseIntegrator::Calibration geom{};
+    geom.left_nm_per_count = geom.right_nm_per_count = 100000;
+    geom.left_forward_sign = 1; geom.right_forward_sign = -1;
+    geom.track_width_mm = 100; geom.max_pair_step_mm = 25;
+    geom.max_pair_skew_ms = 25; geom.max_imu_skew_ms = 50;
+    geom.max_age_ms = 200; geom.wheel_error_ppm = 10000;
+    geom.imu_alignment_error_urad = 1000;
+    geom.max_wheel_gyro_residual_urad = 50000;
+    geom.max_xy_error_mm = 30; geom.max_yaw_error_urad = 500000;
+    geom.stationary_gyro_step_urad = 500; geom.stationary_pairs_required = 3;
+    check(body.configure_wheel_pose(geom));
+
+    imu.model = desk_robot::BerryModel::Mpu6050;
+    imu.valid = imu.low_g_status_valid = true;
+    imu.accel[2] = 16384;
+    imu.temperature_raw = 100;
+    for (unsigned i = 1; i <= 2; ++i) {
+      angles.angle[i].present = angles.angle[i].valid = true;
+      angles.angle[i].magnet_status = 0x20;
+      angles.angle[i].angle = 100;
+    }
+    for (std::uint32_t seq = 1; seq <= 4; ++seq) {
+      push_pair(seq, seq * 100U, seq * 100U + 10U, seq * 100U + 5U,
+                seq * 100U + 10U, 100, 100);
+    }
+    check(body.start_local_pose_origin(at(410U)));
+    check(body.wheel_pose_state().origin == 1);
+  }
+
+  std::uint32_t at(std::uint32_t offset_ms) const {
+    return base_ms + offset_ms;
+  }
+
+  void push_pair(std::uint32_t seq, std::uint32_t left_off,
+                 std::uint32_t right_off, std::uint32_t imu_off,
+                 std::uint32_t now_off, int left_angle, int right_angle) {
+    imu.at_ms = at(imu_off);
+    body.set_imu(imu);
+    angles.angle[1].at_ms = at(left_off);
+    angles.angle[2].at_ms = at(right_off);
+    angles.angle[1].sample_seq = angles.angle[2].sample_seq = seq;
+    angles.angle[1].angle = static_cast<std::uint16_t>(left_angle);
+    angles.angle[2].angle = static_cast<std::uint16_t>(right_angle);
+    body.set_accessories(angles, at(now_off));
+  }
+};
+
+void verify_traction_interval_coverage_and_rollover() {
+  using Quality = desk_robot::WheelPoseIntegrator::Quality;
+
+  // 1. Pre-coverage displacement: attestation begins at 420 after seq=4 (400, 410).
+  // Moving on seq=5 (490, 500) must not qualify XY and must latch unverified slip.
+  {
+    TractionCoverageRig rig(701);
+    check(rig.body.attest_ground_traction({701, 1, 420, 200, true}, 420));
+    rig.push_pair(5, 490, 500, 495, 500, 110, 90);
+    check(rig.body.wheel_pose_state().x_mm == 1);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable &&
+          rig.body.wheel_pose_state().quality == Quality::Degraded);
+    check(rig.body.attest_ground_traction({701, 1, 510, 200, true}, 510));
+    rig.push_pair(6, 590, 600, 595, 600, 120, 80);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
+  }
+
+  // 2. Window starting between previous left (400) and right (410) wheel samples.
+  {
+    TractionCoverageRig rig(701);
+    check(rig.body.attest_ground_traction({701, 1, 405, 200, true}, 415));
+    rig.push_pair(5, 490, 500, 495, 500, 110, 90);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
+  }
+
+  // 3. Window starting between stationary baseline wheel samples (490 and 500).
+  {
+    TractionCoverageRig rig(701);
+    rig.push_pair(5, 490, 500, 495, 500, 100, 100);
+    check(rig.body.attest_ground_traction({701, 1, 495, 200, true}, 500));
+    rig.push_pair(6, 590, 600, 595, 600, 110, 90);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
+  }
+
+  // 4a. Newly arriving attestation (attested at 505) on previously captured samples (490, 500).
+  {
+    TractionCoverageRig rig(701);
+    check(rig.body.attest_ground_traction({701, 1, 505, 120, true}, 505));
+    check(rig.body.ground_traction_fresh(510));
+    rig.push_pair(5, 490, 500, 495, 510, 110, 90);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
+  }
+
+  // 4b. Attestation arriving at 505 after stationary baseline pair (490, 500) was consumed.
+  {
+    TractionCoverageRig rig(701);
+    rig.push_pair(5, 490, 500, 495, 500, 100, 100);
+    check(rig.body.attest_ground_traction({701, 1, 505, 120, true}, 505));
+    rig.push_pair(6, 590, 600, 595, 600, 110, 90);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
+  }
+
+  // 5a. Gap between non-overlapping attestations ([420, 520] then [525, 675]) breaks span.
+  {
+    TractionCoverageRig rig(701);
+    check(rig.body.attest_ground_traction({701, 1, 420, 100, true}, 420));
+    rig.push_pair(5, 490, 500, 495, 500, 100, 100);
+    check(rig.body.attest_ground_traction({701, 1, 525, 150, true}, 525));
+    rig.push_pair(6, 590, 600, 595, 600, 110, 90);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
+  }
+
+  // 5b. Transient safety fault (touch trip at 510..515) revokes prior coverage across overlap.
+  {
+    TractionCoverageRig rig(701);
+    check(rig.body.attest_ground_traction({701, 1, 420, 200, true}, 420));
+    rig.push_pair(5, 490, 500, 495, 500, 100, 100);
+    rig.body.set_touch(true, 510);
+    check(!rig.body.ground_traction_fresh(510));
+    rig.body.set_touch(false, 515);
+    check(rig.body.attest_ground_traction({701, 1, 520, 200, true}, 520));
+    rig.push_pair(6, 590, 600, 595, 600, 110, 90);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
+  }
+
+  // 6. uint32_t millis() rollover across 0xFFFFFFFF -> 0x00000000 (covered positive + negative).
+  constexpr std::uint32_t kRolloverBase = 0xFFFFFF90U - 410U;
+  {
+    TractionCoverageRig rig(702, kRolloverBase);
+    check(rig.body.attest_ground_traction(
+        {702, 1, rig.at(420), 120, true}, rig.at(420)));
+    rig.push_pair(5, 490, 500, 495, 500, 100, 100);
+    check(rig.body.attest_ground_traction(
+        {702, 1, rig.at(510), 150, true}, rig.at(510)));
+    rig.push_pair(6, 590, 600, 595, 600, 110, 90);
+    check(rig.body.wheel_pose_state().x_mm == 1);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Valid &&
+          rig.body.wheel_pose_state().heading_quality == Quality::Valid &&
+          rig.body.wheel_pose_state().quality == Quality::Valid);
+  }
+  {
+    TractionCoverageRig rig(703, kRolloverBase);
+    rig.push_pair(5, 490, 500, 495, 500, 100, 100);
+    // Begins between staggered baseline samples across wrap approach (0xFFFFFFE5).
+    check(rig.body.attest_ground_traction(
+        {703, 1, rig.at(495), 200, true}, rig.at(522)));
+    rig.push_pair(6, 590, 600, 595, 600, 110, 90);
+    check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
+  }
 }
 }  // namespace
 
@@ -1041,5 +1226,6 @@ int main() {
   verify_commanded_motion_requires_measured_travel(true);
   verify_slow_lift_invalidates_origin_without_low_g();
   verify_external_traction_attestation_gate();
+  verify_traction_interval_coverage_and_rollover();
   return 0;
 }
