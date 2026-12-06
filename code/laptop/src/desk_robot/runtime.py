@@ -1301,6 +1301,9 @@ class Runtime:
 
         async def _drain_all_memory_writes() -> None:
             await optional_memory_writer.drain()
+            drain_reads = getattr(self.conversation, "drain_memory_reads", None)
+            if callable(drain_reads):
+                await drain_reads()
             if mem_admission is not None:
                 settled = await mem_admission.seal_and_drain(
                     extra_drain=op_drain if callable(op_drain) else None,
@@ -1311,8 +1314,12 @@ class Runtime:
                 await op_drain()
 
         def _any_memory_pending() -> bool:
+            has_pending_reads = getattr(
+                self.conversation, "has_pending_memory_reads", None,
+            )
             return (
                 optional_memory_writer.has_pending()
+                or (callable(has_pending_reads) and bool(has_pending_reads()))
                 or (mem_admission is not None and mem_admission.has_pending())
                 or (callable(has_op_pending) and bool(has_op_pending()))
             )

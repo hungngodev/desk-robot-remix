@@ -1208,6 +1208,116 @@ async def test_five_pet_memory_context_does_not_block_live_voice_loop(settings, 
             await asyncio.wait_for(finished.wait(), timeout=5)
 
 
+async def test_cancelled_reply_stream_bounds_aclose_and_releases_session(settings, monkeypatch):
+    """Wedged provider stream __anext__ cleanup is bounded on cancellation (#272)."""
+    import desk_robot.conversation as conv_mod
+
+    monkeypatch.setattr(conv_mod, "_STREAM_CLOSE_TIMEOUT_S", 0.05)
+    entered = asyncio.Event()
+    close_started = asyncio.Event()
+    close_finished = asyncio.Event()
+
+    class WedgedStreamChat:
+        def stream_reply(self, _history):
+            async def _gen():
+                entered.set()
+                try:
+                    yield "hello"
+                    await asyncio.Event().wait()
+                finally:
+                    close_started.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        close_finished.set()
+
+            return _gen()
+
+    speaker = SimulatedSpeaker()
+    c = Conversation(settings, WedgedStreamChat(), speaker)
+    task = asyncio.create_task(c.run(["robot-01", "robot-02"], "hello", 2))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(c.stop(), timeout=1.0)
+        assert close_started.is_set()
+        assert not c.session_lock.locked()
+        assert not c.speaker_lock.locked()
+        assert c.active is None
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_cancelled_say_bounds_suspended_stream_aclose_and_releases_session(
+    settings, monkeypatch,
+):
+    """Wedged stream aclose() while suspended at yield is bounded on cancellation (#272)."""
+    import desk_robot.conversation as conv_mod
+
+    monkeypatch.setattr(conv_mod, "_STREAM_CLOSE_TIMEOUT_S", 0.05)
+    say_entered = asyncio.Event()
+    close_started = asyncio.Event()
+
+    class SuspendedStreamChat:
+        def stream_reply(self, _history):
+            async def _gen():
+                try:
+                    yield "hello"
+                    yield "world"
+                finally:
+                    close_started.set()
+                    await asyncio.Event().wait()
+
+            return _gen()
+
+    class HangingSaySpeaker(SimulatedSpeaker):
+        async def say(self, robot, text, *, permission_check=None):
+            say_entered.set()
+            await asyncio.Event().wait()
+
+    c = Conversation(settings, SuspendedStreamChat(), HangingSaySpeaker())
+    task = asyncio.create_task(c.run(["robot-01", "robot-02"], "hello", 2))
+    try:
+        await asyncio.wait_for(say_entered.wait(), timeout=5)
+        await asyncio.wait_for(c.stop(), timeout=1.0)
+        assert close_started.is_set()
+        assert not c.session_lock.locked()
+        assert not c.speaker_lock.locked()
+        assert c.active is None
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_failing_reply_stream_closes_generator_cleanly(settings):
+    """Normal stream iteration errors close the async generator and release locks (#272)."""
+    closed = asyncio.Event()
+
+    class FailingStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise RuntimeError("provider stream failure")
+
+        async def aclose(self):
+            closed.set()
+
+    class FailingStreamChat:
+        def stream_reply(self, _history):
+            return FailingStream()
+
+    c = Conversation(settings, FailingStreamChat(), SimulatedSpeaker())
+    with pytest.raises(RuntimeError, match="provider stream failure"):
+        await c.run(["robot-01", "robot-02"], "hello", 2)
+    assert closed.is_set()
+    assert not c.session_lock.locked()
+    assert not c.speaker_lock.locked()
+    assert c.active is None
+
+
 async def test_memory_context_error_releases_fleet_owner(settings, tmp_path):
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
     c = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)

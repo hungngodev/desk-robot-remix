@@ -38,6 +38,7 @@ from .speech_adapters import (
 
 _SPEAKER_ABORT_TIMEOUT_S = 2.0
 _CONVERSATION_STOP_TIMEOUT_S = 2.5
+_STREAM_CLOSE_TIMEOUT_S = 0.4
 _GROUP_ACTIVITY_TIMEOUT_S = 300.0
 
 
@@ -63,6 +64,15 @@ async def _bounded_speaker_abort(
         task.add_done_callback(
             lambda done: None if done.cancelled() else done.exception()
         )
+
+
+def _retire_detached_task(task: asyncio.Task) -> None:
+    """Cancel an abandoned child task if needed and consume late exceptions."""
+    if not task.done():
+        task.cancel()
+    task.add_done_callback(
+        lambda done: None if done.cancelled() else done.exception()
+    )
 
 
 class Chat(Protocol):
@@ -156,6 +166,88 @@ class Conversation:
         }
         self._active_private_memory_ids: frozenset[str] = frozenset()
         self._unsettled_speaker_aborts: set[asyncio.Task] = set()
+        self._in_flight_memory_reads: set[asyncio.Future] = set()
+
+    def _track_memory_read(self, future: asyncio.Future) -> asyncio.Future:
+        reads = self.__dict__.setdefault("_in_flight_memory_reads", set())
+        reads.add(future)
+
+        def _retire(done: asyncio.Future) -> None:
+            reads.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        future.add_done_callback(_retire)
+        return future
+
+    def has_pending_memory_reads(self) -> bool:
+        reads = getattr(self, "_in_flight_memory_reads", None)
+        return bool(reads and any(not future.done() for future in reads))
+
+    async def drain_memory_reads(self) -> None:
+        while True:
+            reads = getattr(self, "_in_flight_memory_reads", None)
+            pending = [future for future in (reads or ()) if not future.done()]
+            if not pending:
+                return
+            done, _ = await asyncio.wait([asyncio.shield(future) for future in pending])
+            for item in done:
+                if not item.cancelled():
+                    item.exception()
+
+    async def _run_tracked_memory_read(self, fn, *args, **kwargs):
+        task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+        self._track_memory_read(task)
+        return await asyncio.shield(task)
+
+    @staticmethod
+    async def _next_reply_segment(stream_iter) -> tuple[bool, object]:
+        """Advance a reply stream so cancellation cannot hang in __anext__ cleanup."""
+        async def _advance():
+            return await stream_iter.__anext__()
+
+        step = asyncio.create_task(_advance())
+        try:
+            await asyncio.wait({step})
+            return True, step.result()
+        except asyncio.CancelledError:
+            if not step.done():
+                step.cancel()
+                try:
+                    await asyncio.wait({step}, timeout=_STREAM_CLOSE_TIMEOUT_S)
+                except asyncio.CancelledError:
+                    pass
+            if step.done() and not step.cancelled():
+                if step.exception() is None:
+                    # Preserve cancellation-swallowing semantics so the caller's
+                    # explicit stop/consent fence converts late tokens into refusal.
+                    return True, step.result()
+            raise
+        except StopAsyncIteration:
+            return False, None
+        finally:
+            if not step.done():
+                _retire_detached_task(step)
+
+    @staticmethod
+    async def _close_reply_stream(reply_stream) -> None:
+        close_stream = getattr(reply_stream, "aclose", None)
+        if not callable(close_stream):
+            return
+
+        async def _run_close() -> None:
+            await close_stream()
+
+        close_task = asyncio.create_task(_run_close())
+        try:
+            done, _ = await asyncio.wait(
+                {close_task}, timeout=_STREAM_CLOSE_TIMEOUT_S,
+            )
+            if done and not close_task.cancelled():
+                close_task.exception()
+        finally:
+            if not close_task.done():
+                _retire_detached_task(close_task)
 
     @property
     def active(self) -> asyncio.Task | None:
@@ -849,7 +941,7 @@ class Conversation:
             else:
                 personas = await asyncio.wait_for(
                     asyncio.gather(*(
-                        asyncio.to_thread(self._persona_with_memory, robot)
+                        self._run_tracked_memory_read(self._persona_with_memory, robot)
                         for robot in robots
                     )),
                     timeout=min(5.0, (remaining_budget_s()[0] or 0.0)),
@@ -862,8 +954,8 @@ class Conversation:
             else:
                 topical = await asyncio.wait_for(
                     asyncio.gather(*(
-                        asyncio.to_thread(
-                            self.memory.search, robot.id, topic[:240], limit=3
+                        self._run_tracked_memory_read(
+                            self.memory.search, robot.id, topic[:240], limit=3,
                         )
                         for robot in robots
                     )),
@@ -973,7 +1065,13 @@ class Conversation:
                                     # Speech and generation share the same Xiaozhi
                                     # session. No detached TTS tasks outlive it.
                                     reply_stream = stream_reply(turn_history)
-                                    async for segment in reply_stream:
+                                    stream_iter = aiter(reply_stream)
+                                    while True:
+                                        has_segment, segment = await self._next_reply_segment(
+                                            stream_iter
+                                        )
+                                        if not has_segment:
+                                            break
                                         effective_timeout_deadline()
                                         if not consent_still_valid():
                                             raise RuntimeError(
@@ -1091,12 +1189,8 @@ class Conversation:
                         # A cancelled TTS await leaves the async generator suspended
                         # at its last yield. Close it after urgent head STOP, before
                         # releasing the session, rather than relying on GC finalization.
-                        close_stream = getattr(reply_stream, "aclose", None)
-                        if callable(close_stream):
-                            try:
-                                await close_stream()
-                            except Exception:
-                                pass  # Preserve the original turn failure.
+                        await self._close_reply_stream(reply_stream)
+                        reply_stream = None
                         if (current_robot is not None and completed_segments
                                 and private_memory_current()
                                 and consent.room_generation is None
@@ -1138,6 +1232,10 @@ class Conversation:
                             except Exception:
                                 pass  # Memory failures cannot mask audio abort.
                         raise
+                    finally:
+                        if reply_stream is not None:
+                            await self._close_reply_stream(reply_stream)
+                            reply_stream = None
             outcome = "completed"
             return transcript
         except asyncio.CancelledError:
