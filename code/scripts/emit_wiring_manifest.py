@@ -590,7 +590,15 @@ def render(plan: dict, body: str, head: str) -> str:
 
     for side in ("left", "right"):
         for phase, gpio in enumerate(bus["body_gpio"][f"{side}_stepper"], 1):
-            row(f"WROOM GPIO{gpio}", f"{side} ULN2003 IN{phase}", "3.3V phase control")
+            signal = "3.3V phase control"
+            state = "Source allocated"
+            if gpio == 13:
+                signal = "3.3V phase control (JTAG MTCK/TCK dual ownership)"
+                state = "Source allocated; isolate actuator power during JTAG/debug/flash"
+            elif gpio == 14:
+                signal = "3.3V phase control (JTAG MTMS/TMS dual ownership, weak post-reset pullup)"
+                state = "Source allocated; isolate actuator power during JTAG/debug/flash"
+            row(f"WROOM GPIO{gpio}", f"{side} ULN2003 IN{phase}", signal, state)
     row("WROOM GPIO25 + GPIO26", "left DRV8833 AIN1/AIN2 (DC FULL only)",
         "3.3V motor PWM signals, alternative to left ULN2003",
         "Guarded DC profile; physical load unqualified")
@@ -666,7 +674,9 @@ def render(plan: dict, body: str, head: str) -> str:
         "Verify actual board address straps before power-up")
     row("AT42QT1010 OUT", f"WROOM GPIO{bus['body_gpio']['head_touch']}",
         "3.3V active-HIGH push-pull CMOS output to GPIO34 input "
-        "(no external pull resistor required per AT42QT1010 datasheet)")
+        "(no external pull resistor required per AT42QT1010 datasheet; "
+        "do not blindly copy bumper pullup due to datasheet §3.9 Hi-Z heartbeat)",
+        "Source polled; OUT/3.3V/GND connector-loss safe state and §3.9 trials HOLD")
     row("3.3V external pullup node + two NC bumper switches in series -> GND",
         f"WROOM GPIO{bus['body_gpio']['bumper_nc_series']}",
         "3.3V passive NC input (HIGH on open/fault, LOW when seated); "
@@ -812,6 +822,16 @@ def render(plan: dict, body: str, head: str) -> str:
         "  plus upstream/downstream SDA/SCL HIGH voltages with motors OFF.",
         "  Do NOT energize any ToF lane until 5V WROOM exposure is excluded.",
         "* Printed fit, local cliff geometry, audio and charger bench trials.",
+        "* JTAG/reset dual ownership on GPIO13 (MTCK/TCK) and GPIO14 (MTMS/TMS):",
+        "  keep actuator power physically isolated during JTAG attachment, debug,",
+        "  or programming (no eFuse burning, no pin reassignment), and record",
+        "  exact-carrier unloaded reset, bootloader, unpowered-MCU/powered-driver,",
+        "  and halted-debugger measurements before cutoff qualification.",
+        "* GPIO34 direct AT42QT1010 head-connector loss (OUT open, 3.3V supply loss,",
+        "  or GND loss): assign and verify an explicit stop/unavailable inhibit at",
+        "  the fitted connector before claiming touch-stop availability, respecting",
+        "  datasheet §3.9 brief Hi-Z heartbeat intervals and keeping touch (GPIO34),",
+        "  bumper (GPIO35), cliff, and independent cutoff boundaries separate.",
         "",
         "**Assembly readiness: NO. Firmware signal allocation only.**",
         ""

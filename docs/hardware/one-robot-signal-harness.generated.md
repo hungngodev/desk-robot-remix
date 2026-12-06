@@ -13,8 +13,8 @@ contact rating or wire gauge is approved by this signal allocation.
 
 | Source | Destination | Signal | Evidence |
 | --- | --- | --- | --- |
-| WROOM GPIO13 | left ULN2003 IN1 | 3.3V phase control | Source allocated |
-| WROOM GPIO14 | left ULN2003 IN2 | 3.3V phase control | Source allocated |
+| WROOM GPIO13 | left ULN2003 IN1 | 3.3V phase control (JTAG MTCK/TCK dual ownership) | Source allocated; isolate actuator power during JTAG/debug/flash |
+| WROOM GPIO14 | left ULN2003 IN2 | 3.3V phase control (JTAG MTMS/TMS dual ownership, weak post-reset pullup) | Source allocated; isolate actuator power during JTAG/debug/flash |
 | WROOM GPIO25 | left ULN2003 IN3 | 3.3V phase control | Source allocated |
 | WROOM GPIO26 | left ULN2003 IN4 | 3.3V phase control | Source allocated |
 | WROOM GPIO27 | right ULN2003 IN1 | 3.3V phase control | Source allocated |
@@ -49,7 +49,7 @@ contact rating or wire gauge is approved by this signal allocation.
 | WROOM GPIO21 SDA + GPIO22 SCL | MPU6050 (0x68) + 0x70 + 0x71 mux inputs | 3.3V I2C; actual breakout pullups need checking | Source allocated |
 | 3.3V logic via appropriate pullups | Both TCA9548A active-LOW RESET inputs | Passive HIGH; no WROOM GPIO4 or other MCU RESET drive | Exact breakout and startup levels HOLD |
 | TCA9548A address straps | 0x70 ranges and 0x71 accessories | 0x70 A2/A1/A0 LOW; 0x71 A2/A1 LOW, A0 HIGH | Verify actual board address straps before power-up |
-| AT42QT1010 OUT | WROOM GPIO34 | 3.3V active-HIGH push-pull CMOS output to GPIO34 input (no external pull resistor required per AT42QT1010 datasheet) | Source allocated |
+| AT42QT1010 OUT | WROOM GPIO34 | 3.3V active-HIGH push-pull CMOS output to GPIO34 input (no external pull resistor required per AT42QT1010 datasheet; do not blindly copy bumper pullup due to datasheet §3.9 Hi-Z heartbeat) | Source polled; OUT/3.3V/GND connector-loss safe state and §3.9 trials HOLD |
 | 3.3V external pullup node + two NC bumper switches in series -> GND | WROOM GPIO35 | 3.3V passive NC input (HIGH on open/fault, LOW when seated); external bias required on GPIO34 through GPIO39 | Source allocated |
 | Optional reed switch to GND (with external 3.3V pullup) | MCP23017 GPB0 | 3.3V input; closes LOW to GND | Source polled; physically unqualified |
 | Optional PIR output | MCP23017 GPB1 | 3.3V input; active HIGH | Source polled; physically unqualified |
@@ -128,5 +128,15 @@ contact rating or wire gauge is approved by this signal allocation.
   plus upstream/downstream SDA/SCL HIGH voltages with motors OFF.
   Do NOT energize any ToF lane until 5V WROOM exposure is excluded.
 * Printed fit, local cliff geometry, audio and charger bench trials.
+* JTAG/reset dual ownership on GPIO13 (MTCK/TCK) and GPIO14 (MTMS/TMS):
+  keep actuator power physically isolated during JTAG attachment, debug,
+  or programming (no eFuse burning, no pin reassignment), and record
+  exact-carrier unloaded reset, bootloader, unpowered-MCU/powered-driver,
+  and halted-debugger measurements before cutoff qualification.
+* GPIO34 direct AT42QT1010 head-connector loss (OUT open, 3.3V supply loss,
+  or GND loss): assign and verify an explicit stop/unavailable inhibit at
+  the fitted connector before claiming touch-stop availability, respecting
+  datasheet §3.9 brief Hi-Z heartbeat intervals and keeping touch (GPIO34),
+  bumper (GPIO35), cliff, and independent cutoff boundaries separate.
 
 **Assembly readiness: NO. Firmware signal allocation only.**
