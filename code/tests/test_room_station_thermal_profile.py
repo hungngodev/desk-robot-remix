@@ -20,7 +20,9 @@ def test_thermal_profile_gates_actual_firmware(tmp_path, profile, enabled, stand
     config.read(STATION / "platformio.ini")
     flags = config[f"env:feather_nrf52840_room_{profile}"]["build_flags"].split()
     assert f"-DROOM_AMG_FITTED={enabled}" in flags
-    assert config["platformio"]["default_envs"] == "feather_nrf52840_room_bench"
+    default = config["platformio"]["default_envs"]
+    assert default == "xiao_nrf52840_room_bench"
+    assert "-DROOM_AMG_FITTED=0" in config[f"env:{default}"]["build_flags"].split()
     firmware = (STATION / "src/main.cpp").read_text()
     assert "#ifndef ROOM_AMG_FITTED\n#define ROOM_AMG_FITTED 0\n#endif" in firmware
     functions = []

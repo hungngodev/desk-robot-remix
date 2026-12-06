@@ -10,7 +10,7 @@ Firmware: `src/main.cpp`. Mac decoding and opt-in shared context:
 
 The 2026-12-04 stock audit established that no Adafruit Feather nRF52840 is physically owned (`0` owned; no new Adafruit hardware purchases). The selected shared room-station controller is now **Seeed Studio XIAO nRF52840 (`102010448`, `$10.99`)** while the historical `feather_nrf52840_room_*` PlatformIO profiles remain pinned for CI regression continuity.
 
-| Function | XIAO nRF52840 (`xiaoble`) pin | Electrical & power requirement |
+| Function | XIAO nRF52840 (`seeed-xiao-afruitnrf52-nrf52840`) pin | Electrical & power requirement |
 | --- | --- | --- |
 | I2C (`Wire`: SCD40 `0x62`, BME688 `0x77`/`0x76`, optional AMG8833 `0x69`) | `SDA = D4 / P0.04`, `SCL = D5 / P0.05` | 3.3 V logic only; verify parallel breakout pullups; **power sensors from external `>=500 mA` 3.3 V regulator, NEVER XIAO `3V3` pin** |
 | LD2410C radar (`Serial1`, 256000 baud) | `TX = D6 / P1.11` (to radar RX), `RX = D7 / P1.12` (from radar TX) | 3.3 V UART logic only; radar VCC powered from separate verified `>200 mA` 5 V USB VBUS branch with common GND |
@@ -82,11 +82,12 @@ The optional AMG8833 reference is about **4.5 mA typical**. LD2410C is on the
 separate 5 V branch and its protocol documentation requires supply capacity
 **greater than 200 mA**, with about 79 mA reference average current.
 
-The owned Feather documentation rates its 3.3 V regulator at **500 mA peak**
+The legacy Feather documentation rates its 3.3 V regulator at **500 mA peak**
 but explicitly warns that 500 mA is **not a continuous 3.3 V budget from a
-5 V input** because regulator heating matters. Therefore do not approve the
-station by adding typical or average sensor currents. Exact carrier regulators,
-indicator LEDs, pullups, the soil probe and the Feather itself add load that is
+5 V input** because regulator heating matters. That legacy rating does not
+qualify the selected XIAO's external rail. Do not approve the station by adding
+typical or average sensor currents. Exact carrier regulators,
+indicator LEDs, pullups, the soil probe and the selected controller add load that is
 not represented by the bare sensor numbers.
 
 Before station purchase release or enclosure freeze, run the exact fitted
