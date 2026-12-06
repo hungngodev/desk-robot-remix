@@ -37,12 +37,14 @@ void AccessorySensors::set_nfc_collection_enabled(bool enabled,
   nfc_collection_enabled_ = enabled;
   if (!enabled) {
     nfc_pending_probe_ = false;
+    nfc_probe_attempted_ = false;
     nfc_stage_ = NfcStage::Disabled;
     nfc_phase_at_ms_ = nfc_last_scan_at_ms_ = 0;
     data_.nfc = NfcRaw{};
     return;
   }
   nfc_pending_probe_ = true;
+  nfc_probe_attempted_ = false;
   nfc_stage_ = NfcStage::Disabled;
   nfc_phase_at_ms_ = 0;
   nfc_last_scan_at_ms_ = now_ms;
@@ -51,6 +53,7 @@ void AccessorySensors::set_nfc_collection_enabled(bool enabled,
 void AccessorySensors::reset_nfc_protocol(std::uint32_t now_ms) {
   if (!nfc_collection_enabled_) {
     nfc_pending_probe_ = false;
+    nfc_probe_attempted_ = false;
     nfc_stage_ = NfcStage::Disabled;
     nfc_phase_at_ms_ = nfc_last_scan_at_ms_ = 0;
     data_.nfc = NfcRaw{};
@@ -68,6 +71,7 @@ void AccessorySensors::invalidate_cached() {
   // One failed shared-bus/mux transfer invalidates ALL cached optional
   // evidence. A valid GPIOA sample can return only after fresh acquisition.
   data_.barometer.valid = false;
+  data_.barometer.full_accuracy = false;
   data_.climate.valid = data_.force.valid =
     data_.proximity.valid = data_.gauge.fuel_valid =
     data_.gauge.monitor_valid = data_.dock.valid = false;
@@ -124,6 +128,7 @@ bool AccessorySensors::read(std::uint8_t address, std::uint8_t reg,
     if (value < 0) return false;
     dest[i] = static_cast<std::uint8_t>(value);
   }
+  init_complete_ = true;
   return true;
 }
 bool AccessorySensors::read16(std::uint8_t address, std::uint8_t reg,
@@ -131,6 +136,7 @@ bool AccessorySensors::read16(std::uint8_t address, std::uint8_t reg,
   std::uint8_t bytes[2]{};
   if (!read(address, reg, bytes, 2)) return false;
   result = static_cast<std::uint16_t>((bytes[0] << 8) | bytes[1]);
+  init_complete_ = true;
   return true;
 }
 bool AccessorySensors::write8(std::uint8_t address, std::uint8_t reg,
@@ -163,6 +169,7 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
   bus_accessible_ = bus_accessible;
   bus_blocked_ = false;
   mux_present_ = false;
+  init_complete_ = false;
   if (bus_available()) {
     wire_->beginTransmission(0x71);
     mux_present_ = wire_->endTransmission(true) == 0;
@@ -180,6 +187,7 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
   gesture_.restart();
   nfc_collection_enabled_ = false;
   nfc_pending_probe_ = false;
+  nfc_probe_attempted_ = false;
   nfc_stage_ = NfcStage::Disabled;
   nfc_phase_at_ms_ = nfc_last_scan_at_ms_ = 0;
   if (!mux_present_ || !bus_available()) return false;
@@ -298,6 +306,7 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
     data_.angle[i].present = probe(0x36);
     if (!close()) return false;
   }
+  init_complete_ = true;
   return true;
 }
 void AccessorySensors::angle(std::uint8_t index, std::uint32_t now_ms) {
@@ -524,11 +533,16 @@ void AccessorySensors::barometer(std::uint32_t now_ms) {
   // Two raw 20-bit ADC words from a single bounded burst. No reusing an
   // old pressure conversion if I2C fails or the NVM trim is implausible.
   std::uint8_t frame[6]{};
-  if (!read(b.address, 0xF7, frame, 6)) { b.valid = false; return; }
+  if (!read(b.address, 0xF7, frame, 6)) {
+    b.valid = false;
+    b.full_accuracy = false;
+    return;
+  }
   const auto press_adc = bmp280_raw20(frame, sizeof(frame));
   const auto temp_adc = bmp280_raw20(frame + 3, sizeof(frame) - 3U);
   b.valid = bmp280_compensate(bmp_trim_, temp_adc, press_adc,
                               b.temp_centi, b.pressure_pa);
+  b.full_accuracy = b.valid && bmp280_full_accuracy(b.temp_centi, b.pressure_pa);
   if (b.valid) {
     b.at_ms = now_ms;
     b.sample_seq = next_nonzero_sensor_sequence(b.sample_seq);
@@ -819,7 +833,8 @@ void AccessorySensors::nfc_poll(std::uint32_t now_ms) {
 bool AccessorySensors::poll(std::uint32_t now_ms,
                             Lane5SafetyCallback on_lane5_safety,
                             void* on_lane5_ctx) {
-  if (!mux_present_ || (started_ && now_ms - last_ms_ < 12U)) return true;
+  if (!init_complete_ || !mux_present_ || (started_ && now_ms - last_ms_ < 12U))
+    return true;
   started_ = true;
   last_ms_ = now_ms;
   bus_blocked_ = false;
@@ -859,8 +874,16 @@ bool AccessorySensors::poll(std::uint32_t now_ms,
 #endif
         if (data_.dock.present && data_.dock.valid && nfc_collection_enabled_) {
           if (nfc_pending_probe_) {
-            nfc_pending_probe_ = false;
-            if (probe(kPn532Address)) nfc_stage_ = NfcStage::StartSam;
+            if (!nfc_probe_attempted_ || now_ms - nfc_last_scan_at_ms_ >= 500U) {
+              nfc_probe_attempted_ = true;
+              if (probe(kPn532Address)) {
+                nfc_pending_probe_ = false;
+                nfc_probe_attempted_ = false;
+                nfc_stage_ = NfcStage::StartSam;
+              } else {
+                nfc_last_scan_at_ms_ = now_ms;
+              }
+            }
           }
           nfc_poll(now_ms);
         }
@@ -879,6 +902,7 @@ bool AccessorySensors::poll(std::uint32_t now_ms,
   haptic_.settle_motion_window(now_ms, haptic_needs_low_);
   data_.haptic_busy = haptic_.motion_inhibited(now_ms, haptic_needs_low_);
 #endif
+  init_complete_ = true;
   return true;
 }
 } // namespace desk_robot

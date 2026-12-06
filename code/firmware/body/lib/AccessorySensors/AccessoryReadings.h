@@ -97,6 +97,9 @@ struct ClimateRaw {
 };
 struct BarometerRaw {
   bool present = false, valid = false;
+  // Bosch DS001 full-accuracy ambient envelope (0..65 C, 300..1100 hPa),
+  // kept distinct from wider -40..85 C / 300..1200 hPa diagnostic plausibility.
+  bool full_accuracy = false;
   std::uint8_t address = 0, chip_id = 0;
   int temp_centi = 0;
   unsigned pressure_pa = 0;

@@ -2837,6 +2837,81 @@ int main() {
     CHECK(sht_wire.extras == 0 && !sht_wire.unsafe_parallel_mux);
     check_as5600_fake_bus_integrity_and_wheel_capture();
     check_ina226_math_overflow_rejection();
+
+    // #462: A single transient PN532 initial probe NACK must retry safely on
+    // subsequent consented polls without requiring an operator toggle.
+    {
+      TwoWire nfc_retry_wire;
+      nfc_retry_wire.nfc_connected = true;
+      desk_robot::AccessorySensors nfc_retry;
+      CHECK(nfc_retry.begin(nfc_retry_wire));
+      nfc_retry.set_nfc_collection_enabled(true, 100U);
+      nfc_retry_wire.next_transfer_nack_address = 0x24;
+      for (std::uint32_t ms = 100U; ms < 500U; ms += 12U)
+        nfc_retry.poll(ms);
+      // Bounded backoff: still awaiting retry after 500ms, not permanently disabled.
+      CHECK(!nfc_retry.readings().nfc.present);
+      for (std::uint32_t ms = 500U; ms <= 1800U; ms += 12U)
+        nfc_retry.poll(ms);
+      CHECK(nfc_retry.readings().nfc.present);
+      CHECK(nfc_retry_wire.nfc_scans > 0U);
+    }
+
+    // #464: Discovering 0x71 does NOT authorize polling when later begin() fails.
+    {
+      TwoWire partial_fail_wire;
+      partial_fail_wire.optional_mux_read_nack = true;
+      desk_robot::AccessorySensors partial_fail;
+      CHECK(!partial_fail.begin(partial_fail_wire));
+      CHECK(partial_fail.mux_present());
+      CHECK(!partial_fail.init_complete());
+      const auto after_begin = partial_fail_wire.transactions;
+      partial_fail_wire.optional_mux_read_nack = false;
+      for (std::uint32_t ms = 0; ms < 400U; ms += 12U)
+        CHECK(partial_fail.poll(ms));
+      CHECK(partial_fail_wire.transactions == after_begin);
+      CHECK(!partial_fail.readings().dock.valid);
+      CHECK(!partial_fail.readings().climate.valid);
+    }
+
+    // #465 + #472: Fitted BMP280 at 0x76/0x77, BME280 rejection, full-accuracy vs plausibility.
+    for (const std::uint8_t bmp_addr : {static_cast<std::uint8_t>(0x76U),
+                                        static_cast<std::uint8_t>(0x77U)}) {
+      TwoWire bmp_wire;
+      bmp_wire.bmp_connected = true;
+      bmp_wire.bmp_address = bmp_addr;
+      desk_robot::AccessorySensors bmp_sensors;
+      CHECK(bmp_sensors.begin(bmp_wire));
+      const auto& b = bmp_sensors.readings().barometer;
+      CHECK(b.present && b.address == bmp_addr && b.chip_id == 0x58U);
+      CHECK(bmp_wire.bmp_config == 0xA0U && bmp_wire.bmp_ctrl_meas == 0x27U);
+      for (std::uint32_t ms = 0; ms < 120U; ms += 12U)
+        bmp_sensors.poll(ms);
+      CHECK(b.valid && b.full_accuracy && b.temp_centi == 0 && b.pressure_pa == 100000U);
+      const auto seq1 = b.sample_seq;
+      CHECK(seq1 == 1U);
+      // 115000 Pa is plausible diagnostic pressure (<=120000 Pa) but outside DS001 110000 Pa full accuracy.
+      // With t1=16384 (fine=0), p1=6250: p=115000 => raw_p = 1048576 - 115000 = 933576 (0xE3EC8).
+      bmp_wire.bmp_raw[0] = 0xE3U;
+      bmp_wire.bmp_raw[1] = 0xECU;
+      bmp_wire.bmp_raw[2] = 0x80U;
+      for (std::uint32_t ms = 120U; ms < 1600U; ms += 12U)
+        bmp_sensors.poll(ms);
+      CHECK(b.sample_seq == seq1 + 1U);
+      CHECK(b.valid && !b.full_accuracy && b.pressure_pa == 115000U);
+      bmp_wire.fail_bmp_read = true;
+      for (std::uint32_t ms = 1600U; ms < 3100U; ms += 12U)
+        bmp_sensors.poll(ms);
+      CHECK(!b.valid && !b.full_accuracy);
+
+      TwoWire bme_wire;
+      bme_wire.bmp_connected = true;
+      bme_wire.bmp_chip_id = 0x60U; // BME280 must be rejected
+      desk_robot::AccessorySensors bme_sensors;
+      CHECK(bme_sensors.begin(bme_wire));
+      CHECK(!bme_sensors.readings().barometer.present);
+    }
+
     std::cout << "PASS optional sensor register IO, MCP GPIOB, NFC and isolated mux slots\n";
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';

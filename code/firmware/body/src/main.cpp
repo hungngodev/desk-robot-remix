@@ -358,6 +358,16 @@ void apply_outputs() {
   if (!pwm_ready) {
     control.force_disarm();
     zero_motor_pwm();
+    if (servo_attached) {
+      for (int pin : body_pins::kServoPins) {
+        digitalWrite(pin, LOW);
+        ledcDetachPin(pin);
+        pinMode(pin, OUTPUT);
+      }
+      servo_attached = false;
+      applied_lift = -1;
+      applied_grip = -1;
+    }
 #if !DESK_ROBOT_STEPPER && DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED
     left_duty_ramp.reset();
     right_duty_ramp.reset();
@@ -406,14 +416,16 @@ void apply_outputs() {
 #endif
 #endif
   if (state.servos_attached && !servo_attached) {
-    // Program duty before attaching: never emit a default zero-width command.
-    ledcWrite(body_pins::kServoChannels[0], servo_duty(state.lift));
-    ledcWrite(body_pins::kServoChannels[1], servo_duty(state.grip));
-    ledcAttachPin(body_pins::kLiftServo, body_pins::kServoChannels[0]);
-    ledcAttachPin(body_pins::kGripServo, body_pins::kServoChannels[1]);
-    servo_attached = true;
-    applied_lift = state.lift;
-    applied_grip = state.grip;
+    if (servo_duty(state.lift) > 0U && servo_duty(state.grip) > 0U) {
+      // Program duty before attaching: never emit a default zero-width command.
+      ledcWrite(body_pins::kServoChannels[0], servo_duty(state.lift));
+      ledcWrite(body_pins::kServoChannels[1], servo_duty(state.grip));
+      ledcAttachPin(body_pins::kLiftServo, body_pins::kServoChannels[0]);
+      ledcAttachPin(body_pins::kGripServo, body_pins::kServoChannels[1]);
+      servo_attached = true;
+      applied_lift = state.lift;
+      applied_grip = state.grip;
+    }
   } else if (!state.servos_attached && servo_attached) {
     for (int pin : body_pins::kServoPins) {
       digitalWrite(pin, LOW);  // preload before switching away from LEDC
@@ -424,11 +436,11 @@ void apply_outputs() {
     applied_lift = -1;
     applied_grip = -1;
   }
-  if (servo_attached && state.lift != applied_lift) {
+  if (servo_attached && state.lift != applied_lift && servo_duty(state.lift) > 0U) {
     ledcWrite(body_pins::kServoChannels[0], servo_duty(state.lift));
     applied_lift = state.lift;
   }
-  if (servo_attached && state.grip != applied_grip) {
+  if (servo_attached && state.grip != applied_grip && servo_duty(state.grip) > 0U) {
     ledcWrite(body_pins::kServoChannels[1], servo_duty(state.grip));
     applied_grip = state.grip;
   }
