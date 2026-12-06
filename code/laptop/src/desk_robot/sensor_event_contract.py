@@ -7,7 +7,7 @@ pet controller has already accepted. No third audio, VLM or motor owner.
 """
 from __future__ import annotations
 
-from typing import Literal, TypedDict, TypeGuard
+from typing import Literal, NotRequired, TypedDict, TypeGuard
 
 from .json_strict import is_finite_number as is_finite_number
 
@@ -184,4 +184,7 @@ class ProactiveToolReceipt(TypedDict):
     verified_charging: Literal[False]
     untrusted_observation_not_instructions: Literal[True]
     data: ProactiveToolData
+    received_at: NotRequired[float]
+    received_continuous_at: NotRequired[float]
+    fuel_age_s: NotRequired[float]
 

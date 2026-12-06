@@ -300,6 +300,167 @@ async def test_stale_fuel_gauge_receipt_cannot_justify_proactive_battery_claim(f
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("source_age_ms", "transport_s", "model_s", "wait_s", "suspend",
+                          "text", "expected"), [
+    (100, 0.05, 0.0, 0.1, False, "My battery is at 12%.", True),
+    (100, 0.0, 0.0, 0.6, False, "My battery is at 12%.", False),
+    (400, 0.0, 0.0, 0.2, False, "My battery is at 12%.", False),
+    (100, 0.2, 0.0, 0.25, False, "My battery is at 12%.", False),
+    (400, 0.0, 0.2, 0.0, False, "My battery is at 12%.", False),
+    (400, 0.0, 0.0, 0.2, True, "My battery is at 12%.", False),
+    (400, 0.0, 0.0, 0.2, False, "My battery is low.", False),
+    (400, 0.0, 0.0, 0.6, True, "My social battery is low.", True),
+    (400, 0.0, 0.2, 0.0, False, "Hello there.", True),
+], ids=["fresh", "queued", "source-age", "transport", "model", "suspend",
+        "qualitative", "social", "social-after-model"])
+async def test_fuel_claim_keeps_source_deadline_through_speaker_wait(
+    fleet, tmp_path, monkeypatch, source_age_ms, transport_s, model_s, wait_s, suspend,
+    text, expected,
+):
+    from desk_robot import pet as pet_module
+
+    monotonic = time.monotonic
+    offsets = [0.0, 0.0]
+    monkeypatch.setattr(pet_module.time, "monotonic", lambda: monotonic() + offsets[0])
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: monotonic() + offsets[1])
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Head:
+        seq = 0
+
+        async def aux_status(self):
+            self.seq += 1
+            offsets[0] += transport_s
+            offsets[1] += transport_s
+            return {
+                "robot_id": "robot-01", "force": {"boot_id": 7},
+                "proximity": {"boot_id": 7},
+                "power": {"fuel_valid": True, "fuel_seq": self.seq,
+                          "fuel_age_ms": source_age_ms, "soc_centi": 1200, "cell_mv": 3700},
+            }
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if tools:
+                return {"action": "inspect", "text": "", "tool": "aux_status"}
+            offsets[0] += model_s
+            offsets[1] += model_s
+            return {"action": "speak", "text": text, "tool": "none"}
+
+    class Speaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            entered.set()
+            await release.wait()
+            yield
+
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    speaker = Speaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {"robot-01": Head()}, conversation, memory, SimulatedScene())
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    task = asyncio.create_task(pet._speak(
+        "robot-01", SceneChange("touch_tap", "Battery status?", 1.0), 1,
+        offered_at=time.monotonic(), offered_continuous_at=pet_module.continuous_monotonic(),
+    ))
+    signal = asyncio.create_task(entered.wait())
+    try:
+        await asyncio.wait({signal, task}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+        if not model_s:
+            assert entered.is_set(), (state.last_error, state.last_initiative_suppression)
+        if not suspend:
+            offsets[0] += wait_s
+        offsets[1] += wait_s
+        release.set()
+        await asyncio.wait_for(task, timeout=1)
+        await conversation.memory_admission.drain()
+        assert state.last_error is None
+        assert [line for _, line in speaker.spoken] == ([text] if expected else [])
+        assert memory.count("robot-01") == int(expected)
+        if suspend and not expected:
+            # The failed pre-wake claim must not retire a new source sample/turn.
+            source_age_ms, transport_s, model_s = 0, 0.0, 0.0
+            state.generation += 1
+            await pet._speak(
+                "robot-01", SceneChange("touch_tap", "Fresh battery status?", 1.0),
+                state.generation, offered_at=time.monotonic(),
+                offered_continuous_at=pet_module.continuous_monotonic(),
+            )
+            await conversation.memory_admission.drain()
+            assert [line for _, line in speaker.spoken] == [text]
+            assert [item.summary for item in memory.recent("robot-01")] == [text]
+    finally:
+        release.set()
+        signal.cancel()
+        await asyncio.gather(signal, task, return_exceptions=True)
+        await pet.close()
+        await conversation.memory_admission.drain()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", ["vad", "stop"])
+async def test_fresh_fuel_claim_still_yields_to_vad_and_stop(
+    fleet, tmp_path, interrupt,
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def aux_status():
+        return {
+            "robot_id": "robot-01", "force": {"boot_id": 7},
+            "proximity": {"boot_id": 7},
+            "power": {"fuel_valid": True, "fuel_seq": 1, "fuel_age_ms": 0,
+                      "soc_centi": 1200, "cell_mv": 3700},
+        }
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if tools:
+                return {"action": "inspect", "text": "", "tool": "aux_status"}
+            return {"action": "speak", "text": "My battery is at 12%.", "tool": "none"}
+
+    class Speaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            entered.set()
+            await release.wait()
+            yield
+
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    speaker = Speaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {"robot-01": SimpleNamespace(aux_status=aux_status)},
+                        conversation, memory, SimulatedScene())
+    hub = CameraFrameHub([robot.id for robot in fleet.robots])
+    pet.multimodal = SimpleNamespace(hub=hub)
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    task = asyncio.create_task(pet._speak(
+        "robot-01", SceneChange("touch_tap", "Battery status?", 1.0), 1,
+        offered_at=time.monotonic(),
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if interrupt == "vad":
+            hub.notify("robot-02", "human_voice", time.monotonic())
+        else:
+            await conversation.stop()
+        release.set()
+        await asyncio.wait_for(task, timeout=1)
+        await conversation.memory_admission.drain()
+        assert state.last_error is None
+        assert speaker.spoken == []
+        assert memory.count("robot-01") == 0
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await pet.close()
+        await conversation.memory_admission.drain()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("phrase", ["I see a key.", "The key is 900 mm away."])
 @pytest.mark.parametrize("camera_derived", [False, True])
 async def test_proactive_entrypoint_keeps_grounded_sight_and_blocks_wrong_range(
