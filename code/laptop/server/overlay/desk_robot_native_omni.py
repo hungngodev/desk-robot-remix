@@ -3922,7 +3922,9 @@ async def send_external_tts_control(
                     or generation != getattr(
                         bridge, "interrupt_generation", {},
                     ).get(conn.device_id, 0)
-                    or bridge.human_speech_active())):
+                    or bridge.human_speech_active()
+                    or (_external_speaker_passive
+                        and _peer_has_active_higher_priority_work(conn.device_id)))):
                 raise RuntimeError("Mac TTS control interrupted before device send")
             await send()
             if bridge.connections.get(conn.device_id) is not conn:
@@ -3950,7 +3952,9 @@ async def send_external_opus(conn, packet: bytes, generation: int) -> None:
                     or _external_speaker_connection is not conn
                     or conn.client_abort
                     or generation != bridge.interrupt_generation.get(conn.device_id, 0)
-                    or bridge.human_speech_active()):
+                    or bridge.human_speech_active()
+                    or (_external_speaker_passive
+                        and _peer_has_active_higher_priority_work(conn.device_id))):
                 raise RuntimeError("Mac speech interrupted before device Opus send")
             # This Mac voice shares the same physical decoder lock as native
             # speech. Bound each packet so an urgent STOP can meet 120 ms.
@@ -4028,8 +4032,9 @@ async def begin_external_speech(conn, *, passive: bool = False) -> bool:
                          or (session._readonly_inflight is not None
                              and not session._readonly_inflight.done())))):
             return False
-        if passive and not passive_speech_allowed(
-            session.robot if session is not None else None
+        if passive and (
+            _peer_has_active_higher_priority_work(conn.device_id)
+            or not passive_speech_allowed(session.robot if session is not None else None)
         ):
             return False
         _external_speaker_owner = conn.device_id

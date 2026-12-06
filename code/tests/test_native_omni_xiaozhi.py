@@ -1301,6 +1301,58 @@ async def test_native_passive_speech_budget_is_shared_across_pets(
     )
 
 
+@pytest.mark.parametrize("passive", [True, False])
+@pytest.mark.parametrize("boundary", ["begin", "start", "opus"])
+async def test_mac_passive_admission_respects_pending_peer_tool(
+    native, monkeypatch, passive, boundary,
+):
+    module, bridge = native
+    conn, sent = connection()
+    bridge.connections[conn.device_id] = conn
+    bridge.interrupt_generation = {}
+    peer_conn, _ = connection()
+    peer_conn.device_id = "mac-02"
+    bridge.connections[peer_conn.device_id] = peer_conn
+    monkeypatch.setattr(bridge, "robot_for_device", lambda dev: {
+        "mac-01": "robot-01", "mac-02": "robot-02",
+    }.get(dev))
+    peer = module.NativeOmniSession(
+        peer_conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    module._sessions[peer_conn.device_id] = peer
+    if boundary == "begin":
+        peer._tool_speech_turn = peer._readonly_turn
+        assert await module.begin_external_speech(conn, passive=passive) is (not passive)
+        assert module._external_speaker_owner == (None if passive else conn.device_id)
+        assert sent == []
+    else:
+        assert await module.begin_external_speech(conn, passive=passive)
+        peer._tool_speech_turn = peer._readonly_turn
+
+        async def send_start():
+            await conn.websocket.send("start")
+
+        operation = (
+            module.send_external_tts_control(conn, 0, send_start)
+            if boundary == "start" else module.send_external_opus(conn, b"frame", 0)
+        )
+        if passive:
+            with pytest.raises(RuntimeError, match="interrupted"):
+                await operation
+            assert sent == []
+        else:
+            await operation
+            assert sent == (["start"] if boundary == "start" else [b"frame"])
+
+        async def send_stop():
+            await conn.websocket.send("stop")
+
+        await module.send_external_tts_control(conn, 0, send_stop, terminal=True)
+        assert sent[-1] == "stop"
+    await module.end_external_speech(conn)
+
+
 async def test_mac_and_native_passive_speech_share_one_fleet_budget(
     native, monkeypatch,
 ):
