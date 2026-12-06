@@ -1,5 +1,6 @@
 """Compile real head pin headers, including rejected mutations."""
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -41,9 +42,9 @@ def test_secondary_gpio_contract(tmp_path, variant, standard):
     original = (HEAD / variant / "config.h").read_text()
     source = tmp_path / "test.cc"
 
-    def compile_header(text):
+    def compile_header(text, body="int main() {}\n"):
         (tmp_path / "config.h").write_text(text)
-        source.write_text('#include "config.h"\nint main() {}\n')
+        source.write_text('#include "config.h"\n' + body)
         return subprocess.run(
             ["g++", f"-std={standard}", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
              "-I", str(tmp_path), str(source)],
@@ -52,6 +53,27 @@ def test_secondary_gpio_contract(tmp_path, variant, standard):
 
     result = compile_header(original)
     assert result.returncode == 0, result.stderr
+    bridge = (HEAD / "overlay/robot_bridge.cc").read_text()
+    call = re.search(r"uart_set_pin\(([^)]+)\)", bridge)
+    assert call is not None
+    arguments = [value.strip() for value in call.group(1).split(",")]
+    expected_tx, expected_rx = (43, 44) if variant == "waveshare" else (2, 1)
+
+    def driver_probe(args):
+        return (
+            "constexpr int kUart = 1, UART_PIN_NO_CHANGE = -1;\n"
+            "constexpr int uart_set_pin(int, int tx, int rx, int, int) {\n"
+            f"return tx == {expected_tx} && rx == {expected_rx} ? 0 : 1; }}\n"
+            f"static_assert(uart_set_pin({', '.join(args)}) == 0, \"UART driver map\");\n"
+            "int main() {}\n"
+        )
+
+    result = compile_header(original, driver_probe(arguments))
+    assert result.returncode == 0, result.stderr
+    arguments[1], arguments[2] = arguments[2], arguments[1]
+    result = compile_header(original, driver_probe(arguments))
+    assert result.returncode != 0
+    assert "UART driver map" in result.stderr
     display = {"waveshare": "GPIO_NUM_1", "modular": "GPIO_NUM_38",
                "sense": "GPIO_NUM_5"}[variant]
     uart = "GPIO_NUM_43" if variant == "waveshare" else "GPIO_NUM_2"

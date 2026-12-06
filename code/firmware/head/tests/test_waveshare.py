@@ -124,7 +124,7 @@ class WaveshareOverlayTests(unittest.TestCase):
         self.assertIn("esp_lcd_new_panel_ssd1306", source)
         self.assertNotIn("spi_bus_initialize", source)
         self.assertEqual(source.count("DECLARE_BOARD("), 1)
-        self.assertIn("uart_set_pin(kUart, 43, 44,", (board / "robot_bridge.cc").read_text())
+        self.assertIn("uart_set_pin(kUart, ROBOT_UART_TX, ROBOT_UART_RX,", (board / "robot_bridge.cc").read_text())
         kconfig = (self.root / "main/Kconfig.projbuild").read_text()
         aec = kconfig.split("config USE_DEVICE_AEC", 1)[1].split("config USE_SERVER_AEC", 1)[0]
         self.assertIn("BOARD_TYPE_DESK_ROBOT_WAVESHARE_S3_CAM", aec)

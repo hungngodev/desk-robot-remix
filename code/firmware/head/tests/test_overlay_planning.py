@@ -12,7 +12,7 @@ overlay = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(overlay)
 
 AEC = b"depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ESP32_S3_BOX_3"
-UART = b"uart_set_pin(kUart, 2, 1,"
+UART = b"uart_set_pin(kUart, ROBOT_UART_TX, ROBOT_UART_RX,"
 
 
 @pytest.fixture
@@ -60,14 +60,14 @@ def test_alternate_board_plan_preserves_order_and_isolation(board_sources, monke
     assert not any(name.startswith(overlay.BOARDS["modular"] + "/") for name in plan)
     assert original == snapshot
     if board == "waveshare":
-        assert plan[f"{prefix}/robot_bridge.cc"] == b"uart_set_pin(kUart, 43, 44,"
+        assert plan[f"{prefix}/robot_bridge.cc"] == UART
         assert marker in plan["main/Kconfig.projbuild"]
     else:
         assert plan[f"{prefix}/robot_bridge.cc"] == UART
         assert plan["main/Kconfig.projbuild"] == AEC
 
 
-@pytest.mark.parametrize("fault", ["missing_aec", "duplicate_aec", "missing_uart", "duplicate_uart"])
+@pytest.mark.parametrize("fault", ["missing_aec", "duplicate_aec"])
 def test_waveshare_anchor_error_is_unchanged(board_sources, monkeypatch, fault):
     original = {"main/Kconfig.projbuild": AEC}
     anchor = AEC if fault.endswith("aec") else UART
