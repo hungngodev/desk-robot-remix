@@ -67,6 +67,7 @@ DC_PROFILES = [
     ("esp32_full_pulse_reversed_lab", "esp32_full", "-DDESK_ROBOT_MAX30102_FIFO_IR_FIRST=1"),
     ("esp32_full_interaction_lab", "esp32_full", "-DDESK_ROBOT_ENABLE_PIR=1"),
     ("esp32_full_haptic_lab", "esp32_full", "-DDESK_ROBOT_ENABLE_HAPTIC=1"),
+    ("esp32_full_shunt_lab", "esp32_full", "-DDESK_ROBOT_PACK_SHUNT_MOHM=5"),
     ("esp32_dc_watchdog_lab", "esp32_dc_full", "-DDESK_ROBOT_ENABLE_DC_WATCHDOG=1"),
     ("esp32_dc_integrated_lab", "esp32_dc_full", "-DDESK_ROBOT_PACK_SHUNT_MOHM=5"),
 ])

@@ -30,8 +30,20 @@ add_executable(optional_i2c_io_tests
 target_include_directories(optional_i2c_io_tests PRIVATE
   tests/fakes lib/AccessorySensors lib/PulsePad lib/ExpansionTouch)
 target_compile_definitions(optional_i2c_io_tests PRIVATE DESK_ROBOT_STEPPER=1)
-target_compile_features(optional_i2c_io_tests PRIVATE cxx_std_11)
+set_target_properties(optional_i2c_io_tests PROPERTIES
+  CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 target_compile_options(optional_i2c_io_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(optional_i2c_io_cpp17_tests
+  tests/optional_i2c_io_tests.cpp
+  lib/AccessorySensors/AccessorySensors.cpp
+  lib/PulsePad/PulsePad.cpp
+  lib/ExpansionTouch/ExpansionTouch.cpp)
+target_include_directories(optional_i2c_io_cpp17_tests PRIVATE
+  tests/fakes lib/AccessorySensors lib/PulsePad lib/ExpansionTouch)
+target_compile_definitions(optional_i2c_io_cpp17_tests PRIVATE DESK_ROBOT_STEPPER=1)
+set_target_properties(optional_i2c_io_cpp17_tests PROPERTIES
+  CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+target_compile_options(optional_i2c_io_cpp17_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(optional_i2c_pack_shunt_tests
   tests/optional_i2c_io_tests.cpp
   lib/AccessorySensors/AccessorySensors.cpp
@@ -41,8 +53,22 @@ target_include_directories(optional_i2c_pack_shunt_tests PRIVATE
   tests/fakes lib/AccessorySensors lib/PulsePad lib/ExpansionTouch)
 target_compile_definitions(optional_i2c_pack_shunt_tests PRIVATE
   DESK_ROBOT_STEPPER=1 DESK_ROBOT_PACK_SHUNT_MOHM=5)
-target_compile_features(optional_i2c_pack_shunt_tests PRIVATE cxx_std_11)
+set_target_properties(optional_i2c_pack_shunt_tests PROPERTIES
+  CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 target_compile_options(optional_i2c_pack_shunt_tests PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_executable(optional_i2c_pack_shunt_cpp17_tests
+  tests/optional_i2c_io_tests.cpp
+  lib/AccessorySensors/AccessorySensors.cpp
+  lib/PulsePad/PulsePad.cpp
+  lib/ExpansionTouch/ExpansionTouch.cpp)
+target_include_directories(optional_i2c_pack_shunt_cpp17_tests PRIVATE
+  tests/fakes lib/AccessorySensors lib/PulsePad lib/ExpansionTouch)
+target_compile_definitions(optional_i2c_pack_shunt_cpp17_tests PRIVATE
+  DESK_ROBOT_STEPPER=1 DESK_ROBOT_PACK_SHUNT_MOHM=5)
+set_target_properties(optional_i2c_pack_shunt_cpp17_tests PROPERTIES
+  CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+target_compile_options(optional_i2c_pack_shunt_cpp17_tests PRIVATE
   -Wall -Wextra -Wpedantic -Werror)
 
 # Exercise the identical bounded FIFO and mux driver with the alternative
@@ -242,6 +268,7 @@ body_add_test(servo_center_one_shot_usb_gate servo_center_bench_tests)
 body_add_test(vl53l0x_bench_fail_closed_io vl53l0x_bench_tests)
 body_add_test(mcp_gpio_b_independent_contact_acquisitions mcp_contact_evidence_tests)
 body_add_test(optional_sensor_bus_protocol optional_i2c_io_tests)
+body_add_test(optional_sensor_bus_protocol_cpp17 optional_i2c_io_cpp17_tests)
 body_add_test(optical_fifo_swapped_carrier_behavior optional_i2c_reversed_fifo_tests)
 body_add_test(bounded_uart_response_queue reply_tx_queue_tests)
 body_add_test(dc_cpu_watchdog_heartbeat_gating motor_heartbeat_tests)
@@ -249,6 +276,7 @@ body_add_test(dc_cpu_watchdog_heartbeat_ndebug motor_heartbeat_ndebug_tests)
 body_add_test(signed_battery_shunt_physical_semantics pack_current_tests)
 body_add_test(battery_safety_integer_boundaries battery_safety_tests)
 body_add_test(ina226_fresh_pack_current_i2c_bus optional_i2c_pack_shunt_tests)
+body_add_test(ina226_fresh_pack_current_i2c_bus_cpp17 optional_i2c_pack_shunt_cpp17_tests)
 body_add_test(haptic_edge_rate_and_fault_gating haptic_pulse_tests)
 body_add_test(haptic_mcp23017_dock_bus_gating haptic_mcp_bus_tests)
 body_add_test(mcp23017_direction_lock_and_reset mcp_port_direction_tests)

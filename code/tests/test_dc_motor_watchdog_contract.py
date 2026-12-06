@@ -32,7 +32,7 @@ def test_guarded_full_dc_must_compile_with_cpu_watchdog_even_outside_lab():
     # heartbeat. The old test wrongly insisted the guarded DC profile omit
     # it, contradicting the fail-closed D15 firmware compile guard.
     assert "-DDESK_ROBOT_ENABLE_DC_WATCHDOG=1" in section("esp32_dc_full")
-    for non_dc in ("esp32_full", "esp32_stepper", "esp32_full_haptic_lab"):
+    for non_dc in ("esp32_full", "esp32_stepper", "esp32_full_haptic_lab", "esp32_full_shunt_lab"):
         assert "DESK_ROBOT_ENABLE_DC_WATCHDOG=1" not in section(non_dc)
     firmware = (BODY / "src/main.cpp").read_text(encoding="utf-8")
     assert "#error Full-sensor DC motion requires the independent motor watchdog heartbeat" in firmware

@@ -21,6 +21,7 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
         "python-tests", "python-lint", "body-cmake", "body-compile",
         "body-ctest", "wroom-esp32_full", "wroom-esp32_full_pulse_reversed_lab",
         "wroom-esp32_full_interaction_lab", "wroom-esp32_full_haptic_lab",
+        "wroom-esp32_full_shunt_lab",
         "wroom-esp32_dc_full", "wroom-esp32_dc_watchdog_lab",
         "wroom-esp32_dc_integrated_lab",
         "wroom-esp32_servo_center_bench",
@@ -46,7 +47,7 @@ def test_every_real_host_and_firmware_stage_is_in_canonical_runner(tmp_path):
     assert [job[0] for job in verify.steps("dock", tmp_path)] == [
         "dock-01", "dock-02", "dock-03", "dock-04", "dock-05"
     ]
-    assert len(names) == len(set(names)) == 29
+    assert len(names) == len(set(names)) == 30
     with pytest.raises(ValueError):
         verify.steps("physical-accepted-by-a-badge", tmp_path)
 

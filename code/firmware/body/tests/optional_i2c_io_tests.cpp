@@ -577,6 +577,120 @@ static void check_short_climate_reads() {
     CHECK(sensors.readings().climate.sample_seq > before.sample_seq);
   }
 }
+static void check_ina226_math_overflow_rejection() {
+  using desk_robot::Ina226Fault;
+  TwoWire wire;
+  desk_robot::AccessorySensors sensors;
+  CHECK(sensors.begin(wire));
+  wire.ina226_bus_raw = 0x1000U;   // 5120 mV
+  wire.ina226_shunt_raw = 0x0010U; // +40 uV (+8 mA at 5 mOhm)
+  std::uint32_t ms = 0;
+  for (; ms < 1008U; ms += 12U) sensors.poll(ms);
+  const auto baseline = sensors.readings().gauge;
+  CHECK(baseline.monitor_present && baseline.monitor_valid);
+  CHECK(baseline.monitor_fault == Ina226Fault::None);
+  CHECK(baseline.bus_mv == 5120U && baseline.shunt_uv == 40);
+  CHECK(baseline.fuel_valid && baseline.fuel_sample_seq != 0U);
+#if defined(DESK_ROBOT_PACK_SHUNT_MOHM) && DESK_ROBOT_PACK_SHUNT_MOHM == 5
+  CHECK(baseline.pack_current_valid && baseline.pack_current_ma == 8);
+#else
+  CHECK(!baseline.pack_current_valid);
+#endif
+
+  // Inject CVRF + OVF (0x000c) while changing bus/shunt words to distinct sane values.
+  // The driver must reject before reading bus or shunt registers and preserve cached payload.
+  wire.ina226_bus_raw = 0x1800U;
+  wire.ina226_shunt_raw = 0x0020U;
+  wire.ina226_conversion_ready = true;
+  wire.ina226_math_overflow = true;
+  auto status_reads = wire.ina226_status_reads;
+  auto bus_reads = wire.ina226_bus_reads;
+  auto shunt_reads = wire.ina226_shunt_reads;
+  auto fuel_seq = baseline.fuel_sample_seq;
+  for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+  CHECK(wire.ina226_status_reads == status_reads + 1U);
+  CHECK(wire.ina226_bus_reads == bus_reads);
+  CHECK(wire.ina226_shunt_reads == shunt_reads);
+  const auto ovf = sensors.readings().gauge;
+  CHECK(ovf.monitor_fault == Ina226Fault::MathOverflow);
+  CHECK(!ovf.monitor_valid && !ovf.pack_current_valid);
+  CHECK(ovf.monitor_sample_seq == baseline.monitor_sample_seq);
+  CHECK(ovf.monitor_at_ms == baseline.monitor_at_ms);
+  CHECK(ovf.bus_mv == baseline.bus_mv && ovf.shunt_uv == baseline.shunt_uv);
+  CHECK(ovf.pack_current_ma == baseline.pack_current_ma);
+  CHECK(ovf.fuel_valid && ovf.fuel_sample_seq > fuel_seq);
+
+  // OVF alone (0x0004, CVRF=0) must not read bus/shunt or publish a new receipt.
+  wire.ina226_conversion_ready = false;
+  wire.ina226_math_overflow = true;
+  status_reads = wire.ina226_status_reads;
+  fuel_seq = ovf.fuel_sample_seq;
+  for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+  CHECK(wire.ina226_status_reads == status_reads + 1U);
+  CHECK(wire.ina226_bus_reads == bus_reads);
+  CHECK(wire.ina226_shunt_reads == shunt_reads);
+  const auto ovf_no_cvrf = sensors.readings().gauge;
+  CHECK(ovf_no_cvrf.monitor_fault == Ina226Fault::MathOverflow);
+  CHECK(!ovf_no_cvrf.monitor_valid && !ovf_no_cvrf.pack_current_valid);
+  CHECK(ovf_no_cvrf.monitor_sample_seq == baseline.monitor_sample_seq);
+  CHECK(ovf_no_cvrf.fuel_valid && ovf_no_cvrf.fuel_sample_seq > fuel_seq);
+
+  // Transport failure on Mask/Enable read must preserve last diagnostic and stay invalid.
+  wire.fail_ina_read_register = 0x06;
+  fuel_seq = ovf_no_cvrf.fuel_sample_seq;
+  for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+  CHECK(wire.ina226_bus_reads == bus_reads);
+  CHECK(wire.ina226_shunt_reads == shunt_reads);
+  const auto io_fail = sensors.readings().gauge;
+  CHECK(io_fail.monitor_fault == Ina226Fault::MathOverflow);
+  CHECK(!io_fail.monitor_valid && !io_fail.pack_current_valid);
+  CHECK(io_fail.monitor_sample_seq == baseline.monitor_sample_seq);
+  CHECK(io_fail.fuel_valid && io_fail.fuel_sample_seq > fuel_seq);
+
+  // Distinct clean 0x0008 conversion clears fault and advances sequence once.
+  wire.fail_ina_read_register = -1;
+  wire.ina226_math_overflow = false;
+  wire.ina226_conversion_ready = true;
+  for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+  CHECK(wire.ina226_bus_reads == bus_reads + 1U);
+  CHECK(wire.ina226_shunt_reads == shunt_reads + 1U);
+  const auto recovered = sensors.readings().gauge;
+  CHECK(recovered.monitor_fault == Ina226Fault::None);
+  CHECK(recovered.monitor_valid);
+  CHECK(recovered.monitor_sample_seq == baseline.monitor_sample_seq + 1U);
+  CHECK(recovered.bus_mv == 7680U && recovered.shunt_uv == 80);
+#if defined(DESK_ROBOT_PACK_SHUNT_MOHM) && DESK_ROBOT_PACK_SHUNT_MOHM == 5
+  CHECK(recovered.pack_current_valid && recovered.pack_current_ma == 16);
+#else
+  CHECK(!recovered.pack_current_valid);
+#endif
+
+  // Dock input_good edge sets monitor_reprime_; the next 0x000c sample is discarded
+  // as pre-edge (bus/shunt unread), and clean 0x0008 recovers afterwards.
+  wire.ina226_conversion_ready = false; // lane 4 precedes lane 5 in the 84ms frame
+  wire.dock_gpioA = 0x0bU; // assert PGOOD (input_good = true) on lane 5
+  for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+  CHECK(!sensors.readings().gauge.monitor_valid);
+  CHECK(sensors.readings().gauge.monitor_sample_seq == baseline.monitor_sample_seq + 1U);
+  wire.ina226_conversion_ready = true;
+  wire.ina226_math_overflow = true;
+  bus_reads = wire.ina226_bus_reads;
+  shunt_reads = wire.ina226_shunt_reads;
+  for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+  CHECK(wire.ina226_bus_reads == bus_reads);
+  CHECK(wire.ina226_shunt_reads == shunt_reads);
+  CHECK(!sensors.readings().gauge.monitor_valid);
+  CHECK(sensors.readings().gauge.monitor_sample_seq == baseline.monitor_sample_seq + 1U);
+
+  wire.ina226_math_overflow = false;
+  for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+  CHECK(wire.ina226_bus_reads == bus_reads + 1U);
+  CHECK(wire.ina226_shunt_reads == shunt_reads + 1U);
+  CHECK(sensors.readings().gauge.monitor_valid);
+  CHECK(sensors.readings().gauge.monitor_fault == Ina226Fault::None);
+  CHECK(sensors.readings().gauge.monitor_sample_seq == baseline.monitor_sample_seq + 2U);
+  CHECK(wire.extras == 0 && !wire.unsafe_parallel_mux);
+}
 static void check_short_power_reads() {
   for (const auto address : {0x36, 0x40}) {
     TwoWire wire;
@@ -2722,6 +2836,7 @@ int main() {
     CHECK(current_climate.sample_seq > failed_climate.sample_seq);
     CHECK(sht_wire.extras == 0 && !sht_wire.unsafe_parallel_mux);
     check_as5600_fake_bus_integrity_and_wheel_capture();
+    check_ina226_math_overflow_rejection();
     std::cout << "PASS optional sensor register IO, MCP GPIOB, NFC and isolated mux slots\n";
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';
