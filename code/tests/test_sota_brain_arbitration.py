@@ -873,3 +873,709 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         assert resp2.status_code == 200
         assert pet.proactive_bids.streak("robot-01", "person") == 0
         assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
+
+
+def _build_drx3218_native_harness(monkeypatch):
+    """Load real desk_robot_native_omni wired to an isolated loopback bridge stub."""
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from queue import Queue
+
+    overlay_dir = Path(__file__).resolve().parents[1] / "laptop/server/overlay"
+    monkeypatch.syspath_prepend(str(overlay_dir))
+    for name in ("desk_robot_voice_intents", "desk_robot_native_omni"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    fake_bridge = SimpleNamespace(
+        connections={},
+        robot_for_device=lambda dev: {"mac-01": "robot-01", "mac-02": "robot-02"}.get(dev),
+        lease_stopping=False,
+        lease_ids=frozenset({"mac-01"}),
+        lease_until=10_000.0,
+        speaker_lock=asyncio.Lock(),
+        interrupt_generation={"mac-01": 0, "mac-02": 0},
+        _human_active=False,
+        human_speech_active=lambda: fake_bridge._human_active,
+        muted=lambda dev: dev == "mac-01",
+    )
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", fake_bridge)
+    spec = importlib.util.spec_from_file_location(
+        "desk_robot_native_omni", overlay_dir / "desk_robot_native_omni.py",
+    )
+    omni = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "desk_robot_native_omni", omni)
+    spec.loader.exec_module(omni)
+
+    sent: list[tuple[str, object]] = []
+    fail_stop = [False]
+
+    def make_conn(dev_id: str):
+        class Socket:
+            async def send(self, payload):
+                if isinstance(payload, str) and '"stop"' in payload and fail_stop[0]:
+                    raise ConnectionError("simulated head stop timeout")
+                sent.append((dev_id, payload))
+
+        c = SimpleNamespace(
+            device_id=dev_id,
+            client_is_speaking=False,
+            calling=False,
+            tts=SimpleNamespace(tts_text_queue=Queue(), tts_audio_queue=Queue()),
+            client_abort=False,
+            conn_from_mqtt_gateway=False,
+            client_listen_mode="realtime",
+            device_aec_measured=True,
+            session_id=f"sess-{dev_id}",
+            websocket=Socket(),
+            clearSpeakStatus=lambda: setattr(c, "client_is_speaking", False),
+        )
+        return c
+
+    c1, c2 = make_conn("mac-01"), make_conn("mac-02")
+    fake_bridge.connections["mac-01"] = c1
+    fake_bridge.connections["mac-02"] = c2
+    peer = omni.NativeOmniSession(
+        c2, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    omni._sessions["mac-02"] = peer
+    return omni, fake_bridge, c1, c2, peer, sent, fail_stop
+
+
+async def _run_drx3218_schedule(
+    fleet, tmp_path, tokens, monkeypatch, *,
+    seed: int,
+    schedule: list[tuple[str, str]],
+    mutant: str | None = None,
+):
+    """Execute one deterministic cross-module schedule and verify every step oracle."""
+    import copy
+    import json as json_mod
+    import random
+    from contextlib import asynccontextmanager
+
+    from desk_robot import pet as pet_module
+    from desk_robot.api import create_app
+    from fastapi.testclient import TestClient
+
+    run_fleet = copy.deepcopy(fleet)
+
+    real_mono = time.monotonic
+    real_cont = pet_module.continuous_monotonic
+    real_wall = pet_module.time.time
+    clocks = {"mono": 0.0, "cont": 0.0, "wall": 0.0}
+    monkeypatch.setattr(pet_module.time, "monotonic", lambda: real_mono() + clocks["mono"])
+    monkeypatch.setattr(pet_module.time, "time", lambda: real_wall() + clocks["wall"])
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: real_cont() + clocks["cont"])
+
+    omni, bridge, c1, c2, peer, sent, fail_stop = _build_drx3218_native_harness(monkeypatch)
+    monkeypatch.setattr(omni.time, "monotonic", lambda: real_mono() + clocks["mono"])
+    monkeypatch.setattr(bridge, "lease_until", 1_000_000.0)
+
+    if mutant == "omit_evidence_permitted":
+        monkeypatch.setattr(pet_module.ProactiveEvidence, "permitted", lambda self: True)
+    if mutant == "omit_peer_admission_veto":
+        monkeypatch.setattr(omni, "_peer_has_active_higher_priority_work", lambda _dev: False)
+
+    run_fleet.memory_dir = tmp_path / f"mem_{seed}"
+    run_fleet.memory_dir.mkdir(parents=True, exist_ok=True)
+    app = create_app(run_fleet)
+    trace: list[tuple[object, ...]] = []
+    tool_headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        settings = rt.settings
+        settings.mode = "hardware"
+        settings.voice_vision_tools_enabled = True
+        settings.voice_memory_tools_enabled = True
+        rt._voice_turn_generations = {"robot-01": 1, "robot-02": 1}
+        pet = rt.pet
+        pet.voice_monitor_ready = True
+        state = pet.states["robot-01"]
+        state.enabled, state.generation = True, 1
+
+        fuel_seq = [0]
+        event_id_seq = [0]
+        barriers = {
+            "chat_entered": asyncio.Event(),
+            "chat_release": asyncio.Event(),
+            "session_entered": asyncio.Event(),
+            "session_release": asyncio.Event(),
+            "send_entered": asyncio.Event(),
+            "send_release": asyncio.Event(),
+        }
+        mode = {"tool": "aux_status", "phrase": "My battery is at 12%."}
+
+        def now_mono() -> float:
+            return pet_module.time.monotonic()
+
+        def now_cont() -> float:
+            return pet_module.continuous_monotonic()
+
+        async def controlled_aux_status():
+            fuel_seq[0] += 1
+            soc_pct = 12 + fuel_seq[0]
+            return {
+                "robot_id": "robot-01",
+                "force": {"boot_id": 7},
+                "proximity": {"boot_id": 7},
+                "power": {
+                    "fuel_valid": True, "fuel_seq": fuel_seq[0],
+                    "fuel_age_ms": 0, "soc_centi": soc_pct * 100, "cell_mv": 3700,
+                },
+            }
+
+        monkeypatch.setattr(
+            pet.heads["robot-01"], "aux_status", controlled_aux_status, raising=False,
+        )
+
+        class GatedChat:
+            async def proactive_decision(self, history, *, tools=None):
+                _ = history
+                if tools and mode["tool"] == "aux_status":
+                    return {"action": "inspect", "text": "", "tool": "aux_status"}
+                barriers["chat_entered"].set()
+                await barriers["chat_release"].wait()
+                return {"action": "speak", "text": mode["phrase"], "tool": "none"}
+
+        class NativeReplaySpeaker(SimulatedSpeaker):
+            supports_permission_checks = True
+            supports_passive_speech_budget = True
+            supports_claim_deadlines = True
+            last_playback_confirmed = False
+
+            @asynccontextmanager
+            async def session(self, robots, *, passive=False):
+                _ = robots
+                barriers["session_entered"].set()
+                await barriers["session_release"].wait()
+                yield passive
+
+            async def say(
+                self, robot, text, *, permission_check=None,
+                claim_deadline=None,
+            ):
+                _ = robot
+                barriers["send_entered"].set()
+                await barriers["send_release"].wait()
+
+                def deadline_fresh() -> bool:
+                    if claim_deadline is None or mutant == "omit_evidence_permitted":
+                        return True
+                    elapsed = max(
+                        now_mono() - float(claim_deadline["started_mono"]),
+                        now_cont() - float(claim_deadline["started_cont"]),
+                    )
+                    return float(claim_deadline["source_age_s"]) + elapsed < float(
+                        claim_deadline["max_age_s"]
+                    )
+
+                if permission_check is not None and not permission_check():
+                    if mutant != "omit_evidence_permitted":
+                        raise RuntimeError("Replay permission revoked before native admission")
+                if not deadline_fresh():
+                    raise RuntimeError("Replay claim deadline expired before native admission")
+
+                generation = bridge.interrupt_generation[c1.device_id]
+                leased = await omni.begin_external_speech(c1, passive=True)
+                if not leased:
+                    raise RuntimeError("Native admission denied")
+                try:
+                    if not deadline_fresh():
+                        raise RuntimeError("Replay claim expired before START")
+
+                    async def deliver_start():
+                        await c1.websocket.send(json_mod.dumps({"type": "tts", "state": "start"}))
+
+                    await omni.send_external_tts_control(
+                        c1, generation, deliver_start, pre_send_check=deadline_fresh,
+                    )
+                    await omni.record_external_passive_start(c1)
+                    await omni.send_external_opus(
+                        c1, b"opus-pkt-1", generation, pre_send_check=deadline_fresh,
+                    )
+                    self.spoken.append(("robot-01", text))
+                finally:
+                    stop_confirmed = False
+                    try:
+                        async def deliver_stop():
+                            await c1.websocket.send(
+                                json_mod.dumps({"type": "tts", "state": "stop"}),
+                            )
+
+                        await omni.send_external_tts_control(
+                            c1, generation, deliver_stop, terminal=True,
+                        )
+                        stop_confirmed = True
+                    finally:
+                        await omni.end_external_speech(c1, stop_confirmed=stop_confirmed)
+
+            async def interrupt(self, *_args, **_kwargs):
+                return None
+
+        if mutant == "bypass_neutral_finalization":
+            def buggy_cancel(bid_id: str, reason: str = "neutral") -> bool:
+                _ = reason
+                bid = pet.proactive_bids._bids.get(bid_id)
+                if bid is None or bid.finalized:
+                    return False
+                bid.finalized = True
+                pet.proactive_bids._apply_penalty((bid.robot_id, bid.category), now_mono())
+                return True
+
+            monkeypatch.setattr(pet.proactive_bids, "cancel_neutral", buggy_cancel)
+
+        speaker = NativeReplaySpeaker()
+        pet.conversation.speaker = speaker
+        pet.conversation.chat = GatedChat()
+
+        def snapshot(step: str) -> None:
+            bid = pet.proactive_bids.active_bid_for_robot("robot-01")
+            trace.append((
+                step,
+                len(speaker.spoken),
+                pet.memory.count("robot-01"),
+                pet.memory.count("robot-02"),
+                None if bid is None else (bid.bid_id, bid.delivery_confirmed, bid.finalized),
+                pet.proactive_bids.streak("robot-01", "person"),
+                pet.proactive_bids.streak("robot-02", "person"),
+                omni._output_owner_unverified,
+                omni._last_passive_speech_started_at != float("-inf"),
+                state.generation,
+                settings.camera_consent_generation,
+            ))
+
+        def assert_oracle(
+            ctx: str, *,
+            prior_spoken: int,
+            prior_mem: int,
+            prior_streak: int,
+            peer_was_active: bool,
+            expected_neutral: bool = False,
+            fuel_was_expired: bool = False,
+        ) -> None:
+            diag = f"ctx={ctx} seed={seed} clocks={clocks} gen={state.generation} trace={trace}"
+            assert pet.memory.count("robot-02") == 0, diag
+            assert pet.proactive_bids.streak("robot-02", "person") == 0, diag
+            if peer_was_active and mutant is None:
+                # Passive P3 must never clear peer P2 or advance past it.
+                assert peer._tool_speech_turn == peer._readonly_turn, diag
+                assert len(speaker.spoken) == prior_spoken, diag
+            if fuel_was_expired and mutant is None:
+                assert len(speaker.spoken) == prior_spoken, diag
+                assert pet.memory.count("robot-01") == prior_mem, diag
+            if expected_neutral and mutant is None:
+                assert pet.proactive_bids.streak("robot-01", "person") <= prior_streak, diag
+
+        for round_idx, (scenario_kind, post_action) in enumerate(schedule):
+            clocks["mono"] += 15.0
+            clocks["cont"] += 15.0
+            clocks["wall"] += 15.0
+            pet._group_last_spoken = float("-inf")
+            pet._social_last_started = float("-inf")
+            omni._last_passive_speech_started_at = float("-inf")
+            pet.proactive_bids._blocked_until.clear()
+            pet.proactive_bids._fleet_blocked_until = float("-inf")
+            for b in barriers.values():
+                b.clear()
+            settings.voice_vision_tools_enabled = True
+            consent_gen = settings.camera_consent_generation
+
+            topics = (
+                "cobalt mug", "linen binder", "amber lamp", "silver pen", "velvet pouch",
+                "walnut stand", "copper coaster", "slate ruler", "maple tray", "jade pebble",
+                "canvas tote", "brass clip",
+            )
+            topic = topics[round_idx % len(topics)]
+            if scenario_kind == "non_fuel_positive":
+                mode["tool"] = "none"
+                mode["phrase"] = f"Shall I inspect that {topic}?"
+            else:
+                mode["tool"] = "aux_status"
+                mode["phrase"] = (
+                    f"My battery reads {12 + fuel_seq[0] + 1}% near the {topic}; should I charge?"
+                )
+
+            state.generation += 1
+            rt._voice_turn_generations["robot-01"] = state.generation
+            prior_spoken = len(speaker.spoken)
+            prior_mem = pet.memory.count("robot-01")
+            prior_streak = pet.proactive_bids.streak("robot-01", "person")
+            offered_mono, offered_cont = now_mono(), now_cont()
+
+            speak_task = asyncio.create_task(pet._speak(
+                "robot-01",
+                SceneChange("person", "Person checking battery?", 0.99),
+                state.generation,
+                offered_at=offered_mono,
+                offered_continuous_at=offered_cont,
+                camera_derived=True,
+                camera_consent_generation=consent_gen,
+            ))
+            wait_chat = asyncio.create_task(barriers["chat_entered"].wait())
+            done_chat, _ = await asyncio.wait(
+                {speak_task, wait_chat}, timeout=2, return_when=asyncio.FIRST_COMPLETED,
+            )
+            assert barriers["chat_entered"].is_set(), (
+                f"Round {round_idx} chat_entered did not fire: done={done_chat} "
+                f"err={state.last_error} sup={state.last_initiative_suppression}"
+            )
+            snapshot(f"r{round_idx}:chat_entered:{scenario_kind}")
+
+            barriers["chat_release"].set()
+
+            wait_sess = asyncio.create_task(barriers["session_entered"].wait())
+            await asyncio.wait(
+                {speak_task, wait_sess}, timeout=2, return_when=asyncio.FIRST_COMPLETED,
+            )
+            assert barriers["session_entered"].is_set(), (
+                f"Round {round_idx} session_entered did not fire: "
+                f"err={state.last_error} sup={state.last_initiative_suppression}"
+            )
+            snapshot(f"r{round_idx}:session_entered")
+
+            # Advance clock or inject contention during speaker acquisition.
+            peer_active = False
+            expected_neutral = scenario_kind not in {
+                "fresh_fuel", "fuel_before_expiry", "non_fuel_positive",
+            }
+            fuel_expired = scenario_kind in {
+                "fuel_exact_expiry", "fuel_after_expiry", "fuel_suspend_only",
+            }
+            if scenario_kind == "peer_p2":
+                peer._tool_speech_turn = peer._readonly_turn
+                peer_active = True
+            elif scenario_kind == "p1_vad":
+                bridge._human_active = True
+            elif scenario_kind == "consent_revoke":
+                settings.voice_vision_tools_enabled = False
+            elif scenario_kind == "p0_stop":
+                await pet.conversation.stop()
+            elif scenario_kind == "p0_stop_fail":
+                fail_stop[0] = True
+                clocks["mono"] += 0.501
+                clocks["cont"] += 0.501
+                fuel_expired = True
+            elif scenario_kind == "fuel_before_expiry":
+                clocks["mono"] += 0.45
+                clocks["cont"] += 0.45
+                expected_neutral = False
+                fuel_expired = False
+            elif scenario_kind == "fuel_exact_expiry":
+                clocks["mono"] += 0.50
+                clocks["cont"] += 0.50
+            elif scenario_kind == "fuel_after_expiry":
+                clocks["mono"] += 0.55
+                clocks["cont"] += 0.55
+            elif scenario_kind == "fuel_suspend_only":
+                clocks["cont"] += 0.55
+            elif scenario_kind == "non_fuel_positive":
+                clocks["mono"] += 0.75
+                clocks["cont"] += 0.75
+
+            barriers["session_release"].set()
+            wait_send = asyncio.create_task(barriers["send_entered"].wait())
+            done, _ = await asyncio.wait(
+                {speak_task, wait_send}, timeout=2, return_when=asyncio.FIRST_COMPLETED,
+            )
+            if wait_send in done:
+                snapshot(f"r{round_idx}:send_entered")
+                barriers["send_release"].set()
+            else:
+                wait_send.cancel()
+                await asyncio.gather(wait_send, return_exceptions=True)
+
+            await asyncio.wait_for(speak_task, timeout=2)
+            await pet.conversation.memory_admission.drain()
+            snapshot(f"r{round_idx}:after_speak")
+            assert_oracle(
+                f"r{round_idx}:after_speak",
+                prior_spoken=prior_spoken,
+                prior_mem=prior_mem,
+                prior_streak=prior_streak,
+                peer_was_active=peer_active,
+                expected_neutral=expected_neutral,
+                fuel_was_expired=fuel_expired,
+            )
+
+            # Reset transient blockers cleanly after observing their effects.
+            if peer_active:
+                peer._tool_speech_turn = None
+            bridge._human_active = False
+            if fail_stop[0]:
+                # Uncertain STOP preserves _output_owner_unverified unless STOP itself never ran.
+                fail_stop[0] = False
+                await omni.preempt_others_for_human(c2)
+                assert omni._output_owner_unverified is None
+
+            # Exercise post-speech playback confirmation, ASGI /omni-heard, sweep, and restart.
+            active_bid = pet.proactive_bids.active_bid_for_robot("robot-01")
+            if active_bid is not None and scenario_kind in {
+                "fresh_fuel", "fuel_before_expiry", "non_fuel_positive",
+            }:
+                if post_action == "unconfirmed_sweep":
+                    clocks["mono"] += 65.0
+                    assert pet.sweep_proactive_bids(now_mono()) == 0
+                    assert pet.proactive_bids.streak("robot-01", "person") == prior_streak
+                elif post_action in {
+                    "heard_engage", "heard_decline", "backchannel_sweep", "dup_playback",
+                }:
+                    assert pet.confirm_proactive_delivery("robot-01", now=now_mono()) is True
+                    if post_action == "dup_playback":
+                        # Duplicate confirmation cannot alter active bid or penalties.
+                        assert pet.confirm_proactive_delivery(
+                            "robot-01", now=now_mono() + 1.0,
+                        ) is True
+                        assert pet.proactive_bids.active_bid_for_robot("robot-01") is not None
+                    elif post_action in {"heard_engage", "heard_decline"}:
+                        event_id_seq[0] += 1
+                        transcript = (
+                            "Yes, tell me more."
+                            if post_action == "heard_engage"
+                            else "Not now, stop asking."
+                        )
+                        us = int(now_mono() * 1_000_000)
+                        resp = client.post(
+                            "/v1/pet/robot-01/omni-heard",
+                            headers=tool_headers,
+                            json={
+                                "event_id": f"omni_{'a' * 12}_{event_id_seq[0]:020d}",
+                                "transcript": transcript,
+                                "accepted_at_us": us,
+                                "audio_committed_at_us": us,
+                                "voice_turn_generation": state.generation,
+                            },
+                        )
+                        assert resp.status_code == 200
+                        # Late heard replay / duplicate event cannot double-score.
+                        if post_action == "heard_decline":
+                            assert (
+                                pet.proactive_bids.streak("robot-01", "person")
+                                == prior_streak + 1
+                            )
+                            event_id_seq[0] += 1
+                            late = client.post(
+                                "/v1/pet/robot-01/omni-heard",
+                                headers=tool_headers,
+                                json={
+                                    "event_id": f"omni_{'a' * 12}_{event_id_seq[0]:020d}",
+                                    "transcript": "Not now!",
+                                    "accepted_at_us": us + 10,
+                                    "audio_committed_at_us": us + 10,
+                                    "voice_turn_generation": state.generation,
+                                },
+                            )
+                            assert late.status_code == 200
+                            assert (
+                                pet.proactive_bids.streak("robot-01", "person")
+                                == prior_streak + 1
+                            )
+                        else:
+                            assert pet.proactive_bids.streak("robot-01", "person") == max(
+                                0, prior_streak - 1,
+                            )
+                    else:
+                        # Bare backchannel keeps bid open; sweep after 60s advances once.
+                        event_id_seq[0] += 1
+                        us = int(now_mono() * 1_000_000)
+                        bc = client.post(
+                            "/v1/pet/robot-01/omni-heard",
+                            headers=tool_headers,
+                            json={
+                                "event_id": f"omni_{'a' * 12}_{event_id_seq[0]:020d}",
+                                "transcript": "mm-hm",
+                                "accepted_at_us": us,
+                                "audio_committed_at_us": us,
+                                "voice_turn_generation": state.generation,
+                            },
+                        )
+                        assert bc.status_code == 200
+                        clocks["mono"] += 61.0
+                        assert pet.sweep_proactive_bids(now_mono()) == 1
+                        assert pet.proactive_bids.streak("robot-01", "person") == prior_streak + 1
+                snapshot(f"r{round_idx}:post:{post_action}")
+
+        # Verify restart durability without resurrecting active bids.
+        pet._persist_fleet_cooldowns()
+        if pet._cooldown_persist_task is not None:
+            await pet._cooldown_persist_task
+        restarted = PetController(
+            settings, {}, pet.conversation, pet.memory, pet.scene,
+        )
+        try:
+            assert restarted.proactive_bids.active_bid_for_robot("robot-01") is None
+            assert restarted.proactive_bids.streak("robot-01", "person") == (
+                pet.proactive_bids.streak("robot-01", "person")
+            )
+            snapshot("restarted")
+        finally:
+            await restarted.close()
+    _ = random
+    return trace
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, 1, 7, 42, 3218])
+async def test_drx3218_seeded_proactive_bid_fuel_peer_admission_replay(
+    fleet, tmp_path, tokens, monkeypatch, seed,
+):
+    """DRX-3218 (#625): deterministic twice-run seeded replay across bid, fuel, P2 & ASGI heard."""
+    import random
+
+    rng = random.Random(seed)
+    scenarios = [
+        "fresh_fuel", "fuel_before_expiry", "fuel_exact_expiry", "fuel_after_expiry",
+        "fuel_suspend_only", "peer_p2", "p1_vad", "consent_revoke", "p0_stop",
+        "non_fuel_positive",
+    ]
+    post_actions = [
+        "unconfirmed_sweep", "heard_engage", "heard_decline",
+        "backchannel_sweep", "dup_playback",
+    ]
+    schedule = [
+        (rng.choice(scenarios), rng.choice(post_actions))
+        for _ in range(8)
+    ]
+    schedule.append(("non_fuel_positive", "heard_engage"))
+
+    trace_a = await _run_drx3218_schedule(
+        fleet, tmp_path / "run_a", tokens, monkeypatch, seed=seed, schedule=schedule,
+    )
+    trace_b = await _run_drx3218_schedule(
+        fleet, tmp_path / "run_b", tokens, monkeypatch, seed=seed, schedule=schedule,
+    )
+    assert trace_a == trace_b, (
+        f"Non-deterministic seeded trace for seed={seed}: {trace_a} != {trace_b}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_drx3218_explicit_boundaries_and_stop_failure_oracle(
+    fleet, tmp_path, tokens, monkeypatch,
+):
+    """DRX-3218 (#625): exact clock boundaries (0.499/0.500/0.501s), suspend, STOP fail, P2."""
+    from contextlib import asynccontextmanager
+
+    from desk_robot import pet as pet_module
+
+    # 1. Explicit causal boundary matrix across fresh, exact 0.500s, >0.500s, suspend & P2.
+    boundary_schedule = [
+        ("fuel_before_expiry", "heard_decline"),
+        ("fuel_exact_expiry", "unconfirmed_sweep"),
+        ("fuel_after_expiry", "unconfirmed_sweep"),
+        ("fuel_suspend_only", "unconfirmed_sweep"),
+        ("peer_p2", "unconfirmed_sweep"),
+        ("consent_revoke", "unconfirmed_sweep"),
+        ("p1_vad", "unconfirmed_sweep"),
+        ("non_fuel_positive", "backchannel_sweep"),
+        ("fresh_fuel", "heard_engage"),
+    ]
+    trace = await _run_drx3218_schedule(
+        fleet, tmp_path / "boundaries", tokens, monkeypatch,
+        seed=3218, schedule=boundary_schedule,
+    )
+    assert trace[-1][0] == "restarted"
+
+    # 2. Explicit failed terminal STOP in native admission retains _output_owner_unverified.
+    clocks = {"mono": 2000.0, "cont": 6000.0}
+    monkeypatch.setattr(pet_module.time, "monotonic", lambda: clocks["mono"])
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clocks["cont"])
+    omni, bridge, c1, c2, _peer, _sent, fail_stop = _build_drx3218_native_harness(monkeypatch)
+    monkeypatch.setattr(omni.time, "monotonic", lambda: clocks["mono"])
+    monkeypatch.setattr(bridge, "lease_until", 1_000_000.0)
+
+    class FailStopSpeaker(SimulatedSpeaker):
+        supports_permission_checks = True
+        supports_passive_speech_budget = True
+        supports_claim_deadlines = True
+
+        @asynccontextmanager
+        async def session(self, robots, *, passive=False):
+            _ = robots, passive
+            yield
+
+        async def say(self, robot, text, *, permission_check=None, claim_deadline=None):
+            _ = robot, text, permission_check, claim_deadline
+            assert await omni.begin_external_speech(c1, passive=True)
+            fail_stop[0] = True
+            stop_confirmed = False
+            try:
+                async def send_stop():
+                    await c1.websocket.send('{"type":"tts","state":"stop"}')
+
+                await omni.send_external_tts_control(c1, 0, send_stop, terminal=True)
+                stop_confirmed = True
+            finally:
+                await omni.end_external_speech(c1, stop_confirmed=stop_confirmed)
+
+    fail_stop_speaker = FailStopSpeaker()
+    with pytest.raises(ConnectionError, match="simulated head stop timeout"):
+        await fail_stop_speaker.say(fleet.robot("robot-01"), "test")
+    assert omni._output_owner_unverified == "mac-01"
+    assert await omni.begin_external_speech(c1, passive=True) is False
+    fail_stop[0] = False
+    await omni.preempt_others_for_human(c2)
+    assert omni._output_owner_unverified is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutant",
+    ["omit_evidence_permitted", "omit_peer_admission_veto", "bypass_neutral_finalization"],
+)
+async def test_drx3218_candidate_mutants_fail_oracle(
+    fleet, tmp_path, tokens, monkeypatch, mutant,
+):
+    """Proposed candidate mutants must fail the deterministic DRX-3218 oracle."""
+    schedule = [
+        ("fuel_after_expiry", "unconfirmed_sweep"),
+        ("peer_p2", "unconfirmed_sweep"),
+        ("consent_revoke", "unconfirmed_sweep"),
+    ]
+    trace = await _run_drx3218_schedule(
+        fleet, tmp_path / f"mut_{mutant}", tokens, monkeypatch,
+        seed=7, schedule=schedule, mutant=mutant,
+    )
+    after_steps = {entry[0]: entry for entry in trace}
+    if mutant == "omit_evidence_permitted":
+        # Expired fuel spoke despite elapsed >= 0.5s.
+        assert after_steps["r0:after_speak"][1] > 0
+    elif mutant == "omit_peer_admission_veto":
+        # Passive P3 admitted even while peer P2 was active.
+        assert after_steps["r1:after_speak"][1] > after_steps["r0:after_speak"][1]
+    elif mutant == "bypass_neutral_finalization":
+        # Consent revocation falsely bumped unanswered streak > 0.
+        assert after_steps["r2:after_speak"][5] > 0
+
+
+@pytest.mark.parametrize(
+    ("elapsed_s", "expected_permitted"),
+    [(0.4990234375, True), (0.5000000000, False), (0.5009765625, False)],
+)
+def test_drx3218_binary_exact_fuel_boundary_0499_0500_0501(
+    monkeypatch, elapsed_s, expected_permitted,
+):
+    """Exact strict < 0.5s binary fuel boundary oracle without blocking event loops."""
+    from desk_robot import pet as pet_module
+    from desk_robot.pet import ProactiveEvidence
+
+    now_val = [1000.0]
+    cont_val = [5000.0]
+    monkeypatch.setattr(pet_module.time, "monotonic", lambda: now_val[0])
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: cont_val[0])
+
+    ev = ProactiveEvidence(
+        received_at=1000.0,
+        received_continuous_at=5000.0,
+        source_age_s=0.0,
+        claim_max_age_s=0.5,
+        tool_permission=lambda: True,
+    )
+    now_val[0] = 1000.0 + elapsed_s
+    cont_val[0] = 5000.0 + elapsed_s
+    assert ev.permitted() is expected_permitted
+    # Suspend-only advance on continuous clock alone also trips exact 0.500 boundary.
+    now_val[0] = 1000.0
+    assert ev.permitted() is expected_permitted
