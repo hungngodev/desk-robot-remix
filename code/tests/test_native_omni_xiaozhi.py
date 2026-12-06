@@ -5017,13 +5017,13 @@ async def test_stale_response_done_does_not_split_new_grounded_tool_speech(
     states, encoded = [], []
     done = asyncio.Event()
 
-    async def send_state(state, generation):
+    async def send_state(state, generation, *, response_id=None):
         states.append(state)
         if state == "stop":
             done.set()
         return True
 
-    async def send_opus(packet, generation):
+    async def send_opus(packet, generation, *, response_id=None):
         encoded.append(packet)
         return True
 
@@ -5085,13 +5085,13 @@ async def test_native_tts_start_stop_without_opus_never_writes_spoken_history(
     states, attempts = [], []
     done = asyncio.Event()
 
-    async def send_state(name, generation):
+    async def send_state(name, generation, *, response_id=None):
         states.append(name)
         if name == "stop":
             done.set()
         return True
 
-    async def refused_opus(frame, generation):
+    async def refused_opus(frame, generation, *, response_id=None):
         attempts.append(frame)
         # False: no audio sent. True: a first real packet followed by
         # refusal of all later packets. Neither completed the model reply.
@@ -5116,6 +5116,163 @@ async def test_native_tts_start_stop_without_opus_never_writes_spoken_history(
         session.closed = True
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+@pytest.mark.parametrize("boundary", ["send", "lock", "tail", "tail_send"])
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("owner", ["native", "tool"])
+async def test_native_response_replacement_retires_dequeued_pcm(
+    native, monkeypatch, boundary, replace, owner,
+):
+    module, bridge = native
+    conn, sent = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    session.wire.handle_event({
+        "type": "response.created",
+        "response": {"id": "old" if owner == "native" else "unrelated"},
+    })
+    session._native_output_words["old"] = {"spoken": "Original answer"}
+    session._last_human_transcript = "Tell me something"
+    if owner == "tool":
+        session._tool_audio_response_id = "old"
+        session._tool_speech_turn = (0, 0)
+        session._tool_reply_pending["old"] = (0, "Tell me something", "Original answer")
+
+    class Encoder:
+        def __init__(self, *args):
+            pass
+
+        def encode(self, pcm, samples):
+            assert len(pcm) == 1920 and samples == 960
+            return b"opus"
+
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=Encoder, APPLICATION_AUDIO="audio",
+    ))
+    reached, release = asyncio.Event(), asyncio.Event()
+    holders = []
+    original_send = conn.websocket.send
+
+    async def send(packet):
+        await original_send(packet)
+        if boundary in ("send", "tail_send") and packet == b"opus" and not reached.is_set():
+            reached.set()
+            await release.wait()
+
+    conn.websocket.send = send
+    # Lock acquisition must happen after START releases its own lock.
+    if boundary == "lock":
+        async def hold_after_start(packet):
+            await original_send(packet)
+            if isinstance(packet, str) and json.loads(packet).get("state") == "start":
+                async def hold():
+                    async with session._device_send_lock:
+                        reached.set()
+                        await release.wait()
+                holders.append(asyncio.create_task(hold()))
+        conn.websocket.send = hold_after_start
+
+    chunk = bytes(1200) if boundary in ("tail", "tail_send") else bytes(96000)
+    session._enqueue_outgoing_nowait("old", chunk)
+    drained = _observe_playback_drain(session.outgoing, monkeypatch)
+    worker = asyncio.create_task(session._play())
+    try:
+        if boundary in ("tail", "tail_send"):
+            await asyncio.wait_for(drained.wait(), timeout=1)
+        else:
+            await asyncio.wait_for(reached.wait(), timeout=1)
+        if boundary == "tail_send":
+            drained.clear()
+            session._enqueue_outgoing_nowait("old", None)
+            await asyncio.wait_for(reached.wait(), timeout=1)
+        if replace:
+            if owner == "tool":
+                session._tool_audio_response_id = "new_tool"
+            else:
+                session.wire.handle_event({
+                    "type": "response.created", "response": {"id": "new"},
+                })
+        else:
+            session.wire.handle_event({"type": "response.done", "response_id": "old"})
+        drained.clear()
+        if boundary != "tail_send":
+            session._enqueue_outgoing_nowait("old", None)
+        release.set()
+        await asyncio.wait_for(drained.wait(), timeout=4)
+        packets = [packet for packet in sent if isinstance(packet, bytes)]
+        controls = [json.loads(packet) for packet in sent if isinstance(packet, str)]
+        if replace:
+            assert len(packets) == (1 if boundary in ("send", "tail_send") else 0)
+            assert controls[-1]["state"] == "stop"
+            assert controls[-1].get("flush") is True
+            assert not session._tool_dialogue
+            assert "old" not in session._native_output_words
+            assert "old" not in session._tool_reply_pending
+        else:
+            assert len(packets) == (1 if boundary in ("tail", "tail_send") else 34)
+            assert [packet["state"] for packet in controls] == ["start", "stop"]
+            assert session._tool_dialogue
+        assert not worker.done()
+    finally:
+        release.set()
+        session.closed = True
+        worker.cancel()
+        await asyncio.gather(worker, *holders, return_exceptions=True)
+
+
+async def test_native_replacement_without_new_pcm_flushes_buffered_tail(native, monkeypatch):
+    module, bridge = native
+    conn, sent = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    session.wire.handle_event({"type": "response.created", "response": {"id": "old"}})
+
+    class Encoder:
+        def __init__(self, *args):
+            pass
+
+        def encode(self, pcm, samples):
+            return b"opus"
+
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=Encoder, APPLICATION_AUDIO="audio",
+    ))
+    session._enqueue_outgoing_nowait("old", bytes(1200))
+    drained = _observe_playback_drain(session.outgoing, monkeypatch)
+    worker = asyncio.create_task(session._play())
+    try:
+        await asyncio.wait_for(drained.wait(), timeout=1)
+        drained.clear()
+
+        class ModelSocket:
+            def __aiter__(self):
+                async def events():
+                    yield SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps({
+                        "type": "response.created", "response": {"id": "new"},
+                    }))
+                return events()
+
+        session._socket = ModelSocket()
+        await session._receive_model()
+        await asyncio.wait_for(drained.wait(), timeout=1)
+        assert not [packet for packet in sent if isinstance(packet, bytes)]
+        controls = [json.loads(packet) for packet in sent]
+        assert [packet["state"] for packet in controls] == ["start", "stop"]
+        assert controls[-1].get("flush") is True
+        assert not session._tool_dialogue
+    finally:
+        session.closed = True
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
 
 async def test_new_native_response_stops_old_decoder_before_next_start(
     native, monkeypatch,
@@ -5152,11 +5309,11 @@ async def test_new_native_response_stops_old_decoder_before_next_start(
     ))
     states, encoded = [], []
 
-    async def send_state(state, generation):
+    async def send_state(state, generation, *, response_id=None):
         states.append((state, generation))
         return True
 
-    async def send_opus(packet, generation):
+    async def send_opus(packet, generation, *, response_id=None):
         encoded.append((packet, generation))
         return True
 
@@ -5215,11 +5372,11 @@ async def test_new_native_response_refuses_start_when_prior_stop_failed(
     ))
     states, encoded = [], []
 
-    async def send_state(state, generation):
+    async def send_state(state, generation, *, response_id=None):
         states.append(state)
         return state != "stop"
 
-    async def send_opus(packet, generation):
+    async def send_opus(packet, generation, *, response_id=None):
         encoded.append(packet)
         return True
 
@@ -5272,7 +5429,7 @@ async def test_brief_human_barge_during_old_stop_cannot_restart_stale_tool_audio
     ))
     states, encoded = [], []
 
-    async def send_state(state, generation):
+    async def send_state(state, generation, *, response_id=None):
         states.append((state, generation))
         if state == "stop":
             # The human spoke and stopped again within the awaited send.
@@ -5281,7 +5438,7 @@ async def test_brief_human_barge_during_old_stop_cannot_restart_stale_tool_audio
             session._tool_audio_response_id = None
         return True
 
-    async def send_opus(packet, generation):
+    async def send_opus(packet, generation, *, response_id=None):
         encoded.append((packet, generation))
         return True
 
@@ -5333,9 +5490,9 @@ async def test_native_tool_dialogue_only_remembers_sent_uninterrupted_audio(
     sent_states = []
     opus_sent = []
 
-    async def state(name, gen):
+    async def state(name, gen, *, response_id=None):
         sent_states.append((name, gen))
-    async def opus(data, gen):
+    async def opus(data, gen, *, response_id=None):
         opus_sent.append((data, gen))
         return True
 
@@ -5393,9 +5550,9 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
     ))
     states = []
     packets = []
-    async def state(name, gen):
+    async def state(name, gen, *, response_id=None):
         states.append(name)
-    async def send_opus(chunk, gen):
+    async def send_opus(chunk, gen, *, response_id=None):
         packets.append(chunk)
         return True
     session._send_device_state = state
