@@ -70,6 +70,7 @@ def _inspect_primary_status(status: dict) -> tuple[dict, dict, dict]:
         type(present) is not int or not 0 <= present <= 31
         or type(valid) is not int or not 0 <= valid <= 31
         or not _valid_range_arrays(mm, ages, 5)
+        or type(status.get("armed")) is not bool
         or type(touch.get("active")) is not bool
         or type(safety.get("ready")) is not bool
     ):
@@ -295,7 +296,7 @@ def inspect_status(status: dict) -> dict:
         "cap_touch": cap_input,
         "optional_inputs": extra_data,
         "imu": imu_data,
-        "armed": status.get("armed") is True,
+        "armed": status["armed"],
         "touch_active": touch["active"],
         "local_guard_ready": safety["ready"],
         "local_guard_fault": safety.get("fault"),
