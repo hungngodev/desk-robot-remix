@@ -144,7 +144,10 @@ rollover, phase sequencing and no catch-up. Head tests cover installation/drift,
 pin collisions, board separation, private identity and protocol/snapshot behavior.
 Compilation is not evidence of physical peripheral or mechanical performance.
 
-Keep the $50 delivered cap, actual inventory gaps and small-remix constraint.
+Keep the canonical first-unit delivered cap (`$300.00` USD in
+[full-feature-plan.json](../hardware/full-feature-plan.json), raised from the
+historical `$50` cap on 2026-11-30), actual inventory gaps and small-remix
+constraint.
 Qualify real sensing/power/geometry before roaming; the existing stationary
 face animation and Mac pet scheduler still require physical interaction trials.
 Repeat one validated core for five.

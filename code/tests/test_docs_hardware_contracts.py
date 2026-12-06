@@ -536,3 +536,100 @@ def test_modular_priority_table_matches_canonical_skus_and_totals():
         if match:
             total += Decimal(match.group(1))
     assert total == Decimal(expected_total)
+
+
+_HISTORICAL_CAP_CONTEXT = re.compile(
+    r"(?:historical|raised from|superseded)",
+    re.IGNORECASE,
+)
+
+
+def _assert_active_doc_cap_parity(doc_text: str, cap_usd: Decimal, label: str) -> None:
+    normalized = " ".join(doc_text.split())
+    assert f"${cap_usd:.2f}" in normalized, f"{label}: missing canonical ${cap_usd:.2f} cap"
+    for match in re.finditer(r"\$50\b", normalized):
+        window = normalized[max(0, match.start() - 80):match.end() + 80]
+        assert _HISTORICAL_CAP_CONTEXT.search(window), (
+            f"{label}: unqualified active $50 reference: {window!r}"
+        )
+
+
+def _assert_shopping_checklist_stock_parity(
+    checklist_text: str, plan: dict, ledger: dict,
+) -> None:
+    normalized = " ".join(checklist_text.split())
+    cap = ledger["cap_usd"]
+    paid = ledger["reported_already_purchased_usd"]
+    _assert_active_doc_cap_parity(checklist_text, cap, "first-unit-shopping-agent-checklist.md")
+    assert f"${paid:.2f}" in normalized
+    imu = next(part for part in plan["parts"] if part["id"] == "imu")
+    station = next(mod for mod in plan["room_pod"]["modules"] if mod["id"] == "room_controller")
+    station_link = next(
+        row for row in plan["linked_subassemblies"] if row["id"] == "shared_room_controller"
+    )
+    selected_sku = station_link["order_review"]["sku"]
+    assert imu["reported_owned_total"] == 0
+    assert station["reported_owned_total"] == 0
+    assert selected_sku in normalized
+    assert "Track the Feather under owned stock" not in normalized
+    assert "owned Feather station" not in normalized
+    assert "one suitable Feather nRF52840" not in normalized
+    assert "first-robot-order-review.md" in normalized
+
+
+def test_p01_active_docs_match_canonical_cap_prior_spend_and_selected_stock():
+    """P01/Q03: active builder docs follow canonical $300 cap, $13.67 floor and XIAO stock."""
+    root = HARDWARE_1.parents[1]
+    plan = json.loads(PLAN.read_text(encoding="utf-8"))
+    ledger = json.loads(
+        (HARDWARE_1 / "prior-paid-ledger.json").read_text(encoding="utf-8"),
+        parse_float=Decimal,
+    )
+    cap = ledger["cap_usd"]
+    paid = ledger["reported_already_purchased_usd"]
+    assert cap == Decimal("300.00")
+    assert paid == Decimal("13.67")
+
+    active_docs = (
+        "docs/plans/first-unit-shopping-agent-checklist.md",
+        "docs/plans/spatial-first-unit/00-contract.md",
+        "docs/product-definition.md",
+        "docs/guides/firmware-foundation.md",
+        "docs/guides/five-robots.md",
+        "docs/hardware/wiring.md",
+    )
+    for rel in active_docs:
+        _assert_active_doc_cap_parity((root / rel).read_text(encoding="utf-8"), cap, rel)
+
+    checklist = (root / "docs/plans/first-unit-shopping-agent-checklist.md").read_text(
+        encoding="utf-8"
+    )
+    _assert_shopping_checklist_stock_parity(checklist, plan, ledger)
+
+    contract = (root / "docs/plans/spatial-first-unit/00-contract.md").read_text(encoding="utf-8")
+    assert "102010448" in contract
+    assert f"${paid:.2f}" in contract
+    assert "read-only Feather station" not in contract
+
+    concept = (root / "docs/cad/concepts/2026-11-03-rounded/README.md").read_text(
+        encoding="utf-8"
+    )
+    assert "prior-paid-ledger.json" in concept
+    assert "first-robot-order-review.md" in concept
+    assert "FUSION_MEASUREMENT_SHEET.md" in concept
+    assert f"${paid:.2f}" in concept
+    assert "historical only" in concept
+
+    # Q03 mutation witnesses: unqualified $50 or owned-Feather drift must fail.
+    with pytest.raises(AssertionError):
+        _assert_active_doc_cap_parity(
+            "Budget: $300.00 cap. Also keep the $50 delivered cap unchanged.",
+            cap,
+            "mutated-doc",
+        )
+    with pytest.raises(AssertionError):
+        _assert_shopping_checklist_stock_parity(
+            checklist + "\nTrack the Feather under owned stock if it qualifies.",
+            plan,
+            ledger,
+        )

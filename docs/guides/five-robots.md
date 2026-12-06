@@ -6,7 +6,9 @@ servos, lift/gripper, and regulated power. The selected eight VL53L0X layout has
 four downward cliff sensors, one forward obstacle sensor and three read-only
 side/rear sensors. The drivetrain profile must be physically qualified; the
 guarded DRV8833 option uses LOW/LOW coast, not active braking. Keep the physical
-HOLD and the first-unit $50 delivered-cost cap. Copy the first **physically
+HOLD and the canonical first-unit $300.00 delivered-cost cap
+([full-feature-plan.json](../hardware/full-feature-plan.json), raised from the
+historical $50 cap on 2026-11-30). Copy the first **physically
 validated** build four times. Hats and costumes are removable covers; keep lens, acoustic
 ports, OLED, USB, antenna area, power switch and full arm/track travel clear.
 Avoid heavy or tall decorations that tip the rover. No costume CAD has been made.
