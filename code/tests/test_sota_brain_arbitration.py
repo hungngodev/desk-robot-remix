@@ -510,3 +510,366 @@ def test_atomic_room_timeline_stamp_rejects_detached_after_disconnect(fleet, tmp
     out = conv._group_media_timeline("robot-01", 10, consent)
     assert out == []
     assert consent.room_generation is None
+
+
+def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
+    """DRX-2392 / #340: enforce bid identity/generation scope and restart idle decay."""
+    tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0)
+    tracker.record_bid(
+        bid_id="b1", robot_id="robot-01", category="scene", generation=2,
+        response_seeking=True, delivery_confirmed=True, voice_monitored=True,
+        user_present=True, issued_at=100.0, response_window_s=30.0,
+    )
+    # Wrong category or stale generation cannot resolve bid_id.
+    assert tracker.record_engagement(
+        "robot-01", "touch", bid_id="b1", current_generation=2,
+    ) is False
+    assert tracker.record_engagement(
+        "robot-01", "scene", bid_id="b1", current_generation=1,
+    ) is False
+    assert tracker.record_decline(
+        "robot-01", "scene", 105.0, bid_id="unknown-bid", current_generation=2,
+    ) == 0.0
+    assert tracker.record_decline(
+        "robot-02", "scene", 105.0, bid_id="b1", current_generation=2,
+    ) == 0.0
+    assert tracker.record_decline(
+        "robot-01", "touch", 105.0, bid_id="b1", current_generation=2,
+    ) == 0.0
+    assert tracker.record_decline(
+        "robot-01", "scene", 105.0, bid_id="b1", current_generation=1,
+    ) == 0.0
+    assert tracker.streak("robot-01", "scene") == 0
+
+    # Matching identity + generation declines once, then duplicate is inert.
+    assert tracker.record_decline(
+        "robot-01", "scene", 105.0, bid_id="b1", current_generation=2,
+    ) == 120.0
+    assert tracker.record_decline(
+        "robot-01", "scene", 106.0, bid_id="b1", current_generation=2,
+    ) == 0.0
+    assert tracker.streak("robot-01", "scene") == 1
+
+    # Idle decay preserves elapsed age across process restart without resurrecting pending bids.
+    tracker.record_decline("robot-01", "scene", 300.0)
+    assert tracker.streak("robot-01", "scene") == 2
+    meta = tracker.export_metadata(wall_now=10_000.0, mono_now=300.0 + 3000.0)
+    assert meta["pets"][0]["idle_elapsed_s"] == 3000.0
+    restored = ProactiveBidTracker(idle_decay_interval_s=3600.0)
+    # 700 s offline -> 3700 s total idle -> decays streak 2 -> 1 cleanly!
+    assert restored.import_metadata(meta, wall_now=10_700.0, mono_now=50.0) is True
+    assert restored.streak("robot-01", "scene") == 1
+    assert restored.active_bid_for_robot("robot-01") is None
+
+
+@pytest.mark.asyncio
+async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
+    fleet, tmp_path, monkeypatch,
+):
+    """B02 (#340/#281): full candidate -> transmit -> playback/response/revoke/restart."""
+    import time as time_mod
+    from contextlib import asynccontextmanager
+
+    from desk_robot import pet as pet_module
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet import PetController, SceneChange
+    from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
+
+    clock = [1000.0]
+    wall = [50_000.0]
+    monkeypatch.setattr(pet_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(pet_module.time, "time", lambda: wall[0])
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock[0])
+
+    reply_text = [""]
+    block_floor = [False]
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            if not reply_text[0]:
+                return {"action": "silent", "text": "", "tool": "none"}
+            return {"action": "speak", "text": reply_text[0], "tool": "none"}
+
+    class TrackedSpeaker(SimulatedSpeaker):
+        last_playback_confirmed = False
+
+        @asynccontextmanager
+        async def session(self, robots):
+            yield
+
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    speaker = TrackedSpeaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+
+    orig_say_proactive = conversation.say_proactive
+
+    async def gated_say_proactive(*args, **kwargs):
+        if block_floor[0]:
+            return False
+        return await orig_say_proactive(*args, **kwargs)
+
+    monkeypatch.setattr(conversation, "say_proactive", gated_say_proactive)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    pet.voice_monitor_ready = True
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+
+    try:
+        # 1. Candidate created then retired (model chose silent) -> strictly neutral.
+        reply_text[0] = ""
+        await pet._speak(
+            "robot-01", SceneChange("person", "Someone walked up", 1.0), 1,
+            offered_at=clock[0], offered_continuous_at=clock[0],
+        )
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
+        assert pet.proactive_bids.streak("robot-01", "person") == 0
+
+        # 2. Blocked floor (say_proactive returns False) -> strictly neutral.
+        clock[0] += 5.0
+        reply_text[0] = "Want me to look around?"
+        block_floor[0] = True
+        await pet._speak(
+            "robot-01", SceneChange("person", "Someone walked up", 1.0), 1,
+            offered_at=clock[0], offered_continuous_at=clock[0],
+        )
+        block_floor[0] = False
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
+        assert pet.proactive_bids.streak("robot-01", "person") == 0
+
+        # 3. Transmitted response with UNAVAILABLE playback evidence -> neutral on timeout.
+        clock[0] += 5.0
+        speaker.last_playback_confirmed = False
+        await pet._speak(
+            "robot-01", SceneChange("person", "Someone arrived", 1.0), 1,
+            offered_at=clock[0], offered_continuous_at=clock[0],
+        )
+        bid_unconfirmed = pet.proactive_bids.active_bid_for_robot("robot-01")
+        assert bid_unconfirmed is not None
+        assert bid_unconfirmed.response_seeking is True
+        assert bid_unconfirmed.delivery_confirmed is False
+        clock[0] += 65.0
+        assert pet.sweep_proactive_bids(clock[0]) == 0
+        assert bid_unconfirmed.finalized is True
+        assert pet.proactive_bids.streak("robot-01", "person") == 0
+
+        # 4. Transmitted response WITH verified playback + consent revoke -> neutral.
+        clock[0] += 5.0
+        reply_text[0] = "Should I check the desk?"
+        await pet._speak(
+            "robot-01", SceneChange("person", "Person at desk", 1.0), 1,
+            offered_at=clock[0], offered_continuous_at=clock[0],
+            camera_derived=True, camera_consent_generation=0,
+        )
+        bid_revoked = pet.proactive_bids.active_bid_for_robot("robot-01")
+        assert bid_revoked is not None
+        assert pet.confirm_proactive_delivery("robot-01", now=clock[0]) is True
+        await pet.set_quiet("robot-01", True)
+        assert bid_revoked.finalized is True
+        assert pet.proactive_bids.streak("robot-01", "person") == 0
+        await pet.set_quiet("robot-01", False)
+
+        # 5. Verified playback + NO response -> advances backoff once (120s) and blocks P3.
+        clock[0] += 5.0
+        reply_text[0] = "Need a quick desk check?"
+        speaker.last_playback_confirmed = True
+        await pet._speak(
+            "robot-01", SceneChange("person", "Back at desk", 1.0), 1,
+            offered_at=clock[0], offered_continuous_at=clock[0],
+        )
+        bid_ignored = pet.proactive_bids.active_bid_for_robot("robot-01")
+        assert bid_ignored is not None
+        assert bid_ignored.delivery_confirmed is True
+        clock[0] += 60.0
+        assert pet.sweep_proactive_bids(clock[0]) == 1
+        assert pet.proactive_bids.streak("robot-01", "person") == 1
+        assert pet.proactive_bids.blocked_reason("robot-01", "person", clock[0] + 10.0) == (
+            "proactive_bid_backoff"
+        )
+
+        # 6. Human response: positive engagement recovers streak; decline advances;
+        # bare backchannel does not decline.
+        clock[0] += 130.0
+        reply_text[0] = "Want a battery update?"
+        await pet._speak(
+            "robot-01", SceneChange("person", "User returned", 1.0), 1,
+            offered_at=clock[0], offered_continuous_at=clock[0],
+        )
+        assert pet.observe_human_response("robot-01", "mm-hm", now=clock[0] + 2.0) is None
+        assert pet.observe_human_response(
+            "robot-01", "Yes, tell me how it looks.", now=clock[0] + 3.0,
+        ) == "engagement"
+        assert pet.proactive_bids.streak("robot-01", "person") == 0
+
+        clock[0] += 5.0
+        reply_text[0] = "Want me to look at the keys?"
+        await pet._speak(
+            "robot-01", SceneChange("person", "User nearby", 1.0), 1,
+            offered_at=clock[0], offered_continuous_at=clock[0],
+        )
+        assert pet.observe_human_response(
+            "robot-01", "Not now, thanks.", now=clock[0] + 2.0,
+        ) == "decline"
+        assert pet.proactive_bids.streak("robot-01", "person") == 1
+
+        # 7. Process restart persistence via existing hardware .fleet_speech_cooldowns.json.
+        hw_dir = tmp_path / "hw_mem"
+        hw_dir.mkdir()
+        fleet.mode = "hardware"
+        fleet.memory_dir = hw_dir
+        pet._persist_fleet_cooldowns()
+        if pet._cooldown_persist_task is not None:
+            await pet._cooldown_persist_task
+        cooldown_file = hw_dir / ".fleet_speech_cooldowns.json"
+        assert cooldown_file.is_file()
+        assert (cooldown_file.stat().st_mode & 0o777) == 0o600
+
+        wall[0] += 10.0
+        clock[0] = 200.0  # Fresh monotonic clock after process restart
+        restarted = PetController(fleet, {}, conversation, memory, SimulatedScene())
+        try:
+            assert restarted.proactive_bids.streak("robot-01", "person") == 1
+            assert restarted.proactive_bids.blocked_reason(
+                "robot-01", "person", clock[0] + 5.0,
+            ) == "proactive_bid_backoff"
+            assert restarted.proactive_bids.active_bid_for_robot("robot-01") is None
+        finally:
+            await restarted.close()
+    finally:
+        await pet.close()
+        await conversation.memory_admission.drain()
+        _ = time_mod
+
+
+@pytest.mark.asyncio
+async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
+    fleet, tmp_path, tokens,
+):
+    """B02: real /v1/pet/{id}/omni-heard route & hardware camera consent revocation."""
+    import time as time_mod
+    from contextlib import asynccontextmanager
+
+    from desk_robot.api import create_app
+    from desk_robot.pet import SceneChange, continuous_monotonic
+    from desk_robot.simulator import SimulatedSpeaker
+    from fastapi.testclient import TestClient
+
+    fleet.memory_dir = tmp_path / "mem"
+    app = create_app(fleet)
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        settings = rt.settings
+        settings.mode = "hardware"
+        settings.voice_vision_tools_enabled = True
+        consent_gen = settings.camera_consent_generation
+        rt._voice_turn_generations = {"robot-01": 1}
+        pet = rt.pet
+        pet.voice_monitor_ready = True
+        pet.states["robot-01"].enabled = True
+        pet.states["robot-01"].generation = 1
+
+        class ConfirmSpeaker(SimulatedSpeaker):
+            last_playback_confirmed = True
+            supports_passive_speech_budget = True
+            supports_permission_checks = True
+
+            @asynccontextmanager
+            async def session(self, robots, *, passive=None):
+                _ = passive
+                yield
+
+            async def say(
+                self, robot, text, *, permission_check=None, transmission_started=None,
+            ):
+                if permission_check is not None and not permission_check():
+                    return
+                if callable(transmission_started):
+                    transmission_started()
+                self.spoken.append((robot.id, text))
+
+        lines = iter([
+            "Want me to check your desk?",
+            "Should I check your battery?",
+            "Want me to look for your keys?",
+        ])
+
+        class AskChat:
+            async def proactive_decision(self, history, *, tools=None):
+                return {"action": "speak", "text": next(lines), "tool": "none"}
+
+        pet.conversation.speaker = ConfirmSpeaker()
+        pet.conversation.chat = AskChat()
+        now = time_mod.monotonic()
+        cont = continuous_monotonic()
+
+        # 1. Hardware camera consent revoke cancels a confirmed bid neutrally before expiry.
+        await pet._speak(
+            "robot-01", SceneChange("person", "Person at desk", 1.0), 1,
+            offered_at=now, offered_continuous_at=cont,
+            camera_derived=True, camera_consent_generation=consent_gen,
+        )
+        bid_cam = pet.proactive_bids.active_bid_for_robot("robot-01")
+        st0 = pet.states["robot-01"]
+        assert bid_cam is not None and bid_cam.delivery_confirmed is True, (
+            st0.last_error, st0.last_initiative_suppression, st0.spoken,
+        )
+        settings.voice_vision_tools_enabled = False
+        assert settings.camera_consent_generation > consent_gen
+        assert pet.sweep_proactive_bids(now + 120.0) == 0
+        assert bid_cam.finalized is True
+        assert pet.proactive_bids.streak("robot-01", "person") == 0
+
+        # 2. Live /v1/pet/robot-01/omni-heard attributes explicit decline & engagement.
+        settings.voice_vision_tools_enabled = True
+        now2 = time_mod.monotonic()
+        cont2 = continuous_monotonic()
+        pet._group_last_spoken = -math.inf
+        await pet._speak(
+            "robot-01", SceneChange("person", "User returned", 1.0), 1,
+            offered_at=now2, offered_continuous_at=cont2,
+            camera_derived=False,
+        )
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is not None
+        now_us = int(time_mod.monotonic() * 1_000_000)
+        tool_headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+        resp = client.post(
+            "/v1/pet/robot-01/omni-heard",
+            headers=tool_headers,
+            json={
+                "event_id": "omni_" + "a" * 12 + "_" + "1" * 20,
+                "transcript": "Not now, leave me alone.",
+                "accepted_at_us": now_us,
+                "audio_committed_at_us": now_us,
+                "voice_turn_generation": 1,
+            },
+        )
+        assert resp.status_code == 200
+        assert pet.proactive_bids.streak("robot-01", "person") == 1
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
+
+        # Clear temporary block and confirm live engagement via /omni-heard recovers streak.
+        pet.proactive_bids._blocked_until.clear()
+        pet.proactive_bids._fleet_blocked_until = -math.inf
+        pet._group_last_spoken = -math.inf
+        now3 = time_mod.monotonic()
+        cont3 = continuous_monotonic()
+        await pet._speak(
+            "robot-01", SceneChange("person", "User waved", 1.0), 1,
+            offered_at=now3, offered_continuous_at=cont3,
+            camera_derived=False,
+        )
+        now3_us = int(time_mod.monotonic() * 1_000_000)
+        resp2 = client.post(
+            "/v1/pet/robot-01/omni-heard",
+            headers=tool_headers,
+            json={
+                "event_id": "omni_" + "a" * 12 + "_" + "2" * 20,
+                "transcript": "Sure, tell me what you see.",
+                "accepted_at_us": now3_us,
+                "audio_committed_at_us": now3_us,
+                "voice_turn_generation": 1,
+            },
+        )
+        assert resp2.status_code == 200
+        assert pet.proactive_bids.streak("robot-01", "person") == 0
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
