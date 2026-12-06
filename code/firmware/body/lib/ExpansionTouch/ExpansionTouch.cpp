@@ -85,6 +85,7 @@ bool ExpansionTouch::begin(TwoWire& wire) {
   present_ = false;
   verified_ = false;
   recovering_ = false;
+  mux_fault_ = false;
   recovery_step_ = 0;
   polled_ = false;
   wire_->beginTransmission(kExpansionMux);
@@ -115,12 +116,18 @@ bool ExpansionTouch::poll(std::uint32_t now_ms, std::uint8_t& zones) {
       (polled_ && now_ms - last_ms_ < (recovering_ ? 250U : 80U))) return false;
   polled_ = true;
   last_ms_ = now_ms;
-  if (!select()) { close(); invalidate_bus(); return false; }
+  if (!select()) {
+    mux_fault_ = true;
+    close();
+    invalidate_bus();
+    return false;
+  }
   if (recovering_) {
     // At most one identity or configuration step per poll, never a full
     // startup sequence in the safety loop. Close even on a failed step.
     const bool configured = configure_step(recovery_step_);
     const bool closed = close();
+    if (!closed) mux_fault_ = true;
     if (!configured || !closed) { invalidate_bus(); return false; }
     if (++recovery_step_ == kRecoverySteps) {
       recovering_ = false;
@@ -147,6 +154,7 @@ bool ExpansionTouch::poll(std::uint32_t now_ms, std::uint8_t& zones) {
               write(0x00, static_cast<std::uint8_t>(main_control & ~0x01U));
   }
   const bool closed = close();
+  if (!closed) mux_fault_ = true;
   if (!sample_ok || !cleared || !closed) { invalidate_bus(); return false; }
   zones = bits;
   return true;

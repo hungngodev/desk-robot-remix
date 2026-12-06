@@ -16,6 +16,11 @@ class ExpansionTouch {
  public:
   bool begin(TwoWire& wire);
   bool poll(std::uint32_t now_ms, std::uint8_t& zones);
+  bool consume_mux_fault() {
+    const bool fault = mux_fault_;
+    mux_fault_ = false;
+    return fault;
+  }
   void invalidate_bus();
   // The 0x71 address ACK, independent of downstream chip configuration.
   bool present() const { return present_; }
@@ -30,6 +35,7 @@ class ExpansionTouch {
   bool present_ = false;
   bool verified_ = false;
   bool recovering_ = false;
+  bool mux_fault_ = false;
   std::uint8_t recovery_step_ = 0;
   static constexpr std::uint8_t kRecoverySteps = 7;
   bool polled_ = false;

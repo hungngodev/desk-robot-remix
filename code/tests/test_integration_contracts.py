@@ -150,11 +150,14 @@ def test_cliff_fault_reaches_motor_outputs_before_other_i2c_work():
     loop = re.sub(r"\s+", "", loop)
     stop = "if(!cliff_guard.evaluate(millis()))apply_outputs();"
     assert loop.index("tof.poll(") < loop.index(stop) < loop.index("berry_imu.poll(")
-    for client in ("berry_imu", "paw_pulse"):
+    for client in ("berry_imu",):
         assert f"if(tof.clients_accessible()){client}.poll(" in loop
+    assert "if(tof.clients_accessible()){paw_pulse.poll(" in loop
     assert "if(tof.clients_accessible()&&!accessories.poll(" in loop
     assert "if(tof.clients_accessible()&&cap1188.present())" in loop
     assert "elseif(!cap1188.verified())control.set_cap(false,0);" in loop
+    assert "if(cap1188.consume_mux_fault()){control.set_cap(false,0);tof.note_shared_mux_fault(cliff_guard);}" in loop
+    assert "if(paw_pulse.consume_mux_fault()){paw_pulse.invalidate_bus();tof.note_shared_mux_fault(cliff_guard);}" in loop
     assert body.count("cap1188.invalidate_bus();") == 2
     assert "tof.observe_shared_bus_fault(cliff_guard);" in body
     assert "invalidate_shared_bus_if_faulted();" in loop

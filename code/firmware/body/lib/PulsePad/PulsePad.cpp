@@ -82,6 +82,7 @@ void PulsePad::recover_configuration() {
       ? read_reg(0xff, part) && part == 0x15U && read_reg(0x00, status)
       : configure_setting(recovery_step_ - 1);
   const bool closed = close();
+  if (!closed) mux_fault_ = true;
   if (!ok || !closed) recovery_step_ = 0;
   else if (++recovery_step_ > kSettingCount) recovering_ = false;
   // The next normal poll must flush the FIFO before publishing new data.
@@ -93,6 +94,7 @@ bool PulsePad::begin(TwoWire& wire) {
   wire_ = &wire; // already set to 400kHz, 15ms Wire bound by TofBus
   sample_ = OpticalRaw{};
   mux_present_ = false; // require a fresh 0x71 ACK for this initialization
+  mux_fault_ = false;
   polled_ = false;
   // Bound the first FIFO observation too: setup can spend hundreds of ms
   // initializing other I2C devices before the main loop starts.
@@ -127,6 +129,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   polled_ = true;
   last_ms_ = now_ms;
   if (!select()) {
+    mux_fault_ = true;
     (void)close();
     fifo_unsynced_ = true;
     if (recovering_) recovery_step_ = 0;
@@ -151,7 +154,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   if (!ok || ((write_pointer | read_pointer | overflow) & 0xe0U) != 0U) {
     // A failed pointer read cannot establish which FIFO records remain.
     fifo_unsynced_ = true;
-    (void)close();
+    if (!close()) mux_fault_ = true;
     sample_.valid = false;
     return false;
   }
@@ -160,7 +163,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   std::uint8_t interrupt_status = 0;
   if (!read_reg(0x00, interrupt_status)) {
     fifo_unsynced_ = true;
-    (void)close();
+    if (!close()) mux_fault_ = true;
     sample_.valid = false;
     return false;
   }
@@ -169,7 +172,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   std::uint8_t mode = 0;
   if ((interrupt_status & kPowerReady) == 0U && fifo_unsynced_ &&
       !read_reg(0x09, mode)) {
-    (void)close();
+    if (!close()) mux_fault_ = true;
     sample_.valid = false;
     return false;
   }
@@ -179,7 +182,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
     recovery_step_ = 0;
     fifo_unsynced_ = true;
     sample_.valid = false;
-    (void)close();
+    if (!close()) mux_fault_ = true;
     return false;
   }
   const std::uint8_t available =
@@ -199,6 +202,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
         write_reg(0x06, static_cast<std::uint8_t>(write_pointer & 31U));
     const bool cleared = write_reg(0x05, 0);
     const bool closed = close();
+    if (!closed) mux_fault_ = true;
     // On a failed flush or mux close, keep quarantine for the next poll.
     fifo_unsynced_ = !(discarded && cleared && closed);
     sample_.valid = false;
@@ -209,6 +213,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   std::uint8_t data[24]{};
   if (n > 0) ok = read_bytes(0x07, data, n * 6);
   const bool closed = close();
+  if (!closed) mux_fault_ = true;
   if (!ok || !closed) {
     // A partial FIFO transfer can consume samples before reporting failure.
     // Never timestamp the remainder as a new physical paw interaction.

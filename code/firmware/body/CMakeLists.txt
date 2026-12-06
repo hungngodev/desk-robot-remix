@@ -171,6 +171,19 @@ target_compile_definitions(tof_mux_tests PRIVATE DESK_ROBOT_STEPPER=1
 target_link_libraries(tof_mux_tests PRIVATE body_control)
 target_compile_features(tof_mux_tests PRIVATE cxx_std_11)
 target_compile_options(tof_mux_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(mux_fault_propagation_tests
+  tests/mux_fault_propagation_tests.cpp
+  lib/TofBus/TofBus.cpp
+  lib/ExpansionTouch/ExpansionTouch.cpp
+  lib/PulsePad/PulsePad.cpp)
+target_include_directories(mux_fault_propagation_tests PRIVATE
+  tests/fakes lib/TofBus lib/CliffGuard lib/BerryImu
+  lib/ExpansionTouch lib/PulsePad lib/AccessorySensors)
+target_compile_definitions(mux_fault_propagation_tests PRIVATE DESK_ROBOT_STEPPER=1
+  DESK_ROBOT_EXTRA_RANGERS=1 DESK_ROBOT_ENABLE_PAW_RAW=1)
+target_link_libraries(mux_fault_propagation_tests PRIVATE body_control)
+target_compile_features(mux_fault_propagation_tests PRIVATE cxx_std_11)
+target_compile_options(mux_fault_propagation_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 # Exercise the real Arduino-guarded LSM9DS0 register writes with a host Wire fake.
 # This is not physical calibration or a validation of the selected MPU6050.
 add_executable(berry_imu_register_tests
@@ -287,6 +300,7 @@ body_add_test(optional_sensor_register_math accessory_math_tests)
 body_add_test(paw_pulse_fifo_parser pulse_raw_tests)
 body_add_test(safety_priority_ranging_schedule range_scan_tests)
 body_add_test(verified_tca_selected_channel_cliff_safety tof_mux_tests)
+body_add_test(optional_cap_pulse_mux_fault_propagation mux_fault_propagation_tests)
 body_add_test(berry_imu_identity_and_telemetry berry_imu_tests)
 body_add_test(lsm9ds0_six_axis_block_data_update berry_imu_register_tests)
 body_add_test(stepper_phase_and_timing stepper_tests)

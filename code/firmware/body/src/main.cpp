@@ -876,6 +876,10 @@ void loop() {
     if (tof.clients_accessible() && cap1188.present()) {
       if (cap1188.poll(millis(), cap_zones)) control.set_cap(true, cap_zones);
       else if (!cap1188.verified()) control.set_cap(false, 0);
+      if (cap1188.consume_mux_fault()) {
+        control.set_cap(false, 0);
+        tof.note_shared_mux_fault(cliff_guard);
+      }
     } else {
       cap1188.invalidate_bus();
       control.set_cap(false, 0);
@@ -884,7 +888,13 @@ void loop() {
 #if DESK_ROBOT_ENABLE_PAW_RAW
   else {
     if (control.paw_raw_consent()) {
-      if (tof.clients_accessible()) paw_pulse.poll(millis());
+      if (tof.clients_accessible()) {
+        paw_pulse.poll(millis());
+        if (paw_pulse.consume_mux_fault()) {
+          paw_pulse.invalidate_bus();
+          tof.note_shared_mux_fault(cliff_guard);
+        }
+      }
       if (!tof.clients_accessible()) paw_pulse.invalidate_bus();
       control.set_paw_pulse(paw_pulse.sample());
     } else {
