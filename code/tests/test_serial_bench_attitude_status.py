@@ -4,9 +4,11 @@ from pathlib import Path
 
 import pytest
 
-inspect = runpy.run_path(str(
+bench = runpy.run_path(str(
     Path(__file__).resolve().parents[1] / "scripts/serial_bench.py"
-))["inspect_status"]
+))
+inspect = bench["inspect_status"]
+eligible_for_rearm = bench["_eligible_for_manual_local_rearm"]
 
 
 def status(fault: str | None = "none") -> dict:
@@ -137,3 +139,41 @@ def test_optional_validation_precedes_native_low_g_validation():
             data["extras"]["cap_events"] = 7
         else:
             data["side_ranges"]["motion_certified"] = False
+
+
+@pytest.mark.parametrize("armed_value, expected_eligible", [
+    (False, True),
+    (True, False),
+])
+@pytest.mark.parametrize("backend", ["stepper_28byj48", "dc_pwm_guarded"])
+def test_exact_boolean_armed_state_is_preserved_in_inspect_and_rearm_eligibility(
+    armed_value, expected_eligible, backend,
+):
+    data = status_with_optional_inputs()
+    data["backend"] = backend
+    data["armed"] = armed_value
+    report = inspect(data)
+    assert report["armed"] is armed_value
+    expected = expected_eligible and backend == "stepper_28byj48"
+    assert report["eligible_for_manual_local_rearm"] is expected
+    assert eligible_for_rearm(
+        data, data["touch"], data["ranges"], report["optional_inputs"],
+    ) is expected
+    assert report["physical_qualification_pass"] is False
+
+
+@pytest.mark.parametrize("bad_armed", [None, "true", "false", 0, 1, "__OMIT__"])
+def test_non_boolean_or_omitted_armed_never_renders_disarmed_or_rearm_eligible(
+    bad_armed,
+):
+    data = status_with_optional_inputs()
+    valid_report = inspect(data)
+    if bad_armed == "__OMIT__":
+        del data["armed"]
+    else:
+        data["armed"] = bad_armed
+    with pytest.raises(ValueError, match="Malformed or out-of-range WROOM status"):
+        inspect(data)
+    assert eligible_for_rearm(
+        data, data["touch"], data["ranges"], valid_report["optional_inputs"],
+    ) is False

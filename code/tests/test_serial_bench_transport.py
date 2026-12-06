@@ -451,3 +451,151 @@ def test_independent_firmware_ack_fixtures_reject_mutated_replies(
     clock(monkeypatch, port_bad)
     with pytest.raises(TimeoutError, match="Uncertain USB response"):
         transact(port_bad, command)
+
+
+@pytest.mark.parametrize("bad_armed", [None, "true", 0, "__OMIT__"])
+def test_usb_recovery_and_inspect_reject_unknown_armed_status(
+    monkeypatch, capsys, bad_armed,
+):
+    """USB --inspect and --command rearm never render unknown armed state as False."""
+    valid_status = {
+        "backend": "stepper_28byj48",
+        "armed": False,
+        "safety": {"ready": True, "fault": None},
+        "touch": {"active": False},
+        "ranges": {
+            "present_mask": 31, "valid_mask": 31,
+            "mm": [100, 100, 100, 100, 400], "age_ms": [10] * 5,
+        },
+    }
+    bad_status = dict(valid_status)
+    if bad_armed == "__OMIT__":
+        del bad_status["armed"]
+    else:
+        bad_status["armed"] = bad_armed
+
+    valid_line = (json.dumps(valid_status) + "\n").encode("ascii")
+    bad_line = (json.dumps(bad_status) + "\n").encode("ascii")
+    sent = []
+
+    class Port:
+        def __init__(self, replies):
+            self._replies = iter(replies)
+            self.now = 0.0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, data):
+            sent.append(data.decode("ascii").strip())
+            return len(data)
+
+        def read_until(self, expected=b"\n", size=None):
+            self.now += 0.01
+            return next(self._replies, b"")
+
+    monkeypatch.setitem(transact.__globals__, "require_local_serial_device", lambda _p: None)
+
+    def run_cli(argv, replies):
+        sent.clear()
+        port = Port(replies)
+        monkeypatch.setitem(
+            transact.__globals__, "time",
+            SimpleNamespace(monotonic=lambda: port.now, sleep=lambda _s: None),
+        )
+        monkeypatch.setitem(
+            transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
+        )
+        monkeypatch.setattr(sys, "argv", argv)
+        transact.__globals__["main"]()
+
+    rearm_argv = [
+        "serial_bench.py", "--port", "/dev/ttyUSB0", "--command", "rearm", "--local-rearm",
+    ]
+
+    # 1. --inspect rejects unknown/malformed armed without printing a disarmed report.
+    with pytest.raises(ValueError, match="Malformed or out-of-range WROOM status"):
+        run_cli(["serial_bench.py", "--port", "/dev/ttyUSB0", "--inspect", "--samples", "1"],
+                [bad_line])
+    assert sent == ["status"]
+    assert capsys.readouterr().out == ""
+
+    # 2. Pre-rearm status with unknown armed rejects before sending rearm.
+    with pytest.raises(ValueError, match="Malformed or out-of-range WROOM status"):
+        run_cli(rearm_argv, [bad_line])
+    assert sent == ["status"]
+    assert capsys.readouterr().out == ""
+
+    # 3. Post-rearm status with unknown armed rejects instead of displaying armed=False.
+    with pytest.raises(ValueError, match="Malformed or out-of-range WROOM status"):
+        run_cli(rearm_argv, [valid_line, b"OK rearm\n", bad_line])
+    assert sent == ["status", "rearm", "status"]
+    assert capsys.readouterr().out == ""
+
+
+def test_usb_recovery_carries_exact_post_rearm_armed_boolean(monkeypatch, capsys):
+    """Post-rearm report carries the exact firmware-reported armed boolean."""
+    pre_status = {
+        "backend": "stepper_28byj48",
+        "armed": False,
+        "safety": {"ready": True, "fault": None},
+        "touch": {"active": False},
+        "ranges": {
+            "present_mask": 31, "valid_mask": 31,
+            "mm": [100, 100, 100, 100, 400], "age_ms": [10] * 5,
+        },
+    }
+    post_armed_status = {**pre_status, "armed": True}
+    sent = []
+
+    class Port:
+        def __init__(self, replies):
+            self._replies = iter(replies)
+            self.now = 0.0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def write(self, data):
+            sent.append(data.decode("ascii").strip())
+            return len(data)
+
+        def read_until(self, expected=b"\n", size=None):
+            self.now += 0.01
+            return next(self._replies, b"")
+
+    port = Port([
+        (json.dumps(pre_status) + "\n").encode("ascii"),
+        b"OK rearm\n",
+        (json.dumps(post_armed_status) + "\n").encode("ascii"),
+    ])
+    monkeypatch.setitem(transact.__globals__, "require_local_serial_device", lambda _p: None)
+    monkeypatch.setitem(
+        transact.__globals__, "time",
+        SimpleNamespace(monotonic=lambda: port.now, sleep=lambda _s: None),
+    )
+    monkeypatch.setitem(
+        transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
+    )
+    monkeypatch.setattr(sys, "argv", [
+        "serial_bench.py", "--port", "/dev/ttyUSB0", "--command", "rearm", "--local-rearm",
+    ])
+    transact.__globals__["main"]()
+    assert sent == ["status", "rearm", "status"]
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["rearm_acknowledged"] is True
+    assert receipt["armed"] is True
+    assert receipt["requires_independent_permit_for_motion"] is True
+    assert receipt["physical_qualification_pass"] is False
