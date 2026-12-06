@@ -44,6 +44,10 @@ def test_provisional_dock_and_fit_references_stage_when_exported(tmp_path):
     assert "Passive Dock Fit Only" in names
     assert "Battery Tray Gauge Only" in names
     assert "GY530 Sensor Fit Gauge Only" in names
+    assert "ToF Aperture Reference Only" in names
+    assert "FSR Jaw Pocket Coupon Only" in names
+    assert "Adapter tof_adjustable" not in names
+    assert "Adapter fsr_jaw_pocket" not in names
     for height in (35, 45, 55):
         assert f"GY530 {height}mm Optical Height Trial Only" in names
     (tmp_path / "docs/cad/remixes/dock_stls/dock_passive_fit.stl").unlink()

@@ -33,6 +33,9 @@ ADAPTERS = (
     "head_bridge", "tof_adjustable", "oled_bezel", "speaker_grille",
     "fsr_jaw_pocket", "dock_tag_backplate", "wire_clip",
 )
+# Exported under adapter_stls/ for layout continuity, but documented strictly
+# as trial-only aperture/pocket fit references rather than retained mounts.
+REFERENCE_ONLY_ADAPTERS = ("tof_adjustable", "fsr_jaw_pocket")
 GAUGES = (
     "battery_boost_tray", "dock_contact_recess_gauge",
     "jaw_calibration_coupon",
@@ -49,6 +52,19 @@ MG90S_FITS = ("mg90s_fit_015", "mg90s_fit_030",
               "mg90s_fit_045", "mg90s_fit_060")
 DOCKS = ("dock_passive_fit", "dock_rail_entry_coupon",
          "dock_ir_pair_position_coupon")
+TEMPORARY_FIT_COUPONS = (
+    *REFERENCE_ONLY_ADAPTERS,
+    *GAUGES,
+    *SPEAKER_FITS,
+    *RANGER_FITS,
+    *MG90S_FITS,
+    *DOCKS,
+)
+
+
+def is_temporary_fit_coupon(name: str) -> bool:
+    """Classify trial-only coupons by purpose rather than output subdirectory."""
+    return name in TEMPORARY_FIT_COUPONS
 
 FDM_PRINT_GUIDANCE = {
     "starting_layer_height_mm": 0.2,
@@ -428,10 +444,7 @@ def export_kit(
                     # to export for layout, NOT approved installed inventory.
                     "quantity_per_robot": 8 if name == "tof_adjustable" else 1,
                     "installed_quantity_per_robot": 0,
-                    "temporary_fit_coupon": name in (
-                        *GAUGES, *SPEAKER_FITS, *RANGER_FITS, *MG90S_FITS,
-                        *DOCKS,
-                    ),
+                    "temporary_fit_coupon": is_temporary_fit_coupon(name),
                 })
         # Recheck before publishing meshes AND again after footprint screening
         # before atomically publishing fit_kit_manifest.json last.
@@ -638,9 +651,7 @@ def verify_fit_kit(root: Path = ROOT, *, output_dir: Path | None = None) -> dict
         # A manifest is not a release BOM. Even a syntactically valid edit
         # must never turn a test coupon into an installed robot component.
         name = Path(location).stem
-        coupon = name in (
-            *GAUGES, *SPEAKER_FITS, *RANGER_FITS, *MG90S_FITS, *DOCKS
-        )
+        coupon = is_temporary_fit_coupon(name)
         # Sources and mesh bytes cannot validate a hand-edited label, unit
         # system or quoted build quantity. Keep source-first prototypes
         # from being mistaken for final install or procurement instructions.

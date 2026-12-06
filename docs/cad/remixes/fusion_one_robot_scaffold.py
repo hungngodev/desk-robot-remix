@@ -29,6 +29,10 @@ ADAPTER_NAMES = (
     "head_bridge", "tof_adjustable", "oled_bezel", "speaker_grille",
     "fsr_jaw_pocket", "dock_tag_backplate", "wire_clip",
 )
+REFERENCE_ONLY_ADAPTER_LABELS = {
+    "tof_adjustable": "ToF Aperture Reference Only",
+    "fsr_jaw_pocket": "FSR Jaw Pocket Coupon Only",
+}
 
 # These are unaligned dimensional references, NOT finished fitted components.
 # export_fit_kit.py generates them from the same provisional SCAD sources.
@@ -147,7 +151,10 @@ def build_manifest(root: Path):
     if missing:
         raise FileNotFoundError("Missing source mesh:\\n" + "\\n".join(missing))
     adapters = [
-        ("Adapter " + name, root / "docs/cad/remixes/adapter_stls" / (name + ".stl"))
+        (
+            REFERENCE_ONLY_ADAPTER_LABELS.get(name, "Adapter " + name),
+            root / "docs/cad/remixes/adapter_stls" / (name + ".stl"),
+        )
         for name in ADAPTER_NAMES
     ]
     fits = [

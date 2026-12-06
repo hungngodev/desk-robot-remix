@@ -257,6 +257,11 @@ def test_render_all_candidates_with_one_source_and_unqualified_output(monkeypatc
                 if item["part"] == "head_bridge")[
                     "temporary_fit_coupon"
                 ] is False
+    for coupon_adapter in ("tof_adjustable", "fsr_jaw_pocket"):
+        entry = next(item for item in report["parts"] if item["part"] == coupon_adapter)
+        assert entry["temporary_fit_coupon"] is True
+        assert entry["installed_quantity_per_robot"] == 0
+        assert entry["quantity_per_robot"] == (8 if coupon_adapter == "tof_adjustable" else 1)
     assert all(item["manifold_edges"] == 6 for item in report["parts"])
     assert all(item["bbox_mm"]["dimensions_mm"] == [1.0, 1.0, 1.0]
                for item in report["parts"])
@@ -410,15 +415,16 @@ def test_render_all_candidates_with_one_source_and_unqualified_output(monkeypatc
         with pytest.raises(ValueError, match="Unqualified installed CAD part"):
             source.verify_fit_kit(tmp_path, output_dir=rendered)
     manifest.write_text(original)
-    passive = json.loads(original)
-    passive_dock = next(
-        item for item in passive["parts"]
-        if item["part"] == "dock_passive_fit"
-    )
-    passive_dock["temporary_fit_coupon"] = False
-    manifest.write_text(json.dumps(passive))
-    with pytest.raises(ValueError, match="Unqualified installed CAD part"):
-        source.verify_fit_kit(tmp_path, output_dir=rendered)
+    for ref_part in ("dock_passive_fit", "tof_adjustable", "fsr_jaw_pocket"):
+        passive = json.loads(original)
+        passive_item = next(
+            item for item in passive["parts"]
+            if item["part"] == ref_part
+        )
+        passive_item["temporary_fit_coupon"] = False
+        manifest.write_text(json.dumps(passive))
+        with pytest.raises(ValueError, match="Unqualified installed CAD part"):
+            source.verify_fit_kit(tmp_path, output_dir=rendered)
     manifest.write_text(original)
     for field, forged in (
         ("part", "qualified_chassis"),
