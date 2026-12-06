@@ -16,19 +16,28 @@ head bracket, screen insert, camera lens, sensors and sample object are simple
 original mechanism. No electronic board, cable route, motor or bank is fitted.
 The bank is omitted because its size/mass are unknown, not presumed hidden inside.
 
-**Current hardware:** retain the XIAO ESP32S3 Sense the user reports purchasing.
-Its displayed $18.87 price is not a verified delivered receipt; quantity and
-arrival remain unknown. No electronic board is fitted by this concept, and the
-drawing does not establish audio/AEC performance or require a replacement head.
+**Current hardware:** retain the XIAO ESP32S3 Sense recorded in
+[prior-paid-ledger.json](../../../hardware/prior-paid-ledger.json) (one unit,
+verified `$13.67` payment floor and Nov 7 carrier notice — **not** inspected
+usable hardware or a reconciled total; the earlier `$18.87` listing displayed in
+the 2026-11-03 concept artwork is historical only). For current quantities,
+selected carriers and the `$300.00` first-unit cap, use
+[first-robot-order-review.md](../../../hardware/first-robot-order-review.md). No
+electronic board is fitted by this concept, and the drawing does not establish
+audio/AEC performance or require a replacement head.
 
 ## Sensor mounting correction — image unchanged
 
 The orange sensor markers around **14 mm height are not approved L0X/L1X
-positions**. This is a concept correction, not a new geometry export. Test one
-raised VL53L0X corner at approximately **40–60 mm measured surface range**, then
-compare a compact **VL6180X at 10–30 mm** if the raised brackets are too bulky.
-The first conditional topology remains four downward roles plus one separate
-front sensor; no 25-sensor fleet order is justified. [Sensor choice](../../../hardware/sensor-choice.md).
+positions**. This is a historical 2026-11-03 concept correction, not a new
+geometry export or current part selection. The earlier four-downward + front
+layout and compact **VL6180X** comparison below are preserved as historical
+concept notes only; current canonical sourcing selects **eight generic VL53L0X
+GY-530 modules** on `0x70` (four downward cliff, one forward guard, three
+read-only side/rear) per [full-feature-plan.json](../../../hardware/full-feature-plan.json)
+and [product-definition.md](../../../product-definition.md). Record actual
+fitted optical heights, clearances and sweep margins in
+[FUSION_MEASUREMENT_SHEET.md](../../FUSION_MEASUREMENT_SHEET.md). [Sensor choice](../../../hardware/sensor-choice.md).
 
 For an approximate 25° full-FoV L0X, floor spot diameter is
 `2 × height × tan(12.5°)`: about **17.7 / 22.2 / 26.6 mm** at 40 / 50 / 60 mm
@@ -64,8 +73,14 @@ No slicer, mesh-manufacturing, overlap/sweep, lens-field-of-view, physical-fit o
 edge-stop acceptance is established. No print STL was exported. This is an
 honest partial concept deliverable; use [the product definition](../../../product-definition.md).
 
-Reproduce from the project root with the already-installed Blender launcher:
+Original machine-specific capture command from the project root:
 
 ```sh
 /Users/hung/.local/bin/blender-keycap --factory-startup --disable-autoexec --background --python-exit-code 1 --python code/scripts/render_product_concept.py -- --head sparky
+```
+
+Portable equivalent with an installed Blender CLI on `PATH`:
+
+```sh
+blender --factory-startup --disable-autoexec --background --python-exit-code 1 --python code/scripts/render_product_concept.py -- --head sparky
 ```

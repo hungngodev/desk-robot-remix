@@ -240,7 +240,8 @@ or motor permits.
 
 ### Local USB serial port admission
 
-The WROOM USB bench and Feather room feed accept direct macOS `/dev/cu.*` or
+The WROOM USB bench and room-station USB feed (selected Seeed XIAO nRF52840
+or legacy Feather reference) accept direct macOS `/dev/cu.*` or
 `/dev/tty.*` and Linux `/dev/ttyUSB*` or `/dev/ttyACM*` names. Configuration
 checks syntax; the hardware opener additionally requires an existing character
 node and refuses symlinks, including Linux `/dev/serial/by-id/` aliases.

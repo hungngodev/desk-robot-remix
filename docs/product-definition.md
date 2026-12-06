@@ -91,8 +91,11 @@ and holder are the candidate; select matched charging, protection and regulated
 5 V output, possibly on an integrated board. A current rating must refer to
 continuous 5 V output under the selected cell/input conditions, not charging
 current or a peak. Use appropriate power wire; DuPont wires are for signals.
-The previous bank example and $40.33 owned-bank BOM are historical. The delivered
-cap stays $50 including already-spent money; a revised delivered quote is pending.
+The previous bank example and $40.33 owned-bank BOM are historical. The active
+first-unit delivered cap is **$300.00 USD** (raised from the historical $50
+prototype cap on 2026-11-30; see [full-feature-plan.json](hardware/full-feature-plan.json)
+and [first-robot-order-review.md](hardware/first-robot-order-review.md)),
+including already-spent money; a complete delivered quote remains pending.
 
 The [source-to-feature register](source-map.md) records all supplied projects
 and videos plus additions found during research. Cozmars head/packaging is the
@@ -236,7 +239,7 @@ The accepted object-find and return scenario is a first-unit release requirement
 | Return to and safely use the dock | `dock_ir_receivers`, `dock_ir_beacon_controller`, `dock_ir_emitter_channels`, `dock_contacts`, `dock_fixture`, `cap_power` | A6 including passive seating, independent contacts, protected charge and measured net pack charge. [Guide 70](plans/spatial-first-unit/70-fit-power-manipulation-and-dock.md); charging remains a physical HOLD. |
 | Read the shared station without granting control | One `room_controller` and selected `scd40`, `bme688`, `ld2410c`, `soil_probe` across the fleet | Source and dated freshness evidence, exact board/power qualification and [guide 90](plans/spatial-first-unit/90-integration-and-release-evidence.md) integration; conditional station options stay out of the default checkout. |
 
-The [canonical hardware quantity plan](hardware/full-feature-plan.json), [source ownership](hardware/full-63-role-source-ownership.json) and [generated first-unit buying projection](hardware/one-robot-inventory-and-shopping.md) must account for needed encoders, brackets, adapters, harnesses and shared assemblies without charging for nested parts twice. No complete delivered checkout quote or energized power qualification is recorded. The $50 delivered first-unit cap still includes the known $13.67 prior Sense spend, its dock and the one shared station.
+The [canonical hardware quantity plan](hardware/full-feature-plan.json), [source ownership](hardware/full-63-role-source-ownership.json), [generated first-unit order review](hardware/first-robot-order-review.md) and [generated first-unit buying projection](hardware/one-robot-inventory-and-shopping.md) must account for needed encoders, brackets, adapters, harnesses and shared assemblies without charging for nested parts twice. No complete delivered checkout quote or energized power qualification is recorded. The canonical $300.00 delivered first-unit cap (raised from the historical $50 cap on 2026-11-30; see [prior-paid-ledger.json](hardware/prior-paid-ledger.json)) still includes the known $13.67 prior Sense spend, its dock and the one shared station.
 
 Initial success excludes unrestricted SLAM, arbitrary person-coordinate following,
 force-controlled grasping beyond the qualified A5 mechanism, simultaneous
@@ -257,10 +260,11 @@ claiming any of the excluded features.
 2. An exact print manifest: original vs modified file, quantity, orientation,
    supports, material/profile, measured tolerances, license and hash. Fit samples
    first; do not present the concept `.blend` as printable CAD.
-3. A delivered BOM under the unchanged $50 prototype cap, including every required
-   connector/retainer and already-spent Sense money. Requote the revised sensor
-   and 1S power kit; the old $40.33 mix and Amazon comparison are historical.
-   Fleet reuse quantities remain incomplete.
+3. A delivered BOM under the canonical $300.00 first-unit cap (raised from the
+   historical $50 prototype cap on 2026-11-30; see [full-feature-plan.json](hardware/full-feature-plan.json)),
+   including every required connector/retainer and already-spent Sense money.
+   Requote the revised sensor and 1S power kit; the old $40.33 mix and Amazon
+   comparison are historical. Fleet reuse quantities remain incomplete.
 4. Finished body sensor driver/calibration, face/initiative/memory/pet-session code,
    affected tests and firmware builds. Existing foundation is not that final code.
 5. Illustrated wiring, power checks, exact-board flash steps, mechanical assembly,
