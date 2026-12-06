@@ -279,9 +279,15 @@ def test_api_spatial_search_navigate_and_target_confirmation(
         original_snapshot = head.snapshot
         original_confirm = rt.spatial.confirm_target_frame
         if observation == "expired":
+            orig_now_us = rt.spatial.now_us
+            clock_offset_us = [0]
+            monkeypatch.setattr(
+                rt.spatial, "now_us", lambda: orig_now_us() + clock_offset_us[0],
+            )
+
             async def delayed_confirm(*args, **kwargs):
                 receipt = await original_confirm(*args, **kwargs)
-                await asyncio.sleep(0.27)
+                clock_offset_us[0] += 300_000
                 return receipt
 
             monkeypatch.setattr(rt.spatial, "confirm_target_frame", delayed_confirm)
