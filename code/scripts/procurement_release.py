@@ -906,18 +906,37 @@ def _order_review_source(selection: dict) -> dict:
     if quote is not None:
         if not isinstance(quote, dict):
             raise ValueError("Ordering quote must be an object")
-        value = cents(quote.get("unit_price_usd"), "ordering listing quote")
-        try:
-            observed = date.fromisoformat(quote.get("observed_on", ""))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Ordering quote requires an ISO observation date") from exc
-        if observed > date.today():
-            raise ValueError("Ordering quote observation cannot be in the future")
-        quoted = (isinstance(quote.get("availability"), str)
-                  and bool(quote["availability"].strip())
-                  and quote.get("evidence_kind") in {
-                      "manufacturer_listing", "indexed_manufacturer_listing", "seller_listing"})
-        source["listed_unit_price_usd"] = f"{value / 100:.2f}"
+        if quote:
+            raw_price = quote.get("unit_price_usd")
+            value = (cents(raw_price, "ordering listing quote")
+                     if raw_price is not None and raw_price != "" else None)
+            raw_observed = quote.get("observed_on")
+            observed_valid = False
+            if raw_observed is not None and raw_observed != "":
+                try:
+                    observed = date.fromisoformat(raw_observed)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        "Ordering quote requires an ISO observation date"
+                    ) from exc
+                if observed > date.today():
+                    raise ValueError(
+                        "Ordering quote observation cannot be in the future"
+                    )
+                observed_valid = True
+            quoted = (
+                value is not None
+                and observed_valid
+                and isinstance(quote.get("availability"), str)
+                and bool(quote["availability"].strip())
+                and quote.get("evidence_kind") in {
+                    "manufacturer_listing",
+                    "indexed_manufacturer_listing",
+                    "seller_listing",
+                }
+            )
+            if quoted:
+                source["listed_unit_price_usd"] = f"{value / 100:.2f}"
     disposition = source.get("disposition")
     if disposition == "deferred_optional":
         status = "DEFERRED_OPTIONAL"
@@ -966,22 +985,56 @@ def _package_quantities(requested: int, units: int | None) -> dict:
     }
 
 
+def _optional_cents(value: object, label: str) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return cents(value, label)
+    except ValueError:
+        return None
+
+
 def _order_listing_package_projection(source: dict, requested: int) -> dict:
     """Use exact selected listing packs; retain unit quotes for comparison."""
-    quote = source["quote"]
-    units, price_cents = 1, cents(quote["unit_price_usd"], "order listing")
-    if (quote.get("price_basis", "unit") != "unit"
-            or any(key in quote for key in (
-                "units_per_package", "package_price_usd", "listing_identity"))):
+    quote = source.get("quote")
+    if not isinstance(quote, dict):
+        quote = {}
+    listing_identity = (source.get("vendor"), source.get("sku"), source.get("product_url"))
+    known_multipack = (
+        listing_identity in _KNOWN_MULTIPACK_LISTING_IDENTITIES
+        or source.get("product_url") in _KNOWN_MULTIPACK_LISTING_URLS
+    )
+    has_pack_marker = (
+        quote.get("price_basis", "unit") != "unit"
+        or any(key in quote for key in (
+            "units_per_package", "package_price_usd", "listing_identity"))
+    )
+    unit_price_cents = _optional_cents(quote.get("unit_price_usd"), "order listing")
+    if known_multipack or has_pack_marker or unit_price_cents is None:
         identity = quote.get("listing_identity")
-        matched = (quote.get("price_basis") == "package"
-                   and isinstance(identity, dict)
-                   and all(identity.get(key) == source.get(key)
-                           for key in ("vendor", "sku", "product_url")))
+        exact_source = all(
+            isinstance(source.get(key), str) and source[key].strip()
+            for key in ("vendor", "sku", "product_url")
+        )
+        matched = (
+            exact_source
+            and quote.get("price_basis") == "package"
+            and isinstance(identity, dict)
+            and all(identity.get(key) == source.get(key)
+                    for key in ("vendor", "sku", "product_url"))
+        )
         units = quote.get("units_per_package") if matched else None
-        price = quote.get("package_price_usd") if matched else None
-        price_cents = cents(price, "order package listing") if price is not None else None
-    quantities = _package_quantities(requested, units)
+        price_cents = (
+            _optional_cents(quote.get("package_price_usd"), "order package listing")
+            if matched else None
+        )
+        try:
+            quantities = _package_quantities(requested, units)
+        except ValueError:
+            quantities = _package_quantities(requested, None)
+    else:
+        quantities = _package_quantities(requested, 1)
+        price_cents = unit_price_cents
     packages = quantities["quantity_packages"]
     return {
         **quantities,
@@ -1102,16 +1155,20 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
         row["implementation_source_is_code"] = row["implementation_source"].startswith("code/")
         row["tests_executed_by_order_generator"] = False
     lines = []
+    incomplete_quote_roles = []
     for row in [*roles, *decisions]:
         quantity = row.get("additional_purchase_quantity", row.get(
             "new_purchase_quantity_if_reported_stock_works", 0))
-        if quantity and row.get("listed_unit_price_usd") is not None:
+        if not quantity:
+            continue
+        if row.get("listed_unit_price_usd") is not None:
             package = _order_listing_package_projection(row, quantity)
             row["listed_purchase_projection"] = package
             if package["line_price_cents"] is None:
                 row["order_review_status"] = "PACKAGE_QUOTE_REQUIRED"
                 row["sourcing_blockers"].append(
                     "Exact listing identity, units per package and package price required.")
+                incomplete_quote_roles.append(row["cost_role_key"])
                 continue
             lines.append({
                 "id": row["id"], "cost_role_key": row["cost_role_key"],
@@ -1121,8 +1178,28 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
                 "product_url": row.get("product_url"),
                 "evidence_kind": row["quote"]["evidence_kind"],
                 "observed_on": row["quote"]["observed_on"]})
+        elif row["order_review_status"] == "CURRENT_QUOTE_REQUIRED":
+            row["listed_purchase_projection"] = _order_listing_package_projection(
+                {**row, "quote": {}}, quantity
+            )
+            incomplete_quote_roles.append(row["cost_role_key"])
     subtotal = sum(line["line_price_cents"] for line in lines)
     prior = _documented_prior_spend_baseline()
+    checkout_blockers = [
+        "Unpriced required carriers, harnesses, protection and assembly items remain.",
+        "Listing stock is not reserved stock; confirm variants, quantities and ship dates.",
+        "Shipping, tax, duties and discounts require seller/destination checkout quotes.",
+        "Reconcile all prior spending; known Sense payment is not the entire history.",
+        (
+            f"Keep the approved ${PROTOTYPE_CAP_CENTS / 100:.2f} cap until "
+            "a complete exact landed total and overage are verified."
+        ),
+    ]
+    if incomplete_quote_roles:
+        checkout_blockers.append(
+            "Incomplete or unverified listing/package quotes excluded from "
+            "priced subtotal: " + ", ".join(incomplete_quote_roles) + "."
+        )
     return {
         "source": "full-feature-plan.json order_review metadata; existing pilot references only",
         "reviewed_on": contract["reviewed_on"],
@@ -1137,16 +1214,7 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
             f"{max(0, subtotal - PROTOTYPE_CAP_CENTS) / 100:.2f}",
         "known_prior_paid_usd": f"{prior['known_paid_cents'] / 100:.2f}",
         "all_prior_spending_reconciled": prior["all_prior_spending_reconciled"],
-        "checkout_blockers": [
-            "Unpriced required carriers, harnesses, protection and assembly items remain.",
-            "Listing stock is not reserved stock; confirm variants, quantities and ship dates.",
-            "Shipping, tax, duties and discounts require seller/destination checkout quotes.",
-            "Reconcile all prior spending; known Sense payment is not the entire history.",
-            (
-                f"Keep the approved ${PROTOTYPE_CAP_CENTS / 100:.2f} cap until "
-                "a complete exact landed total and overage are verified."
-            ),
-        ],
+        "checkout_blockers": checkout_blockers,
         "post_delivery_checks": copy.deepcopy(contract["post_delivery_checks"]),
         "priced_purchase_lines": lines, "roles": roles, "linked_decisions": decisions}
 
@@ -1561,6 +1629,16 @@ PILOT_PHYSICAL_SELECTION_HOLDS = frozenset({
 _PILOT_PACKAGE_SOURCE_IDENTITIES = {
     ident: source[1:4] for ident, source in PILOT_SAMPLE_PRODUCTS.items()
 }
+_KNOWN_MULTIPACK_LISTING_IDENTITIES = frozenset(
+    source[1:4]
+    for source in PILOT_SAMPLE_PRODUCTS.values()
+    if len(source) > 6 and isinstance(source[6], dict)
+    and type(source[6].get("units_per_package")) is int
+    and source[6]["units_per_package"] > 1
+)
+_KNOWN_MULTIPACK_LISTING_URLS = frozenset(
+    ident[2] for ident in _KNOWN_MULTIPACK_LISTING_IDENTITIES
+)
 
 
 def _historical_pilot_budget(sample_subtotal_usd: float) -> dict:

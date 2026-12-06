@@ -328,31 +328,248 @@ def test_order_review_cli_prices_whole_packs_without_inventory_credit(
 
 @pytest.mark.parametrize(
     "mutation",
-    ["sku", "product_url", "listing_identity", "units_per_package",
-     "package_price_usd", "price_basis"],
+    [
+        "sku",
+        "product_url",
+        "vendor",
+        "listing_identity_sku",
+        "listing_identity_url",
+        "listing_identity",
+        "units_per_package",
+        "package_price_usd",
+        "price_basis",
+        "falsy_price_basis",
+        "falsy_units_zero",
+        "falsy_units_bool",
+        "falsy_package_price",
+        "falsy_listing_identity",
+    ],
 )
 def test_order_review_cli_keeps_unknown_pack_variant_unpriced(tmp_path, mutation):
     source = plan()
     selection = next(part for part in source["parts"] if part["id"] == "amp")["order_review"]
-    if mutation in ("sku", "product_url"):
+    if mutation in ("sku", "product_url", "vendor"):
         selection[mutation] += "-unverified-variant"
+    elif mutation == "listing_identity_sku":
+        selection["quote"]["listing_identity"]["sku"] += "-other-variant"
+    elif mutation == "listing_identity_url":
+        selection["quote"]["listing_identity"]["product_url"] += "?variant=other"
+    elif mutation == "falsy_price_basis":
+        selection["quote"]["price_basis"] = ""
+    elif mutation == "falsy_units_zero":
+        selection["quote"]["units_per_package"] = 0
+    elif mutation == "falsy_units_bool":
+        selection["quote"]["units_per_package"] = False
+    elif mutation == "falsy_package_price":
+        selection["quote"]["package_price_usd"] = ""
+    elif mutation == "falsy_listing_identity":
+        selection["quote"]["listing_identity"] = {}
     else:
         del selection["quote"][mutation]
     fixture = tmp_path / "full-feature-plan.json"
     fixture.write_text(json.dumps(source), encoding="utf-8")
-    run = subprocess.run(
-        [sys.executable, str(SCRIPT), "--plan", str(fixture), "--format", "order-review-json"],
-        capture_output=True, text=True, timeout=15, check=False,
-    )
-    assert run.returncode == 0, run.stderr
-    parsed = json.loads(run.stdout)
+    outputs = {}
+    for output in ("json", "markdown"):
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--plan", str(fixture),
+             "--format", "order-review-" + output],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stderr == ""
+        outputs[output] = run.stdout
+    parsed = json.loads(outputs["json"])
     assert not any(row["id"] == "amp" for row in parsed["priced_purchase_lines"])
     amp = next(row for row in parsed["roles"] if row["id"] == "amp")
     assert amp["order_review_status"] == "PACKAGE_QUOTE_REQUIRED"
     assert amp["listed_purchase_projection"]["line_price_cents"] is None
     assert amp["new_purchase_quantity_if_reported_stock_works"] == 1
     assert amp["sourcing_blockers"]
+    assert any("robot:amp" in blocker for blocker in parsed["checkout_blockers"])
     assert parsed["listed_priced_partial_subtotal_usd"] == "231.28"
     assert parsed["complete_robot_purchase_approved"] is False
     assert parsed["strict_physical_release_approved"] is False
     assert parsed["landed_total_verified"] is False
+    markdown = outputs["markdown"]
+    assert "| robot:amp | 1 |" not in markdown.split("## Required checkout work")[0]
+    assert "robot:amp" in markdown.split("## Required checkout work")[1].split("## All 49")[0]
+    assert "State: **PACKAGE_QUOTE_REQUIRED**" in markdown
+
+
+@pytest.mark.parametrize(
+    ("part_id", "expected_subtotal", "spoof_unit_basis"),
+    [
+        ("amp", "231.28", False),
+        ("amp", "231.28", True),
+        ("cliff_obstacle", "221.91", False),
+        ("cliff_obstacle", "221.91", True),
+    ],
+)
+def test_order_review_cli_rejects_legacy_multipack_when_all_pack_fields_absent(
+    tmp_path, part_id, expected_subtotal, spoof_unit_basis,
+):
+    """A03/Q04: erasing all four pack keys on a known multipack cannot price fractions."""
+    source = plan()
+    selection = next(part for part in source["parts"] if part["id"] == part_id)["order_review"]
+    for key in ("price_basis", "units_per_package", "package_price_usd", "listing_identity"):
+        selection["quote"].pop(key, None)
+    if spoof_unit_basis:
+        selection["quote"]["price_basis"] = "unit"
+    fixture = tmp_path / "full-feature-plan.json"
+    fixture.write_text(json.dumps(source), encoding="utf-8")
+    outputs = {}
+    for output in ("json", "markdown"):
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--plan", str(fixture),
+             "--format", "order-review-" + output],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stderr == ""
+        outputs[output] = run.stdout
+    parsed = json.loads(outputs["json"])
+    role_key = f"robot:{part_id}"
+    assert not any(row["id"] == part_id for row in parsed["priced_purchase_lines"])
+    row = next(item for item in parsed["roles"] if item["id"] == part_id)
+    assert row["order_review_status"] == "PACKAGE_QUOTE_REQUIRED"
+    assert row["listed_purchase_projection"]["units_per_package"] is None
+    assert row["listed_purchase_projection"]["quantity_packages"] is None
+    assert row["listed_purchase_projection"]["delivered_quantity"] is None
+    assert row["listed_purchase_projection"]["line_price_cents"] is None
+    assert row["sourcing_blockers"]
+    assert any(role_key in blocker for blocker in parsed["checkout_blockers"])
+    assert parsed["listed_priced_partial_subtotal_usd"] == expected_subtotal
+    assert parsed["listed_priced_partial_subtotal_usd"] != "232.14"
+    assert parsed["complete_robot_purchase_approved"] is False
+    assert parsed["strict_physical_release_approved"] is False
+    assert parsed["landed_total_verified"] is False
+    markdown = outputs["markdown"]
+    listed_table = markdown.split("## Listed order quantities")[1].split("## Required checkout")[0]
+    checkout_section = markdown.split("## Required checkout work")[1].split("## All 49")[0]
+    assert f"| {role_key} |" not in listed_table
+    assert role_key in checkout_section
+    assert f"### {role_key}" in markdown
+    assert "State: **PACKAGE_QUOTE_REQUIRED**" in markdown
+
+
+@pytest.mark.parametrize(
+    ("part_id", "quote_shape", "expected_subtotal"),
+    [
+        ("amp", {}, "231.28"),
+        ("cliff_obstacle", {}, "221.91"),
+        ("i2c_mux", {}, "219.97"),
+        ("amp", {"unit_price_usd": "0.86", "observed_on": "2026-12-04"}, "231.28"),
+        ("i2c_mux", {"unit_price_usd": "6.95", "observed_on": "2026-12-04"}, "219.97"),
+        ("i2c_mux", {"unit_price_usd": "6.95", "observed_on": "2026-12-04",
+                     "availability": "", "evidence_kind": "manufacturer_listing"}, "219.97"),
+        ("i2c_mux", {"unit_price_usd": "", "observed_on": "2026-12-04",
+                     "availability": "In stock", "evidence_kind": "manufacturer_listing"},
+         "219.97"),
+        ("i2c_mux", {"availability": "In stock", "evidence_kind": "manufacturer_listing"},
+         "219.97"),
+    ],
+)
+def test_order_review_cli_keeps_empty_and_incomplete_quotes_unpriced_and_blocked(
+    tmp_path, part_id, quote_shape, expected_subtotal,
+):
+    """A03/Q04: empty {} and incomplete quotes never price and surface in checkout blockers."""
+    source = plan()
+    selection = next(part for part in source["parts"] if part["id"] == part_id)["order_review"]
+    selection["quote"] = copy.deepcopy(quote_shape)
+    direct = release._order_listing_package_projection(
+        {**selection, "quote": {}}, 1,
+    )
+    assert direct["units_per_package"] is None
+    assert direct["line_price_cents"] is None
+    fixture = tmp_path / "full-feature-plan.json"
+    fixture.write_text(json.dumps(source), encoding="utf-8")
+    outputs = {}
+    for output in ("json", "markdown"):
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--plan", str(fixture),
+             "--format", "order-review-" + output],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.stderr == ""
+        outputs[output] = run.stdout
+    parsed = json.loads(outputs["json"])
+    role_key = f"robot:{part_id}"
+    assert not any(row["id"] == part_id for row in parsed["priced_purchase_lines"])
+    row = next(item for item in parsed["roles"] if item["id"] == part_id)
+    assert row["order_review_status"] == "CURRENT_QUOTE_REQUIRED"
+    assert row["listed_unit_price_usd"] is None
+    assert row["listed_purchase_projection"]["line_price_cents"] is None
+    assert row["sourcing_blockers"]
+    assert any(role_key in blocker for blocker in parsed["checkout_blockers"])
+    assert parsed["listed_priced_partial_subtotal_usd"] == expected_subtotal
+    assert parsed["complete_robot_purchase_approved"] is False
+    assert parsed["strict_physical_release_approved"] is False
+    assert parsed["landed_total_verified"] is False
+    markdown = outputs["markdown"]
+    listed_table = markdown.split("## Listed order quantities")[1].split("## Required checkout")[0]
+    checkout_section = markdown.split("## Required checkout work")[1].split("## All 49")[0]
+    assert f"| {role_key} |" not in listed_table
+    assert role_key in checkout_section
+    assert "State: **CURRENT_QUOTE_REQUIRED**" in markdown
+
+
+def test_order_review_preserves_genuine_unit_listings_and_accepted_stock_before_pack_rounding():
+    """P03/A03: unit listings stay unit-priced and stock reduces demand before pack rounding."""
+    result = review()
+    lines = {row["id"]: row for row in result["priced_purchase_lines"]}
+    for ident, qty, unit_usd, line_cents in (
+        ("i2c_mux", 2, "6.95", 1390),
+        ("speaker", 1, "4.44", 444),
+        ("fsr", 2, "9.35", 1870),
+    ):
+        row = lines[ident]
+        assert row["requested_quantity"] == qty
+        assert row["units_per_package"] == 1
+        assert row["quantity_packages"] == qty
+        assert row["delivered_quantity"] == qty
+        assert row["surplus_quantity"] == 0
+        assert row["package_price_usd"] == unit_usd
+        assert row["line_price_cents"] == line_cents
+
+    # A distinct single-unit listing with explicit unit basis remains supported.
+    unit_plan = plan()
+    amp_sel = next(part for part in unit_plan["parts"] if part["id"] == "amp")["order_review"]
+    amp_sel["vendor"] = "Example Single-Unit Vendor"
+    amp_sel["sku"] = "AMP-UNIT-1PC"
+    amp_sel["product_url"] = "https://example.com/amp-unit-1pc"
+    amp_sel["quote"] = {
+        "unit_price_usd": "3.10",
+        "price_basis": "unit",
+        "observed_on": "2026-12-04",
+        "availability": "In stock as single unit",
+        "evidence_kind": "manufacturer_listing",
+    }
+    unit_result = review(unit_plan)
+    unit_amp = next(row for row in unit_result["priced_purchase_lines"] if row["id"] == "amp")
+    assert unit_amp["units_per_package"] == 1
+    assert unit_amp["quantity_packages"] == 1
+    assert unit_amp["delivered_quantity"] == 1
+    assert unit_amp["surplus_quantity"] == 0
+    assert unit_amp["line_price_cents"] == 310
+
+    # Accepted stock reduces demand before whole-pack rounding (7 -> 4 packs, 6 -> 3 packs).
+    for owned, expected_demand, expected_packs, expected_surplus, expected_cents in (
+        (1, 7, 4, 1, 1196),
+        (2, 6, 3, 0, 897),
+    ):
+        stocked = plan()
+        next(part for part in stocked["parts"] if part["id"] == "cliff_obstacle")[
+            "reported_owned_total"
+        ] = owned
+        stocked_review = review(stocked)
+        tof = next(row for row in stocked_review["priced_purchase_lines"]
+                   if row["id"] == "cliff_obstacle")
+        assert tof["requested_quantity"] == expected_demand
+        assert tof["units_per_package"] == 2
+        assert tof["quantity_packages"] == expected_packs
+        assert tof["surplus_quantity"] == expected_surplus
+        assert tof["line_price_cents"] == expected_cents
+        tof_role = next(row for row in stocked_review["roles"] if row["id"] == "cliff_obstacle")
+        assert tof_role["reported_owned_total"] == owned
+        assert tof_role["owned_stock_verified"] is False
