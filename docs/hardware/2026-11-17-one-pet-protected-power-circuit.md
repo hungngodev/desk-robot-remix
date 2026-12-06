@@ -77,7 +77,8 @@ The *supply rail* must not rely on the INA226 being present for motor
 safety. The register may fail and still leave the BQ24075 power path on.
 
 `AccessorySensors.cpp` uses `DESK_ROBOT_PACK_SHUNT_MOHM=5` **only in**
-`esp32_dc_integrated_lab`. Firmware returns `pack_ma`, `pack_valid`,
+opt-in `esp32_full_shunt_lab` (guarded stepper with motion OFF) and
+`esp32_dc_integrated_lab`, never in `esp32_full` or `esp32_dc_full`. Firmware returns `pack_ma`, `pack_valid`,
 `pack_seq`, with `current_calibrated:false`. The normal firmware
 has no asserted current measurement. Mac `aux.py` validates signed
 mA against raw `shunt_uv`. `dock_evidence.py` requires THREE real

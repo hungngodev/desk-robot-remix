@@ -977,6 +977,19 @@ static void independent_pack_sensor_freshness_never_crosses_devices() {
   body.set_accessories(readings, 703);
   CHECK(send(body, "aux", 703).find("\"fuel_valid\":false")
         != std::string::npos);  // A timestamp with no completed read is not fresh.
+
+  gauge.monitor_valid = false;
+  gauge.monitor_fault = desk_robot::Ina226Fault::MathOverflow;
+  gauge.pack_current_valid = false;
+  gauge.pack_current_ma = 8;
+  gauge.monitor_sample_seq = 8;
+  gauge.monitor_at_ms = 704;
+  body.set_accessories(readings, 704);
+  const auto ovf_aux = send(body, "aux", 704);
+  CHECK(ovf_aux.find("\"monitor_valid\":false,\"monitor_fault\":\"math_overflow\"")
+        != std::string::npos);
+  CHECK(ovf_aux.find("\"pack_ma\":0,\"pack_valid\":false,\"pack_seq\":8")
+        != std::string::npos);
 }
 
 static void optional_max30102_raw_never_authorizes_motion_or_diagnosis() {

@@ -61,10 +61,17 @@ def test_actual_ina226_measurement_is_one_fresh_owner_with_an_opt_in_build():
     for token in (r'pack_ma\":%d', r'pack_valid\":%s',
                   r'pack_seq\":%lu'):
         assert token in body
-    assert ini.count("-DDESK_ROBOT_PACK_SHUNT_MOHM=5") == 1
+    assert ini.count("-DDESK_ROBOT_PACK_SHUNT_MOHM=5") == 2
+    assert "[env:esp32_full_shunt_lab]" in ini
     assert "[env:esp32_dc_integrated_lab]" in ini
-    assert "DESK_ROBOT_PACK_SHUNT_MOHM=5" not in ini.split(
-        "[env:esp32_dc_integrated_lab]", 1)[0]
+    full_section = ini.split("[env:esp32_full]", 1)[1].split("\n[env:", 1)[0]
+    dc_full_section = ini.split("[env:esp32_dc_full]", 1)[1].split("\n[env:", 1)[0]
+    stepper_shunt_section = ini.split("[env:esp32_full_shunt_lab]", 1)[1].split("\n[env:", 1)[0]
+    assert "DESK_ROBOT_PACK_SHUNT_MOHM" not in full_section
+    assert "DESK_ROBOT_PACK_SHUNT_MOHM" not in dc_full_section
+    assert "extends = env:esp32_full" in stepper_shunt_section
+    assert "DESK_ROBOT_ENABLE_DC_WATCHDOG" not in stepper_shunt_section
+    assert "DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=1" not in stepper_shunt_section
 
 
 def test_mac_does_not_equate_chg_status_pin_with_net_battery_charge():

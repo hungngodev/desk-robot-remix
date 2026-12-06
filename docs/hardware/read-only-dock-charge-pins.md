@@ -76,9 +76,11 @@ battery supplement/discharge, in the wiring orientation described.
 
 This is **not** a drop-in shunt on arbitrary generic INA226 modules.
 Inspect the actual carrier shunt and Kelvin sense connections before
-building `esp32_dc_integrated_lab`. Standard firmware sets
-`DESK_ROBOT_PACK_SHUNT_MOHM=0`, so even a present INA226 never
-claims physically calibrated charge amps. The opt-in integrated build
+building opt-in `esp32_full_shunt_lab` (guarded stepper diagnostic path)
+or `esp32_dc_integrated_lab`. Standard firmware (`esp32_full` and
+`esp32_dc_full`) sets `DESK_ROBOT_PACK_SHUNT_MOHM=0`, so even a present
+INA226 never claims physically calibrated charge amps. Neither opt-in build
+grants motion, charging, or electrical qualification; each
 uses exactly 5 milliohm to derive `pack_ma`, `pack_valid` and
 `pack_seq` only after a successful raw register read. The independent
 Mac source in `dock_evidence.py` now requires three newly acquired

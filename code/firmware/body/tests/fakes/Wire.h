@@ -44,6 +44,10 @@ class TwoWire {
   // Normal fake cadence has a new conversion each poll; fault injection
   // holds CVRF low while the previous data registers remain readable.
   bool ina226_conversion_ready = true;
+  bool ina226_math_overflow = false;
+  unsigned ina226_status_reads = 0;
+  unsigned ina226_bus_reads = 0;
+  unsigned ina226_shunt_reads = 0;
   // Default polls model a completed conversion; manual mode exposes the
   // real read-to-clear PVALID behavior and a still-readable cached PDATA.
   bool apds_auto_ready = true;
@@ -696,14 +700,20 @@ class TwoWire {
       inbound = {0x32, 0x00};
     else if (addr == 0x40 && register_address == 0xFE)
       inbound = {0x54, 0x49};
-    else if (addr == 0x40 && register_address == 0x06)
-      inbound = {0x00, static_cast<std::uint8_t>(ina226_conversion_ready ? 0x08U : 0U)};
-    else if (addr == 0x40 && register_address == 0x02)
+    else if (addr == 0x40 && register_address == 0x06) {
+      ++ina226_status_reads;
+      inbound = {0x00, static_cast<std::uint8_t>(
+          (ina226_conversion_ready ? 0x08U : 0U) |
+          (ina226_math_overflow ? 0x04U : 0U))};
+    } else if (addr == 0x40 && register_address == 0x02) {
+      ++ina226_bus_reads;
       inbound = {static_cast<std::uint8_t>(ina226_bus_raw >> 8),
                  static_cast<std::uint8_t>(ina226_bus_raw)};
-    else if (addr == 0x40 && register_address == 0x01)
+    } else if (addr == 0x40 && register_address == 0x01) {
+      ++ina226_shunt_reads;
       inbound = {static_cast<std::uint8_t>(ina226_shunt_raw >> 8),
                  static_cast<std::uint8_t>(ina226_shunt_raw)};
+    }
     else if (addr == 0x48 && register_address == 0x01) {
       inbound = {static_cast<std::uint8_t>(
           (ads_config_high & 0x7fU) | (ads_conversion_ready ? 0x80U : 0U)
