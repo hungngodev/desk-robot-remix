@@ -21,7 +21,7 @@ engineering decision. The follow-up photo identifies an owned Adafruit
 
 | Part | Quantity per core | Proposed connection | Decision |
 | --- | ---: | --- | --- |
-| Owned AT42QT1010 touch breakout #1374 | 1 | WROOM GPIO34, powered at 3.3 V, common ground and momentary active-high OUT | One concealed head pad. Bench-test response through the shell and costume. TTP223 is a possible fleet equivalent |
+| Owned AT42QT1010 touch breakout #1374 | 1 | WROOM GPIO34, powered at 3.3 V, common ground and momentary active-high OUT | One concealed head pad. Keep plain input-only GPIO34 separate from GPIO35 bumper bias (AT42QT1010 §3.9 brief Hi-Z heartbeat/recalibration intervals must not false-trip). Define and test connector OUT/3.3 V/GND loss safe stop/inhibit plus through-shell/costume response before claiming touch-stop availability. TTP223 is a possible fleet equivalent |
 | MPU6050 / likely GY-521 module (user reported) | 1 | WROOM GPIO21 SDA / GPIO22 SCL upstream of TCA9548A; verify 3.3 V logic and actual breakout power path | **Selected first robot and fleet IMU**, family 4. Boot WHO_AM_I register 0x75 must return 0x68 at bus address 0x68 or 0x69. Six-axis signed samples via register 0x3B. Physical mounting and handling classification still unqualified. Stock count unknown | 
 | Photographed BerryIMU (optional compatible alternative) | 0 required | Same upstream I2C only if MPU6050 removed | Preserve V1/V2/V3 support; never join two unqualified IMUs or assume this photographed chip revision |
 | Diffused RGB pixel + logic buffer/passives | 0 required;1 optional | Candidate SenseD10/GPIO9; qualified5V pixel, proper3.3-to-5V buffer | Optional mood/turn-taking glow. SD stays disabled/empty. Do not use body GPIO4 for the mux reset: it is reserved by project policy and
@@ -43,7 +43,7 @@ a six-axis accelerometer and gyro are sufficient. A LIS3DH-only
 alternative measures acceleration/tilt but has no gyro; it is not an equivalent
 six-axis substitution.
 
-GPIO34/35/36/39 are input-only with no internal pullups. Keep one owner for body
+GPIO34/35/36/39 are input-only with no internal pullups. Do not copy the GPIO35 NC bumper pullup network blindly onto GPIO34 (`AT42QT1010` datasheet §3.9 describes brief intentional high-impedance heartbeat and recalibration pulses that must not trigger false stops or mask a sustained open `OUT`/`3.3 V`/`GND` lead failure); test all three head-connector loss cases during isolated commissioning while keeping touch, bumper, cliff, and independent cutoff boundaries separate and retaining physical HOLD. Keep one owner for body
 I2C and bounded reads; IMU processing must not delay the floor/stop path. The IMU
 addresses must be checked against mux0x70 and ToF0x29 before final allocation.
 The selected BMP280 belongs on accessory mux `0x71` lane 3 at 0x76 or 0x77.

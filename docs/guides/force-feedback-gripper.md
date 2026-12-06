@@ -21,3 +21,17 @@ Actual WROOM ADS1115 channel one conversions now carry a monotonic jaw_sample_se
 ## Hold evidence after contact
 
 Hardware pickup refreshes the same robot and WROOM boot jaw sequence before lifting, after the lift, during raised-jaw visual verification, and before release. The first distinct fresh sample below the calibrated contact threshold invalidates the tactile grasp and fails the pickup job with `object_lost`; stale, contradictory or missing feedback instead leaves the hold unverified. No automatic regrasp or new motion is authorized. The read-only latest-pickup tool reports the loss as a historical job observation, not proof of a visible dropped object. This is checkpoint sampling, not continuous physical drop detection or qualified grip force.
+
+## ADS1115 3.3 V divider rail plausibility versus ADC clipping
+
+The ADS1115 belly (AIN0) and jaw (AIN1) inputs use the ±4.096 V range at
+125 µV per count. A node stuck at the 3.3 V supply can read about 26,400
+counts, below the positive converter endpoint. Ground faults can read zero.
+The current raw validity helper rejects converter endpoints. Electrical
+plausibility therefore needs its own fitted-divider evidence.
+
+Record unloaded and representative loaded ranges, both rail faults, and open
+sensor/return cases for each divider. Zero can also be a legitimate unloaded
+value. Where fault and legitimate force values overlap, establish an independent
+validity check or document the restricted operating claim. Retain the existing
+force ceilings and jaw qualification gate during this characterization.

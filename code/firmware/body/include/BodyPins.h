@@ -18,6 +18,11 @@ constexpr int kUartTx = 17;
 // path. Software watchdog and CliffGuard alone cannot qualify a printed
 // mobile unit. Require a physically qualified independent motor-rail
 // cutoff before production stepper driving or product purchase release.
+// JTAG/reset dual ownership (#565): GPIO13 (MTCK/TCK) and GPIO14 (MTMS/TMS)
+// share ESP32 JTAG signals, and MTMS/GPIO14 has a weak internal pullup after
+// reset while MTCK/GPIO13 has a weak internal pulldown. Physically isolate
+// actuator power during JTAG attachment, debug, or programming; never burn
+// eFuses or reassign pins to bypass this requirement.
 constexpr int kLeftStepperPins[] = {13, 14, 25, 26};
 constexpr int kRightStepperPins[] = {27, 32, 33, 23};
 constexpr int kMotorPins[] = {kLeftStepperPins[0], kLeftStepperPins[1],
@@ -34,7 +39,13 @@ constexpr int kSensorScl = 22;
 constexpr int kMuxReset = -1;
 static_assert(kMuxReset == -1,
               "TCA9548A RESET must be passively tied high, never WROOM GPIO4");
-// Adafruit AT42QT1010 OUT: active high, 3.3V logic. GPIO34 is input only.
+// Adafruit AT42QT1010 OUT: active high, 3.3V logic. GPIO34 is input only
+// with no internal pullup or pulldown. Loss of OUT, 3.3V supply, or GND
+// at the head connector is undefined on a bare GPIO34 input without a
+// qualified connector-loss stop/invalid state; do NOT blindly copy the
+// bumper bias network because AT42QT1010 datasheet section 3.9 emits brief
+// intentional high-impedance heartbeat and recalibration pulses. Keep
+// physical touch-stop HOLD until fitted-connector verification passes.
 constexpr int kTouchOutput = 34;
 // Reserved disabled-by-default input-only GPIOs. No internal pull resistors.
 // NC switches wired in series to ground, external 3.3V pullup.

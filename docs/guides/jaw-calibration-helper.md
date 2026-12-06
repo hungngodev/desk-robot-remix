@@ -4,7 +4,24 @@ The Mac's `guarded_grasp()` logic already uses the real jaw ADS1115 FSR (channel
 
 The WROOM now caps jaw movement to four commanded degrees for each distinct, fresh ADS1115 channel 1 conversion and cancels a pending target on sensor replay. The Mac calibration and guarded grasp enforce `grip_step_deg` at **1 through 4 degrees**, not the older 10-degree ceiling, so commanded increments cannot outrun firmware permission. The Mac waits 180 ms after a closing command, then polls for a new same-boot ADC conversion within a 450 ms deadline, at 75 ms intervals and at most six attempts. A repeated conversion never grants another step. Contact confirmation uses two distinct readings at the same commanded angle, separated by a 150 ms no-motion dwell. These are source limits, not measured servo position or jaw force.
 
-The new `code/scripts/calibrate_jaw_fsr.py` is an **interactive operator-only no-motion tool**. It polls the existing authenticated Mac `/v1/robots/robot-01/aux` endpoint for three sets of *eight different hardware conversion IDs*: (1) unloaded, (2) gentle contact on the representative object, (3) stronger but non-damaging hand pressure. It rejects high noise, duplicate readings, weak contact or narrow threshold margins. It proposes `grip_force_delta_raw`, `grip_force_limit_raw`, `grip_force_sign` and `grip_step_deg`. The optional `--samples` count must be an integer from 5 to 40 per phase (default 8); an out-of-range count is rejected before any manual pressure prompt. Signed raw ADC counts, including zero, are not inherently invalid: clipped endpoints, unstable readings and insufficient separation are rejected. The contact threshold and stop ceiling are relative raw ADC deltas, not absolute readings or newtons. The candidate uses 55% of the median representative contact delta (clamped to 50 through 20000 counts) and 80% of the median upper delta (capped at 30000 counts), truncated to integers. It rejects insufficient noise margins and a ceiling that overlaps representative contact. These formulas do not establish a mechanically safe force.
+The new `code/scripts/calibrate_jaw_fsr.py` is an **interactive operator-only no-motion tool**. It
+polls the existing authenticated Mac `/v1/robots/robot-01/aux` endpoint for three sets of *eight
+different hardware conversion IDs*: (1) unloaded, (2) gentle contact on the representative object,
+(3) stronger but non-damaging hand pressure. It rejects high noise, duplicate readings, weak contact
+or narrow threshold margins. It proposes `grip_force_delta_raw`, `grip_force_limit_raw`,
+`grip_force_sign` and `grip_step_deg`. The optional `--samples` count must be an integer from 5 to
+40 per phase (default 8); an out-of-range count is rejected before any manual pressure prompt.
+Signed raw ADC counts, including zero, are not inherently invalid: clipped endpoints, unstable
+readings and insufficient separation are rejected. At the ADS1115 `±4.096 V` PGA setting (`125
+µV/LSB`), the `3.3 V` supply rail corresponds to roughly `26,400` counts rather than `+32,767`
+clipping, and a stuck-at-ground fault can read `0`. The current conversion helper excludes converter
+endpoints. The fitted divider must separately characterize supply-rail, ground, and open-lead
+faults, including any overlap with legitimate unloaded readings. The contact threshold and stop
+ceiling are relative raw ADC deltas, not absolute readings or newtons. The candidate uses 55% of the
+median representative contact delta (clamped to 50 through 20000 counts) and 80% of the median upper
+delta (capped at 30000 counts), truncated to integers. It rejects insufficient noise margins and a
+ceiling that overlaps representative contact. These formulas do not establish a mechanically safe
+force.
 
 After [Local AI setup](local-ai.md), start the Mac coordinator and confirm the configured robot ID. Its default API port is 8765, while the helper CLI still defaults to 8008 and `DESK_ROBOT_OPERATOR_TOKEN`; explicitly pass the coordinator URL and actual operator token environment name as below. Use the generated private `config/local.env` and coordinator operator token (`DESK_ROBOT_API_TOKEN` by default, not the model tool token). Keep the wheels and servos physically unpowered during hand-applied force sampling; logic and ADC power must remain stable.
 

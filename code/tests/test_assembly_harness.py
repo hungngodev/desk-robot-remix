@@ -499,4 +499,31 @@ def test_at42qt1010_gpio34_omits_external_pull_while_bumper_gpio35_retains_bias(
     )
     assert "external bias required on GPIO34 through GPIO39" not in at42_row
     assert "no external pull resistor required per AT42QT1010 datasheet" in at42_row
+    assert "§3.9" in at42_row and "OUT/3.3V/GND connector-loss safe state" in at42_row
     assert "external bias required on GPIO34 through GPIO39" in bumper_row
+
+    body_pins = (ROOT / "code/firmware/body/include/BodyPins.h").read_text(encoding="utf-8")
+    wiring = (ROOT / "docs/hardware/wiring.md").read_text(encoding="utf-8")
+    power_gate = (ROOT / "docs/hardware/one-robot-power-gate.md").read_text(encoding="utf-8")
+    interaction = (ROOT / "docs/hardware/interaction-sensors.md").read_text(encoding="utf-8")
+    guide = (ROOT / "docs/guides/build.md").read_text(encoding="utf-8")
+
+    # #565: GPIO13/14 JTAG/reset dual ownership and unloaded pre-cutoff checks.
+    for text in (body_pins, harness_md, wiring, power_gate, guide):
+        assert "MTCK" in text and "MTMS" in text
+    assert "Physically isolate actuator power during JTAG attachment, debug, and programming" in wiring
+    for condition in (
+        "reset", "bootloader", "MCU unpowered with driver supply present",
+        "debugger attached / CPU halted",
+    ):
+        assert condition in wiring
+        assert condition in power_gate
+
+    # #521: GPIO34 AT42QT1010 connector-loss commissioning and section 3.9 Hi-Z guard.
+    for text in (body_pins, harness_md, wiring, power_gate, interaction):
+        assert "3.9" in text
+    for loss_case in ("OUT", "3.3 V", "GND"):
+        assert loss_case in wiring
+        assert loss_case in power_gate
+        assert loss_case in interaction
+    assert "OUT`/`3.3 V`/`GND`" in guide

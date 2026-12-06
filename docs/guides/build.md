@@ -92,8 +92,11 @@ them into a second shopping list or hand-edit generated pin tables.
    connector pin/polarity order, unpowered continuity and adjacent-pin short
    checks, and explicit STOP on any failed branch/fuse HOLD. Bring up logic with
    motors and charger power disconnected first. The power gate, actual regulator
-   behavior, pack temperature path and protected dock circuit must pass before
-   actuator or charging qualification.
+   behavior, pack temperature path, GPIO13/14 (`MTCK`/`MTMS`) JTAG/reset
+   actuator-power isolation and unloaded fixture checks (reset, bootloader,
+   MCU unpowered with driver supply, debugger attached/CPU halted), GPIO34
+   AT42QT1010 `OUT`/`3.3 V`/`GND` connector-loss checks, and protected dock
+   circuit must pass before actuator or charging qualification.
 7. **Build and flash.** Use the exact WROOM and XIAO Sense commands later in
    this guide. Confirm the physical USB device before any upload. The selected
    body profile is `esp32_full`; the selected head is `sense`.
@@ -186,8 +189,11 @@ The generic `esp32dev` profile compiled for the WROOM development board, but
 the actual board's flash/reset/USB interface still needs confirmation.
 
 A guarded logic-only upload is a prerequisite for sensor calibration, not a
-movement release. First verify board identity, logic supply, common ground,
-USB backfeed isolation and unpowered harness continuity. Physically disconnect
+movement release. Keep actuator power physically isolated during JTAG
+attachment, debug, and programming (`GPIO13`/`MTCK` and `GPIO14`/`MTMS` dual
+ownership; never burn eFuses or reassign pins to bypass). First verify board
+identity, logic supply, common ground, USB backfeed isolation and unpowered
+harness continuity. Physically disconnect
 motor, servo, battery and dock/charger power. If any prerequisite is unknown,
 stop before upload. Identify the exact board/port; port listing is read-only:
 
