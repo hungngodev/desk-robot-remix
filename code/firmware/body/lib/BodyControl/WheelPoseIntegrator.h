@@ -332,6 +332,10 @@ class WheelPoseIntegrator {
   void reset_for_boot() { *this = WheelPoseIntegrator(); }
   const State& state() const { return state_; }
   bool configured() const { return configured_; }
+  bool has_wheel_timestamps() const { return have_source_; }
+  std::uint32_t last_left_ms() const { return last_left_ms_; }
+  std::uint32_t last_right_ms() const { return last_right_ms_; }
+  std::uint32_t wheel_segment() const { return wheel_segment_; }
 
  private:
   static bool advances(std::uint32_t current, std::uint32_t previous) {

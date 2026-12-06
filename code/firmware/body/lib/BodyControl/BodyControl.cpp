@@ -277,6 +277,7 @@ void BodyControl::stop_motion() {
 }
 
 void BodyControl::touch_trip() {
+  revoke_ground_traction();
   if (state_.armed) {
     // Never touch servo PWM attachment here: gripper may hold a key.
     stop_motion();
@@ -397,6 +398,7 @@ void BodyControl::sample_optional_inputs(std::uint8_t enabled_mask, bool bumper,
                        *stable[i], *counts[i], extra_candidates_[i], extra_streaks_[i]);
   }
   extras_initialized_ = true;
+  if (!traction_safety_clear()) revoke_ground_traction();
 }
 
 void BodyControl::set_touch(bool active, std::uint32_t now_ms) {
@@ -470,6 +472,7 @@ void BodyControl::latch_dock_monitor_fault() {
     dock_monitor_fault_at_ms_ = dock_last_at_ms_;
   }
   dock_monitor_fault_latched_ = true;
+  revoke_ground_traction();
 }
 
 bool BodyControl::configure_imu_yaw_capture(
@@ -544,6 +547,36 @@ bool BodyControl::ground_traction_fresh(std::uint32_t now_ms) const {
   return elapsed < 0x80000000U && elapsed <= traction_valid_for_ms_;
 }
 
+void BodyControl::refresh_ground_traction(std::uint32_t now_ms) {
+  if (ground_traction_active_ && !ground_traction_fresh(now_ms)) {
+    revoke_ground_traction();
+  }
+}
+
+bool BodyControl::ground_traction_covers_interval(std::uint32_t start_ms,
+                                                  std::uint32_t end_ms) const {
+  if (!traction_coverage_active_) return false;
+  const std::uint32_t start_offset = start_ms - traction_coverage_start_ms_;
+  const std::uint32_t end_offset = end_ms - traction_coverage_start_ms_;
+  return start_offset <= traction_coverage_span_ms_ &&
+         end_offset <= traction_coverage_span_ms_ &&
+         end_offset >= start_offset;
+}
+
+bool BodyControl::ground_traction_covers_wheel_step(
+    std::uint32_t now_ms, const WheelPairCapture::Receipt& wheel) const {
+  if (!ground_traction_fresh(now_ms) || !traction_coverage_active_ ||
+      !wheel.valid || !wheel_pose_configured_ ||
+      !wheel_pose_.has_wheel_timestamps() ||
+      wheel_pose_.wheel_segment() != wheel.segment) {
+    return false;
+  }
+  return ground_traction_covers_interval(wheel_pose_.last_left_ms(),
+                                         wheel.left_ms) &&
+         ground_traction_covers_interval(wheel_pose_.last_right_ms(),
+                                         wheel.right_ms);
+}
+
 bool BodyControl::attest_ground_traction(
     const GroundTractionAttestation& attestation, std::uint32_t now_ms) {
   const std::uint32_t age = now_ms - attestation.attested_at_ms;
@@ -563,6 +596,35 @@ bool BodyControl::attest_ground_traction(
     revoke_ground_traction();
     return false;
   }
+  const std::uint32_t since_prev_start =
+      attestation.attested_at_ms - traction_attested_at_ms_;
+  const bool contiguous_with_active =
+      ground_traction_active_ && traction_coverage_active_ &&
+      traction_boot_epoch_ == boot_epoch_ &&
+      traction_origin_ == attestation.origin &&
+      traction_valid_for_ms_ > 0 &&
+      traction_valid_for_ms_ <= kMaxGroundTractionWindowMs &&
+      since_prev_start <= traction_valid_for_ms_;
+  if (contiguous_with_active) {
+    const std::uint32_t existing_offset =
+        attestation.attested_at_ms - traction_coverage_start_ms_;
+    if (existing_offset <= traction_coverage_span_ms_) {
+      std::uint32_t new_span = existing_offset + attestation.valid_for_ms;
+      if (new_span > kMaxTractionCoverageHistoryMs) {
+        const std::uint32_t trim = new_span - kMaxTractionCoverageHistoryMs;
+        traction_coverage_start_ms_ += trim;
+        new_span = kMaxTractionCoverageHistoryMs;
+      }
+      traction_coverage_span_ms_ = new_span;
+    } else {
+      traction_coverage_start_ms_ = attestation.attested_at_ms;
+      traction_coverage_span_ms_ = attestation.valid_for_ms;
+    }
+  } else {
+    traction_coverage_start_ms_ = attestation.attested_at_ms;
+    traction_coverage_span_ms_ = attestation.valid_for_ms;
+  }
+  traction_coverage_active_ = true;
   ground_traction_seen_ = true;
   ground_traction_active_ = true;
   traction_boot_epoch_ = attestation.boot_epoch;
@@ -608,7 +670,9 @@ bool BodyControl::start_local_pose_origin(std::uint32_t now_ms) {
       !imu_yaw_.fresh(now_ms) ||
       !wheel_pose_.stationary_origin_ready_for_imu(imu_yaw_.acquisition_ms()))
     return false;
-  return wheel_pose_.start_origin(now_ms);
+  if (!wheel_pose_.start_origin(now_ms)) return false;
+  revoke_ground_traction();
+  return true;
 }
 
 bool BodyControl::configure_wheel_pair_skew(
@@ -658,7 +722,9 @@ void BodyControl::set_accessories(const AccessoryReadings& readings,
         sample.imu_yaw_urad = imu_yaw_.yaw_urad();
         sample.imu_step_urad = imu_yaw_.last_delta_urad();
         sample.imu_error_urad = imu_yaw_.error_bound_urad();
-        sample.ground_traction_verified = ground_traction_fresh(now_ms);
+        refresh_ground_traction(now_ms);
+        sample.ground_traction_verified =
+            ground_traction_covers_wheel_step(now_ms, sample.wheel);
         if (!wheel_pose_.observe(sample, now_ms)) {
           // A rejected source step must revoke both raw histories and its
           // previously successful pair receipt *in the same sensor call*.
@@ -903,6 +969,7 @@ void BodyControl::set_accessories(const AccessoryReadings& readings,
     stop_motion();
     state_.armed = false;
   }
+  refresh_ground_traction(now_ms);
 }
 
 void BodyControl::set_imu(const BerryReading& reading) {
@@ -982,6 +1049,7 @@ void BodyControl::set_imu(const BerryReading& reading) {
       (imu_low_g_latched_ || imu_attitude_latched_ ||
        imu_sensor_fault_latched_))
     invalidate_pose_continuity();
+  if (!traction_safety_clear()) revoke_ground_traction();
 }
 
 void BodyControl::inhibit_unqualified_motor_cutoff() {
@@ -1032,6 +1100,7 @@ void BodyControl::latch_expired_control_lease(std::uint32_t now_ms) {
 
 void BodyControl::tick(std::uint32_t now_ms) {
   latch_expired_control_lease(now_ms);
+  refresh_ground_traction(now_ms);
   // Keep expired diagnostic validity cleared even after millis wraps.
   // The raw words and timestamps remain available for inspection.
   for (std::uint8_t lane = 0; lane < 8; ++lane) {
@@ -1070,6 +1139,7 @@ void BodyControl::tick(std::uint32_t now_ms) {
       (guard_ == nullptr || !guard_->evaluate(now_ms))) {
     if (wheel_pose_configured_ && !floor_supports_pose(guard_, now_ms))
       invalidate_pose_continuity();
+    refresh_ground_traction(now_ms);
     stop_motion();
     state_.armed = false;
     // A floor/bus fault must not deliberately release a held payload.
@@ -1127,6 +1197,7 @@ void BodyControl::tick(std::uint32_t now_ms) {
     state_.armed = false;
     return;
   }
+  refresh_ground_traction(now_ms);
   if (!state_.armed) return;
   // Unsigned elapsed arithmetic remains correct when millis() wraps.
   if (watchdog_remaining(now_ms) == 0) {
