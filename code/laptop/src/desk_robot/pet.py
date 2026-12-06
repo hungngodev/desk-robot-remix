@@ -5830,7 +5830,8 @@ class PetController:
         """Record speech accounting, fleet cooldowns, and private utterance memory."""
         if change.kind == "battery_low":
             state.last_battery_warning_at = time.monotonic()
-        if not (state.enabled and not state.quiet and state.generation == generation):
+        if (self._closed
+                or not (state.enabled and not state.quiet and state.generation == generation)):
             return
         now = time.monotonic()
         self._group_last_spoken = now
@@ -5854,6 +5855,8 @@ class PetController:
     async def _persist_transmitted_proactive_speech(
         self, robot_id: str, text: str, transmitted_at: float, permitted: Callable[[], bool],
     ) -> None:
+        if self._closed:
+            return
         loop = asyncio.get_running_loop()
         event_id = uuid.uuid4().hex
         observed_at = time.time()
@@ -5867,7 +5870,9 @@ class PetController:
             def permit_on_owner_loop() -> None:
                 if check.set_running_or_notify_cancel():
                     try:
-                        check.set_result(not cancelled.is_set() and permitted())
+                        check.set_result(
+                            not self._closed and not cancelled.is_set() and permitted()
+                        )
                     except BaseException as error:
                         check.set_exception(error)
 
