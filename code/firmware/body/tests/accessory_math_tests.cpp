@@ -90,6 +90,71 @@ static void check_accessory_frame_integrity() {
   }
   desk_robot::sht41_accept_frame(sample, frame, 300, true);
   CHECK(sample.valid && sample.sample_seq == 2U && sample.at_ms == 300U);
+  // Exhaustive AS5600 raw-register integrity check (DS000365 v1-06 p18):
+  // STATUS must be exact 0x20 (MD=1, ML=0, MH=0, reserved bits 0) and RAW ANGLE
+  // upper nibble (bits 15:12) must be 0 before normalizing or renewing identity.
+  unsigned accepted_angles = 0;
+  unsigned rejected_high_nibble = 0;
+  for (std::uint32_t raw = 0; raw <= 0xffffU; ++raw) {
+    const auto word = static_cast<std::uint16_t>(raw);
+    desk_robot::AngleRaw angle{};
+    angle.present = true;
+    angle.valid = true;
+    angle.angle = 1234U;
+    angle.magnet_status = 0x20U;
+    angle.at_ms = 50U;
+    angle.sample_seq = 0xffffffffU;
+    desk_robot::as5600_accept_frame(angle, 0x20U, word, 100U, true);
+    if (raw <= 0x0fffU) {
+      ++accepted_angles;
+      CHECK(angle.valid && angle.angle == word && angle.magnet_status == 0x20U);
+      CHECK(angle.at_ms == 100U && angle.sample_seq == 1U);
+    } else {
+      ++rejected_high_nibble;
+      CHECK(!angle.valid);
+      CHECK(angle.angle == 1234U && angle.magnet_status == 0x20U);
+      CHECK(angle.at_ms == 50U && angle.sample_seq == 0xffffffffU);
+    }
+  }
+  CHECK(accepted_angles == 4096U && rejected_high_nibble == 61440U);
+  unsigned accepted_statuses = 0;
+  unsigned rejected_statuses = 0;
+  for (std::uint32_t st = 0; st <= 0xffU; ++st) {
+    const auto status_byte = static_cast<std::uint8_t>(st);
+    desk_robot::AngleRaw angle{};
+    angle.present = true;
+    angle.valid = true;
+    angle.angle = 2000U;
+    angle.magnet_status = 0x20U;
+    angle.at_ms = 75U;
+    angle.sample_seq = 9U;
+    desk_robot::as5600_accept_frame(angle, status_byte, 0x0555U, 150U, true);
+    if (status_byte == 0x20U) {
+      ++accepted_statuses;
+      CHECK(angle.valid && angle.angle == 0x0555U && angle.magnet_status == 0x20U);
+      CHECK(angle.at_ms == 150U && angle.sample_seq == 10U);
+    } else {
+      ++rejected_statuses;
+      CHECK(!angle.valid);
+      CHECK(angle.angle == 2000U && angle.magnet_status == 0x20U);
+      CHECK(angle.at_ms == 75U && angle.sample_seq == 9U);
+    }
+  }
+  CHECK(accepted_statuses == 1U && rejected_statuses == 255U);
+  // Transport failure never renews identity or overwrites prior angle/status.
+  {
+    desk_robot::AngleRaw angle{};
+    angle.present = true;
+    angle.valid = true;
+    angle.angle = 3333U;
+    angle.magnet_status = 0x20U;
+    angle.at_ms = 200U;
+    angle.sample_seq = 12U;
+    desk_robot::as5600_accept_frame(angle, 0x20U, 0x0111U, 250U, false);
+    CHECK(!angle.valid);
+    CHECK(angle.angle == 3333U && angle.magnet_status == 0x20U);
+    CHECK(angle.at_ms == 200U && angle.sample_seq == 12U);
+  }
   for (unsigned raw = 0; raw <= 0xffffU; ++raw) {
     const auto word = static_cast<std::uint16_t>(raw);
     CHECK(desk_robot::ads1115_force_raw_valid(word) ==
