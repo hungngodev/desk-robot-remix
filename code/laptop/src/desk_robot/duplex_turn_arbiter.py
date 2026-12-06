@@ -12,7 +12,7 @@ OverlapState = Literal["idle", "pending_overlap", "backchannel", "interrupt", "u
 
 _BACKCHANNEL_TOKENS = frozenset({
     "yeah", "yes", "yep", "uh", "huh", "uh-huh", "mm", "mhm",
-    "mm-hmm", "okay", "ok", "right", "sure", "gotcha", "i see",
+    "mm-hm", "mm-hmm", "okay", "ok", "right", "sure", "gotcha", "i see",
 })
 _EXPLICIT_STOP_RE = re.compile(
     r"\b(?:stop|halt|wait|hold\s+on|cancel|quiet|shut\s+up|be\s+quiet"
@@ -146,6 +146,25 @@ class OverlapDecisionArbiter:
         entry.state = "interrupt"
         entry.committed = True
         return "interrupt", True
+
+    def entry_state(self, key: OverlapKey) -> OverlapState | None:
+        """Inspect current state of an overlap candidate without mutating it."""
+        entry = self._entries.get(key)
+        return entry.state if entry is not None else None
+
+    def is_expired_pending(self, key: OverlapKey, *, now: float) -> bool:
+        """Return True when an uncommitted candidate has reached its deadline."""
+        entry = self._entries.get(key)
+        if entry is None or entry.committed or not _valid_stamp(now):
+            return False
+        self._expire_pending(entry, now=now)
+        return entry.state == "interrupt"
+
+    def retire_key(self, key: OverlapKey) -> None:
+        """Retire an uncommitted candidate when its turn/output generation ends."""
+        entry = self._entries.get(key)
+        if entry is not None and not entry.committed:
+            self._entries.pop(key, None)
 
     def invalidate_connection(self, connection_id: str, *, robot_id: str | None = None) -> None:
         for key in list(self._order):

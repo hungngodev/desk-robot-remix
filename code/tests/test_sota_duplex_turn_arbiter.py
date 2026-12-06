@@ -945,3 +945,619 @@ def test_settled_backchannel_still_yields_to_current_safety_once():
     assert not arbiter.suppress_unsolicited_p3("robot-01", now=10.6)
     assert arbiter.resolve(key, now=10.6, safety_active=True) == ("interrupt", True)
     assert arbiter.resolve(key, now=10.6, safety_active=True) == ("interrupt", False)
+
+
+def _make_overlap_test_session(
+    native, bridge, *, device_id="mac-01", session_id="sess-1", privacy_epoch=1,
+):
+    sent: list[str] = []
+
+    class FakeWs:
+        async def send(self, msg):
+            sent.append(msg)
+
+    conn = SimpleNamespace(
+        device_id=device_id,
+        session_id=session_id,
+        client_listen_mode="realtime",
+        conn_from_mqtt_gateway=False,
+        client_is_speaking=True,
+        client_abort=False,
+        microphone_privacy_muted=False,
+        microphone_privacy_epoch=privacy_epoch,
+        websocket=FakeWs(),
+    )
+    bridge.connections[device_id] = conn
+    session = native.NativeOmniSession(
+        conn,
+        url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5",
+        token="p" * 32,
+    )
+    session.connected = True
+    session._live_transcript_enabled = True
+    native._sessions[device_id] = session
+    return session, conn, sent
+
+
+def _model_socket(native, events):
+    class ModelSocket:
+        def __aiter__(self):
+            async def reader():
+                for event in events:
+                    yield SimpleNamespace(
+                        type=native.aiohttp.WSMsgType.TEXT,
+                        data=json.dumps(event),
+                    )
+            return reader()
+
+    return ModelSocket()
+
+
+async def _drive_overlap_utterance(session, *, frames=1):
+    commit_sent = asyncio.Event()
+    forwarded_events: list[dict] = []
+
+    async def send(event):
+        forwarded_events.append(event)
+        if event.get("type") == "input_audio_buffer.commit":
+            commit_sent.set()
+
+    session._send = send
+    mic = asyncio.create_task(session._send_mic())
+    try:
+        for _ in range(frames):
+            session.queue_mic(bytes(640), True)
+        session.queue_mic(bytes(9600), False)
+        await asyncio.wait_for(commit_sent.wait(), timeout=1.0)
+        async with asyncio.timeout(1.0):
+            while session._user_was_talking:
+                await asyncio.sleep(0)
+    finally:
+        mic.cancel()
+        await asyncio.gather(mic, return_exceptions=True)
+    return forwarded_events
+
+
+@pytest.mark.asyncio
+async def test_native_overlap_timely_backchannel_mm_hm_preserves_active_task(monkeypatch):
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    native, bridge = _load_native(monkeypatch)
+    clock = [10.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+    ))
+    session, conn, sent = _make_overlap_test_session(native, bridge)
+    scheduler = AsyncToolScheduler(clock=lambda: clock[0])
+    session._tool_scheduler = scheduler
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def active_tool():
+        entered.set()
+        await release.wait()
+        return "active-ok"
+
+    scheduler.admit(
+        AsyncToolLease("t0", "look", "robot-01", conn.session_id, 0, 0, "WHEN_IDLE", 10.0, 20.0),
+        active_tool,
+    )
+    await entered.wait()
+    inflight_task = asyncio.create_task(release.wait())
+    session._readonly_inflight = inflight_task
+    try:
+        await _drive_overlap_utterance(session)
+        assert session._active_overlap_key is not None
+        assert session._overlap_timer is not None
+        assert session._readonly_turn == 0
+        assert scheduler.state("t0") == "running"
+        assert not inflight_task.cancelled()
+        assert native.passive_speech_allowed("robot-01") is False
+
+        clock[0] = 10.2
+        session._socket = _model_socket(native, [
+            {"type": "input_audio_buffer.committed", "item_id": "bc1", "event": {"turn_id": 0}},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "bc1", "transcript": "mm-hm"},
+        ])
+        await session._receive_model()
+
+        # Timely "mm-hm" preserves active tool, turn, and speech; retires timer.
+        assert session._overlap_timer is None
+        assert session._readonly_turn == 0
+        assert session._generation == 0
+        assert scheduler.state("t0") == "running"
+        assert not inflight_task.cancelled()
+        assert sent == []
+        assert session._readonly_queue.empty()
+        assert session._last_human_transcript == ""
+        clock[0] = 10.5
+        assert native.passive_speech_allowed("robot-01") is True
+    finally:
+        release.set()
+        session._clear_overlap_state(invalidate_connection=True)
+        await asyncio.gather(inflight_task, return_exceptions=True)
+        await scheduler.await_retired("t0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_barge", [True, False])
+async def test_native_overlap_stop_immediate_and_asr_commits_once(monkeypatch, via_barge):
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    native, bridge = _load_native(monkeypatch)
+    clock = [20.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+    ))
+    session, conn, sent = _make_overlap_test_session(native, bridge)
+    scheduler = AsyncToolScheduler(clock=lambda: clock[0])
+    session._tool_scheduler = scheduler
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def active_tool():
+        entered.set()
+        await release.wait()
+        return "stopped"
+
+    scheduler.admit(
+        AsyncToolLease("t0", "look", "robot-01", conn.session_id, 0, 0, "WHEN_IDLE", 20.0, 30.0),
+        active_tool,
+    )
+    await entered.wait()
+    try:
+        await _drive_overlap_utterance(session)
+        assert session._overlap_timer is not None
+        assert scheduler.state("t0") == "running"
+        clock[0] = 20.1
+        if via_barge:
+            assert await native.on_barge(conn) is True
+        else:
+            session._socket = _model_socket(native, [
+                {"type": "input_audio_buffer.committed", "item_id": "st1",
+                 "event": {"turn_id": 0}},
+                {"type": "conversation.item.input_audio_transcription.completed",
+                 "item_id": "st1", "transcript": "stop"},
+            ])
+            await session._receive_model()
+
+        assert session._overlap_timer is None
+        assert session._active_overlap_key is None
+        assert await scheduler.await_retired("t0")
+        assert scheduler.state("t0") == "cancelled"
+        assert session._readonly_turn == 1
+        assert session._direct_reply_available is False
+        assert session._readonly_queue.empty()
+        assert len(sent) == 1 and '"state": "stop"' in sent[0]
+        assert native.passive_speech_allowed("robot-01") is True
+    finally:
+        release.set()
+        session._clear_overlap_state(invalidate_connection=True)
+        await scheduler.await_retired("t0")
+
+
+@pytest.mark.asyncio
+async def test_native_overlap_genuine_correction_commits_once_and_queues_new_tool(monkeypatch):
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    native, bridge = _load_native(monkeypatch)
+    clock = [30.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+    ))
+    session, conn, sent = _make_overlap_test_session(native, bridge)
+    scheduler = AsyncToolScheduler(clock=lambda: clock[0])
+    session._tool_scheduler = scheduler
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def old_tool():
+        entered.set()
+        await release.wait()
+        return "old"
+
+    scheduler.admit(
+        AsyncToolLease("old", "look", "robot-01", conn.session_id, 0, 0, "WHEN_IDLE", 30.0, 40.0),
+        old_tool,
+    )
+    await entered.wait()
+    try:
+        await _drive_overlap_utterance(session)
+        assert session._readonly_turn == 0
+        assert scheduler.state("old") == "running"
+
+        clock[0] = 30.15
+        session._socket = _model_socket(native, [
+            {"type": "input_audio_buffer.committed", "item_id": "c1", "event": {"turn_id": 0}},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "c1", "transcript": "check your battery status"},
+        ])
+        await session._receive_model()
+
+        assert session._overlap_timer is None
+        assert session._active_overlap_key is None
+        assert await scheduler.await_retired("old")
+        assert scheduler.state("old") == "cancelled"
+        assert session._readonly_turn == 1
+        assert len(sent) == 1 and '"state": "stop"' in sent[0]
+        assert session._last_human_transcript == "check your battery status"
+        queued = session._readonly_queue.get_nowait()
+        assert queued[0] == "power-status"
+        assert queued[2:] == (session._generation, session._readonly_turn)
+        assert session._tool_speech_turn == (session._generation, session._readonly_turn)
+    finally:
+        release.set()
+        session._clear_overlap_state(invalidate_connection=True)
+        await scheduler.await_retired("old")
+
+
+@pytest.mark.asyncio
+async def test_native_overlap_ambiguous_silence_and_punctuation_fire_bounded_deadline(monkeypatch):
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    native, bridge = _load_native(monkeypatch)
+    monkeypatch.setattr(native, "_overlap_arbiter", OverlapDecisionArbiter(max_pending_s=0.05))
+    session, conn, sent = _make_overlap_test_session(native, bridge)
+    scheduler = AsyncToolScheduler()
+    session._tool_scheduler = scheduler
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def active_tool():
+        entered.set()
+        await release.wait()
+        return "running"
+
+    scheduler.admit(
+        AsyncToolLease("t0", "look", "robot-01", conn.session_id, 0, 0, "WHEN_IDLE", 0.0, 999999.0),
+        active_tool,
+    )
+    await entered.wait()
+    try:
+        key_state = session.note_voice_overlap(deadline_s=0.05)
+        assert key_state == "pending_overlap"
+        key = session._active_overlap_key
+        assert key is not None and session._overlap_timer is not None
+        assert native.passive_speech_allowed("robot-01") is False
+
+        # Punctuation alone does not settle ambiguity or cancel the bounded timer.
+        session._pending_audio_commits.append((session._input_generation, session._readonly_turn))
+        session._socket = _model_socket(native, [
+            {"type": "input_audio_buffer.committed", "item_id": "p1", "event": {"turn_id": 0}},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "p1", "transcript": "..."},
+        ])
+        await session._receive_model()
+        assert session._active_overlap_key == key
+        assert session._overlap_timer is not None
+        assert scheduler.state("t0") == "running"
+        assert sent == []
+
+        # Wait for the real bounded loop.call_later deadline callback to commit once.
+        async with asyncio.timeout(1.0):
+            while session._active_overlap_key is not None or not sent:
+                await asyncio.sleep(0.01)
+
+        assert await scheduler.await_retired("t0")
+        assert scheduler.state("t0") == "cancelled"
+        assert session._readonly_turn == 1
+        assert len(sent) == 1 and '"state": "stop"' in sent[0]
+        assert native.passive_speech_allowed("robot-01") is True
+        # Repeating deadline callback for the same key is inert.
+        assert await session._handle_overlap_deadline(key) is False
+        assert len(sent) == 1
+    finally:
+        release.set()
+        session._clear_overlap_state(invalidate_connection=True)
+        await scheduler.await_retired("t0")
+
+
+@pytest.mark.asyncio
+async def test_native_overlap_exact_deadline_repeated_resolution_and_late_transcript(monkeypatch):
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    native, bridge = _load_native(monkeypatch)
+    clock = [50.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+    ))
+
+    # Part A: exact deadline now == deadline_at commits once and cannot downgrade "mm-hm".
+    session, conn, sent = _make_overlap_test_session(native, bridge)
+    scheduler = AsyncToolScheduler(clock=lambda: clock[0])
+    session._tool_scheduler = scheduler
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def tool_work():
+        entered.set()
+        await release.wait()
+        return "v"
+
+    scheduler.admit(
+        AsyncToolLease("t0", "look", "robot-01", conn.session_id, 0, 0, "WHEN_IDLE", 50.0, 60.0),
+        tool_work,
+    )
+    await entered.wait()
+    try:
+        await _drive_overlap_utterance(session)
+        key = session._active_overlap_key
+        assert key is not None
+        clock[0] = 50.45  # Exact boundary: 50.0 + 0.45
+        assert native.passive_speech_allowed("robot-01") is False
+
+        dup = {"type": "conversation.item.input_audio_transcription.completed",
+               "item_id": "exact1", "transcript": "mm-hm"}
+        session._socket = _model_socket(native, [
+            {"type": "input_audio_buffer.committed", "item_id": "exact1", "event": {"turn_id": 0}},
+            dup,
+            dup,
+        ])
+        await session._receive_model()
+
+        assert await scheduler.await_retired("t0")
+        assert scheduler.state("t0") == "cancelled"
+        assert session._readonly_turn == 1
+        assert len(sent) == 1 and '"state": "stop"' in sent[0]
+        assert await session._handle_overlap_deadline(key) is False
+        assert native._overlap_arbiter.resolve(key, now=50.5, transcript="mm-hm") == (
+            "interrupt", False,
+        )
+        assert native.passive_speech_allowed("robot-01") is True
+    finally:
+        release.set()
+        session._clear_overlap_state(invalidate_connection=True)
+        await scheduler.await_retired("t0")
+
+    # Part B: late transcript after deadline already committed is dropped as stale.
+    clock[0] = 60.0
+    s2, conn2, sent2 = _make_overlap_test_session(native, bridge, session_id="sess-late")
+    try:
+        await _drive_overlap_utterance(s2)
+        key2 = s2._active_overlap_key
+        assert key2 is not None
+        clock[0] = 60.5
+        assert await s2._handle_overlap_deadline(key2) is True
+        assert s2._readonly_turn == 1
+        assert len(sent2) == 1
+        dropped_before = s2.native_readonly_tools_dropped
+        clock[0] = 60.7
+        s2._socket = _model_socket(native, [
+            {"type": "input_audio_buffer.committed", "item_id": "late1", "event": {"turn_id": 0}},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "late1", "transcript": "actually check your battery status"},
+        ])
+        await s2._receive_model()
+        assert s2.native_readonly_tools_dropped == dropped_before + 1
+        assert s2._readonly_queue.empty()
+        assert len(sent2) == 1
+        assert s2._readonly_turn == 1
+    finally:
+        s2._clear_overlap_state(invalidate_connection=True)
+
+
+@pytest.mark.asyncio
+async def test_native_overlap_reconnect_revoke_regrant_and_timer_retirement(monkeypatch):
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    native, bridge = _load_native(monkeypatch)
+    clock = [70.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+    ))
+
+    # 1. Reconnect retires old timer/candidate and cannot disturb replacement session.
+    s_disc, conn_disc, sent_disc = _make_overlap_test_session(
+        native, bridge, session_id="conn-disc",
+    )
+    assert s_disc.note_voice_overlap(onset_at=70.0) == "pending_overlap"
+    assert s_disc._overlap_timer is not None
+    native.unregister(conn_disc)
+    assert s_disc.closed is True
+    assert s_disc._overlap_timer is None
+    assert sent_disc == []
+    assert native.passive_speech_allowed("robot-01") is True
+
+    s1, conn1, sent1 = _make_overlap_test_session(native, bridge, session_id="conn-old")
+    assert s1.note_voice_overlap(onset_at=70.0) == "pending_overlap"
+    old_key = s1._active_overlap_key
+    assert s1._overlap_timer is not None
+    assert native.passive_speech_allowed("robot-01") is False
+
+    s2, conn2, sent2 = _make_overlap_test_session(native, bridge, session_id="conn-new")
+    # Even before unregister(conn1), replaced bridge.connections fences s1's deadline.
+    clock[0] = 70.5
+    assert await s1._handle_overlap_deadline(old_key) is False
+    assert sent1 == [] and sent2 == []
+    assert s1._overlap_timer is None
+    assert native.passive_speech_allowed("robot-01") is True
+
+    # 2. Privacy revoke + regrant fences pre-revoke candidate without committing a new turn.
+    scheduler = AsyncToolScheduler(clock=lambda: clock[0])
+    s2._tool_scheduler = scheduler
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def post_regrant_tool():
+        entered.set()
+        await release.wait()
+        return "fresh"
+
+    try:
+        clock[0] = 71.0
+        assert s2.note_voice_overlap(onset_at=71.0) == "pending_overlap"
+        revoked_key = s2._active_overlap_key
+        assert s2._overlap_timer is not None
+        conn2.microphone_privacy_muted = True
+        conn2.microphone_privacy_epoch = 2
+        # Revoke via route_audio / mark_human_onset immediately retires candidate & timer.
+        assert native.mark_human_onset_for_preroll("mac-01") is False
+        assert s2._overlap_timer is None
+        assert s2._active_overlap_key is None
+        assert s2._readonly_turn == 0
+        assert sent2 == []
+
+        # Regrant with incremented epoch; old candidate cannot fire or cancel a newer tool.
+        conn2.microphone_privacy_muted = False
+        conn2.microphone_privacy_epoch = 3
+        scheduler.admit(
+            AsyncToolLease(
+                "t_regrant", "look", "robot-01", conn2.session_id, 0, 3, "WHEN_IDLE", 71.0, 90.0,
+            ),
+            post_regrant_tool,
+        )
+        await entered.wait()
+        clock[0] = 71.6
+        assert await s2._handle_overlap_deadline(revoked_key) is False
+        assert scheduler.state("t_regrant") == "running"
+        assert sent2 == []
+
+        # Also verify epoch bump across revoke->regrant without intermediate callback fences timer.
+        clock[0] = 72.0
+        assert s2.note_voice_overlap(onset_at=72.0) == "pending_overlap"
+        epoch_key = s2._active_overlap_key
+        conn2.microphone_privacy_epoch = 4
+        clock[0] = 72.6
+        assert await s2._handle_overlap_deadline(epoch_key) is False
+        assert s2._overlap_timer is None
+        assert scheduler.state("t_regrant") == "running"
+        assert sent2 == []
+
+        # Close transition retires timer cleanly.
+        clock[0] = 73.0
+        assert s2.note_voice_overlap(onset_at=73.0) == "pending_overlap"
+        assert s2._overlap_timer is not None
+        s2.fail("Mac live context permission revoked")
+        assert s2._overlap_timer is None
+        assert s2._active_overlap_key is None
+        assert native.passive_speech_allowed("robot-01") is True
+    finally:
+        release.set()
+        s2._clear_overlap_state(invalidate_connection=True)
+        await scheduler.await_retired("t_regrant")
+
+
+@pytest.mark.asyncio
+async def test_native_overlap_external_speaker_two_robots_preroll_and_retired_candidate(
+    monkeypatch,
+):
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    native, bridge = _load_native(monkeypatch, bridge=_load_bridge(monkeypatch))
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01,robot-02")
+    clock = [80.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], monotonic_ns=lambda: int(clock[0] * 1_000_000_000),
+    ))
+    s1, conn1, sent1 = _make_overlap_test_session(
+        native, bridge, device_id="mac-01", session_id="s-r1",
+    )
+    s2, conn2, sent2 = _make_overlap_test_session(
+        native, bridge, device_id="mac-02", session_id="s-r2",
+    )
+    scheduler1 = AsyncToolScheduler(clock=lambda: clock[0])
+    scheduler2 = AsyncToolScheduler(clock=lambda: clock[0])
+    s1._tool_scheduler = scheduler1
+    s2._tool_scheduler = scheduler2
+    e1, e2, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def work1():
+        e1.set()
+        await release.wait()
+        return "r1"
+
+    async def work2():
+        e2.set()
+        await release.wait()
+        return "r2"
+
+    scheduler1.admit(
+        AsyncToolLease(
+            "r1-t0", "look", "robot-01", conn1.session_id, 0, 0, "WHEN_IDLE", 80.0, 99.0,
+        ),
+        work1,
+    )
+    scheduler2.admit(
+        AsyncToolLease(
+            "r2-t0", "look", "robot-02", conn2.session_id, 0, 0, "WHEN_IDLE", 80.0, 99.0,
+        ),
+        work2,
+    )
+    await asyncio.gather(e1.wait(), e2.wait())
+
+    try:
+        # 1. Pre-roll preservation across lease release into overlap handling.
+        bridge.lease_ids = frozenset({"mac-02"})
+        bridge.lease_until = 80.2
+        f1, f2, f3 = b"\x11" * 1920, b"\x22" * 1920, b"\x33" * 1920
+        assert native.route_audio(conn1, f1, False) is True
+        assert native.route_audio(conn1, f2, True) is True
+        assert native.mark_human_onset_for_preroll("mac-01") is True
+        clock[0] = 80.3
+        assert native.route_audio(conn1, f3, True) is True
+        appended: list[bytes] = []
+        orig_append = s1.wire.append_audio
+
+        def spy_append(pcm16k, **kwargs):
+            appended.append(pcm16k)
+            return orig_append(pcm16k, **kwargs)
+
+        monkeypatch.setattr(s1.wire, "append_audio", spy_append)
+        sent_events = asyncio.Event()
+
+        async def send1(_ev):
+            if len(appended) >= 3:
+                sent_events.set()
+
+        s1._send = send1
+        mic = asyncio.create_task(s1._send_mic())
+        try:
+            await asyncio.wait_for(sent_events.wait(), timeout=1.0)
+        finally:
+            mic.cancel()
+            await asyncio.gather(mic, return_exceptions=True)
+        assert appended[:3] == [f1, f2, f3]
+        assert s1._active_overlap_key is not None
+        retired_key = s1._active_overlap_key
+        s1._user_was_talking = False
+
+        # 2. Two robots isolation + external speaker passive veto.
+        assert native.passive_speech_allowed("robot-01") is False
+        assert native.passive_speech_allowed("robot-02") is True
+        assert await native.begin_external_speech(conn1, passive=True) is False
+
+        # 3. Non-passive external speaker retires s1's pending overlap & timer cleanly.
+        assert await native.begin_external_speech(conn1, passive=False) is True
+        assert s1._overlap_timer is None
+        assert s1._active_overlap_key is None
+        await native.end_external_speech(conn1, stop_confirmed=True)
+        assert native.passive_speech_allowed("robot-01") is True
+
+        # 4. Retired candidate cannot cancel a newer tool on s1 or disturb robot-02.
+        e_new = asyncio.Event()
+
+        async def newer_work():
+            e_new.set()
+            await release.wait()
+            return "newer"
+
+        scheduler1.admit(
+            AsyncToolLease(
+                "r1-t1", "look", "robot-01", conn1.session_id,
+                s1._readonly_turn, 0, "WHEN_IDLE", 80.4, 99.0,
+            ),
+            newer_work,
+        )
+        await e_new.wait()
+        clock[0] = 81.0
+        stops_before = len(sent1)
+        assert await s1._handle_overlap_deadline(retired_key) is False
+        assert scheduler1.state("r1-t1") == "running"
+        assert scheduler2.state("r2-t0") == "running"
+        assert len(sent1) == stops_before
+        assert sent2 == []
+    finally:
+        release.set()
+        s1._clear_overlap_state(invalidate_connection=True)
+        s2._clear_overlap_state(invalidate_connection=True)
+        await asyncio.gather(
+            scheduler1.await_retired("r1-t0"),
+            scheduler1.await_retired("r1-t1"),
+            scheduler2.await_retired("r2-t0"),
+        )
