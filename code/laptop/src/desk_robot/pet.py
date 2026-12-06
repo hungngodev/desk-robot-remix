@@ -5826,6 +5826,7 @@ class PetController:
         scheduled_activity: bool,
         room_context_used: bool,
         permitted: Callable[[], bool],
+        transmission_permitted: Callable[[], bool] | None = None,
     ) -> None:
         """Record speech accounting, fleet cooldowns, and private utterance memory."""
         if change.kind == "battery_low":
@@ -5840,14 +5841,16 @@ class PetController:
         state.spoken += 1
         if scheduled_activity:
             state.last_activity_decision = "speak"
-        if not permitted():
+        # A completed send can outlive its sensor receipt while its context stays authorized.
+        accounting_permitted = transmission_permitted or permitted
+        if not accounting_permitted():
             return
-        if not room_context_used:
+        if not room_context_used and permitted():
             await self._persist_transmitted_proactive_speech(robot_id, text, now, permitted)
-        if not permitted():
+        if not accounting_permitted():
             return
         state.recent_optional_transmissions.append((text, now))
-        if not room_context_used and self.multimodal is not None:
+        if permitted() and not room_context_used and self.multimodal is not None:
             remember_spoken = getattr(self.multimodal.hub, "remember_spoken", None)
             if callable(remember_spoken):
                 remember_spoken(robot_id, text, now)
@@ -6177,11 +6180,15 @@ class PetController:
             )
             stop_generation = self.conversation.stop_generation
 
-            def still_current() -> bool:
+            def current_context() -> bool:
                 return (
                     self.conversation.stop_generation == stop_generation
-                    and permitted() and evidence.permitted()
+                    and permitted()
+                    and (evidence.tool_permission is None or evidence.tool_permission())
                 )
+
+            def still_current() -> bool:
+                return current_context() and evidence.permitted()
 
             if clean is not None and await self.conversation.say_proactive(
                 robot, clean, permission_check=still_current,
@@ -6201,7 +6208,7 @@ class PetController:
                 await PetController._record_transmitted_proactive_speech(
                     self, robot_id, state, clean, change=change, generation=generation,
                     scheduled_activity=scheduled_activity, room_context_used=room_context_used,
-                    permitted=still_current,
+                    permitted=still_current, transmission_permitted=current_context,
                 )
         finally:
             if bid_id is not None and not transmitted:
