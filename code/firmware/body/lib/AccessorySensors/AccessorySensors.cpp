@@ -305,15 +305,9 @@ void AccessorySensors::angle(std::uint8_t index, std::uint32_t now_ms) {
   if (!a.present) return;
   std::uint8_t status = 0;
   std::uint16_t raw = 0;
-  a.valid = read(0x36, 0x0B, &status, 1) &&
-            read16(0x36, 0x0C, raw);
-  a.magnet_status = status & 0x38U;
-  a.angle = raw & 0x0fffU;
-  a.valid = a.valid && (a.magnet_status & 0x38U) == 0x20U;
-  if (a.valid) {
-    a.at_ms = now_ms;
-    a.sample_seq = next_nonzero_sensor_sequence(a.sample_seq);
-  }
+  const bool ok = read(0x36, 0x0B, &status, 1) &&
+                  read16(0x36, 0x0C, raw);
+  as5600_accept_frame(a, status, raw, now_ms, ok);
   // Angle alone is NOT travelled distance or traction calibration.
 }
 void AccessorySensors::gesture_fifo(std::uint32_t now_ms) {

@@ -6,6 +6,8 @@
 #include "PulsePad.h"
 #include "ExpansionTouch.h"
 #include "../lib/BodyControl/TouchDebounce.h"
+#include "../lib/BodyControl/WheelAngleCapture.h"
+#include "../lib/BodyControl/WheelPoseIntegrator.h"
 #include "../include/MuxWrite.h"
 TwoWire Wire;
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
@@ -18,6 +20,155 @@ struct MuxWriteProbe {
   unsigned write(std::uint8_t value) { ++writes; mask = value; return write_count; }
   unsigned endTransmission(bool value) { ++ends; stop = value; return status; }
 };
+static void check_as5600_fake_bus_integrity_and_wheel_capture() {
+  TwoWire wire;
+  desk_robot::AccessorySensors sensors;
+  CHECK(sensors.begin(wire));
+  // 7-lane round-robin at 12 ms/lane => 84 ms per full sweep.
+  std::uint32_t now = 0;
+  const auto poll_sweep = [&]() {
+    for (unsigned lane = 0; lane < 7; ++lane, now += 12) {
+      CHECK(sensors.poll(now));
+    }
+    CHECK(!wire.unsafe_parallel_mux);
+    CHECK(wire.ranges == 0 && wire.extras == 0);
+  };
+
+  wire.as5600_status[0] = 0x20U;
+  wire.as5600_status[1] = 0x20U;
+  wire.as5600_status[2] = 0x20U;
+  wire.as5600_raw_angle[0] = 0x0100U;
+  wire.as5600_raw_angle[1] = 0x0400U;
+  wire.as5600_raw_angle[2] = 0x0800U;
+
+  desk_robot::WheelAngleCapture left_capture;
+  CHECK(left_capture.configure(4000U, 200U, 150U));
+
+  poll_sweep();
+  const auto& angles = sensors.readings().angle;
+  CHECK(angles[0].present && angles[0].valid && angles[0].angle == 0x0100U);
+  CHECK(angles[1].present && angles[1].valid && angles[1].angle == 0x0400U);
+  CHECK(angles[2].present && angles[2].valid && angles[2].angle == 0x0800U);
+  CHECK(left_capture.observe(angles[1], now) ==
+        desk_robot::WheelAngleCapture::Result::Baseline);
+  const auto initial_segment = left_capture.segment();
+  CHECK(initial_segment > 0U && left_capture.continuous());
+
+  // Next clean frame produces a legitimate angular delta without claiming traction.
+  wire.as5600_raw_angle[1] = 0x0420U;
+  poll_sweep();
+  CHECK(angles[1].valid && angles[1].angle == 0x0420U);
+  CHECK(left_capture.observe(angles[1], now) ==
+        desk_robot::WheelAngleCapture::Result::Delta);
+  CHECK(left_capture.last_delta() == 32 && left_capture.angular_counts() == 32);
+  desk_robot::WheelPoseIntegrator::Evidence pose_evidence{};
+  CHECK(!pose_evidence.ground_traction_verified);
+
+  // Helper to verify that a rejected frame on lane `idx` drops validity and
+  // continuity while preserving prior angle/status/at_ms/sample_seq and leaving
+  // the other two AS5600 lanes advancing independently.
+  const auto expect_rejected_lane = [&](unsigned idx, bool check_left_capture) {
+    const auto prior = angles[idx];
+    const auto other_a = (idx + 1U) % 3U;
+    const auto other_b = (idx + 2U) % 3U;
+    const auto prior_other_a = angles[other_a].sample_seq;
+    const auto prior_other_b = angles[other_b].sample_seq;
+    poll_sweep();
+    CHECK(!angles[idx].valid);
+    CHECK(angles[idx].angle == prior.angle);
+    CHECK(angles[idx].magnet_status == prior.magnet_status);
+    CHECK(angles[idx].at_ms == prior.at_ms);
+    CHECK(angles[idx].sample_seq == prior.sample_seq);
+    CHECK(angles[other_a].valid && angles[other_a].sample_seq > prior_other_a);
+    CHECK(angles[other_b].valid && angles[other_b].sample_seq > prior_other_b);
+    if (check_left_capture) {
+      CHECK(left_capture.observe(angles[1], now) ==
+            desk_robot::WheelAngleCapture::Result::Invalid);
+      CHECK(!left_capture.continuous());
+    }
+  };
+
+  // 1. Unexpected upper-nibble bits in RAW ANGLE (0x0C..0x0D).
+  for (const std::uint16_t bad_raw :
+       {std::uint16_t(0x1420U), std::uint16_t(0x2000U),
+        std::uint16_t(0x4000U), std::uint16_t(0x8000U),
+        std::uint16_t(0xF7D0U)}) {
+    wire.as5600_status[1] = 0x20U;
+    wire.as5600_raw_angle[1] = bad_raw;
+    expect_rejected_lane(1U, true);
+  }
+
+  // 2. Unexpected reserved bits in STATUS (0x0B) even with MD=1 and clean angle.
+  wire.as5600_raw_angle[1] = 0x0440U;
+  for (const std::uint8_t bad_status :
+       {std::uint8_t(0xA0U), std::uint8_t(0x60U), std::uint8_t(0x21U),
+        std::uint8_t(0x22U), std::uint8_t(0x24U), std::uint8_t(0xFFU)}) {
+    wire.as5600_status[1] = bad_status;
+    expect_rejected_lane(1U, true);
+  }
+  wire.as5600_status[1] = 0x20U;
+
+  // 3. Missing, weak, strong, and weak+strong magnet states on lane 7 (index 2).
+  for (const std::uint8_t bad_mag :
+       {std::uint8_t(0x00U), std::uint8_t(0x10U), std::uint8_t(0x30U),
+        std::uint8_t(0x08U), std::uint8_t(0x28U), std::uint8_t(0x38U)}) {
+    wire.as5600_status[2] = bad_mag;
+    wire.as5600_raw_angle[2] = 0x0810U;
+    expect_rejected_lane(2U, false);
+  }
+  wire.as5600_status[2] = 0x20U;
+
+  // 4. Failed first read (0x0B), failed second read (0x0C), and short second read.
+  wire.as5600_raw_angle[1] = 0x0450U;
+  wire.fail_as5600_read_register[1] = 0x0B;
+  expect_rejected_lane(1U, true);
+  wire.fail_as5600_read_register[1] = 0x0C;
+  expect_rejected_lane(1U, true);
+  wire.fail_as5600_read_register[1] = -1;
+
+  // Trigger a short 1-of-2 byte read specifically when polling lane 6 (0x0C).
+  {
+    const auto prior_left = angles[1];
+    for (unsigned lane = 0; lane < 7; ++lane, now += 12) {
+      if (lane == 5U) {  // next_lane_ == 6
+        wire.next_short_read_address = 0x36;
+        wire.next_short_read_request = 2;
+        wire.next_short_read_count = 1;
+      }
+      CHECK(sensors.poll(now));
+    }
+    CHECK(!angles[1].valid);
+    CHECK(angles[1].angle == prior_left.angle);
+    CHECK(angles[1].magnet_status == prior_left.magnet_status);
+    CHECK(angles[1].at_ms == prior_left.at_ms);
+    CHECK(angles[1].sample_seq == prior_left.sample_seq);
+    CHECK(left_capture.observe(angles[1], now) ==
+          desk_robot::WheelAngleCapture::Result::Invalid);
+  }
+
+  // 5. Clean recovery after faults renews identity and starts a new capture segment.
+  const auto pre_recovery_left_seq = angles[1].sample_seq;
+  const auto pre_recovery_right_seq = angles[2].sample_seq;
+  wire.as5600_status[1] = 0x20U;
+  wire.as5600_raw_angle[1] = 0x0500U;
+  wire.as5600_status[2] = 0x20U;
+  wire.as5600_raw_angle[2] = 0x0900U;
+  poll_sweep();
+  CHECK(angles[1].valid && angles[1].angle == 0x0500U &&
+        angles[1].magnet_status == 0x20U &&
+        angles[1].sample_seq == pre_recovery_left_seq + 1U);
+  CHECK(angles[2].valid && angles[2].angle == 0x0900U &&
+        angles[2].magnet_status == 0x20U &&
+        angles[2].sample_seq == pre_recovery_right_seq + 1U);
+  CHECK(left_capture.observe(angles[1], now) ==
+        desk_robot::WheelAngleCapture::Result::Baseline);
+  CHECK(left_capture.continuous() && left_capture.segment() > initial_segment);
+  wire.as5600_raw_angle[1] = 0x0510U;
+  poll_sweep();
+  CHECK(left_capture.observe(angles[1], now) ==
+        desk_robot::WheelAngleCapture::Result::Delta);
+  CHECK(left_capture.last_delta() == 16);
+}
 // A fitted 0x71 mux can ACK even when every downstream device is absent.
 static void check_empty_accessory_mux() {
   TwoWire wire;
@@ -2570,6 +2721,7 @@ int main() {
     CHECK(current_climate.valid);
     CHECK(current_climate.sample_seq > failed_climate.sample_seq);
     CHECK(sht_wire.extras == 0 && !sht_wire.unsafe_parallel_mux);
+    check_as5600_fake_bus_integrity_and_wheel_capture();
     std::cout << "PASS optional sensor register IO, MCP GPIOB, NFC and isolated mux slots\n";
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';

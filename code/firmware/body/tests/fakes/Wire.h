@@ -53,6 +53,16 @@ class TwoWire {
   unsigned apds_pdata_reads = 0;
   unsigned apds_piclear_writes = 0;
   std::vector<std::uint8_t> apds_gesture_fifo;
+  // Per-lane AS5600 overrides: 0=lane 1 (0x02), 1=lane 6 (0x40), 2=lane 7 (0x80).
+  std::uint8_t as5600_status[3] = {0x20U, 0x20U, 0x20U};
+  std::uint16_t as5600_raw_angle[3] = {0x07D0U, 0x07D0U, 0x07D0U};
+  int fail_as5600_read_register[3] = {-1, -1, -1};
+  int as5600_lane_index() const {
+    if (extras == 0x02U) return 0;
+    if (extras == 0x40U) return 1;
+    if (extras == 0x80U) return 2;
+    return -1;
+  }
   bool fail_optional_gpio = false;
   bool fail_mcp_register_write = false;
   bool fail_pulse_register_write = false;
@@ -665,10 +675,18 @@ class TwoWire {
       apds_gesture_fifo.erase(apds_gesture_fifo.begin(),
                               apds_gesture_fifo.begin() + count);
     }
-    else if (addr == 0x36 && extras != 16 && register_address == 0x0B)
-      inbound = {0x20};
-    else if (addr == 0x36 && extras != 16 && register_address == 0x0C)
-      inbound = {0x07, 0xD0};
+    else if (addr == 0x36 && extras != 16 && register_address == 0x0B) {
+      const int idx = as5600_lane_index();
+      if (idx >= 0 && fail_as5600_read_register[idx] == 0x0B) return 0;
+      inbound = {idx >= 0 ? as5600_status[idx] : static_cast<std::uint8_t>(0x20U)};
+    }
+    else if (addr == 0x36 && extras != 16 && register_address == 0x0C) {
+      const int idx = as5600_lane_index();
+      if (idx >= 0 && fail_as5600_read_register[idx] == 0x0C) return 0;
+      const std::uint16_t raw = idx >= 0 ? as5600_raw_angle[idx] : 0x07D0U;
+      inbound = {static_cast<std::uint8_t>(raw >> 8),
+                 static_cast<std::uint8_t>(raw & 0xffU)};
+    }
     else if (addr == 0x36 && extras == 16 && register_address == 0x08)
       inbound = {static_cast<std::uint8_t>(fuel_version >> 8),
                  static_cast<std::uint8_t>(fuel_version)};

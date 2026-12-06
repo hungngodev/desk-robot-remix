@@ -107,6 +107,26 @@ struct BarometerRaw {
 constexpr std::uint32_t next_nonzero_sensor_sequence(std::uint32_t previous) {
   return previous == 0xffffffffU ? 1U : previous + 1U;
 }
+// ams AS5600 register map (DS000365 v1-06 p18): STATUS (0x0B) defines MD (0x20),
+// ML (0x10) and MH (0x08); RAW ANGLE (0x0C..0x0D) is a 12-bit field in bits 11:0.
+// Conservative integrity policy: require canonical magnet-detected status (0x20)
+// and zero upper nibble before normalizing or renewing acquisition identity.
+constexpr bool as5600_raw_frame_valid(std::uint8_t status,
+                                      std::uint16_t raw_angle) {
+  return status == 0x20U && (raw_angle & 0xf000U) == 0U;
+}
+// Transport or raw-register failure invalidates the live sample without
+// advancing acquisition identity or overwriting previously accepted values.
+inline void as5600_accept_frame(AngleRaw& sample, std::uint8_t status,
+                                std::uint16_t raw_angle,
+                                std::uint32_t now_ms, bool transport_valid) {
+  sample.valid = transport_valid && as5600_raw_frame_valid(status, raw_angle);
+  if (!sample.valid) return;
+  sample.magnet_status = status;
+  sample.angle = raw_angle;
+  sample.at_ms = now_ms;
+  sample.sample_seq = next_nonzero_sensor_sequence(sample.sample_seq);
+}
 // Transport or CRC failure invalidates the live sample without advancing
 // its acquisition identity or changing previously measured values.
 inline void sht41_accept_frame(ClimateRaw& sample, const std::uint8_t (&b)[6],
