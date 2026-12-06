@@ -188,6 +188,8 @@ class HandlingGate:
     native_low_g_seen: bool = False  # session-sticky telemetry capability
     retired_boot_ids: list[int] = field(default_factory=list)
     _boot_low_g_high_water: dict[int, int] = field(default_factory=dict)
+    _disabled_boot_samples: dict[int, int] = field(default_factory=dict)
+    _disabled_boot_id: int | None = None
 
     @staticmethod
     def _native_low_g_snapshot(imu: dict) -> tuple[bool, object, object, object]:
@@ -243,6 +245,76 @@ class HandlingGate:
             # device boot changes. This never authorizes motors or motion.
             self.retired_boot_ids.clear()
             self.native_low_g_seen = False
+            self._disabled_boot_samples.clear()
+            self._disabled_boot_id = None
+
+    @staticmethod
+    def _stamp_advances(sample_ms: int, prior_ms: int) -> bool:
+        if sample_ms == prior_ms:
+            return False
+        if sample_ms < prior_ms:
+            return prior_ms >= 0xffff0000 and sample_ms <= 0xffff
+        return sample_ms - prior_ms <= 0x7fffffff
+
+    def _record_disabled_acquisition(
+        self, body: object, request_elapsed_ms: float,
+    ) -> None:
+        # Advance private disabled-epoch acquisition and native IRQ fences without
+        # mutating last_boot_id/last_sample_ms or retaining raw axes/events.
+        if not isinstance(body, dict):
+            return
+        imu = body.get("imu")
+        if not isinstance(imu, dict):
+            return
+        boot_id = imu.get("boot_id")
+        if type(boot_id) is not int or boot_id in self.retired_boot_ids:
+            return
+        if (self._disabled_boot_id is not None
+                and boot_id != self._disabled_boot_id
+                and self._disabled_boot_id != self.last_boot_id):
+            return
+        if _decode_mpu6050(body, request_elapsed_ms=request_elapsed_ms) is None:
+            return
+        sample_ms = imu["sample_ms"]
+        prior_enabled = self.last_sample_ms if boot_id == self.last_boot_id else None
+        prior_disabled = self._disabled_boot_samples.get(boot_id)
+        prior_ms = prior_disabled if prior_disabled is not None else prior_enabled
+        if prior_ms is not None and not self._stamp_advances(sample_ms, prior_ms):
+            return
+        if (boot_id not in self._disabled_boot_samples
+                and len(self._disabled_boot_samples) >= 16):
+            self._disabled_boot_samples.clear()
+        self._disabled_boot_samples[boot_id] = sample_ms
+        self._disabled_boot_id = boot_id
+        fields = ("low_g_valid", "low_g_irq", "low_g_seq")
+        if any(key in imu for key in fields):
+            self.native_low_g_seen = True
+            seq = imu.get("low_g_seq")
+            valid = imu.get("low_g_valid")
+            irq = imu.get("low_g_irq")
+            if (type(valid) is bool and type(irq) is bool and type(seq) is int
+                    and 0 <= seq <= 0xffffffff and valid and not (irq and seq == 0)):
+                hw = self._boot_low_g_high_water.get(boot_id)
+                if hw is None or seq >= hw:
+                    self._boot_low_g_high_water[boot_id] = seq
+                    if boot_id == self.last_boot_id:
+                        self.last_low_g_seq = max(self.last_low_g_seq or 0, seq)
+
+    def _rejected_by_disabled_barrier(self, imu: object) -> bool:
+        if not isinstance(imu, dict):
+            return False
+        boot_id = imu.get("boot_id")
+        sample_ms = imu.get("sample_ms")
+        if type(boot_id) is not int or type(sample_ms) is not int:
+            return False
+        if (self._disabled_boot_id is not None
+                and boot_id != self._disabled_boot_id
+                and self._disabled_boot_id != self.last_boot_id):
+            return True
+        disabled_ms = self._disabled_boot_samples.get(boot_id)
+        if disabled_ms is None:
+            return False
+        return not self._stamp_advances(sample_ms, disabled_ms)
 
     def observe(
         self, body: dict, now: float, *, qualified: bool,
@@ -257,11 +329,14 @@ class HandlingGate:
             # Revoking qualification clears pose, never trusted source identity.
             # Otherwise an old conversion can seed calibration when reenabled.
             self._revoke_pose_keep_acquisition()
+            self._record_disabled_acquisition(body, request_elapsed_ms)
             return ()
         # Retired packets cannot reset a current pose on late delivery.
         imu = body.get("imu") if isinstance(body, dict) else None
         if (isinstance(imu, dict) and type(imu.get("boot_id")) is int
                 and imu["boot_id"] in self.retired_boot_ids):
+            return ()
+        if self._rejected_by_disabled_barrier(imu):
             return ()
         stationary = _stationary_body(body)
         if not stationary:
@@ -490,6 +565,9 @@ class HandlingGate:
                 return False  # same physical conversion; do not update last_at
         self.last_boot_id = boot_id
         self.last_sample_ms = sample_ms
+        self._disabled_boot_samples.pop(boot_id, None)
+        if self._disabled_boot_id == boot_id:
+            self._disabled_boot_id = None
         # Accepted sensor acquisitions may arrive with an older host callback
         # time. Never rewind the gate's cooldown and polling clock.
         self.last_at = max(now, self.last_at) if self.last_at is not None else now

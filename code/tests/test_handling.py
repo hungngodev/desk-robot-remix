@@ -499,6 +499,67 @@ def test_qualification_reenable_rejects_replayed_conversion():
     assert len(gate.startup_samples) == 1
 
 
+@pytest.mark.parametrize("disable_kwargs", [
+    {"qualified": False, "calibrated": True},
+    {"qualified": True, "calibrated": False},
+])
+def test_disabled_interval_conversion_cannot_seed_calibration_on_reenable(disable_kwargs):
+    """#470: valid telemetry seen while disabled must not seed calibration upon re-enable."""
+    gate = HandlingGate()
+    assert qualified(gate, sample(sample_ms=4000), 100.0, new_sample=False) == ()
+    assert len(gate.startup_samples) == 1
+
+    # Conversion 4001 arrives while qualification/calibration is disabled.
+    assert gate.observe(sample(sample_ms=4001), 100.1, **disable_kwargs) == ()
+    assert gate.reference is None and gate.startup_samples == []
+    # Replaying cached 4001 after re-enable must not admit startup_samples.
+    for idx in range(3):
+        assert qualified(gate, sample(sample_ms=4001), 100.2 + idx * 0.1,
+                         new_sample=False) == ()
+        assert gate.startup_samples == []
+        assert gate.reference is None
+
+    # Eight genuinely fresh conversions after activation calibrate on the 8th.
+    for idx in range(7):
+        assert qualified(gate, sample(sample_ms=4002 + idx), 100.5 + idx * 0.1,
+                         new_sample=False) == ()
+        assert gate.reference is None
+    assert qualified(gate, sample(sample_ms=4009), 101.2, new_sample=False) == ()
+    assert gate.reference == (0, 0, 1)
+
+
+def test_disabled_boot_change_and_faults_preserve_cooldown_without_replaying_old_boot():
+    gate = HandlingGate()
+    calibrated(gate, 100.0)
+    assert qualified(
+        gate, sample(acc=(0, 0, 26000), gyro=(16500, 0, 0)),
+        102.0,
+    ) == ()
+    assert qualified(
+        gate, sample(acc=(0, 0, 26000), gyro=(16500, 0, 0)),
+        102.15,
+    ) == ("handling_shake",)
+    cooldown_at = gate.last_shake
+
+    # Reboot + invalid conversion occur while disabled.
+    assert gate.observe(sample(boot_id=2, sample_ms=10), 102.2, qualified=False) == ()
+    assert gate.observe(sample(boot_id=2, valid=False, sample_ms=11), 102.3,
+                        qualified=False) == ()
+    assert gate.last_shake == pytest.approx(cooldown_at)
+
+    # Replaying disabled boot=2 sample or pre-reboot boot=1 cannot seed calibration.
+    assert qualified(gate, sample(boot_id=2, sample_ms=10), 102.4, new_sample=False) == ()
+    assert qualified(gate, sample(boot_id=1, sample_ms=999), 102.5, new_sample=False) == ()
+    assert gate.startup_samples == []
+
+    # Fresh samples on boot=2 (12..19) calibrate cleanly; shake cooldown remains intact.
+    for idx in range(8):
+        assert qualified(gate, sample(boot_id=2, sample_ms=12 + idx),
+                         102.6 + idx * 0.1, new_sample=False) == ()
+    assert gate.reference is not None
+    assert gate.last_shake == pytest.approx(cooldown_at)
+
+
 def test_malformed_retired_boot_packet_cannot_erase_new_boot_calibration():
     gate = HandlingGate()
     calibrated(gate, 100)
