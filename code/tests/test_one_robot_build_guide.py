@@ -271,9 +271,9 @@ def _assert_pilot_sku_rows(markdown, expected):
         if not line.startswith("|"):
             break
         cells = [cell.strip() for cell in line.strip("|").split("|")]
-        assert len(cells) == 9, line
+        assert len(cells) == 14, line
         assert cells[2] not in rows, cells[2]
-        rows[cells[2]] = (cells[4], cells[6])
+        rows[cells[2]] = (cells[4], cells[11])
     assert rows == expected
 
 
@@ -281,7 +281,7 @@ def _assert_pilot_quote_mutations(markdown, expected):
     lines = markdown.splitlines()
     row = next(line for line in lines if "| COM-05-067 |" in line)
     cells = [cell.strip() for cell in row.strip("|").split("|")]
-    for column, invalid in ((4, "1"), (6, "https://example.invalid/wrong-board")):
+    for column, invalid in ((4, "1"), (11, "https://example.invalid/wrong-board")):
         mutated = cells.copy()
         mutated[column] = invalid
         mutant = markdown.replace(row, "| " + " | ".join(mutated) + " |", 1)
