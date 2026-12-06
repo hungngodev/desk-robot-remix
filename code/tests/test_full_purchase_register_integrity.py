@@ -310,8 +310,8 @@ _EXPECTED_PILOT_ROWS = {
         "CJVL53L0XV2", 1, "https://www.aliexpress.com/item/1005008660297436.html",
     ),
     "i2c_mux": (
-        "COM-05-067", 2,
-        "https://electropeak.com/tca9548a-1-to-8-i2c-8-way-multi-channel-expansion-board",
+        "BOB-16784", 2,
+        "https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html",
     ),
     "cap1188": ("SEN-25-020", 1, "https://electropeak.com/cap1188-capacitive-touch-module"),
     "apds9960": (
@@ -436,7 +436,7 @@ def test_first_unit_shopping_scopes_and_pilot_source_links():
     _assert_pilot_cart_markdown(markdown, expected_by_sku)
 
     lines = markdown.splitlines()
-    mux_row = next(line for line in lines if "| COM-05-067 |" in line)
+    mux_row = next(line for line in lines if "| BOB-16784 |" in line)
     mux_cells = [cell.strip() for cell in mux_row.strip("|").split("|")]
     bad_qty = mux_cells.copy()
     bad_qty[4] = "1"

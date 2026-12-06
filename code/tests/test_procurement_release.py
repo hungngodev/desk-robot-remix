@@ -1621,11 +1621,11 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
     rows = {item["id"]: item for item in pilot["roles"]}
     assert len(rows) == 49
     assert pilot["pilot_sample_count"] == 17
-    assert pilot["pilot_historical_quoted_subtotal_usd"] == 39.65
+    assert pilot["pilot_historical_quoted_subtotal_usd"] == 52.61
     assert pilot["historical_first_unit_budget"] == {
         "first_unit_cap_usd": 300.0,
         "reported_prior_spend_usd": 13.67,
-        "historical_combined_before_tax_shipping_usd": 53.32,
+        "historical_combined_before_tax_shipping_usd": 66.28,
         "historical_over_cap_before_tax_shipping_usd": 0.0,
         "current_landed_total_verified": False,
         "historical_over_cap_is_hypothetical": True,
@@ -1650,8 +1650,10 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
     ]
     assert rows["cliff_obstacle"]["missing_for_functional_channel"] == []
     assert rows["i2c_mux"]["pilot_sample_quantity"] == 2
-    assert rows["i2c_mux"]["source_sku"] == "COM-05-067"
-    assert rows["i2c_mux"]["historical_unit_quote_usd"] == 0.47
+    assert rows["i2c_mux"]["source_sku"] == "BOB-16784"
+    assert rows["i2c_mux"]["historical_unit_quote_usd"] == 6.95
+    assert rows["i2c_mux"]["pilot_scope_requirements"]["single_lane_evaluation_quantity"] == 1
+    assert rows["i2c_mux"]["pilot_scope_requirements"]["paired_mux_evaluation_quantity"] == 2
     assert rows["cap1188"]["source_sku"] == "SEN-25-020"
     assert rows["apds9960"]["source_sku"] == "SEN-24-027"
     assert rows["ads1115"]["historical_unit_quote_usd"] == 1.50
@@ -1695,8 +1697,9 @@ def test_first_robot_bench_samples_do_not_require_completed_robot_first():
                 "OPTIONAL_NOT_SELECTED_DO_NOT_BUY | "
                 "Deferred optional station role; no purchase required |") in text
     assert "CJVL53L0XV2" in text
-    assert "39.65" in text
-    assert "13.67" in text and "53.32" in text and "0.00" in text
+    assert "BOB-16784" in text
+    assert "52.61" in text
+    assert "13.67" in text and "66.28" in text and "0.00" in text
     assert "NOT a current landed quote or purchase approval" in text
     assert "not a physically qualified robot" in text
 
@@ -1791,7 +1794,7 @@ def test_pilot_supplier_rows_never_mutate_canonical_fleet_source_references():
                for candidate in mod.PILOT_SAMPLE_PRODUCTS.values())
     assert mod.SOURCE_REFERENCES["i2c_mux"][0] == "Generic"
     assert mod.SOURCE_REFERENCES["mcp23017"][0] == "Generic"
-    assert mod.PILOT_SAMPLE_PRODUCTS["i2c_mux"][2] == "COM-05-067"
+    assert mod.PILOT_SAMPLE_PRODUCTS["i2c_mux"][2] == "BOB-16784"
 
 
 def test_first_robot_reference_is_detached_from_fleet_report():
@@ -1830,7 +1833,7 @@ def test_pilot_cli_keeps_unknown_pack_variants_unpriced(package, monkeypatch, ca
     row = next(item for item in cart["items"] if item["id"] == "amp")
     assert row["quantity"] == row["requested_quantity"] == 1
     assert row["historical_line_quote_usd"] is None
-    assert cart["historical_priced_partial_subtotal_usd"] == 37.06
+    assert cart["historical_priced_partial_subtotal_usd"] == 50.02
     assert "MAX98357A-BGA" in cart["unpriced_skus"]
     if package is None or package["units_per_package"] is None:
         assert row["units_per_package"] is None
@@ -1883,7 +1886,7 @@ def test_pilot_cli_rounds_requested_parts_up_to_whole_packages(monkeypatch, caps
     assert row["delivered_quantity"] == 4
     assert row["surplus_quantity"] == 1
     assert row["historical_line_quote_usd"] == 5.98
-    assert cart["historical_priced_partial_subtotal_usd"] == 42.64
+    assert cart["historical_priced_partial_subtotal_usd"] == 55.60
 
 
 def test_pilot_catalog_changes_leave_canonical_release_views_unchanged(monkeypatch):
@@ -1930,32 +1933,63 @@ def test_pilot_catalog_changes_leave_canonical_release_views_unchanged(monkeypat
 def test_known_supplier_conflicts_are_quote_only_in_both_pilot_views():
     import json
 
-    report = mod.generate(json.loads(mod.PLAN.read_text(encoding="utf-8")))
+    plan = json.loads(mod.PLAN.read_text(encoding="utf-8"))
+    canonical_mux = next(part for part in plan["parts"] if part["id"] == "i2c_mux")["order_review"]
+    report = mod.generate(plan)
     pilot = mod.first_robot_pilot_samples(report)
     rows = {row["id"]: row for row in pilot["roles"]}
-    assert rows["i2c_mux"]["pilot_action"] == "QUOTE_ONLY_SUPPLIER_HOLD"
-    assert "PCA9548A/PD548A" in rows["i2c_mux"]["supplier_quote_only_reason"]
+    # #506: selected SparkFun BOB-16784 shares canonical identity; COM-05-067 is excluded.
+    assert rows["i2c_mux"]["pilot_action"] == "SAMPLE_ONLY_FOR_BENCH_VERIFICATION"
+    assert rows["i2c_mux"]["supplier_quote_only_reason"] is None
+    assert (
+        rows["i2c_mux"]["source_vendor"],
+        rows["i2c_mux"]["source_sku"],
+        rows["i2c_mux"]["source_url"],
+    ) == (canonical_mux["vendor"], canonical_mux["sku"], canonical_mux["product_url"])
+    assert rows["i2c_mux"]["pilot_sample_quantity"] == 2
+    assert rows["i2c_mux"]["historical_line_quote_usd"] == 13.90
+    scope_req = rows["i2c_mux"]["pilot_scope_requirements"]
+    assert scope_req["single_lane_evaluation_quantity"] == 1
+    assert scope_req["paired_mux_evaluation_quantity"] == 2
+    assert "0x70" in scope_req["paired_address_setup"] and "0x71" in scope_req["paired_address_setup"]
+    assert any("Qwiic" in item for item in scope_req["required_accessories"])
+    assert any("revision" in item for item in scope_req["pre_purchase_and_bench_checks"])
     assert rows["rgb"]["pilot_action"] == "QUOTE_ONLY_SUPPLIER_HOLD"
     assert "product-page status is not a verified checkout" in rows["rgb"]["supplier_quote_only_reason"]
     assert "backorder" not in rows["rgb"]["supplier_quote_only_reason"].lower()
     assert rows["cliff_obstacle"]["pilot_action"] == "SAMPLE_ONLY_FOR_BENCH_VERIFICATION"
     assert rows["cliff_obstacle"]["supplier_quote_only_reason"] is None
 
+    # Historical COM-05-067 stays documented with its PCA9548A/PD548A hold outside totals.
+    comparisons = {row["sku"]: row for row in pilot["historical_candidate_comparisons"]}
+    assert "COM-05-067" in comparisons
+    assert comparisons["COM-05-067"]["status"] == "HISTORICAL_EXPERIMENTAL_COMPARISON_ONLY"
+    assert comparisons["COM-05-067"]["included_in_selected_pilot_lines"] is False
+    assert comparisons["COM-05-067"]["included_in_pilot_totals"] is False
+    assert "PCA9548A/PD548A" in comparisons["COM-05-067"]["supplier_quote_only_reason"]
+
     # Keep historical comparison quantity and math without authorizing an order.
     cart = mod.pilot_supplier_cart(report)
     assert cart["exact_sku_count"] == 13
     assert cart["component_quantity"] == 17
-    assert cart["historical_priced_partial_subtotal_usd"] == 39.65
-    assert sorted(cart["supplier_quote_hold_skus"]) == ["BOB-13282", "COM-05-067"]
+    assert cart["historical_priced_partial_subtotal_usd"] == 52.61
+    assert sorted(cart["supplier_quote_hold_skus"]) == ["BOB-13282"]
     by_sku = {item["sku"]: item for item in cart["items"]}
+    assert "BOB-16784" in by_sku
+    assert "COM-05-067" not in by_sku
     assert all(not item["purchase_actionable_from_pilot_listing"]
                for item in cart["items"])
-    assert "PCA9548A/PD548A" in by_sku["COM-05-067"]["supplier_quote_only_reason"]
+    assert by_sku["BOB-16784"]["supplier_quote_only_reason"] is None
     assert "product-page status is not a verified checkout" in by_sku["BOB-13282"]["supplier_quote_only_reason"]
     assert "missing headers" in by_sku["BOB-13282"]["supplier_quote_only_reason"]
     assert by_sku["CJVL53L0XV2"]["supplier_quote_only_reason"] is None
+    assert cart["historical_candidate_comparisons"] == pilot["historical_candidate_comparisons"]
     for view in (mod.render_first_robot_pilot_samples(report),
                  mod.render_pilot_supplier_cart(report)):
+        assert "BOB-16784" in view
+        assert "qty 1 for single-lane evaluation, qty 2 only for paired 0x70/0x71" in view
+        assert "Qwiic-to-header pigtails" in view
+        assert "Historical/experimental comparison excluded from selected pilot lines and totals" in view
         assert "COM-05-067" in view and "PCA9548A/PD548A" in view
         assert "BOB-13282" in view
         assert "product-page status is not a verified checkout" in view
@@ -1974,8 +2008,10 @@ def test_pilot_cart_keeps_unverified_manufacturers_distinct_from_stores():
     assert by_sku["D2F-01L3"]["manufacturer_or_brand"] is None
     assert by_sku["CJVL53L0XV2"]["checkout_seller_candidate"] == "AliExpress"
     assert by_sku["CJVL53L0XV2"]["manufacturer_or_brand"] == "TENSTAR ROBOT"
-    assert by_sku["COM-05-067"]["manufacturer_or_brand"] is None
+    assert by_sku["COM-05-045"]["manufacturer_or_brand"] is None
     # An explicit exact brand remains independent of the checkout storefront.
+    assert by_sku["BOB-16784"]["manufacturer_or_brand"] == "SparkFun"
+    assert by_sku["BOB-16784"]["checkout_seller_candidate"] == "SparkFun"
     assert by_sku["CS20-02P110-04-1X"]["manufacturer_or_brand"] == "Challenge Electronics"
     assert by_sku["CS20-02P110-04-1X"]["checkout_seller_candidate"] == "DigiKey"
     assert by_sku["TSOP38438"]["manufacturer_or_brand"] == "Vishay"
@@ -1985,6 +2021,7 @@ def test_pilot_cart_keeps_unverified_manufacturers_distinct_from_stores():
     )
     assert "| Newark | unverified | D2F-01L3 |" in rendered
     assert "| AliExpress | TENSTAR ROBOT | CJVL53L0XV2 |" in rendered
+    assert "| SparkFun | SparkFun | BOB-16784 |" in rendered
     assert "| DigiKey | Challenge Electronics | CS20-02P110-04-1X |" in rendered
 
 
@@ -1996,9 +2033,9 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     cart = mod.pilot_supplier_cart(mod.generate(plan))
     assert cart["exact_sku_count"] == 13
     assert cart["component_quantity"] == 17
-    assert cart["historical_priced_partial_subtotal_usd"] == 39.65
+    assert cart["historical_priced_partial_subtotal_usd"] == 52.61
     assert cart["historical_first_unit_budget"]["reported_prior_spend_usd"] == 13.67
-    assert cart["historical_first_unit_budget"]["historical_combined_before_tax_shipping_usd"] == 53.32
+    assert cart["historical_first_unit_budget"]["historical_combined_before_tax_shipping_usd"] == 66.28
     assert cart["historical_first_unit_budget"]["historical_over_cap_before_tax_shipping_usd"] == 0.0
     assert cart["historical_first_unit_budget"]["historical_over_cap_is_hypothetical"]
     assert not cart["historical_first_unit_budget"]["all_previous_project_spend_reconciled"]
@@ -2008,10 +2045,11 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert not cart["complete_robot_purchase_approved"]
     assert not cart["lithium_charging_or_motor_motion_authorized"]
     assert cart["unpriced_skus"] == []
-    assert "COM-05-067" not in cart["unpriced_skus"]
+    assert "BOB-16784" not in cart["unpriced_skus"]
     assert "COM-05-045" not in cart["unpriced_skus"]
     assert len(set((x["vendor"], x["sku"]) for x in cart["items"])) == 13
-    assert Counter(x["vendor"] for x in cart["items"])["ElectroPeak"] == 5
+    assert Counter(x["vendor"] for x in cart["items"])["ElectroPeak"] == 4
+    assert Counter(x["vendor"] for x in cart["items"])["SparkFun"] == 2
     assert Counter(x["vendor"] for x in cart["items"])["TENSTAR ROBOT"] == 2
     assert Counter(x["checkout_seller_candidate"] for x in cart["items"])["DigiKey"] == 3
     groups = {g["checkout_seller_candidate"]: g
@@ -2021,6 +2059,7 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert groups["DigiKey"]["skus"] == [
         "CS20-02P110-04-1X", "TSAL6200", "TSOP38438",
     ]
+    assert groups["SparkFun"]["skus"] == ["BOB-13282", "BOB-16784"]
     assert groups["ElectroPeak"]["skus"] == sorted(
         x["sku"] for x in cart["items"]
         if x["checkout_seller_candidate"] == "ElectroPeak"
@@ -2035,6 +2074,7 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert rows["dock_ir_emitter_channels"]["checkout_seller_candidate"] == "DigiKey"
     assert rows["cliff_obstacle"]["quantity"] == 1
     assert rows["i2c_mux"]["quantity"] == 2
+    assert rows["i2c_mux"]["sku"] == "BOB-16784"
     assert rows["dock_ir_emitter_channels"]["quantity"] == 2
     assert rows["dock_ir_emitter_channels"][
         "sample_is_complete_functional_channel"] is False
@@ -2051,7 +2091,7 @@ def test_pilot_supplier_cart_exact_skus_prices_and_incomplete_channels():
     assert "| DigiKey | Challenge Electronics | CS20-02P110-04-1X |" in rendered
     assert "| DigiKey | Vishay | TSOP38438 |" in rendered
     assert "shared DigiKey listings do NOT verify a single shipment" in rendered
-    assert "13.67" in rendered and "53.32" in rendered and "0.00" in rendered
+    assert "13.67" in rendered and "66.28" in rendered and "0.00" in rendered
     assert "hypothetical excess for this incomplete sample selection" in rendered
     assert "NOT PURCHASED sample merchandise" in rendered
     assert "amount already above cap" not in rendered
