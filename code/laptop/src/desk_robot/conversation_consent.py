@@ -5,7 +5,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .brain_context import UNTRACKED_VOICE_GENERATIONS, live_asr_in_current_grant
+from .brain_context import (
+    UNTRACKED_VOICE_GENERATIONS,
+    is_camera_derived_timeline_item,
+    live_asr_in_current_grant,
+)
 from .sensor_event_contract import is_finite_number
 
 if TYPE_CHECKING:
@@ -99,18 +103,7 @@ class GroupContextConsent:
         if self.room_connection_epoch is None and connection_epoch is not None:
             self.room_connection_epoch = connection_epoch
 
-    def filter_live_transcripts(self, timeline: list[dict], *, now: float) -> list[dict]:
-        """Exclude expired ASR and evidence outside the group's current grants."""
-        settings = self.settings
-        if settings.mode != "hardware":
-            return timeline
-        start = settings.camera_consent_started_at
-        if not _valid_clock(now) or not _valid_clock(start):
-            # Invalid media timing cannot suppress independent safety evidence.
-            return [item for item in timeline if item.get("channel") != "human_transcript"]
-        live_relay_allowed = self._sharing_current() and self._camera_current()
-        # Match the hub's 30-second visible ASR lifetime at the admission boundary.
-        earliest_source_at = max(start, now - 30.0)
+    def _effective_voice_generations(self) -> object:
         voice_generations = self.voice_turn_generations
         if callable(self._voice_generations_fn):
             live_gens = self._voice_generations_fn()
@@ -118,19 +111,103 @@ class GroupContextConsent:
                 not isinstance(voice_generations, Mapping)
                 or not isinstance(live_gens, Mapping)
             ):
-                voice_generations = None
-            else:
-                voice_generations = {
-                    robot_id: generation
-                    for robot_id, generation in voice_generations.items()
-                    if live_gens.get(robot_id) == generation
-                }
+                return None
+            return {
+                robot_id: generation
+                for robot_id, generation in voice_generations.items()
+                if live_gens.get(robot_id) == generation
+            }
+        return voice_generations
+
+    def _camera_item_allowed(
+        self,
+        item: dict,
+        *,
+        robot_id: str | None = None,
+        voice_generations: object = UNTRACKED_VOICE_GENERATIONS,
+        enforce_live_vision: bool = True,
+    ) -> bool:
+        settings = self.settings
+        if settings.mode != "hardware" or not is_camera_derived_timeline_item(item):
+            return True
+        if enforce_live_vision:
+            if not settings.voice_vision_tools_enabled:
+                return False
+            if (self.camera_generation is not None
+                    and settings.camera_consent_generation != self.camera_generation):
+                return False
+        if "camera_consent_generation" in item:
+            item_consent = item.get("camera_consent_generation")
+            if type(item_consent) is not int or item_consent != settings.camera_consent_generation:
+                return False
+            if "source_at" in item:
+                source_at = item.get("source_at")
+                if (not _valid_clock(settings.camera_consent_started_at)
+                        or not _valid_clock(source_at)
+                        or source_at < settings.camera_consent_started_at):
+                    return False
+        if "voice_turn_generation" in item:
+            item_turn = item.get("voice_turn_generation")
+            if type(item_turn) is not int:
+                return False
+            if voice_generations is not UNTRACKED_VOICE_GENERATIONS:
+                if (not isinstance(voice_generations, Mapping)
+                        or robot_id is None
+                        or type(voice_generations.get(robot_id)) is not int
+                        or voice_generations.get(robot_id) != item_turn):
+                    return False
+        return True
+
+    def filter_camera_items(
+        self, timeline: list[dict], *, robot_id: str | None = None,
+    ) -> list[dict]:
+        """Exclude camera-derived receipts from superseded consent or voice turns.
+
+        Caller (`_group_media_timeline`) checks initial opt-in before reading the
+        hub and calls `admit_camera()` if any camera-derived cue survives so a
+        revocation that raced during the hub read still aborts the turn.
+        """
+        if self.settings.mode != "hardware":
+            return timeline
+        voice_generations = self._effective_voice_generations()
+        return [
+            item for item in timeline
+            if self._camera_item_allowed(
+                item,
+                robot_id=robot_id,
+                voice_generations=voice_generations,
+                enforce_live_vision=False,
+            )
+        ]
+
+    def filter_live_transcripts(
+        self, timeline: list[dict], *, now: float, robot_id: str | None = None,
+    ) -> list[dict]:
+        """Exclude expired ASR and evidence outside the group's current grants."""
+        settings = self.settings
+        if settings.mode != "hardware":
+            return timeline
+        start = settings.camera_consent_started_at
+        if not _valid_clock(now) or not _valid_clock(start):
+            # Invalid media timing cannot suppress independent safety evidence.
+            return [
+                item for item in timeline
+                if item.get("channel") != "human_transcript"
+                and not is_camera_derived_timeline_item(item)
+            ]
+        live_relay_allowed = self._sharing_current() and self._camera_current()
+        # Match the hub's 30-second visible ASR lifetime at the admission boundary.
+        earliest_source_at = max(start, now - 30.0)
+        voice_generations = self._effective_voice_generations()
         return [
             item for item in timeline
             if live_asr_in_current_grant(
                 item, now=now, enabled=live_relay_allowed,
                 consent_started_at=earliest_source_at,
                 voice_turn_generations=voice_generations,
+            )
+            and self._camera_item_allowed(
+                item, robot_id=robot_id, voice_generations=voice_generations,
             )
         ]
 

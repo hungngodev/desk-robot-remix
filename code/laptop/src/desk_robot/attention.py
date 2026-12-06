@@ -117,6 +117,9 @@ class _Attention:
     # arriving slightly after VAD onset can reconcile with the same fences.
     pending_interrupted_asr: tuple[str, str, float, int | None, float] | None = None
     heard_ids: deque[str] = field(default_factory=lambda: deque(maxlen=24))
+    sent_response_ids: deque[tuple[str | None, str]] = field(
+        default_factory=lambda: deque(maxlen=32)
+    )
     sent: str = ""
     sent_at: float = -math.inf
     sensor_edges: deque[tuple[str, float, int]] = field(
@@ -420,13 +423,41 @@ class AttentionLedger:
     def sent(
         self, robot_id: str, text: str, at: float, *,
         continuous_at: float | None = None,
+        source_turn_gen: int | None = None,
+        bridge_session_id: str | None = None,
+        response_id: str | None = None,
     ) -> bool:
         """Only *transmitted* model text, never physical playback confirmation."""
         _clock(at)
         cont_now = continuous_monotonic() if continuous_at is None else continuous_at
         if continuous_at is not None and not is_valid_clock_sample(cont_now):
             raise ValueError("Attention timestamp must be finite and monotonic")
+        if bridge_session_id is not None and (
+            type(bridge_session_id) is not str or not bridge_session_id.strip()
+        ):
+            return False
+        if source_turn_gen is not None and (
+            type(source_turn_gen) is not int or source_turn_gen < 0
+        ):
+            return False
+        if response_id is not None and (
+            type(response_id) is not str or not response_id.strip()
+        ):
+            return False
         state = self._state(robot_id)
+        if state.voice_turn_gen is not None:
+            prior_session, prior_gen = state.voice_turn_gen
+            if (bridge_session_id is not None and prior_session is not None
+                    and bridge_session_id != prior_session):
+                return False
+            if source_turn_gen is not None and (
+                bridge_session_id == prior_session
+                or bridge_session_id is None
+                or prior_session is None
+            ) and source_turn_gen < prior_gen:
+                return False
+        if response_id is not None and (bridge_session_id, response_id) in state.sent_response_ids:
+            return False
         # Late previous-topic events cannot enter the new generation.
         if (state.topic_state == "active" and at < state.topic_updated_at):
             return False
@@ -438,6 +469,8 @@ class AttentionLedger:
             return False
         state.sent, state.sent_at = cleaned, at
         state.sent_cont_at = cont_now
+        if response_id is not None:
+            state.sent_response_ids.append((bridge_session_id, response_id))
         return True
 
     def sensor(

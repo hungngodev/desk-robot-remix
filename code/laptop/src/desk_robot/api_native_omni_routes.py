@@ -40,6 +40,24 @@ def _voice_turn_generation_current(
     return type(current) is int and current == claimed_generation
 
 
+_UNTRACKED_BRIDGE_SESSION = object()
+
+
+def _bridge_session_current(
+    runtime_owner: object, claimed_session_id: str | None,
+) -> bool:
+    """Reject stale bridge-session spoken receipts when runtime tracks a session."""
+    expected = getattr(runtime_owner, "_voice_bridge_session_id", None)
+    if not isinstance(expected, str) or not expected:
+        voice_events = getattr(runtime_owner, "voice_events", None)
+        expected = getattr(voice_events, "_bridge_session_id", _UNTRACKED_BRIDGE_SESSION)
+    if expected is _UNTRACKED_BRIDGE_SESSION or expected is None:
+        return True
+    if not isinstance(expected, str) or not expected:
+        return False
+    return isinstance(claimed_session_id, str) and claimed_session_id == expected
+
+
 class NativeHeardRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     event_id: str = Field(pattern=r"^omni_[0-9a-f]{12}_[0-9a-f]{20}$")
@@ -485,24 +503,50 @@ def register_native_omni_routes(
         if request.sent_at_us < int(settings.camera_consent_started_at * 1_000_000):
             raise HTTPException(403, "Native sent receipt predates current live consent")
         turn_is_current = (
-            request.source_turn_generation is None
-            or _voice_turn_generation_current(
-                app.state.runtime, robot_id, request.source_turn_generation
+            _voice_turn_generation_current(
+                app.state.runtime, robot_id, request.source_turn_generation,
+            )
+            and _bridge_session_current(
+                app.state.runtime, request.bridge_session_id,
             )
         )
         added = False
         attention_sent = True
         if turn_is_current:
-            added = visual.hub.remember_native_spoken(
-                robot_id, request.event_id, request.model_text, sent_at,
-            )
             attention = getattr(app.state.runtime, "attention", None)
-            if added and attention is not None and settings.voice_vision_tools_enabled:
+
+            def _accept_attention() -> bool:
+                nonlocal attention_sent
+                if attention is None or not settings.voice_vision_tools_enabled:
+                    return True
                 # This receipt proves the server forwarded encoded audio, not
                 # that the XIAO speaker acoustically played every word.
-                attention_sent = (
-                    attention.sent(robot_id, request.model_text, sent_at) is not False
+                try:
+                    attention_sent = attention.sent(
+                        robot_id,
+                        request.model_text,
+                        sent_at,
+                        source_turn_gen=request.source_turn_generation,
+                        bridge_session_id=request.bridge_session_id,
+                        response_id=request.response_id,
+                    ) is not False
+                except TypeError:
+                    attention_sent = (
+                        attention.sent(robot_id, request.model_text, sent_at) is not False
+                    )
+                return attention_sent
+
+            try:
+                added = visual.hub.remember_native_spoken(
+                    robot_id, request.event_id, request.model_text, sent_at,
+                    check=_accept_attention,
                 )
+            except TypeError:
+                added = visual.hub.remember_native_spoken(
+                    robot_id, request.event_id, request.model_text, sent_at,
+                )
+                if added:
+                    _accept_attention()
         return {
             "robot_id": robot_id,
             "ephemeral_context_added": bool(added and attention_sent),

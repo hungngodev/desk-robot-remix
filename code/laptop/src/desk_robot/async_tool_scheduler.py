@@ -286,6 +286,11 @@ class AsyncToolScheduler:
             return None
         return item.result
 
+    def cancel_call(self, tool_call_id: str) -> bool:
+        """Cancel and revoke one admitted tool call lease by ID."""
+        item = self._find(tool_call_id)
+        return self._revoke(item) if item is not None else False
+
     def cancel_turn(
         self,
         robot_id: str,

@@ -418,6 +418,62 @@ def test_native_spoken_route_rejects_stale_turn_and_attention_clear_owner_token(
     assert rejected_attn.status_code == 200
     assert rejected_attn.json()["ephemeral_context_added"] is False
 
+    # Missing source_turn_generation on a tracked runtime is rejected without hub write.
+    missing_gen = client.post(
+        base_url,
+        json={
+            "event_id": "omni_sent_001122334455_1234567890abcdef0123",
+            "model_text": "missing generation bypass attempt",
+            "sent_at_us": 6_000_000,
+        },
+    )
+    assert missing_gen.status_code == 200
+    assert missing_gen.json()["ephemeral_context_added"] is False
+
+    # Wrong bridge_session_id vs active runtime voice_events or attention turn is rejected.
+    runtime.voice_events = SimpleNamespace(_bridge_session_id="br_s1")
+    wrong_sess = client.post(
+        base_url,
+        json={
+            "event_id": "omni_sent_001122334455_2234567890abcdef0123",
+            "model_text": "old session text",
+            "sent_at_us": 11_000_000,
+            "source_turn_generation": 6,
+            "bridge_session_id": "br_stale",
+            "response_id": "resp_6a",
+        },
+    )
+    assert wrong_sess.status_code == 200
+    assert wrong_sess.json()["ephemeral_context_added"] is False
+
+    # Valid turn + matching session succeeds; replaying response_id fails even on new event_id.
+    ok_resp = client.post(
+        base_url,
+        json={
+            "event_id": "omni_sent_001122334455_3234567890abcdef0123",
+            "model_text": "grounded sixth turn",
+            "sent_at_us": 12_000_000,
+            "source_turn_generation": 6,
+            "bridge_session_id": "br_s1",
+            "response_id": "resp_6b",
+        },
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["ephemeral_context_added"] is True
+    dup_response_id = client.post(
+        base_url,
+        json={
+            "event_id": "omni_sent_001122334455_4234567890abcdef0123",
+            "model_text": "replayed response id",
+            "sent_at_us": 12_500_000,
+            "source_turn_generation": 6,
+            "bridge_session_id": "br_s1",
+            "response_id": "resp_6b",
+        },
+    )
+    assert dup_response_id.status_code == 200
+    assert dup_response_id.json()["ephemeral_context_added"] is False
+
     # Owner token fences stale cleanup from clearing newer owner.
     attention.set_owner_token("robot-01", 42)
     attention.clear("robot-01", owner_token=7)

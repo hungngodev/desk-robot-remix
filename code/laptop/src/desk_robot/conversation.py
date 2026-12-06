@@ -613,10 +613,10 @@ class Conversation:
             raw = []
             atomic_stamp = None
         if live_media_allowed:
-            timeline = raw
-            # Record admission even if consent changes during the hub read.
+            timeline = consent.filter_camera_items(raw, robot_id=robot_id)
+            # Record admission only after filtering pre-regrant visual evidence.
             if (self.settings.mode == "hardware"
-                    and any(not self._group_independent_nonvisual(item) for item in raw)):
+                    and any(not self._group_independent_nonvisual(item) for item in timeline)):
                 consent.admit_camera()
         else:
             # Keep the hub's reserved fault; the composer owns the text budget.
@@ -662,7 +662,9 @@ class Conversation:
             item for item in timeline
             if not (item.get("channel") == "tool" and item.get("kind") == "memory_recall")
         ]
-        timeline = consent.filter_live_transcripts(timeline, now=time.monotonic())
+        timeline = consent.filter_live_transcripts(
+            timeline, now=time.monotonic(), robot_id=robot_id,
+        )
         return compose_brain_context([], [], timeline).interaction
 
     async def run(

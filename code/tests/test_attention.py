@@ -1060,3 +1060,25 @@ def test_debounce_preserves_new_generation_and_distinct_fault_receipts(monkeypat
     assert "Next topic" in cue["content"]
     assert "floor_out_of_range_c" in cue["content"]
     assert cue["motor_authorized"] is False
+
+
+def test_attention_sent_enforces_turn_and_bridge_session_lease(monkeypatch):
+    monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 500.0)
+    ledger = AttentionLedger(["pet"])
+    ledger.human_started("pet", 10.0, source_turn_gen=4, bridge_session_id="sess_a")
+    assert not ledger.sent(
+        "pet", "Stale turn", 11.0,
+        source_turn_gen=3, bridge_session_id="sess_a", response_id="r1",
+    )
+    assert not ledger.sent(
+        "pet", "Wrong session", 11.0,
+        source_turn_gen=4, bridge_session_id="sess_old", response_id="r1",
+    )
+    assert ledger.sent(
+        "pet", "Valid current speech", 11.0,
+        source_turn_gen=4, bridge_session_id="sess_a", response_id="r1",
+    )
+    assert not ledger.sent(
+        "pet", "Duplicate response", 12.0,
+        source_turn_gen=4, bridge_session_id="sess_a", response_id="r1",
+    )
