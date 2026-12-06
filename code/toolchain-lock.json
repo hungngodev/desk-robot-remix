@@ -21,6 +21,28 @@
     }
   },
   "python": "3.11",
+  "python_build": {
+    "backend": "hatchling.build",
+    "requires": [
+      "hatchling==1.33.0"
+    ],
+    "build_constraints": {
+      "hatchling": "1.33.0",
+      "packaging": "26.3",
+      "pathspec": "1.1.1",
+      "pluggy": "1.7.0",
+      "tomlkit": "0.15.3",
+      "trove-classifiers": "2026.9.21.13"
+    },
+    "licenses": {
+      "hatchling": "MIT",
+      "packaging": "Apache-2.0 OR BSD-2-Clause",
+      "pathspec": "MPL-2.0",
+      "pluggy": "MIT",
+      "tomlkit": "MIT",
+      "trove-classifiers": "Apache-2.0"
+    }
+  },
   "head_verification_wake_word": "disabled",
   "dock": {
     "atmelavr": "5.1.0",
