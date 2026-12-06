@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -19,6 +19,16 @@ desk-robot = "desk_robot.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["laptop/src/desk_robot"]
+
+[tool.uv]
+build-constraint-dependencies = [
+    "hatchling==1.33.0",
+    "packaging==26.3",
+    "pathspec==1.1.1",
+    "pluggy==1.7.0",
+    "tomlkit==0.15.3",
+    "trove-classifiers==2026.9.21.13",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
