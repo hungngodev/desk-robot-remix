@@ -447,6 +447,7 @@ class Runtime:
             on_voice_generations=self._on_voice_generations,
             require_snapshot=True,
             require_turn_generations=True,
+            require_bridge_session=True,
         )
         self._voice_task = asyncio.create_task(self.voice_events.run())
         self._voice_task.add_done_callback(
