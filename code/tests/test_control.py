@@ -1381,7 +1381,8 @@ async def test_slow_operator_arm_cannot_revive_permit_after_stop(settings):
         await c.close()
 
 
-async def test_latest_operator_arm_wins_over_older_delayed_preflight(settings):
+@pytest.mark.parametrize("old_fault", [False, True])
+async def test_latest_operator_arm_wins_over_older_delayed_preflight(settings, old_fault):
     """A stale callback cannot overwrite a later operator permit."""
     settings.mode = "hardware"
     head = HardwareStatusHead("robot-01")
@@ -1396,6 +1397,11 @@ async def test_latest_operator_arm_wins_over_older_delayed_preflight(settings):
         if reads == 1:
             arrived.set()
             await release.wait()
+            if old_fault:
+                body = await original()
+                return {**body, "safety": {
+                    "required": True, "ready": False, "fault": "floor_out_of_range",
+                }}
         return await original()
 
     head.status = delayed_first_status
@@ -2937,13 +2943,41 @@ async def test_running_health_does_not_attribute_foreign_or_invalid_fault(
     head = HardwareStatusHead("robot-01")
     head.body_status["robot_id"] = reported_id
     head.body_status["armed"] = False
-    head.body_status["safety"] = {"fault": fault}
+    head.body_status["safety"] = {"required": True, "ready": False, "fault": fault}
     coordinator = Coordinator(settings, {"robot-01": head}, SimulationVision())
+    callbacks = []
+    coordinator.on_robot_stop = callbacks.append
     try:
         with pytest.raises(OperationError) as exc:
             await coordinator._assert_armed_health("robot-01")
         assert str(exc.value) == "Operation stopped: body disarmed or unavailable"
         assert not head.commands
+        assert callbacks == []
+    finally:
+        await coordinator.close()
+
+
+async def test_optional_revocation_failure_keeps_fault_and_halt_owned(settings, caplog):
+    settings.mode = "hardware"
+    head = HardwareStatusHead("robot-01")
+    head.body_status["safety"] = {
+        "required": True, "ready": False, "fault": "floor_out_of_range",
+    }
+    coordinator = Coordinator(settings, {"robot-01": head}, SimulationVision())
+
+    def broken_callback(_robot):
+        raise RuntimeError("optional consumer unavailable")
+
+    coordinator.on_robot_stop = broken_callback
+    try:
+        with pytest.raises(OperationError, match="local safety not clear"):
+            await coordinator.operator_arm("robot-01")
+        assert "robot-01" not in coordinator.permits
+        with pytest.raises(OperationError, match="local fault latched"):
+            await coordinator.operator_arm("robot-01")
+        assert (await coordinator.stop_for_local_fault("robot-01"))["ok"]
+        assert head.commands[-1] == "halt"
+        assert "Optional work revocation failed for robot-01" in caplog.text
     finally:
         await coordinator.close()
 

@@ -298,10 +298,22 @@ class Coordinator:
             )
         status_started_at = time.monotonic()
         status_started_cont = continuous_monotonic()
+        reader_epoch = self._permit_epoch[robot_id]
+        reader_toggle = getattr(robot, "motion_toggle_generation", 0)
         status = await _bounded_head_reply(
             self.heads[robot_id].status(), seconds=2.5,
             timeout_message="WROOM preflight status timeout",
         )
+        if getattr(robot, "motion_toggle_generation", 0) != reader_toggle:
+            reason = "motion_enabled toggled" if robot.motion_enabled else "motion_enabled=false"
+            raise OperationError(f"{reason}; no body status admitted")
+        if robot.motor_backend != selected_backend:
+            raise OperationError(
+                "Hardware preflight: motor backend differs from verified assembly"
+            )
+        if (self.closed or self._permit_epoch[robot_id] != reader_epoch
+                or self.settings.mode != "hardware"):
+            raise OperationError("Hardware preflight superseded before status admission")
         status_elapsed_s, status_clock_reason = validate_elapsed_with_sleep(
             status_started_at, status_started_cont,
             now_monotonic=time.monotonic(),
@@ -424,6 +436,17 @@ class Coordinator:
             self.discard_deferred_motion(
                 robot_id=robot_id, reason="WROOM local fault; explicit recovery required",
             )
+            self._notify_robot_stop(robot_id)
+
+    def _notify_robot_stop(self, robot_id: str) -> None:
+        on_stop = getattr(self, "on_robot_stop", None)
+        if callable(on_stop):
+            try:
+                on_stop(robot_id)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "Optional work revocation failed for %s", robot_id,
+                )
 
     async def operator_arm(self, robot_id: str, *, require_low_battery: bool = False):
         robot = self.robot(robot_id)
@@ -508,12 +531,7 @@ class Coordinator:
         self.robot(robot_id)
         # Fence new permits and fleet admission even for an idle body.
         generation = self._stop_confirmations.begin(robot_id, local_fault=local_fault)
-        on_stop = getattr(self, "on_robot_stop", None)
-        if callable(on_stop):
-            try:
-                on_stop(robot_id)
-            except Exception:
-                pass
+        self._notify_robot_stop(robot_id)
         acknowledged = False
         try:
             acknowledgement = await self._stop(
