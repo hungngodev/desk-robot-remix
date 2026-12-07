@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+import unicodedata
 from types import SimpleNamespace
 
 import pytest
@@ -623,24 +624,26 @@ def test_novelty_checks_use_only_recent_words_this_pet_actually_sent():
 
 
 
+@pytest.mark.parametrize("forms", [None, ("NFC", "NFD"), ("NFD", "NFC")])
 async def test_native_spoken_context_prevents_mac_repeating_same_line(
-    settings, tmp_path,
+    settings, tmp_path, forms,
 ):
     """Only the same pet's recent sent Opus text suppresses Mac initiative."""
     ids = [r.id for r in settings.robots]
     hub = CameraFrameHub(ids)
     spoken = "That little key looks interesting! Want to play a guessing game?"
+    candidate = spoken
+    if forms:
+        line = "Tôi thấy điện thoại ở cạnh cửa sổ"
+        spoken, candidate = (unicodedata.normalize(form, line) for form in forms)
     now = time.monotonic()
     assert hub.remember_native_spoken(
         "robot-01", "omni_sent_" + "a" * 12 + "_" + "b" * 20,
         spoken, now,
     )
     own = [entry[0] for entry in hub.spoken_history["robot-01"]]
-    assert repeated_spontaneous_line(
-        spoken, [], now_wall=time.time(), recent_transmitted=own,
-    )
     assert not repeated_spontaneous_line(
-        spoken, [], now_wall=time.time(),
+        candidate, [], now_wall=time.time(),
         recent_transmitted=[
             entry[0] for entry in hub.spoken_history["robot-02"]
         ],
@@ -649,7 +652,7 @@ async def test_native_spoken_context_prevents_mac_repeating_same_line(
     memory = MemoryStore(tmp_path, ids)
     class RepeatChat:
         async def reply(self, history):
-            return spoken
+            return candidate
 
     speaker = SimulatedSpeaker()
     conversation = Conversation(settings, RepeatChat(), speaker, memory=memory)
@@ -662,6 +665,9 @@ async def test_native_spoken_context_prevents_mac_repeating_same_line(
             pet.states["robot-01"].generation, offered_at=time.monotonic(),
         )
         assert speaker.spoken == []
+        assert repeated_spontaneous_line(
+            candidate, [], now_wall=time.time(), recent_transmitted=own,
+        )
         assert pet.states["robot-01"].last_initiative_suppression == (
             "repetitive_spontaneous_reply"
         )
@@ -671,12 +677,17 @@ async def test_native_spoken_context_prevents_mac_repeating_same_line(
         await pet.close()
 
 
+@pytest.mark.parametrize("forms", [None, ("NFC", "NFD"), ("NFD", "NFC")])
 async def test_repeating_an_old_spontaneous_line_is_silently_suppressed(
-    settings, tmp_path
+    settings, tmp_path, forms,
 ):
     ids = [robot.id for robot in settings.robots]
     memory = MemoryStore(tmp_path, ids)
     said = "That key looks familiar! Want to play a tiny guessing game?"
+    candidate = said
+    if forms:
+        line = "Tôi thấy điện thoại ở cạnh cửa sổ"
+        said, candidate = (unicodedata.normalize(form, line) for form in forms)
     memory.remember(
         "robot-01", "already_spoken", said,
         kind="own_utterance", source_robot="robot-01", witnessed=True,
@@ -684,7 +695,7 @@ async def test_repeating_an_old_spontaneous_line_is_silently_suppressed(
 
     class RepetitiveChat:
         async def reply(self, history):
-            return said
+            return candidate
 
     speaker = SimulatedSpeaker()
     agent = Conversation(settings, RepetitiveChat(), speaker, memory=memory)
@@ -702,6 +713,12 @@ async def test_repeating_an_old_spontaneous_line_is_silently_suppressed(
         )
     finally:
         await pet.close()
+
+
+def test_novelty_comparison_preserves_distinct_accents():
+    assert not repeated_spontaneous_line(
+        "mà", [], now_wall=time.time(), recent_transmitted=["má"],
+    )
 
 
 def test_modalities_survive_dense_camera_sensor_timeline():

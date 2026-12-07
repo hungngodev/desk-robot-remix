@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Iterable, Mapping, Sequence, TypedDict
@@ -923,14 +924,14 @@ def repeated_spontaneous_line(
     """
     if not isinstance(text, str):
         return False
-    normalized = re.sub(r"\W+", " ", text.casefold()).strip()
+    normalized = re.sub(r"\W+", " ", unicodedata.normalize("NFC", text.casefold())).strip()
     if not normalized:
         return False
 
     def matches(previous: str) -> bool:
         if not isinstance(previous, str):
             return False
-        past = re.sub(r"\W+", " ", previous.casefold()).strip()
+        past = re.sub(r"\W+", " ", unicodedata.normalize("NFC", previous.casefold())).strip()
         return (normalized == past or
                 (len(normalized.split()) >= 6 and len(past.split()) >= 6
                  and SequenceMatcher(None, normalized, past).ratio() >= 0.91))
