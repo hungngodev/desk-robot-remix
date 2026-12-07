@@ -1,6 +1,7 @@
 """Shutdown drains admitted optional memory without blocking audio scheduling."""
 
 import asyncio
+import gc
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -239,8 +240,9 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stage", ["persona", "topical"])
 def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
-    monkeypatch, settings, tmp_path,
+    monkeypatch, settings, tmp_path, stage,
 ):
     """Blocked group memory reads outlive Conversation.stop() and drain at shutdown (#429)."""
     from threading import Lock
@@ -256,18 +258,32 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     monkeypatch.setattr(memory_worker, "optional_memory_writer", writer)
     entered, release, finished = Event(), Event(), Event()
     closed_order = []
+    diagnostics = []
 
     class BlockingMemory(MemoryStore):
-        def search(self, robot_id: str, query: str, limit: int = 3, *, own_only=False):
+        def wait_for_release(self):
             entered.set()
             assert release.wait(5), "Test did not release blocked group memory read"
             finished.set()
+
+        def recent(self, *args, **kwargs):
+            if stage == "persona":
+                self.wait_for_release()
+            return super().recent(*args, **kwargs)
+
+        def search(self, robot_id: str, query: str, limit: int = 3, *, own_only=False):
+            if stage == "topical":
+                self.wait_for_release()
             return []
 
     memory = BlockingMemory(tmp_path, [robot.id for robot in settings.robots])
     conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
 
     async def run():
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _loop, context: diagnostics.append(context),
+        )
+
         async def noop():
             return None
 
@@ -324,5 +340,8 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             await asyncio.to_thread(writer.close)
+            gc.collect()
+            await asyncio.sleep(0)
 
     asyncio.run(run())
+    assert diagnostics == []
