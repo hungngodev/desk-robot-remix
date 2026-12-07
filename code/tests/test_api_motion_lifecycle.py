@@ -25,6 +25,9 @@ def test_lifecycle_dependency_fails_closed():
         app.state.runtime = SimpleNamespace(_closed=False)
         assert runtime_ready(app.state)
         assert client.post("/motion").status_code == 200
+        app.state.runtime_retiring_owner = SimpleNamespace(process_shutdown_confirmed=False)
+        assert client.post("/motion").status_code == 503
+        app.state.runtime_retiring_owner = None
         app.state.runtime._fatal_service_error = RuntimeError("service exited")
         assert client.post("/motion").status_code == 503
         app.state.runtime._fatal_service_error = None

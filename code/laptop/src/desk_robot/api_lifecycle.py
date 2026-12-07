@@ -20,6 +20,7 @@ def runtime_ready(state: State) -> bool:
     return (
         owner is not None
         and getattr(state, "runtime_started", False) is True
+        and getattr(state, "runtime_retiring_owner", None) is None
         and getattr(state, "runtime_lifespan_owner", owner) is owner
         and not getattr(owner, "_closed", False)
         and getattr(owner, "_fatal_service_error", None) is None
@@ -33,6 +34,11 @@ async def runtime_lifespan(
     """Keep one lifecycle owner through creation, serving and cleanup."""
     if getattr(state, "runtime_lifespan_active", False):
         raise RuntimeError("Runtime lifespan already active")
+    retiring = getattr(state, "runtime_retiring_owner", None)
+    if retiring is not None:
+        if getattr(retiring, "process_shutdown_confirmed", False) is not True:
+            raise RuntimeError("Previous runtime shutdown remains unconfirmed")
+        state.runtime_retiring_owner = None
     # Claim before the first await; a rejected context must not touch readiness
     # or close an owner belonging to another context on this event loop.
     state.runtime_lifespan_active = True
@@ -57,8 +63,13 @@ async def runtime_lifespan(
         finally:
             state.runtime_started = False
             state.runtime_lifespan_owner = None
+            state.runtime_retiring_owner = owner
+            completed = False
             try:
                 await owner.close()
+                completed = True
+                if getattr(owner, "process_shutdown_confirmed", True) is not True:
+                    raise RuntimeError("Runtime shutdown remains unconfirmed")
             except (Exception, asyncio.CancelledError) as error:
                 if primary is None:
                     raise
@@ -66,6 +77,10 @@ async def runtime_lifespan(
                 logging.getLogger(__name__).error(
                     "Runtime shutdown failed after lifespan failure", exc_info=error,
                 )
+            finally:
+                if (getattr(owner, "process_shutdown_confirmed", completed) is True
+                        and getattr(state, "runtime_retiring_owner", None) is owner):
+                    state.runtime_retiring_owner = None
     finally:
         state.runtime_lifespan_active = False
 
