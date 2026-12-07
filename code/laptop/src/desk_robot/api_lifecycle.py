@@ -68,8 +68,6 @@ async def runtime_lifespan(
             try:
                 await owner.close()
                 completed = True
-                if getattr(owner, "process_shutdown_confirmed", True) is not True:
-                    raise RuntimeError("Runtime shutdown remains unconfirmed")
             except (Exception, asyncio.CancelledError) as error:
                 if primary is None:
                     raise
@@ -78,7 +76,7 @@ async def runtime_lifespan(
                     "Runtime shutdown failed after lifespan failure", exc_info=error,
                 )
             finally:
-                if (getattr(owner, "process_shutdown_confirmed", completed) is True
+                if ((completed or getattr(owner, "process_shutdown_confirmed", False) is True)
                         and getattr(state, "runtime_retiring_owner", None) is owner):
                     state.runtime_retiring_owner = None
     finally:
