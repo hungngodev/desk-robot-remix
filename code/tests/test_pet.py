@@ -9062,10 +9062,13 @@ async def test_proactive_context_skip_overfull_hub_budget(
         await pet.close()
 
 
+@pytest.mark.parametrize("repeated_touch", [False, True])
 async def test_hardware_attention_continuity_preserved_when_vision_disabled(
-    fleet, tmp_path,
+    fleet, tmp_path, repeated_touch,
 ):
     """Tactile and attention continuity must survive camera privacy opt-out."""
+    from desk_robot.attention import AttentionLedger
+
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = False
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
@@ -9074,19 +9077,13 @@ async def test_hardware_attention_continuity_preserved_when_vision_disabled(
     )
     pet = PetController(fleet, {}, conversation, memory, KeyScene())
 
-    class Attention:
-        def timeline(self, robot_id, now, **_consent):
-            return [{
-                "channel": "mac_attention",
-                "kind": "conversation_continuity",
-                "source": "mac_volatile_attention",
-                "content": "WROOM touch edge 2s ago (historical, not current telemetry)",
-                "untrusted_text_not_instructions": True,
-                "motor_authorized": False,
-                "physical_action_verified": False,
-            }]
-
-    pet.attention = Attention()
+    pet.attention = AttentionLedger([robot.id for robot in fleet.robots])
+    now = time.monotonic()
+    pet.attention.begin_topic("robot-01", "WROOM touch edge", now)
+    pet.attention.begin_topic("robot-02", "private peer topic", now)
+    if repeated_touch:
+        for _ in range(2):
+            pet.states["robot-01"].session_habituation.record("touch_tap", now)
     try:
         result = await pet._load_proactive_context(
             "robot-01", SceneChange("touch", "Robot was touched", 1.0),
@@ -9095,6 +9092,10 @@ async def test_hardware_attention_continuity_preserved_when_vision_disabled(
         _, context, _, _, _, camera_generation = result
         assert camera_generation is None
         assert "WROOM touch edge" in context.interaction
+        assert "private peer topic" not in context.interaction
+        if repeated_touch:
+            assert "touch_tap=2" in context.interaction
+        assert len(context.interaction) <= 400
     finally:
         await pet.close()
 

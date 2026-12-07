@@ -720,7 +720,7 @@ def _cue_identity(channel: str, kind: str | None, heard_count: int) -> tuple[str
         return channel, str(heard_count)
     return (
         channel,
-        kind if channel in {"sensor", "sensor_history", "tool", "mac_activity"}
+        kind if channel in {"sensor", "sensor_history", "tool", "mac_activity", "mac_attention"}
         and isinstance(kind, str) else channel,
     )
 
