@@ -240,7 +240,7 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stage", ["persona", "topical"])
+@pytest.mark.parametrize("stage", ["persona", "topical", "pet", "scheduled_pet"])
 def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     monkeypatch, settings, tmp_path, stage,
 ):
@@ -251,8 +251,10 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     from desk_robot import memory_worker
     from desk_robot.conversation import Conversation
     from desk_robot.memory import MemoryStore
+    from desk_robot.pet import PetController
     from desk_robot.runtime import Runtime
     from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+    from desk_robot.vision import SceneChange
 
     writer = OptionalMemoryWriter(1)
     monkeypatch.setattr(memory_worker, "optional_memory_writer", writer)
@@ -269,14 +271,22 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
         def recent(self, *args, **kwargs):
             if stage == "persona":
                 self.wait_for_release()
-            return super().recent(*args, **kwargs)
+            result = super().recent(*args, **kwargs)
+            if stage in {"pet", "scheduled_pet"}:
+                self.wait_for_release()
+            return result
 
         def search(self, robot_id: str, query: str, limit: int = 3):
             if stage == "topical":
                 self.wait_for_release()
+            if stage in {"pet", "scheduled_pet"}:
+                return super().search(robot_id, query, limit=limit)
             return []
 
     memory = BlockingMemory(tmp_path, [robot.id for robot in settings.robots])
+    if stage in {"pet", "scheduled_pet"}:
+        memory.remember("robot-01", "retiring_read", "A private key observation",
+                        kind="object", source_robot="robot-01", witnessed=True)
     conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
 
     async def run():
@@ -311,9 +321,24 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             return await real_wait(fs, timeout=timeout, **kwargs)
 
         monkeypatch.setattr("desk_robot.runtime.asyncio.wait", fast_memory_deadline)
-        task = asyncio.create_task(conv.run(["robot-01", "robot-02"], "hello", 2))
+        if stage in {"pet", "scheduled_pet"}:
+            pet = PetController(settings, {}, conv, memory, scene=None)
+            runtime.pet = pet
+            pet.states["robot-01"].enabled = True
+            kind = "activity_reconsideration" if stage == "scheduled_pet" else "touch_tap"
+            task = asyncio.create_task(pet._load_proactive_context(
+                "robot-01", SceneChange(kind, "A key appeared", 1.0),
+            ))
+        else:
+            task = asyncio.create_task(conv.run(["robot-01", "robot-02"], "hello", 2))
         try:
             assert await asyncio.to_thread(entered.wait, 2)
+            if stage in {"pet", "scheduled_pet"}:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=1.0)
+                assert memory.forget_episode("robot-01", "retiring_read")
+                conv.invalidate_private_memory("robot-01")
             # Conversation.stop() stays fast and does not wait on blocked SQLite read thread.
             await asyncio.wait_for(conv.stop(), timeout=1.0)
             assert conv.has_pending_memory_reads() is True
@@ -334,6 +359,12 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             assert conv.has_pending_memory_reads() is False
             assert runtime.process_shutdown_confirmed is True
             assert closed_order == ["mem_admission_closed"]
+            if stage in {"pet", "scheduled_pet"}:
+                assert memory.search("robot-01", "private key") == []
+                assert not memory.remember(
+                    "robot-01", "retiring_read", "Replayed private key observation",
+                    kind="object", source_robot="robot-01", witnessed=True,
+                )
         finally:
             release.set()
             if not task.done():
