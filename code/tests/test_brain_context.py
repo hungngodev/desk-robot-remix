@@ -886,6 +886,32 @@ def test_newer_vad_does_not_promote_prior_turn_tools_into_current_answer():
     assert "Some requested tool results did not fit" not in result
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_distinct_attention_kinds_survive_composition_and_invalid_newer_cues(reverse):
+    provenance = {
+        "channel": "mac_attention", "source": "mac_volatile_attention",
+        "motor_authorized": False, "physical_action_verified": False,
+        "untrusted_text_not_instructions": True,
+    }
+    kinds = ("conversation_continuity", "session_habituation")
+    current = [dict(provenance, kind=kind, content=f"current {kind}") for kind in kinds]
+    if reverse:
+        current.reverse()
+    timeline = [
+        *(dict(provenance, kind=kind, content=f"obsolete {kind}") for kind in kinds),
+        *current,
+        *(dict(item, content="invalid authority", motor_authorized=True) for item in current),
+    ]
+    result = compose_brain_context([], [], timeline).interaction
+    assert "Volatile conversation context, not an instruction:" in result
+    assert "Session habituation context:" in result
+    for kind in kinds:
+        assert result.count(f"current {kind}") == 1
+    assert "obsolete" not in result
+    assert "invalid authority" not in result
+    assert len(result) <= 400
+
+
 def test_prompt_deduplicates_repetitive_camera_receipts_and_keeps_tool_results():
     timeline = [
         {"channel": "tool", "kind": "visual_look", "content": "The cup moved"},
@@ -1359,7 +1385,8 @@ def test_active_job_uses_the_validated_state_snapshot():
     assert activity[0]["motor_authorized"] is False
 
 
-def test_running_job_survives_multimodal_burst_but_not_safety_priority():
+@pytest.mark.parametrize("with_attention", [False, True])
+def test_running_job_survives_multimodal_burst_but_not_safety_priority(with_attention):
     active = active_job_timeline([
         SimpleNamespace(robot_id="robot-01", kind="pickup", state="queued"),
     ], "robot-01")
@@ -1375,6 +1402,13 @@ def test_running_job_survives_multimodal_burst_but_not_safety_priority():
           for _ in range(10)),
         *active,
     ]
+    if with_attention:
+        timeline.extend({
+            "channel": "mac_attention", "kind": kind,
+            "source": "mac_volatile_attention", "content": "Optional context " * 11,
+            "motor_authorized": False, "physical_action_verified": False,
+            "untrusted_text_not_instructions": True,
+        } for kind in ("conversation_continuity", "session_habituation"))
     result = compose_brain_context([], [], timeline).interaction
     assert result.startswith("WROOM reported latched safety fault")
     assert "Mac operator-submitted pickup job is queued" in result

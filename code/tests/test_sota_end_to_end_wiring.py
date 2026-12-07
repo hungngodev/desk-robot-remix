@@ -22,6 +22,7 @@ from desk_robot.brain_arbiter import (
 from desk_robot.conversation import Conversation
 from desk_robot.dock_vision import DockCameraCalibration
 from desk_robot.memory import MemoryStore
+from desk_robot.operations import OperationError
 from desk_robot.pet import PetController
 from desk_robot.route_planner import SafetyEnvelope
 from desk_robot.runtime import Runtime
@@ -132,6 +133,98 @@ async def test_memory_admission_wired_through_runtime_conversation_and_api(fleet
             await rt.close()
     assert rt.memory_admission.metrics()["sealed"] is True
     assert rt.process_shutdown_confirmed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("source", "reported_backend"), [
+    ("preflight", "stepper_28byj48"),
+    ("active_health", "stepper_28byj48"),
+    ("accepted_receipt", "stepper_28byj48"),
+    ("preflight", "dc_pwm_guarded"),
+])
+@pytest.mark.parametrize("work_state", ["queued", "running", "swallows_cancel", "completed"])
+async def test_current_body_fault_revokes_runtime_optional_work(
+    fleet, source, reported_backend, work_state,
+):
+    rt = await Runtime.create(fleet)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def work():
+        entered.set()
+        if work_state == "completed":
+            return {"current": True}
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            if work_state != "swallows_cancel":
+                raise
+            await release.wait()
+        return {"current": True}
+
+    now = time.monotonic()
+    lease = AsyncToolLease(
+        "fault-target", "status", "robot-01", "head-session", 1, 0,
+        "WHEN_IDLE", now, now + 30,
+    )
+    peer = AsyncToolLease(
+        "unaffected-peer", "status", "robot-02", "peer-session", 1, 0,
+        "WHEN_IDLE", now, now + 30,
+    )
+    owned = AsyncToolLease(
+        "coordinator-owned", "status", "robot-01", "head-session", 1, 0,
+        "WHEN_IDLE", now, now + 30, coordinator_owned=True,
+    )
+    scheduler = rt.tool_scheduler
+    # Real host ownership with controlled head I/O, not a hardware-startup trial.
+    rt.settings.mode = "hardware"
+    robot = rt.settings.robot("robot-01")
+    robot.motion_enabled = True
+    robot.motor_backend = "stepper_28byj48"
+    body = {
+        "robot_id": "robot-01", "backend": reported_backend,
+        "armed": source == "active_health", "touch": {"active": False},
+        "safety": {"required": True, "ready": False, "fault": "floor_out_of_range"},
+    }
+
+    async def status():
+        return body
+
+    rt.coordinator.heads["robot-01"].status = status
+    scheduler.admit(peer, release.wait, request_signature=peer.tool_call_id)
+    scheduler.admit(owned, release.wait, request_signature=owned.tool_call_id)
+    scheduler.admit(lease, work, request_signature=lease.tool_call_id)
+    try:
+        if work_state == "completed":
+            assert await scheduler.await_retired(lease.tool_call_id)
+            assert scheduler.result(lease.tool_call_id) == {"current": True}
+        elif work_state != "queued":
+            await asyncio.wait_for(entered.wait(), timeout=1)
+
+        if source == "accepted_receipt":
+            rt.coordinator._record_local_fault("robot-01", body)
+        else:
+            with pytest.raises(OperationError):
+                if source == "preflight":
+                    await rt.coordinator.operator_arm("robot-01")
+                else:
+                    await rt.coordinator._assert_armed_health("robot-01")
+
+        assert not scheduler.can_publish_context(
+            lease.tool_call_id, now=time.monotonic(), current_turn_gen=1,
+            current_connection_id="head-session", current_consent_epoch=0,
+        )
+        with pytest.raises(OperationError, match="local fault latched"):
+            await rt.coordinator.operator_arm("robot-01")
+        release.set()
+        assert await scheduler.await_retired(lease.tool_call_id)
+        assert await scheduler.await_retired(peer.tool_call_id)
+        assert await scheduler.await_retired(owned.tool_call_id)
+        assert scheduler.result(lease.tool_call_id) is None
+        assert scheduler.state(peer.tool_call_id) == "succeeded"
+        assert scheduler.state(owned.tool_call_id) == "succeeded"
+    finally:
+        release.set()
+        await rt.close()
 
 
 @pytest.mark.asyncio
