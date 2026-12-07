@@ -39,8 +39,32 @@ The register is an issue-coverage inventory. Indexing a title does not establish
 
 ### Repairs already integrated
 
+#### Recovered local contribution dispositions
+
+Compared with clean default `b8d0fae5ae152d2b9b7050d88a0a1c03555655b2`. The main checkout was deliberately fast-forwarded to that commit after a clean-state check. Other original dirty checkouts remain preserved. This pass accounts for **all 38 pending paths in the four dirty snapshots**. This does not finish the broader issue triage or re-review every historical local commit. Recovery refs and byte-preserving copies stay private.
+
+| Record | Preserved contribution | Disposition and current evidence |
+| --- | --- | --- |
+| REC-M01–M02 | Maintenance `pet.py` fuel-claim lifetime and its conversation-repair regression | Already present and strengthened by `72e9a9446f70cec9674dab2b9b82f01d702fb200` and `95a2480fcaff1a06a4d1752f3e838d88b9e5d519`: source age, speaker wait and decoder-send deadline. Current regressions cover the intended behavior; do not apply the older, weaker patch. |
+| REC-R01 | `BerryImu.h` firmware-only poll fields | Already present under `ARDUINO`, `2b9bc64d917aa8e538482920950be2afd2a58b7f`. |
+| REC-R02 | Native interruption while the backend is disconnected | Superseded by `_interrupt_wire_and_flush`, which invalidates wire output independently of connectivity before head flushing. The native barge regression covers the live owner. |
+| REC-R03 | Two grasp rollback/disarm regressions in `test_grasp_feedback.py` | Already present and strengthened: preserve the original overforce error and reject force reads after disarm; `5ed2e0afc3da48d69c7a6bbb2c2d33ca84902051`. |
+| REC-R04 | `pyproject.toml` Ruff source-root hint | Nonfunctional import-classification difference. Keep the current configuration; no runtime feature is missing. |
+| REC-R05–R18 | Import formatting in two scripts and twelve test files | Formatting only; retain evolved current owners. The saved manifest identifies each path. Scripts: `calibrate_jaw_fsr.py`, `serial_bench.py`. Tests: `conftest.py`, `test_api_conversation.py`, `test_aux_telemetry.py`, `test_control.py`, `test_dock_motion.py`, `test_dock_runtime.py`, `test_dock_vision.py`, `test_fleet.py`, `test_live_voice_events.py`, `test_multimodal.py`, `test_pet.py`, `test_transport_calibration.py`. |
+| REC-R19 | Added 107-line `docs/PLAN.md` checkpoint | Historical: PR #17, spending-cap, checkout and installer-status claims are superseded. Preserve the original in recovery, not as current instructions. The installer patch is not an ancestor, but its ordering and a stronger pinned-handler regression already exist in `c8e412a9c1dc2cab74ec233385fd45b1d712f9f0`; do not cherry-pick by ancestry alone. |
+| REC-R20 | Untracked `code/upstream` symlink | Local environment reference, unchanged from recovery. Do not commit or transplant it into isolated checkouts. |
+| REC-G01–G04 | Two gripper audit scripts and their topology/normalization JSON reports | Keep local as exploratory evidence. The probe explicitly rejects its output as manufacturing derivatives. Current attributed derivatives and geometry metrics supersede the incomplete report in `88c464aa2af8d986daa8f60e47b6575ab2dd3954`. Original hashes remain unchanged; slicing and physical-fit gates remain open. |
+| REC-S01 | Local manual inventory/shopping rewrite | Superseded by canonical generators. Historical $50 cap, ownership and supplier claims are not current. Verified useful photographed-stock facts already remain in `fleet-inventory.json` and the photo records; no new inspected count, payment receipt or assembly measurement was found. |
+| REC-S02 | 689-line `desk-robot-remix-agent-guide.md` | Requirements already captured: all 33 A01–F02 packet IDs and titles match `requirements-coverage.md`. Retain current issue-based work and canonical source homes; do not restore retired parallel-worker instructions. |
+| REC-S03 | Local `first-unit-shopping-agent-checklist.md` | Older version of the current tracked checklist, which includes updated cap, selections and purchasing distinctions. |
+| REC-S05/S08 | Spatial `10-requirements-and-shopping.md`, `40-voice-and-proactive-behavior.md` | Byte-identical to current tracked files. |
+| REC-S06/S07 | Spatial `20-body-safety-and-odometry.md`, `30-sense-camera-and-interface.md` | Entire local text is retained; current files add 24 and four lines respectively. |
+| REC-S04/S09–S12 | Spatial `00-contract.md`, `50-map-and-spatial-memory.md`, `60-object-recall-and-navigation.md`, `70-fit-power-manipulation-and-dock.md`, `90-integration-and-release-evidence.md` | Already retained and corrected or extended in current tracked versions: ownership/cap/station selection, calibration, truthful navigation/search states, detector qualification and release requirements. No unique verified measurement requires porting. |
+
+The independently reviewed reconciliation patch still matches its preserved 18,382 bytes, SHA256 `c4bec4590650b0da6d84ea2a5a08bc67d68e904918fe6fe0df44ee7e8324e5dc`. All eleven untracked shopping/planning files also retain their recovery-manifest hashes. These dispositions establish source coverage, not new runtime tests or physical qualification. A current contract still named the historical DFR0954 amplifier; this documentation pass aligns it with the machine plan’s selected TENSTAR MAX98357A-BGA carrier without changing purchase or fit gates.
+
 Execution update, December 7: the issue counts above remain dated snapshots.
-Original dirty checkouts remain preserved; they have not all been synchronized or semantically reconciled.
+Original dirty checkouts remain preserved and unsynchronized. These 38 pending paths now have dispositions; broader historical local commits remain outside this reconciliation.
 
 | Unit | Verified result and publication state |
 | --- | --- |
