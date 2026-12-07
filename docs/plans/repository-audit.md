@@ -23,7 +23,7 @@ Use the current machine plan, product definition, wiring records, and GitHub Iss
 Source baseline: `ff2c7ed08529fc251567f50861495571de100be1` on `codex/initial-remix`.
 The main checkout is clean, with **924 tracked files** (757 code, 158 docs, one agents entry point and eight root/config files).
 The initial execution snapshot had 789 open issues; the post-#1107 snapshot has **788 open issues**. No PR was open at baseline. Runtime repair [#1107](https://github.com/hungngodev/desk-robot-remix/pull/1107) merged as `fb55bdb83612b9fc8018a19aa51663232c349ab8` after all six exact-head checks passed.
-The exact default passed [run 47682910902](https://github.com/hungngodev/desk-robot-remix/actions/runs/47682910902).
+The pinned baseline passed [run 47682910902](https://github.com/hungngodev/desk-robot-remix/actions/runs/47682910902).
 
 This is the user-approved execution programme: **one implementing owner, independent reviews, small tested PRs**.
 New unit IDs use `W-` to distinguish them from historical finding IDs A01–A14/Bxx/Pxx/Qxx and original DRR cards.
@@ -34,7 +34,7 @@ The register is an issue-coverage inventory. Indexing a title does not establish
 - Recovery captured 29 existing locations; 25 historical paths are absent. Four dirty sources retain 38 pending paths: maintenance two, reconciliation 20, shopping/planning 12 and gripper investigation four.
 - Private recovery preserves staged/unstaged binary patches, index listings, original refs and untracked project bytes. Three dirty tracked sources were reconstructed with disposable indexes; untracked copies were hash-verified. Original HEADs and path states were unchanged.
 - The prior main checkout's 349-pending-path statement belongs to the recorded morning snapshot, not the current main.
-- `W-B01` is proposed in #1107 at `46700a35ba9a0eb7e1545f5adb7c689b21171368`: actual lifespan/Runtime regression failed on the baseline; 93 focused and neighboring tests passed; independent review found no blocker. All required exact-head CI must pass before merge.
+- `W-B01` lifecycle repair merged via #1107 at `fb55bdb8`: red reproduced on the baseline; 144 focused, neighboring and identity tests passed. Proposed head `297ac44de1e23ffaac316ebe22698d0ddc0efa04` passed all six required checks after correcting a successful-adapter compatibility failure. Independent review found no blocker.
 - The neighboring memory suite's cancelled-gather diagnostic also reproduces against unchanged baseline source with asyncio debug enabled (90 tests passed). It is tracked under #743 / W-B07, not claimed fixed by W-B01.
 
 ### Repairs already integrated
@@ -925,7 +925,7 @@ Every open issue is indexed below. Many historical reports require fresh verific
 
 ## 16. Issue coverage register with recorded GitHub snapshot
 
-Snapshot: 2026-12-07 03:42 EST; source baseline `ff2c7ed08529fc251567f50861495571de100be1`.
+Snapshot: 2026-12-07 07:27 EST; programme source baseline `ff2c7ed08529fc251567f50861495571de100be1`.
 The register preserves all 425 earlier IDs and adds 410 newly indexed open IDs: **835 unique rows = 788 open + 47 historical/non-open**.
 Historical/non-open means absent from the recorded open query; it does not create new closure evidence or qualify hardware.
 The previous review-status text is retained. A primary stream and candidate W-unit guide investigation, not a claim that its report was reverified or fixed. Unmapped reports enter W-A03; link them to a specific owning unit after reading source and comments. No current open ID is omitted.
