@@ -22,7 +22,7 @@ Use the current machine plan, product definition, wiring records, and GitHub Iss
 
 Source baseline: `ff2c7ed08529fc251567f50861495571de100be1` on `codex/initial-remix`.
 The main checkout is clean, with **924 tracked files** (757 code, 158 docs, one agents entry point and eight root/config files).
-The recorded issue snapshot has **789 open issues**. No PR was open at baseline; runtime repair [#1107](https://github.com/hungngodev/desk-robot-remix/pull/1107) is now proposed.
+The initial execution snapshot had 789 open issues; the post-#1107 snapshot has **788 open issues**. No PR was open at baseline. Runtime repair [#1107](https://github.com/hungngodev/desk-robot-remix/pull/1107) merged as `fb55bdb83612b9fc8018a19aa51663232c349ab8` after all six exact-head checks passed.
 The exact default passed [run 47682910902](https://github.com/hungngodev/desk-robot-remix/actions/runs/47682910902).
 
 This is the user-approved execution programme: **one implementing owner, independent reviews, small tested PRs**.
@@ -83,7 +83,7 @@ Dependencies reference W-units. Physical measurements and purchases retain their
 
 | Unit / issues | Owning boundary and implementation | Decisive check / dependency |
 | --- | --- | --- |
-| **W-B01 — Retain failed shutdown ownership**<br>[#312](https://github.com/hungngodev/desk-robot-remix/issues/312), [#983](https://github.com/hungngodev/desk-robot-remix/issues/983) | **runtime_lifespan / Runtime.close.** Fence readiness and factory invocation until actual aggregate retirement; preserve cancellation and primary/fatal errors. | PR #1107: red reproduced on ff2c7ed; 93 focused/neighbor tests pass; exact-head CI pending.<br>After: A01,A04. |
+| **W-B01 — Retain failed shutdown ownership**<br>[#312](https://github.com/hungngodev/desk-robot-remix/issues/312), [#983](https://github.com/hungngodev/desk-robot-remix/issues/983) | **runtime_lifespan / Runtime.close.** Fence readiness and factory invocation until actual aggregate retirement; preserve cancellation and primary/fatal errors. | PR #1107 merged after six exact-head checks; 144 local focused/neighbor/identity tests pass. #983 remains separate.<br>After: A01,A04. |
 | **W-B02 — Revoke optional work on accepted fault**<br>[#973](https://github.com/hungngodev/desk-robot-remix/issues/973), [#333](https://github.com/hungngodev/desk-robot-remix/issues/333), [#344](https://github.com/hungngodev/desk-robot-remix/issues/344) | **Coordinator / Runtime scheduler.** Invoke existing synchronous optional revocation after local fault fences; reject retired preflight receipts before fault admission. Keep native F3 and touch ordering explicit. | Held, queued, swallowed-cancel and completed leases cannot publish; wrong/retired robot receipt cannot revoke a newer owner; peer and coordinator jobs survive.<br>After: A01–A05. |
 | **W-B03 — Bind voice replay to producer session**<br>[#623](https://github.com/hungngodev/desk-robot-remix/issues/623) | **VoiceEventListener / bridge events.** Bind cursor, callbacks and ACKs to bridge session and sequence. | Restart below/equal/above prior cursor, pending old ACK, malformed reply and fresh VAD recovery.<br>After: A01–A05. |
 | **W-B04 — Retain admitted source dependencies**<br>[#977](https://github.com/hungngodev/desk-robot-remix/issues/977) | **GroupContextConsent / Conversation.** Carry source robot, listener/runtime session epoch and voice generation through provider, speech and derived history. | Provider barrier plus revoke/reconnect with same numerical generation rejects old work; unrelated peer survives.<br>After: B03. |
@@ -926,7 +926,7 @@ Every open issue is indexed below. Many historical reports require fresh verific
 ## 16. Issue coverage register with recorded GitHub snapshot
 
 Snapshot: 2026-12-07 03:42 EST; source baseline `ff2c7ed08529fc251567f50861495571de100be1`.
-The register preserves all 425 earlier IDs and adds 410 newly indexed open IDs: **835 unique rows = 789 open + 46 historical/non-open**.
+The register preserves all 425 earlier IDs and adds 410 newly indexed open IDs: **835 unique rows = 788 open + 47 historical/non-open**.
 Historical/non-open means absent from the recorded open query; it does not create new closure evidence or qualify hardware.
 The previous review-status text is retained. A primary stream and candidate W-unit guide investigation, not a claim that its report was reverified or fixed. Unmapped reports enter W-A03; link them to a specific owning unit after reading source and comments. No current open ID is omitted.
 
@@ -1042,7 +1042,7 @@ The previous review-status text is retained. A primary stream and candidate W-un
 | [#309](https://github.com/hungngodev/desk-robot-remix/issues/309) | [DRX-2342] Strengthen memory route mutation oracles and required-write interleaving coverage | Spatial, dock and motion | Indexed | Open | W-A03 |
 | [#310](https://github.com/hungngodev/desk-robot-remix/issues/310) | [DRX-2343] Strengthen readonly planner interleaving tests with production callback parity and bounded failure recovery | Test quality and contracts | Indexed | Open | W-A03 |
 | [#311](https://github.com/hungngodev/desk-robot-remix/issues/311) | [DRX-2345] Centralize ToF driver cache expiry and controller freshness boundaries | Body sensing and safety | Indexed | Open | W-A03 |
-| [#312](https://github.com/hungngodev/desk-robot-remix/issues/312) | [DRX-2348] Failed runtime shutdown permits replacement while prior cleanup is still pending | Brain, voice and lifecycle | Reproduced ff2c7ed; PR #1107 proposed; exact-head CI pending | Open | W-B01 |
+| [#312](https://github.com/hungngodev/desk-robot-remix/issues/312) | [DRX-2348] Failed runtime shutdown permits replacement while prior cleanup is still pending | Brain, voice and lifecycle | Integrated #1107 merge fb55bdb8; 144 local tests and six exact-head checks | Historical/non-open; merged #1107 | W-B01 |
 | [#313](https://github.com/hungngodev/desk-robot-remix/issues/313) | [DRX-2349] Bind native speech receipts and attention mutations to the authoritative scoped turn lease | Test quality and contracts | Closed on GitHub; Indexed | Historical/non-open; consult issue | W-A03 |
 | [#314](https://github.com/hungngodev/desk-robot-remix/issues/314) | [DRX-2350] Add bounded visual-first proactive bid escalation without blocking the speech floor | Brain, voice and lifecycle | Indexed | Open | W-A03 |
 | [#315](https://github.com/hungngodev/desk-robot-remix/issues/315) | [DRX-2354] Fence body receipt epochs across pickup, touch burst, putdown and immediate VAD | Body sensing and safety | Indexed | Open | W-A03 |
