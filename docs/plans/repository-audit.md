@@ -39,6 +39,20 @@ The register is an issue-coverage inventory. Indexing a title does not establish
 
 ### Repairs already integrated
 
+Execution update, December 7: the issue counts above remain dated snapshots.
+Original dirty checkouts remain preserved; they have not all been synchronized or semantically reconciled.
+
+| Unit | Verified result and publication state |
+| --- | --- |
+| W-B02a / #973 | [PR #1109](https://github.com/hungngodev/desk-robot-remix/pull/1109) merged as `2b9bee774d8caa1e5c01944883ccae14326ae0f3`, with 275 local tests and all six exact-head checks passing. Native F3 remains separate. |
+| W-B11 / #974 | [PR #1110](https://github.com/hungngodev/desk-robot-remix/pull/1110) merged as `b8d0fae5ae152d2b9b7050d88a0a1c03555655b2`, after 679 neighboring tests, focused integration checks, independent review and all six exact-head checks. |
+| W-B02b / #344 | [Reviewed implementation](https://github.com/hungngodev/desk-robot-remix/commit/5c387dab404ee26a53224173067e1dbe9f137031): 20 focused cases and 933 neighboring tests passed. Current-default integration and PR checks are the remaining publication gates. |
+| W-B12 / #1005 | [Reviewed implementation](https://github.com/hungngodev/desk-robot-remix/commit/4b14cf5e36dc5ab8d3a236ffdf5e91049c4f724a): 716 neighboring tests passed; comparison-only NFC preserves original text. Awaiting integrated PR checks. |
+| W-B07a / #743 | [Reviewed partial repair](https://github.com/hungngodev/desk-robot-remix/commit/92c4d77d26fcfd8a8926eb4bf48b51628025870d): 205 tests passed for cancellation diagnostics and retained worker ownership. Other proactive/voice worker paths and #775 remain open. |
+| W-B03 / #623 | [Reviewed implementation](https://github.com/hungngodev/desk-robot-remix/commit/b9cf32b221d0e01d9e03e10b91a423b2c3a3165b): 430 listener/server/runtime tests passed with the pinned upstream fixture. Awaiting integrated PR checks; handler-state replacement is not a physical or subprocess-restart trial. |
+
+The prepared units are published for inspection, not marked complete. Their existing issues carry detailed evidence and ownership. No unit changes purchase approval or physical qualification.
+
 Do not repeat #604/#878 (decoder-bound fuel expiry), #625/#896 (seeded proactive replay), #865 (traction API), #903 (full wheel-interval traction coverage), or #925 (cross-loop cooldown and timing fixes).
 The original #333 pre-entry/factory capacity leaks are covered by current terminal reconciliation. Its cross-process native propagation remains distinct.
 Current INA226 re-prime behavior partly covers #327; compare current callers/tests before changing it.
