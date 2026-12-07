@@ -951,28 +951,24 @@ class Conversation:
                 # A later grant belongs to a new session, not this prompt.
                 personas = [robot.persona for robot in robots]
             else:
-                personas = await asyncio.wait_for(
-                    asyncio.gather(*(
+                async with asyncio.timeout(min(5.0, (remaining_budget_s()[0] or 0.0))):
+                    personas = await asyncio.gather(*(
                         self._run_tracked_memory_read(self._persona_with_memory, robot)
                         for robot in robots
-                    )),
-                    timeout=min(5.0, (remaining_budget_s()[0] or 0.0)),
-                )
+                    ))
             # Topic-specific memory is separate from the last six memories.
             # If the group starts talking about a key after many unrelated
             # interactions, each pet retrieves only its OWN relevant text.
             if not memory_context_at_start:
                 topical = [[] for _ in robots]
             else:
-                topical = await asyncio.wait_for(
-                    asyncio.gather(*(
+                async with asyncio.timeout(min(5.0, (remaining_budget_s()[0] or 0.0))):
+                    topical = await asyncio.gather(*(
                         self._run_tracked_memory_read(
                             self.memory.search, robot.id, topic[:240], limit=3,
                         )
                         for robot in robots
-                    )),
-                    timeout=min(5.0, (remaining_budget_s()[0] or 0.0)),
-                )
+                    ))
 
             def topic_prompt() -> str:
                 # The operator's actual topic is NOT a container for recalled
