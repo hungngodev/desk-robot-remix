@@ -318,7 +318,7 @@ def _diversify_ranked_memories(
     selected_norms: list[str] = []
     deferred: list[Memory] = []
     for _, memory in ranked:
-        norm = " ".join(memory.summary.casefold().split())
+        norm = " ".join(unicodedata.normalize("NFC", memory.summary.casefold()).split())
         if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in selected_norms):
             deferred.append(memory)
             continue

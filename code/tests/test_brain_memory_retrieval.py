@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+import unicodedata
 
 import pytest
 from desk_robot.api import create_app
@@ -43,10 +44,31 @@ def test_relevant_episodic_recall_is_private_and_does_not_invent_matches(tmp_pat
     assert store.count("robot-01") == 2 and store.count("robot-02") == 1
 
 
+def test_canonical_duplicates_leave_recall_space_for_distinct_memories(tmp_path):
+    store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
+    nfc = "Tôi thấy điện thoại ở cạnh cửa sổ"
+    summaries = {
+        "nfc1005": nfc,
+        "nfd1005": unicodedata.normalize("NFD", nfc),
+        "distinct1005": "Một chiếc chìa khóa nằm dưới bàn làm việc.",
+    }
+    now = time.time()
+    for age, (event_id, summary) in enumerate(summaries.items(), start=1):
+        store.remember(
+            "robot-01", event_id, summary, kind="object",
+            source_robot="robot-01", witnessed=True, confidence=.9,
+            observed_at=now - age,
+        )
+    selected = store.search("robot-01", "object", limit=2)
+    assert [item.event_id for item in selected] == ["nfc1005", "distinct1005"]
+    assert store.search("robot-02", "object", limit=2) == []
+    all_hits = store.search("robot-01", "object", limit=3)
+    assert {item.event_id: item.summary for item in all_hits} == summaries
+    assert store.count("robot-01") == 3
+
+
 def test_decomposed_vietnamese_memory_query_recalls_existing_text(tmp_path):
     """Unicode-equivalent ASR text must retrieve the same pet's NFC memory."""
-    import unicodedata
-
     store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
     examples = (
         ("greeting01", "Tôi nghe lời chào của bạn", "chào"),
