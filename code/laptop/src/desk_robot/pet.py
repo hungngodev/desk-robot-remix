@@ -22,6 +22,7 @@ import uuid
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from threading import Event, Lock, get_ident
 from types import MappingProxyType
@@ -171,6 +172,23 @@ _PROACTIVE_BACKCHANNEL_ONLY = frozenset({
 })
 PeerBatchResult: TypeAlias = bool | BaseException
 _T = TypeVar("_T")
+
+
+@dataclass
+class _BodyBatch:
+    publications: list[Callable[[], Awaitable[object]]] = field(default_factory=list)
+    cleanup_errors: list[Exception] = field(default_factory=list)
+
+    async def finish(self) -> None:
+        for publish in self.publications:
+            await publish()
+        if self.cleanup_errors:
+            primary = self.cleanup_errors[0]
+            for error in self.cleanup_errors[1:]:
+                primary.add_note(
+                    f"Additional body cleanup failure: {type(error).__name__}: {error}",
+                )
+            raise primary
 
 
 def _initiative_evidence(change: SceneChange) -> bool:
@@ -2196,6 +2214,7 @@ class PetController:
     async def _remember_touch(
         self, robot_id: str, generation: int, kind: str, description: str,
         *, received_at: float | None = None,
+        batch: _BodyBatch | None = None,
     ) -> None:
         state = self.states[robot_id]
         if not state.enabled or state.generation != generation:
@@ -2204,7 +2223,14 @@ class PetController:
         if kind == "touch_hold":
             # Local long-touch quiet preempts speech before disk I/O; never
             # authorizes motors or clears the body safety latch.
-            await self.set_quiet(robot_id, True)
+            try:
+                await self.set_quiet(robot_id, True)
+            except (TimeoutError, RuntimeError) as exc:
+                if batch is None:
+                    raise
+                batch.cleanup_errors.append(exc)
+            if not state.enabled or state.generation != generation or self._closed:
+                return
         in_burst = (
             kind in TOUCH_EVENT_KINDS
             and bool(state.touch_burst_counts)
@@ -2229,9 +2255,24 @@ class PetController:
             f"{description} ({touch_burst_summary(state.touch_burst_counts)})"
             if in_burst else description
         )
+        publish = partial(
+            PetController._publish_body_observation, self,
+            robot_id, generation, change, received_at, batch=batch,
+        )
+        if batch is not None:
+            batch.publications.append(publish)
+        else:
+            await publish()
+
+    async def _publish_body_observation(
+        self, robot_id: str, generation: int, change: SceneChange, received_at: float,
+        *, offer_speech: bool = True, batch: _BodyBatch | None = None,
+    ) -> None:
         if not await PetController._persist_body_observation(self, robot_id, change):
             return
-        if state.enabled and state.generation == generation:
+        state = self.states[robot_id]
+        if (offer_speech and (batch is None or not batch.cleanup_errors)
+                and state.enabled and state.generation == generation):
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
             )
@@ -2953,6 +2994,7 @@ class PetController:
         self, robot_id: str, generation: int, body: dict, *,
         received_at: float | None = None,
         request_elapsed_ms: float = 0.0,
+        batch: _BodyBatch | None = None,
     ) -> None:
         """Record actual local WROOM fault transitions, never inferred movement.
 
@@ -3064,16 +3106,23 @@ class PetController:
                 state.last_error = f"Local stop: {type(exc).__name__}: {str(exc)[:80]}"
         # A context JPEG must never compete with the urgent Mac stop and
         # permit invalidation. Schedule it only after the stop attempt.
-        self._notify_sensor(robot_id, "safety_fault", received_at=received_at, detail=detail)
+        if state.enabled and state.generation == generation:
+            self._notify_sensor(robot_id, "safety_fault", received_at=received_at, detail=detail)
         # Report the firmware's own status, not an inferred physical drop,
         # desk height, or an unverified cliff-stop distance.
-        await PetController._persist_body_observation(self, robot_id, SceneChange(
-            "safety_fault", description, 1.0
-        ))
+        publish = partial(
+            PetController._persist_body_observation, self, robot_id,
+            SceneChange("safety_fault", description, 1.0),
+        )
+        if batch is not None:
+            batch.publications.append(publish)
+        else:
+            await publish()
 
     async def _observe_cap(
         self, robot_id: str, generation: int, extra: dict, *,
         received_at: float | None = None,
+        batch: _BodyBatch | None = None,
     ) -> None:
         """Record actual CAP1188 rising-zone counters, never assume optional contact.
 
@@ -3089,6 +3138,8 @@ class PetController:
                 or type(count) is not int or not 0 <= count <= 0xffffffff):
             return
         state = self.states[robot_id]
+        if not state.enabled or state.generation != generation or self._closed:
+            return
         if not good:
             state.last_cap_events = None
             state.last_cap_mask = None
@@ -3133,15 +3184,14 @@ class PetController:
         state.last_event = description
         change = SceneChange("petting_zone", description, 1.0)
         self._notify_sensor(robot_id, "petting_zone", received_at=received_at)
-        if not await PetController._persist_body_observation(self, robot_id, change):
-            return
-        self._consider_speech(
-            robot_id, change, generation, received_at=received_at,
+        await PetController._publish_body_observation(
+            self, robot_id, generation, change, received_at, batch=batch,
         )
 
     async def _observe_optional(
         self, robot_id: str, generation: int, body: dict, *,
         received_at: float | None = None,
+        batch: _BodyBatch | None = None,
     ) -> None:
         """Use real WROOM mask and counters, without inventing sensor evidence."""
         received_at = time.monotonic() if received_at is None else received_at
@@ -3158,6 +3208,8 @@ class PetController:
         if any(type(extra.get(key)) is not bool for key in ("bumper", "reed", "pir")):
             return
         state = self.states[robot_id]
+        if not state.enabled or state.generation != generation or self._closed:
+            return
 
         reported_boot_ids = [
             section["boot_id"]
@@ -3185,9 +3237,13 @@ class PetController:
         elif state.last_extra_boot_id is not None:
             return  # never downgrade to identity-free packets mid-session
 
-        await self._observe_cap(
-            robot_id, generation, extra, received_at=received_at,
-        )
+        owns_batch = batch is None
+        if batch is None:
+            batch = _BodyBatch()
+        batch.publications.append(partial(
+            PetController._observe_cap, self, robot_id, generation, dict(extra),
+            received_at=received_at, batch=batch,
+        ))
 
         values = {key: extra[key] for key in keys}
         previous = state.last_extra_events
@@ -3196,52 +3252,59 @@ class PetController:
         if previous is None or previous_mask is None:
             state.last_extra_mask = mask
             state.last_extra_events = dict(values)
-            return
+        else:
+            # A GPIOB outage must not discard a simultaneously observed bumper edge.
+            # Rebaseline only sources whose own enable bit changed, as on WROOM.
+            # Their counters remain monotonic within a boot even while disabled.
+            for key, bit, kind, description in (
+                ("bumps", 1, "bumper",
+                 "My optional bumper registered a contact and stopped my tracks"),
+                ("reed_count", 2, "magnet",
+                 "My optional reed switch detected a magnetic accessory closure"),
+                ("pir_count", 4, "pir",
+                 "My optional PIR detected changing infrared motion, not an identified person"),
+            ):
+                if not state.enabled or state.generation != generation or self._closed:
+                    break
+                current = values[key]
+                prior = previous.get(key)
+                advance = _sensor_counter_advance(current, prior)
+                if advance == 0 and current != prior:
+                    continue  # stale counter cannot rewind its baseline or enable bit
+                state.last_extra_mask = (state.last_extra_mask & ~bit) | (mask & bit)
+                if not (mask & bit and previous_mask & bit) or advance is None:
+                    state.last_extra_events[key] = current
+                    continue
+                if advance == 0:
+                    continue  # duplicate
+                if advance > 20:
+                    state.last_extra_events[key] = current
+                    continue
+                state.last_extra_events[key] = current
+                if key == "bumps":
+                    if self.on_local_fault is not None:
+                        try:
+                            await self.on_local_fault(robot_id)
+                        except Exception as exc:
+                            state.last_error = f"Bumper stop: {type(exc).__name__}: {str(exc)[:80]}"
+                    if state.enabled and state.generation == generation and not self._closed:
+                        try:
+                            await self._cancel_speech(robot_id)
+                        except (TimeoutError, RuntimeError) as exc:
+                            batch.cleanup_errors.append(exc)
+                change = SceneChange(kind, description, 1.0)
+                if state.enabled and state.generation == generation:
+                    state.events += 1
+                    state.last_event = description
+                    self._notify_sensor(robot_id, kind, received_at=received_at)
+                batch.publications.append(partial(
+                    PetController._publish_body_observation, self,
+                    robot_id, generation, change, received_at, offer_speech=key != "bumps",
+                    batch=batch,
+                ))
 
-        # A GPIOB outage must not discard a simultaneously observed bumper edge.
-        # Rebaseline only sources whose own enable bit changed, as on WROOM.
-        # Their counters remain monotonic within a boot even while disabled.
-        for key, bit, kind, description in (
-            ("bumps", 1, "bumper", "My optional bumper registered a contact and stopped my tracks"),
-            ("reed_count", 2, "magnet",
-             "My optional reed switch detected a magnetic accessory closure"),
-            ("pir_count", 4, "pir",
-             "My optional PIR detected changing infrared motion, not an identified person"),
-        ):
-            current = values[key]
-            prior = previous.get(key)
-            advance = _sensor_counter_advance(current, prior)
-            if advance == 0 and current != prior:
-                continue  # stale counter cannot rewind its baseline or enable bit
-            state.last_extra_mask = (state.last_extra_mask & ~bit) | (mask & bit)
-            if not (mask & bit and previous_mask & bit) or advance is None:
-                state.last_extra_events[key] = current
-                continue
-            if advance == 0:
-                continue  # duplicate
-            if advance > 20:
-                state.last_extra_events[key] = current
-                continue
-            state.last_extra_events[key] = current
-            if not state.enabled or state.generation != generation:
-                continue
-            if key == "bumps":
-                if self.on_local_fault is not None:
-                    try:
-                        await self.on_local_fault(robot_id)
-                    except Exception as exc:
-                        state.last_error = f"Bumper stop: {type(exc).__name__}: {str(exc)[:80]}"
-                await self._cancel_speech(robot_id)
-            state.events += 1
-            state.last_event = description
-            change = SceneChange(kind, description, 1.0)
-            self._notify_sensor(robot_id, kind, received_at=received_at)
-            if not await PetController._persist_body_observation(self, robot_id, change):
-                continue
-            if key != "bumps":
-                self._consider_speech(
-                    robot_id, change, generation, received_at=received_at,
-                )
+        if owns_batch:
+            await batch.finish()
 
     def _verified_side_threshold(self, robot: Any) -> int | None:
         state = self.states[robot.id]
@@ -3364,28 +3427,35 @@ class PetController:
             )
             return elapsed_s * 1000.0 if elapsed_s is not None else 999_999.0
 
-        if isinstance(body, dict):
-            await self._observe_body_safety(
-                robot_id, generation, body, received_at=received_at,
-                request_elapsed_ms=_body_request_elapsed_ms(),
-            )
-            # WROOM's sample age stops at serialization. Include transport
-            # and any awaited fault processing before classifying handling.
-            await self._observe_imu(
-                robot_id, generation, body, received_at=received_at,
-                request_elapsed_ms=_body_request_elapsed_ms(),
-                received_continuous_at=received_cont,
-            )
-            await self._observe_optional(
-                robot_id, generation, body, received_at=received_at,
-            )
-            # Side arrivals also count the elapsed request and processing
-            # time. WROOM safety still uses its independent local watchdog.
-            await self._observe_side_ranges(
-                robot_id, generation, body,
-                request_elapsed_ms=_body_request_elapsed_ms(),
-                received_at=received_at,
-            )
+        if not isinstance(body, dict):
+            return
+        # Collect urgent effects for this receipt before optional storage.
+        batch = _BodyBatch()
+        await self._observe_body_safety(
+            robot_id, generation, body, received_at=received_at,
+            request_elapsed_ms=_body_request_elapsed_ms(), batch=batch,
+        )
+        await self._observe_optional(
+            robot_id, generation, body, received_at=received_at, batch=batch,
+        )
+        await self._observe_touch(
+            robot_id, generation, body, received_at=received_at, batch=batch,
+        )
+        await batch.finish()
+        await self._observe_imu(
+            robot_id, generation, body, received_at=received_at,
+            request_elapsed_ms=_body_request_elapsed_ms(),
+            received_continuous_at=received_cont,
+        )
+        await self._observe_side_ranges(
+            robot_id, generation, body, request_elapsed_ms=_body_request_elapsed_ms(),
+            received_at=received_at,
+        )
+
+    async def _observe_touch(
+        self, robot_id: str, generation: int, body: dict, *, received_at: float,
+        batch: _BodyBatch | None = None,
+    ) -> None:
         touch = body.get("touch") if isinstance(body, dict) else None
         if not isinstance(touch, dict):
             return
@@ -3393,6 +3463,8 @@ class PetController:
         if type(count) is not int or not 0 <= count <= 0xffffffff:
             return
         state = self.states[robot_id]
+        if not state.enabled or state.generation != generation or self._closed:
+            return
         # Both fields come from the SAME WROOM status formatter. Reuse its
         # per-boot identity instead of adding another MCU counter or poller.
         # A late packet from a retired boot must not reset gesture baselines.
@@ -3474,7 +3546,7 @@ class PetController:
                 if deltas[key]:
                     await self._remember_touch(
                         robot_id, generation, kind, phrase,
-                        received_at=received_at,
+                        received_at=received_at, batch=batch,
                     )
             return
 
@@ -3493,7 +3565,7 @@ class PetController:
         if 0 < raw_delta <= 20:
             await self._remember_touch(
                 robot_id, generation, "touch", "Someone has just touched my body",
-                received_at=received_at,
+                received_at=received_at, batch=batch,
             )
 
     def _sync_visual_generation(self, robot_id: str) -> int | None:
