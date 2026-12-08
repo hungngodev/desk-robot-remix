@@ -37,6 +37,28 @@ arrival and revision remain unconfirmed; no physical test has passed.
 
 **Complete day-zero scope:** The [full-feature system contract](#full-five-robot-system-and-proactive-conversation-contract), [200 item feature and sensor register](source-map.md#original-html-feature-and-sensor-idea-register), [linear build](PLAN.md), [source index](source-map.md#complete-original-html-research-link-index) and [acceptance plan](records/verification.md) preserve the richer original HTML research without changing A1–A12. Proactive conversation means **fresh unsolicited visual context, meaningful self initiation, per-robot memory, interruption and five-robot speaker arbitration**; generic scheduled greetings are not equivalent. All mandatory interfaces must be planned before final assembly to avoid avoidable rebuilds. Physical experiments and optional add-ons remain separately costed/qualified, not secretly installed or discarded.
 
+## Plug-and-play operation — approved December 7, 2026
+
+Use one guided first-run setup and save installation measurements. Normal use
+has Motion, Camera and Mic Mute controls. Motion permits bounded exploration
+and docking; grasping requires a user request. Reboot and faults retire old
+movement. Explicit operator recovery checks current WROOM health.
+
+Derive feature readiness from supported hardware, applicable measurements and
+fresh data. Replace manual qualification attestations and per-unit C++ constants
+with setup records. Missing optional equipment affects its dependent feature.
+Wheel readiness must not depend on unrelated lift or gripper setup. Preserve
+local cliff, obstacle, attitude, force, power and watchdog enforcement.
+
+NFC presentation events need a valid PN532 scan, not a measured qualification
+switch. Keep them anonymous; tags grant no identity, pairing or motor authority.
+
+Fixed geometry remains applicable until its installation changes. Acquisition
+freshness is separate. Classify issues against observable product requirements;
+consolidate necessary physical checks into commissioning. Buying readiness uses
+exact compatible parts and delivered costs, without requiring post-purchase
+calibration before purchase. Software checks never fabricate physical results.
+
 ## Appearance and shape
 
 The user chose **a rounder existing head case**, replacing the boxy EVA appearance.

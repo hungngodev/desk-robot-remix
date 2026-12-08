@@ -97,6 +97,11 @@ See [canonical wiring](wiring.md) for all eight accessory lanes.
 | `mcp23017` | 5 | 0x20 | `dock_gpio_haptic_source` | Required fresh GPIOA dock interlock in full profiles. GPIOB0/B1 optional reed/PIR, GPB3 guarded DC fault input; GPB2 haptic edge only in opt-in lab builds. No charge enable. |
 | `pn532` | 5 | 0x24 | `read_only_nfc_source` | Optional bounded SAM/tag polling after dock GPIOA; toy token only, no authentication. IRQ/reset driving deferred; carrier wake/stretch and bus recovery unqualified. |
 
+Fresh PN532 scans enable anonymous tag reactions automatically. The legacy
+`nfc_interactions_qualified` TOML value is accepted but ignored and omitted from
+saved settings. Boot, scan-counter and replay checks remain active; a tag never
+grants motor permission or establishes a person's identity.
+
 Lane 2 remains ADS1115 force (0x48); lane 4 remains INA226 (0x40) and
 MAX17048 (0x36); lanes 6 and 7 remain isolated AS5600 wheel encoders (0x36).
 Raw MAX30102 collection is disabled by default in WROOM images, including
