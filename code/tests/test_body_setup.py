@@ -1,0 +1,103 @@
+"""Guided setup uses the real USB framing and never arms an actuator."""
+import json
+
+import pytest
+from desk_robot.body_setup import configure_imu
+
+
+class SetupPort:
+    def __init__(self, *, fault=None, fail_command=None):
+        self.writes = []
+        self.current = ""
+        self.sample = 0
+        self.fault = fault
+        self.fail_command = fail_command
+
+    def write(self, data):
+        self.writes.append(data.decode().strip())
+        self.current = self.writes[-1]
+        return len(data)
+
+    def read_until(self, delimiter, size):
+        if self.current == self.fail_command:
+            return b"ERR calimucommit nvs_write_failed\n"
+        if self.current != "status":
+            return ("OK " + self.current.split()[0] + "\n").encode()
+        self.sample += 1
+        packet = {
+            "armed": False, "drive_ms": 0, "motor": {"m0": 0, "m1": 0},
+            "servo": {"attached": False, "lift": 90, "grip": 90,
+                      "lift_target": 90, "grip_target": 90},
+            "imu": {"family": 4, "gyro_id": 104, "aux_id": 0,
+                    "valid": True, "age_ms": 0, "boot_id": 7,
+                    "sample_ms": self.sample * 50, "acc": [0, 0, 16384],
+                    "gyro": [0, 0, 0], "low_g_valid": True,
+                    "low_g_irq": False, "low_g_seq": 0},
+        }
+        if self.fault is not None:
+            self.fault(packet, self.sample)
+        return (json.dumps(packet) + "\n").encode()
+
+
+def test_guided_imu_setup_saves_measured_mount_without_arming():
+    port = SetupPort()
+    result = configure_imu(port, pause=lambda _: None)
+    assert result["saved"] is True
+    assert result["upright_accel"] == [0, 0, 16384]
+    assert result["fresh_samples"] == 8
+    assert result["rearm_required"] is True
+    assert port.writes == ["disarm"] + ["status"] * 8 + [
+        "calimureset", "calimu 0 0 16384", "calimubounds 789 12288 20480",
+        "calimucommit",
+    ]
+
+
+@pytest.mark.parametrize("fault", [
+    lambda p, n: p["imu"].update(boot_id=8 if n > 3 else 7),
+    lambda p, n: p["imu"].update(sample_ms=50),
+    lambda p, n: p["imu"].update(low_g_irq=True, low_g_seq=1),
+    lambda p, n: p["imu"].update(low_g_seq=1 if n > 3 else 0),
+    lambda p, n: p["imu"].update(acc=[0, 0, 0]),
+    lambda p, n: p["imu"].update(gyro=[0, 0, 2000]),
+    lambda p, n: p["imu"].update(acc=[0, 0, -16384 if n > 4 else 16384]),
+    lambda p, n: p.update(armed=True),
+    lambda p, n: p["servo"].update(attached=True),
+])
+def test_invalid_setup_never_replaces_saved_calibration(fault):
+    port = SetupPort(fault=fault)
+    with pytest.raises(ValueError):
+        configure_imu(port, pause=lambda _: None)
+    assert not any(command.startswith("calimu") for command in port.writes)
+    assert not any(command in {"arm", "rearm"} for command in port.writes)
+
+
+def test_setup_does_not_retry_a_failed_commit():
+    port = SetupPort(fail_command="calimucommit")
+    with pytest.raises(RuntimeError, match="nvs_write_failed"):
+        configure_imu(port, pause=lambda _: None)
+    assert port.writes.count("calimucommit") == 1
+
+
+def test_setup_cli_works_without_loading_network_credentials(settings, monkeypatch, capsys):
+    from desk_robot import body_setup, cli
+
+    calls = []
+    monkeypatch.setattr(cli, "load_settings", lambda _: pytest.fail("USB setup needs no TOML"))
+    monkeypatch.setattr(cli, "load_env", lambda _: pytest.fail("USB setup needs no network token"))
+    monkeypatch.setattr(
+        body_setup, "run_imu_setup", lambda port: calls.append(port) or {"saved": True},
+    )
+    monkeypatch.setattr("sys.argv", ["desk-robot", "setup", "--port", "/dev/cu.usbserial0"])
+    cli.main()
+    assert calls == ["/dev/cu.usbserial0"]
+    assert json.loads(capsys.readouterr().out) == {"saved": True}
+
+
+@pytest.mark.parametrize("command", [
+    "calimureset", "calimu 0 0 16384", "calimubounds 789 12288 20480", "calimucommit",
+])
+def test_network_command_grammar_cannot_reconfigure_imu(command):
+    from desk_robot.command_framing import validate_command
+
+    with pytest.raises(ValueError):
+        validate_command(command)

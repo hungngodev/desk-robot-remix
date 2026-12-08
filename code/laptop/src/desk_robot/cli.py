@@ -321,6 +321,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Private credentials file (default: local.env beside --config)")
     p.add_argument("--url", default="http://127.0.0.1:8765")
     sub = p.add_subparsers(dest="action", required=True)
+    setup = sub.add_parser("setup", help="Guide local USB installation setup without arming")
+    setup.add_argument("--port", required=True, help="Exact WROOM USB serial device")
     sub.add_parser("demo", help="Run simulated pickup and a bounded group conversation")
     doctor = sub.add_parser("doctor", help="Check local and optional live read-only prerequisites")
     doctor.add_argument("--live", action="store_true",
@@ -477,6 +479,11 @@ def main() -> None:
     args = p.parse_args()
     filesystem_diagnostic = None
     try:
+        if args.action == "setup":
+            from .body_setup import run_imu_setup
+
+            print(json.dumps(run_imu_setup(args.port), indent=2))
+            return
         settings = load_settings(args.config)
         if args.secrets is None:
             args.secrets = args.config.resolve().with_name("local.env")

@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cmath>
 #include "BodyControl.h"
+#include "StoredImuCalibration.h"
 #include "TouchDebounce.h"
 #include "CliffGuard.h"
 #include "ReplyTxQueue.h"
@@ -4846,8 +4847,137 @@ static void haptic_in_flight_blocks_arm_and_drive_through_recovery() {
   }
 }
 
+struct ImuCalibrationStorage {
+  desk_robot::StoredImuCalibration bytes{};
+  std::size_t length = 0;
+  bool fail_write = false, fail_read = false, corrupt_read = false;
+  std::size_t putBytes(const char*, const void* data, std::size_t size) {
+    if (fail_write) return 0;
+    if (size != bytes.size()) return 0;
+    std::memcpy(bytes.data(), data, size);
+    length = size;
+    return size;
+  }
+  std::size_t getBytesLength(const char*) { return length; }
+  std::size_t getBytes(const char*, void* data, std::size_t size) {
+    if (fail_read || size != length || size > bytes.size()) return 0;
+    std::memcpy(data, bytes.data(), size);
+    if (corrupt_read) static_cast<std::uint8_t*>(data)[12] ^= 1U;
+    return size;
+  }
+};
+
+static void installed_imu_storage_requires_owner_and_verified_write() {
+  const desk_robot::CliffCalibrationOwner owner{{2, 1, 2, 3, 4, 5}};
+  const desk_robot::ImuAttitudeLimits limits{{0, 0, -16384}, 800, 12000, 20000};
+  ImuCalibrationStorage storage;
+  desk_robot::ImuAttitudeLimits decoded{};
+  CHECK(!desk_robot::read_stored_imu_calibration(storage, owner, decoded));
+  CHECK(desk_robot::write_stored_imu_calibration(storage, owner, limits));
+  CHECK(desk_robot::read_stored_imu_calibration(storage, owner, decoded));
+  CHECK(decoded.upright_accel[2] == -16384);
+  CHECK(decoded.min_projection_permille == 800);
+  const auto good = storage.bytes;
+  auto other = owner;
+  ++other[5];
+  CHECK(!desk_robot::read_stored_imu_calibration(storage, other, decoded));
+  for (std::size_t i = 0; i < good.size(); ++i) {
+    storage.bytes = good;
+    storage.bytes[i] ^= 1U;
+    CHECK(!desk_robot::read_stored_imu_calibration(storage, owner, decoded));
+  }
+  storage.bytes = good;
+  storage.length = good.size() - 1;
+  CHECK(!desk_robot::read_stored_imu_calibration(storage, owner, decoded));
+  storage.length = good.size() + 1;
+  CHECK(!desk_robot::read_stored_imu_calibration(storage, owner, decoded));
+  storage.length = good.size();
+  for (const auto offset : {4U, 5U, 18U, 20U, 22U}) {
+    storage.bytes = good;
+    storage.bytes[offset] = 0;
+    storage.bytes[offset + 1] = 0;
+    desk_robot::write_calibration_le(storage.bytes, 24, 4,
+        desk_robot::stored_imu_checksum(storage.bytes));
+    CHECK(!desk_robot::read_stored_imu_calibration(storage, owner, decoded));
+  }
+  storage.bytes = good;
+  storage.fail_write = true;
+  CHECK(!desk_robot::write_stored_imu_calibration(storage, owner, limits));
+  storage.fail_write = false;
+  storage.fail_read = true;
+  CHECK(!desk_robot::write_stored_imu_calibration(storage, owner, limits));
+  storage.fail_read = false;
+  storage.corrupt_read = true;
+  CHECK(!desk_robot::write_stored_imu_calibration(storage, owner, limits));
+}
+
+static void installed_imu_setup_is_local_and_requires_fresh_recovery() {
+  desk_robot::CliffGuard guard;
+  CHECK(guard.configure(config()));
+  fresh(guard, 100);
+  CHECK(guard.try_rearm(100));
+  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
+  body.require_imu_for_motion(true);
+  body.require_imu_attitude_guard(true);
+  body.set_imu_identity(4, 0x68, 0);
+  desk_robot::BerryReading imu{};
+  imu.model = desk_robot::BerryModel::Mpu6050;
+  imu.valid = true;
+  imu.low_g_status_valid = true;
+  imu.accel[2] = 16384;
+  imu.at_ms = 100;
+  body.set_imu(imu);
+  for (const auto command : {"calimu 0 0 16384", "calimubounds 800 12000 20000",
+                             "calimucommit", "calimuabort", "calimureset"})
+    CHECK(send(body, command, 100) == "ERR calibration local_usb_only");
+  CHECK(send(body, "calimucommit", 101, true) == "ERR calimucommit incomplete_stage");
+  CHECK(send(body, "calimu 0 0 16384", 102, true) == "OK calimu");
+  CHECK(send(body, "calimubounds 800 12000 20000", 103, true) == "OK calimubounds");
+  CHECK(send(body, "calimucommit", 104, true) == "OK calimucommit");
+  CHECK(!body.state().armed && !body.state().servos_attached);
+  for (const auto command : {"calimu 0 0 16384", "calimubounds 800 12000 20000",
+                             "calimucommit"})
+    CHECK(send(body, command, 104, true).find("reset_before_update") != std::string::npos);
+  imu.at_ms = 150;
+  body.set_imu(imu);
+  imu.at_ms = 200;
+  body.set_imu(imu);
+  fresh(guard, 200);
+  CHECK(send(body, "arm", 200) == "ERR arm imu_attitude_latched");
+  CHECK(send(body, "rearm", 200, true) == "OK rearm");
+  CHECK(send(body, "arm", 200) == "OK arm");
+  CHECK(send(body, "calimureset", 200, true) == "ERR calibration disarm_first");
+  CHECK(send(body, "disarm", 200) == "OK disarm");
+  CHECK(send(body, "calimureset", 200, true) == "OK calimureset");
+  CHECK(send(body, "rearm", 200, true).find("ERR rearm") == 0);
+  CHECK(send(body, "arm", 200).find("ERR arm") == 0);
+  CHECK(send(body, "calimu 0 0 16384", 200, true) == "OK calimu");
+  CHECK(send(body, "calimuabort", 200, true) == "OK calimuabort");
+  CHECK(send(body, "calimubounds 800 12000 20000", 200, true) == "OK calimubounds");
+  CHECK(send(body, "calimucommit", 200, true) == "ERR calimucommit incomplete_stage");
+  CHECK(send(body, "calimu 32768 0 0", 200, true).find("ERR calimu") == 0);
+  CHECK(send(body, "calimu 0 0 0", 200, true) == "OK calimu");
+  CHECK(send(body, "calimucommit", 200, true) == "ERR calimucommit invalid_limits");
+  CHECK(send(body, "calimu 0 0 -16384", 200, true) == "OK calimu");
+  CHECK(send(body, "calimubounds 499 12000 20000", 200, true).find("ERR calimubounds") == 0);
+  CHECK(send(body, "calimubounds 800 12000 20000", 200, true) == "OK calimubounds");
+  CHECK(send(body, "calimucommit", 200, true) == "OK calimucommit");
+  body.invalidate_imu_attitude_calibration();  // production write/readback failure
+  imu.accel[2] = -16384;
+  imu.at_ms = 250;
+  body.set_imu(imu);
+  imu.at_ms = 300;
+  body.set_imu(imu);
+  fresh(guard, 300);
+  CHECK(send(body, "rearm", 300, true).find("ERR rearm") == 0);
+  CHECK(send(body, "arm", 300).find("ERR arm") == 0);
+  CHECK(!body.imu_attitude_configured());
+}
+
 int main() {
   try {
+    installed_imu_storage_requires_owner_and_verified_write();
+    installed_imu_setup_is_local_and_requires_fresh_recovery();
     desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded);
     CHECK(send(body, "arm", 0) == "ERR arm safety_interlock");
     CHECK(!body.state().armed && !body.state().servos_attached);
