@@ -1284,7 +1284,7 @@ async def test_proactive_brain_treats_pickup_as_optional_context_not_script(
     class ContextDecision:
         history = None
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.history = history
             return {"action": "silence", "text": "", "tool": "none"}
 

@@ -96,7 +96,6 @@ from .proactive_brain import (
     ProactiveContextReceipt,
     available_proactive_tools,
     execute_extended_proactive_tool,
-    invoke_proactive_decision,
 )
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
@@ -5535,7 +5534,7 @@ class PetController:
         model_context_permitted: Callable[[], bool],
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
     ) -> str | None:
-        """Fallback path for legacy chat doubles without proactive_decision()."""
+        """Reply-only chat adapters, including the local simulator."""
         text = await PetController._timely_proactive_model(
             self,
             lambda: self.conversation.chat.reply(history),
@@ -5595,7 +5594,7 @@ class PetController:
 
         choice = await PetController._timely_proactive_model(
             self,
-            lambda: invoke_proactive_decision(decide, history, tools=first_tools),
+            lambda: decide(history, tools=first_tools),
             offered_at=offered_at,
             offered_continuous_at=offered_continuous_at,
         )
@@ -5613,7 +5612,7 @@ class PetController:
                 return None
             choice = await PetController._timely_proactive_model(
                 self,
-                lambda: invoke_proactive_decision(decide, history, tools=()),
+                lambda: decide(history, tools=()),
                 offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at,
             )

@@ -231,7 +231,7 @@ async def test_activity_scheduler_reevaluates_idle_scene_without_fake_perception
         def __init__(self):
             self.prompts = []
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.prompts.append(history)
             return {"action": "silence", "text": "", "tool": "none"}
 
@@ -287,7 +287,7 @@ async def test_activity_reconsideration_round_robins_enabled_pets_with_one_speak
     fleet, tmp_path,
 ):
     class ActivityChat:
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             assert "There is no new sensor or camera observation" in history[1]["content"]
             return {
                 "action": "speak",
@@ -2925,7 +2925,7 @@ async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
         calls = 0
         cancelled = False
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.calls += 1
             if stage == "after_readonly_tool" and self.calls == 1:
                 return {"action": "inspect", "text": "", "tool": "status"}
@@ -6942,7 +6942,7 @@ async def test_proactive_silent_model_mood_is_cosmetic_and_fenced(fleet):
             self.events.append(event)
 
     class Chat:
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             return {
                 "action": "silence", "text": "", "tool": "none",
                 "mood": "thinking",
@@ -7138,7 +7138,7 @@ async def test_proactive_brain_can_choose_to_stay_silent_without_tts(fleet, tmp_
         def __init__(self):
             self.histories = []
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.histories.append(json.loads(json.dumps(history)))
             return {"action": "silence", "text": "", "tool": "none"}
 
@@ -7254,7 +7254,7 @@ async def test_proactive_completed_tool_rejoins_native_mac_timeline(
 
     class DecisionChat:
         calls = 0
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.calls += 1
             return ({"action": "inspect", "text": "", "tool": tool}
                     if self.calls == 1
@@ -7343,7 +7343,7 @@ async def test_proactive_tool_reentry_requires_current_context_consent(
         def __init__(self):
             self.calls = 0
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.calls += 1
             if self.calls != 1:
                 raise AssertionError("Revoked private context reentered the model")
@@ -7421,7 +7421,7 @@ async def test_proactive_tool_request_dropped_after_model_context_revocation(
             raise AssertionError("Revoked private prompt requested a new tool read")
 
     class Chat:
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             entered.set()
             await resume.wait()
             return {"action": "inspect", "tool": "status", "text": ""}
@@ -7485,7 +7485,7 @@ async def test_proactive_ollama_tool_round_trip_is_bounded_and_grounded(
         def __init__(self):
             self.histories = []
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.histories.append(json.loads(json.dumps(history)))
             if len(self.histories) == 1:
                 return {"action": "inspect", "text": "", "tool": "status"}
@@ -7553,7 +7553,7 @@ async def test_proactive_inspection_rejects_cross_pet_receipts_and_tool_loops(
         def __init__(self):
             self.calls = 0
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.calls += 1
             return {"action": "inspect", "text": "", "tool": "status"}
 
@@ -8012,7 +8012,7 @@ async def test_proactive_sensors_enter_ollama_tool_history_as_validated_raw_fiel
         def __init__(self):
             self.history = []
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.history.append(json.loads(json.dumps(history)))
             if len(self.history) == 1:
                 return {"action": "inspect", "text": "", "tool": "aux_status"}
@@ -8296,7 +8296,7 @@ async def test_proactive_uncooperative_decision_releases_speech_candidate(
     cancelled = asyncio.Event()
 
     class StubbornDecision:
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             entered.set()
             try:
                 await asyncio.Event().wait()
@@ -9908,7 +9908,7 @@ async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
     speaker = SimulatedSpeaker()
 
     class BatteryChat:
-        async def proactive_decision(self, _history):
+        async def proactive_decision(self, _history, *, tools=None):
             return {"action": "speak", "text": "My battery is getting low."}
 
     async def request_dock(robot_id, initial_low):
@@ -9974,7 +9974,7 @@ async def test_pet_proactive_context_includes_habituation_and_active_navigation_
     captured_histories: list[list[dict]] = []
 
     class CapturingChat:
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             captured_histories.append(history)
             return {"action": "speak", "text": "Stepping carefully around the desk edge."}
 
@@ -10271,7 +10271,7 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
     class DecisionChat:
         calls = 0
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.calls += 1
             if phase == "model" and self.calls == 1:
                 entered.set()
@@ -11424,7 +11424,7 @@ async def test_blocked_face_cue_does_not_delay_speech_and_cancels_on_interrupt(f
                 raise
 
     class ActivitySpeakChat(SimulatedChat):
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             return {"action": "speak", "text": "Hi there!", "mood": "happy", "tool": "none"}
 
     fleet.mode = "hardware"
@@ -11474,7 +11474,7 @@ async def test_social_event_proactive_decision_silence_and_permission_revocation
     say_group_calls = []
 
     class SilentSocialChat(SimulatedChat):
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             return {"action": "silence", "text": "", "tool": "none"}
 
     heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
@@ -11886,7 +11886,7 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
         def __init__(self):
             self.calls = 0
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             self.calls += 1
             decided_entered.set()
             if outcome == "vad_preempt":
@@ -12073,7 +12073,7 @@ async def test_proactive_speech_preserves_battery_and_memory_consent_gates(
     speaker = PassiveBudgetSimulatedSpeaker()
 
     class UnverifiedBatteryChat:
-        async def proactive_decision(self, _history):
+        async def proactive_decision(self, _history, *, tools=None):
             return {
                 "action": "speak",
                 "text": "My battery is at 99% right now!",

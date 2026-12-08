@@ -32,7 +32,7 @@ async def test_paused_native_startup_read_is_revision_fenced(settings, changed_p
             assert release.wait(1.5)
             return []
 
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             assert robot_id == robot and limit == 6
             return []
 

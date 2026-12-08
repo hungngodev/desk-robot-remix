@@ -398,7 +398,7 @@ async def test_pickup_context_never_substitutes_a_stock_line(kind, backend):
             return replies.pop(0)
 
     class StructuredChat:
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             prompts.append(history)
             reply = replies.pop(0)
             if reply is None:

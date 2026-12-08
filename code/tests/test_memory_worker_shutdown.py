@@ -258,7 +258,7 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     closed_order = []
 
     class BlockingMemory(MemoryStore):
-        def search(self, robot_id: str, query: str, limit: int = 3):
+        def search(self, robot_id: str, query: str, limit: int = 3, *, own_only=False):
             entered.set()
             assert release.wait(5), "Test did not release blocked group memory read"
             finished.set()

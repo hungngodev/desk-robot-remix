@@ -345,7 +345,7 @@ async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp
     conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
 
     class LoopChat:
-        async def proactive_decision(self, _history):
+        async def proactive_decision(self, _history, *, tools=None):
             return {"action": "inspect", "text": "", "tool": "status"}
 
     conv.chat = LoopChat()

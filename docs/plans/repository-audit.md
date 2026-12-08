@@ -32,7 +32,7 @@ separate. Normal operation uses Motion, Camera and Mic Mute.
 | --- | --- | --- |
 | 01 | Recover local contributions and refresh actual remote/source identities | Original recovery retained; remaining contributions need current comparison. |
 | 02 | Finish wheel-only arming and bounded status transport | #1168: five host failures reproduced at `159b6d4f`; reply capacity and shared arm error contracts repaired. 104 targeted tests and 66 body sanitizer checks passed locally; exact-head CI pending. |
-| 03 | Remove test-double signature compatibility from production | Pending. |
+| 03 | Remove test-double signature compatibility from production | Five reflection/fallback paths removed; real owner signatures used directly. 2,907 focused/neighboring tests and full Ruff scope passed locally; independent review found no blocker. Publication/CI pending. |
 | 04 | Consolidate error, cancellation, SQLite and shutdown ownership | Pending; retain reviewed partial repairs. |
 | 05 | Independent Motion, Camera and real device Mic Mute controls | Pending; separate camera consent from live voice consent. |
 | 06 | Derived per-capability readiness with actionable setup/fault reasons | Pending; no new manual attestation switches. |

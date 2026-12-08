@@ -157,7 +157,7 @@ async def test_proactive_speaker_blocks_contradictory_and_unbacked_battery_claim
             self.step = 0
             self.current: tuple[str, str] | None = None
 
-        async def proactive_decision(self, history):
+        async def proactive_decision(self, history, *, tools=None):
             if self.current is None:
                 self.current = replies[self.step]
                 self.step += 1

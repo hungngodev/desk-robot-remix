@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import threading
 import time
@@ -194,21 +193,9 @@ class Runtime:
             if (grant_generation is not None and grant_generation !=
                     getattr(self.settings, "room_station_consent_generation", None)):
                 return
-            remember = self.multimodal.hub.remember_room
-            try:
-                params = inspect.signature(remember).parameters
-                accepts_kwargs = any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-                )
-            except (TypeError, ValueError):
-                params = {}
-                accepts_kwargs = False
-            kwargs = {}
-            if "epoch" in params or accepts_kwargs:
-                kwargs["epoch"] = epoch
-            if "grant_generation" in params or accepts_kwargs:
-                kwargs["grant_generation"] = grant_generation
-            remember(observation, **kwargs)
+            self.multimodal.hub.remember_room(
+                observation, epoch=epoch, grant_generation=grant_generation,
+            )
 
     def _on_room_disconnect(self) -> None:
         """Invalidate pending and cached room state when USB disconnects."""

@@ -94,7 +94,7 @@ def test_room_consumer_failure_does_not_break_subsequent_delivery(caplog):
         received = []
         recovered = asyncio.Event()
 
-        def remember_room(observation):
+        def remember_room(observation, *, epoch=None, grant_generation=None):
             received.append(observation)
             if len(received) == 1:
                 raise RuntimeError("transient room context failure")
@@ -732,7 +732,7 @@ def test_shutdown_native_monitor_stop_timeout_stays_owned_by_runtime_and_convers
 
 def test_room_context_consumer_throttles_logs_and_sanitizes_payload(caplog):
     async def scenario():
-        def bad_remember(_obs):
+        def bad_remember(_obs, *, epoch=None, grant_generation=None):
             raise RuntimeError("SECRET_ROOM_CO2_PAYLOAD=999ppm")
 
         runtime = Runtime.__new__(Runtime)

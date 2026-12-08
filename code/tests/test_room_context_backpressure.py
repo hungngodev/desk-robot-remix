@@ -27,7 +27,9 @@ def make_runtime():
     delivered = []
     runtime.settings = SimpleNamespace(room_station_context_enabled=True)
     runtime.multimodal = SimpleNamespace(
-        hub=SimpleNamespace(remember_room=delivered.append)
+        hub=SimpleNamespace(
+            remember_room=lambda observation, **kwargs: delivered.append(observation),
+        ),
     )
     return runtime, delivered
 
