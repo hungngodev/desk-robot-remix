@@ -25,7 +25,7 @@ separate. Normal operation uses Motion, Camera and Mic Mute.
 | Unit | Observable deliverable | State |
 | --- | --- | --- |
 | 01 | Recover local contributions and refresh actual remote/source identities | Original recovery retained; remaining contributions need current comparison. |
-| 02 | Finish wheel-only arming and bounded status transport | #1168: five host failures reproduced at `159b6d4f`; reply capacity and shared arm error contracts repaired. 104 targeted tests and 66 body sanitizer checks passed locally; exact-head CI pending. |
+| 02 | Finish wheel-only arming and bounded status transport | #1168 merged as `fc6531ba` after all six checks passed at `29e80183`. Reply capacity repaired; 104 targeted tests and 66 body sanitizer checks passed locally. Independent joint setup/recovery remain separate units. |
 | 03 | Remove test-double signature compatibility from production | Five reflection/fallback paths removed; real owner signatures used directly. 2,907 focused/neighboring tests and full Ruff scope passed locally; independent review found no blocker. Publication/CI pending. |
 | 04 | Consolidate error, cancellation, SQLite and shutdown ownership | Pending; retain reviewed partial repairs. |
 | 05 | Independent Motion, Camera and real device Mic Mute controls | Pending; separate camera consent from live voice consent. |
@@ -65,7 +65,7 @@ issue dispositions, rather than another collection of refusal tests.
 
 ## Verified baseline and retained work
 
-The starting default branch is `6a600c06`; the wheel-only PR is #1168. There are
+The starting default branch was `6a600c06`; #1168 is now merged as `fc6531ba`. There are
 927 tracked files. File count is a guardrail, not a reason to delete useful
 implementation or behavioral coverage.
 
@@ -74,7 +74,7 @@ implementation or behavioral coverage.
 | Urgent body events before optional persistence | #1111, merged as `bc2d8668`, all six required checks passed. |
 | NFC reactions without a manual qualification switch | #1112, merged as `24f0e9f8`, all six checks passed. This does not connect the firmware collection opt-in. |
 | Guided installed IMU setup and persistent record | #1113, merged as `6a600c06`, all six checks passed. Remaining joint/geometry stages are open. |
-| Wheel-only arming follow-up | #1168 at `29e80183`: 104 targeted tests, 15 inventory checks and 66 body sanitizer checks passed locally; exact-head CI is pending. |
+| Wheel-only arming follow-up | #1168 merged as `fc6531ba` after all six exact-head checks passed at `29e80183`; 104 targeted tests, 15 inventory checks and 66 body sanitizer checks passed locally. |
 | Runtime interface cleanup | `dabec236`: 2,907 neighboring tests and full Ruff passed; independent review found no blocker. Supported simulator fallback retained. Publication checks pending. |
 
 The original recovery captured 29 locations and preserved staged/unstaged patches,
