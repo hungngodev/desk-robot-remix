@@ -234,7 +234,7 @@ int main() {
         assert(queued.preempted());
     }
 
-    for (const auto verb : {"arm", "drive", "lift", "grip", "keepalive"}) {
+    for (const auto verb : {"arm", "armdrive", "drive", "lift", "grip", "keepalive"}) {
         assert(ControlQueueFresh(verb, 100000, 100000));
         assert(ControlQueueFresh(verb, 100000, 299999));
         assert(!ControlQueueFresh(verb, 100000, 300000));
@@ -324,7 +324,7 @@ int main() {
         assert(!ParseCommand(bad, true, c));
         assert(c.verb.empty() && c.args.empty() && c.wire.empty());
     }
-    for (const auto verb : {"arm", "disarm", "keepalive"}) {
+    for (const auto verb : {"arm", "armdrive", "disarm", "keepalive"}) {
         assert(!ParseCommand(verb, false, c));
         assert(ParseCommand(verb, true, c));
         assert(ExpectedAck(c) == std::string("OK ") + verb);
@@ -347,7 +347,7 @@ int main() {
     // Mutation corpus for the real command parser. Exercise accepted near-misses
     // as well as invalid bytes; uniformly random data rarely reaches a verb.
     const std::string seeds[] = {"drive 100 -100 250", "drive -100 100",
-        "drive 0 0 1", "lift 60", "grip 120", "arm", "disarm", "keepalive",
+        "drive 0 0 1", "lift 60", "grip 120", "arm", "armdrive", "disarm", "keepalive",
         "stop", "halt", "status", "aux", "ir", "optics", "pose", "ping",
         "rearm", "calcommit", "drive 2147483648 0", "drive -2147483649 0",
         "drive 0 0 0", "drive 0 0 251", "drive +1 0", "grip 59", "lift 121"};
@@ -363,7 +363,8 @@ int main() {
             const auto& verb = parsed.verb;
             const auto& args = parsed.args;
             assert(verb != "rearm" && verb != "calcommit");
-            if (!op) assert(verb != "arm" && verb != "disarm" && verb != "keepalive");
+            if (!op) assert(verb != "arm" && verb != "armdrive" &&
+                            verb != "disarm" && verb != "keepalive");
             // Compare the entire receipt, not just its verb prefix: a wrong
             // wheel, duration or angle is not the requested action.
             std::string expected = "OK " + verb;
@@ -383,7 +384,8 @@ int main() {
                 expected += " angle=" + std::to_string(args[0]);
             } else {
                 assert(args.empty());
-                assert(verb == "arm" || verb == "disarm" || verb == "keepalive" ||
+                assert(verb == "arm" || verb == "armdrive" ||
+                       verb == "disarm" || verb == "keepalive" ||
                        verb == "stop" || verb == "halt" || verb == "status" ||
                        verb == "aux" || verb == "ir" || verb == "optics" ||
                        verb == "pose" || verb == "ping");

@@ -500,14 +500,18 @@ void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
 #endif
     const bool completed = receiver.feed(received, millis(), control, reply,
                                           sizeof(reply), sample_us);
-    if (completed && !pwm_ready && strcmp(reply, "OK arm") == 0) {
+    const char* arm_verb = completed && strcmp(reply, "OK armdrive") == 0
+        ? "armdrive" : "arm";
+    if (completed && !pwm_ready &&
+        (strcmp(reply, "OK arm") == 0 || strcmp(reply, "OK armdrive") == 0)) {
       control.force_disarm();
-      desk_robot::format_reply(reply, sizeof(reply), "ERR arm pwm_unavailable");
+      desk_robot::format_reply(reply, sizeof(reply), "ERR %s pwm_unavailable", arm_verb);
     }
 #if DESK_ROBOT_STEPPER && !DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED
-    if (completed && strcmp(reply, "OK arm") == 0) {
+    if (completed && (strcmp(reply, "OK arm") == 0 ||
+                      strcmp(reply, "OK armdrive") == 0)) {
       control.force_disarm();
-      desk_robot::format_reply(reply, sizeof(reply), "ERR arm stepper_cutoff_unqualified");
+      desk_robot::format_reply(reply, sizeof(reply), "ERR %s stepper_cutoff_unqualified", arm_verb);
     }
 #endif
 #if defined(DESK_ROBOT_ENABLE_DC_WATCHDOG) && DESK_ROBOT_ENABLE_DC_WATCHDOG

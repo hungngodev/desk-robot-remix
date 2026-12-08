@@ -29,12 +29,12 @@ than setting qualification flags true. One owner implements; reviews remain inde
 | --- | --- | --- |
 | U01 | Preserve and refresh baseline | #1111 merged as `bc2d8668` after all six checks passed; original checkouts preserved. |
 | U02 | Derived capability report and three controls | Pending. |
-| U03 | Guided setup and persistent installation measurements | IMU slice implemented: guided USB capture, verified owner-bound NVS and runtime load replace per-unit attitude defines. 554 neighboring host tests, 66 sanitizer checks and both guarded target builds passed; independent review passed. PR checks and other setup stages pending. |
-| U04 | Independent actuator readiness and operator recovery | Pending; shared arm/servo attachment still couples wheels, lift and grip. |
+| U03 | Guided setup and persistent installation measurements | IMU slice implemented: guided USB capture, verified owner-bound NVS and runtime load replace per-unit attitude defines. 554 neighboring host tests, 66 sanitizer checks and both guarded target builds passed; independent review passed. Merged via #1113 as `6a600c06` after all six exact-head checks; other setup stages pending. |
+| U04 | Independent actuator readiness and operator recovery | Wheel-only arming implemented locally across body, head and Mac; 447 neighboring checks passed (11 optional head cases skipped locally). 66 body sanitizer checks and both guarded target builds also passed; hardware selector and head protocol regressions passed after independent review. PR publication/checks and independent joint setup/recovery still pending. |
 | U05 | Directional clearance and complete cutoff integration | Pending; turning/reverse still have a blanket refusal and actual stepper cutoff remains unresolved. |
 | U06 | Hardware capture, estimated pose and anchored navigation | Pending; hardware capture paths still return unconditional refusals. |
 | U07 | Automatic optional sensing and bounded brain intents | NFC attestation removal merged via #1112 as `24f0e9f8`: seven focused and 918 neighboring host tests plus all six exact-head CI checks passed. Other sensors/intents pending. |
-| U08 | Builder, purchasing and issue consolidation | Pending; classify each issue as fixed, covered, duplicate, superseded, commissioning or implementation. |
+| U08 | Builder, purchasing and issue consolidation | #1023 closed not planned with actual production-poller evidence; its remaining mutation-boundary expansion was not a reproduced product defect. Remaining issues still need individual disposition. |
 
 ## Approved implementation continuation — 2026-12-07 03:42 EST
 

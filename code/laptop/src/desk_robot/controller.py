@@ -1026,7 +1026,10 @@ class Coordinator:
                     return job
             return None
 
-    def _submit(self, robot_id: str, kind: str, work: Callable[[Job], Awaitable[dict]]) -> Job:
+    def _submit(
+        self, robot_id: str, kind: str, work: Callable[[Job], Awaitable[dict]],
+        *, requires_servos: bool = False,
+    ) -> Job:
         self.robot(robot_id)
         self._require_live_permit(robot_id)
         if (
@@ -1066,7 +1069,9 @@ class Coordinator:
         # second body can slip in between per-robot task starts.
         self._fleet_motion_owner = job.id
         self.jobs[job.id] = job
-        self.tasks[job.id] = asyncio.create_task(self._run(job, work))
+        self.tasks[job.id] = asyncio.create_task(
+            self._run(job, work, requires_servos=requires_servos),
+        )
         return job
 
     def _require_navigation_body_boot(self, job: Job, status: object) -> None:
@@ -1133,7 +1138,7 @@ class Coordinator:
                 raise OperationError("WROOM keepalive acknowledgement timeout") from exc
             acknowledged.clear()
 
-    async def _run(self, job: Job, work):
+    async def _run(self, job: Job, work, *, requires_servos: bool = False):
         async with self.locks[job.robot_id]:
             job.state = "running"
             keeper = None
@@ -1153,7 +1158,15 @@ class Coordinator:
                 voice_reason = self.voice_blocks_motion()
                 if voice_reason is not None:
                     raise OperationError(voice_reason)
-                await self._motion_command(job, "arm")  # consumed operator permit
+                if self.settings.mode == "hardware":
+                    servo = status.get("servo") if isinstance(status, dict) else None
+                    detached = isinstance(servo, dict) and servo.get("attached") is False
+                else:
+                    detached = getattr(self.heads[job.robot_id], "servos_attached", None) is False
+                # Retained PWM stays attached: preserve a held object using the
+                # existing fully guarded arm. Never disarm it for convenience.
+                arm_command = "armdrive" if detached and not requires_servos else "arm"
+                await self._motion_command(job, arm_command)
                 self._require_job_motion(job)
                 # A changed configuration while ARM is in flight cannot
                 # authorize subsequent actuator commands. HALT in finally.
@@ -1312,7 +1325,7 @@ class Coordinator:
                 await asyncio.sleep(2)  # bounded ramp/settling; does not claim measured position
             return result
 
-        return self._submit(robot_id, "manual", work)
+        return self._submit(robot_id, "manual", work, requires_servos=op != "drive")
 
     async def _health_for_job(
         self, job: Job, *, require_front_clearance: bool = False,
@@ -2181,6 +2194,7 @@ class Coordinator:
             lambda job: self._pickup(
                 job, target, calibration, camera_grant=camera_grant,
             ),
+            requires_servos=True,
         )
 
     def _pickup_live_media(

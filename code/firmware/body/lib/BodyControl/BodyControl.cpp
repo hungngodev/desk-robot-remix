@@ -103,6 +103,7 @@ void veto_motion_ack(char* reply, std::size_t capacity, MotionAckVeto fault) {
       std::memchr(reply, '\0', capacity) == nullptr) return;
   const char* command = nullptr;
   if (std::strcmp(reply, "OK arm") == 0) command = "arm";
+  else if (std::strcmp(reply, "OK armdrive") == 0) command = "armdrive";
   else if (std::strcmp(reply, "OK rearm") == 0) command = "rearm";
   else if (std::strcmp(reply, "OK keepalive") == 0) command = "keepalive";
   else if (std::strncmp(reply, "OK drive ", 9) == 0) command = "drive";
@@ -1234,6 +1235,7 @@ void BodyControl::tick(std::uint32_t now_ms) {
     state_.right = 0;
     drive_duration_ms_ = 0;
   }
+  if (!state_.servos_attached) return;
   // If the jaw feedback disappears AFTER a valid command, freeze
   // the target before the next servo ramp. Leave PWM attached to retain
   // an already held object rather than dropping it on I2C loss.
@@ -1315,7 +1317,8 @@ void BodyControl::execute(const char* line, std::size_t length,
   const bool drive = std::strcmp(command, "drive") == 0;
   const bool lift = std::strcmp(command, "lift") == 0;
   const bool grip = std::strcmp(command, "grip") == 0;
-  const bool arm = std::strcmp(command, "arm") == 0;
+  const bool armdrive = std::strcmp(command, "armdrive") == 0;
+  const bool arm = std::strcmp(command, "arm") == 0 || armdrive;
   const bool rearm = std::strcmp(command, "rearm") == 0;
   const bool disarm = std::strcmp(command, "disarm") == 0;
   const bool stop = std::strcmp(command, "stop") == 0;
@@ -1852,10 +1855,11 @@ void BodyControl::execute(const char* line, std::size_t length,
                              state_.accessories.gauge.soc_centi);
     const bool local_motion_ready = cliff_ready && !driver_unhealthy &&
         !motor_cutoff_unqualified_ &&
-        // Guarded ARM attaches BOTH MG90S channels. One unmeasured lifting
-        // link makes that attachment unsafe even if jaw limits are known.
-        (!lift_limits_required_ || lift_limits_configured_) &&
-        (!grip_feedback_required_ || jaw_limits_configured_) &&
+        // Unconfigured detached joints do not veto independent wheel safety.
+        (!state_.servos_attached ||
+         ((!lift_limits_required_ || lift_limits_configured_) &&
+          (!grip_feedback_required_ || jaw_limits_configured_))) &&
+        !haptic_pulse_busy_ &&
         !bumper_fault_latched_ && !battery_fault_latched_ &&
         !fuel_monitor_fault_latched_ &&
         (!fuel_monitor_required_ || fuel_monitor_fresh(now_ms)) &&
@@ -1912,10 +1916,11 @@ void BodyControl::execute(const char* line, std::size_t length,
         battery_below_arm_min ? "battery_low" :
         fuel_monitor_required_ && !fuel_monitor_fresh(now_ms) ?
             "fuel_monitor_missing_or_stale" :
-        guarded_motion_profile() && lift_limits_required_ &&
+        state_.servos_attached && guarded_motion_profile() && lift_limits_required_ &&
             !lift_limits_configured_ ? "lift_limits_unqualified" :
-        guarded_motion_profile() && grip_feedback_required_ &&
+        state_.servos_attached && guarded_motion_profile() && grip_feedback_required_ &&
             !jaw_limits_configured_ ? "jaw_limits_unqualified" :
+        haptic_pulse_busy_ ? "haptic_pulse_active" :
         command_timeout_latched_ ? "command_timeout_latched" :
         !guarded_motion_profile() ? "not_required" : "none";
     const bool complete = format_reply(
@@ -1923,6 +1928,7 @@ void BodyControl::execute(const char* line, std::size_t length,
         "{\"armed\":%s,\"motor\":{\"m0\":%d,\"m1\":%d},"
         "\"servo\":{\"lift\":%d,\"grip\":%d,\"lift_target\":%d,"
         "\"grip_target\":%d,\"settled\":%s,\"attached\":%s,\"position_source\":\"commanded\"},"
+        "\"setup\":{\"imu\":%s,\"lift\":%s,\"grip\":%s},"
         "\"watchdog_ms\":%lu,\"drive_ms\":%lu,\"protocol\":2,"
         "\"backend\":\"%s\",\"touch\":{\"active\":%s,\"count\":%lu,\"tap_count\":%lu,\"double_count\":%lu,\"hold_count\":%lu},\"extras\":{\"mask\":%u,\"bumper\":%s,\"bumps\":%lu,\"reed\":%s,\"reed_count\":%lu,\"pir\":%s,\"pir_count\":%lu,\"cap\":%u,\"cap_ok\":%s,\"cap_events\":%lu},\"side_ranges\":{\"mm\":[%u,%u,%u],\"age_ms\":[%lu,%lu,%lu],\"sample_ms\":[%lu,%lu,%lu],\"boot_id\":%lu,\"present_mask\":%u,\"valid_mask\":%u,\"motion_certified\":false},\"imu\":{\"family\":%u,\"gyro_id\":%u,\"aux_id\":%u,\"valid\":%s,\"acc\":[%d,%d,%d],\"gyro\":[%d,%d,%d],\"temp_raw\":%d,\"temp_valid\":%s,\"low_g_valid\":%s,\"low_g_irq\":%s,\"low_g_seq\":%lu,\"age_ms\":%lu,\"sample_ms\":%lu,\"boot_id\":%lu},\"safety\":{\"required\":%s,\"ready\":%s,"
         "\"fault\":\"%s\",\"sensor\":%u},\"ranges\":{\"mm\":[%u,%u,%u,%u,%u],"
@@ -1932,6 +1938,9 @@ void BodyControl::execute(const char* line, std::size_t length,
         (state_.lift == state_.lift_target && state_.grip == state_.grip_target) ?
             "true" : "false",
         state_.servos_attached ? "true" : "false",
+        imu_attitude_configured_ ? "true" : "false",
+        lift_limits_configured_ ? "true" : "false",
+        jaw_limits_configured_ ? "true" : "false",
         static_cast<unsigned long>(watchdog_remaining(now_ms)),
         static_cast<unsigned long>(drive_remaining(now_ms)),
         profile_ == BodyProfile::StepperGuarded ? "stepper_28byj48" :
@@ -2107,116 +2116,120 @@ void BodyControl::execute(const char* line, std::size_t length,
     format_reply(reply, capacity, "OK rearm");
   } else if (arm) {
     if (motor_cutoff_unqualified_) {
-      format_reply(reply, capacity, "ERR arm motor_cutoff_unqualified");
+      format_reply(reply, capacity, "ERR %s motor_cutoff_unqualified", command);
       return;
     }
-    if (guarded_motion_profile() && lift_limits_required_ &&
+    if (armdrive && state_.servos_attached) {
+      format_reply(reply, capacity, "ERR %s actuator_hold_active", command);
+      return;
+    }
+    if (!armdrive && guarded_motion_profile() && lift_limits_required_ &&
         !lift_limits_configured_) {
-      format_reply(reply, capacity, "ERR arm lift_limits_unqualified");
+      format_reply(reply, capacity, "ERR %s lift_limits_unqualified", command);
       return;
     }
-    if (guarded_motion_profile() && grip_feedback_required_ &&
+    if (!armdrive && guarded_motion_profile() && grip_feedback_required_ &&
         !jaw_limits_configured_) {
-      format_reply(reply, capacity, "ERR arm jaw_limits_unqualified");
+      format_reply(reply, capacity, "ERR %s jaw_limits_unqualified", command);
       return;
     }
     if (fuel_monitor_fault_latched_) {
-      format_reply(reply, capacity, "ERR arm fuel_monitor_latched");
+      format_reply(reply, capacity, "ERR %s fuel_monitor_latched", command);
       return;
     }
     if (fuel_monitor_required_ && !fuel_monitor_fresh(now_ms)) {
-      format_reply(reply, capacity, "ERR arm fuel_monitor_missing_or_stale");
+      format_reply(reply, capacity, "ERR %s fuel_monitor_missing_or_stale", command);
       return;
     }
     if (battery_fault_latched_) {
-      format_reply(reply, capacity, "ERR arm battery_low_latched");
+      format_reply(reply, capacity, "ERR %s battery_low_latched", command);
       return;
     }
     if (bumper_fault_latched_) {
-      format_reply(reply, capacity, "ERR arm bumper_latched");
+      format_reply(reply, capacity, "ERR %s bumper_latched", command);
       return;
     }
     if (imu_sensor_fault_latched_) {
-      format_reply(reply, capacity, "ERR arm imu_sensor_fault_latched");
+      format_reply(reply, capacity, "ERR %s imu_sensor_fault_latched", command);
       return;
     }
     if (imu_low_g_latched_) {
-      format_reply(reply, capacity, "ERR arm imu_low_g_latched");
+      format_reply(reply, capacity, "ERR %s imu_low_g_latched", command);
       return;
     }
     if (imu_attitude_latched_) {
-      format_reply(reply, capacity, "ERR arm imu_attitude_latched");
+      format_reply(reply, capacity, "ERR %s imu_attitude_latched", command);
       return;
     }
     if (imu_attitude_required_ && !imu_attitude_configured_) {
-      format_reply(reply, capacity, "ERR arm imu_attitude_unqualified");
+      format_reply(reply, capacity, "ERR %s imu_attitude_unqualified", command);
       return;
     }
     if (motor_watchdog_latched_) {
-      format_reply(reply, capacity, "ERR arm motor_watchdog_latched");
+      format_reply(reply, capacity, "ERR %s motor_watchdog_latched", command);
       return;
     }
     if (dc_fault_latched_ || dc_driver_fault_bad(now_ms)) {
-      format_reply(reply, capacity, "ERR arm dc_driver_fault_interlock");
+      format_reply(reply, capacity, "ERR %s dc_driver_fault_interlock", command);
       return;
     }
     if (dock_power_lockout_) {
-      format_reply(reply, capacity, "ERR arm dock_power_connected");
+      format_reply(reply, capacity, "ERR %s dock_power_connected", command);
       return;
     }
     if (dock_monitor_fault_latched_) {
-      format_reply(reply, capacity, "ERR arm dock_monitor_latched");
+      format_reply(reply, capacity, "ERR %s dock_monitor_latched", command);
       return;
     }
     if (dock_telemetry_bad(now_ms)) {
-      format_reply(reply, capacity, "ERR arm dock_gpio_missing_or_stale");
+      format_reply(reply, capacity, "ERR %s dock_gpio_missing_or_stale", command);
       return;
     }
     if (state_.bumper_raw ||
         ((state_.extra_mask & 1U) && state_.bumper_active)) {
-      format_reply(reply, capacity, "ERR arm bumper_active");
+      format_reply(reply, capacity, "ERR %s bumper_active", command);
       return;
     }
     if (state_.touch_blocked()) {
       format_reply(reply, capacity, state_.touch_raw_active || state_.touch_active ?
-                    "ERR arm touch_active" : "ERR arm touch_baseline_pending");
+                    "ERR %s touch_active" : "ERR %s touch_baseline_pending", command);
       return;
     }
     if (haptic_pulse_busy_) {
-      format_reply(reply, capacity, "ERR arm haptic_pulse_active");
+      format_reply(reply, capacity, "ERR %s haptic_pulse_active", command);
       return;
     }
     if (guarded_motion_profile() &&
         (guard_ == nullptr || !guard_->evaluate(now_ms))) {
-      format_reply(reply, capacity, "ERR arm safety_interlock");
+      format_reply(reply, capacity, "ERR %s safety_interlock", command);
       return;
     }
     if (imu_motion_required_ && !imu_fresh(now_ms)) {
-      format_reply(reply, capacity, "ERR arm imu_missing_or_stale");
+      format_reply(reply, capacity, "ERR %s imu_missing_or_stale", command);
       return;
     }
     if (imu_attitude_required_ && !attitude_recovery_ready(now_ms)) {
-      format_reply(reply, capacity, "ERR arm imu_attitude_not_upright");
+      format_reply(reply, capacity, "ERR %s imu_attitude_not_upright", command);
       return;
     }
     if (state_.accessories.gauge.fuel_valid &&
         fuel_below_motor_floor(state_.accessories.gauge.cell_mv,
                              state_.accessories.gauge.soc_centi)) {
-      format_reply(reply, capacity, "ERR arm battery_low");
+      format_reply(reply, capacity, "ERR %s battery_low", command);
       return;
     }
     // Preserve the physical interlock diagnostic when faults coincide.
     if (command_timeout_latched_) {
-      format_reply(reply, capacity, "ERR arm command_timeout_latched");
+      format_reply(reply, capacity, "ERR %s command_timeout_latched", command);
       return;
     }
     // Explicit re-arm also clears earlier targets; it never resumes old motion.
     stop_motion();
     state_.armed = true;
-    state_.servos_attached = true;
+    state_.servos_attached = !armdrive;
     last_control_ms_ = now_ms;
     last_servo_step_ms_ = now_ms;
-    format_reply(reply, capacity, "OK arm");
+    format_reply(reply, capacity, "OK %s", command);
   } else if (disarm) {
     force_disarm();
     format_reply(reply, capacity, "OK disarm");
@@ -2234,6 +2247,10 @@ void BodyControl::execute(const char* line, std::size_t length,
   } else if (!state_.armed) {
     format_reply(reply, capacity, "ERR %s disarmed", command);
   } else {
+    if ((lift || grip) && !state_.servos_attached) {
+      format_reply(reply, capacity, "ERR %s actuator_disarmed", command);
+      return;
+    }
     const bool wheels_moving =
         drive_remaining(now_ms) != 0 && (state_.left != 0 || state_.right != 0);
     const bool lift_moving = state_.lift != state_.lift_target;

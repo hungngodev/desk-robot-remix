@@ -40,6 +40,7 @@ class SimulatedHead:
     def __init__(self, robot_id: str, *, max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY):
         self.id = robot_id
         self.armed = False
+        self.servos_attached = False
         self._max_history = _validate_max_history(max_history)
         self.commands: list[str] = []
         self._last_control_ms = 0
@@ -146,7 +147,7 @@ class SimulatedHead:
             "armed": self.armed,
             "motor": {"m0": self._motor[0], "m1": self._motor[1]},
             "drive_ms": max(0, self._drive_deadline_ms - now),
-            "servo": {"position_source": "commanded"},
+            "servo": {"position_source": "commanded", "attached": self.servos_attached},
             "watchdog_ms": watchdog_ms,
             "safety": {
                 "required": True,
@@ -164,9 +165,12 @@ class SimulatedHead:
         self._watchdog(now)
         if self.fail_command and command.startswith(self.fail_command):
             raise HeadError("Simulated uncertain ACK")
-        if self._body_replay is not None and op in {"arm", "drive", "lift", "grip", "keepalive"}:
+        if (self._body_replay is not None
+                and op in {"arm", "armdrive", "drive", "lift", "grip", "keepalive"}):
             raise HeadError("Simulated body replay has no motion authority")
-        if op == "arm":
+        if op in {"arm", "armdrive"}:
+            if op == "armdrive" and self.servos_attached:
+                raise HeadError("Body retains actuator PWM; preserve its hold")
             if self._command_timeout_latched:
                 raise HeadError("Simulated command timeout latched; local rearm required")
             if self._cliff_fault_sensor is not None:
@@ -174,6 +178,8 @@ class SimulatedHead:
             self._stop_motion()
             self._last_motion_ms = now
             self.armed = True
+            if op == "arm":
+                self.servos_attached = True
         elif op in {"disarm", "halt"}:
             self._stop_motion()
             self.armed = False
@@ -181,7 +187,11 @@ class SimulatedHead:
             self._stop_motion()
         elif op in {"drive", "lift", "grip", "keepalive"} and not self.armed:
             raise HeadError("Body disarmed")
-        if op in {"arm", "drive", "lift", "grip", "keepalive"} or (
+        if op == "disarm":
+            self.servos_attached = False
+        if op in {"lift", "grip"} and not self.servos_attached:
+            raise HeadError("Actuator disarmed")
+        if op in {"arm", "armdrive", "drive", "lift", "grip", "keepalive"} or (
             op == "stop" and self.armed
         ):
             self._last_control_ms = now
