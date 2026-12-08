@@ -2562,7 +2562,7 @@ class PetController:
         # PN532 toy UID tokens are nonsecret, cloneable labels. Never use
         # them for device identity, unlock, pairing trust or motor authority.
         nfc = data.get("nfc")
-        if (robot.nfc_interactions_qualified and isinstance(nfc, dict)
+        if (isinstance(nfc, dict)
                 and nfc["v"] and nfc["s"] > 0):
             prior_events = state.last_nfc_events
             prior_scan = state.last_nfc_scan_seq
@@ -2596,16 +2596,16 @@ class PetController:
                         and nfc["t"] != 0):
                     changes.append(SceneChange(
                         "nfc_tag",
-                        # A qualified toy reader can also see personal badges.
+                        # A toy reader can also see personal badges.
                         # Keep only the presentation edge, never its linkable token.
                         "An NFC tag was presented to my reader",
                         1.0,
                     ))
                 state.last_nfc_events = current_events
                 state.last_nfc_scan_seq = current_scan
-        elif not robot.nfc_interactions_qualified or state.last_aux_boot_id is None:
+        elif state.last_aux_boot_id is None:
             # A verified boot keeps its last completed scan through an invalid
-            # RF/transport sample. Only a new boot or opt-out resets the fence.
+            # RF/transport sample. Only a new boot resets the fence.
             # Epochless bench captures retain their conservative rebaseline.
             state.last_nfc_events = None
             state.last_nfc_scan_seq = None
@@ -4709,7 +4709,6 @@ class PetController:
                     }
             nfc = result.get("nfc")
             if (boot is not None and isinstance(nfc, dict)
-                    and self.settings.robot(robot_id).nfc_interactions_qualified
                     and nfc.get("v") is True):
                 if (type(nfc.get("e")) is int
                         and 0 <= nfc["e"] <= 0xffffffff):

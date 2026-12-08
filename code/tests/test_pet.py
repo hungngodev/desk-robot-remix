@@ -3843,7 +3843,6 @@ async def test_sht41_ambient_change_requires_fresh_distinct_samples(fleet, tmp_p
 
 async def test_nfc_toy_tag_events_are_real_per_robot_counter_edges(fleet, tmp_path):
     fleet.mode = "hardware"
-    fleet.robots[0].nfc_interactions_qualified = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
     pet = PetController(fleet, {}, chat, memory, KeyScene())
@@ -3889,7 +3888,7 @@ async def test_nfc_toy_tag_events_are_real_per_robot_counter_edges(fleet, tmp_pa
         assert sum(m.kind == "nfc_tag" for m in memory.recent("robot-01")) == 1
         await pet._observe_aux("robot-01", 14, report(2, 0xFEDCBA98, seq=2))
         assert sum(m.kind == "nfc_tag" for m in memory.recent("robot-01")) == 2
-        # Qualification allows a toy presentation event, not storage of a
+        # A completed scan allows a presentation event, not storage of a
         # stable personal badge identifier. Both different tags stay anonymous.
         summaries = [
             m.summary for m in memory.recent("robot-01") if m.kind == "nfc_tag"
@@ -9395,7 +9394,6 @@ async def test_proactive_model_peripherals_reject_missing_mismatched_or_retired_
     """An obsolete WROOM boot cannot create apparent new gesture or NFC context."""
     from copy import deepcopy
 
-    fleet.robots[0].nfc_interactions_qualified = True
     value = {
         "robot_id": "robot-01",
         "force": {"boot_id": 53},

@@ -18,6 +18,24 @@ Use the current machine plan, product definition, wiring records, and GitHub Iss
 - [Verification evidence](../records/verification.md)
 - [Open issues](https://github.com/hungngodev/desk-robot-remix/issues)
 
+## Plug-and-play implementation — approved December 7, 2026
+
+The [current product requirement](../product-definition.md#plug-and-play-operation--approved-december-7-2026)
+supersedes audit-only attestations and blanket hardware refusals as the desired
+operating design. Preserve real guards and implement the missing paths rather
+than setting qualification flags true. One owner implements; reviews remain independent.
+
+| Unit | Deliverable | Current state |
+| --- | --- | --- |
+| U01 | Preserve and refresh baseline | #1111 merged as `bc2d8668` after all six checks passed; original checkouts preserved. |
+| U02 | Derived capability report and three controls | Pending. |
+| U03 | Guided setup and persistent installation measurements | Pending; IMU compile-time configuration is the first firmware slice. |
+| U04 | Independent actuator readiness and operator recovery | Pending; shared arm/servo attachment still couples wheels, lift and grip. |
+| U05 | Directional clearance and complete cutoff integration | Pending; turning/reverse still have a blanket refusal and actual stepper cutoff remains unresolved. |
+| U06 | Hardware capture, estimated pose and anchored navigation | Pending; hardware capture paths still return unconditional refusals. |
+| U07 | Automatic optional sensing and bounded brain intents | NFC attestation removal: reproduced red, seven focused and 918 neighboring host tests passed. PR checks pending; other sensors/intents pending. |
+| U08 | Builder, purchasing and issue consolidation | Pending; classify each issue as fixed, covered, duplicate, superseded, commissioning or implementation. |
+
 ## Approved implementation continuation — 2026-12-07 03:42 EST
 
 Source baseline: `ff2c7ed08529fc251567f50861495571de100be1` on `codex/initial-remix`.
@@ -46,7 +64,7 @@ Original dirty checkouts remain preserved; they have not all been synchronized o
 | --- | --- |
 | W-B02a / #973 | [PR #1109](https://github.com/hungngodev/desk-robot-remix/pull/1109) merged as `2b9bee774d8caa1e5c01944883ccae14326ae0f3`, with 275 local tests and all six exact-head checks passing. Native F3 remains separate. |
 | W-B11 / #974 | [PR #1110](https://github.com/hungngodev/desk-robot-remix/pull/1110) merged as `b8d0fae5ae152d2b9b7050d88a0a1c03555655b2`, after 679 neighboring tests, focused integration checks, independent review and all six exact-head checks. |
-| W-B02b / #344 | [Reviewed implementation](https://github.com/hungngodev/desk-robot-remix/commit/5c387dab404ee26a53224173067e1dbe9f137031): 20 focused cases and 933 neighboring tests passed. Current-default integration and PR checks are the remaining publication gates. |
+| W-B02b / #344 | [Reviewed implementation](https://github.com/hungngodev/desk-robot-remix/commit/5c387dab404ee26a53224173067e1dbe9f137031): 20 focused cases and 933 neighboring tests passed. Merged via [#1111](https://github.com/hungngodev/desk-robot-remix/pull/1111) as `bc2d8668` after all six exact-head checks passed. |
 | W-B12 / #1005 | [Reviewed implementation](https://github.com/hungngodev/desk-robot-remix/commit/4b14cf5e36dc5ab8d3a236ffdf5e91049c4f724a): 716 neighboring tests passed; comparison-only NFC preserves original text. Awaiting integrated PR checks. |
 | W-B07a / #743 | [Reviewed partial repair](https://github.com/hungngodev/desk-robot-remix/commit/92c4d77d26fcfd8a8926eb4bf48b51628025870d): 205 tests passed for cancellation diagnostics and retained worker ownership. Other proactive/voice worker paths and #775 remain open. |
 | W-B03 / #623 | [Reviewed implementation](https://github.com/hungngodev/desk-robot-remix/commit/b9cf32b221d0e01d9e03e10b91a423b2c3a3165b): 430 listener/server/runtime tests passed with the pinned upstream fixture. Awaiting integrated PR checks; handler-state replacement is not a physical or subprocess-restart trial. |

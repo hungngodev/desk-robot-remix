@@ -72,12 +72,15 @@ def test_camera_evidence_repr_omits_jpeg_payload():
 
 
 @pytest.mark.asyncio
-async def test_nfc_qualified_gate_excludes_unqualified_nfc_from_context(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_nfc_flag", [False, True])
+async def test_nfc_scans_need_no_attestation_and_keep_fuel_receipt_clocks(
+    tmp_path, monkeypatch, legacy_nfc_flag,
+):
     from desk_robot import pet as pet_module
 
     settings = Settings(mode="simulation", robots=_robots(1))
     robot_id = settings.robots[0].id
-    assert settings.robot(robot_id).nfc_interactions_qualified is False
+    settings.robot(robot_id).nfc_interactions_qualified = legacy_nfc_flag
 
     mono_t = [100.0]
     cont_t = [500.0]
@@ -127,11 +130,10 @@ async def test_nfc_qualified_gate_excludes_unqualified_nfc_from_context(tmp_path
         receipt = await pet._proactive_tool_receipt(robot_id, "aux_status")
         assert receipt["received_at"] == pytest.approx(mono_t[0])
         assert receipt["received_continuous_at"] == pytest.approx(cont_t[0])
-        assert "nfc" not in receipt["data"]
+        assert receipt["data"]["nfc"] == {"event_count": 5}
         assert "fuel_gauge" in receipt["data"]
         assert receipt["fuel_age_s"] == pytest.approx(0.135)
 
-        settings.robots[0].nfc_interactions_qualified = True
         receipt_enabled = await pet._proactive_tool_receipt(robot_id, "aux_status")
         assert receipt_enabled["received_at"] == pytest.approx(mono_t[0])
         assert receipt_enabled["received_continuous_at"] == pytest.approx(cont_t[0])

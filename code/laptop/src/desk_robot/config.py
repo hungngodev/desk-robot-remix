@@ -105,7 +105,8 @@ class RobotConfig(BaseModel):
     paw_contact_interactions_qualified: StrictBool = False
     # Ambient change thresholds use actual SHT41 readings, never guessed room conditions.
     ambient_interactions_qualified: StrictBool = False
-    nfc_interactions_qualified: StrictBool = False  # toy tags only, never access control
+    # Legacy TOML input only; fresh PN532 scans need no measurement attestation.
+    nfc_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     ambient_temp_change_centi: int | None = Field(default=None, strict=True, ge=100, le=2000)
     ambient_humidity_change_centi: int | None = Field(default=None, strict=True, ge=500, le=3000)
     # Only opt-in after observing repeatable BMP280 readings in the actual shell.
