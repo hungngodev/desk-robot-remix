@@ -10,6 +10,8 @@ from .command_framing import expected_ack
 from .handling import ACC_COUNTS_PER_G, raw_mpu6050, trial_low_g_counter
 from .serial_device import require_local_serial_device
 
+USB_REPLY_CAPACITY = 1920
+
 
 def _imu_setup_ack(command: str) -> str:
     if not re.fullmatch(r"[a-z0-9 -]{1,95}", command):
@@ -47,7 +49,7 @@ def transact_serial(port, command: str, *, receipt: dict | None = None) -> dict 
     while time.monotonic() < deadline:
         # read_until applies a whole-line timeout, unlike readline's per-read timeout.
         # Request only the remaining capacity, including the newline.
-        remaining = 1920 - len(pending)
+        remaining = USB_REPLY_CAPACITY - len(pending)
         fragment = port.read_until(b"\n", size=remaining)
         received_at = time.monotonic()
         if received_at >= deadline:
@@ -55,7 +57,7 @@ def transact_serial(port, command: str, *, receipt: dict | None = None) -> dict 
         if len(fragment) > remaining:
             raise RuntimeError("USB response exceeds reply capacity")
         pending.extend(fragment)
-        if len(pending) == 1920 and not pending.endswith(b"\n"):
+        if len(pending) == USB_REPLY_CAPACITY and not pending.endswith(b"\n"):
             raise RuntimeError("USB response exceeds reply capacity")
         if not pending.endswith(b"\n"):
             continue
