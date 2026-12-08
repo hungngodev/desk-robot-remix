@@ -642,7 +642,7 @@ def test_full_dc_firmware_profiles_enable_external_motor_watchdog_heartbeat():
     assert "control.require_dc_driver_fault_monitor(true)" in main
     assert "extra.driver_fault_active = (bits & 0x08U) == 0" in inputs
     assert "dc_driver_fault_bad(now_ms)" in body
-    assert "ERR arm dc_driver_fault_interlock" in body
+    assert "ERR %s dc_driver_fault_interlock" in body
     assert "ERR rearm dc_driver_fault_unhealthy" in body
     for profile in ("esp32_dc_watchdog_lab", "esp32_dc_integrated_lab"):
         assert ini[f"env:{profile}"]["extends"] == "env:esp32_dc_full"
@@ -904,7 +904,7 @@ def test_legacy_esp32dev_firmware_is_actuator_inert_without_full_safety():
     )
     assert "#if !DESK_ROBOT_FULL_SENSORS ||" in main
     assert "control.inhibit_unqualified_motor_cutoff();" in main
-    assert '"ERR arm motor_cutoff_unqualified"' in control
+    assert '"ERR %s motor_cutoff_unqualified"' in control
 
 
 @pytest.mark.parametrize(("lane", "index", "field", "value"), [

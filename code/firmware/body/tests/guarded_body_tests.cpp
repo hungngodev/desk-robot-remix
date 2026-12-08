@@ -4974,6 +4974,31 @@ static void installed_imu_setup_is_local_and_requires_fresh_recovery() {
   CHECK(!body.imu_attitude_configured());
 }
 
+static void status_reports_full_width_acquisitions_without_truncation() {
+  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded);
+  // Seed lifetime counters near rollover without billions of synthetic events.
+  auto& state = const_cast<desk_robot::State&>(body.state());
+  state.touch_count = state.touch_taps = state.touch_double_taps =
+      state.touch_holds = UINT32_MAX;
+  state.cap_events = state.bumper_events = state.reed_events =
+      state.pir_events = UINT32_MAX;
+  for (unsigned i = 0; i < 3; ++i) {
+    state.side_present[i] = state.side_valid[i] = true;
+    state.side_mm[i] = UINT16_MAX;
+    state.side_at_ms[i] = 1;
+  }
+  const auto status = send(body, "status", UINT32_MAX);
+  CHECK(status.front() == '{' && status.back() == '}');
+  CHECK(status.find("\"tap_count\":4294967295") != std::string::npos);
+  CHECK(status.find("\"age_ms\":[4294967294,4294967294,4294967294]") !=
+        std::string::npos);
+  CHECK(status.find("\"setup\":{\"imu\":false,\"lift\":false,\"grip\":false}") !=
+        std::string::npos);
+  char small[40]{};
+  body.execute("status", 6, UINT32_MAX, small, sizeof(small));
+  CHECK(std::string(small) == "ERR status response_too_long");
+}
+
 static void wheel_arming_does_not_require_or_attach_unconfigured_servos() {
   desk_robot::CliffGuard guard;
   CHECK(guard.configure(config()));
@@ -5011,6 +5036,7 @@ static void wheel_arming_does_not_require_or_attach_unconfigured_servos() {
 }
 
 int main() {
+  status_reports_full_width_acquisitions_without_truncation();
   try {
     wheel_arming_does_not_require_or_attach_unconfigured_servos();
     installed_imu_storage_requires_owner_and_verified_write();
