@@ -42,7 +42,7 @@ delivered cap, physical HOLD, or license requirements.
 
 ### Mac package
 
-All 80 direct Python modules, including the package initializer.
+All 81 direct Python modules, including the package initializer.
 API and policy helpers are part of the same runtime, not additional services.
 
 | File | Responsibility |
@@ -61,6 +61,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [async_tool_scheduler.py](../code/laptop/src/desk_robot/async_tool_scheduler.py) | Scoped async read-only tool scheduler and observation plan validation |
 | [attention.py](../code/laptop/src/desk_robot/attention.py) | Volatile conversational attention ledger |
 | [aux.py](../code/laptop/src/desk_robot/aux.py) | Read-only optional sensor telemetry validation |
+| [body_setup.py](../code/laptop/src/desk_robot/body_setup.py) | Guided local USB installation setup and shared bounded serial framing |
 | [brain_arbiter.py](../code/laptop/src/desk_robot/brain_arbiter.py) | Orthogonal brain arbitration, interruptibility, bid backoff and claim grants |
 | [brain_context.py](../code/laptop/src/desk_robot/brain_context.py) | Pure bounded provenance-aware prompt composition |
 | [calibration.py](../code/laptop/src/desk_robot/calibration.py) | Calibration data models and validation |
@@ -150,7 +151,7 @@ authority; the room station supplies opt-in environment observations.
 
 **`code/firmware/body/lib/BerryImu/`**: [BerryImu.cpp](../code/firmware/body/lib/BerryImu/BerryImu.cpp), [BerryImu.h](../code/firmware/body/lib/BerryImu/BerryImu.h).
 
-**`code/firmware/body/lib/BodyControl/`**: [AttitudeNorm.h](../code/firmware/body/lib/BodyControl/AttitudeNorm.h), [BatterySafety.h](../code/firmware/body/lib/BodyControl/BatterySafety.h), [BodyCommandParser.h](../code/firmware/body/lib/BodyControl/BodyCommandParser.h), [BodyControl.cpp](../code/firmware/body/lib/BodyControl/BodyControl.cpp), [BodyControl.h](../code/firmware/body/lib/BodyControl/BodyControl.h), [BodyReplyFormat.h](../code/firmware/body/lib/BodyControl/BodyReplyFormat.h), [DcDutyRamp.h](../code/firmware/body/lib/BodyControl/DcDutyRamp.h), [ImuYawCapture.h](../code/firmware/body/lib/BodyControl/ImuYawCapture.h), [McpContactEvidence.h](../code/firmware/body/lib/BodyControl/McpContactEvidence.h), [MotorHeartbeat.h](../code/firmware/body/lib/BodyControl/MotorHeartbeat.h), [RangeSampleClock.h](../code/firmware/body/lib/BodyControl/RangeSampleClock.h), [ServoStepClock.h](../code/firmware/body/lib/BodyControl/ServoStepClock.h), [TouchDebounce.h](../code/firmware/body/lib/BodyControl/TouchDebounce.h), [UartFrameIntegrity.h](../code/firmware/body/lib/BodyControl/UartFrameIntegrity.h), [WheelAngleCapture.h](../code/firmware/body/lib/BodyControl/WheelAngleCapture.h), [WheelPairCapture.h](../code/firmware/body/lib/BodyControl/WheelPairCapture.h), [WheelPoseIntegrator.h](../code/firmware/body/lib/BodyControl/WheelPoseIntegrator.h).
+**`code/firmware/body/lib/BodyControl/`**: [AttitudeNorm.h](../code/firmware/body/lib/BodyControl/AttitudeNorm.h), [BatterySafety.h](../code/firmware/body/lib/BodyControl/BatterySafety.h), [BodyCommandParser.h](../code/firmware/body/lib/BodyControl/BodyCommandParser.h), [BodyControl.cpp](../code/firmware/body/lib/BodyControl/BodyControl.cpp), [BodyControl.h](../code/firmware/body/lib/BodyControl/BodyControl.h), [BodyReplyFormat.h](../code/firmware/body/lib/BodyControl/BodyReplyFormat.h), [DcDutyRamp.h](../code/firmware/body/lib/BodyControl/DcDutyRamp.h), [ImuYawCapture.h](../code/firmware/body/lib/BodyControl/ImuYawCapture.h), [McpContactEvidence.h](../code/firmware/body/lib/BodyControl/McpContactEvidence.h), [MotorHeartbeat.h](../code/firmware/body/lib/BodyControl/MotorHeartbeat.h), [RangeSampleClock.h](../code/firmware/body/lib/BodyControl/RangeSampleClock.h), [ServoStepClock.h](../code/firmware/body/lib/BodyControl/ServoStepClock.h), [StoredImuCalibration.h](../code/firmware/body/lib/BodyControl/StoredImuCalibration.h), [TouchDebounce.h](../code/firmware/body/lib/BodyControl/TouchDebounce.h), [UartFrameIntegrity.h](../code/firmware/body/lib/BodyControl/UartFrameIntegrity.h), [WheelAngleCapture.h](../code/firmware/body/lib/BodyControl/WheelAngleCapture.h), [WheelPairCapture.h](../code/firmware/body/lib/BodyControl/WheelPairCapture.h), [WheelPoseIntegrator.h](../code/firmware/body/lib/BodyControl/WheelPoseIntegrator.h).
 
 **`code/firmware/body/lib/CliffGuard/`**: [CliffGuard.cpp](../code/firmware/body/lib/CliffGuard/CliffGuard.cpp), [CliffGuard.h](../code/firmware/body/lib/CliffGuard/CliffGuard.h), [StoredCliffCalibration.h](../code/firmware/body/lib/CliffGuard/StoredCliffCalibration.h).
 

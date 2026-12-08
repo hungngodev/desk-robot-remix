@@ -80,20 +80,14 @@ def test_status_uart_and_usb_bounds_are_consistent_after_petting_telemetry():
     root = Path(__file__).resolve().parents[1]
     body = (root / "firmware/body/lib/BodyControl/BodyControl.h").read_text()
     bridge = (root / "firmware/head/overlay/robot_bridge.cc").read_text()
-    usb = (root / "scripts/serial_bench.py").read_text()
+    from desk_robot.body_setup import USB_REPLY_CAPACITY
     # These values grow when another optional sensor field joins status.
     # Check the real source contract instead of freezing the old constants.
     body_cap = int(re.search(r"kReplyCapacity\s*=\s*(\d+)", body).group(1))
     head_cap = int(re.search(r"kMaxReply\s*=\s*(\d+)", bridge).group(1))
     rx_cap = int(re.search(r"uart_driver_install\(kUart,\s*(\d+)", bridge).group(1))
-    usb_match = re.search(
-        r"remaining\s*=\s*(\d+)\s*-\s*len\(pending\)\s+fragment\s*=\s*port\.read_until\(b\"\\n\",\s*size=remaining\)",
-        usb,
-    )
-    assert usb_match is not None
-    usb_cap = int(usb_match.group(1))
     assert 0 < body_cap < head_cap < rx_cap
-    assert usb_cap == head_cap
+    assert USB_REPLY_CAPACITY == head_cap
 
 
 

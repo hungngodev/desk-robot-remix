@@ -11,8 +11,9 @@ import statistics
 import time
 
 import serial
+from desk_robot.body_setup import transact_serial
 from desk_robot.serial_device import require_local_serial_device
-from desk_robot.transport import drive_duration_ms, expected_ack, validate_command
+from desk_robot.transport import drive_duration_ms, validate_command
 
 
 def inspect_native_low_g(imu: dict, family: int, raw_valid: bool) -> dict:
@@ -309,59 +310,6 @@ def inspect_status(status: dict) -> dict:
     }
 
 
-def transact_serial(port, command: str, *, receipt: dict | None = None) -> dict | str:
-    """One bounded USB request; never accept a partial or short-written frame."""
-    # Validate the complete command BEFORE writing any bytes to the body.
-    expected = (
-        None if command == "status"
-        else "OK rearm" if command == "rearm"
-        else expected_ack(command)
-    )
-    request = (command + "\n").encode("ascii")
-    started_at = time.monotonic()
-    if port.write(request) != len(request):
-        raise RuntimeError("Short USB write; command delivery uncertain, no retry")
-    deadline = time.monotonic() + 0.5
-    pending = bytearray()
-    while time.monotonic() < deadline:
-        # read_until applies a whole-line timeout, unlike readline's per-read timeout.
-        # Request only the remaining capacity, including the newline.
-        remaining = 1920 - len(pending)
-        fragment = port.read_until(b"\n", size=remaining)
-        received_at = time.monotonic()
-        if received_at >= deadline:
-            break
-        if len(fragment) > remaining:
-            raise RuntimeError("USB response exceeds reply capacity")
-        pending.extend(fragment)
-        if len(pending) == 1920 and not pending.endswith(b"\n"):
-            raise RuntimeError("USB response exceeds reply capacity")
-        if not pending.endswith(b"\n"):
-            continue
-        response_bytes = len(pending)
-        raw = bytes(pending[:-1]).removesuffix(b"\r")
-        pending.clear()
-        if b"\r" in raw or b"\n" in raw:
-            raise RuntimeError("Malformed USB response framing")
-        line = raw.decode("ascii", errors="strict")
-        if line.startswith("ERR "):
-            raise RuntimeError(line)
-        if command == "status" and line.startswith("{"):
-            response = json.loads(line)
-            if not isinstance(response, dict):
-                raise ValueError("Expected one body JSON object")
-        elif command != "status" and line == expected:
-            response = line
-        else:
-            continue
-        if receipt is not None:
-            receipt.update(
-                request_bytes=len(request),
-                matched_response_bytes=response_bytes,
-                round_trip_ms=(received_at - started_at) * 1000,
-            )
-        return response
-    raise TimeoutError("Uncertain USB response; no movement command will be retried")
 
 
 def main():

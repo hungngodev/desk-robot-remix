@@ -212,9 +212,8 @@ bool BodyControl::jaw_force_allows_closing() const {
   return delta < jaw_limits_.max_delta_adc && delta >= -tolerance;
 }
 
-bool BodyControl::configure_imu_attitude_limits(const ImuAttitudeLimits& limits) {
-  if (imu_attitude_configured_ || state_.armed ||
-      limits.min_projection_permille < 500U ||
+bool valid_imu_attitude_limits(const ImuAttitudeLimits& limits) {
+  if (limits.min_projection_permille < 500U ||
       limits.min_projection_permille > 990U ||
       limits.min_accel_norm_raw < 8000U ||
       limits.max_accel_norm_raw > 30000U ||
@@ -224,12 +223,29 @@ bool BodyControl::configure_imu_attitude_limits(const ImuAttitudeLimits& limits)
     norm_sq += static_cast<std::int64_t>(axis) * axis;
   const auto low = static_cast<std::int64_t>(limits.min_accel_norm_raw);
   const auto high = static_cast<std::int64_t>(limits.max_accel_norm_raw);
-  if (norm_sq < low * low || norm_sq > high * high) return false;
+  return norm_sq >= low * low && norm_sq <= high * high;
+}
+
+bool BodyControl::configure_imu_attitude_limits(const ImuAttitudeLimits& limits) {
+  if (imu_attitude_configured_ || state_.armed || state_.servos_attached ||
+      !valid_imu_attitude_limits(limits)) return false;
   imu_attitude_limits_ = limits;
   imu_attitude_configured_ = true;
   imu_attitude_bad_streak_ = 0;
   imu_attitude_good_streak_ = 0;
   return true;
+}
+
+void BodyControl::invalidate_imu_attitude_calibration() {
+  force_disarm();
+  imu_attitude_limits_ = ImuAttitudeLimits{};
+  imu_attitude_configured_ = false;
+  imu_attitude_bad_streak_ = 0;
+  imu_attitude_good_streak_ = 0;
+  imu_attitude_latched_ = true;
+  imu_calibration_stage_ = ImuAttitudeLimits{};
+  imu_calibration_stage_mask_ = 0;
+  invalidate_pose_continuity();
 }
 
 bool BodyControl::attitude_sample_unsafe(const BerryReading& reading) const {
@@ -1316,7 +1332,15 @@ void BodyControl::execute(const char* line, std::size_t length,
   const bool calfresh = std::strcmp(command, "calfresh") == 0;
   const bool calcommit = std::strcmp(command, "calcommit") == 0;
   const bool calabort = std::strcmp(command, "calabort") == 0;
-  const bool calibration = calfloor || calfront || calfresh || calcommit || calabort;
+  const bool calimu = std::strcmp(command, "calimu") == 0;
+  const bool calimubounds = std::strcmp(command, "calimubounds") == 0;
+  const bool calimucommit = std::strcmp(command, "calimucommit") == 0;
+  const bool calimuabort = std::strcmp(command, "calimuabort") == 0;
+  const bool calimureset = std::strcmp(command, "calimureset") == 0;
+  const bool imu_calibration = calimu || calimubounds || calimucommit ||
+                               calimuabort || calimureset;
+  const bool calibration = calfloor || calfront || calfresh || calcommit ||
+                           calabort || imu_calibration;
   if (!(drive || lift || grip || arm || rearm || disarm || stop || keepalive || ping || status || aux || ir || optics || pose || halt || calibration)) {
     // Do not interpolate attacker-controlled input into reply lines.
     format_reply(reply, capacity, "ERR input unknown_command");
@@ -1325,8 +1349,9 @@ void BodyControl::execute(const char* line, std::size_t length,
   if ((drive && count != 3 && count != 4) ||
       ((lift || grip || calfresh) && count != 2) ||
       (calfront && count != 3) ||
-      (calfloor && count != 4) ||
-      (!(drive || lift || grip || calfloor || calfront || calfresh) && count != 1)) {
+      ((calfloor || calimu || calimubounds) && count != 4) ||
+      (!(drive || lift || grip || calfloor || calfront || calfresh ||
+         calimu || calimubounds) && count != 1)) {
     format_reply(reply, capacity, "ERR %s bad_arguments", command);
     return;
   }
@@ -1419,6 +1444,70 @@ void BodyControl::execute(const char* line, std::size_t length,
     // an actuator remains energized. Require an explicit disarm first.
     if (state_.armed || state_.servos_attached) {
       format_reply(reply, capacity, "ERR calibration disarm_first");
+      return;
+    }
+    if (imu_calibration) {
+      if (calimureset) {
+        invalidate_imu_attitude_calibration();
+        format_reply(reply, capacity, "OK calimureset");
+        return;
+      }
+      if (calimuabort) {
+        imu_calibration_stage_ = ImuAttitudeLimits{};
+        imu_calibration_stage_mask_ = 0;
+        format_reply(reply, capacity, "OK calimuabort");
+        return;
+      }
+      if (imu_attitude_configured_) {
+        format_reply(reply, capacity, "ERR %s reset_before_update", command);
+        return;
+      }
+      if (calimu || calimubounds) {
+        int values[3]{};
+        for (unsigned i = 0; i < 3; ++i) {
+          if (!parse_integer(tokens[i + 1], values[i])) {
+            format_reply(reply, capacity, "ERR %s integer_required", command);
+            return;
+          }
+        }
+        if (calimu) {
+          for (const auto value : values) {
+            if (value < -32768 || value > 32767) {
+              format_reply(reply, capacity, "ERR calimu axis_out_of_range");
+              return;
+            }
+          }
+          for (unsigned i = 0; i < 3; ++i)
+            imu_calibration_stage_.upright_accel[i] = static_cast<std::int16_t>(values[i]);
+          imu_calibration_stage_mask_ |= 1U;
+        } else {
+          if (values[0] < 500 || values[0] > 990 || values[1] < 8000 ||
+              values[2] > 30000 || values[2] <= values[1]) {
+            format_reply(reply, capacity, "ERR calimubounds out_of_range");
+            return;
+          }
+          imu_calibration_stage_.min_projection_permille = static_cast<std::uint16_t>(values[0]);
+          imu_calibration_stage_.min_accel_norm_raw = static_cast<std::uint16_t>(values[1]);
+          imu_calibration_stage_.max_accel_norm_raw = static_cast<std::uint16_t>(values[2]);
+          imu_calibration_stage_mask_ |= 2U;
+        }
+        format_reply(reply, capacity, "OK %s", command);
+        return;
+      }
+      if (imu_calibration_stage_mask_ != 3U) {
+        format_reply(reply, capacity, "ERR calimucommit incomplete_stage");
+        return;
+      }
+      if (!configure_imu_attitude_limits(imu_calibration_stage_)) {
+        format_reply(reply, capacity, "ERR calimucommit invalid_limits");
+        return;
+      }
+      // A prior recovery cannot qualify a newly installed orientation.
+      imu_attitude_latched_ = true;
+      invalidate_pose_continuity();
+      imu_calibration_stage_ = ImuAttitudeLimits{};
+      imu_calibration_stage_mask_ = 0;
+      format_reply(reply, capacity, "OK calimucommit");
       return;
     }
     if (calabort) {

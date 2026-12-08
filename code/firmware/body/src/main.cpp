@@ -85,6 +85,7 @@
 #if DESK_ROBOT_FULL_SENSORS
 #include "CliffGuard.h"
 #include "StoredCliffCalibration.h"
+#include "StoredImuCalibration.h"
 #include "BerryImu.h"
 #include "StepperDrive.h"
 #include "DcDutyRamp.h"
@@ -234,6 +235,37 @@ bool save_calibration() {
       preferences.putBytes("calibration", saved.data(), saved.size());
   preferences.end();
   return written == saved.size();
+}
+
+bool load_imu_calibration() {
+  desk_robot::CliffCalibrationOwner owner{};
+  if (esp_efuse_mac_get_default(owner.data()) != ESP_OK) return false;
+  Preferences preferences;
+  if (!preferences.begin("imusafety", true)) return false;
+  desk_robot::ImuAttitudeLimits limits{};
+  const bool loaded = desk_robot::read_stored_imu_calibration(preferences, owner, limits);
+  preferences.end();
+  return loaded && control.configure_imu_attitude_limits(limits);
+}
+
+bool save_imu_calibration() {
+  desk_robot::CliffCalibrationOwner owner{};
+  if (!control.imu_attitude_configured() ||
+      esp_efuse_mac_get_default(owner.data()) != ESP_OK) return false;
+  Preferences preferences;
+  if (!preferences.begin("imusafety", false)) return false;
+  const bool saved = desk_robot::write_stored_imu_calibration(
+      preferences, owner, control.imu_attitude_limits());
+  preferences.end();
+  return saved;
+}
+
+bool erase_imu_calibration() {
+  Preferences preferences;
+  if (!preferences.begin("imusafety", false)) return false;
+  const bool cleared = preferences.clear();
+  preferences.end();
+  return cleared;
 }
 
 #else
@@ -492,6 +524,16 @@ void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
       control.force_disarm();
       desk_robot::format_reply(reply, sizeof(reply), "ERR calcommit nvs_write_failed");
     }
+    if (completed && local_usb && strcmp(reply, "OK calimucommit") == 0 &&
+        !save_imu_calibration()) {
+      control.invalidate_imu_attitude_calibration();
+      erase_imu_calibration();
+      desk_robot::format_reply(reply, sizeof(reply), "ERR calimucommit nvs_write_failed");
+    }
+    if (completed && local_usb && strcmp(reply, "OK calimureset") == 0 &&
+        !erase_imu_calibration()) {
+      desk_robot::format_reply(reply, sizeof(reply), "ERR calimureset nvs_erase_failed");
+    }
 #else
     (void)local_usb;
 #endif
@@ -609,24 +651,12 @@ void setup() {
   // A fresh IMU is not sufficient to declare upright/held safety.
   control.require_imu_for_motion(true);
   control.require_imu_attitude_guard(true);
-#if defined(DESK_ROBOT_ATTITUDE_LIMITS_QUALIFIED) && DESK_ROBOT_ATTITUDE_LIMITS_QUALIFIED
-#if !defined(DESK_ROBOT_UPRIGHT_ACCEL_X) || !defined(DESK_ROBOT_UPRIGHT_ACCEL_Y) || \
-    !defined(DESK_ROBOT_UPRIGHT_ACCEL_Z) || !defined(DESK_ROBOT_UPRIGHT_PROJECTION_PERMILLE) || \
-    !defined(DESK_ROBOT_ACCEL_MIN_NORM_RAW) || !defined(DESK_ROBOT_ACCEL_MAX_NORM_RAW)
-#error Measured installed MPU6050 upright axes and tolerance bounds are required
-#endif
-  const desk_robot::ImuAttitudeLimits attitude_limits{
-      {DESK_ROBOT_UPRIGHT_ACCEL_X, DESK_ROBOT_UPRIGHT_ACCEL_Y,
-       DESK_ROBOT_UPRIGHT_ACCEL_Z},
-      DESK_ROBOT_UPRIGHT_PROJECTION_PERMILLE,
-      DESK_ROBOT_ACCEL_MIN_NORM_RAW, DESK_ROBOT_ACCEL_MAX_NORM_RAW};
-  if (!control.configure_imu_attitude_limits(attitude_limits)) {
-    control.force_disarm();
-    Serial.println("ERR imu_attitude_limits_invalid wheels_locked");
+  if (load_imu_calibration()) {
+    Serial.println("OK imu_calibration_loaded fresh_samples_and_local_rearm_required");
+  } else {
+    Serial.println("WARN imu_setup_required use_local_usb_calimu_calimubounds_calimucommit");
   }
-#else
-  Serial.println("WARN imu_attitude_unqualified wheels_locked");
-#endif
+
   // ARM energizes BOTH positional MG90S channels. A generic 60..120 degree
   // parser range does not qualify the actual lift horn, linkage or chassis.
   // The default firmware leaves the lift and jaw unpowered at boot.

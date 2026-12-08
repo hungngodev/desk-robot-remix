@@ -1,5 +1,39 @@
 # Real MPU6050 handling reactions from already-integrated WROOM telemetry
 
+## Guided installed orientation setup
+
+The WROOM now saves its installed MPU6050 upright vector and attitude limits
+in its own `imusafety` NVS namespace. No per-unit C++ attitude defines or
+recompilation are needed. From `code/`, with the exact WROOM USB port:
+
+```sh
+uv sync --extra setup --python 3.11 --locked
+uv run --no-sync desk-robot setup --port /dev/cu.usbserial-YOUR-WROOM
+```
+
+Place the empty robot upright on a flat support and clear its actuators before
+continuing the prompt. The guide disarms, collects eight distinct quiet MPU6050
+conversions from one boot, rejects motion/low-g/replayed data, and saves the mean
+installed vector. It never arms, rearms, drives or energizes a servo. Failed or
+uncertain writes are reported without retrying the command.
+
+The default guard policy is 38 degrees from the measured upright vector and
+0.75–1.25 g acceleration magnitude. Those are product limits, not measurements
+or a claim of physical stopping performance. The local firmware checks them and
+requires new upright conversions and explicit recovery after setup. Other
+actuator and cutoff prerequisites remain separately visible during this rollout.
+
+The owner-bound, versioned record is read back before commit is acknowledged;
+corrupt, incompatible or wrong-owner records require setup again. Remounting or
+replacing the IMU requires rerunning setup. Restart loads measurements without
+restoring a movement session or pre-restart sensor samples.
+
+The USB protocol beneath the guide is `calimu x y z`,
+`calimubounds projection min_norm max_norm`, `calimucommit`, `calimuabort`, and
+`calimureset`. These commands are rejected on head UART/network paths. Reset
+clears only the IMU setup namespace and keeps other fault latches intact.
+
+
 Status 2026-11-11: **source integrated and mock tests committed, no real IMU orientation or activity threshold calibrated**. This is one additional part of the original full five-robot product, not a substitute for local cliff/bumper safety.
 
 ## No new board, bus, motor owner or IMU driver

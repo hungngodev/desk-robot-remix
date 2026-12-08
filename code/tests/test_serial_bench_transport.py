@@ -7,9 +7,16 @@ from types import SimpleNamespace
 
 import pytest
 
-transact = runpy.run_path(str(
+bench = runpy.run_path(str(
     Path(__file__).resolve().parents[1] / "scripts/serial_bench.py"
-))["transact_serial"]
+))
+transact = bench["transact_serial"]
+cli_globals = bench["main"].__globals__
+
+
+def _run_bench_cli(monkeypatch):
+    monkeypatch.setitem(cli_globals, "time", transact.__globals__["time"])
+    bench["main"]()
 
 
 class FakePort:
@@ -113,7 +120,7 @@ def test_read_only_cli_reports_matched_goodput_and_rtt(monkeypatch, capsys):
     # The first status reply takes two reads; exclude a complete unrelated
     # diagnostic line from matched bytes, but include its time in RTT.
     port = InspectPort([b"boot diagnostic\n", reply, reply])
-    monkeypatch.setitem(transact.__globals__, "require_local_serial_device", lambda _: None)
+    monkeypatch.setitem(cli_globals, "require_local_serial_device", lambda _: None)
 
     def open_port(name, baud, *, timeout, write_timeout):
         assert (name, baud, timeout, write_timeout) == ("fake", 115200, 0.03, 0.15)
@@ -124,12 +131,12 @@ def test_read_only_cli_reports_matched_goodput_and_rtt(monkeypatch, capsys):
         SimpleNamespace(monotonic=lambda: port.now, sleep=port.sleep),
     )
     monkeypatch.setitem(
-        transact.__globals__, "serial", SimpleNamespace(Serial=open_port),
+        cli_globals, "serial", SimpleNamespace(Serial=open_port),
     )
     monkeypatch.setattr(
         sys, "argv", ["serial_bench.py", "--port", "fake", "--inspect", "--samples", "2"],
     )
-    transact.__globals__["main"]()
+    _run_bench_cli(monkeypatch)
     report = json.loads(capsys.readouterr().out)
     metrics = report["serial_bench"]
     assert port.writes == [b"status\n", b"status\n"]
@@ -207,13 +214,13 @@ def test_valid_drive_duration_is_resolved_before_actuation(
             }[current]
 
     port = CommandPort([])
-    monkeypatch.setitem(transact.__globals__, "require_local_serial_device", lambda _: None)
+    monkeypatch.setitem(cli_globals, "require_local_serial_device", lambda _: None)
     monkeypatch.setitem(
         transact.__globals__, "time",
         SimpleNamespace(monotonic=lambda: port.now, sleep=port.sleep),
     )
     monkeypatch.setitem(
-        transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
+        cli_globals, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
     )
     argv = ["serial_bench.py", "--port", "fake", "--command", command]
     if failure != "no_local_rearm":
@@ -221,24 +228,24 @@ def test_valid_drive_duration_is_resolved_before_actuation(
     monkeypatch.setattr(sys, "argv", argv)
     if failure == "no_local_rearm":
         with pytest.raises(RuntimeError, match="Refusing implicit safety recovery"):
-            transact.__globals__["main"]()
+            _run_bench_cli(monkeypatch)
         assert port.writes == [b"status\n"]
         return
     if failure == "rearm_error":
         with pytest.raises(RuntimeError, match="ERR rearm safety_interlock"):
-            transact.__globals__["main"]()
+            _run_bench_cli(monkeypatch)
         assert port.writes == [b"status\n", b"rearm\n", b"halt\n"]
         return
     if failure == "motion_timeout":
         with pytest.raises(TimeoutError, match="Uncertain USB response"):
-            transact.__globals__["main"]()
+            _run_bench_cli(monkeypatch)
         assert port.writes == [
             b"status\n", b"rearm\n", b"arm\n",
             (command + "\n").encode("ascii"), b"halt\n",
         ]
         assert "halt acknowledged" not in capsys.readouterr().out
         return
-    transact.__globals__["main"]()
+    _run_bench_cli(monkeypatch)
     assert port.writes[:4] == [
         b"status\n", b"rearm\n", b"arm\n", (command + "\n").encode("ascii"),
     ]
@@ -287,12 +294,12 @@ def test_wrong_motion_ack_is_not_success(monkeypatch, command, reply):
 @pytest.mark.parametrize("port", ["/dev/null", "/dev/../tmp/ttyUSB0", "/tmp/ttyUSB0"])
 def test_invalid_cli_port_never_opens_serial(monkeypatch, port):
     monkeypatch.setitem(
-        transact.__globals__, "serial",
+        cli_globals, "serial",
         SimpleNamespace(Serial=lambda *a, **kw: pytest.fail("Unexpected serial open")),
     )
     monkeypatch.setattr(sys, "argv", ["serial_bench.py", "--port", port, "--inspect"])
     with pytest.raises(SystemExit) as exc:
-        transact.__globals__["main"]()
+        _run_bench_cli(monkeypatch)
     assert exc.value.code == 2
 
 
@@ -351,21 +358,21 @@ def test_standalone_local_rearm_recovers_without_arm_or_motion(monkeypatch, caps
         "serial_bench.py", "--port", "/dev/ttyUSB0", "--command", "rearm",
     ])
     with pytest.raises(SystemExit) as exc:
-        transact.__globals__["main"]()
+        _run_bench_cli(monkeypatch)
     assert exc.value.code == 2
 
     # 2. Clean recovery: pre-status -> rearm -> post-status; zero actuation commands.
     sent.clear()
     port = RecoveryPort([status_line, b"OK rearm\n", status_line])
-    monkeypatch.setitem(transact.__globals__, "require_local_serial_device", lambda _p: None)
+    monkeypatch.setitem(cli_globals, "require_local_serial_device", lambda _p: None)
     monkeypatch.setitem(
-        transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
+        cli_globals, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
     )
     monkeypatch.setitem(transact.__globals__, "time", fake_clock)
     monkeypatch.setattr(sys, "argv", [
         "serial_bench.py", "--port", "/dev/ttyUSB0", "--command", "rearm", "--local-rearm",
     ])
-    transact.__globals__["main"]()
+    _run_bench_cli(monkeypatch)
     assert sent == ["status", "rearm", "status"]
     assert not any(
         cmd.startswith(("arm", "drive", "lift", "grip", "keepalive"))
@@ -381,10 +388,10 @@ def test_standalone_local_rearm_recovers_without_arm_or_motion(monkeypatch, caps
     sent.clear()
     port = RecoveryPort([status_line, b"ERR rearm_blocked\n"])
     monkeypatch.setitem(
-        transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
+        cli_globals, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
     )
     with pytest.raises(RuntimeError, match="ERR rearm_blocked"):
-        transact.__globals__["main"]()
+        _run_bench_cli(monkeypatch)
     assert sent == ["status", "rearm"]
 
     # 4. Timeout during rearm raises without any actuation.
@@ -402,10 +409,10 @@ def test_standalone_local_rearm_recovers_without_arm_or_motion(monkeypatch, caps
         SimpleNamespace(monotonic=lambda: slow_port.now, sleep=lambda _s: None),
     )
     monkeypatch.setitem(
-        transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: slow_port),
+        cli_globals, "serial", SimpleNamespace(Serial=lambda *a, **kw: slow_port),
     )
     with pytest.raises(TimeoutError, match="Uncertain USB response"):
-        transact.__globals__["main"]()
+        _run_bench_cli(monkeypatch)
     assert sent == ["status", "rearm"]
 
     # 5. Unqualified pre-status (e.g. touch active) refuses rearm before sending rearm.
@@ -415,10 +422,10 @@ def test_standalone_local_rearm_recovers_without_arm_or_motion(monkeypatch, caps
     port = RecoveryPort([active_touch_line])
     monkeypatch.setitem(transact.__globals__, "time", fake_clock)
     monkeypatch.setitem(
-        transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
+        cli_globals, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
     )
     with pytest.raises(RuntimeError, match="Unqualified touch/range state"):
-        transact.__globals__["main"]()
+        _run_bench_cli(monkeypatch)
     assert sent == ["status"]
 
 
@@ -500,7 +507,7 @@ def test_usb_recovery_and_inspect_reject_unknown_armed_status(
             self.now += 0.01
             return next(self._replies, b"")
 
-    monkeypatch.setitem(transact.__globals__, "require_local_serial_device", lambda _p: None)
+    monkeypatch.setitem(cli_globals, "require_local_serial_device", lambda _p: None)
 
     def run_cli(argv, replies):
         sent.clear()
@@ -510,10 +517,10 @@ def test_usb_recovery_and_inspect_reject_unknown_armed_status(
             SimpleNamespace(monotonic=lambda: port.now, sleep=lambda _s: None),
         )
         monkeypatch.setitem(
-            transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
+            cli_globals, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
         )
         monkeypatch.setattr(sys, "argv", argv)
-        transact.__globals__["main"]()
+        _run_bench_cli(monkeypatch)
 
     rearm_argv = [
         "serial_bench.py", "--port", "/dev/ttyUSB0", "--command", "rearm", "--local-rearm",
@@ -581,18 +588,18 @@ def test_usb_recovery_carries_exact_post_rearm_armed_boolean(monkeypatch, capsys
         b"OK rearm\n",
         (json.dumps(post_armed_status) + "\n").encode("ascii"),
     ])
-    monkeypatch.setitem(transact.__globals__, "require_local_serial_device", lambda _p: None)
+    monkeypatch.setitem(cli_globals, "require_local_serial_device", lambda _p: None)
     monkeypatch.setitem(
         transact.__globals__, "time",
         SimpleNamespace(monotonic=lambda: port.now, sleep=lambda _s: None),
     )
     monkeypatch.setitem(
-        transact.__globals__, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
+        cli_globals, "serial", SimpleNamespace(Serial=lambda *a, **kw: port),
     )
     monkeypatch.setattr(sys, "argv", [
         "serial_bench.py", "--port", "/dev/ttyUSB0", "--command", "rearm", "--local-rearm",
     ])
-    transact.__globals__["main"]()
+    _run_bench_cli(monkeypatch)
     assert sent == ["status", "rearm", "status"]
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["rearm_acknowledged"] is True

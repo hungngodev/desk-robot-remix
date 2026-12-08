@@ -46,6 +46,8 @@ struct ImuAttitudeLimits {
   std::uint16_t max_accel_norm_raw = 0;
 };
 
+bool valid_imu_attitude_limits(const ImuAttitudeLimits& limits);
+
 // The mounted jaw's force polarity and mechanical travel come only from
 // measured physical calibration. No arbitrary remote threshold is trusted.
 // Measured mechanical safe travel of the installed MG90S lifting link.
@@ -304,6 +306,9 @@ class BodyControl {
   // Full WROOM builds fail closed until an installed-board measurement exists.
   void require_imu_attitude_guard(bool required) { imu_attitude_required_ = required; }
   bool configure_imu_attitude_limits(const ImuAttitudeLimits& limits);
+  bool imu_attitude_configured() const { return imu_attitude_configured_; }
+  const ImuAttitudeLimits& imu_attitude_limits() const { return imu_attitude_limits_; }
+  void invalidate_imu_attitude_calibration();
   // Both MG90S PWM channels are attached by ARM. The full robot therefore
   // requires the installed lift geometry to contain the 90-degree startup
   // command; this is measured at assembly, never guessed from servo specs.
@@ -505,6 +510,8 @@ class BodyControl {
   void stop_motion();
   // Local USB only: stage all five measured safety limits atomically.
   // No network or AI path can set or persist them.
+  ImuAttitudeLimits imu_calibration_stage_{};
+  std::uint8_t imu_calibration_stage_mask_ = 0;
   CliffConfig calibration_stage_{};
   std::uint8_t calibration_stage_mask_ = 0;
 };
