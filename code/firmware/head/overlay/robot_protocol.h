@@ -209,7 +209,7 @@ private:
 // STOP/HALT must always remain admissible; telemetry never renews the lease.
 inline bool ControlQueueFresh(std::string_view verb, std::int64_t admitted_us,
                               std::int64_t now_us) {
-    if (verb != "arm" && verb != "drive" && verb != "lift" &&
+    if (verb != "arm" && verb != "armdrive" && verb != "drive" && verb != "lift" &&
         verb != "grip" && verb != "keepalive") return true;
     // Match the WROOM's stricter active wheel host-silence window, rather
     // than the longer UART read timeout or 500 ms idle watchdog.
@@ -262,7 +262,7 @@ inline bool ParseCommand(std::string_view line, bool operator_control, Command& 
         if (a.size() == 3 && (a[2] < 1 || a[2] > 250)) return reject();
     } else if (v == "lift" || v == "grip") {
         if (a.size() != 1 || a[0] < 60 || a[0] > 120) return reject();
-    } else if (v == "arm" || v == "disarm" || v == "keepalive") {
+    } else if (v == "arm" || v == "armdrive" || v == "disarm" || v == "keepalive") {
         if (!operator_control || !a.empty()) return reject();
     } else if (v == "stop" || v == "halt" || v == "status" || v == "aux" || v == "ir" || v == "optics" || v == "pose" || v == "ping") {
         if (!a.empty()) return reject();

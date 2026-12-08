@@ -145,8 +145,8 @@ def test_full_body_power_monitor_and_cutoff_are_wired_to_compiled_profiles():
     assert "control.require_fuel_monitor(true)" in main
     assert "control.inhibit_unqualified_motor_cutoff()" in main
     assert "fuel_monitor_fresh(now_ms)" in control
-    assert "ERR arm fuel_monitor_latched" in control
-    assert "ERR arm motor_cutoff_unqualified" in control
+    assert "ERR %s fuel_monitor_latched" in control
+    assert "ERR %s motor_cutoff_unqualified" in control
     assert "void inhibit_unqualified_motor_cutoff();" in header
     assert "required_fuel_gauge_loss_stops_and_requires_local_rearm" in guarded
     assert "unqualified_stepper_cutoff_never_claims_motion_ready" in guarded

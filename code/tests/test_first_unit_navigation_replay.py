@@ -202,7 +202,7 @@ async def test_exploration_local_disarm_overrides_host_at_drive_dispatch(
         assert attempts == fault_at
         assert accepted == fault_at - 1
         assert tuple(head.position) == (start[0], start[1] - 10 * accepted)
-        assert head.commands.count("arm") == 1
+        assert head.commands.count("armdrive") == 1
         assert head.commands[-1] == "halt"
         assert not head.armed
         assert "robot-01" not in coordinator.permits

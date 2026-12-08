@@ -275,7 +275,7 @@ void check_json_telemetry() {
 
 int main() {
     check_json_telemetry();
-    for (const std::string command : {"arm", "drive 20 20 250", "keepalive", "lift 90", "grip 90", "status"}) {
+    for (const std::string command : {"arm", "armdrive", "drive 20 20 250", "keepalive", "lift 90", "grip 90", "status"}) {
         for (const std::string verb : {"stop", "halt"}) {
             check_urgent_flush_preemption(command, verb);
         }

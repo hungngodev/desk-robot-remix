@@ -18,6 +18,57 @@ Use the current machine plan, product definition, wiring records, and GitHub Iss
 - [Verification evidence](../records/verification.md)
 - [Open issues](https://github.com/hungngodev/desk-robot-remix/issues)
 
+## Completion and simplification — approved December 8, 2026
+
+This is the active queue. The U/W programmes below retain historical IDs and
+source evidence; they are inputs to this queue, not parallel assignments.
+One implementing owner uses small PRs and independent reviews. Remove duplicate
+attestations and missing-path refusals by completing their real owners. Keep
+physical protection, privacy, current identity and cancellation. Installation
+geometry persists until the installation changes; acquisition freshness remains
+separate. Normal operation uses Motion, Camera and Mic Mute.
+
+| Unit | Observable deliverable | State |
+| --- | --- | --- |
+| 01 | Recover local contributions and refresh actual remote/source identities | Original recovery retained; remaining contributions need current comparison. |
+| 02 | Finish wheel-only arming and bounded status transport | #1168: five host failures reproduced at `159b6d4f`; reply capacity and shared arm error contracts repaired. 104 targeted tests and 66 body sanitizer checks passed locally; exact-head CI pending. |
+| 03 | Remove test-double signature compatibility from production | Pending. |
+| 04 | Consolidate error, cancellation, SQLite and shutdown ownership | Pending; retain reviewed partial repairs. |
+| 05 | Independent Motion, Camera and real device Mic Mute controls | Pending; separate camera consent from live voice consent. |
+| 06 | Derived per-capability readiness with actionable setup/fault reasons | Pending; no new manual attestation switches. |
+| 07 | Resumable persistent setup for floor, joints, encoders and installation | IMU setup merged; remaining stages pending. |
+| 08 | Independent actuator attachment and explicit operator recovery | Wheels in #1168; independent joints/recovery pending. |
+| 09 | Exact protected pack, NTC, charger carrier, shunt and harness design | Pending; BQ24075 chip selection is not an orderable carrier. |
+| 10 | Selected stepper's actual independent rail cutoff and current acquisition | Pending; ULN2003 has no enable input; DC tests do not establish this. |
+| 11 | Production encoder/yaw/odometry setup and startup | Pending; existing classes are not configured by startup. |
+| 12 | Estimated odometry with uncertainty and external anchoring | Pending; remove unattainable manual traction attestation requirement. |
+| 13 | Direction-specific reverse/turn swept-footprint protection | Pending; replace blanket refusal through actual ranging/output owner. |
+| 14 | Reachable optional sensor collection, consent and useful events | NFC manual gate removed; PN532 enable and paw consent routes still missing. |
+| 15 | Real clock mapping, stationary capture, pose pairing and buffer ownership | Pending. |
+| 16 | Production map/grid/projection/range ingestion and durable setup | Pending; current binding methods lack production callers. |
+| 17 | Remember/find/return through anchored bounded navigation | Pending; demonstrate positive arrival and moved-target handling. |
+| 18 | Requested pickup/verification/hold/place for key and wrapped candy | Pending; use force-limited existing controller. |
+| 19 | Terminal dock/seat/charge/isolate/depart state machine | Pending; current optical approach stops before contacts. |
+| 20 | Grounded proactive triggers, current tools, human priority and playback | Pending; complete actual native and playback sinks. |
+| 21 | Memory consent/lifetime, station acquisition and five-peer integration | Pending; preserve identity and one moving robot during bring-up. |
+| 22 | Fitted editable assembly, numbered prints and complete landed cart | Pending; $300 including prior spend, destination 01002. |
+| 23 | Consolidated supported profiles, behavioral tests and builder documentation | Pending; preserve licenses and useful coverage; avoid file-count churn. |
+
+Every unit must have a positive production-entrypoint check, focused neighbors,
+reviewed diff and exact-head CI before merge. Retire redundant checks/docs in the
+same owning change. Keep software, purchase readiness and commissioning separate.
+Do not require post-delivery physical receipts before buying. The complete cart
+must identify exact variants, passive assemblies, package quantities, prior spend,
+shipping and tax. Report a real overage without silently deleting requirements.
+
+Disposition each live issue as fixed, already covered, duplicate, superseded,
+unnecessary audit request, necessary commissioning, or a specific unresolved
+constraint. Link evidence and a closure predicate. Do not treat an indexed title
+as a reproduced defect. Consolidate necessary physical checks once; never claim
+unperformed measurements. Completion requires reachable accepted implementations,
+a reproducible builder package, honest full costs, green integrated CI and current
+issue dispositions, rather than another collection of refusal tests.
+
 ## Plug-and-play implementation — approved December 7, 2026
 
 The [current product requirement](../product-definition.md#plug-and-play-operation--approved-december-7-2026)
@@ -29,12 +80,12 @@ than setting qualification flags true. One owner implements; reviews remain inde
 | --- | --- | --- |
 | U01 | Preserve and refresh baseline | #1111 merged as `bc2d8668` after all six checks passed; original checkouts preserved. |
 | U02 | Derived capability report and three controls | Pending. |
-| U03 | Guided setup and persistent installation measurements | IMU slice implemented: guided USB capture, verified owner-bound NVS and runtime load replace per-unit attitude defines. 554 neighboring host tests, 66 sanitizer checks and both guarded target builds passed; independent review passed. PR checks and other setup stages pending. |
-| U04 | Independent actuator readiness and operator recovery | Pending; shared arm/servo attachment still couples wheels, lift and grip. |
+| U03 | Guided setup and persistent installation measurements | IMU slice implemented: guided USB capture, verified owner-bound NVS and runtime load replace per-unit attitude defines. 554 neighboring host tests, 66 sanitizer checks and both guarded target builds passed; independent review passed. Merged via #1113 as `6a600c06` after all six exact-head checks; other setup stages pending. |
+| U04 | Independent actuator readiness and operator recovery | Wheel-only arming implemented locally across body, head and Mac; 447 neighboring checks passed (11 optional head cases skipped locally). 66 body sanitizer checks and both guarded target builds also passed; hardware selector and head protocol regressions passed after independent review. PR publication/checks and independent joint setup/recovery still pending. |
 | U05 | Directional clearance and complete cutoff integration | Pending; turning/reverse still have a blanket refusal and actual stepper cutoff remains unresolved. |
 | U06 | Hardware capture, estimated pose and anchored navigation | Pending; hardware capture paths still return unconditional refusals. |
 | U07 | Automatic optional sensing and bounded brain intents | NFC attestation removal merged via #1112 as `24f0e9f8`: seven focused and 918 neighboring host tests plus all six exact-head CI checks passed. Other sensors/intents pending. |
-| U08 | Builder, purchasing and issue consolidation | Pending; classify each issue as fixed, covered, duplicate, superseded, commissioning or implementation. |
+| U08 | Builder, purchasing and issue consolidation | #1023 closed not planned with actual production-poller evidence; its remaining mutation-boundary expansion was not a reproduced product defect. Remaining issues still need individual disposition. |
 
 ## Approved implementation continuation — 2026-12-07 03:42 EST
 

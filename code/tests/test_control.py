@@ -67,7 +67,7 @@ async def test_permit_is_operator_only_one_use_per_robot(settings):
         job = c.manual("robot-01", "drive 20 20 100")
         await c.tasks[job.id]
         assert job.state == "succeeded"
-        assert head.commands[0] == "arm" and head.commands[-1] == "halt"
+        assert head.commands[0] == "armdrive" and head.commands[-1] == "halt"
         assert head.commands.count("drive 20 20 100") == 1
         with pytest.raises(OperationError, match="permit"):
             c.manual("robot-01", "drive 20 20 100")
@@ -650,7 +650,7 @@ async def test_hardware_motion_requires_new_safety_status_at_execution(settings)
         await coordinator.tasks[job.id]
         assert job.state == "failed"
         assert "Hardware preflight" in job.error
-        assert "arm" not in head.commands
+        assert not {"arm", "armdrive"}.intersection(head.commands)
         assert not any(cmd.startswith("drive") for cmd in head.commands)
         assert head.commands[-1] == "halt"
         assert "robot-01" not in coordinator.permits
@@ -667,7 +667,7 @@ async def test_hardware_motion_permitted_only_when_all_status_fields_clear(setti
         job = coordinator.manual("robot-01", "drive 0 0 10")
         await coordinator.tasks[job.id]
         assert job.state == "succeeded", job.error
-        assert head.commands[0] == "arm"
+        assert head.commands[0] == "armdrive"
         assert head.commands[-1] == "halt"
         assert head.commands.count("drive 0 0 10") == 1
     finally:
@@ -690,7 +690,7 @@ async def test_exploration_persists_under_one_permit_until_explicit_stop(setting
             while head.commands.count("stop") < 3:
                 await asyncio.sleep(.01)
         assert head.commands.count("stop") >= 3
-        assert head.commands.count("arm") == 1
+        assert head.commands.count("armdrive") == 1
         assert c.tasks[job.id].done() is False
         await c.stop("robot-01")
         assert job.state == "cancelled"
@@ -730,7 +730,7 @@ async def test_exploration_session_survives_301_seconds(settings, monkeypatch):
             await asyncio.sleep(0.01)
             assert job.state == "running"
             assert not c.tasks[job.id].done()
-            assert head.commands.count("arm") == 1
+            assert head.commands.count("armdrive") == 1
             assert "robot-01" not in c.permits
             await c.stop("robot-01")
             assert job.state == "cancelled"
@@ -814,7 +814,7 @@ async def test_exploration_rechecks_motion_authority_after_health_io(
         assert job.state == "failed"
         assert message in job.error
         assert head.commands.count("drive 20 20 100") == pulse
-        assert head.commands.count("arm") == 1
+        assert head.commands.count("armdrive") == 1
         assert head.commands[-1] == "halt"
         assert c._fleet_motion_owner is None
     finally:
@@ -875,7 +875,7 @@ async def test_exploration_drops_on_body_disarm_and_never_rearms(settings):
         await asyncio.wait_for(c.tasks[job.id], 4)
         assert job.state == "failed"
         assert "disarmed" in job.error
-        assert head.commands.count("arm") == 1
+        assert head.commands.count("armdrive") == 1
         assert head.commands[-1] == "halt"
     finally:
         await c.close()
@@ -2320,7 +2320,7 @@ async def test_voice_before_actuation_fences_new_motion_job(settings, stage):
 
     async def gated_command(command):
         result = await original_command(command)
-        if command == "arm":
+        if command in {"arm", "armdrive"}:
             started.set()
             await resume.wait()
         return result
@@ -2340,7 +2340,7 @@ async def test_voice_before_actuation_fences_new_motion_job(settings, stage):
         assert job.state == "failed"
         assert "Voice priority" in job.error
         assert head.commands == (
-            ["arm", "halt"] if stage == "arm_receipt" else ["halt"]
+            ["armdrive", "halt"] if stage == "arm_receipt" else ["halt"]
         )
         assert c._fleet_motion_owner is None
     finally:
@@ -2429,7 +2429,7 @@ async def test_motion_disabled_before_manual_dispatch(settings, stage):
 
     async def gated_command(command):
         result = await original_command(command)
-        if command == "arm":
+        if command in {"arm", "armdrive"}:
             started.set()
             await resume.wait()
         return result
@@ -2450,7 +2450,7 @@ async def test_motion_disabled_before_manual_dispatch(settings, stage):
         assert "motion_enabled=false" in job.error
         assert job.result is None
         assert head.commands == (
-            ["arm", "halt"] if stage == "arm_receipt" else ["halt"]
+            ["armdrive", "halt"] if stage == "arm_receipt" else ["halt"]
         )
         assert "robot-01" not in c.permits
         assert c._fleet_motion_owner is None
@@ -2748,7 +2748,7 @@ async def test_cancelled_arm_receipt_cannot_start_motion_workers(settings):
     original = head.command
 
     async def stubborn_arm(command):
-        if command == "arm":
+        if command in {"arm", "armdrive"}:
             entered.set()
             try:
                 await asyncio.Event().wait()
@@ -3154,7 +3154,7 @@ async def test_hardware_guarded_pickup_rejects_lateral_or_rear_target_before_gri
     orig_cmd = head.command
 
     async def cmd(value):
-        if value == "arm":
+        if value in {"arm", "armdrive"}:
             head.body_status["armed"] = True
         elif value in {"halt", "disarm"}:
             head.body_status["armed"] = False
@@ -3771,7 +3771,7 @@ async def test_motion_enabled_false_then_true_blocks_queued_and_deferred_motion(
             await asyncio.wait_for(c.tasks[job.id], timeout=2)
             assert job.state == "failed"
             assert "motion_enabled toggled" in job.error
-            assert "arm" not in head.commands
+            assert not {"arm", "armdrive"}.intersection(head.commands)
         elif stage == "keepalive":
             entered, release = asyncio.Event(), asyncio.Event()
             orig_cmd = head.command
@@ -3810,3 +3810,58 @@ async def test_motion_enabled_false_then_true_blocks_queued_and_deferred_motion(
             assert not any(cmd.startswith("drive ") for cmd in head.commands)
     finally:
         await c.close()
+
+
+async def test_wheel_scope_preserves_an_existing_servo_hold(settings):
+    coordinator, head = make(settings)
+    try:
+        await coordinator.operator_arm("robot-01")
+        grasp = coordinator.manual("robot-01", "grip 95")
+        await coordinator.tasks[grasp.id]
+        assert grasp.state == "succeeded", grasp.error
+        assert head.commands[0] == "arm"
+        assert head.servos_attached and head.gripped
+        offset = len(head.commands)
+        await coordinator.operator_arm("robot-01")
+        drive = coordinator.manual("robot-01", "drive 10 10 50")
+        await coordinator.tasks[drive.id]
+        assert drive.state == "succeeded", drive.error
+        assert head.commands[offset] == "arm"
+        assert "disarm" not in head.commands[offset:]
+        assert head.servos_attached and head.gripped
+        assert head.commands.count("grip 95") == 1
+    finally:
+        await coordinator.close()
+
+
+@pytest.mark.parametrize("attachment,expected", [
+    (False, "armdrive"), (True, "arm"), ("missing", "arm"), ("malformed", "arm"),
+])
+@pytest.mark.parametrize("joint_job", [False, True])
+async def test_hardware_job_selects_only_the_needed_actuator_scope(
+    settings, attachment, expected, joint_job,
+):
+    settings.mode = "hardware"
+    head = HardwareStatusHead("robot-01")
+    status_reader = head.status
+
+    async def status():
+        packet = await status_reader()
+        if attachment == "missing":
+            packet.pop("servo", None)
+        else:
+            packet["servo"] = {"attached": "false" if attachment == "malformed" else attachment}
+        return packet
+
+    head.status = status
+    coordinator = Coordinator(settings, {"robot-01": head}, SimulationVision())
+    try:
+        await coordinator.operator_arm("robot-01")
+        assert head.commands == []
+        job = coordinator.manual("robot-01", "grip 90" if joint_job else "drive 0 0 1")
+        await coordinator.tasks[job.id]
+        assert job.state == "succeeded", job.error
+        assert head.commands[0] == ("arm" if joint_job else expected)
+        assert head.commands[-1] == "halt"
+    finally:
+        await coordinator.close()

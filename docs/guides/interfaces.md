@@ -30,16 +30,32 @@ partial JSON.
 | Command | Behavior |
 | --- | --- |
 | `ping` | Link check; does not renew motion authority |
-| `status` | JSON protocol 2: `armed`, `motor.m0/m1`, `servo.lift/grip`, `servo.position_source=commanded`, `watchdog_ms`, `drive_ms`, `backend`, `touch`, `extras`, `side_ranges`, `imu`, `safety`, `ranges` |
+| `status` | JSON protocol 2: `armed`, `motor.m0/m1`, `servo.lift/grip`, `servo.position_source=commanded`, `setup.imu/lift/grip`, `watchdog_ms`, `drive_ms`, `backend`, `touch`, `extras`, `side_ranges`, `imu`, `safety`, `ranges` |
 | `aux` | JSON with raw accessory, 1S fuel and independent charger seat signals; never proves charging |
 | `ir` | JSON with independent direct left/right 34-symbol NEC frames, 200ms freshness, matched code and zero movement/charging authority |
-| `arm` / `disarm` | Operator-only session enable; start disarmed, never auto-arm |
+| `arm` | Operator-only wheel and joint session; requires applicable joint setup |
+| `armdrive` | Operator-only wheel session; requires detached servos and never attaches them |
+| `disarm` | Stop and detach; never issued automatically to discard a held object |
 | `drive L R MS` | Atomic signed wheel percentages (-100..100 input), capped to 40% by default; duration 1..250 ms |
 | `drive L R` | Same, default 250 ms, unlike unbounded upstream behavior |
 | `lift ANGLE` | Calibrated bounded servo target; initial conservative range 60..120 degrees |
 | `grip ANGLE` | Calibrated bounded servo target; initial conservative range 60..120 degrees |
 | `keepalive` | Renews active operator/control session, never extends a drive pulse |
 | `stop` | Idempotent: zero wheels and freeze servo commanded-position ramp |
+
+`safety.ready/fault` reports common local motion safety. Missing setup on a
+detached joint does not become a wheel fault. The read-only `setup` booleans
+report loaded IMU, lift and grip configuration; they grant no authority.
+Legacy `arm` still checks joint setup before attaching PWM, and `lift`/`grip`
+reject detached servos. Active haptic pulses veto both readiness and arming.
+
+The Mac selects `armdrive` for wheel jobs with fresh explicit detached status.
+Pickup and manual joint jobs use `arm`. If PWM is already attached, the existing
+full arm preserves the hold and enforces its setup requirements. Legacy status
+without attachment metadata also retains full-arm behavior. An unsupported
+`armdrive` reply is an operation failure; it never triggers a broader arm retry.
+Both arm verbs retain queue deadlines, acknowledged fault vetoes and local
+cutoff/watchdog/cliff enforcement. The model cannot issue either arm verb.
 
 Invalid/overlong control input must not actuate; reject non-finite/non-integer and
 trailing tokens. A missing valid control/keepalive for **500 ms** stops wheels and
@@ -49,8 +65,8 @@ explicit operator `disarm` detaches. Boot starts detached.
 Drive duration expires independently, even with keepalive. Disarm requires a new
 operator `arm` and resets targets to current commanded angles (not old targets).
 At boot, set H-bridge inputs low before UART; servos stay detached until armed.
-Report commanded positions honestly: hobby servos have no measured position or
-grip-force feedback. Mechanical limits must be calibrated without a load first.
+Report commanded positions honestly: hobby servos have no measured position.
+Grip-force feedback comes from the installed ADC/FSR path, not servo angle. Mechanical limits must be calibrated without a load first.
 
 ## Head HTTP API (port 8081)
 

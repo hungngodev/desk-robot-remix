@@ -3043,16 +3043,16 @@ static void jaw_expiry_during_output_vetoes_accepted_target() {
 
 void output_fault_vetoes_all_motion_acknowledgments() {
   using desk_robot::MotionAckVeto;
-  const char* acks[] = {"OK arm", "OK rearm", "OK keepalive",
+  const char* acks[] = {"OK arm", "OK armdrive", "OK rearm", "OK keepalive",
                        "OK drive 20 20 100", "OK lift 90", "OK grip 90"};
-  const char* commands[] = {"arm", "rearm", "keepalive", "drive", "lift", "grip"};
+  const char* commands[] = {"arm", "armdrive", "rearm", "keepalive", "drive", "lift", "grip"};
   for (auto fault : {MotionAckVeto::BumperActive, MotionAckVeto::MotorWatchdogLatched,
                      MotionAckVeto::TouchActive, MotionAckVeto::SafetyInterlock}) {
     const std::string reason = fault == MotionAckVeto::BumperActive ? "bumper_active" :
         fault == MotionAckVeto::TouchActive ? "touch_active" :
         fault == MotionAckVeto::MotorWatchdogLatched ? "motor_watchdog_latched" :
         "safety_interlock";
-    for (std::size_t i = 0; i < 6; ++i) {
+    for (std::size_t i = 0; i < sizeof(acks) / sizeof(acks[0]); ++i) {
       char reply[128]{};
       std::snprintf(reply, sizeof(reply), "%s", acks[i]);
       desk_robot::veto_motion_ack(reply, sizeof(reply), fault);
@@ -4404,10 +4404,10 @@ static void full_profile_lift_requires_measured_startup_and_travel() {
   CHECK(guard.try_rearm(100));
   desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
   body.require_lift_travel_limits(true);
-  CHECK(send(body, "status", 100).find("\"ready\":false") !=
+  CHECK(send(body, "status", 100).find("\"ready\":true") !=
         std::string::npos);
   CHECK(send(body, "status", 100).find(
-      "\"fault\":\"lift_limits_unqualified\"") != std::string::npos);
+      "\"lift\":false") != std::string::npos);
   CHECK(send(body, "arm", 100) == "ERR arm lift_limits_unqualified");
   CHECK(!body.state().armed && !body.state().servos_attached);
   CHECK(!body.configure_lift_travel_limits({0, 120}));
@@ -4465,8 +4465,8 @@ static void guarded_startup_never_attaches_unmeasured_jaw_pwm() {
     body.require_grip_feedback(true);
     CHECK(send(body, "rearm", 10, true) == "OK rearm");
     const auto status = send(body, "status", 10);
-    CHECK(status.find("\"ready\":false") != std::string::npos);
-    CHECK(status.find("\"fault\":\"jaw_limits_unqualified\"") !=
+    CHECK(status.find("\"ready\":true") != std::string::npos);
+    CHECK(status.find("\"grip\":false") !=
           std::string::npos);
     CHECK(send(body, "arm", 10) == "ERR arm jaw_limits_unqualified");
     CHECK(!body.state().armed && !body.state().servos_attached &&
@@ -4974,8 +4974,71 @@ static void installed_imu_setup_is_local_and_requires_fresh_recovery() {
   CHECK(!body.imu_attitude_configured());
 }
 
+static void status_reports_full_width_acquisitions_without_truncation() {
+  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded);
+  // Seed lifetime counters near rollover without billions of synthetic events.
+  auto& state = const_cast<desk_robot::State&>(body.state());
+  state.touch_count = state.touch_taps = state.touch_double_taps =
+      state.touch_holds = UINT32_MAX;
+  state.cap_events = state.bumper_events = state.reed_events =
+      state.pir_events = UINT32_MAX;
+  for (unsigned i = 0; i < 3; ++i) {
+    state.side_present[i] = state.side_valid[i] = true;
+    state.side_mm[i] = UINT16_MAX;
+    state.side_at_ms[i] = 1;
+  }
+  const auto status = send(body, "status", UINT32_MAX);
+  CHECK(status.front() == '{' && status.back() == '}');
+  CHECK(status.find("\"tap_count\":4294967295") != std::string::npos);
+  CHECK(status.find("\"age_ms\":[4294967294,4294967294,4294967294]") !=
+        std::string::npos);
+  CHECK(status.find("\"setup\":{\"imu\":false,\"lift\":false,\"grip\":false}") !=
+        std::string::npos);
+  char small[40]{};
+  body.execute("status", 6, UINT32_MAX, small, sizeof(small));
+  CHECK(std::string(small) == "ERR status response_too_long");
+}
+
+static void wheel_arming_does_not_require_or_attach_unconfigured_servos() {
+  desk_robot::CliffGuard guard;
+  CHECK(guard.configure(config()));
+  fresh(guard, 10);
+  CHECK(guard.try_rearm(10));
+  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
+  body.require_lift_travel_limits(true);
+  body.require_grip_feedback(true);
+  CHECK(send(body, "status", 10).find("\"ready\":true") != std::string::npos);
+  CHECK(send(body, "arm", 10) == "ERR arm lift_limits_unqualified");
+  CHECK(send(body, "armdrive", 10) == "OK armdrive");
+  CHECK(body.state().armed && !body.state().servos_attached);
+  CHECK(send(body, "lift 100", 10) == "ERR lift actuator_disarmed");
+  CHECK(send(body, "grip 100", 10) == "ERR grip actuator_disarmed");
+  CHECK(send(body, "drive 20 20 100", 10).find("OK drive") == 0);
+  fresh(guard, 20);
+  body.tick(20);
+  CHECK(body.state().armed && !body.state().servos_attached);
+  CHECK(body.state().left == 20 && body.state().right == 20);
+  CHECK(body.state().lift == 90 && body.state().grip == 90);
+  CHECK(send(body, "halt", 20) == "OK halt");
+  body.inhibit_unqualified_motor_cutoff();
+  CHECK(send(body, "armdrive", 20) == "ERR armdrive motor_cutoff_unqualified");
+
+  desk_robot::CliffGuard other_guard;
+  CHECK(other_guard.configure(config()));
+  fresh(other_guard, 10);
+  CHECK(other_guard.try_rearm(10));
+  desk_robot::BodyControl holding(desk_robot::BodyProfile::StepperGuarded, &other_guard);
+  CHECK(send(holding, "arm", 10) == "OK arm");
+  CHECK(send(holding, "halt", 10) == "OK halt");
+  CHECK(holding.state().servos_attached);
+  CHECK(send(holding, "armdrive", 10) == "ERR armdrive actuator_hold_active");
+  CHECK(holding.state().servos_attached && !holding.state().armed);
+}
+
 int main() {
+  status_reports_full_width_acquisitions_without_truncation();
   try {
+    wheel_arming_does_not_require_or_attach_unconfigured_servos();
     installed_imu_storage_requires_owner_and_verified_write();
     installed_imu_setup_is_local_and_requires_fresh_recovery();
     desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded);
