@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from io import BytesIO
@@ -4720,6 +4721,216 @@ async def test_touch_persistence_cannot_renew_initiative_receipt(
         release.set()
         await asyncio.gather(task, return_exceptions=True)
         pet.multimodal = None
+        await pet.close()
+
+
+@pytest.mark.parametrize("store_error", [None, OSError, sqlite3.OperationalError])
+@pytest.mark.parametrize(("edge", "blocked_kind", "armed"), [
+    ("touch", "petting_zone", True),
+    ("hold", "petting_zone", True),
+    ("bumper", "petting_zone", True),
+    ("bumper", "safety_fault", True),
+    ("touch", "petting_zone", False),
+])
+async def test_body_batch_revokes_motion_before_optional_storage(
+    fleet, tmp_path, monkeypatch, edge, blocked_kind, armed, store_error,
+):
+    from desk_robot.controller import Coordinator
+    from desk_robot.simulator import SimulatedHead, SimulationVision
+
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    heads = {robot.id: SimulatedHead(robot.id) for robot in fleet.robots}
+    coordinator = Coordinator(fleet, heads, SimulationVision())
+    if armed:
+        await coordinator.operator_arm("robot-01")
+    # Controlled authenticated head transport; not a hardware-startup trial.
+    fleet.mode = "hardware"
+    body = {
+        "robot_id": "robot-01", "imu": {"boot_id": 7},
+        "safety": {"required": True, "ready": True, "fault": "none"},
+        "touch": {"active": False, "count": 0,
+                  "tap_count": 0, "double_count": 0, "hold_count": 0},
+        "extras": {"mask": 1, "bumper": False, "bumps": 0,
+                   "reed": False, "reed_count": 0, "pir": False, "pir_count": 0,
+                   "cap": 0, "cap_ok": True, "cap_events": 0},
+    }
+
+    async def status():
+        return body
+
+    heads["robot-01"].status = status
+    speaker = SimulatedSpeaker()
+    pet = PetController(
+        fleet, heads, Conversation(fleet, GroundedChat(), speaker, memory=memory),
+        memory, KeyScene(), on_local_fault=coordinator.stop_for_local_fault,
+    )
+    state = pet.states["robot-01"]
+    state.enabled, state.generation, state.quiet = True, 9, edge != "hold"
+    entered, release = asyncio.Event(), asyncio.Event()
+    store = pet._store_observation
+
+    async def blocked_store(robot_id, change, **kwargs):
+        if change.kind == blocked_kind:
+            entered.set()
+            await release.wait()
+            if store_error is not None:
+                raise store_error("fixture storage unavailable")
+        await store(robot_id, change, **kwargs)
+
+    monkeypatch.setattr(pet, "_store_observation", blocked_store)
+    await pet._touch_from_body("robot-01", 9)
+    body["extras"].update(cap=1, cap_events=1)
+    touch_key = "hold_count" if edge == "hold" else "tap_count"
+    if edge in {"touch", "hold"}:
+        body["touch"].update(count=1, **{touch_key: 1})
+    else:
+        body["extras"].update(bumper=True, bumps=1)
+    if blocked_kind == "safety_fault":
+        body["safety"].update(ready=False, fault="floor_out_of_range")
+    task = asyncio.create_task(pet._touch_from_body("robot-01", 9))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        assert not task.done()
+        assert not coordinator.has_motion_authority("robot-01")
+        assert ("halt" in heads["robot-01"].commands) is armed
+        if edge in {"touch", "hold"}:
+            assert state.last_touch_events[touch_key] == 1
+            assert state.quiet
+        else:
+            assert state.last_extra_events["bumps"] == 1
+        assert speaker.spoken == []
+        release.set()
+        await asyncio.wait_for(task, timeout=2)
+        expected = {"petting_zone", {"touch": "touch_tap", "hold": "touch_hold",
+                                    "bumper": "bumper"}[edge]}
+        if store_error is not None:
+            expected.discard(blocked_kind)
+        assert {item.kind for item in memory.recent("robot-01")} >= expected
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await pet.close()
+        await coordinator.close()
+
+
+@pytest.mark.parametrize("stop_source", ["safety", "bumper", "hold"])
+async def test_body_batch_retirement_cannot_touch_new_generation(
+    fleet, tmp_path, monkeypatch, stop_source,
+):
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    body = {
+        "touch": {"active": False, "count": 0,
+                  "tap_count": 0, "double_count": 0, "hold_count": 0},
+        "safety": {"required": True, "ready": True, "fault": "none"},
+        "extras": {"mask": 1, "bumper": False, "bumps": 0,
+                   "reed": False, "reed_count": 0, "pir": False, "pir_count": 0,
+                   "cap": 0, "cap_ok": True, "cap_events": 0},
+    }
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def status():
+        return body
+
+    async def stopping(_robot):
+        entered.set()
+        await release.wait()
+
+    speaker = SimulatedSpeaker()
+    pet = PetController(
+        fleet, {"robot-01": SimpleNamespace(status=status)},
+        Conversation(fleet, GroundedChat(), speaker, memory=memory),
+        memory, KeyScene(), on_local_fault=stopping if stop_source != "hold" else None,
+    )
+    if stop_source == "hold":
+        monkeypatch.setattr(pet, "_cancel_speech", stopping)
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 9
+    await pet._touch_from_body("robot-01", 9)
+    if stop_source == "safety":
+        body["safety"].update(ready=False, fault="floor_out_of_range")
+    body["touch"].update(count=1, hold_count=1)
+    body["extras"].update(cap=1, cap_events=1)
+    if stop_source != "hold":
+        body["extras"].update(bumper=True, bumps=1)
+    task = asyncio.create_task(pet._touch_from_body("robot-01", 9))
+    fresh_release = asyncio.Event()
+    fresh_speech = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        state.generation = 10
+        state.last_touch_count = state.last_extra_events = state.last_cap_events = None
+        state.last_extra_mask = state.last_cap_mask = None
+        state.touch_burst_counts = {}
+        fresh_speech = asyncio.create_task(fresh_release.wait())
+        pet._speech_task = fresh_speech
+        pet._speech_participants = {"robot-01"}
+        release.set()
+        await asyncio.wait_for(task, timeout=2)
+        assert state.last_touch_count is state.last_extra_events is state.last_cap_events is None
+        assert state.last_extra_mask is state.last_cap_mask is None
+        assert state.touch_burst_counts == {}
+        assert not fresh_speech.done()
+        expected = {"safety": ["safety_fault"], "bumper": ["bumper"], "hold": []}
+        assert [item.kind for item in memory.recent("robot-01")] == expected[stop_source]
+        assert speaker.spoken == []
+    finally:
+        release.set()
+        fresh_release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        if fresh_speech is not None:
+            await asyncio.gather(fresh_speech, return_exceptions=True)
+        await pet.close()
+
+
+async def test_body_batch_cleanup_failure_retains_urgent_effects_and_history(
+    fleet, tmp_path, monkeypatch,
+):
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    body = {
+        "touch": {"active": False, "count": 0,
+                  "tap_count": 0, "double_count": 0, "hold_count": 0},
+        "safety": {"required": True, "ready": True, "fault": "none"},
+        "extras": {"mask": 1, "bumper": False, "bumps": 0,
+                   "reed": False, "reed_count": 0, "pir": False, "pir_count": 0,
+                   "cap": 0, "cap_ok": True, "cap_events": 0},
+    }
+    stops, offers = [], []
+
+    async def status():
+        return body
+
+    async def stop(robot):
+        stops.append(robot)
+
+    async def failed_cleanup(_robot):
+        raise RuntimeError("decoder STOP unconfirmed")
+
+    pet = PetController(
+        fleet, {"robot-01": SimpleNamespace(status=status)},
+        Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), on_local_fault=stop,
+    )
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 9
+    pet.coordinator_jobs = {"active": SimpleNamespace(robot_id="robot-01", state="running")}
+    await pet._touch_from_body("robot-01", 9)
+    monkeypatch.setattr(pet, "_cancel_speech", failed_cleanup)
+    monkeypatch.setattr(pet, "_consider_speech", lambda *a, **kw: offers.append(a))
+    body["safety"].update(ready=False, fault="floor_out_of_range")
+    body["touch"].update(count=1, hold_count=1)
+    body["extras"].update(bumper=True, bumps=1, cap=1, cap_events=1)
+    try:
+        with pytest.raises(RuntimeError, match="decoder STOP unconfirmed") as failure:
+            await pet._touch_from_body("robot-01", 9)
+        assert stops == ["robot-01"] * 3
+        assert state.quiet and state.last_touch_events["hold_count"] == 1
+        assert {item.kind for item in memory.recent("robot-01")} == {
+            "safety_fault", "bumper", "petting_zone", "touch_hold",
+        }
+        assert any("Additional body cleanup failure" in note for note in failure.value.__notes__)
+        assert offers == []
+    finally:
+        monkeypatch.undo()
         await pet.close()
 
 
