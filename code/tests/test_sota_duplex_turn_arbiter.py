@@ -749,8 +749,7 @@ def test_handling_typed_low_g_conflict_and_attention_reconciles_order():
         gate.observe(
             _imu_sample(boot_id=1, sample_ms=1 + i),
             100.0 + i * 0.15,
-            qualified=True,
-            calibrated=True,
+            hardware=True,
         )
     assert gate.reference is not None
     saved_last_at = gate.last_at
@@ -760,7 +759,7 @@ def test_handling_typed_low_g_conflict_and_attention_reconciles_order():
     typed_alias = _imu_sample(
         boot_id=1, sample_ms=8, low_g_valid=1, low_g_irq=0, low_g_seq=0.0
     )
-    assert gate.observe(typed_alias, 99.0, qualified=True, calibrated=True) == ()
+    assert gate.observe(typed_alias, 99.0, hardware=True) == ()
     assert gate.reference is None
     assert gate.last_at == saved_last_at
 

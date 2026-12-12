@@ -4,7 +4,7 @@ Reuses the InvenSense official +/-2g and +/-250dps register scales configured
 by BerryImu.cpp and xioTechnologies/Fusion's principle that accelerometer
 orientation needs stationarity/gyro rejection. This is deliberately NOT a
 copied AHRS library or a replacement for the local cliff / tilt motor guard.
-Orientation is RELATIVE to an operator-qualified stationary startup pose;
+Orientation is RELATIVE to an stationary startup pose;
 it is NOT an absolute room pose, fall measurement, pickup or force sensor.
 
 No extra MCU polling, calibrated Euler axes, servo command or motor permit.
@@ -317,17 +317,14 @@ class HandlingGate:
         return not self._stamp_advances(sample_ms, disabled_ms)
 
     def observe(
-        self, body: dict, now: float, *, qualified: bool,
-        calibrated: bool = False,
+        self, body: dict, now: float, *, hardware: bool,
         tilt_threshold_deg: float = 38.0,
         shake_delta_mg: int = 550,
         request_elapsed_ms: float = 0.0,
     ) -> tuple[str, ...]:
-        self._validate_observation(qualified, calibrated, now, shake_delta_mg, tilt_threshold_deg)
-        if not qualified or not calibrated:
-            # Heuristic thresholds remain provisional until operator attestation.
-            # Revoking qualification clears pose, never trusted source identity.
-            # Otherwise an old conversion can seed calibration when reenabled.
+        self._validate_observation(hardware, now, shake_delta_mg, tilt_threshold_deg)
+        if not hardware:
+            # Cached simulation frames cannot seed a hardware baseline.
             self._revoke_pose_keep_acquisition()
             self._record_disabled_acquisition(body, request_elapsed_ms)
             return ()
@@ -384,11 +381,10 @@ class HandlingGate:
 
     @staticmethod
     def _validate_observation(
-        qualified: bool, calibrated: bool, now: float,
+        hardware: bool, now: float,
         shake_delta_mg: int, tilt_threshold_deg: float,
     ) -> None:
-        if (type(qualified) is not bool
-                or type(calibrated) is not bool
+        if (type(hardware) is not bool
                 or type(now) not in (int, float)
                 or not -1e15 <= now <= 1e15
                 or not math.isfinite(now)
@@ -397,7 +393,7 @@ class HandlingGate:
                 or type(tilt_threshold_deg) not in (int, float)
                 or not 25 <= tilt_threshold_deg <= 75
                 or not math.isfinite(tilt_threshold_deg)):
-            raise ValueError("Physically qualified MPU6050 thresholds required")
+            raise ValueError("Invalid MPU6050 observation parameters")
 
     def _reject_conflicting_low_g(self, imu: object) -> bool:
         # Conflicting same-acquisition native low-g metadata must revoke any
