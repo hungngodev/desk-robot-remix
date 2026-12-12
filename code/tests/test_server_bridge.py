@@ -2040,6 +2040,52 @@ async def test_real_xiaozhi_voice_events_are_authenticated_replayable_metadata(b
         assert (await client.get("/events?after=-1", headers=headers)).status == 400
 
 
+@pytest.mark.parametrize("replacement_cursor", [1, 2])
+async def test_real_events_handler_session_change_rebases_listener(
+    bridge, monkeypatch, replacement_cursor,
+):
+    import httpx
+    from desk_robot.live_voice_events import VoiceEventListener
+
+    head = conn("mac-01")
+    bridge.register(head)
+    assert bridge.record_human_voice(head, "normal")
+    delivered, aborts = [], []
+
+    async def interrupt(_robot, _kind, event):
+        delivered.append(event)
+
+    async def abort(reason):
+        aborts.append(reason)
+
+    async with TestClient(TestServer(bridge.create_app())) as server:
+        async with httpx.AsyncClient() as client:
+            listener = VoiceEventListener(
+                client, url=str(server.make_url("/")), token="s" * 40,
+                robot_ids={"robot-01", "robot-02"}, on_interrupt=interrupt,
+                on_global_interrupt=abort,
+                require_snapshot=True, require_turn_generations=True,
+            )
+            assert await listener.poll() == 0 and listener.cursor == 1
+            # Replace process-owned event state behind the actual HTTP handler.
+            monkeypatch.setattr(bridge, "BRIDGE_SESSION_ID", "b" * 12)
+            bridge.voice_event_history.clear()
+            bridge.voice_event_timestamps.clear()
+            bridge.voice_turn_generation.clear()
+            bridge.voice_event_cursor = 0
+            for _ in range(replacement_cursor):
+                assert bridge.record_human_voice(head, "normal")
+            assert await listener.poll() == 0
+            assert aborts == ["reset"] and delivered == []
+            assert listener.cursor is None and listener.monitor_ready is False
+            assert await listener.poll() == 0
+            assert listener.cursor == replacement_cursor and listener.monitor_ready is True
+            assert bridge.record_human_voice(head, "normal")
+            assert await listener.poll() == 1
+            assert delivered[0].bridge_session_id == "b" * 12
+            assert delivered[0].source_event_at_us > 0
+
+
 async def test_voice_event_turn_generations_track_each_registered_head(bridge):
     first, peer = conn("mac-01"), conn("mac-02")
     bridge.register(first)

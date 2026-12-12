@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
+
+from .json_strict import loads_strict
 
 
 def _defer_end_for_active_peer(
@@ -94,6 +95,7 @@ class VoiceEventListener:
         self.require_snapshot = require_snapshot
         self.on_voice_generations = on_voice_generations
         self.require_turn_generations = require_turn_generations
+        self._bridge_session_id: str | None = None
         self.monitor_ready = False
         # Retry failed health notifications even if local state already fell
         # silent; a failed callback must not permanently retain ready=True.
@@ -208,39 +210,6 @@ class VoiceEventListener:
         )
         response.raise_for_status()
         data = response.json()
-        headers = getattr(response, "headers", None)
-        if headers:
-            session_id = (
-                headers.get("X-Desk-Robot-Bridge-Session")
-                or headers.get("x-desk-robot-bridge-session")
-            )
-            if isinstance(session_id, str) and session_id.strip():
-                self._bridge_session_id = session_id.strip()
-            ts_raw = (
-                headers.get("X-Desk-Robot-Event-Timestamps")
-                or headers.get("x-desk-robot-event-timestamps")
-            )
-            if isinstance(ts_raw, str) and ts_raw.strip():
-                try:
-                    parsed_ts = json.loads(ts_raw)
-                except ValueError:
-                    parsed_ts = None
-                if isinstance(parsed_ts, dict):
-                    ts_store = getattr(self, "_event_timestamps_us", None)
-                    if ts_store is None:
-                        ts_store = {}
-                        self._event_timestamps_us = ts_store
-                    for k, v in parsed_ts.items():
-                        try:
-                            seq_key = int(k)
-                        except (TypeError, ValueError):
-                            continue
-                        ts_val = _int_or_none(v)
-                        if ts_val is not None:
-                            ts_store[seq_key] = ts_val
-                    while len(ts_store) > 256:
-                        oldest = next(iter(ts_store))
-                        del ts_store[oldest]
         if (not isinstance(data, dict) or type(data.get("cursor")) is not int
                 or not 0 <= data["cursor"] <= 0x7fffffffffffffff
                 or type(data.get("reset")) is not bool
@@ -279,6 +248,32 @@ class VoiceEventListener:
             not set(active).issubset(generations)
         ):
             raise ValueError("Active human VAD lacks source turn generation")
+        headers = getattr(response, "headers", None) or {}
+        session = headers.get("X-Desk-Robot-Bridge-Session")
+        if (
+            type(session) is not str or not 1 <= len(session) <= 128
+            or not session.isascii()
+            or any(not (ch.isalnum() or ch in "_-") for ch in session)
+        ):
+            raise ValueError("Invalid authenticated bridge session")
+        timestamps: dict[int, int] = {}
+        raw_timestamps = headers.get("X-Desk-Robot-Event-Timestamps")
+        if raw_timestamps is not None:
+            if type(raw_timestamps) is not str or len(raw_timestamps) > 16384:
+                raise ValueError("Invalid voice event timestamp metadata")
+            parsed = loads_strict(raw_timestamps)
+            if not isinstance(parsed, dict) or len(parsed) > 128:
+                raise ValueError("Invalid voice event timestamp metadata")
+            for key, value in parsed.items():
+                if (not key.isascii() or not key.isdecimal() or len(key) > 19
+                        or not 0 <= int(key) <= 0x7fffffffffffffff
+                        or str(int(key)) != key or type(value) is not int
+                        or not 0 <= value <= 0x7fffffffffffffff):
+                    raise ValueError("Invalid voice event timestamp metadata")
+                timestamps[int(key)] = value
+        # Response-local provenance is committed only with successful bootstrap.
+        data["_bridge_session_id"] = session
+        data["_event_timestamps_us"] = timestamps
         return data
 
     def _publish_generations(self, data: dict[str, Any] | None) -> None:
@@ -340,11 +335,12 @@ class VoiceEventListener:
             await self._reconcile_snapshot(data)
             await self._set_monitor_ready(True)
             self.cursor = data["cursor"]
+            self._bridge_session_id = data["_bridge_session_id"]
             self._stream_failed = False
             self.last_error = None
             return 0
         data = await self._fetch()
-        if data["reset"]:
+        if data["reset"] or data["_bridge_session_id"] != self._bridge_session_id:
             self._publish_generations(None)
             self._event_generation += 1
             # Safety first: a slow/failing monitoring callback must not delay
@@ -390,6 +386,15 @@ class VoiceEventListener:
                     or ("voice_turn_generation" in event and (
                         type(event["voice_turn_generation"]) is not int
                         or not 0 <= event["voice_turn_generation"] <= 0x7fffffffffffffff
+                    ))
+                    or ("bridge_session_id" in event
+                        and event["bridge_session_id"] != data["_bridge_session_id"])
+                    or ("source_event_at_us" in event and (
+                        type(event["source_event_at_us"]) is not int
+                        or not 0 <= event["source_event_at_us"] <= 0x7fffffffffffffff
+                        or (event["seq"] in data["_event_timestamps_us"]
+                            and event["source_event_at_us"]
+                            != data["_event_timestamps_us"][event["seq"]])
                     ))
                     or event.get("source") != (
                         "xiaozhi_server_vad"
@@ -455,25 +460,12 @@ class VoiceEventListener:
                     self._accepts_event_arg = accepts
                 if accepts:
                     seq = _int_or_none(event.get("seq"))
-                    ts_store = getattr(self, "_event_timestamps_us", None) or {}
-                    raw_ts = event.get("source_event_at_us")
-                    raw_session = event.get("bridge_session_id")
                     voice_event = VoiceInterruptEvent(
-                        robot_id=event["robot_id"],
-                        kind=event["kind"],
-                        seq=seq,
-                        voice_turn_generation=_int_or_none(
-                            event.get("voice_turn_generation")
-                        ),
-                        bridge_session_id=(
-                            raw_session
-                            if isinstance(raw_session, str) and raw_session
-                            else getattr(self, "_bridge_session_id", None)
-                        ),
-                        source_event_at_us=(
-                            _int_or_none(raw_ts)
-                            if raw_ts is not None
-                            else (ts_store.get(seq) if seq is not None else None)
+                        robot_id=event["robot_id"], kind=event["kind"], seq=seq,
+                        voice_turn_generation=_int_or_none(event.get("voice_turn_generation")),
+                        bridge_session_id=data["_bridge_session_id"],
+                        source_event_at_us=event.get(
+                            "source_event_at_us", data["_event_timestamps_us"].get(seq),
                         ),
                     )
                     task = asyncio.create_task(

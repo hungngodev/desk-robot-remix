@@ -4,6 +4,10 @@ import pytest
 from desk_robot.live_voice_events import VoiceEventListener
 
 
+def event_response(payload):
+    return httpx.Response(200, headers={"X-Desk-Robot-Bridge-Session": "test"}, json=payload)
+
+
 async def test_authenticated_turn_generations_precede_slow_vad_and_clear_on_reset():
     observed = []
     request_count = 0
@@ -12,13 +16,13 @@ async def test_authenticated_turn_generations_precede_slow_vad_and_clear_on_rese
         nonlocal request_count
         request_count += 1
         if request_count == 1:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 4, "events": [], "reset": False, "lost": False,
                 "active_human_robots": [],
                 "voice_turn_generations": {"robot-01": 5, "robot-02": 3},
             })
         if request_count == 2:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 5, "reset": False, "lost": False,
                 "active_human_robots": ["robot-01"],
                 "voice_turn_generations": {"robot-01": 6, "robot-02": 3},
@@ -28,12 +32,12 @@ async def test_authenticated_turn_generations_precede_slow_vad_and_clear_on_rese
                 }],
             })
         if request_count == 3:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 1, "events": [], "reset": True, "lost": False,
                 "active_human_robots": [],
                 "voice_turn_generations": {"robot-01": 0, "robot-02": 0},
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 1, "events": [], "reset": False, "lost": False,
             "active_human_robots": [],
             "voice_turn_generations": {"robot-01": 0, "robot-02": 0},
@@ -79,7 +83,7 @@ async def test_strict_turn_generation_bootstrap_rejects_untrusted_provenance(
     generations,
 ):
     def mock(request):
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 4, "events": [], "reset": False, "lost": False,
             "active_human_robots": [],
             **({} if generations is None else {"voice_turn_generations": generations}),
@@ -135,10 +139,10 @@ async def test_mac_preempts_real_human_interruptions_once():
         assert request.headers["Authorization"] == "Bearer " + "s" * 32
         assert request.url.path == "/events"
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 2, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 4, "reset": False, "lost": False,
             "events": [
                 {"seq": 3, "robot_id": "robot-01",
@@ -164,10 +168,10 @@ async def test_gap_preempts_all_robot_speech_and_rebaselines():
     sent = []
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 2, "events": [], "lost": False, "reset": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 140, "events": [], "lost": True, "reset": False,
         })
     async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
@@ -202,10 +206,10 @@ async def test_bad_event_source_is_not_fabricated_voice(event):
     calls = []
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 2, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 3, "events": [event], "reset": False, "lost": False,
         })
     async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
@@ -227,14 +231,14 @@ async def test_restart_never_replays_old_server_voice():
         nonlocal count
         count += 1
         if count == 1:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 87, "events": [], "reset": False, "lost": False,
             })
         if count == 2:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 1, "events": [], "reset": True, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 1, "events": [], "reset": False, "lost": False,
         })
     delivered = []
@@ -265,7 +269,7 @@ async def test_event_transport_failure_preempts_once_until_recovered():
         nonlocal requests
         requests += 1
         if requests == 1:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 4, "events": [], "reset": False, "lost": False,
             })
         return httpx.Response(503, json={"error": "temporarily unavailable"})
@@ -299,10 +303,10 @@ async def test_idle_speech_start_uses_current_xiaozhi_vad_not_fake_aec():
 
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 2, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 3, "reset": False, "lost": False,
             "events": [{
                 "seq": 3, "robot_id": "robot-01",
@@ -328,10 +332,10 @@ async def test_shared_fleet_audio_is_preempted_only_once_on_event_gap():
 
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 1, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 100, "events": [], "reset": False, "lost": True,
         })
 
@@ -361,14 +365,14 @@ async def test_monitor_health_is_lost_on_gap_until_authenticated_resumption():
         nonlocal polls
         polls += 1
         if polls == 1:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 5, "events": [], "reset": False, "lost": False,
             })
         if polls == 2:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 19, "events": [], "reset": False, "lost": True,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 19, "events": [], "reset": False, "lost": False,
         })
 
@@ -407,7 +411,7 @@ async def test_hardware_monitor_refuses_legacy_or_null_voice_snapshot():
     ):
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(
-                lambda request, payload=payload: httpx.Response(200, json=payload)
+                lambda request, payload=payload: event_response(payload)
             )
         ) as client:
             async def deliver(robot_id, kind):
@@ -431,7 +435,7 @@ async def test_current_vad_snapshot_survives_missed_start_at_bootstrap():
         nonlocal requests
         requests += 1
         active = ["robot-02"] if requests == 1 else []
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 12, "events": [], "reset": False, "lost": False,
             "active_human_robots": active,
         })
@@ -456,7 +460,7 @@ async def test_current_vad_snapshot_survives_missed_start_at_bootstrap():
 
 async def test_rejects_unrecognized_robot_in_live_vad_snapshot():
     def mock(request):
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 5, "events": [], "reset": False, "lost": False,
             "active_human_robots": ["robot-forged"],
         })
@@ -475,10 +479,10 @@ async def test_idle_speech_end_event_is_authenticated_and_ordered():
     delivered = []
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 10, "events": [], "reset": False, "lost": False
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 12, "reset": False, "lost": False,
             "events": [
                 {"seq": 11, "robot_id": "robot-01", "kind": "speech_start",
@@ -560,10 +564,10 @@ async def test_voice_callback_failure_silences_fleet_without_terminating_watcher
 
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 1, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 2, "reset": False, "lost": False,
             "events": [{
                 "seq": 2, "robot_id": "robot-01", "kind": "normal",
@@ -618,7 +622,7 @@ async def test_failed_global_abort_is_retried_while_voice_stream_is_unavailable(
 
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 1, "events": [], "reset": False, "lost": False,
             })
         return httpx.Response(503, json={"error": "offline"})
@@ -675,7 +679,7 @@ async def test_recovered_transport_cannot_bypass_unconfirmed_global_abort():
         requests += 1
         if requests == 2:
             return httpx.Response(503, json={"error": "temporarily unavailable"})
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 4, "events": [], "reset": False, "lost": False,
         })
 
@@ -826,7 +830,7 @@ async def test_failed_bootstrap_snapshot_does_not_consume_cursor():
     def mock(request):
         requests.append(dict(request.url.params))
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 10, "events": [], "reset": False, "lost": False,
                 "active_human_robots": ["robot-01"],
             })
@@ -864,7 +868,7 @@ async def test_failed_bootstrap_health_notification_retries_bootstrap():
     def mock(request):
         requests.append(dict(request.url.params))
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 7, "events": [], "reset": False, "lost": False,
             })
         raise AssertionError("Failed bootstrap must not switch to event polling")
@@ -1031,10 +1035,10 @@ async def test_gap_audio_preempts_before_failed_monitor_notification(event_name)
         nonlocal requests
         requests += 1
         if requests == 1:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 5, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 6, "events": [],
             "reset": event_name == "reset",
             "lost": event_name == "gap",
@@ -1082,7 +1086,7 @@ async def test_voice_stream_outage_preempts_while_health_callback_is_stalled():
         nonlocal requests
         requests += 1
         if requests == 1:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 2, "events": [], "reset": False, "lost": False,
             })
         return httpx.Response(503, json={"error": "head offline"})
@@ -1128,10 +1132,10 @@ async def test_one_stalled_xiaozhi_event_never_duplicates_its_interrupt():
 
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 9, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 10, "reset": False, "lost": False,
             "events": [{
                 "seq": 10, "robot_id": "robot-01",
@@ -1176,10 +1180,10 @@ async def test_failed_xiaozhi_event_interrupt_is_retryable_without_cursor_loss()
 
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 5, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 6, "reset": False, "lost": False,
             "events": [{
                 "seq": 6, "robot_id": "robot-01",
@@ -1252,7 +1256,7 @@ async def test_repeated_fleet_fallback_does_not_duplicate_unresponsive_head():
             )
 
 
-@pytest.mark.parametrize("rebase_kind", ["reset", "gap"])
+@pytest.mark.parametrize("rebase_kind", ["reset", "gap", "session"])
 async def test_reset_or_gap_cannot_reuse_old_vad_callback_ack(rebase_kind):
     """Same numerical seq from a new server epoch must run a NEW callback.
 
@@ -1267,24 +1271,30 @@ async def test_reset_or_gap_cannot_reuse_old_vad_callback_ack(rebase_kind):
     ordinary_polls = 0
     aborted = []
 
+    def response(data):
+        headers = {"X-Desk-Robot-Bridge-Session": "test"}
+        if rebase_kind == "session":
+            headers["X-Desk-Robot-Bridge-Session"] = "B" if ordinary_polls >= 2 else "A"
+        return httpx.Response(200, json=data, headers=headers)
+
     def mock(request):
         nonlocal ordinary_polls
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return response({
                 "cursor": 0, "events": [], "reset": False, "lost": False,
             })
         ordinary_polls += 1
         if ordinary_polls == 2:
-            return httpx.Response(200, json={
+            return response({
                 "cursor": 0, "events": [],
                 "reset": rebase_kind == "reset",
                 "lost": rebase_kind == "gap",
             })
         if ordinary_polls == 3 and rebase_kind == "gap":
-            return httpx.Response(200, json={
+            return response({
                 "cursor": 0, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return response({
             "cursor": 1, "reset": False, "lost": False,
             "events": [{
                 "seq": 1, "robot_id": "robot-01",
@@ -1317,9 +1327,9 @@ async def test_reset_or_gap_cannot_reuse_old_vad_callback_ack(rebase_kind):
                 await watcher.poll()
             assert entered.is_set() and watcher.cursor == 0
             assert await watcher.poll() == 0
-            assert aborted == [rebase_kind]
+            assert aborted == ["gap" if rebase_kind == "gap" else "reset"]
             assert watcher.monitor_ready is False
-            expected_cursor = None if rebase_kind == "reset" else 0
+            expected_cursor = 0 if rebase_kind == "gap" else None
             assert watcher.cursor == expected_cursor
 
             # Neither an empty bootstrap after reset nor an empty normal
@@ -1332,7 +1342,7 @@ async def test_reset_or_gap_cannot_reuse_old_vad_callback_ack(rebase_kind):
 
             release.set()
             await asyncio.wait_for(watcher._event_task, timeout=1)
-            if rebase_kind == "reset":
+            if rebase_kind != "gap":
                 assert await watcher.poll() == 0
                 assert watcher.cursor == 0
             assert await watcher.poll() == 1
@@ -1344,6 +1354,184 @@ async def test_reset_or_gap_cannot_reuse_old_vad_callback_ack(rebase_kind):
             release.set()
             if watcher._event_task is not None:
                 await asyncio.wait_for(watcher._event_task, timeout=1)
+
+
+@pytest.mark.parametrize("new_cursor", [7, 8])
+@pytest.mark.parametrize("failed_abort", [False, True])
+async def test_session_change_rebases_equal_or_greater_cursor_before_ack(new_cursor, failed_abort):
+    session, cursor = ["A"], [7]
+    fail = [failed_abort]
+    aborts, delivered = [], []
+
+    def mock(request):
+        events = []
+        if not request.url.params.get("bootstrap") and cursor[0] > 7:
+            events = [{"seq": 8, "robot_id": "robot-01", "kind": "normal",
+                       "source": "xiaozhi_aec_vad"}]
+        return httpx.Response(200, headers={"X-Desk-Robot-Bridge-Session": session[0]}, json={
+            "cursor": cursor[0], "events": events, "reset": False, "lost": False,
+        })
+
+    async def interrupt(*event):
+        delivered.append(event)
+
+    async def abort(reason):
+        aborts.append(reason)
+        if fail[0]:
+            raise RuntimeError("shared abort unconfirmed")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
+        listener = VoiceEventListener(
+            client, url="http://127.0.0.1:8766", token="s" * 32,
+            robot_ids={"robot-01"}, on_interrupt=interrupt, on_global_interrupt=abort,
+        )
+        await listener.poll()
+        session[0], cursor[0] = "B", new_cursor
+        if failed_abort:
+            with pytest.raises(RuntimeError, match="shared abort unconfirmed"):
+                await listener.poll()
+            assert listener.cursor == 7 and listener._bridge_session_id == "A"
+            assert listener.monitor_ready is False
+            fail[0] = False
+        assert await listener.poll() == 0
+        assert listener.cursor is None and listener.monitor_ready is False
+        assert listener._bridge_session_id == "A"
+        assert aborts == ["reset"] * (2 if failed_abort else 1)
+        assert delivered == []
+        assert await listener.poll() == 0
+        assert listener.cursor == new_cursor and listener.monitor_ready is True
+        assert listener._bridge_session_id == "B"
+
+
+async def test_voice_event_timestamps_do_not_cross_bridge_sessions():
+    import json
+
+    def response(session, cursor, *, event=False, timestamp=None):
+        events = ([{"seq": 1, "robot_id": "robot-01", "kind": "normal",
+                    "source": "xiaozhi_aec_vad"}] if event else [])
+        return httpx.Response(200, json={
+            "cursor": cursor, "events": events, "reset": False, "lost": False,
+        }, headers={
+            "X-Desk-Robot-Bridge-Session": session,
+            "X-Desk-Robot-Event-Timestamps": json.dumps({"1": timestamp} if timestamp else {}),
+        })
+
+    responses = iter([
+        response("A", 0), response("A", 1, event=True, timestamp=100),
+        response("B", 0), response("B", 0), response("B", 1, event=True),
+    ])
+    deliveries = []
+
+    async def interrupt(_robot, _kind, event):
+        deliveries.append((event.bridge_session_id, event.source_event_at_us))
+
+    async def abort(_reason):
+        pass
+
+    transport = httpx.MockTransport(lambda _r: next(responses))
+    async with httpx.AsyncClient(transport=transport) as client:
+        listener = VoiceEventListener(
+            client, url="http://127.0.0.1:8766", token="s" * 32,
+            robot_ids={"robot-01"}, on_interrupt=interrupt, on_global_interrupt=abort,
+        )
+        for _ in range(5):
+            await listener.poll()
+    assert deliveries == [("A", 100), ("B", None)]
+
+
+async def test_malformed_new_session_response_cannot_change_committed_identity():
+    count = 0
+
+    def mock(_request):
+        nonlocal count
+        count += 1
+        return httpx.Response(200, json={
+            "cursor": 0 if count == 1 else "invalid", "events": [],
+            "reset": False, "lost": False,
+        }, headers={"X-Desk-Robot-Bridge-Session": "A" if count == 1 else "B"})
+
+    async def interrupt(*_event):
+        raise AssertionError("Malformed input must not reach the callback")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
+        listener = VoiceEventListener(
+            client, url="http://127.0.0.1:8766", token="s" * 32,
+            robot_ids={"robot-01"}, on_interrupt=interrupt,
+        )
+        await listener.poll()
+        with pytest.raises(ValueError, match="Malformed"):
+            await listener.poll()
+        assert listener._bridge_session_id == "A" and listener.cursor == 0
+
+
+@pytest.mark.parametrize(("session", "timestamps"), [
+    (None, None), ("", None), ("bridgé", None), ("a" * 129, None),
+    ("A", '{"1":true}'), ("A", '{"1":-1}'), ("A", '{"01":100}'),
+    ("A", '{"1":100,"1":200}'),
+])
+async def test_required_bridge_provenance_fails_closed(session, timestamps):
+    headers = {}
+    if session is not None:
+        headers["X-Desk-Robot-Bridge-Session"] = session
+    if timestamps is not None:
+        headers["X-Desk-Robot-Event-Timestamps"] = timestamps
+
+    async def interrupt(*_event):
+        raise AssertionError("Invalid provenance reached physical callback")
+
+    def mock(_request):
+        return httpx.Response(200, headers=httpx.Headers(headers, encoding="utf-8"), json={
+            "cursor": 0, "events": [], "reset": False, "lost": False,
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
+        listener = VoiceEventListener(
+            client, url="http://127.0.0.1:8766", token="s" * 32,
+            robot_ids={"robot-01"}, on_interrupt=interrupt,
+        )
+        with pytest.raises(ValueError):
+            await listener.poll()
+        assert listener.cursor is None and listener.monitor_ready is False
+        assert listener._bridge_session_id is None
+
+
+@pytest.mark.parametrize(("extra", "accepted"), [
+    ({"bridge_session_id": "A", "source_event_at_us": 100}, True),
+    ({"bridge_session_id": "B"}, False),
+    ({"source_event_at_us": 101}, False),
+    ({"source_event_at_us": "100"}, False),
+])
+async def test_inline_event_metadata_cannot_override_response_provenance(extra, accepted):
+    count = 0
+    delivered = []
+
+    def mock(_request):
+        nonlocal count
+        count += 1
+        event = {"seq": 1, "robot_id": "robot-01", "kind": "normal",
+                 "source": "xiaozhi_aec_vad", **extra}
+        return httpx.Response(200, headers={
+            "X-Desk-Robot-Bridge-Session": "A", "X-Desk-Robot-Event-Timestamps": '{"1":100}',
+        }, json={"cursor": 0 if count == 1 else 1, "events": [] if count == 1 else [event],
+                 "reset": False, "lost": False})
+
+    async def interrupt(_robot, _kind, event):
+        delivered.append(event)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
+        listener = VoiceEventListener(
+            client, url="http://127.0.0.1:8766", token="s" * 32,
+            robot_ids={"robot-01"}, on_interrupt=interrupt,
+        )
+        await listener.poll()
+        if accepted:
+            assert await listener.poll() == 1
+            assert delivered[0].bridge_session_id == "A"
+            assert delivered[0].source_event_at_us == 100
+        else:
+            with pytest.raises(ValueError):
+                await listener.poll()
+            assert listener.cursor == 0 and delivered == []
 
 
 async def test_empty_replay_cannot_hide_current_unacknowledged_voice_event():
@@ -1358,10 +1546,10 @@ async def test_empty_replay_cannot_hide_current_unacknowledged_voice_event():
         nonlocal requests
         requests += 1
         if requests in (1, 3):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 0, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 1, "reset": False, "lost": False,
             "events": [{
                 "seq": 1, "robot_id": "robot-01",
@@ -1417,10 +1605,10 @@ async def test_invalid_later_voice_event_has_no_partial_interrupt_side_effects(b
 
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 2, "events": [], "reset": False, "lost": False,
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 4, "reset": False, "lost": False,
             "events": [
                 {"seq": 3, "robot_id": "robot-01", "kind": "speech_start",
@@ -1453,11 +1641,11 @@ async def test_failed_speech_snapshot_retries_without_replaying_acked_interrupt(
 
     def mock(request):
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 8, "events": [], "reset": False, "lost": False,
                 "active_human_robots": [],
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 9, "reset": False, "lost": False,
             "events": [{"seq": 9, "robot_id": "robot-01",
                         "kind": "speech_start", "source": "xiaozhi_server_vad"}]
@@ -1554,7 +1742,7 @@ async def test_real_runtime_bootstrap_never_accepts_unacknowledged_speaker_stop(
         requests.append(dict(request.url.params))
         if request.url.params.get("bootstrap") != "1":
             raise AssertionError("Cannot accept events until human STOP is acknowledged")
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 19, "events": [], "reset": False, "lost": False,
             "active_human_robots": ["robot-01"],
         })
@@ -1656,7 +1844,7 @@ async def test_old_end_cannot_release_newer_active_xiaozhi_human_turn():
     ]
     events, active_states = [], []
     def mock(request):
-        return httpx.Response(200, json=responses.pop(0))
+        return event_response(responses.pop(0))
 
     async def on_event(robot_id, kind):
         events.append((robot_id, kind))
@@ -1689,12 +1877,12 @@ async def test_legacy_end_without_generation_is_not_silently_dropped():
         nonlocal polls
         polls += 1
         if polls == 1:
-            return httpx.Response(200, json={
+            return event_response({
                 "cursor": 3, "events": [], "reset": False, "lost": False,
                 "active_human_robots": [],
                 "voice_turn_generations": {"robot-01": 4},
             })
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 4, "reset": False, "lost": False,
             "active_human_robots": ["robot-01"],
             "voice_turn_generations": {"robot-01": 5},
@@ -1775,7 +1963,7 @@ async def test_cross_peer_vad_handoff_never_opens_fleet_floor():
         assert active, "obsolete end briefly opened the fleet speech floor"
 
     def mock(request):
-        return httpx.Response(200, json=responses.pop(0))
+        return event_response(responses.pop(0))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
         listener = VoiceEventListener(
@@ -1850,7 +2038,7 @@ async def test_human_vad_flushes_every_fleet_audio_owner_before_cursor_ack(
         assert request.headers["Authorization"] == "Bearer " + "s" * 32
         assert request.url.path == "/events"
         bootstrap = request.url.params.get("bootstrap") == "1"
-        return httpx.Response(200, json={
+        return event_response({
             "cursor": 10 if bootstrap else 11,
             "reset": False, "lost": False,
             "active_human_robots": [] if bootstrap else [addressed],
