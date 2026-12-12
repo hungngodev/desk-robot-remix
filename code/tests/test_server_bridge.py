@@ -2063,7 +2063,7 @@ async def test_real_events_handler_session_change_rebases_listener(
             listener = VoiceEventListener(
                 client, url=str(server.make_url("/")), token="s" * 40,
                 robot_ids={"robot-01", "robot-02"}, on_interrupt=interrupt,
-                on_global_interrupt=abort, require_bridge_session=True,
+                on_global_interrupt=abort,
                 require_snapshot=True, require_turn_generations=True,
             )
             assert await listener.poll() == 0 and listener.cursor == 1

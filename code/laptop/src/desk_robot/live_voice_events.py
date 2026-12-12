@@ -82,11 +82,9 @@ class VoiceEventListener:
         require_snapshot: bool = False,
         on_voice_generations: Callable[[dict[str, int] | None], None] | None = None,
         require_turn_generations: bool = False,
-        require_bridge_session: bool = False,
     ) -> None:
         if (not robot_ids or len(token) < 24 or type(require_snapshot) is not bool
-                or type(require_turn_generations) is not bool
-                or type(require_bridge_session) is not bool):
+                or type(require_turn_generations) is not bool):
             raise ValueError("Known robot IDs and private speech token required")
         self.client, self.url, self.token = client, url.rstrip("/"), token
         self.robot_ids = frozenset(robot_ids)
@@ -97,7 +95,6 @@ class VoiceEventListener:
         self.require_snapshot = require_snapshot
         self.on_voice_generations = on_voice_generations
         self.require_turn_generations = require_turn_generations
-        self.require_bridge_session = require_bridge_session
         self._bridge_session_id: str | None = None
         self.monitor_ready = False
         # Retry failed health notifications even if local state already fell
@@ -253,14 +250,12 @@ class VoiceEventListener:
             raise ValueError("Active human VAD lacks source turn generation")
         headers = getattr(response, "headers", None) or {}
         session = headers.get("X-Desk-Robot-Bridge-Session")
-        if session is not None and (
+        if (
             type(session) is not str or not 1 <= len(session) <= 128
             or not session.isascii()
             or any(not (ch.isalnum() or ch in "_-") for ch in session)
         ):
             raise ValueError("Invalid authenticated bridge session")
-        if self.require_bridge_session and session is None:
-            raise ValueError("Authenticated bridge session required")
         timestamps: dict[int, int] = {}
         raw_timestamps = headers.get("X-Desk-Robot-Event-Timestamps")
         if raw_timestamps is not None:
