@@ -360,6 +360,7 @@ async def test_proactive_context_filters_old_peer_stories_without_sharing(
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
     pet = isolated_pet(settings)
     pet.memory = memory
+    pet.conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
     rid = "robot-02"
     assert memory.remember(
         rid, "peer_key", "Secret silver key story", kind="key",

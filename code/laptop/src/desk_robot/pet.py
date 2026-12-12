@@ -4844,29 +4844,29 @@ class PetController:
             # A policy clock is not a topical observation. Reuse recent and
             # operator-curated context without searching SQLite for a fake
             # activity event that never happened.
-            recent_memory, core_memory = await asyncio.wait_for(
-                asyncio.gather(
-                    asyncio.to_thread(self.memory.recent, robot_id, limit=12),
-                    asyncio.to_thread(
+            async with asyncio.timeout(2.0):
+                recent_memory, core_memory = await asyncio.gather(
+                    self.conversation._run_tracked_memory_read(
+                        self.memory.recent, robot_id, limit=12,
+                    ),
+                    self.conversation._run_tracked_memory_read(
                         self.memory.core_facts, robot_id, limit=6
                     ),
-                ),
-                timeout=2.0,
-            )
+                )
             relevant_memory = []
         else:
-            recent_memory, relevant_memory, core_memory = await asyncio.wait_for(
-                asyncio.gather(
-                    asyncio.to_thread(self.memory.recent, robot_id, limit=12),
-                    asyncio.to_thread(
+            async with asyncio.timeout(2.0):
+                recent_memory, relevant_memory, core_memory = await asyncio.gather(
+                    self.conversation._run_tracked_memory_read(
+                        self.memory.recent, robot_id, limit=12,
+                    ),
+                    self.conversation._run_tracked_memory_read(
                         self.memory.search, robot_id, change.description, limit=3
                     ),
-                    asyncio.to_thread(
+                    self.conversation._run_tracked_memory_read(
                         self.memory.core_facts, robot_id, limit=6
                     ),
-                ),
-                timeout=2.0,
-            )
+                )
         if (private_memory_allowed
                 and (not self.settings.voice_memory_tools_enabled
                      or self.settings.voice_memory_consent_generation
@@ -5412,7 +5412,7 @@ class PetController:
                 )
             else:
                 receipt = await self._proactive_tool_receipt(robot_id, tool)
-        except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError):
+        except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error):
             state.suppressed += 1
             state.last_initiative_suppression = (
                 "read_only_tool_unavailable" if model_context_permitted()

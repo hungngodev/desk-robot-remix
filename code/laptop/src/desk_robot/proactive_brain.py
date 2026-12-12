@@ -71,8 +71,15 @@ def available_proactive_tools(owner: Any, _robot_id: str) -> tuple[str, ...]:
 def _bounded_proactive_receipt(
     robot_id: str, source: str, selected: ProactiveContextData,
 ) -> ProactiveContextReceipt:
-    encoded = json.dumps(selected, ensure_ascii=True, allow_nan=False)
-    if not selected or len(encoded) > 1400:
+    if not selected:
+        raise RuntimeError("No bounded authenticated tool evidence")
+    rows = selected.get("memory_recall", {}).get("episodes")
+    if rows is None:
+        rows = selected.get("spatial_recall", {}).get("sightings")
+    while len(json.dumps(selected, ensure_ascii=True, allow_nan=False)) > 1400:
+        if isinstance(rows, list) and len(rows) > 1:
+            rows.pop()
+            continue
         raise RuntimeError("No bounded authenticated tool evidence")
     return {
         "robot_id": robot_id,
@@ -120,13 +127,12 @@ async def proactive_memory_recall_receipt(
         core = memory.core_facts(robot_id, limit=6)
         episodes = (
             memory.search(robot_id, clean_query, own_only=own_only, limit=3)
-            if clean_query else []
+            if clean_query else memory.recent(robot_id, own_only=own_only, limit=3)
         )
-        if not episodes:
-            episodes = memory.recent(robot_id, own_only=own_only, limit=3)
         return list(core), list(episodes)
 
-    core, episodes = await asyncio.wait_for(asyncio.to_thread(_read), timeout=1.5)
+    async with asyncio.timeout(1.5):
+        core, episodes = await owner.conversation._run_tracked_memory_read(_read)
     rev_after_map = getattr(
         getattr(owner, "conversation", None), "_private_memory_generation", None,
     )
@@ -204,7 +210,8 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
     hardware = _is_hardware(settings)
     seen: dict[str, dict[str, object]] = {}
     newer_not_seen: dict[str, float] = {}
-    for ev in reversed(getattr(rstate, "observations", ())):
+    observations = []
+    for ev in getattr(rstate, "observations", ()):
         if (
             not isinstance(ev, ObjectEvidence)
             or ev.robot_id != robot_id
@@ -219,17 +226,23 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
             or not is_nonnegative_finite_number(ev.seen_at_wall_s)
         ):
             continue
-        label = ev.label.strip()[:40]
-        key = label.lower()
-        if not key or key in seen:
+        observations.append(ev)
+
+    # Inference completion order can differ from acquisition order.
+    observations.sort(key=lambda ev: (
+        ev.frame_seq or 0, ev.source == "camera_seen", ev.receipt_us or 0,
+    ), reverse=True)
+    for ev in observations:
+        label = ev.label
+        if not label or label in seen:
             continue
         if ev.source == "camera_not_seen":
-            newer_not_seen.setdefault(key, ev.seen_at_wall_s)
+            newer_not_seen.setdefault(label, ev.seen_at_wall_s)
             continue
         if (ev.source != "camera_seen" or not is_nonnegative_finite_number(ev.confidence)
                 or ev.confidence > 1):
             continue
-        seen[key] = {
+        seen[label] = {
             "label": label,
             "floor_mm": list(ev.floor_mm) if ev.floor_mm is not None else None,
             "projection_qualified": ev.projection_qualified,
@@ -243,7 +256,7 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
             "camera_grant": ev.camera_grant,
             "epoch": ev.epoch,
             "current_presence": "unknown",
-            "newer_camera_not_seen_at_wall_s": newer_not_seen.get(key),
+            "newer_camera_not_seen_at_wall_s": newer_not_seen.get(label),
         }
         if len(seen) >= 3:
             break
