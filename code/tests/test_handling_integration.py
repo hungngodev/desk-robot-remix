@@ -43,8 +43,6 @@ async def test_qualified_real_wroom_imu_slow_lift_reaches_only_own_memory(tmp_pa
         Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
     )
     settings.mode = "hardware"
-    settings.robots[0].handling_interactions_qualified = True
-    settings.robots[0].handling_thresholds_calibrated = True
     settings.robots[0].handling_tilt_threshold_deg = threshold
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
     conversation = Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory)
@@ -111,16 +109,14 @@ async def test_qualified_real_wroom_imu_slow_lift_reaches_only_own_memory(tmp_pa
         await pet.close()
 
 
-async def test_unqualified_imu_never_creates_physical_fact_or_camera_trigger(tmp_path):
-    async def run_sequence(qualified: bool, calibrated: bool = False):
+async def test_simulated_imu_never_creates_physical_fact_or_camera_trigger(tmp_path):
+    async def run_sequence(mode: str):
         settings = load_settings(
             Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
         )
-        settings.mode = "hardware"
-        settings.robots[0].handling_interactions_qualified = qualified
-        settings.robots[0].handling_thresholds_calibrated = calibrated
+        settings.mode = mode
         memory = MemoryStore(
-            tmp_path / f"q_{qualified}_{calibrated}", [robot.id for robot in settings.robots]
+            tmp_path / mode, [robot.id for robot in settings.robots]
         )
         conversation = Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory)
         pet = PetController(settings, {}, conversation, memory, NoneVision())
@@ -156,16 +152,14 @@ async def test_unqualified_imu_never_creates_physical_fact_or_camera_trigger(tmp
         finally:
             await pet.close()
 
-    ref_unq, events_unq, mem_unq, seen_unq, motor_unq = await run_sequence(False)
+    ref_unq, events_unq, mem_unq, seen_unq, motor_unq = await run_sequence("simulation")
     assert ref_unq is None
     assert events_unq == 0
     assert mem_unq == 0
     assert seen_unq == []
     assert motor_unq is False
 
-    # Interaction opt-in alone cannot promote the default thresholds.
-    assert await run_sequence(True) == (None, 0, 0, [], False)
-    ref_q, events_q, mem_q, seen_q, motor_q = await run_sequence(True, True)
+    ref_q, events_q, mem_q, seen_q, motor_q = await run_sequence("hardware")
     assert ref_q is not None
     assert events_q == 1
     assert mem_q == 1
@@ -177,8 +171,6 @@ async def test_body_poll_counts_transport_age_before_handling_memory(tmp_path):
         Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
     )
     settings.mode = "hardware"
-    settings.robots[0].handling_interactions_qualified = True
-    settings.robots[0].handling_thresholds_calibrated = True
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
     conversation = Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory)
     frame = status()
@@ -244,8 +236,6 @@ async def test_drx062_fault_handling_discrimination_in_active_dialogue_without_m
     )
     settings.mode = "hardware"
     settings.voice_memory_tools_enabled = False
-    settings.robots[0].handling_interactions_qualified = True
-    settings.robots[0].handling_thresholds_calibrated = True
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
     speaker = SimulatedSpeaker()
     conversation = Conversation(settings, NoneChat(), speaker, memory=memory)
@@ -284,20 +274,29 @@ async def test_drx062_fault_handling_discrimination_in_active_dialogue_without_m
         attention.begin_topic("robot-01", "Planning lunch recipes", _time.monotonic())
 
         # 1. Slow upright lift candidate: multi-cliff floor loss + upright qualified IMU.
-        await pet._observe_body_safety("robot-01", 12, {
+        frame = {
+            **status(),
             "safety": {"required": True, "ready": False, "fault": "floor_out_of_range", "sensor": 0},
             "ranges": {"valid_mask": 0x1F, "age_ms": [20] * 5, "mm": [260, 260, 260, 260, 500]},
-            "imu": {"valid": True, "age_ms": 20, "acc": [0, 0, 16384]},
-        })
+        }
+        import time
+        at = time.monotonic()
+        await pet._observe_imu("robot-01", 12, frame, received_at=at)
+        await pet._observe_body_safety("robot-01", 12, frame, received_at=at)
         lift_ctx = render_live()
         assert "floor_out_of_range_upright_lift" in lift_ctx
         assert "Planning lunch recipes" in lift_ctx
         assert len(lift_ctx) <= 400
 
         # 5. Stable putdown recovery: emits context without motor rearm or forced TTS.
-        await pet._observe_body_safety("robot-01", 12, {
+        frame = {
+            **status(),
+            "ranges": {"valid_mask": 31, "age_ms": [10] * 5, "mm": [40] * 5},
             "safety": {"required": True, "ready": True, "fault": "none"},
-        })
+        }
+        at = time.monotonic()
+        await pet._observe_imu("robot-01", 12, frame, received_at=at)
+        await pet._observe_body_safety("robot-01", 12, frame, received_at=at)
         putdown_ctx = render_live()
         assert "stable_putdown" in putdown_ctx
         assert "not current telemetry" in attention.timeline(
@@ -530,3 +529,87 @@ async def test_object_labeled_jaw_grasp_and_release_integration_cycles(monkeypat
             csv_sha256=hashlib.sha256(b"actual-csv").hexdigest(),
         )
 
+
+
+@pytest.mark.parametrize(("rest", "current", "rate", "mutation", "possible"), [
+    (16384, (0, 0, 16384), 0, "", True),
+    *[(16384, (0, 0, 16384), 0, case, True) for case in (
+        "return_replay", "return_stale", "return_tilt", "return_boot",
+        "return_missing", "return_far", "return_touch",
+    )],
+    (-16384, (0, 0, -16384), 0, "", True),
+    (16384, (0, 0, -16384), 0, "", False),
+    (16384, (12000, 0, 16384), 0, "", False),
+    (16384, (0, 0, 32767), 0, "", False),
+    (16384, (0, 0, 16384), 10000, "", False),
+    (16384, (0, 0, 16384), 0, "replay", False),
+    (16384, (0, 0, 16384), 0, "reboot", False),
+    (16384, (0, 0, 16384), 0, "missing", False),
+])
+async def test_current_mount_pose_qualifies_context_without_suppressing_stop(
+    tmp_path, monkeypatch, rest, current, rate, mutation, possible,
+):
+    settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    settings.mode = "hardware"
+    rid = "robot-01"
+    memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
+    stopped = []
+
+    async def stop(robot_id):
+        stopped.append(robot_id)
+
+    frame = status()
+
+    async def read():
+        return frame
+
+    pet = PetController(
+        settings, {rid: SimpleNamespace(status=read)},
+        Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory),
+        memory, NoneVision(), on_local_fault=stop,
+    )
+    events = []
+    monkeypatch.setattr(pet, "_notify_sensor", lambda _, kind, **kw: events.append(kind))
+    state = pet.states[rid]
+    state.enabled, state.generation, state.quiet = True, 3, True
+    try:
+        for _ in range(9):
+            frame = dict(status(acc=(0, 0, rest)), robot_id=rid,
+                         safety={"required": True, "ready": True, "fault": "none"})
+            await pet._touch_from_body(rid, 3)
+        assert state.handling_gate.reference is not None
+        if mutation != "replay":
+            frame = dict(status(acc=current, gyro=(rate, 0, 0)), robot_id=rid)
+        if mutation == "reboot":
+            frame["imu"]["boot_id"] += 1
+        if mutation == "missing":
+            del frame["imu"]["gyro"]
+        frame["safety"] = {"required": True, "ready": False, "fault": "floor_out_of_range"}
+        frame["ranges"] = {"valid_mask": 31, "age_ms": [10] * 5, "mm": [220] * 5}
+        await pet._touch_from_body(rid, 3)
+        assert stopped == [rid]
+        assert (state.lift_reference is not None) is possible
+        if possible:
+            if mutation == "return_touch":
+                frame = dict(status(), robot_id=rid,
+                             safety={"required": True, "ready": False, "fault": "touch_active"})
+                await pet._touch_from_body(rid, 3)
+            if mutation != "return_replay":
+                frame = dict(status(acc=(0, 0, rest)), robot_id=rid)
+            if mutation == "return_stale":
+                frame["imu"]["age_ms"] = 201
+            if mutation == "return_tilt":
+                frame["imu"]["acc"] = [16384, 0, 0]
+            if mutation == "return_boot":
+                frame["imu"]["boot_id"] += 1
+            if mutation == "return_missing":
+                del frame["imu"]
+            frame["safety"] = {"required": True, "ready": True, "fault": "none"}
+            distance = 220 if mutation == "return_far" else 40
+            frame["ranges"] = {"valid_mask": 31, "age_ms": [10] * 5, "mm": [distance] * 5}
+            await pet._touch_from_body(rid, 3)
+            await pet._touch_from_body(rid, 3)
+            assert events.count("stable_putdown") == int(mutation in ("", "return_touch"))
+    finally:
+        state.enabled = False
+        await pet.close()
