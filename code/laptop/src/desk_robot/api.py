@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import inspect
 import json
 import secrets
 import time
@@ -716,26 +715,13 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                     return False
                 return True
 
-        def _accepts_voice_turn_gen() -> bool:
-            try:
-                sig = inspect.signature(visual.look)
-            except (TypeError, ValueError):
-                return False
-            return (
-                "voice_turn_generation" in sig.parameters
-                or any(
-                    p.kind is inspect.Parameter.VAR_KEYWORD
-                    for p in sig.parameters.values()
-                )
-            )
-
         try:
             if not marked_receipt:
                 return await visual.look(robot_id, request.question)
             # The owner must remain valid inside the VLM path, before it
             # publishes a visual receipt, not just after the HTTP response.
             kwargs: dict[str, object] = {"turn_is_current": turn_is_current}
-            if voice_turn_gen is not None and _accepts_voice_turn_gen():
+            if voice_turn_gen is not None:
                 kwargs["voice_turn_generation"] = voice_turn_gen
             answer = await visual.look(
                 robot_id, request.question, **kwargs,

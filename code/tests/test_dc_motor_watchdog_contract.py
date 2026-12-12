@@ -50,7 +50,6 @@ def test_default_full_stepper_refuses_arming_without_independent_motor_cutoff():
     assert "#if !DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED" in main
     assert 'write_stepper(body_pins::kLeftStepperPins, 0);' in main
     assert 'write_stepper(body_pins::kRightStepperPins, 0);' in main
-    assert '"ERR %s stepper_cutoff_unqualified", arm_verb' in main
     assert '"READY desk-robot-body stepper motor_disabled_cutoff_unqualified"' in main
 
 

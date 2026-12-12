@@ -34,7 +34,9 @@ def test_room_thread_burst_real_asyncio_loop(monkeypatch, retire):
         )
         delivered = []
         runtime.multimodal = SimpleNamespace(
-            hub=SimpleNamespace(remember_room=delivered.append),
+            hub=SimpleNamespace(
+                remember_room=lambda observation, **kwargs: delivered.append(observation),
+            ),
         )
         loop = asyncio.get_running_loop()
         schedule = loop.call_soon_threadsafe

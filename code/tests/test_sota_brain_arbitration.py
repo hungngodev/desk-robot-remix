@@ -179,7 +179,7 @@ async def test_deep_focus_social_peer_segment_fences_and_exempt_battery_speech(
         def __init__(self):
             self.replies = 0
 
-        async def proactive_decision(self, _history):
+        async def proactive_decision(self, _history, *, tools=None):
             entered_gen.set()
             await release_gen.wait()
             return {"action": "speak", "text": "Look at that key!", "mood": "none", "tool": "none"}

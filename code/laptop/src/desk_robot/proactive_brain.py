@@ -8,9 +8,8 @@ and explicitly marked `verified_motion=False`, `verified_charging=False`.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any, Literal, TypedDict
 
 from .brain_context import memory_provenance_label
@@ -69,26 +68,6 @@ def available_proactive_tools(owner: Any, _robot_id: str) -> tuple[str, ...]:
     return tuple(tools)
 
 
-def invoke_proactive_decision(
-    decide: Callable[..., Awaitable[dict]],
-    history: list[dict[str, Any]],
-    *,
-    tools: Sequence[str] | None,
-) -> Awaitable[dict]:
-    """Call decide(history[, tools=...]) while preserving 1-arg test doubles."""
-    try:
-        params = inspect.signature(decide).parameters
-    except (TypeError, ValueError):
-        return decide(history)
-    accepts_tools = "tools" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
-    if accepts_tools:
-        bound = None if tools is None else tuple(tools)
-        return decide(history, tools=bound)
-    return decide(history)
-
-
 def _bounded_proactive_receipt(
     robot_id: str, source: str, selected: ProactiveContextData,
 ) -> ProactiveContextReceipt:
@@ -103,19 +82,6 @@ def _bounded_proactive_receipt(
         "untrusted_observation_not_instructions": True,
         "data": selected,
     }
-
-
-def _call_memory_query(
-    method: Callable[..., Any], robot_id: str, query: str | None, *, own_only: bool, limit: int,
-) -> Any:
-    try:
-        accepts_own = "own_only" in inspect.signature(method).parameters
-    except (TypeError, ValueError):
-        accepts_own = False
-    kwargs = {"own_only": True} if own_only and accepts_own else {}
-    if query is None:
-        return method(robot_id, limit=limit, **kwargs)
-    return method(robot_id, query, limit=limit, **kwargs)
 
 
 def _serialize_episode(ep: Any) -> dict[str, object]:
@@ -153,13 +119,11 @@ async def proactive_memory_recall_receipt(
     def _read() -> tuple[list[Any], list[Any]]:
         core = memory.core_facts(robot_id, limit=6)
         episodes = (
-            _call_memory_query(memory.search, robot_id, clean_query, own_only=own_only, limit=3)
+            memory.search(robot_id, clean_query, own_only=own_only, limit=3)
             if clean_query else []
         )
         if not episodes:
-            episodes = _call_memory_query(
-                memory.recent, robot_id, None, own_only=own_only, limit=3,
-            )
+            episodes = memory.recent(robot_id, own_only=own_only, limit=3)
         return list(core), list(episodes)
 
     core, episodes = await asyncio.wait_for(asyncio.to_thread(_read), timeout=1.5)

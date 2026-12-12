@@ -463,7 +463,7 @@ async def test_brain_arbiter_regions_receptivity_and_turn_lease_wired_in_pet(fle
     release_gen = asyncio.Event()
 
     class ControllableChat:
-        async def proactive_decision(self, _history):
+        async def proactive_decision(self, _history, *, tools=None):
             entered_gen.set()
             await release_gen.wait()
             return {

@@ -1391,7 +1391,7 @@ def test_native_private_memory_revoke_during_sqlite_read_returns_no_secret(
     robot = settings.robots[0].id
 
     class RevokingMemory:
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             assert robot_id == robot
             settings.voice_memory_tools_enabled = False
             return []

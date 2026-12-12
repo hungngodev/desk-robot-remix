@@ -386,12 +386,12 @@ def test_voice_context_room_grant_is_fenced_across_sqlite(settings, change):
             settings.room_station_context_enabled = True
 
     class Memory:
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             assert robot_id == "robot-01" and limit == 6
             maybe_change("recent")
             return []
 
-        def search(self, robot_id, query, *, limit):
+        def search(self, robot_id, query, *, limit, own_only=False):
             assert robot_id == "robot-01" and query == "room" and limit == 6
             maybe_change("search")
             return []

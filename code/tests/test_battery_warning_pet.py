@@ -121,7 +121,7 @@ async def test_aux_recovery_requires_two_fresh_samples_before_resetting_dock_epi
 
 async def test_battery_warning_cooldown_survives_description_and_generation_changes(tmp_path):
     class BatteryChat:
-        async def proactive_decision(self, _history):
+        async def proactive_decision(self, _history, *, tools=None):
             return {"action": "speak", "text": "My charge is getting low."}
 
     class NoScene:

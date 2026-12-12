@@ -423,8 +423,7 @@ def _admit_voice_context(app, settings, request, robot_id, requested_tool_contex
 
 async def _read_voice_records(memory, robot_id, query, sharing_at_start):
     method = memory.recent if query is None else memory.search
-    params = __import__("inspect").signature(method).parameters
-    kwargs = {"own_only": True} if not sharing_at_start and "own_only" in params else {}
+    kwargs = {"own_only": not sharing_at_start}
     try:
         if query is None:
             return await asyncio.to_thread(method, robot_id, limit=6, **kwargs)

@@ -30,7 +30,7 @@ def test_native_startup_rejects_permission_regrant_during_sqlite_read(
                 settings.voice_vision_tools_enabled = True
             return []
 
-        def recent(self, robot, *, limit):
+        def recent(self, robot, *, limit, own_only=False):
             assert robot == robot_id
             return []
 

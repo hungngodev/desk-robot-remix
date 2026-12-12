@@ -130,7 +130,7 @@ def test_voice_memory_receipt_is_independent_of_camera_opt_in(settings):
     owner_ref = {"value": (turn_owner, 1)}
 
     class Memory:
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             assert robot_id == "robot-01" and limit == 6
             return [SimpleNamespace(
                 summary="The blue key was observed", witnessed=True,
@@ -217,7 +217,7 @@ def test_voice_retrieval_fences_private_edit_during_sqlite_read(
     turn_owner = SimpleNamespace(_turn_epoch={"robot-01": 2})
 
     class Memory:
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             assert robot_id == "robot-01" and limit == 6
             return [SimpleNamespace(
                 summary="Private old preference", witnessed=True,
@@ -284,7 +284,7 @@ def test_vision_revocation_during_memory_read_clears_live_cues(settings):
             return [{"private": "interaction timeline"}]
 
     class Memory:
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             return []
 
         def core_facts(self, robot_id, *, limit):
@@ -419,11 +419,11 @@ def test_native_voice_recall_uses_relevant_operator_core_fact_without_episodes(
     turn = SimpleNamespace(_turn_epoch={"robot-01": 7})
 
     class Memory:
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             assert robot_id == "robot-01" and limit == 6
             return []
 
-        def search(self, robot_id, words, *, limit):
+        def search(self, robot_id, words, *, limit, own_only=False):
             assert robot_id == "robot-01" and words == query and limit == 6
             return []
 
@@ -493,7 +493,7 @@ def test_native_curated_fact_recall_never_survives_memory_consent_change(
     turn = SimpleNamespace(_turn_epoch={"robot-01": 1})
 
     class Memory:
-        def search(self, robot_id, words, *, limit):
+        def search(self, robot_id, words, *, limit, own_only=False):
             return []
 
         def core_facts(self, robot_id, *, limit):
@@ -551,7 +551,7 @@ def test_voice_context_samples_volatile_cues_after_final_sqlite_read(
     hub.remember_tool("robot-01", "pickup_status", "Pickup status unavailable", started)
 
     class Memory:
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             return []
 
         def core_facts(self, robot_id, *, limit):
@@ -607,7 +607,7 @@ def test_voice_memory_rejects_invalid_or_replaced_revision_after_read(
     runtime = SimpleNamespace(conversation=owner, multimodal=None)
 
     class Memory:
-        def recent(self, robot_id, *, limit):
+        def recent(self, robot_id, *, limit, own_only=False):
             return [SimpleNamespace(
                 summary="Private prior session words", witnessed=True,
                 robot_id=robot_id, source_robot=robot_id, kind="heard_human",

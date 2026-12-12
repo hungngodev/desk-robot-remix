@@ -345,7 +345,10 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
             self._turn_epoch = {robot_id: 1}
             self.hub = SimpleNamespace()
 
-        async def look(self, rid: str, question: str, *, turn_is_current=None):
+        async def look(
+            self, rid: str, question: str, *,
+            turn_is_current=None, voice_turn_generation=None,
+        ):
             look_calls.append(question)
             entered_look.set()
             await release_look.wait()
