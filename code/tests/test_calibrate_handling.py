@@ -367,3 +367,11 @@ def test_handling_calibration_rejects_nonfinite_axes(axis, value):
     rows[8]["body"]["imu"][axis][0] = value
     with pytest.raises(ValueError, match="fresh stationary WROOM"):
         analyze(rows)
+
+
+def test_reject_quiet_gyro_with_alternating_gravity_directions():
+    rows = trials()
+    for i, row in enumerate(rows[:8]):
+        row["body"]["imu"]["acc"] = [5604 * (-1) ** i, 0, 15396]
+    with pytest.raises(ValueError, match="conflicting gravity"):
+        analyze(rows)

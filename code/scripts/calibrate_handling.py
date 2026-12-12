@@ -15,6 +15,7 @@ from pathlib import Path
 
 from desk_robot.handling import (
     GYRO_COUNTS_PER_DPS,
+    gravity_reference,
     raw_mpu6050,
     trial_low_g_counter,
 )
@@ -151,12 +152,9 @@ def analyze(records: list[dict]) -> dict:
     if any(not 0.91 <= math.hypot(*acc) <= 1.09
            or math.hypot(*gyro) > 7 for acc, gyro in upright):
         raise ValueError("Upright reference is not stationary and near 1g")
-    gravity = tuple(sum(acc[i] for acc, _ in upright) / len(upright)
-                    for i in range(3))
-    norm = math.hypot(*gravity)
-    if not 0.91 <= norm <= 1.09:
+    baseline = gravity_reference([acc for acc, _ in upright])
+    if baseline is None:
         raise ValueError("Upright reference has conflicting gravity vectors")
-    baseline = tuple(v / norm for v in gravity)
     bias = tuple(sum(gyro[i] for _, gyro in upright) / len(upright)
                  for i in range(3))
     if any(abs(gyro[i] - bias[i]) > 1.0

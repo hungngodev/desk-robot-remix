@@ -613,3 +613,39 @@ async def test_current_mount_pose_qualifies_context_without_suppressing_stop(
     finally:
         state.enabled = False
         await pet.close()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_continuous_shake_has_one_social_edge_and_no_false_baseline(
+    tmp_path, monkeypatch, mixed,
+):
+    settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    settings.mode = "hardware"
+    rid = "robot-01"
+    memory = MemoryStore(tmp_path, [rid])
+    speaker = SimulatedSpeaker()
+    pet = PetController(
+        settings, {}, Conversation(settings, NoneChat(), speaker, memory=memory),
+        memory, NoneVision(),
+    )
+    retired, cues = [], []
+    pet.spatial = SimpleNamespace(invalidate_robot=lambda _, reason: retired.append(reason))
+    state = pet.states[rid]
+    state.enabled, state.generation, state.quiet = True, 3, True
+    monkeypatch.setattr(PetController, "_observation_age_s", staticmethod(lambda *a, **kw: 0))
+    monkeypatch.setattr(pet, "_consider_speech", lambda _, change, *a, **kw: cues.append(change.kind))
+    try:
+        for i in range(8):
+            acc = (5604 * (-1) ** i, 0, 15396) if mixed else (0, 0, 16384)
+            await pet._observe_imu(rid, 3, status(acc=acc), received_at=100 + i * .15)
+        assert (state.handling_gate.reference is None) is mixed
+        for i in range(50):
+            frame = status(acc=(0, 0, 26000), gyro=(16500, 0, 0))
+            await pet._observe_imu(rid, 3, frame, received_at=102 + i * .15)
+        assert state.handling_events == memory.count(rid) == int(not mixed)
+        assert cues == ([] if mixed else ["handling_shake"])
+        assert len(retired) == (0 if mixed else 49)
+        assert not speaker.spoken
+    finally:
+        state.enabled = False
+        await pet.close()

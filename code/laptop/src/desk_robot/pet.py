@@ -2965,10 +2965,20 @@ class PetController:
             shake_delta_mg=robot.handling_shake_delta_mg,
             request_elapsed_ms=total_elapsed_ms,
         )
-        if not events:
+        ongoing_shake = (
+            state.handling_gate.shake_hits == 2
+            and state.handling_gate.last_at == received_at
+            and "handling_shake" not in events
+        )
+        if not events and not ongoing_shake:
             return
 
         async def publish() -> None:
+            if not state.enabled or state.generation != generation:
+                return
+            spatial = getattr(self, "spatial", None)
+            if ongoing_shake and spatial is not None:
+                spatial.invalidate_robot(robot_id, reason="handling_shake")
             for kind in events:
                 if not state.enabled or state.generation != generation:
                     return
