@@ -4,7 +4,7 @@ Reuses the InvenSense official +/-2g and +/-250dps register scales configured
 by BerryImu.cpp and xioTechnologies/Fusion's principle that accelerometer
 orientation needs stationarity/gyro rejection. This is deliberately NOT a
 copied AHRS library or a replacement for the local cliff / tilt motor guard.
-Orientation is RELATIVE to an operator-qualified stationary startup pose;
+Orientation is RELATIVE to an stationary startup pose;
 it is NOT an absolute room pose, fall measurement, pickup or force sensor.
 
 No extra MCU polling, calibrated Euler axes, servo command or motor permit.
@@ -149,15 +149,22 @@ def mpu6050_temperature_raw(body: dict) -> int | None:
     return value
 
 
-def _gravity_reference(
+def gravity_reference(
     samples: list[tuple[float, float, float]],
 ) -> tuple[float, float, float] | None:
-    """Normalize the mean of eight validated stationary accelerometer samples."""
-    x, y, z = (sum(v[i] for v in samples) / 8 for i in range(3))
-    norm = math.hypot(x, y, z)
+    """Keep the whole window inside the narrowest neutral cone (25° / 2)."""
+    if len(samples) < 8:
+        return None
+    mean = tuple(sum(axis) / len(samples) for axis in zip(*samples, strict=True))
+    norm = math.hypot(*mean)
     if not 0.91 <= norm <= 1.09:
         return None
-    return x / norm, y / norm, z / norm
+    reference = tuple(value / norm for value in mean)
+    for sample in samples:
+        g = math.hypot(*sample)
+        if not 0.91 <= g <= 1.09 or _relative_tilt_degrees(sample, reference, g) > 12.5:
+            return None
+    return reference
 
 
 def _relative_tilt_degrees(
@@ -179,6 +186,7 @@ class HandlingGate:
     tilt_hits: int = 0
     shake_hits: int = 0
     tilt_active: bool = False
+    upright_at: float | None = None
     last_shake: float = -math.inf
     last_at: float | None = None
     last_boot_id: int | None = None
@@ -226,6 +234,7 @@ class HandlingGate:
         low_g_seq = self.last_low_g_seq if preserve_shake_cooldown else None
         self.startup_samples.clear()
         self.startup_gyro_samples.clear()
+        self.upright_at = None
         self.reference = None
         self.gyro_bias_dps = None
         self.tilt_hits = 0
@@ -317,17 +326,15 @@ class HandlingGate:
         return not self._stamp_advances(sample_ms, disabled_ms)
 
     def observe(
-        self, body: dict, now: float, *, qualified: bool,
-        calibrated: bool = False,
+        self, body: dict, now: float, *, hardware: bool,
         tilt_threshold_deg: float = 38.0,
         shake_delta_mg: int = 550,
         request_elapsed_ms: float = 0.0,
     ) -> tuple[str, ...]:
-        self._validate_observation(qualified, calibrated, now, shake_delta_mg, tilt_threshold_deg)
-        if not qualified or not calibrated:
-            # Heuristic thresholds remain provisional until operator attestation.
-            # Revoking qualification clears pose, never trusted source identity.
-            # Otherwise an old conversion can seed calibration when reenabled.
+        self._validate_observation(hardware, now, shake_delta_mg, tilt_threshold_deg)
+        self.upright_at = None
+        if not hardware:
+            # Cached simulation frames cannot seed a hardware baseline.
             self._revoke_pose_keep_acquisition()
             self._record_disabled_acquisition(body, request_elapsed_ms)
             return ()
@@ -384,11 +391,10 @@ class HandlingGate:
 
     @staticmethod
     def _validate_observation(
-        qualified: bool, calibrated: bool, now: float,
+        hardware: bool, now: float,
         shake_delta_mg: int, tilt_threshold_deg: float,
     ) -> None:
-        if (type(qualified) is not bool
-                or type(calibrated) is not bool
+        if (type(hardware) is not bool
                 or type(now) not in (int, float)
                 or not -1e15 <= now <= 1e15
                 or not math.isfinite(now)
@@ -397,7 +403,7 @@ class HandlingGate:
                 or type(tilt_threshold_deg) not in (int, float)
                 or not 25 <= tilt_threshold_deg <= 75
                 or not math.isfinite(tilt_threshold_deg)):
-            raise ValueError("Physically qualified MPU6050 thresholds required")
+            raise ValueError("Invalid MPU6050 observation parameters")
 
     def _reject_conflicting_low_g(self, imu: object) -> bool:
         # Conflicting same-acquisition native low-g metadata must revoke any
@@ -671,7 +677,7 @@ class HandlingGate:
         self.startup_samples.append(acceleration)
         self.startup_gyro_samples.append(gyro_axes)
         if len(self.startup_samples) == 8:
-            reference = _gravity_reference(self.startup_samples)
+            reference = gravity_reference(self.startup_samples)
             if reference is None:
                 # Conflicting stationary vectors invalidate calibration,
                 # not the identity of the conversion just consumed.
@@ -709,16 +715,21 @@ class HandlingGate:
         # Shake requires a simultaneous accelerometer departure from 1g
         # AND noticeable gyro motion, unlike a normal soft static tilt.
         shook = (abs(g - 1.0) * 1000 >= shake_delta_mg and rotation_dps >= 50)
-        self.shake_hits = min(2, self.shake_hits + 1) if shook else 0
-        if self.shake_hits >= 2 and self.last_at - self.last_shake >= 3.0:
-            self.last_shake = self.last_at
-            events.append("handling_shake")
+        if self.shake_hits < 2:
+            self.shake_hits = self.shake_hits + 1 if shook else 0
+            if self.shake_hits == 2 and self.last_at - self.last_shake >= 3.0:
+                self.last_shake = self.last_at
+                events.append("handling_shake")
+        elif 0.91 <= g <= 1.09 and rotation_dps <= 7:
+            self.shake_hits = 0
         if not 0.75 <= g <= 1.25 or rotation_dps > 70:
             # Dynamic acceleration has no reliable gravity direction.
             self.tilt_hits = 0
             return tuple(events)
 
         angle = _relative_tilt_degrees(acceleration, self.reference, g)
+        if angle <= tilt_threshold_deg * 0.5 and not shook:
+            self.upright_at = self.last_at
         tilted = angle >= tilt_threshold_deg
         self.tilt_hits = min(2, self.tilt_hits + 1) if tilted else 0
         if self.tilt_hits >= 2 and not self.tilt_active:
