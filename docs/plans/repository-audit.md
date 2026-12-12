@@ -1,6 +1,6 @@
 # Desk Robot Remix completion and repair guide
 
-Updated December 8, 2026. This is the active implementation queue for one complete
+Updated December 12, 2026. This is the active implementation queue for one complete
 robot, its dock and the shared station. GitHub Issues own task progress. The
 product definition and machine plan own requirements and hardware selections.
 
@@ -24,10 +24,10 @@ separate. Normal operation uses Motion, Camera and Mic Mute.
 
 | Unit | Observable deliverable | State |
 | --- | --- | --- |
-| 01 | Recover local contributions and refresh actual remote/source identities | Original recovery retained; remaining contributions need current comparison. |
+| 01 | Recover local contributions and refresh actual remote/source identities | 38 preserved paths classified below. Retain original recovery copies. |
 | 02 | Finish wheel-only arming and bounded status transport | #1168 merged as `fc6531ba` after all six checks passed at `29e80183`. Reply capacity repaired; 104 targeted tests and 66 body sanitizer checks passed locally. Independent joint setup/recovery remain separate units. |
-| 03 | Remove test-double signature compatibility from production | Five reflection/fallback paths removed; real owner signatures used directly. 2,907 focused/neighboring tests and full Ruff scope passed locally; independent review found no blocker. Publication/CI pending. |
-| 04 | Consolidate error, cancellation, SQLite and shutdown ownership | Pending; retain reviewed partial repairs. |
+| 03 | Remove test-double signature compatibility from production | Five reflection/fallback paths removed; real owner signatures used directly. 2,907 focused/neighboring tests and full Ruff scope passed locally; independent review found no blocker. Merged in #1169 after all six checks passed. |
+| 04 | Consolidate error, cancellation, SQLite and shutdown ownership | Memory worker ownership and failed reads in #1190. Voice restart handling in #1191. Check remaining async paths separately. |
 | 05 | Independent Motion, Camera and real device Mic Mute controls | Pending; separate camera consent from live voice consent. |
 | 06 | Derived per-capability readiness with actionable setup/fault reasons | Pending; no new manual attestation switches. |
 | 07 | Resumable persistent setup for floor, joints, encoders and installation | IMU setup merged; remaining stages pending. |
@@ -75,18 +75,29 @@ implementation or behavioral coverage.
 | NFC reactions without a manual qualification switch | #1112, merged as `24f0e9f8`, all six checks passed. This does not connect the firmware collection opt-in. |
 | Guided installed IMU setup and persistent record | #1113, merged as `6a600c06`, all six checks passed. Remaining joint/geometry stages are open. |
 | Wheel-only arming follow-up | #1168 merged as `fc6531ba` after all six exact-head checks passed at `29e80183`; 104 targeted tests, 15 inventory checks and 66 body sanitizer checks passed locally. |
-| Runtime interface cleanup | `dabec236`: 2,907 neighboring tests and full Ruff passed; independent review found no blocker. Supported simulator fallback retained. Publication checks pending. |
+| Runtime interface cleanup | `dabec236`: 2,907 neighboring tests and full Ruff passed; independent review found no blocker. Supported simulator fallback retained. Merged as `08ef0d12`. |
 
-The original recovery captured 29 locations and preserved staged/unstaged patches,
-untracked project files, modes and refs outside Git. Four dirty sources still
-retain 38 pending paths at the recorded snapshot. Those contributions are not all
-reconciled merely because the main checkout is clean. Unit01 must compare their
-actual current state before carrying forward anything.
+### Preserved local work
 
-Previously reviewed candidates for Unicode comparison (`4b14cf5e`), voice producer
-session handling (`b9cf32b2`) and partial SQLite worker ownership (`92c4d77d`) need
-current equivalence checks before integration. Their review evidence remains in
-the pinned record below; they are not claimed merged here.
+The original recovery covered 29 locations. Four original checkouts retain 38
+paths outside the clean main checkout. Leave those copies intact. The comparisons
+below apply to the December 12 snapshot at `08ef0d12`.
+
+| Original paths | Decision and evidence |
+| --- | --- |
+| Maintenance M01–02 | The fuel receipt deadline survives the speaker wait in `test_fuel_claim_keeps_source_deadline_through_speaker_wait`. Keep the current implementation from `72e9a944` and `95a2480f`. |
+| Reconciliation R01–03 | Keep the Arduino-only BerryImu fields in `2b9bc64d`, disconnected interruption in `_interrupt_wire_and_flush` and the grasp overforce and disarm regressions in `5ed2e0af`. |
+| R04–18 | Import classification and ordering only. Keep current Ruff settings, both scripts and twelve test modules. |
+| R19–20 | Archive the earlier PR #17 plan and local upstream symlink outside Git. The complete cart now uses the $300 rule above. |
+| Gripper G01–04 | Two topology probes and two reports remain exploratory. They cannot serve as manufacturing exports. |
+| Shopping S01–03 | Keep the generated cart, the current checklist and the [33-packet coverage record](../records/requirements-coverage.md). Retire the conflicting manual cart and dispatch instructions. |
+| S04–12 | Keep the current nine spatial guides. Guides 10 and 40 match the saved copies. 20 and 30 extend them. Use the [machine plan](../hardware/full-feature-plan.json) for the TENSTAR amplifier in the shared contract. DFR0954 is a historical quote. |
+
+The full-index binary patch for R01–20 still matches
+`c4bec4590650b0da6d84ea2a5a08bc67d68e904918fe6fe0df44ee7e8324e5dc`
+for tracked edits. The untracked symlink stays local. PR #1190 carries forward
+`4b14cf5e`, `92c4d77d` and `37e8ab7f`. PR #1191 carries forward `b9cf32b2`.
+Check the PRs for merge status and CI. No physical result follows from source recovery.
 
 ## Historical ID migration
 
