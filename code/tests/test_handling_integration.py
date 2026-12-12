@@ -289,9 +289,14 @@ async def test_drx062_fault_handling_discrimination_in_active_dialogue_without_m
         assert len(lift_ctx) <= 400
 
         # 5. Stable putdown recovery: emits context without motor rearm or forced TTS.
-        await pet._observe_body_safety("robot-01", 12, {
+        frame = {
+            **status(),
+            "ranges": {"valid_mask": 31, "age_ms": [10] * 5, "mm": [40] * 5},
             "safety": {"required": True, "ready": True, "fault": "none"},
-        })
+        }
+        at = time.monotonic()
+        await pet._observe_imu("robot-01", 12, frame, received_at=at)
+        await pet._observe_body_safety("robot-01", 12, frame, received_at=at)
         putdown_ctx = render_live()
         assert "stable_putdown" in putdown_ctx
         assert "not current telemetry" in attention.timeline(
@@ -528,6 +533,10 @@ async def test_object_labeled_jaw_grasp_and_release_integration_cycles(monkeypat
 
 @pytest.mark.parametrize(("rest", "current", "rate", "mutation", "possible"), [
     (16384, (0, 0, 16384), 0, "", True),
+    *[(16384, (0, 0, 16384), 0, case, True) for case in (
+        "return_replay", "return_stale", "return_tilt", "return_boot",
+        "return_missing", "return_far", "return_touch",
+    )],
     (-16384, (0, 0, -16384), 0, "", True),
     (16384, (0, 0, -16384), 0, "", False),
     (16384, (12000, 0, 16384), 0, "", False),
@@ -538,7 +547,7 @@ async def test_object_labeled_jaw_grasp_and_release_integration_cycles(monkeypat
     (16384, (0, 0, 16384), 0, "missing", False),
 ])
 async def test_current_mount_pose_qualifies_context_without_suppressing_stop(
-    tmp_path, rest, current, rate, mutation, possible,
+    tmp_path, monkeypatch, rest, current, rate, mutation, possible,
 ):
     settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
     settings.mode = "hardware"
@@ -559,6 +568,8 @@ async def test_current_mount_pose_qualifies_context_without_suppressing_stop(
         Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory),
         memory, NoneVision(), on_local_fault=stop,
     )
+    events = []
+    monkeypatch.setattr(pet, "_notify_sensor", lambda _, kind, **kw: events.append(kind))
     state = pet.states[rid]
     state.enabled, state.generation, state.quiet = True, 3, True
     try:
@@ -577,7 +588,28 @@ async def test_current_mount_pose_qualifies_context_without_suppressing_stop(
         frame["ranges"] = {"valid_mask": 31, "age_ms": [10] * 5, "mm": [220] * 5}
         await pet._touch_from_body(rid, 3)
         assert stopped == [rid]
-        assert state.last_safety_was_possible_lift is possible
+        assert (state.lift_reference is not None) is possible
+        if possible:
+            if mutation == "return_touch":
+                frame = dict(status(), robot_id=rid,
+                             safety={"required": True, "ready": False, "fault": "touch_active"})
+                await pet._touch_from_body(rid, 3)
+            if mutation != "return_replay":
+                frame = dict(status(acc=(0, 0, rest)), robot_id=rid)
+            if mutation == "return_stale":
+                frame["imu"]["age_ms"] = 201
+            if mutation == "return_tilt":
+                frame["imu"]["acc"] = [16384, 0, 0]
+            if mutation == "return_boot":
+                frame["imu"]["boot_id"] += 1
+            if mutation == "return_missing":
+                del frame["imu"]
+            frame["safety"] = {"required": True, "ready": True, "fault": "none"}
+            distance = 220 if mutation == "return_far" else 40
+            frame["ranges"] = {"valid_mask": 31, "age_ms": [10] * 5, "mm": [distance] * 5}
+            await pet._touch_from_body(rid, 3)
+            await pet._touch_from_body(rid, 3)
+            assert events.count("stable_putdown") == int(mutation in ("", "return_touch"))
     finally:
         state.enabled = False
         await pet.close()

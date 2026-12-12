@@ -63,14 +63,14 @@ def is_uint(value: object, upper: int) -> TypeGuard[int]:
     return is_int_in_range(value, 0, upper)
 
 
-def has_fresh_floor_loss(
+def _fresh_floor_ranges(
     ranges: object, imu: object, *, request_elapsed_ms: object = 0,
-) -> bool:
+) -> tuple[int, ...]:
     """Classify optional lift context from fresh, valid downward measurements."""
     if (not isinstance(ranges, dict) or not isinstance(imu, dict)
             or type(request_elapsed_ms) not in (int, float)
             or not 0 <= request_elapsed_ms <= 200):
-        return False
+        return ()
     mm, mask, ages = ranges.get("mm"), ranges.get("valid_mask"), ranges.get("age_ms")
     acc, imu_age = imu.get("acc"), imu.get("age_ms")
     if (not is_uint(mask, 31) or not isinstance(mm, list) or len(mm) != 5
@@ -80,14 +80,26 @@ def has_fresh_floor_loss(
             or not is_uint(imu_age, 200) or imu_age + request_elapsed_ms > 200
             or imu.get("valid") is not True or not isinstance(acc, list) or len(acc) != 3
             or not all(is_int_in_range(value, -32768, 32767) for value in acc)):
-        return False
-    # Match the existing host preflight ToF and IMU freshness limits. A
-    # missing channel is unknown, not affirmative evidence of empty space.
-    lost = sum(
-        bool(mask & (1 << ch)) and ages[ch] + request_elapsed_ms < 200 and mm[ch] > 120
-        for ch in range(4)
+        return ()
+    return tuple(
+        mm[ch] for ch in range(4)
+        if mask & (1 << ch) and ages[ch] + request_elapsed_ms < 200
     )
-    return lost >= 2
+
+
+def has_fresh_floor_loss(
+    ranges: object, imu: object, *, request_elapsed_ms: object = 0,
+) -> bool:
+    distances = _fresh_floor_ranges(ranges, imu, request_elapsed_ms=request_elapsed_ms)
+    return sum(mm > 120 for mm in distances) >= 2
+
+
+def has_fresh_floor_support(
+    ranges: object, imu: object, *, request_elapsed_ms: object = 0,
+) -> bool:
+    distances = _fresh_floor_ranges(ranges, imu, request_elapsed_ms=request_elapsed_ms)
+    return len(distances) == 4 and all(0 < mm <= 120 for mm in distances)
+
 
 # Match the WROOM MAX17048 acquisition lifetime, not the motor watchdog.
 FUEL_SAMPLE_MAX_AGE_MS = 500

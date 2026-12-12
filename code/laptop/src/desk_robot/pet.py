@@ -107,6 +107,7 @@ from .sensor_event_contract import (
     ProactiveToolReceipt,
     fuel_sample_is_fresh,
     has_fresh_floor_loss,
+    has_fresh_floor_support,
     is_finite_number,
     touch_burst_summary,
 )
@@ -386,7 +387,7 @@ class PetState:
     touch_burst_generation: int | None = None
     last_safety_fault: str | None = None
     last_safety_ready: bool | None = None
-    last_safety_was_possible_lift: bool = False
+    lift_reference: tuple[float, float, float] | None = None
     last_safety_received_at: float = -math.inf
     last_social_fault_at: float = -math.inf
     safety_fault_events: int = 0
@@ -1379,7 +1380,7 @@ class PetController:
         state.retired_extra_boot_ids.clear()
         state.last_safety_fault = None  # firmware reboot or poll restart is a baseline
         state.last_safety_ready = None
-        state.last_safety_was_possible_lift = False
+        state.lift_reference = None
         state.last_safety_received_at = -math.inf
         state.aux_reads = 0
         state.last_battery_low = None
@@ -3042,9 +3043,12 @@ class PetController:
             state.last_safety_ready = safety["ready"]
         state.last_safety_received_at = max(state.last_safety_received_at, received_at)
         state.last_safety_fault = fault
-        previous_possible_lift = state.last_safety_was_possible_lift
-        if previous != fault:
-            state.last_safety_was_possible_lift = False
+        # A new startup window creates a new reference even at the same angle.
+        gate = state.handling_gate
+        same_lift = state.lift_reference is not None and state.lift_reference is gate.reference
+        if (not same_lift or fault not in ("floor_out_of_range", "touch_active")
+                or (fault == "touch_active" and gate.upright_at != received_at)):
+            state.lift_reference = None
         if previous != fault and fault not in ("none", "not_required"):
             state.last_social_fault_at = time.monotonic()
         # Normal human head-touch doubles as the WROOM's immediate physical
@@ -3073,8 +3077,11 @@ class PetController:
         ):
             if (fault == "none" and safety["ready"] is True
                     and state.enabled and state.generation == generation
-                    and previous == "floor_out_of_range" and previous_possible_lift
-                    and state.handling_gate.reference is not None):
+                    and previous in ("floor_out_of_range", "touch_active") and same_lift
+                    and gate.upright_at == received_at
+                    and has_fresh_floor_support(
+                        body.get("ranges"), body.get("imu"), request_elapsed_ms=request_elapsed_ms,
+                    )):
                 self._notify_sensor(robot_id, "stable_putdown", received_at=received_at)
             return
         sensor = safety.get("sensor")
@@ -3089,7 +3096,7 @@ class PetController:
                     body.get("ranges"), body.get("imu"), request_elapsed_ms=request_elapsed_ms,
                 )):
             detail = "floor_out_of_range_upright_lift"
-            state.last_safety_was_possible_lift = True
+            state.lift_reference = state.handling_gate.reference
         detail = detail[:64]
         description = (
             f"My WROOM body reported a latched {fault} safety fault{location} "
@@ -3118,7 +3125,7 @@ class PetController:
             SceneChange("safety_fault", description, 1.0),
         )
         if batch is not None:
-            batch.publications.append(publish)
+            batch.publications.insert(0, publish)
         else:
             await publish()
 

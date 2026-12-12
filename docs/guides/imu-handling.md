@@ -45,12 +45,18 @@ The new `code/laptop/src/desk_robot/handling.py` consumes those exact values and
 
 1. The existing WROOM safety loop polls local cliff/obstacle/bumper/touch and remains the sole motor authority.
 2. The same WROOM firmware separately samples MPU6050 raw six-axis values. No new `Wire.begin()`, mux lane, busy-wait or GPIO is needed.
-3. The XIAO head forwards the existing body status. The Mac's dedicated touch/status task (approximately every 150ms) calls `PetController._observe_imu()` **after** checking WROOM local safety faults.
+3. The XIAO head forwards the existing body status. The Mac evaluates relative attitude once per receipt and defers handling notifications and storage until urgent stops have run.
 4. The Mac demands `family == 4`, `gyro_id == 0x68`, actual source `valid == true`, signed 16-bit integer axis arrays, a nonzero uint32 `boot_id`, a uint32 `sample_ms`, and both commanded wheels at zero with `drive_ms == 0`. The freshness budget is 200 ms total: `age_ms + request_elapsed_ms <= 200`, including the caller-supplied request duration. The canonical `motor.m0/m1` fields take precedence; the decoder also accepts legacy flat `left/right` when the nested motor value is absent or null, and rejects conflicting representations when the nested object is present. These are command-state checks, not independent proof that the wheels or chassis are physically stationary.
 5. Eight consecutive distinct quiet conversions with acceleration magnitude between 0.91 and 1.09 g and raw gyro magnitude at most 7 degrees/s establish a relative gravity reference and a local zero-rate gyro bias estimate. The operator must place the robot upright; the decoder cannot independently certify that physical pose. An unstable eight-sample gyro mean rejects calibration rather than averaging real movement into zero. Continuous motion or any stale/disconnected source resets that reference.
 6. Two subsequent sustained samples outside a chosen orientation angle generate a single `handling_tilt` edge. Returning within half that angle clears the event latch. This is a *relative pose change*, not a calibrated absolute axis/roll and not proof that someone picked it up.
 7. Two bursts where acceleration deviates from 1g together with marked gyro rotation generate one `handling_shake` event with a three-second rate limit. The gyro gate is essential: a bump or sensor noise alone must not be called a shake.
 8. `PetController` records an honestly attributed first-hand sensor observation, optionally suggests a short spontaneous reaction when the existing pet speaker lease permits, and triggers the **same** camera frame scheduler through `handling_tilt` or `handling_shake`. That is the intended sensor + camera + speech fusion. No camera image or memory can operate the motors.
+
+## Lift and return context
+
+A floor fault still stops the robot. The Mac adds a possible lift cue only when two fresh downward lanes exceed 120 mm and the same receipt supplies a new stationary conversion within half the tilt threshold of the measured startup vector. Dynamic magnitude outside 0.75–1.25 g or corrected rotation above 70 degrees/s rules out that cue.
+
+The guarded WROOM reports a cliff fault ahead of touch. Touch can therefore appear when the floor fault clears. An upright touch preserves the pending observation. A ready report needs fresh support from all four downward lanes and a fresh upright sample against the same baseline to emit a single return cue. A new baseline, contradictory evidence or an unsupported clear discards the candidate. Neither cue grants motion.
 
 ## Physical setup and exact operator procedure
 
