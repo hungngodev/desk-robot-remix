@@ -6,7 +6,6 @@ The existing authenticated HttpHead/PoseFence own the source validation.
 
 from __future__ import annotations
 
-import asyncio
 import math
 import sqlite3
 import time
@@ -159,14 +158,18 @@ def register_spatial_pose_route(
         origin = (state.epoch, state.body_boot, state.origin_id)
         mode = getattr(settings, "mode", None)
         grant = getattr(settings, "voice_memory_consent_generation", None)
+        if getattr(runtime, "_closed", False):
+            raise HTTPException(503, "Spatial memory unavailable")
         try:
-            # SQLite may wait on a writer. Do not stall STOP or other robot
-            # requests on the event loop while reading private evidence.
-            result = await asyncio.to_thread(owner.recall_memory, robot_id, object_key)
+            result = await conversation._run_tracked_memory_read(
+                owner.recall_memory, robot_id, object_key,
+            )
         except ValueError as exc:
             raise HTTPException(400, "Invalid spatial memory query") from exc
         except (sqlite3.Error, OSError) as exc:
             raise HTTPException(503, "Spatial memory unavailable") from exc
+        if getattr(runtime, "_closed", False):
+            raise HTTPException(503, "Spatial memory unavailable")
         if (getattr(settings, "mode", None) != mode
                 or getattr(settings, "voice_memory_consent_generation", None) != grant
                 or (mode == "hardware" and not settings.voice_memory_tools_enabled)):
