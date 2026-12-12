@@ -252,6 +252,7 @@ async def test_positive_timeout_preserves_completed_reply():
 ])
 def test_putdown_requires_prior_possible_lift(fault, lift_evidence, putdown):
     state = PetState(enabled=True, generation=4)
+    state.handling_gate.upright_at = 11.0
     state.handling_gate.reference = (0.0, 0.0, 1.0)
     events, stops = [], []
 

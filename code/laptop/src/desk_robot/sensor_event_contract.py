@@ -63,7 +63,7 @@ def is_uint(value: object, upper: int) -> TypeGuard[int]:
     return is_int_in_range(value, 0, upper)
 
 
-def has_upright_floor_loss(
+def has_fresh_floor_loss(
     ranges: object, imu: object, *, request_elapsed_ms: object = 0,
 ) -> bool:
     """Classify optional lift context from fresh, valid downward measurements."""
@@ -87,7 +87,7 @@ def has_upright_floor_loss(
         bool(mask & (1 << ch)) and ages[ch] + request_elapsed_ms < 200 and mm[ch] > 120
         for ch in range(4)
     )
-    return lost >= 2 and abs(acc[2]) >= 12000
+    return lost >= 2
 
 # Match the WROOM MAX17048 acquisition lifetime, not the motor watchdog.
 FUEL_SAMPLE_MAX_AGE_MS = 500

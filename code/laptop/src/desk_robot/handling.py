@@ -179,6 +179,7 @@ class HandlingGate:
     tilt_hits: int = 0
     shake_hits: int = 0
     tilt_active: bool = False
+    upright_at: float | None = None
     last_shake: float = -math.inf
     last_at: float | None = None
     last_boot_id: int | None = None
@@ -226,6 +227,7 @@ class HandlingGate:
         low_g_seq = self.last_low_g_seq if preserve_shake_cooldown else None
         self.startup_samples.clear()
         self.startup_gyro_samples.clear()
+        self.upright_at = None
         self.reference = None
         self.gyro_bias_dps = None
         self.tilt_hits = 0
@@ -323,6 +325,7 @@ class HandlingGate:
         request_elapsed_ms: float = 0.0,
     ) -> tuple[str, ...]:
         self._validate_observation(hardware, now, shake_delta_mg, tilt_threshold_deg)
+        self.upright_at = None
         if not hardware:
             # Cached simulation frames cannot seed a hardware baseline.
             self._revoke_pose_keep_acquisition()
@@ -715,6 +718,8 @@ class HandlingGate:
             return tuple(events)
 
         angle = _relative_tilt_degrees(acceleration, self.reference, g)
+        if angle <= tilt_threshold_deg * 0.5 and not shook:
+            self.upright_at = self.last_at
         tilted = angle >= tilt_threshold_deg
         self.tilt_hits = min(2, self.tilt_hits + 1) if tilted else 0
         if self.tilt_hits >= 2 and not self.tilt_active:

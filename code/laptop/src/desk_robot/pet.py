@@ -106,7 +106,7 @@ from .sensor_event_contract import (
     ProactiveToolData,
     ProactiveToolReceipt,
     fuel_sample_is_fresh,
-    has_upright_floor_loss,
+    has_fresh_floor_loss,
     is_finite_number,
     touch_burst_summary,
 )
@@ -2919,6 +2919,7 @@ class PetController:
         received_at: float | None = None,
         request_elapsed_ms: float = 0.0,
         received_continuous_at: float | None = None,
+        batch: _BodyBatch | None = None,
     ) -> None:
         """Connect genuine WROOM six-axis telemetry to contextual pet events.
 
@@ -2963,27 +2964,36 @@ class PetController:
             shake_delta_mg=robot.handling_shake_delta_mg,
             request_elapsed_ms=total_elapsed_ms,
         )
-        for kind in events:
-            if not state.enabled or state.generation != generation:
-                return
-            description = (
-                "My qualified MPU6050 sensed sustained movement away "
-                "from my startup upright orientation"
-                if kind == "handling_tilt" else
-                "My qualified MPU6050 sensed a short acceleration and rotation event"
-            )
-            change = SceneChange(kind, description, 1.0)
-            self._notify_sensor(robot_id, kind, received_at=received_at)
-            state.events += 1
-            state.handling_events += 1
-            state.last_event = description
-            if not await PetController._persist_body_observation(self, robot_id, change):
-                continue
-            self._consider_speech(
-                robot_id, change, generation, received_at=received_at,
-                received_continuous_at=received_continuous_at,
-                offered_turn_gen=turn_gen,
-            )
+        if not events:
+            return
+
+        async def publish() -> None:
+            for kind in events:
+                if not state.enabled or state.generation != generation:
+                    return
+                description = (
+                    "My qualified MPU6050 sensed sustained movement away "
+                    "from my startup upright orientation"
+                    if kind == "handling_tilt" else
+                    "My qualified MPU6050 sensed a short acceleration and rotation event"
+                )
+                change = SceneChange(kind, description, 1.0)
+                self._notify_sensor(robot_id, kind, received_at=received_at)
+                state.events += 1
+                state.handling_events += 1
+                state.last_event = description
+                if not await PetController._persist_body_observation(self, robot_id, change):
+                    continue
+                self._consider_speech(
+                    robot_id, change, generation, received_at=received_at,
+                    received_continuous_at=received_continuous_at,
+                    offered_turn_gen=turn_gen,
+                )
+
+        if batch is None:
+            await publish()
+        else:
+            batch.publications.append(publish)
 
     async def _observe_body_safety(
         self, robot_id: str, generation: int, body: dict, *,
@@ -3073,15 +3083,13 @@ class PetController:
             else ""
         )
         detail = f"{fault}_ch{sensor}" if type(sensor) is int and 0 <= sensor <= 4 else fault
-        if fault == "floor_out_of_range" and state.handling_gate.reference is not None:
-            if (state.handling_gate.tilt_hits == 0
-                    and state.handling_gate.shake_hits == 0
-                    and has_upright_floor_loss(
-                        body.get("ranges"), body.get("imu"),
-                        request_elapsed_ms=request_elapsed_ms,
-                    )):
-                detail = "floor_out_of_range_upright_lift"
-                state.last_safety_was_possible_lift = True
+        if (fault == "floor_out_of_range"
+                and state.handling_gate.upright_at == received_at
+                and has_fresh_floor_loss(
+                    body.get("ranges"), body.get("imu"), request_elapsed_ms=request_elapsed_ms,
+                )):
+            detail = "floor_out_of_range_upright_lift"
+            state.last_safety_was_possible_lift = True
         detail = detail[:64]
         description = (
             f"My WROOM body reported a latched {fault} safety fault{location} "
@@ -3426,6 +3434,11 @@ class PetController:
             return
         # Collect urgent effects for this receipt before optional storage.
         batch = _BodyBatch()
+        await self._observe_imu(
+            robot_id, generation, body, received_at=received_at,
+            request_elapsed_ms=_body_request_elapsed_ms(),
+            received_continuous_at=received_cont, batch=batch,
+        )
         await self._observe_body_safety(
             robot_id, generation, body, received_at=received_at,
             request_elapsed_ms=_body_request_elapsed_ms(), batch=batch,
@@ -3437,11 +3450,6 @@ class PetController:
             robot_id, generation, body, received_at=received_at, batch=batch,
         )
         await batch.finish()
-        await self._observe_imu(
-            robot_id, generation, body, received_at=received_at,
-            request_elapsed_ms=_body_request_elapsed_ms(),
-            received_continuous_at=received_cont,
-        )
         await self._observe_side_ranges(
             robot_id, generation, body, request_elapsed_ms=_body_request_elapsed_ms(),
             received_at=received_at,

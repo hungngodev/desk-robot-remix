@@ -11657,6 +11657,7 @@ async def test_lift_context_requires_fresh_range_and_imu_evidence(
     robot_id = "robot-01"
     state = pet.states[robot_id]
     state.enabled, state.generation = True, 4
+    state.handling_gate.upright_at = 2.0
     state.handling_gate.reference = (0.0, 0.0, 1.0)
 
     def notify(rid, kind, *, received_at=None, detail=None):
