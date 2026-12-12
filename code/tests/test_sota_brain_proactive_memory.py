@@ -21,7 +21,10 @@ from desk_robot.multimodal import CameraFrameHub
 from desk_robot.object_search import SearchViewpoint
 from desk_robot.object_targets import ObjectEvidence
 from desk_robot.pet import PetController
-from desk_robot.proactive_brain import proactive_spatial_recall_receipt
+from desk_robot.proactive_brain import (
+    proactive_memory_recall_receipt,
+    proactive_spatial_recall_receipt,
+)
 from desk_robot.route_planner import SafetyEnvelope
 from desk_robot.simulator import (
     SimulatedChat,
@@ -203,6 +206,43 @@ def test_hardware_spatial_recall_rejects_invalid_or_retired_observations(
     ] == []
 
 
+@pytest.mark.parametrize("length", [40, 41, 64])
+def test_spatial_recall_preserves_exact_labels_and_frame_order(settings, tmp_path, length):
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot = settings.robots[0].id
+    spatial = SpatialRuntime(settings, MemoryStore(tmp_path, [robot]))
+    state = spatial.states[robot]
+    owner = SimpleNamespace(settings=settings, spatial=spatial)
+    label = "k" * length
+    other = label[:-1] + "B"
+    sighting = ObjectEvidence(
+        robot, label, "camera_seen", 200.0, receipt_us=110, captured_us=100,
+        origin_id=state.origin_id, epoch=state.epoch, anchor_id=state.anchor_id,
+        calibration_id=state.calibration_id, camera_boot=state.camera_boot,
+        host_boot_id=spatial.host_boot_id, camera_grant=settings.camera_consent_generation,
+        frame_seq=20, confidence=0.9,
+    )
+
+    def recall():
+        data = proactive_spatial_recall_receipt(owner, robot)["data"]["spatial_recall"]
+        assert not data["navigation_authorized"]
+        return {row["label"]: row["newer_camera_not_seen_at_wall_s"] for row in data["sightings"]}
+
+    absent = replace(sighting, source="camera_not_seen", seen_at_wall_s=210.0, frame_seq=21)
+    state.observations[:] = [
+        replace(absent, label=other), sighting,
+        replace(absent, frame_seq=20),
+        replace(absent, label=label, frame_seq=19, seen_at_wall_s=190.0),
+        replace(sighting, label="k" * 65),
+    ]
+    assert recall() == {label: None}
+    state.observations.extend([replace(sighting, label=other), absent])
+    assert recall() == {label: 210.0, other: 210.0}
+    state.observations.reverse()
+    assert recall() == {label: 210.0, other: 210.0}
+
+
 @pytest.mark.parametrize("invalidate", ["regrant", "camera_boot", "origin"])
 async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
     settings, tmp_path, invalidate,
@@ -283,6 +323,26 @@ async def test_failed_memory_inspection_never_enters_model_history(
         assert history == [{"role": "system", "content": "Recall"}]
         assert pet.states[robot].last_initiative_suppression == "read_only_tool_unavailable"
         assert await inspect() is not None
+    finally:
+        await pet.close()
+
+
+async def test_long_multilingual_recall_keeps_complete_evidence(settings, tmp_path):
+    robot = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [robot])
+    summary = "Đây là chìa khóa ở trên bàn. " * 5
+    for n in range(3):
+        memory.remember(robot, f"key_{n}", summary, kind="object",
+                        source_robot=robot, witnessed=True)
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        receipt = await proactive_memory_recall_receipt(pet, robot)
+        rows = receipt["data"]["memory_recall"]["episodes"]
+        assert 0 < len(rows) < 3
+        assert rows[0]["event_id"] == memory.recent(robot, limit=1)[0].event_id
+        assert rows[0]["summary"] == summary[:140]
+        assert len(json.dumps(receipt["data"], ensure_ascii=True)) <= 1400
     finally:
         await pet.close()
 
