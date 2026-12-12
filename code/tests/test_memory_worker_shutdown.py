@@ -240,7 +240,9 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stage", ["persona", "topical", "pet", "scheduled_pet", "inspect"])
+@pytest.mark.parametrize("stage", [
+    "persona", "topical", "pet", "scheduled_pet", "inspect", "spatial",
+])
 def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     monkeypatch, settings, tmp_path, stage,
 ):
@@ -322,7 +324,27 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             return await real_wait(fs, timeout=timeout, **kwargs)
 
         monkeypatch.setattr("desk_robot.runtime.asyncio.wait", fast_memory_deadline)
-        if stage in {"pet", "scheduled_pet", "inspect"}:
+        if stage == "spatial":
+            import httpx
+            from desk_robot.api_spatial_pose import register_spatial_pose_route
+            from fastapi import FastAPI
+
+            def recall(robot_id, key):
+                memory.wait_for_release()
+                return {"robot_id": robot_id, "object_key": key}
+
+            state = SimpleNamespace(epoch=1, body_boot=7, origin_id="desk")
+            spatial = SimpleNamespace(state=lambda _: state, recall_memory=recall)
+            app = FastAPI()
+            app.state.runtime = runtime
+            register_spatial_pose_route(
+                app, operator=lambda: None, spatial=lambda: spatial, settings=settings,
+                coordinator=lambda: SimpleNamespace(robot=lambda _: None),
+            )
+            client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+            url = "/v1/robots/robot-01/spatial/memory?object_key=key"
+            task = asyncio.create_task(client.get(url))
+        elif stage in {"pet", "scheduled_pet", "inspect"}:
             pet = PetController(settings, {}, conv, memory, scene=None)
             runtime.pet = pet
             pet.states["robot-01"].enabled = True
@@ -337,10 +359,11 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             task = asyncio.create_task(conv.run(["robot-01", "robot-02"], "hello", 2))
         try:
             assert await asyncio.to_thread(entered.wait, 2)
-            if stage in {"pet", "scheduled_pet", "inspect"}:
+            if stage in {"pet", "scheduled_pet", "inspect", "spatial"}:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=1.0)
+            if stage in {"pet", "scheduled_pet", "inspect"}:
                 assert memory.forget_episode("robot-01", "retiring_read")
                 conv.invalidate_private_memory("robot-01")
             # Conversation.stop() stays fast and does not wait on blocked SQLite read thread.
@@ -355,6 +378,8 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
                 await runtime.close()
             assert runtime.process_shutdown_confirmed is False
             assert conv.has_pending_memory_reads() is True
+            if stage == "spatial":
+                assert (await client.get(url)).status_code == 503
             assert closed_order == []
 
             release.set()
@@ -374,6 +399,8 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            if stage == "spatial":
+                await client.aclose()
             await asyncio.to_thread(writer.close)
             gc.collect()
             await asyncio.sleep(0)
