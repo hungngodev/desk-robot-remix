@@ -240,7 +240,7 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stage", ["persona", "topical", "pet", "scheduled_pet"])
+@pytest.mark.parametrize("stage", ["persona", "topical", "pet", "scheduled_pet", "inspect"])
 def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     monkeypatch, settings, tmp_path, stage,
 ):
@@ -252,6 +252,7 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
     from desk_robot.conversation import Conversation
     from desk_robot.memory import MemoryStore
     from desk_robot.pet import PetController
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
     from desk_robot.runtime import Runtime
     from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
     from desk_robot.vision import SceneChange
@@ -272,19 +273,19 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             if stage == "persona":
                 self.wait_for_release()
             result = super().recent(*args, **kwargs)
-            if stage in {"pet", "scheduled_pet"}:
+            if stage in {"pet", "scheduled_pet", "inspect"}:
                 self.wait_for_release()
             return result
 
         def search(self, robot_id: str, query: str, limit: int = 3, *, own_only=False):
-            if stage == "topical":
+            if stage in {"topical", "inspect"}:
                 self.wait_for_release()
-            if stage in {"pet", "scheduled_pet"}:
-                return super().search(robot_id, query, limit=limit)
+            if stage in {"pet", "scheduled_pet", "inspect"}:
+                return super().search(robot_id, query, limit=limit, own_only=own_only)
             return []
 
     memory = BlockingMemory(tmp_path, [robot.id for robot in settings.robots])
-    if stage in {"pet", "scheduled_pet"}:
+    if stage in {"pet", "scheduled_pet", "inspect"}:
         memory.remember("robot-01", "retiring_read", "A private key observation",
                         kind="object", source_robot="robot-01", witnessed=True)
     conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
@@ -321,19 +322,22 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             return await real_wait(fs, timeout=timeout, **kwargs)
 
         monkeypatch.setattr("desk_robot.runtime.asyncio.wait", fast_memory_deadline)
-        if stage in {"pet", "scheduled_pet"}:
+        if stage in {"pet", "scheduled_pet", "inspect"}:
             pet = PetController(settings, {}, conv, memory, scene=None)
             runtime.pet = pet
             pet.states["robot-01"].enabled = True
             kind = "activity_reconsideration" if stage == "scheduled_pet" else "touch_tap"
-            task = asyncio.create_task(pet._load_proactive_context(
-                "robot-01", SceneChange(kind, "A key appeared", 1.0),
-            ))
+            read = (
+                proactive_memory_recall_receipt(pet, "robot-01", "key")
+                if stage == "inspect"
+                else pet._load_proactive_context("robot-01", SceneChange(kind, "key", 1.0))
+            )
+            task = asyncio.create_task(read)
         else:
             task = asyncio.create_task(conv.run(["robot-01", "robot-02"], "hello", 2))
         try:
             assert await asyncio.to_thread(entered.wait, 2)
-            if stage in {"pet", "scheduled_pet"}:
+            if stage in {"pet", "scheduled_pet", "inspect"}:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=1.0)
@@ -359,7 +363,7 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
             assert conv.has_pending_memory_reads() is False
             assert runtime.process_shutdown_confirmed is True
             assert closed_order == ["mem_admission_closed"]
-            if stage in {"pet", "scheduled_pet"}:
+            if stage in {"pet", "scheduled_pet", "inspect"}:
                 assert memory.search("robot-01", "private key") == []
                 assert not memory.remember(
                     "robot-01", "retiring_read", "Replayed private key observation",

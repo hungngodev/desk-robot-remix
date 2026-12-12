@@ -120,13 +120,12 @@ async def proactive_memory_recall_receipt(
         core = memory.core_facts(robot_id, limit=6)
         episodes = (
             memory.search(robot_id, clean_query, own_only=own_only, limit=3)
-            if clean_query else []
+            if clean_query else memory.recent(robot_id, own_only=own_only, limit=3)
         )
-        if not episodes:
-            episodes = memory.recent(robot_id, own_only=own_only, limit=3)
         return list(core), list(episodes)
 
-    core, episodes = await asyncio.wait_for(asyncio.to_thread(_read), timeout=1.5)
+    async with asyncio.timeout(1.5):
+        core, episodes = await owner.conversation._run_tracked_memory_read(_read)
     rev_after_map = getattr(
         getattr(owner, "conversation", None), "_private_memory_generation", None,
     )

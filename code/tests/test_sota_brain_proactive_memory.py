@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import sys
 import time
 from dataclasses import replace
@@ -250,6 +251,75 @@ async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
     finally:
         finish.set()
         await asyncio.gather(task, return_exceptions=True)
+        await pet.close()
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, sqlite3.DatabaseError])
+@pytest.mark.parametrize("method", ["core_facts", "recent", "search"])
+async def test_failed_memory_inspection_never_enters_model_history(
+    settings, tmp_path, monkeypatch, method, error,
+):
+    ids = [r.id for r in settings.robots]
+    robot = ids[0]
+    memory = MemoryStore(tmp_path, ids)
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    history = [{"role": "system", "content": "Recall"}]
+
+    async def inspect():
+        return await pet._execute_proactive_inspect(
+            robot, pet.states[robot], "memory_recall", history,
+            model_context_permitted=lambda: True,
+            query_hint="" if method == "recent" else "lamp",
+        )
+
+    def fail(*args, **kwargs):
+        raise error("private error")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(memory, method, fail)
+            assert await inspect() is None
+        assert history == [{"role": "system", "content": "Recall"}]
+        assert pet.states[robot].last_initiative_suppression == "read_only_tool_unavailable"
+        assert await inspect() is not None
+    finally:
+        await pet.close()
+
+
+async def test_targeted_recall_at_model_boundary(settings, tmp_path):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    ids = [r.id for r in settings.robots]
+    robot = ids[0]
+    memory = MemoryStore(tmp_path, ids)
+    memory.remember(robot, "lamp", "A lamp by the window", kind="object",
+                    source_robot=robot, witnessed=True)
+    memory.set_core_fact(robot, "favorite_color", "blue")
+    results = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            if history[-1]["role"] != "tool":
+                return {"action": "inspect", "tool": "memory_recall", "text": ""}
+            results.append(json.loads(history[-1]["content"])["data"]["memory_recall"])
+            return {"action": "silence", "tool": "none", "text": ""}
+
+    conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        for query in ("lamp", "violin", "favorite color"):
+            await pet._generate_proactive_line(
+                robot, SceneChange("touch_tap", query, 1.0),
+                SimpleNamespace(recent="", core="", interaction=""),
+                offered_at=time.monotonic(), model_context_permitted=lambda: True,
+            )
+        hit, miss, fact = results
+        assert hit["matched"] and hit["episodes"][0]["event_id"] == "lamp"
+        assert not miss["matched"] and not miss["episodes"] and not miss["selected_core_fact"]
+        assert fact["matched"] and fact["selected_core_fact"]["value"] == "blue"
+        assert not fact["episodes"]
+    finally:
         await pet.close()
 
 

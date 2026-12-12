@@ -5412,7 +5412,7 @@ class PetController:
                 )
             else:
                 receipt = await self._proactive_tool_receipt(robot_id, tool)
-        except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError):
+        except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error):
             state.suppressed += 1
             state.last_initiative_suppression = (
                 "read_only_tool_unavailable" if model_context_permitted()
