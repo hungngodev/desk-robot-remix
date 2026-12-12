@@ -1583,7 +1583,7 @@ def test_drx3218_binary_exact_fuel_boundary_0499_0500_0501(
         received_continuous_at=5000.0,
         source_age_s=0.0,
         claim_max_age_s=0.5,
-        tool_permission=lambda: True,
+        tool_permissions=[lambda: True],
     )
     now_val[0] = 1000.0 + elapsed_s
     cont_val[0] = 5000.0 + elapsed_s
