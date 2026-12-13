@@ -1,4 +1,5 @@
 """Boundary and ownership regressions for the pure cue selector."""
+import math
 from copy import deepcopy
 
 import pytest
@@ -41,6 +42,34 @@ def test_rank_result_owns_nested_payload_on_both_paths(limit):
     result[0]["kind"] = "edited"
     result[0]["content"]["values"].append(2)
     assert items == before
+
+
+@pytest.mark.parametrize(("stamp", "current"), [
+    (math.nextafter(10.0, -math.inf), False), (10.0, True),
+    (math.nextafter(10.0, math.inf), True),
+])
+@pytest.mark.parametrize("omission", [False, True])
+def test_turn_boundary_is_inclusive_for_omitted_tools_and_second_clause(
+    stamp, current, omission,
+):
+    items = [
+        cue(10, "human_voice", "human_voice"),
+        cue(11, "human_transcript", "model_asr_completed"),
+    ]
+    if omission:
+        items += [cue(12, "sensor", "safety_fault"), cue(stamp, "tool", "visual_look")]
+    else:
+        items += [cue(12, "sensor", "touch_tap"), cue(stamp, "human_transcript", "earlier")]
+    before = deepcopy(items)
+    rows = rank_cues(items, limit=3, current_voice_at=10, direct_kinds=DIRECT)
+    assert items == before
+    kinds = [row["kind"] for row in rows]
+    if omission:
+        assert kinds == ["human_voice", "model_asr_completed", "safety_fault"]
+        assert rows[1].get("omitted_current_tool_kinds", []) == (["visual_look"] if current else [])
+    else:
+        assert kinds == (["human_voice", "earlier", "model_asr_completed"] if current else
+                         ["human_voice", "model_asr_completed", "touch_tap"])
 
 
 def test_no_voice_sentinel_preserves_tool_priority():

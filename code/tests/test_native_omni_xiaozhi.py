@@ -6976,6 +6976,123 @@ def test_native_status_discloses_live_memory_delivery_and_missing_tool_calls(nat
     assert state["audio_video_latency_physically_measured"] is False
 
 
+@pytest.mark.parametrize(("prior_group", "aux"), [(True, True), (False, True), (True, False)])
+async def test_split_request_limit_reaches_native_update(
+    native, settings, tokens, prior_group, aux,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from desk_robot.api import create_app
+    from desk_robot.attention import AttentionLedger
+    from desk_robot.conversation import Conversation
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+    from fastapi.testclient import TestClient
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token=token,
+    )
+    session.connected = session._live_transcript_enabled = True
+    robot = session.robot
+    settings.fleet_text_sharing_enabled = settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = settings.voice_transcript_memory_enabled = False
+    dialogue = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+    if prior_group:
+        await dialogue.run([robot, "robot-02"], "Key search", 1)
+    settings.mode = "hardware"  # Native HTTP admission; all media and results are simulated.
+    hub = CameraFrameHub([robot])
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            robot=settings.robot, jobs={}, host_stop_state=lambda _: {
+                "blocked": True, "state": "pending", "source": "mac_coordinator_stop_tracker",
+            },
+        ),
+        multimodal=SimpleNamespace(hub=hub), conversation=dialogue,
+        attention=AttentionLedger([robot]), _voice_turn_generations={robot: 1},
+        pet=SimpleNamespace(voice_monitor_ready=True,
+                            states={robot: SimpleNamespace(enabled=True, quiet=False)}),
+        close=AsyncMock(),
+    )
+    sent = []
+
+    async def send(event):
+        assert event["type"] == "session.update"
+        sent.append(event["session"]["instructions"])
+        session._ack_context_update({"type": "session.updated", "session": event["session"]})
+
+    session._send = send
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        hub.notify(robot, "safety_fault", time.monotonic(), detail="floor_out_of_range")
+        start = time.monotonic()
+        hub.notify(robot, "human_voice", start)
+        runtime.attention.human_started(robot, start)
+        for i, (text, routes) in enumerate((
+            ("What can you see and check your battery and what is the temperature?",
+             {"look", "power-status", "aux-status"}),
+            ("Did you pick up the key?", {"latest-pickup"}),
+        )):
+            stamp = time.monotonic_ns() // 1000
+            reply = client.post(
+                f"/v1/pet/{robot}/omni-heard", headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "event_id": f"omni_000000000001_{i:020d}", "transcript": text,
+                    "accepted_at_us": stamp, "audio_committed_at_us": stamp,
+                    "voice_turn_generation": 1,
+                },
+            )
+            assert reply.status_code == 200
+            assert reply.json()["ephemeral_context_added"] is True
+            assert session._queue_readonly_tool({"item_id": str(i), "transcript": text})
+            assert {session._readonly_queue.get_nowait()[0] for _ in routes} == routes
+            assert session._readonly_queue.empty() and session._readonly_capacity_exceeded is None
+        for kind, value in (
+            ("visual_look", "Possible blue cup near keys"),
+            ("robot_status", "Battery 42% per gauge; read only"),
+            ("sensor_telemetry", "Temperature 23 C"),
+            ("pickup_status", "Pickup not confirmed; object not verified in gripper"),
+        ):
+            if aux or kind != "sensor_telemetry":
+                hub.remember_tool(robot, kind, value, time.monotonic())
+        hub.speech_ended(robot, time.monotonic())
+        runtime.attention.human_ended(robot, time.monotonic())
+        captured = []
+
+        @asynccontextmanager
+        async def get(url, *, headers, timeout):
+            response = client.get(url, headers=headers)
+            captured.append(response.json())
+            yield SimpleNamespace(status=response.status_code, json=AsyncMock(return_value=captured[-1]))
+
+        session._context_wakeup.set()
+        worker = asyncio.create_task(session._refresh_live_context(SimpleNamespace(get=get)))
+        try:
+            async with asyncio.timeout(2):
+                while not session.native_context_updates:
+                    await asyncio.sleep(0)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    rows = captured[0]["current_interaction_timeline"]
+    assert len(rows) == 10
+    assert any(row["kind"] == "conversation_continuity" for row in rows)
+    assert any(row["kind"] == "group_conversation" for row in rows) is prior_group
+    assert sum(row["channel"] == "tool" for row in rows) == 3 + aux
+    assert sum(row["channel"] == "human_transcript" for row in rows) == (
+        1 if prior_group and aux else 2
+    )
+    assert len(captured[0]["model_context"]) <= 400
+    for text in (sent[0], captured[0]["model_context"]):
+        assert "floor_out_of_range" in text and "STOP pending" in text
+        assert "Some requested tool results did not fit" in text
+
+
 async def test_native_duplex_receives_live_mac_tool_context_without_new_audio_owner(
     native,
 ):

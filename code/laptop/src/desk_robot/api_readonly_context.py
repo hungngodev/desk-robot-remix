@@ -220,7 +220,7 @@ def register_readonly_context_routes(
 
         # Ineligible cues must not displace live evidence. Recheck all
         # sources at the output boundary, including the reserved Mac rows.
-        timeline = visual.hub.interaction_timeline(
+        timeline, requested = visual.hub.interaction_timeline_with_requests(
             robot_id, now, limit=10 - len(activity) - len(continuity), eligible=eligible,
         )
         timeline.extend(activity)
@@ -229,7 +229,9 @@ def register_readonly_context_routes(
         # The native audio session receives a compact source-labeled text
         # summary through its existing authenticated Mac context endpoint.
         # Neither raw media nor historical SQLite memory enters this view.
-        model_context = compose_brain_context([], [], timeline).interaction
+        model_context = compose_brain_context(
+            [], [], timeline, requested_tools=requested,
+        ).interaction
         job_activity = _active_robot_activity(jobs, robot_id)
         stop_activity = host_stop_activity_summary(host_stop)
         if job_activity and stop_activity:
