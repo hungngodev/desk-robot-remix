@@ -35,6 +35,7 @@ from .speech_adapters import (
 from .speech_adapters import (
     validate_head_drain_receipt as _validate_head_drain_receipt,
 )
+from .streamed_ollama import join_spoken_segments
 
 _SPEAKER_ABORT_TIMEOUT_S = 2.0
 _CONVERSATION_STOP_TIMEOUT_S = 2.5
@@ -1101,7 +1102,7 @@ class Conversation:
                                         raise RuntimeError(
                                             "Ollama ended without spoken segments"
                                         )
-                                    text = " ".join(completed_segments)
+                                    text = join_spoken_segments(completed_segments)
                                 else:
                                     text = await self.chat.reply(
                                         turn_history
@@ -1211,7 +1212,7 @@ class Conversation:
                             # words. Keep that first-person context in the
                             # EXISTING RAM hub; never claim physical playback
                             # or copy the fragment into a peer's context.
-                            confirmed_text = " ".join(completed_segments)
+                            confirmed_text = join_spoken_segments(completed_segments)
                             hub = getattr(self.multimodal, "hub", None)
                             remember = getattr(hub, "remember_spoken", None)
                             if callable(remember):

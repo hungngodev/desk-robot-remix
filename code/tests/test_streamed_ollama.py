@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from desk_robot.conversation import Conversation, KokoroHeadSpeaker, OllamaChat
-from desk_robot.streamed_ollama import ollama_speech_segments
+from desk_robot.simulator import SimulatedSpeaker
+from desk_robot.streamed_ollama import join_spoken_segments, ollama_speech_segments
 
 
 async def chunks(lines):
@@ -84,6 +85,58 @@ async def test_actual_ollama_http_stream_is_sentence_incremental():
             "Hi there.", "Ready to play!"
         ]
     assert seen == ["request"]
+
+
+@pytest.mark.parametrize("fragmented", [True, False])
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Hẹn TS.\u00a0Nguyễn.", ["Hẹn TS.\u00a0Nguyễn."]),
+    ("Hẹn TS. Nguyễn.", ["Hẹn TS. Nguyễn."]),
+    ("Ask Dr. Nguyen tomorrow.", ["Ask Dr. Nguyen tomorrow."]),
+    ("Pi là 3.14 nhé.", ["Pi là 3.14 nhé."]),
+    ("Chào bạn. Hẹn mai.", ["Chào bạn.", "Hẹn mai."]),
+    ("I! You?", ["I!", "You?"]),
+    ('She said "hello." Ready?', ['She said "hello."', "Ready?"]),
+    ("你好。我们一起玩吧！", ["你好。", "我们一起玩吧！"]),
+    ("Được!\u00a0 Hẹn mai.", ["Được!", "Hẹn mai."]),
+])
+async def test_streamed_sentences_preserve_next_pet_quote(settings, text, expected, fragmented):
+    speaker = SimulatedSpeaker()
+    requests = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for index, part in enumerate(text if fragmented else [text]):
+                yield (json.dumps({"message": {"content": part}}) + "\n").encode()
+                if fragmented and len(expected) > 1 and index == len(expected[0]):
+                    assert speaker.spoken == [("robot-01", expected[0])]
+            # The first complete sentence must be sent before asking for done.
+            assert speaker.spoken == [("robot-01", s) for s in expected[:-1]]
+            yield b'{"done":true,"done_reason":"stop"}\n'
+
+    def respond(request):
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            return httpx.Response(200, stream=Body())
+        return httpx.Response(200, json={"message": {"content": "OK."}, "done": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        conversation = Conversation(settings, OllamaChat(settings, client), speaker)
+        transcript = await conversation.run(["robot-01", "robot-02"], "hello", 2)
+
+    assert speaker.spoken == [("robot-01", s) for s in expected] + [("robot-02", "OK.")]
+    assert transcript[0]["text"] == text
+    assert {"role": "assistant", "content": text} in conversation.histories["robot-01"]
+    quote, = [m["content"].split("JSON quote: ")[1] for m in requests[1]
+              if "JSON quote: " in m["content"]]
+    assert json.loads(quote)["text"] == text
+
+
+async def test_run_on_split_keeps_title_with_name_and_repeated_separator():
+    text = "Let's arrange to meet  Dr.  Nguyen tomorrow"
+    frames = [{"message": {"content": text}}, {"done": True}]
+    parts = [s async for s in ollama_speech_segments(chunks(frames), target=30)]
+    assert parts == ["Let's arrange to meet", "Dr.  Nguyen tomorrow"]
+    assert join_spoken_segments(parts) == text
 
 
 async def test_streamed_peer_turn_uses_one_existing_speech_session(settings):
@@ -283,11 +336,14 @@ async def test_cancelled_stream_keeps_only_completed_sends_for_speaker_owner(
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
 
     class Chat:
-        async def stream_reply(self, history):
-            yield "I was going to suggest a game."
+        def stream_reply(self, history):
+            return ollama_speech_segments(self.frames())
+
+        async def frames(self):
+            yield json.dumps({"message": {"content": "你好。好呀！Hẹn TS.\u00a0"}})
             blocked.set()
             await asyncio.Event().wait()
-            yield "Never spoken."
+            yield json.dumps({"message": {"content": "Nguyễn."}, "done": True})
 
     class Speaker:
         @asynccontextmanager
@@ -307,8 +363,8 @@ async def test_cancelled_stream_keeps_only_completed_sends_for_speaker_owner(
     assert task.cancelled()
     assert aborted.is_set() and first_sent.is_set()
     saved = memory.recent("robot-01")
-    assert len(saved) == 1 and "suggest a game" in saved[0].summary
-    assert "Never spoken" not in saved[0].summary
+    assert len(saved) == 1 and saved[0].summary.endswith(": 你好。好呀！")
+    assert "Hẹn" not in saved[0].summary
     assert memory.recent("robot-02") == []
 
 
