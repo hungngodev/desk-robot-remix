@@ -41,6 +41,8 @@ _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 FICTIONAL_MEMORY_KINDS = ("dream", "fictional_dream")
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
 
+SENT_HISTORY_WINDOW_S = 3600
+
 # Every retained operator edit ID is an exact cross-restart replay prohibition.
 # Unlike bounded episode rows, tombstones CANNOT be silently evicted.
 # At this generous per-pet budget, seal NEW episode writes durably.
@@ -1258,6 +1260,28 @@ class MemoryStore:
             Memory(robot_id, event_id, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,
                    kind, summary, at, score)
             for event_id, source, witnessed, kind, summary, at, score in rows
+        ]
+
+    def recent_own_utterances(self, robot_id: str) -> list[Memory]:
+        """Select the last 12 unchanged sends for novelty, not extra prompt text."""
+        with self._connect(robot_id) as db:
+            now = time.time()
+            # The mutation ledger includes reservations and reaffirmations.
+            # Conservatively omit them: we cannot attest the original wording.
+            rows = db.execute(
+                """SELECT m.event_id,m.summary,m.observed_at,m.confidence
+                   FROM memories AS m
+                   WHERE m.source_robot=? AND m.witnessed=1 AND m.kind='own_utterance'
+                     AND m.observed_at BETWEEN ? AND ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM episode_mutations AS e WHERE e.event_id=m.event_id
+                     )
+                   ORDER BY m.observed_at DESC,m.event_id DESC LIMIT 12""",
+                (robot_id, now - SENT_HISTORY_WINDOW_S, now),
+            ).fetchall()
+        return [
+            Memory(robot_id, event, robot_id, True, "own_utterance", summary, at, score)
+            for event, summary, at, score in rows
         ]
 
     def search(

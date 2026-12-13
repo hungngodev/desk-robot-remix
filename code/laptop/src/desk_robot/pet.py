@@ -4847,7 +4847,7 @@ class PetController:
         # LangGraph-style short-term + relevant long-term selection
         # using this robot's *existing* local SQLite store. An old key
         # event may be useful even when four newer touch events occurred.
-        # Both reads run off the audio/VAD event loop, with a deadline.
+        # All reads run off the audio/VAD event loop under one deadline.
         private_memory_allowed = (
             self.settings.mode == "hardware"
             and self.settings.voice_memory_tools_enabled
@@ -4863,34 +4863,24 @@ class PetController:
             # Live camera/sensor consent is NOT consent to retrieve
             # past SQLite episodes or curated private preferences for
             # unsolicited TTS. Keep the same contract as Conversation.
-            recent_memory, relevant_memory, core_memory = [], [], []
-        elif scheduled_activity:
-            # A policy clock is not a topical observation. Reuse recent and
-            # operator-curated context without searching SQLite for a fake
-            # activity event that never happened.
-            async with asyncio.timeout(2.0):
-                recent_memory, core_memory = await asyncio.gather(
-                    self.conversation._run_tracked_memory_read(
-                        self.memory.recent, robot_id, limit=12,
-                    ),
-                    self.conversation._run_tracked_memory_read(
-                        self.memory.core_facts, robot_id, limit=6
-                    ),
-                )
-            relevant_memory = []
+            recent_memory, relevant_memory, core_memory, sent_history = [], [], [], []
         else:
             async with asyncio.timeout(2.0):
-                recent_memory, relevant_memory, core_memory = await asyncio.gather(
-                    self.conversation._run_tracked_memory_read(
-                        self.memory.recent, robot_id, limit=12,
-                    ),
-                    self.conversation._run_tracked_memory_read(
-                        self.memory.search, robot_id, change.description, limit=3
-                    ),
-                    self.conversation._run_tracked_memory_read(
-                        self.memory.core_facts, robot_id, limit=6
-                    ),
-                )
+                read = self.conversation._run_tracked_memory_read
+                recent = read(self.memory.recent, robot_id, limit=12)
+                core = read(self.memory.core_facts, robot_id, limit=6)
+                sent = read(self.memory.recent_own_utterances, robot_id)
+                if scheduled_activity:
+                    # A policy tick isn't a topical observation to search for.
+                    recent_memory, core_memory, sent_history = await asyncio.gather(
+                        recent, core, sent,
+                    )
+                    relevant_memory = []
+                else:
+                    topical = read(self.memory.search, robot_id, change.description, limit=3)
+                    recent_memory, relevant_memory, core_memory, sent_history = (
+                        await asyncio.gather(recent, topical, core, sent)
+                    )
         if (private_memory_allowed
                 and (not self.settings.voice_memory_tools_enabled
                      or self.settings.voice_memory_consent_generation
@@ -4917,7 +4907,7 @@ class PetController:
             item.event_id: item
             # Keep the last three events and up to three topical
             # recalls, even when many newer unrelated events exist.
-            # The additional recent entries only support novelty checks.
+            # The independent sent history never expands this prompt.
             for item in [*recent_memory[:3], *relevant_memory]
         }
         memory = sorted(
@@ -5077,7 +5067,7 @@ class PetController:
             ),
         )
         return (
-            recent_memory, context, private_memory_allowed,
+            sent_history, context, private_memory_allowed,
             live_context_used, room_context_used, camera_context_generation,
         )
 

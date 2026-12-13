@@ -14,7 +14,13 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Iterable, Mapping, Sequence, TypedDict
 
-from .memory import FICTIONAL_MEMORY_KINDS, PEER_MEMORY_KINDS, CoreFact, Memory
+from .memory import (
+    FICTIONAL_MEMORY_KINDS,
+    PEER_MEMORY_KINDS,
+    SENT_HISTORY_WINDOW_S,
+    CoreFact,
+    Memory,
+)
 from .range_context import visual_range_caveat
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
@@ -943,5 +949,5 @@ def repeated_spontaneous_line(
         if _valid_memory_record(item, now_wall)
         and item.kind == "own_utterance" and item.witnessed is True
         and item.source_robot == item.robot_id
-        and 0 <= now_wall - item.observed_at <= 3600
+        and 0 <= now_wall - item.observed_at <= SENT_HISTORY_WINDOW_S
     )

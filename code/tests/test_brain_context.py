@@ -715,6 +715,84 @@ async def test_repeating_an_old_spontaneous_line_is_silently_suppressed(
         await pet.close()
 
 
+@pytest.mark.parametrize("kind", ["touch_tap", "activity_reconsideration"])
+@pytest.mark.parametrize("newer_objects", [11, 12])
+async def test_unrelated_observations_do_not_displace_sent_history(
+    settings, tmp_path, kind, newer_objects,
+):
+    robot = "robot-01"
+    memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
+    said = "Want to play a game?"
+    now = time.time()
+    assert memory.remember(
+        robot, "sent", said, kind="own_utterance", source_robot=robot,
+        witnessed=True, observed_at=now - 700,
+    )
+    for i in range(newer_objects):
+        assert memory.remember(
+            robot, f"obj{i}", f"Desk object {i}", kind="object", source_robot=robot,
+            witnessed=True, observed_at=now - 100 + i,
+        )
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            # Novelty evidence must not expand the ordinary model context.
+            assert said not in str(history)
+            return {"action": "speak", "text": said}
+
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(settings, Chat(), speaker, memory=memory)
+    pet = PetController(settings, {}, conversation, memory, scene=None)
+    state = pet.states[robot]
+    state.enabled = True
+    change = SceneChange(kind, "A deliberate tap", 1.0)
+    try:
+        await pet._speak(robot, change, state.generation, offered_at=time.monotonic())
+        assert state.last_initiative_suppression == "repetitive_spontaneous_reply"
+        assert speaker.spoken == []
+        assert memory.forget_episode(robot, "sent")
+        await pet._speak(robot, change, state.generation, offered_at=time.monotonic())
+        assert speaker.spoken == [(robot, said)]
+    finally:
+        await pet.close()
+
+
+def test_sent_history_scopes_and_orders_before_limiting(tmp_path, monkeypatch):
+    now = 1_700_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+    robot, peer = "robot-01", "robot-02"
+    memory = MemoryStore(tmp_path, [robot, peer])
+
+    def record(event, age, *, owner=robot, source=robot, kind="own_utterance"):
+        assert memory.remember(
+            owner, event, event, kind=kind, source_robot=source, witnessed=source == owner,
+            observed_at=now - age,
+        )
+
+    record("boundary", 3600)
+    record("expired", 3600.01)
+    record("future", -1)
+    record("asr", 2, kind="heard_human")
+    record("secondhand", 2, source=peer)
+    record("neighbor", 2, source=peer, owner=peer)
+    record("edited", 2)
+    assert memory.correct_episode(robot, "edited", "Never spoken")
+    assert [row.event_id for row in memory.recent_own_utterances(robot)] == ["boundary"]
+    for index in range(11):
+        record(f"tie{index:02}", 4)
+
+    rows = memory.recent_own_utterances(robot)
+    assert [row.event_id for row in rows] == [f"tie{i:02}" for i in range(10, -1, -1)] + [
+        "boundary"
+    ]
+    assert repeated_spontaneous_line("boundary", rows, now_wall=now)
+    assert not repeated_spontaneous_line("boundary", rows, now_wall=now + 0.01)
+    assert not repeated_spontaneous_line("Never spoken", rows, now_wall=now)
+    record("latest", 0)
+    rows = memory.recent_own_utterances(robot)
+    assert len(rows) == 12 and rows[0].event_id == "latest" and rows[-1].event_id == "tie00"
+
+
 def test_novelty_comparison_preserves_distinct_accents():
     assert not repeated_spontaneous_line(
         "mà", [], now_wall=time.time(), recent_transmitted=["má"],
