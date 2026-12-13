@@ -1,14 +1,72 @@
+import asyncio
+import json
+import shlex
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import RawTestServer
 from desk_robot.fleet_identity import device_identity_key, valid_unique_robot_ids
 
 ROOT = Path(__file__).resolve().parents[1]
+GUIDE = ROOT.parent / "docs/guides/five-robots.md"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_guide_curl_exit_status_and_json(legacy):
+    guide = GUIDE.read_text(encoding="utf-8")
+    commands = [
+        block.split("\n```", 1)[0].replace("\\\n", "")
+        for block in guide.split("```sh\n")[1:] if block.startswith("curl ")
+    ]
+    base = "http://127.0.0.1:8765"
+    read = "/v1/pet/robot-01/memories?limit=12"
+    assert len(commands) == 3  # Read and share must be separate copyable blocks.
+    assert any(f"{q}{base}{read}{q}" in commands[0] for q in "'\"")
+    assert "`-fsS`" in guide
+    curl = shutil.which("curl")
+    if not curl:
+        pytest.skip("curl not installed")
+    version = subprocess.check_output([curl, "-q", "--version"], timeout=5).split()[1]
+    if not legacy and tuple(map(int, version.split(b".")[:2])) < (7, 76):
+        pytest.skip("--fail-with-body requires curl 7.76+")
+
+    async def echo(request):
+        return web.json_response([request.method, request.raw_path], status=status)
+
+    share = ["-H", "Content-Type: application/json", "-d",
+             '{"to_robot":"robot-03","event_id":"<existing-event-id>"}']
+    routes = [(read, [], []), ("/v1/pet/robot-01/share", ["-X", "POST"], share),
+              ("/v1/conversation/stop", ["-X", "POST"], [])]
+    async with RawTestServer(echo, host="127.0.0.1") as server:
+        for command, (path, method, data) in zip(commands, routes, strict=True):
+            # Validate the full argument list before replay; never evaluate guide shell code.
+            args = shlex.split(command)
+            assert args == [
+                "curl", "--fail-with-body", "-sS", *method, base + path,
+                "-H", "Authorization: Bearer $DESK_ROBOT_API_TOKEN", *data,
+            ]
+            args[args.index(base + path)] = str(server.make_url(path))
+            args[args.index("-H") + 1] = "Authorization: Bearer synthetic"
+            if legacy:
+                args[1:3] = ["-fsS"]
+            for status in (200, 403, 404, 422):
+                result = await asyncio.to_thread(
+                    subprocess.run, [curl, "-q", *args[1:]], env={"NO_PROXY": "*"},
+                    capture_output=True, timeout=5,
+                )
+                assert result.returncode == (0 if status == 200 else 22), result.stderr
+                if legacy and status != 200:
+                    assert not result.stdout
+                else:
+                    assert json.loads(result.stdout) == ["POST" if method else "GET", path]
 
 
 def test_guide_identity_table_matches_hardware_examples():
-    guide = (ROOT.parent / "docs/guides/five-robots.md").read_text(encoding="utf-8")
+    guide = GUIDE.read_text(encoding="utf-8")
     rows = [
         tuple(cell.strip().strip("`") for cell in line.split("|")[1:-1])
         for line in guide.splitlines()

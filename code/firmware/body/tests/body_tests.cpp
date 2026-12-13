@@ -113,9 +113,17 @@ void stored_cliff_calibration_v1() {
     auto invalid = bytes;
     write_calibration_le(invalid, 32, 4, age);
     write_calibration_le(invalid, 36, 4, stored_calibration_checksum(invalid));
-    CHECK(decode_stored_calibration(invalid, decoded));
-    CHECK(!guard.configure(decoded));
+    CHECK(!decode_stored_calibration(invalid, decoded));
+    CHECK(encode_stored_calibration(decoded) == bytes);
+    auto bad_config = config;
+    bad_config.freshness_ms = age;
+    CHECK(!guard.configure(bad_config));
     CHECK(!guard.try_rearm(0));
+  }
+  for (auto age : {30U, 200U}) {
+    config.freshness_ms = age;
+    CHECK(decode_stored_calibration(encode_stored_calibration(config), decoded));
+    CHECK(decoded.freshness_ms == age);
   }
 }
 
@@ -1103,7 +1111,7 @@ void guarded_reboot_fault_matrix() {
     floor.max_mm = 60;
   }
   auto refresh = [](desk_robot::CliffGuard& guard, std::uint32_t now,
-                    std::uint8_t count = 5) {
+                    std::uint8_t count) {
     for (std::uint8_t lane = 0; lane < count; ++lane)
       guard.sample(lane, lane < 4 ? 50 : 200, true, now);
   };
@@ -1135,7 +1143,7 @@ void guarded_reboot_fault_matrix() {
       CHECK(frame(reset, local, "rearm\n", 0).at(0) == "ERR rearm safety_interlock");
       refresh(reset_guard, 1, 4); // missing forward lane
       CHECK(frame(reset, local, "rearm\n", 1).at(0) == "ERR rearm safety_interlock");
-      refresh(reset_guard, 2);
+      refresh(reset_guard, 2, 5);
       reject_replay(reset, remote, 2);
       CHECK(frame(reset, local, "rearm\n", 2).at(0) == "OK rearm");
       stopped(reset, 2);
@@ -1151,7 +1159,7 @@ void guarded_reboot_fault_matrix() {
           for (bool reverse_order : {false, true}) {
             desk_robot::CliffGuard guard;
             CHECK(guard.configure(calibration));
-            refresh(guard, start);
+            refresh(guard, start, 5);
             BodyControl body(profile, &guard);
             LineReceiver remote, local(true);
             CHECK(frame(body, local, "rearm\n", start).at(0) == "OK rearm");
@@ -1165,12 +1173,12 @@ void guarded_reboot_fault_matrix() {
             if (mask & 1U) {
               const auto limit = moving ? 200U : 500U;
               for (unsigned elapsed = 50; elapsed < limit; elapsed += 50) {
-                refresh(guard, start + elapsed);
+                refresh(guard, start + elapsed, 5);
                 body.tick(start + elapsed);
                 CHECK(body.state().armed);
               }
               now = start + limit;
-              refresh(guard, now);
+              refresh(guard, now, 5);
               // A valid frame at the exact deadline cannot renew the old lease.
               CHECK(frame(body, remote, "keepalive\n", now).at(0) ==
                     "ERR keepalive disarmed");
@@ -1212,7 +1220,7 @@ void guarded_reboot_fault_matrix() {
               CHECK(frame(body, local, "rearm\n", now).at(0) ==
                     "ERR rearm safety_interlock");
             }
-            refresh(guard, ++now);
+            refresh(guard, ++now, 5);
             reject_replay(body, remote, now);
             CHECK(send(body, "stop", now) == "OK stop");
             CHECK(send(body, "halt", now) == "OK halt");

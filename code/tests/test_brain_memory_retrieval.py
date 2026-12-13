@@ -886,6 +886,38 @@ def test_full_recall_candidate_ranking_is_stable_across_row_order():
     assert _rank_search_rows("robot-01", [], now=now, limit=12) == []
 
 
+def test_recall_accepts_up_to_one_minute_of_clock_skew():
+    from desk_robot.memory import _rank_search_rows
+
+    now = 1_700_000_000.0
+    for offset, expected in ((59, ["key"]), (60, ["key"]), (61, [])):
+        row = ("key", "robot-01", 1, "object", "silver key", now + offset, 0.8, -0.4)
+        result = _rank_search_rows("robot-01", [row], now=now, limit=1, own_only=True)
+        assert [item.event_id for item in result] == expected, offset
+
+
+def test_recall_fills_remaining_space_with_the_best_deferred_repeat():
+    from desk_robot.memory import _rank_search_rows
+
+    now = 1_700_000_000.0
+    rows = [
+        ("top", "robot-01", 1, "object", "silver key", now, 0.8, -0.4),
+        ("dup1", "robot-01", 1, "object", "SILVER KEY", now, 0.8, -0.3),
+        ("dup2", "robot-01", 1, "object", "silver   key", now, 0.8, -0.2),
+        ("distinct", "robot-01", 1, "object", "brass key in a drawer", now, 0.8, -0.1),
+    ]
+    expected_by_limit = {
+        1: ["top"],
+        2: ["top", "distinct"],
+        3: ["top", "distinct", "dup1"],
+        4: ["top", "dup1", "dup2", "distinct"],
+    }
+    for candidates in (rows, rows[::-1]):
+        for limit, expected in expected_by_limit.items():
+            result = _rank_search_rows("robot-01", candidates, now=now, limit=limit, own_only=True)
+            assert [item.event_id for item in result] == expected, limit
+
+
 def test_search_isolates_malformed_persisted_sqlite_rows_and_preserves_provenance(tmp_path):
     now = time.time()
     path = tmp_path / "robot-01.sqlite3"
