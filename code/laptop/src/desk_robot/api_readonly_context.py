@@ -199,48 +199,33 @@ def register_readonly_context_routes(
                 live_consent_generation=settings.camera_consent_generation,
             ) if attention is not None else []
         )
-        timeline = visual.hub.interaction_timeline(
-            robot_id, now, limit=10 - len(activity) - len(continuity)
-        )
-        # The shared station has a separate opt-in. Revocation cannot be
-        # bypassed by a still-fresh room sample cached in the RAM hub.
-        if not settings.room_station_context_enabled:
-            timeline = [
-                item for item in timeline
-                if item.get("channel") != "room_station"
-            ]
-        timeline.extend(activity)
-        timeline.extend(continuity)
-        # Regrant cannot revive stale RAM ASR from the previous live grant.
-        voice_generations = getattr(
-            app.state.runtime, "_voice_turn_generations", UNTRACKED_VOICE_GENERATIONS,
-        )
-        timeline = [
-            item for item in timeline
-            if live_asr_in_current_grant(
+
+        def eligible(item: dict) -> bool:
+            # Cached recall has no episode identity to revalidate after
+            # rolling retention. Only a fresh voice-context read can supply it.
+            if item.get("channel") == "tool" and item.get("kind") == "memory_recall":
+                return False
+            if item.get("channel") == "room_station" and not settings.room_station_context_enabled:
+                return False
+            if not settings.voice_vision_tools_enabled and is_camera_derived_timeline_item(item):
+                return False
+            return live_asr_in_current_grant(
                 item, now=now, enabled=settings.voice_vision_tools_enabled,
                 consent_started_at=settings.camera_consent_started_at,
-                voice_turn_generations=voice_generations,
+                voice_turn_generations=getattr(
+                    app.state.runtime, "_voice_turn_generations", UNTRACKED_VOICE_GENERATIONS,
+                ),
                 robot_id=robot_id,
             )
-        ]
-        if not settings.voice_vision_tools_enabled:
-            # The live opt-out includes completed visual_look interpretations,
-            # not just raw camera frames and camera_face sensor events.
-            # Apply to every outgoing timeline source before model composition.
-            timeline = [
-                item for item in timeline
-                if not is_camera_derived_timeline_item(item)
-            ]
-        # A string-only cached recall has no retained episode identity.
-        # Even a valid private revision and consent cannot prove it survived
-        # rolling retention. Fresh recall uses the authenticated voice-context
-        # endpoint; preserve independent physical cues in this live view.
-        timeline = [
-            entry for entry in timeline
-            if not (entry.get("channel") == "tool"
-                    and entry.get("kind") == "memory_recall")
-        ]
+
+        # Ineligible cues must not displace live evidence. Recheck all
+        # sources at the output boundary, including the reserved Mac rows.
+        timeline = visual.hub.interaction_timeline(
+            robot_id, now, limit=10 - len(activity) - len(continuity), eligible=eligible,
+        )
+        timeline.extend(activity)
+        timeline.extend(continuity)
+        timeline = [item for item in timeline if eligible(item)]
         # The native audio session receives a compact source-labeled text
         # summary through its existing authenticated Mac context endpoint.
         # Neither raw media nor historical SQLite memory enters this view.
