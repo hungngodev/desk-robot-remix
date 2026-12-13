@@ -33,6 +33,7 @@ class SpatialHead:
 
     def __init__(self, robot_id: str):
         self.robot_id = robot_id
+        self.monotonic = time.monotonic
         self.commands: list[str] = []
         self.armed = False
         self.pose_seq = 0
@@ -81,7 +82,7 @@ class SpatialHead:
         if not self.replay_pose:
             self.pose_seq += 1
             self._last_sample_us = max(
-                self._last_sample_us + 1, int(time.monotonic() * 1_000_000),
+                self._last_sample_us + 1, int(self.monotonic() * 1_000_000),
             )
         return {
             "robot_id": self.robot_id,
@@ -880,7 +881,7 @@ class _HardwarePoseHead(SpatialHead):
 
     async def pose_status(self):
         payload = await super().pose_status()
-        return self.pose_fence.observe(payload, time.monotonic())
+        return self.pose_fence.observe(payload, self.monotonic())
 
     async def command(self, cmd: str):
         import math
@@ -942,7 +943,7 @@ async def _setup_hardware_pose_runtime(settings, tmp_path, head: _HardwarePoseHe
                 "robot-01": [
                     CameraEvidence(
                         jpeg=_valid_jpeg(),
-                        received_at=time.monotonic(),
+                        received_at=head.monotonic(),
                         motion_fraction=0.0,
                         source="proactive",
                         source_identity=(head.head_boot, 1, 1),
@@ -1213,13 +1214,15 @@ async def test_hardware_navigation_retires_goal_on_body_reboot(
     """Distinguish stale preflight from a reboot before arming or after pose."""
     from types import SimpleNamespace
 
-    from desk_robot import controller
+    from desk_robot import controller, spatial_runtime
     from desk_robot.spatial_frames import PlanarTransform
 
     # Model transport time independently of host scheduling and asyncio deadlines.
-    clock = time.monotonic()
-    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: clock))
-    monkeypatch.setattr(controller, "continuous_monotonic", lambda: clock)
+    clock = 100.0
+    replay = SimpleNamespace(monotonic=lambda: clock, time=time.time)
+    monkeypatch.setattr(controller, "time", replay)
+    monkeypatch.setattr(controller, "continuous_monotonic", replay.monotonic)
+    monkeypatch.setattr(spatial_runtime, "time", replay)
     granted = False
 
     class RebootHead(_HardwarePoseHead):
@@ -1233,6 +1236,7 @@ async def test_hardware_navigation_retires_goal_on_body_reboot(
             return body
 
     head = RebootHead("robot-01", x_mm=40, y_mm=40, yaw_mrad=0)
+    head.monotonic = replay.monotonic
     transform = PlanarTransform("map", "odom", 0.0, 0.0, 0.0)
     rt = await _setup_hardware_pose_runtime(settings, tmp_path, head, transform)
     try:
