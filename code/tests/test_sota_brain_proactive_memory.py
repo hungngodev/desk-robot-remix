@@ -9,7 +9,9 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -324,6 +326,80 @@ async def test_failed_memory_inspection_never_enters_model_history(
         assert pet.states[robot].last_initiative_suppression == "read_only_tool_unavailable"
         assert await inspect() is not None
     finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize(("change", "query"), [
+    ("cancel", "lamp"), ("quiet", ""), ("timeout", "lamp"),
+    ("delete", "lamp"), ("delete", ""), ("voice_regrant", "lamp"), ("share_regrant", ""),
+    ("other_pet", "lamp"), ("other_pet", ""),
+])
+async def test_recall_rechecks_request_before_reading_episodes(
+    settings, tmp_path, monkeypatch, change, query,
+):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.fleet_text_sharing_enabled = True
+    robot, peer = [r.id for r in settings.robots]
+    memory = MemoryStore(tmp_path, [robot, peer])
+    memory.remember(robot, "lamp", "A blue lamp", kind="object", source_robot=robot, witnessed=True)
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), Event()
+    core_facts = memory.core_facts
+
+    def blocked_core(*args, **kwargs):
+        result = core_facts(*args, **kwargs)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(memory, "core_facts", blocked_core)
+    search, recent = Mock(wraps=memory.search), Mock(wraps=memory.recent)
+    monkeypatch.setattr(memory, "search", search)
+    monkeypatch.setattr(memory, "recent", recent)
+    task = asyncio.create_task(proactive_memory_recall_receipt(pet, robot, query))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if change in {"cancel", "quiet", "timeout"}:
+            if change == "cancel":
+                task.cancel()
+            elif change == "quiet":
+                pet._speech_task = task
+                pet._speech_participants = frozenset({robot})
+                await pet.set_quiet(robot, True)
+            with pytest.raises(TimeoutError if change == "timeout" else asyncio.CancelledError):
+                await task
+            assert conversation.has_pending_memory_reads()
+        else:
+            if change == "voice_regrant":
+                settings.voice_memory_tools_enabled = False
+                settings.voice_memory_tools_enabled = True
+            elif change == "share_regrant":
+                settings.fleet_text_sharing_enabled = False
+                settings.fleet_text_sharing_enabled = True
+            elif change == "delete":
+                assert memory.forget_episode(robot, "lamp")
+                conversation.invalidate_private_memory(robot)
+            else:
+                conversation.invalidate_private_memory(peer)
+            release.set()
+            if change == "other_pet":
+                receipt = await task
+                assert receipt["data"]["memory_recall"]["episodes"][0]["event_id"] == "lamp"
+                assert (search.call_count, recent.call_count) == ((1, 0) if query else (0, 1))
+                return
+            with pytest.raises(RuntimeError, match="consent or revision changed"):
+                await task
+        release.set()
+        await conversation.drain_memory_reads()
+        search.assert_not_called()
+        recent.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await conversation.drain_memory_reads()
         await pet.close()
 
 
