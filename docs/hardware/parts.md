@@ -107,6 +107,33 @@ Keep the head fixed under the two-servo lift/grip allocation. Small mounts,
 bezel/clearance corrections, jaw tips and costumes are allowed; do not silently
 redesign a drivetrain/arm to force compatibility.
 
+## Wheel choice for the first desk
+
+**Keep the reported 5 V stepper pairs for this build. Do not order replacement
+wheel motors yet.** They match the saved chassis and avoid the cost of new
+motors. Use the DC design if the packaging or loaded approach time rules out
+the stepper design. A DRV8833 alone cannot convert a stock five-wire unipolar
+motor to the DC design.
+
+| Decision | Two 28BYJ-48 motors plus two ULN2003 boards | Two Pololu 5138 motors plus the pictured DRV8833 |
+| --- | --- | --- |
+| Fit | Existing [SMARS mount reference](../cad/originals/smars-stepper/README.md), two carrier boards, separate wheel sensing and rail switch. Confirm the wheel flats, encoder brackets and track tension. | Each 10 × 12 × 32 mm gearmotor needs a 3 mm D hub, mount and rear cable clearance. Two integrated quadrature encoders need two cables and a compatible input path. The existing magnetic-angle reader cannot decode them directly. |
+| Speed | [Firmware ceiling](../../code/firmware/body/lib/StepperDrive/StepperDrive.h) of 160 half steps/s gives about 2.34 rpm for a nominal 4096 half steps/revolution. At a hypothetical 40 mm effective wheel diameter this is 4.91 mm/s before ramping or slip. | Vendor specifies 220 rpm unloaded at 6 V. The existing 5 V supply, PWM, load and track drag change this. Require low-speed closed-loop control and a measured stopping distance before substituting. |
+| Power | A nominal 50 ohm winding at 5 V draws about 100 mA ignoring driver drop. Two motors with two phases each give a nominal 400 mA winding estimate. Budget the actual rail switch and meter both motors. | At 6 V the pair draws 140 mA unloaded with 1.34 A extrapolated combined stall current. These are operating points, not supply ratings. Account for startup, encoder supply, H-bridge limits and [independent cutoff](dc-motor-independent-watchdog.md). |
+| Noise | Check half-step vibration and track resonance during listening. | Check gearbox, brush and PWM noise through the same microphone. No comparable mounted noise measurements exist. |
+| Incremental price | Zero new motor and driver purchases if two reported pairs pass inspection. Retain prior spend and price encoder kits, mounts, harness and cutoff separately. | Two 5138 units at the listed $29.95 each cost $59.90 before cables, hubs, brackets, shipping and tax. Reuse the pictured driver only after inspection. |
+
+The [28BYJ tutorial](https://www.makerguides.com/28byj-48-stepper-motor-arduino-tutorial/)
+explains gear variation. See the [winding specification](https://robotix.ah-oui.org/user_docs/dos08/28BYJ-48.pdf),
+[5138 specifications and pricing](https://www.pololu.com/product/5138/specs)
+and [driver guide](https://cdn-learn.adafruit.com/downloads/pdf/adafruit-drv8833-dc-stepper-motor-driver-breakout-board.pdf).
+Use the same full payload, track, desk and microphone placement for both designs.
+Log travel time over 100 mm, minimum controllable advance, stopping distance,
+peak rail current and false speech interruptions. Use measured output travel
+for odometry. At the illustrative stepper ceiling even 100 mm takes over 20 s.
+If that delay interrupts conversation, prefer the encoder DC design and update
+the chassis, motor inputs, firmware and [cart](full-feature-plan.json) together.
+
 ## Sourcing redundancy and substitution gates (EXP-056, 2026-11-24)
 
 This is supplier research, not a third shopping list. The canonical plan and
