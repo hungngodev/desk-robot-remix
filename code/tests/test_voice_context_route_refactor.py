@@ -1,8 +1,12 @@
 """Voice recall keeps admission, consent and receipt ordering across SQLite awaits."""
+import json
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from desk_robot.api_memory_routes import register_voice_context_route
+from desk_robot.memory import MemoryStore
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -132,3 +136,97 @@ def test_voice_context_read_fences(query, change, phase):
         "operator curated fact: favorite_color: blue" if query
         else "My camera model suggested: silver key"
     ))]
+
+
+def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "laptop/server/overlay"))
+    from desk_robot_omni_http_protocol import build_tool_completion_payload
+    from desk_robot_voice_intents import (
+        native_grounded_fact,
+        native_readonly_request,
+        pack_grounded_facts,
+    )
+
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    settings.fleet_text_sharing_enabled = False
+    ids = [robot.id for robot in settings.robots]
+    pet, peer = ids[:2]
+    store = MemoryStore(tmp_path, ids)
+    app = FastAPI()
+    app.state.runtime = SimpleNamespace(
+        conversation=SimpleNamespace(_private_memory_generation={pet: 3}),
+        memory=store,
+    )
+    receipts = []
+    register_voice_context_route(
+        app, settings, authorize=lambda: None, requested_tool_context=lambda *_: "turn",
+        remember_tool_context=lambda *args: receipts.append(args[-1]),
+        current_tool_context=lambda *_: None,
+    )
+    path = f"/v1/pet/{pet}/voice-context"
+    topical = "What did I tell you about my violin?"
+    now = time.time()
+    with TestClient(app) as client:
+        def ask(question):
+            route, fields = native_readonly_request(question)
+            assert route == "voice-context"
+            params = {"query": fields["question"]} if fields else {}
+            response = client.get(path, params=params)
+            assert response.status_code == 200
+            fact = native_grounded_fact(route, response.json())
+            packed = pack_grounded_facts([fact])
+            payload = build_tool_completion_payload(
+                model="offline", robot=pet, voice_persona="",
+                question_json=json.dumps(question), packed_facts=packed,
+                scene_json='""', dialogue_json="[]",
+            )
+            assert packed in payload["messages"][-1]["content"]
+            return packed
+
+        for question in ("What did we discuss?", "What did I say?", topical):
+            assert json.loads(ask(question))[0]["available"] is False
+        assert store.remember(
+            pet, "human", "Someone spoke (uncertain ASR): My violin audition is Tuesday.",
+            kind="heard_human", source_robot=pet, witnessed=True, observed_at=now - 20,
+            confidence=0.6,
+        )
+        app.state.runtime.memory = MemoryStore(tmp_path, ids)
+        assert "Tuesday" in ask(topical)
+        assert store.set_core_fact(pet, "violin", "Notebook only")
+        for index in range(6):
+            assert store.remember(
+                pet, f"pet-{index}", f"Enjoy violin exercise {index}.",
+                kind="own_utterance", source_robot=pet, witnessed=True, observed_at=now - 10 + index,
+            )
+        assert store.remember(
+            pet, "remote", "Violin on Monday.", kind="heard_human",
+            source_robot=peer, witnessed=False, observed_at=now - 2,
+        )
+        assert store.remember(
+            pet, "scene", "A violin case.", kind="object", source_robot=pet,
+            witnessed=True, observed_at=now - 1,
+        )
+        for question in ("What did I say?", "What did I tell you?", topical):
+            content = ask(question)
+            assert "uncertain ASR" in content and "Tuesday" in content
+            assert not any(word in content for word in ("Monday", "exercise", "Notebook", "case"))
+            assert "uncertain transcription" in receipts[-1]
+        dialogue = ask("What did we discuss?")
+        assert "Tuesday" in dialogue and "exercise 5" in dialogue and "case" not in dialogue
+        for question in ("What did I say about my passport?", "What did I say about the?",
+                         "What did I tell you about?"):
+            assert "no_matching_retained_human_statement" in ask(question)
+        assert "exercise" in ask("What do you remember?")
+        general = ask("Do you remember the violin?")
+        assert "exercise" in general and "Notebook only" in general
+        assert "exercise" in ask("Do you remember the exercise?")
+        assert store.forget_episode(pet, "human")
+        missing = ask(topical)
+        assert "no_matching_retained_human_statement" in missing
+        assert "exercise" not in missing and "Notebook" not in missing
+        assert receipts[-1] == "No matching retained human statement"
+        settings.fleet_text_sharing_enabled = True
+        assert "Monday" in ask(topical)
+        settings.voice_memory_tools_enabled = False
+        assert client.get(path, params={"query": topical}).status_code == 403

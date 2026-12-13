@@ -88,10 +88,27 @@ _QUERY_FILLER = frozenset({
 _VOICE_RECALL_PREFIX = re.compile(
     r"^(?:(?:could|would|can) you\s+(?:please\s+)?|please\s+)*"
     r"(?:tell me what you remember|what do you remember|"
-    r"do you (?:remember|recall)|what did i (?:tell|say)(?: you)?|"
-    r"what did we (?:discuss|talk about)|have we (?:talked|discussed)|"
+    r"do you (?:remember|recall)|(?P<human>what did i (?:tell|say)(?: you)?)|"
+    r"(?P<conversation>what did we (?:discuss|talk about))|have we (?:talked|discussed)|"
     r"remind me)\b(?:\s+(?:about|of))?\s*"
 )
+
+
+def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
+    """Separate who spoke from pet ownership before FTS removes the question."""
+    if query is None:
+        return None, None
+    _validate_memory_text(query, 240, "Bounded memory question and limit required")
+    text = query.casefold().strip()
+    wrapper = _VOICE_RECALL_PREFIX.match(text)
+    if wrapper and wrapper.lastgroup:
+        # Only the bare question means recent. Even an explicit topic with
+        # no searchable terms must go through normal no-match handling.
+        if not text[wrapper.end(wrapper.lastgroup):].strip(" ?!.,"):
+            return wrapper.lastgroup, None
+        if wrapper.lastgroup == "human":
+            return "human", query
+    return None, query
 
 
 def _fts_query(text: str) -> str:
@@ -1248,13 +1265,30 @@ class MemoryStore:
 
     def recent(
         self, robot_id: str, *, limit: int = 12, own_only: bool = False,
+        speech_scope: str | None = None,
     ) -> list[Memory]:
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("Limit must be 1..50")
         if type(own_only) is not bool:
             raise ValueError("own_only must be a bool")
+        if speech_scope not in (None, "human", "conversation"):
+            raise ValueError("Invalid speech scope")
         with self._connect(robot_id) as db:
-            if own_only:
+            if speech_scope:
+                # The native recent answer has two slots. Take the newest
+                # from each side of a conversation before a second reply.
+                rows = db.execute(
+                    """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence
+                       FROM memories
+                       WHERE (kind='heard_human'
+                              OR (? AND kind IN ('own_utterance','peer_utterance')))
+                         AND (? OR (witnessed=1 AND source_robot=? AND kind!='peer_utterance'))
+                       ORDER BY row_number() OVER (
+                           PARTITION BY kind='heard_human' ORDER BY observed_at DESC,event_id DESC
+                       ),observed_at DESC,event_id DESC LIMIT ?""",
+                    (speech_scope == "conversation", not own_only, robot_id, limit),
+                ).fetchall()
+            elif own_only:
                 rows = db.execute(
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence
                        FROM memories WHERE witnessed=1 AND source_robot=?
@@ -1276,6 +1310,7 @@ class MemoryStore:
 
     def search(
         self, robot_id: str, query: str, *, limit: int = 6, own_only: bool = False,
+        speech_scope: str | None = None,
     ) -> list[Memory]:
         """Search only this pet's SQLite FTS5 index; never mix peer memories.
 
@@ -1287,6 +1322,8 @@ class MemoryStore:
             raise ValueError("Unknown robot memory identity")
         if type(own_only) is not bool:
             raise ValueError("own_only must be a bool")
+        if speech_scope not in (None, "human"):
+            raise ValueError("Invalid speech scope")
         _validate_memory_text(query, 240, "Bounded memory question and limit required")
         if type(limit) is not int or not 1 <= limit <= 12:
             raise ValueError("Bounded memory question and limit required")
@@ -1302,8 +1339,8 @@ class MemoryStore:
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ? AND m.witnessed=1 AND m.source_robot=?
                        AND m.kind NOT IN (?,?,?)
-                       LIMIT 250""",
-                    (expression, robot_id, *PEER_MEMORY_KINDS),
+                       AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
+                    (expression, robot_id, *PEER_MEMORY_KINDS, speech_scope),
                 ).fetchall()
             else:
                 rows = db.execute(
@@ -1311,8 +1348,9 @@ class MemoryStore:
                               m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5)
                        FROM memories_fts
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
-                       WHERE memories_fts MATCH ? LIMIT 250""",
-                    (expression,),
+                       WHERE memories_fts MATCH ?
+                       AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
+                    (expression, speech_scope),
                 ).fetchall()
         return _rank_search_rows(
             robot_id, rows, now=time.time(), limit=limit, own_only=own_only, query=query,
