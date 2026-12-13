@@ -134,6 +134,7 @@ async def probe(url: str, model: str, pcm: bytes, jpeg: bytes | None,
     }
     first_audio_at = None
     input_appends_after_first_audio = 0
+    video_frames_sent = 0
     model_decision = None
     decision_at = None
     started_at = time.monotonic()
@@ -141,7 +142,7 @@ async def probe(url: str, model: str, pcm: bytes, jpeg: bytes | None,
     # XIAO exposure timestamp. Use its one local receipt identity for the
     # entire probe so the real wire never duplicates a single test frame.
     test_frame_receipt_us = time.monotonic_ns() // 1000 if jpeg else None
-    # The model only receives an attached JPEG on a completed 1 s audio
+    # The wire attaches a JPEG only on a completed 1 s audio
     # unit. Reject too-short AV probes instead of silently testing audio
     # alone while reporting that a frame was provided.
     if jpeg is not None and len(pcm) < 32000:
@@ -253,6 +254,8 @@ async def probe(url: str, model: str, pcm: bytes, jpeg: bytes | None,
                     # duplex capability or audio arriving only after commit.
                     response_at_send = wire.response_id if first_audio_at is not None else None
                     await socket.send_json(packet)
+                    # The wire counts frames at construction, before this send can fail.
+                    video_frames_sent += len(packet.get("video_frames", ()))
                     if (response_at_send is not None
                             and response_at_send == wire.response_id
                             and first_audio_at is not None):
@@ -267,8 +270,8 @@ async def probe(url: str, model: str, pcm: bytes, jpeg: bytes | None,
                     phase = "waiting for terminal response (response.done or response.listen)"
                     # Propagate backend errors and interrupted turns promptly.
                     await listener
-                if jpeg is not None and wire.frames_sent == 0:
-                    raise RuntimeError("Native backend decided before receiving video")
+                if jpeg is not None and video_frames_sent == 0:
+                    raise RuntimeError("Native decision arrived before video submission")
             finally:
                 if not listener.done():
                     listener.cancel()
@@ -280,7 +283,9 @@ async def probe(url: str, model: str, pcm: bytes, jpeg: bytes | None,
         "input_duration_ms": wire.input_ms,
         "input_mode": "quiet_mic" if quiet_input else "human_speech",
         "model_decision": model_decision,
-        "video_frames_sent": wire.frames_sent,
+        "video_frames_sent": video_frames_sent,
+        # Neither speech nor silence confirms the model processed this JPEG.
+        "video_frames_processed": None if video_frames_sent else 0,
         "generated_audio_ms": len(output) * 1000 // (24000 * 2),
         "input_appends_after_first_audio": input_appends_after_first_audio,
         "input_output_overlap_observed": input_appends_after_first_audio > 0,
@@ -311,10 +316,10 @@ async def probe_fleet(url: str, model: str, pcm: bytes, jpeg: bytes | None,
                       *, deadline: float, count: int = 5,
                       quiet_input: bool = False
                       ) -> list[tuple[bytes, dict]]:
-    """Require N concurrent full AV turns, not N sequential lucky handshakes.
+    """Require concurrent sessions with a speech or listen decision.
 
-    This only tests backend protocol session admission and generated sound.
-    It never proves Mac deployment, microphone AEC, a Xiaozhi speaker, battery,
+    A submitted frame and a terminal decision do not prove video processing.
+    This probe never proves Mac deployment, microphone AEC, a Xiaozhi speaker, battery,
     or a physical five-robot fleet.
     """
     if type(count) is not int or not 1 <= count <= 5:
@@ -388,7 +393,10 @@ def main() -> None:
         print(json.dumps({
             "concurrent_backend_sessions_tested": args.fleet_sessions,
             "backend_turns_completed": len(reports),
-            "full_av_turns_completed": sum(row["video_frames_sent"] > 0 for row in reports),
+            "sessions_with_video_submission_and_decision": sum(
+                row["video_frames_sent"] > 0 and row["model_decision"] in ("speak", "listen")
+                for row in reports
+            ),
             "input_output_overlap_sessions": sum(
                 row["input_output_overlap_observed"] for row in reports
             ),
