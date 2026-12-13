@@ -386,6 +386,22 @@ def _format_receipt(response, route, robot, readonly):
         if route == "look":
             return {"error": "Missing authenticated visual tool evidence", "retried": False}
         return {"error": "Unexpected robot Mac tool response", "retried": False}
+    if (route == "latest-pickup" and response.status_code == 200
+            and result.get("available") is True
+            and result["state"] in ("failed", "cancelled")
+            and "result" in result and result["result"] is None
+            and (reason := result.get("error"))):
+        # The lookup succeeded. Job.error describes the action, not the read.
+        result = {**result, "error": None}
+        if "events" in result:
+            # A hold failure can echo the same reason before STOP cleanup.
+            events = []
+            for event in result["events"]:
+                if event != reason and not reason.startswith(event + "; "):
+                    events.append(event)
+                elif event.startswith("object_lost:"):
+                    events.append("object_lost: hold unverified; no retry")
+            result["events"] = events
     return result
 
 
