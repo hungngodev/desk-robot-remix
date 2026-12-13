@@ -15,8 +15,10 @@ from pathlib import Path
 
 import httpx
 
+from .calibration import Calibration
 from .config import RobotConfig, Settings, load_settings, read_private_env, secret
 from .conversation import conversation_turns
+from .operations import OperationError
 from .runtime import Runtime
 from .serial_device import require_local_serial_device
 
@@ -227,7 +229,10 @@ async def demo(settings: Settings) -> dict[str, object]:
     try:
         robot = settings.robots[0].id
         await runtime.coordinator.operator_arm(robot)
-        job = runtime.coordinator.pickup(robot, "key")
+        try:
+            job = runtime.coordinator.pickup(robot, "key")
+        except OperationError as exc:
+            raise ValueError(str(exc)) from None
         await runtime.coordinator.tasks[job.id]
         transcript = await runtime.conversation.run(
             [r.id for r in settings.robots[:5]], "Take turns describing the desk"
@@ -387,6 +392,42 @@ def _doctor_room_station(settings: Settings) -> dict[str, str]:
     return {"status": "device_present_not_verified"}
 
 
+def _doctor_calibration(robot: RobotConfig, *, simulation: bool) -> dict[str, object]:
+    """Check the fixture only. Pickup owns verify_ready and its durable expiry state."""
+    path = robot.calibration
+    if not simulation:
+        return {"calibration_file_present": bool(path and path.is_file())}
+
+    present = False
+    try:
+        if path is None:
+            status = "missing"
+        elif not stat.S_ISREG(path.stat().st_mode):
+            status = "unreadable"
+        else:
+            present = True
+            fixture = Calibration.load(path)
+            if not fixture.measured:
+                status = "unmeasured"
+            elif (
+                (not fixture.simulation_only and fixture.robot_id is None)
+                or fixture.robot_id not in (None, robot.id)
+                or fixture.head_device_id not in (None, robot.device_id)
+            ):
+                status = "identity_mismatch"
+            else:
+                status = "valid"
+    except FileNotFoundError:
+        status = "missing"
+    except OSError:
+        status = "unreadable"
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        status = "invalid_json"
+    except ValueError:
+        status = "invalid_schema"
+    return {"calibration_file_present": present, "simulation_fixture_status": status}
+
+
 def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, object]:
     trials_file = getattr(settings, "trials_file", None)
     result: dict[str, object] = {
@@ -406,7 +447,7 @@ def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, ob
             {
                 "id": r.id,
                 "motion_enabled": r.motion_enabled,
-                "calibration_file_present": bool(r.calibration and r.calibration.is_file()),
+                **_doctor_calibration(r, simulation=settings.mode == "simulation"),
             }
             for r in settings.robots
         ],

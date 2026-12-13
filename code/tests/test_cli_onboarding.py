@@ -3,10 +3,14 @@
 import json
 import sqlite3
 import sys
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from desk_robot import cli
+from desk_robot.api import create_app
+from fastapi.testclient import TestClient
 
 
 def _settings(**overrides):
@@ -93,3 +97,99 @@ def test_doctor_credentials_guidance_preserves_private_values(monkeypatch, capsy
     else:
         assert "secrets --add-missing" in report["credentials_next_action"]
     assert "private-test-marker" not in output.out + output.err
+
+
+@pytest.mark.parametrize("config_name", ["simulation.toml", "fleet.simulation.toml"])
+@pytest.mark.parametrize(("fixture", "status", "http"), [
+    ("missing", "missing", 409),
+    ("directory", "unreadable", 409),
+    ("denied", "unreadable", 409),
+    ('{"private-marker":', "invalid_json", 409),
+    ("[]", "invalid_schema", 409),
+    ({"measured": "private-marker"}, "invalid_schema", 409),
+    ({"measured": False}, "unmeasured", 400),
+    ({"robot_id": "robot-02"}, "identity_mismatch", 400),
+    ({"head_device_id": "private-marker"}, "identity_mismatch", 409),
+    ({"simulation_only": False}, "identity_mismatch", 400),
+    ({"simulation_only": False, "robot_id": "robot-01", "expires_at": "2099-01-01T00:00:00Z"},
+     "valid", 202),
+    ({}, "valid", 202),
+])
+def test_simulation_fixture_diagnostic_and_pickup(
+    tmp_path, monkeypatch, capsys, tokens, config_name, fixture, status, http,
+):
+    source = cli.ROOT / "config"
+    config = tmp_path / config_name
+    config.write_text(
+        'memory_dir = "memory"\ntrials_file = "trials.csv"\n' + (source / config_name).read_text()
+    )
+    path = tmp_path / "calibration.simulation.json"
+    shipped = (source / path.name).read_text()
+    if isinstance(fixture, dict):
+        path.write_text(json.dumps(json.loads(shipped) | fixture) if fixture else shipped)
+    elif fixture == "directory":
+        path.mkdir()
+    elif fixture == "denied":
+        path.write_text(shipped)
+        read = Path.read_text
+
+        def denied(file, *args, **kwargs):
+            if file == path:
+                raise PermissionError(f"private-marker: {file}")
+            return read(file, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", denied)
+    elif fixture != "missing":
+        path.write_text(fixture)
+
+    before = set(tmp_path.iterdir())
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "--config", str(config), "doctor"])
+    cli.main()
+    output = capsys.readouterr()
+    assert not output.err and "private-marker" not in output.out and path.name not in output.out
+    assert set(tmp_path.iterdir()) == before  # No expiry state, lock or memory creation.
+    robots = json.loads(output.out)["robots"]
+    assert all(robot["calibration_file_present"] == path.is_file() for robot in robots)
+
+    app = create_app(cli.load_settings(config))
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    with TestClient(app, headers=headers, raise_server_exceptions=False) as client:
+        assert client.post("/v1/robots/robot-01/enable").status_code == 200
+        coord = app.state.runtime.coordinator
+        with patch.object(coord, "_submit", wraps=coord._submit) as submit:
+            response = client.post("/v1/robots/robot-01/pickup", json={"target": "key"})
+        assert response.status_code == http
+        assert submit.call_count == (1 if http == 202 else 0)
+        if http != 202:
+            assert "calibration" in response.json()["error"].lower()
+            assert "private-marker" not in response.text and str(tmp_path) not in response.text
+            assert path.name not in response.text
+
+    assert robots[0]["simulation_fixture_status"] == status
+    if isinstance(fixture, dict) and "robot_id" in fixture:
+        assert robots[1]["simulation_fixture_status"] == (
+            "valid" if fixture["robot_id"] == "robot-02" else "identity_mismatch"
+        )
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_demo_fixture_failure_exits_cleanly(settings, tmp_path, monkeypatch, capsys, missing):
+    path = tmp_path / "private-fixture.json"
+    if not missing:
+        path.write_text('{"measured": "private-marker"}')
+    settings.robots[0].calibration = path
+    closed = []
+    close = cli.Runtime.close
+
+    async def observe_close(runtime):
+        await close(runtime)
+        closed.append(runtime.client.is_closed)
+
+    monkeypatch.setattr(cli.Runtime, "close", observe_close)
+    with pytest.raises(SystemExit) as stopped:
+        _invoke(monkeypatch, settings, "demo")
+    assert stopped.value.code == 1 and closed == [True]
+    output = capsys.readouterr()
+    assert not output.out and "calibration" in output.err.lower()
+    assert "private-" not in output.err and str(tmp_path) not in output.err
+    assert "Traceback" not in output.err
