@@ -9987,6 +9987,50 @@ async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
 
 
 
+@pytest.mark.parametrize("activity", ["stop", "dialogue"])
+async def test_proactive_job_hint_requires_a_live_job_for_this_pet(fleet, tmp_path, activity):
+    from desk_robot.controller import Job
+    from desk_robot.motion_authority import StopConfirmationTracker
+
+    rid = "robot-01"
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    pet.coordinator_jobs = {
+        "own": Job("own", rid, "navigate", state="succeeded"),
+        "peer": Job("peer", "robot-02", "pickup", state="running"),
+    }
+    change = SceneChange("touch_tap", "A tap", 1.0)
+    try:
+        if activity == "stop":
+            tracker = StopConfirmationTracker([rid])
+            tracker.begin(rid)
+            pet.host_stop_state = tracker.host_stop_state
+            fact = "STOP pending"
+        else:
+            await conversation.run([rid, "robot-02"], "A story", 1)
+            fact = "Group dialogue completed"
+
+        idle = await pet._load_proactive_context(rid, change)
+        assert fact in idle[1].interaction
+        assert "Session habituation context:" not in idle[1].interaction
+
+        pet.coordinator_jobs = {"new": Job("new", rid, "navigate")}
+        active = await pet._load_proactive_context(rid, change)
+        assert fact in active[1].interaction
+        assert "navigate job is queued" in active[1].interaction
+        assert "Active navigate job context" in active[1].interaction
+
+        pet.coordinator_jobs = {}
+        pet._notify_sensor(rid, "touch_tap")
+        pet._notify_sensor(rid, "touch_tap")
+        repeated = await pet._load_proactive_context(rid, change)
+        assert "touch_tap=2" in repeated[1].interaction
+        assert "job context" not in repeated[1].interaction
+    finally:
+        await pet.close()
+
+
 async def test_pet_proactive_context_includes_habituation_and_active_navigation_continuity(
     fleet, tmp_path,
 ):

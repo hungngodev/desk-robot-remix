@@ -4933,6 +4933,7 @@ class PetController:
             active_job_timeline(jobs.values(), robot_id)
             if isinstance(jobs, dict) else []
         )
+        job_kind = activity[0]["job_type"] if activity else None
         activity.extend(host_stop_timeline(self, robot_id))
         # Group text requires its own explicit sharing consent, not vision.
         if (self.settings.mode != "hardware"
@@ -4956,7 +4957,7 @@ class PetController:
             ) if attention is not None else []
         )
         repeated = sorted(state.session_habituation.recent_repeats(now).items())
-        if repeated or activity:
+        if repeated or job_kind:
             parts = []
             if repeated:
                 counts_text = ", ".join(f"{k}={v}" for k, v in repeated[:4])
@@ -4964,8 +4965,7 @@ class PetController:
                     f"Repeated recent events this session ({counts_text}); "
                     "adapt naturally and avoid canned repetition"
                 )
-            if activity:
-                job_kind = activity[0].get("job_type", "task")
+            if job_kind:
                 parts.append(
                     f"Active {job_kind} job context; maintain conversational continuity "
                     "even if local safety pauses motion"
