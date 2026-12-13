@@ -307,6 +307,9 @@ def _valid_search_row(
     )
 
 
+_NEGATION = re.compile(r"\b(?:not|no|never|cannot|không|chưa|chẳng)\b|n['’]t\b")
+
+
 def _diversify_ranked_memories(
     ranked: list[tuple[tuple[float, float, float, str], Memory]],
     limit: int,
@@ -315,15 +318,17 @@ def _diversify_ranked_memories(
     if len(ranked) <= limit:
         return [memory for _, memory in ranked]
     selected: list[Memory] = []
-    selected_norms: list[str] = []
+    by_negation_count: dict[int, list[str]] = {}
     deferred: list[Memory] = []
     for _, memory in ranked:
         norm = " ".join(unicodedata.normalize("NFC", memory.summary.casefold()).split())
-        if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in selected_norms):
+        # A short negation can reverse a report without lowering its similarity much.
+        comparable = by_negation_count.setdefault(len(_NEGATION.findall(norm)), [])
+        if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in comparable):
             deferred.append(memory)
             continue
         selected.append(memory)
-        selected_norms.append(norm)
+        comparable.append(norm)
         if len(selected) >= limit:
             return selected
     for memory in deferred:

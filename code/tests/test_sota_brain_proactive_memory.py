@@ -530,6 +530,71 @@ def test_mmr_diversity_search_and_curated_fact_matching(tmp_path):
     assert match_curated_fact(facts, "Do you remember my favorite snack?") is None
 
 
+@pytest.mark.parametrize(("first", "second", "keep_both"), [
+    ("My blue violin is in the study.", "My blue violin is not in the study.", True),
+    ("My blue violin isn’t in the study.", "My blue violin is in the study.", True),
+    ("Hộp Blue Violin ở trên bàn.", "Hộp Blue Violin kho\u0302ng ở trên bàn.", True),
+    ("My blue violin is not in the study.", "My blue violin is NOT in the study!", False),
+    ("My blue violin is by my book.", "My blue violin is by my notebook.", False),
+])
+async def test_voice_and_proactive_recall_keep_negated_corrections(
+    settings, tokens, first, second, keep_both,
+):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    ids = [r.id for r in settings.robots]
+    robot = ids[0]
+    memory = MemoryStore(settings.memory_dir, ids)
+    query = "Do you remember my blue violin?"
+    episodes = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            if history[-1]["role"] != "tool":
+                return {"action": "inspect", "tool": "memory_recall", "text": ""}
+            recall = json.loads(history[-1]["content"])["data"]["memory_recall"]
+            episodes.extend(recall["episodes"])
+            return {"action": "silence", "tool": "none", "text": ""}
+
+    async def noop():
+        pass
+
+    conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot), conversation=conversation,
+        memory=memory, start=noop, close=noop,
+    )
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime), headers=headers) as client:
+        for i, text in enumerate((
+            "I have violin practice tomorrow.", "Please order new violin strings.",
+            "We went to a violin recital.", "The violin teacher called me yesterday.",
+            "I tuned the violin today.", first, second,
+        )):
+            stamp = time.monotonic_ns() // 1000
+            heard = client.post(f"/v1/pet/{robot}/omni-heard", json={
+                "event_id": f"omni_aaaaaaaaaaaa_{i:020x}", "transcript": text,
+                "accepted_at_us": stamp, "audio_committed_at_us": stamp,
+            })
+            assert heard.json()["episode_persisted"]
+        voice = client.get(f"/v1/pet/{robot}/voice-context", params={"query": query})
+
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        await pet._generate_proactive_line(
+            robot, SceneChange("touch_tap", query, 1.0),
+            SimpleNamespace(recent="", core="", interaction=""),
+            offered_at=time.monotonic(), model_context_permitted=lambda: True,
+        )
+    finally:
+        await pet.close()
+    for rows, limit in ((voice.json()["memories"], 6), (episodes, 3)):
+        assert len(rows) == limit
+        reports = [r["summary"] for r in rows if r["summary"].endswith((first, second))]
+        assert len(set(reports)) == len(reports) == (2 if keep_both else 1)
+
+
 async def test_native_omni_memory_tools_work_without_live_camera_consent(monkeypatch):
     mod, bridge = _sample_native_module(monkeypatch)
     sent = []
