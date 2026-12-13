@@ -1,5 +1,7 @@
 import asyncio
 import json
+import shutil
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -495,11 +497,46 @@ async def test_cli_group_request_uses_dynamic_default(fleet, tokens, monkeypatch
     assert len(seen) == 1
 
 
-async def test_fleet_demo_uses_all_five_and_reports_simulation(fleet):
-    result = await cli.demo(fleet)
-    assert result["mode"] == "simulation" and result["physical_acceptance_pass"] is False
-    assert [line["robot_id"] for line in result["conversation"]] == IDS * 2
+@pytest.mark.parametrize(("count", "speakers"), [(1, []), (2, IDS[:2] * 3), (5, IDS * 2)])
+def test_simulation_demo_cli(count, speakers, tmp_path, monkeypatch, capsys):
+    source = "fleet.simulation.toml" if count == 5 else "simulation.toml"
+    tables = (ROOT / "config" / source).read_text().split("[[robots]]")
+    config = tmp_path / "demo.toml"
+    config.write_text(
+        'memory_dir = "memory"\ntrials_file = "trials.csv"\n'
+        + "[[robots]]".join(tables[:count + 1])
+    )
+    shutil.copy(ROOT / "config/calibration.simulation.json", tmp_path)
+    events = []
+    run, close = Conversation.run, Runtime.close
 
+    async def observe_group(self, *args, **kwargs):
+        assert [job.state for job in self.coordinator_jobs.values()] == ["succeeded"]
+        events.append("group")
+        return await run(self, *args, **kwargs)
+
+    async def observe_close(self):
+        await close(self)
+        assert self.client.is_closed
+        events.append("closed")
+
+    monkeypatch.setattr(Conversation, "run", observe_group)
+    monkeypatch.setattr(Runtime, "close", observe_close)
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "--config", str(config), "demo"])
+    assert cli.main() is None
+    output = capsys.readouterr()
+    assert not output.err
+    result = json.loads(output.out)
+    assert result["mode"] == "simulation" and result["physical_acceptance_pass"] is False
+    assert result["pickup"]["robot_id"] == IDS[0]
+    assert result["pickup"]["state"] == "succeeded"
+    assert [line["robot_id"] for line in result["conversation"]] == speakers
+    if count == 1:
+        assert events == ["closed"]
+        assert result["conversation_skipped_reason"] == "single_robot"
+    else:
+        assert events == ["group", "closed"]
+        assert "conversation_skipped_reason" not in result
 
 
 def test_robot_memory_is_persistent_separate_and_provenance_checked(tmp_path):
