@@ -5,6 +5,7 @@ import json
 import math
 import sqlite3
 import time
+import unicodedata
 import uuid
 from contextlib import asynccontextmanager
 from typing import Callable, Protocol
@@ -19,7 +20,7 @@ from .brain_context import (
 from .config import RobotConfig, Settings, quiet_hours_active
 from .conversation_consent import GroupContextConsent
 from .fleet_dialogue_budget import RollingGroupBudget, group_utterance_limit
-from .memory import MemoryStore, MemoryWriteSealed
+from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from .sleep_clock import (
     continuous_monotonic,
@@ -516,6 +517,30 @@ class Conversation:
         if permission_check is not None and not permission_check():
             raise RuntimeError("Speech permission revoked during transmission")
 
+    def _group_memory_label(self, entry: Memory) -> str:
+        """Quote the current peer name, never a name inferred from an old report."""
+        label = _memory_label(entry)
+        if (not self.settings.fleet_text_sharing_enabled or entry.witnessed is not False
+                or entry.source_robot == entry.robot_id):
+            return label
+        fleet = self.settings.robots
+        names = [r.name for r in fleet if r.id == entry.source_robot]
+        if len(names) != 1:
+            return label
+        name = names[0]
+        if not (isinstance(name, str) and 1 <= len(name) <= 32 and name.isprintable()
+                and name.strip()):
+            return label
+
+        def key(value: str) -> str:
+            return " ".join(unicodedata.normalize("NFC", value.casefold()).split())
+
+        current = key(name)
+        if any(r.id != entry.source_robot and isinstance(r.name, str) and key(r.name) == current
+               for r in fleet):
+            return label
+        return f"Current reporter name {json.dumps(name, ensure_ascii=False)}; {label}"
+
     def _persona_with_memory(self, robot: RobotConfig) -> tuple[str, frozenset[str]]:
         """Pair the formatted history with the exact events represented in it."""
         if (self.memory is None or (
@@ -529,7 +554,7 @@ class Conversation:
         if not recent and not core:
             return robot.persona, frozenset()
         facts = "\n".join(
-            f"* {_memory_label(m)}: {m.summary}" for m in reversed(recent)
+            f"* {self._group_memory_label(m)}: {m.summary}" for m in reversed(recent)
         )
         core_text = "\n".join(
             f"* {item.slot}: {item.value}" for item in reversed(core)
@@ -1003,7 +1028,7 @@ class Conversation:
                                     else persona
                                 ),
                                 "topic_related": [
-                                    {"provenance": _memory_label(item),
+                                    {"provenance": self._group_memory_label(item),
                                      "summary": item.summary[:150]}
                                     for item in matches
                                     if item.event_id not in recent_ids

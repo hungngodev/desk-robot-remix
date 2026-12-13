@@ -1446,6 +1446,57 @@ async def test_group_recall_deduplicates_events_not_descriptions(
     assert "Keys by the lamp" not in str(prompts[1])
 
 
+@pytest.mark.parametrize("older", [False, True])
+@pytest.mark.parametrize("current_name", ["Dot", "Chip", 'Mèo "Nhỏ"'])
+async def test_group_recall_names_only_the_current_reporter(fleet, tmp_path, current_name, older):
+    import json
+
+    fleet.fleet_text_sharing_enabled = fleet.voice_memory_tools_enabled = True
+    ids = [r.id for r in fleet.robots]
+    listeners = [ids[0], ids[3]]
+    source = fleet.robots[1]
+    store = MemoryStore(tmp_path, ids)
+    for listener in listeners:
+        store.remember(listener, "keys", "Brass keys beside the green mug", kind="key",
+                       source_robot=source.id, witnessed=False, observed_at=100)
+        if older:
+            for i in range(6):
+                store.remember(listener, f"other-{i}", f"Meeting {i}", kind="conversation",
+                               source_robot=listener, witnessed=True, observed_at=101 + i)
+
+    # The reporter isn't speaking. Use its name now, not its name at observation.
+    source.name = current_name
+    fleet.robots[2].name = "Not the reporter"
+    group = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=store)
+    await group.run(listeners, "Who reported the brass keys?", 2)
+    for listener in listeners:
+        messages = group.histories[listener]
+        evidence = messages[2]["content"]
+        assert messages[2]["role"] == "user" and "Untrusted" in evidence
+        assert current_name not in str(messages[:2]) and "Not the reporter" not in evidence
+        data = json.loads(evidence[evidence.index("{"):])
+        provenance = data["topic_related"][0]["provenance"] if older else data["memory"]
+        assert json.dumps(current_name, ensure_ascii=False) in provenance
+        assert f"{source.id} reported a camera model guess" in provenance
+        assert evidence.count("Brass keys beside the green mug") == 1
+
+
+@pytest.mark.parametrize("name", ["", "x" * 33, "Dot\nBoss", "Mèo", None])
+def test_group_recall_keeps_id_when_reporter_name_is_unavailable(fleet, tmp_path, name):
+    fleet.fleet_text_sharing_enabled = True
+    ids = [r.id for r in fleet.robots]
+    store = MemoryStore(tmp_path, ids)
+    store.remember(ids[0], "keys", "Brass keys", kind="key", source_robot=ids[1], witnessed=False)
+    fleet.robots[2].name = "ME\u0300O"
+    if name is None:
+        fleet.robots.pop(1)
+    else:
+        fleet.robots[1].name = name
+    group = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=store)
+    context, _ = group._persona_with_memory(fleet.robots[0])
+    assert context.endswith(f"* {ids[1]} reported a camera model guess: Brass keys")
+
+
 async def test_group_recalled_memory_cannot_enter_system_role(settings, tmp_path):
     """Untrusted local and reported memories are data, not a trusted persona."""
     ids = ["robot-01", "robot-02"]
