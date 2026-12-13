@@ -50,18 +50,36 @@ async def test_demo_awaits_runtime_factory(settings, monkeypatch):
 
 # --- Merged from test_cli_doctor_dispatch.py ---
 
-@pytest.mark.parametrize(
-    ("flags", "expected_look"),
-    [([], None), (["--live"], False), (["--look"], True), (["--live", "--look"], True)],
-)
+@pytest.mark.parametrize("robot_id", ["robot-02", "robot-99", ""])
+def test_local_doctor_rejects_robot_before_loading_config(robot_id, monkeypatch, capsys):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid local selection must stop before configuration or diagnostics")
+
+    monkeypatch.setattr(cli, "load_settings", unexpected)
+    monkeypatch.setattr(cli, "load_env", unexpected)
+    monkeypatch.setattr(cli, "_doctor_report", unexpected)
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "doctor", "--robot", robot_id])
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    assert stopped.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "usage:" in output.err and "--robot requires --live or --look" in output.err
+
+
+@pytest.mark.parametrize(("flags", "expected_id", "expected_look"), [
+    ([], None, None),
+    (["--live"], "robot-01", False),
+    (["--look"], "robot-01", True),
+    (["--live", "--look"], "robot-01", True),
+    (["--live", "--robot", "robot-02"], "robot-02", False),
+    (["--look", "--robot", "robot-02"], "robot-02", True),
+    (["--live", "--look", "--robot", "robot-02"], "robot-02", True),
+])
 def test_doctor_only_requests_live_media_when_requested(
-    flags, expected_look, monkeypatch, capsys,
+    flags, expected_id, expected_look, monkeypatch, capsys,
 ):
-    settings = SimpleNamespace(
-        mode="hardware", coordinator_token_env="OPERATOR", tools_token_env="TOOLS",
-        robots=[SimpleNamespace(id="pet", motion_enabled=False, calibration=None)],
-        room_station_enabled=False,
-    )
+    settings = cli.load_settings(cli.ROOT / "config/robots.example.toml")
     calls = []
 
     async def inspect(config, robot_id, *, look, base_url):
@@ -78,11 +96,12 @@ def test_doctor_only_requests_live_media_when_requested(
     cli.main()
     report = json.loads(capsys.readouterr().out)
     assert report["physical_test_status"] == "not run"
+    assert [r["id"] for r in report["robots"]] == [f"robot-{n:02}" for n in range(1, 6)]
     if expected_look is None:
         assert calls == []
         assert "live_media" not in report
     else:
-        assert calls == [("pet", expected_look, "http://127.0.0.1:9876")]
+        assert calls == [(expected_id, expected_look, "http://127.0.0.1:9876")]
         assert report["live_media"] == {"motor_armed_or_charging_verified": False}
 
 
