@@ -12,6 +12,7 @@ import pytest
 from desk_robot import cli
 from desk_robot.api import create_app
 from desk_robot.config import load_settings
+from desk_robot.controller import Coordinator, Job
 from desk_robot.conversation import Conversation, conversation_turns
 from desk_robot.memory import MemoryStore
 from desk_robot.runtime import Runtime
@@ -497,8 +498,11 @@ async def test_cli_group_request_uses_dynamic_default(fleet, tokens, monkeypatch
     assert len(seen) == 1
 
 
-@pytest.mark.parametrize(("count", "speakers"), [(1, []), (2, IDS[:2] * 3), (5, IDS * 2)])
-def test_simulation_demo_cli(count, speakers, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(("count", "case"), [
+    (1, "ok"), (1, "failed"), (1, "unverified"), (2, "short"), (5, "reordered"),
+    *((n, case) for n in (2, 5) for case in ("ok", "failed", "cancelled", "missing", "unexpected")),
+])
+def test_simulation_demo_cli(count, case, tmp_path, monkeypatch, capsys):
     source = "fleet.simulation.toml" if count == 5 else "simulation.toml"
     tables = (ROOT / "config" / source).read_text().split("[[robots]]")
     config = tmp_path / "demo.toml"
@@ -509,11 +513,39 @@ def test_simulation_demo_cli(count, speakers, tmp_path, monkeypatch, capsys):
     shutil.copy(ROOT / "config/calibration.simulation.json", tmp_path)
     events = []
     run, close = Conversation.run, Runtime.close
+    state = case if case in ("failed", "cancelled") else "succeeded"
+
+    if case in ("failed", "cancelled"):
+        async def interrupt(*args, **kwargs):
+            if case == "cancelled":
+                raise asyncio.CancelledError
+            raise RuntimeError("Simulated pickup failed")
+
+        monkeypatch.setattr(Coordinator, "_pickup", interrupt)
+    elif case in ("missing", "unexpected", "unverified"):
+        data = Job.data
+
+        def incomplete_receipt(self):
+            receipt = data(self)
+            if case == "missing":
+                del receipt["state"]
+            elif case == "unexpected":
+                receipt["state"] = "unexpected"
+            else:
+                receipt["result"]["placed_visually_verified"] = False
+            return receipt
+
+        monkeypatch.setattr(Job, "data", incomplete_receipt)
 
     async def observe_group(self, *args, **kwargs):
-        assert [job.state for job in self.coordinator_jobs.values()] == ["succeeded"]
+        assert [job.state for job in self.coordinator_jobs.values()] == [state]
         events.append("group")
-        return await run(self, *args, **kwargs)
+        turns = await run(self, *args, **kwargs)
+        if case == "short":
+            return turns[:-1]
+        if case == "reordered":
+            turns[0], turns[1] = turns[1], turns[0]
+        return turns
 
     async def observe_close(self):
         await close(self)
@@ -523,13 +555,28 @@ def test_simulation_demo_cli(count, speakers, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(Conversation, "run", observe_group)
     monkeypatch.setattr(Runtime, "close", observe_close)
     monkeypatch.setattr(sys, "argv", ["desk-robot", "--config", str(config), "demo"])
-    assert cli.main() is None
+    if case == "ok":
+        assert cli.main() is None
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        assert stopped.value.code == 1
     output = capsys.readouterr()
     assert not output.err
     result = json.loads(output.out)
     assert result["mode"] == "simulation" and result["physical_acceptance_pass"] is False
-    assert result["pickup"]["robot_id"] == IDS[0]
-    assert result["pickup"]["state"] == "succeeded"
+    pickup = result["pickup"]
+    assert pickup["robot_id"] == IDS[0]
+    assert pickup.get("state") == {"missing": None, "unexpected": "unexpected"}.get(case, state)
+    if state == "succeeded":
+        assert pickup["result"]["placed_visually_verified"] is (case != "unverified")
+    else:
+        assert pickup["error"]
+    speakers = IDS[:count] * {1: 0, 2: 3, 5: 2}[count]
+    if case == "short":
+        speakers.pop()
+    if case == "reordered":
+        speakers[0], speakers[1] = speakers[1], speakers[0]
     assert [line["robot_id"] for line in result["conversation"]] == speakers
     if count == 1:
         assert events == ["closed"]
