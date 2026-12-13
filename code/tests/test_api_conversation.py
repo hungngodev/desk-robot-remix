@@ -1176,7 +1176,7 @@ async def test_five_pet_memory_context_does_not_block_live_voice_loop(settings, 
 
     def slow_sqlite_context(robot):
         if robot.id != "robot-01":
-            return robot.persona
+            return robot.persona, frozenset()
         loop.call_soon_threadsafe(entered.set)
         try:
             assert threading.get_ident() != loop_thread, "SQLite ran on the voice loop"
@@ -1386,20 +1386,64 @@ async def test_five_robot_social_history_labels_observation_and_speech_correctly
     transcripts = await c.run(ids, "Describe a new game", 5)
     assert [line["robot_id"] for line in transcripts] == ids
     assert len(speaker.spoken) == 5
-    assert "My camera model suggested: A key appeared" in c._persona_with_memory(settings.robots[0])
-    assert "robot-01 reported a camera model guess: A key appeared" in c._persona_with_memory(settings.robots[1])
+    own, _ = c._persona_with_memory(settings.robots[0])
+    context, _ = c._persona_with_memory(settings.robots[1])
+    assert "My camera model suggested: A key appeared" in own
+    assert "robot-01 reported a camera model guess: A key appeared" in context
     for robot_id in ids:
         records = memory.recent(robot_id)
         assert any(m.kind == "own_utterance" and m.source_robot == robot_id
                    and m.witnessed for m in records)
         assert sum(m.kind == "peer_utterance" and not m.witnessed for m in records) == 4
         assert memory.count(robot_id) == (6 if robot_id in ids[:2] else 5)
-    context = c._persona_with_memory(settings.robots[1])
     assert "I sent for speech (playback unverified): " in context
     assert "I said: " not in context
     assert "robot-01 said (peer report, not my sighting): " in context
     assert "I witnessed: I see a candy" not in context
     assert c.histories[ids[0]] is not c.histories[ids[1]]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("fillers,peer_text", [
+    (5, "Keys by the lamp"), (5, "Keys by the Lamp"), (4, "Keys by the lamp"),
+])
+async def test_group_recall_deduplicates_events_not_descriptions(
+    settings, tmp_path, streaming, fillers, peer_text,
+):
+    import json
+
+    settings.fleet_text_sharing_enabled = True
+    own, peer = [r.id for r in settings.robots]
+    store = MemoryStore(tmp_path, [own, peer])
+    store.remember(own, "first", "Keys by the lamp", kind="key",
+                   source_robot=own, witnessed=True, observed_at=100)
+    for i in range(fillers):
+        store.remember(own, f"other-{i}", f"Object {i}", kind="object",
+                       source_robot=own, witnessed=True, observed_at=101 + i)
+    store.remember(own, "second", peer_text, kind="key",
+                   source_robot=peer, witnessed=False, observed_at=110)
+    prompts = []
+
+    async def reply(history):
+        prompts.append(history)
+        return "Let's compare notes."
+
+    async def stream_reply(history):
+        yield await reply(history)
+
+    chat = SimpleNamespace(stream_reply=stream_reply) if streaming else SimpleNamespace(reply=reply)
+    conversation = Conversation(settings, chat, SimulatedSpeaker(), memory=store)
+    await conversation.run([own, peer], "Who saw the keys?", 2)
+    evidence = prompts[0][2]
+    assert evidence["role"] == "user"
+    data = json.loads(evidence["content"][evidence["content"].index("{"):])
+    # Five newer fillers plus the peer leave only the local event outside the last six.
+    assert data["memory"].count(f"{peer} reported a camera model guess: {peer_text}") == 1
+    assert data["memory"].count("My camera model suggested: Keys by the lamp") == (fillers == 4)
+    assert data["topic_related"] == ([{
+        "provenance": "My camera model suggested", "summary": "Keys by the lamp",
+    }] if fillers == 5 else [])
+    assert "Keys by the lamp" not in str(prompts[1])
 
 
 async def test_group_recalled_memory_cannot_enter_system_role(settings, tmp_path):

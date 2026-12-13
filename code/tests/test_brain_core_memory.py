@@ -252,8 +252,8 @@ def test_personality_prompt_merges_private_core_but_never_relabels_history(
                     kind="key", source_robot="robot-01", witnessed=False)
     c = Conversation(settings, SimulatedChat(), SimulatedSpeaker(),
                      memory=memory)
-    own = c._persona_with_memory(settings.robot("robot-01"))
-    peer = c._persona_with_memory(settings.robot("robot-02"))
+    own, _ = c._persona_with_memory(settings.robot("robot-01"))
+    peer, _ = c._persona_with_memory(settings.robot("robot-02"))
     assert "favorite_game: chess" in own and "favorite_game: chess" not in peer
     # A camera frame confirms an image receipt, not the model's object
     # classification. The shared brain provenance explicitly treats both
