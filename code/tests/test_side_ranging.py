@@ -153,9 +153,8 @@ async def test_side_arrivals_only_habituate_the_same_direction(
 
     now = 1000.0
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
-    for module in ("pet", "conversation"):
-        monkeypatch.setattr(f"desk_robot.{module}.time", clock)
     for module in ("pet", "conversation", "attention"):
+        monkeypatch.setattr(f"desk_robot.{module}.time", clock)
         monkeypatch.setattr(f"desk_robot.{module}.continuous_monotonic", clock.monotonic)
 
     started = asyncio.Event()
