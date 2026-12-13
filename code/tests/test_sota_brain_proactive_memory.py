@@ -62,7 +62,7 @@ def _sample_native_module(monkeypatch):
     return mod, fake_bridge
 
 
-async def test_ollama_proactive_decision_scopes_tools_and_blocks_second_inspect():
+async def test_ollama_proactive_decision_scopes_tools_and_blocks_final_inspect():
     captured: list[dict] = []
     mode = "inspect_mem"
 
@@ -113,7 +113,7 @@ async def test_tool_added_private_context_is_retired_while_model_finishes(
 
     class Chat:
         async def proactive_decision(self, history, *, tools=None):
-            if tools:
+            if history[-1]["role"] != "tool":
                 return {"action": "inspect", "text": "", "tool": "memory_recall"}
             assert "cobalt blue" in history[-1]["content"]
             entered.set()
@@ -257,7 +257,7 @@ async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
 
     class Chat:
         async def proactive_decision(self, history, *, tools=None):
-            if tools:
+            if history[-1]["role"] != "tool":
                 return {"action": "inspect", "text": "", "tool": "spatial_recall"}
             entered.set()
             await finish.wait()
@@ -411,7 +411,7 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
     class SmartChat:
         async def proactive_decision(self, history, *, tools=None):
             calls.append((history[0]["content"], tools))
-            if tools == ():
+            if history[-1]["role"] == "tool":
                 return {"action": "speak", "text": "Noted from read-only recall.", "tool": "none"}
             return {"action": "inspect", "text": "", "tool": current_tool}
 
@@ -439,11 +439,11 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
                 offered_at=time.monotonic(), model_context_permitted=lambda: True,
             )
             assert out == "Noted from read-only recall."
-        # First call receives all 5 tools; second call enforces empty tool list.
         assert calls[0][1] == (
             "status", "aux_status", "memory_recall", "pickup_status", "spatial_recall",
         )
-        assert calls[1][1] == ()
+        assert calls[1][1] == ("status", "aux_status", "pickup_status", "spatial_recall")
+        assert calls[3][1] == ()
         # pickup_status populates hub tool_history; memory_recall and spatial_recall never do.
         tool_kinds = [item["kind"] for item in hub.recent_tool_context(r0, time.monotonic())]
         assert "pickup_status" in tool_kinds
@@ -720,3 +720,91 @@ def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
         assert s3.json()["admitted"] is False
         assert pet.states[r0].last_initiative_suppression == "repetitive_sound_event"
         assert pet.states[r0].last_safety_fault == "cliff_detected"
+
+
+@pytest.mark.parametrize("retire", ["none", "memory", "camera", "repeat", "third"])
+async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.voice_vision_tools_enabled = True
+    rid = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [rid])
+    spatial = SpatialRuntime(settings, memory)
+    offered = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            offered.append(tools)
+            if len(offered) == 1:
+                return {"action": "inspect", "tool": "memory_recall"}
+            if len(offered) == 2:
+                assert history[-1]["tool_name"] == "memory_recall"
+                assert "memory_recall" not in tools
+                assert "spatial_recall" in tools
+                tool = "memory_recall" if retire == "repeat" else "spatial_recall"
+                return {"action": "inspect", "tool": tool}
+            assert not tools
+            assert [m["tool_name"] for m in history if m["role"] == "tool"] == [
+                "memory_recall", "spatial_recall",
+            ]
+            if retire == "memory":
+                settings.voice_memory_tools_enabled = False
+                settings.voice_memory_tools_enabled = True
+            elif retire == "camera":
+                spatial.states[rid].epoch += 1
+            elif retire == "third":
+                return {"action": "inspect", "tool": "status"}
+            return {"action": "speak", "text": "Want help looking for the keys?"}
+
+    conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    pet.spatial = spatial
+    try:
+        line = await pet._generate_proactive_line(
+            rid, SceneChange("touch_tap", "keys", 1.0),
+            SimpleNamespace(recent="", core="", interaction=""),
+            offered_at=time.monotonic(), model_context_permitted=lambda: True,
+        )
+        assert len(offered) == (2 if retire == "repeat" else 3)
+        assert line == ("Want help looking for the keys?" if retire == "none" else None)
+    finally:
+        await pet.close()
+
+
+async def test_ollama_followup_uses_narrower_schema_each_round(settings, tmp_path):
+    rid = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [rid])
+    calls = []
+
+    def handle(request):
+        body = json.loads(request.content)
+        choices = body["format"]["properties"]["tool"]["enum"]
+        receipts = [m["tool_name"] for m in body["messages"] if m["role"] == "tool"]
+        assert receipts == calls
+        assert not set(choices).intersection(calls)
+        selected = ("spatial_recall", "memory_recall", "none")[len(calls)]
+        assert selected in choices
+        if selected == "none":
+            assert choices == ["none"]
+        calls.append(selected)
+        decision = {
+            "action": "silence" if selected == "none" else "inspect",
+            "tool": selected, "text": "", "mood": "none",
+        }
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        chat = OllamaChat(settings, client)
+        conversation = Conversation(settings, chat, SimulatedSpeaker(), memory=memory)
+        pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+        pet.spatial = SpatialRuntime(settings, memory)
+        try:
+            assert await pet._generate_proactive_line(
+                rid, SceneChange("touch_tap", "keys", 1.0),
+                SimpleNamespace(recent="", core="", interaction=""),
+                offered_at=time.monotonic(), model_context_permitted=lambda: True,
+            ) is None
+            assert calls == ["spatial_recall", "memory_recall", "none"]
+            assert pet.states[rid].last_initiative_suppression == "model_chose_silence"
+        finally:
+            await pet.close()
