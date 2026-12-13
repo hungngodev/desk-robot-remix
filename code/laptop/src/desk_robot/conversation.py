@@ -416,6 +416,29 @@ class Conversation:
             # Do not start another speaker or mark playback complete.
             active.cancel()
 
+    def repeats_recent_group_line(self, robot_id: str, text: str) -> bool:
+        """Optional exact-repeat veto only; never export dialogue as new context."""
+        record = self._group_activity.get(robot_id)
+        if not record or record["epoch"] != self._group_activity_epoch:
+            return False
+        history = self.histories.get(robot_id, ())
+        for index, sent_at, continuous_at, consent, revision in record.get("own_sends", ()):
+            if index >= len(history) or consent.room_generation is not None:
+                continue
+            if consent.revoked(
+                private_memory_current=self._private_memory_generation[robot_id] == revision,
+            ):
+                continue
+            age, _ = validate_elapsed_with_sleep(
+                sent_at, continuous_at, now_monotonic=time.monotonic(),
+                now_continuous=continuous_monotonic(), require_continuous=True,
+            )
+            if age is not None and age <= 30:
+                message = history[index]
+                if message["role"] == "assistant" and " ".join(message["content"].split()) == text:
+                    return True
+        return False
+
     def group_activity_timeline(
         self, robot_id: str, *, now: float | None = None,
     ) -> list[dict]:
@@ -876,7 +899,7 @@ class Conversation:
         last_audio_robot: RobotConfig | None = None
         turn_claimed = False
 
-        async def say_group(robot: RobotConfig, text: str) -> None:
+        async def say_group(robot: RobotConfig, text: str) -> tuple[float, float]:
             def mark_transmission() -> None:
                 nonlocal last_audio_robot, turn_claimed
                 if not turn_claimed:
@@ -889,6 +912,8 @@ class Conversation:
                 robot, text, consent_still_valid,
                 transmission_started=mark_transmission,
             )
+            # Capture the send, not the next stream read or SQLite completion.
+            return time.monotonic(), continuous_monotonic()
 
         self.active = asyncio.current_task()
         self._active_private_memory_ids = (
@@ -1085,7 +1110,7 @@ class Conversation:
                                             raise RuntimeError(
                                                 "Group conversation consent revoked"
                                             )
-                                        await say_group(robot, segment)
+                                        sent_clocks = await say_group(robot, segment)
                                         completed_segments.append(segment)
                                         record["sent_segments"] += 1
                                         record["updated_at"] = time.monotonic()
@@ -1111,7 +1136,7 @@ class Conversation:
                                         raise RuntimeError(
                                             "Group conversation consent revoked"
                                         )
-                                    await say_group(robot, text)
+                                    sent_clocks = await say_group(robot, text)
                                     completed_segments.append(text)
                                     record["sent_segments"] += 1
                                     record["updated_at"] = time.monotonic()
@@ -1144,6 +1169,15 @@ class Conversation:
                             # turn or authorize another peer response.
                             if not consent_still_valid():
                                 raise RuntimeError("Group conversation consent revoked")
+                            if (origin == "operator" and consent.room_generation is None
+                                    and (self.settings.mode != "hardware" or sharing_at_start)
+                                    and self._private_memory_generation[robot.id]
+                                    == memory_generation[robot.id]):
+                                # Index the existing turn. Clearing history removes the evidence.
+                                record.setdefault("own_sends", []).append((
+                                    len(self.histories[robot.id]), *sent_clocks, consent,
+                                    memory_generation[robot.id],
+                                ))
                             self.histories[robot.id].append({"role": "assistant", "content": text})
                             for peer in robots:
                                 if (peer.id != robot.id

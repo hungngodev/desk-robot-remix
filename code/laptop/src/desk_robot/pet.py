@@ -5922,7 +5922,7 @@ class PetController:
         if repeated_spontaneous_line(
             clean, recent_memory, now_wall=time.time(),
             recent_transmitted=sent_recently,
-        ):
+        ) or self.conversation.repeats_recent_group_line(robot_id, clean):
             state.suppressed += 1
             state.last_initiative_suppression = "repetitive_spontaneous_reply"
             return None

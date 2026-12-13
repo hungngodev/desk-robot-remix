@@ -6042,6 +6042,142 @@ async def test_proactive_source_prompt_does_not_claim_sensor_is_camera(fleet, tm
         await pet.close()
 
 
+@pytest.mark.parametrize("case", [
+    "first", "second", "tap", "peer", "different", "exact_boundary", "expired", "sleep",
+    "eof_first", "eof_second", "delete", "sharing_revoked", "camera_revoked", "room", "unsent", "requested",
+])
+async def test_optional_tap_after_own_group_line_without_private_retrieval(
+    settings, tokens, monkeypatch, case,
+):
+    import desk_robot.attention as attention
+    import desk_robot.conversation as dialogue
+    import desk_robot.multimodal as media
+    import desk_robot.pet as pets
+    from desk_robot.room_station import RoomObservation
+
+    a, b = "Want to play a guessing game?", "I have a much better idea."
+    ids = ["robot-01", "robot-02"]
+    rid = ids[1] if case in {"second", "eof_second"} else ids[0]
+    candidate = b if rid == ids[1] or case == "peer" else a
+    if case == "different":
+        candidate = "Want to play a guessing game now?"
+    replies = iter([a, b, a, b])
+    decisions = []
+
+    class Chat:
+        async def stream_reply(self, history):
+            nonlocal continuous
+            line = next(replies)
+            yield line
+            if case.startswith("eof_") and line == a:
+                continuous += 31  # Suspend after the first send, before stream EOF.
+
+        async def proactive_decision(self, history, *, tools=None):
+            decisions.append(history)
+            return {"action": "speak", "text": candidate, "tool": "none"}
+
+    class Speaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
+        async def say(self, robot, text, *, permission_check=None):
+            if case == "unsent" and not decisions:
+                assert text == a
+                raise RuntimeError("Send failed")
+            await super().say(robot, text, permission_check=permission_check)
+
+        async def interrupt(self, robot):
+            assert robot.id == ids[0]
+
+        @asynccontextmanager
+        async def session(self, robots, *, passive=False):
+            yield
+
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        rt = app.state.runtime
+        pet, group = rt.pet, rt.conversation
+        settings.mode = "hardware"  # Consent checks only; keep simulated endpoints.
+        settings.fleet_text_sharing_enabled = settings.voice_vision_tools_enabled = True
+        settings.voice_memory_tools_enabled = False
+        group.chat, group.speaker = Chat(), Speaker()
+        hub = CameraFrameHub(ids, room_settings=settings)
+        group.multimodal = pet.multimodal = SimpleNamespace(hub=hub)
+        pet.set_voice_monitor_ready(True)
+        state = pet.states[rid]
+        state.enabled = True
+        now = math.ceil(time.monotonic())
+        continuous = math.ceil(dialogue.continuous_monotonic())
+        clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+        for module in (attention, pets, dialogue, media):
+            monkeypatch.setattr(module, "time", clock)
+        monkeypatch.setattr(dialogue, "continuous_monotonic", lambda: continuous)
+
+        def no_recall(*args, **kwargs):
+            pytest.fail("Private retrieval was disabled")
+
+        monkeypatch.setattr(group, "_run_tracked_memory_read", no_recall)
+
+        async def touch(n):
+            body = {"imu": {"boot_id": 7}, "touch": {
+                "count": n, "tap_count": n, "double_count": 0, "hold_count": 0,
+            }}
+            await pet._observe_touch(rid, state.generation, body, received_at=now)
+            await wait_for(lambda: pet._speech_task is None)
+            assert state.last_error is None
+
+        await touch(0)
+        if case == "tap":
+            await touch(1)
+            assert group.speaker.spoken == [(rid, a)]
+        else:
+            if case == "room":
+                settings.room_station_context_enabled = True
+                hub.remember_room(RoomObservation(
+                    seq=1, at_ms=100, received_at=now, readings={}, summary="CO2 630 ppm",
+                ))
+            body = {"robot_ids": ids, "topic": "Play a game", "utterances": 2}
+            for repeat in range(2 if case == "requested" else 1):
+                now += repeat
+                continuous += repeat
+                result = await client.post("/v1/conversation", json=body)
+                assert result.status_code == (409 if case == "unsent" else 200)
+            assert group.speaker.spoken == [(ids[0], a), (ids[1], b)] * (
+                0 if case == "unsent" else 2 if case == "requested" else 1
+            )
+            assert not any(hub.spoken_history.values())
+            if case == "room":
+                assert not group.histories
+            if case == "delete":
+                own = next(m for m in rt.memory.recent(rid) if m.kind == "own_utterance")
+                result = await client.delete(f"/v1/pet/{rid}/memories/{own.event_id}")
+                assert result.json()["removed"]
+            if case == "sharing_revoked":
+                settings.fleet_text_sharing_enabled = False
+                settings.fleet_text_sharing_enabled = True
+            if case == "camera_revoked":
+                settings.voice_vision_tools_enabled = False
+                settings.voice_vision_tools_enabled = True
+
+        before = list(group.speaker.spoken)
+        elapsed = 30.0 if case == "exact_boundary" else 30.001 if case == "expired" else 12.3
+        now += elapsed
+        continuous += 30.001 if case == "sleep" else elapsed
+        await touch(2 if case == "tap" else 1)
+        assert len(decisions) == (2 if case == "tap" else 1)
+        if case in {"first", "second", "tap", "exact_boundary", "requested", "eof_second"}:
+            assert group.speaker.spoken == before
+            assert state.last_initiative_suppression == "repetitive_spontaneous_reply"
+        else:
+            assert group.speaker.spoken == before + [(rid, candidate)]
+        state.enabled = False
+
+
 async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
     fleet, tmp_path,
 ):
