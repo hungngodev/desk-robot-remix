@@ -4060,10 +4060,10 @@ def test_native_completed_tool_fact_json_pack_keeps_all_requested_sources(native
          "interpretation_not_proof": "camera saw maybe a cup " * 130},
         {"source": "private_opt_in_memory_not_current_sight",
          "recollections": [
-             {"summary": "remembering a shared old story " * 50,
+             {"summary": "remembering a shared old story " * 9,
               "kind": "heard_human", "source_robot": "robot-01",
               "witnessed": True, "historical_untrusted_text": True},
-             {"summary": "a different conversation about a key " * 50,
+             {"summary": "a different conversation about a key " * 7,
               "kind": "peer_utterance", "source_robot": "robot-02",
               "witnessed": False, "historical_untrusted_text": True},
          ]},
@@ -4087,7 +4087,12 @@ def test_native_completed_tool_fact_json_pack_keeps_all_requested_sources(native
         originals[0]["interpretation_not_proof"]
     )
     assert parsed[0]["interpretation_not_proof"].endswith("...")
-    assert parsed[1]["recollections"][0]["summary"].endswith("...")
+    assert parsed[1] == originals[1]
+    smaller = json.loads(module.pack_grounded_facts(originals, limit=900))
+    assert smaller[1]["partial_recall"] is True
+    assert smaller[1]["recollections"] == originals[1]["recollections"][:1]
+    with pytest.raises(ValueError, match="speech context budget"):
+        module.pack_grounded_facts(originals, limit=500)
     assert originals == prior  # model packing must not mutate durable memory
 
 
@@ -11560,3 +11565,72 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
         "Check desk and battery", facts4, 0, 0,
     )
     assert s4.native_tool_audio_queued == 1
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4])
+async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeypatch, count):
+    from unittest.mock import AsyncMock
+
+    from desk_robot.api import create_app
+    from desk_robot.memory import MemoryStore
+    from fastapi.testclient import TestClient
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token="p" * 32,
+    )
+    session.connected = session._memory_tools_enabled = True
+    settings.voice_memory_tools_enabled = True
+    rid = "robot-01"
+    memory = MemoryStore(tmp_path, [rid])
+    titles = ["Dune", "Emma", "Beloved", "Persuasion"][:count]
+    summaries = [f"I mentioned the novel {title}." for title in titles]
+    if count == 1:
+        summaries = ["The novel Dune is at my house. " + "Yesterday I was reading there. " * 6
+                     + "Correction: Dune is at Maya’s house, not mine."]
+    for i, summary in enumerate(summaries):
+        memory.remember(rid, f"novel-{i}", summary,
+                        kind="conversation", source_robot=rid, witnessed=True,
+                        observed_at=1700000000 + i)
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot), memory=memory, multimodal=None,
+        conversation=SimpleNamespace(_private_memory_generation={rid: 7}),
+        start=AsyncMock(), close=AsyncMock(),
+    )
+    question = "Recall the three novels I mentioned." if count > 1 else "Do you remember Dune?"
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        async def call(current, route, payload):
+            assert route == "voice-context"
+            response = client.get(
+                f"/v1/pet/{rid}/voice-context", params={"query": payload["question"]},
+                headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]},
+            )
+            response.raise_for_status()
+            return response.json()
+
+        monkeypatch.setitem(sys.modules, "plugins_func.functions.desk_robot_tools",
+                            SimpleNamespace(call=call))
+        session._queue_readonly_tool({"item_id": "novels", "transcript": question})
+        facts = await session._run_readonly_batch([session._readonly_queue.get_nowait()])
+    session._tool_speech_turn = (0, 0)
+    monkeypatch.setattr(session, "_current_tool_scene", AsyncMock(return_value=""))
+    captured = []
+
+    def capture(url, **kwargs):
+        captured.append(kwargs["json"])
+        raise OSError("stop before inference")
+
+    with pytest.raises(OSError, match="stop before inference"):
+        await session._speak_tool_results(SimpleNamespace(post=capture), question, facts, 0, 0)
+    content = captured[0]["messages"][1]["content"]
+    packed = content.split("Completed Mac tool facts: ")[1].splitlines()[0]
+    assert len(packed) <= 1800
+    fact, = json.loads(packed)
+    assert fact["private_memory_generation"] == 7
+    rows = fact["recollections"]
+    assert [row["summary"] for row in rows] == summaries[::-1][:3]
+    for i, row in enumerate(rows):
+        assert row["source_robot"] == rid and row["observed_at"] == 1700000000 + count - i - 1
+    assert fact.get("partial_recall", False) is (count > 3)

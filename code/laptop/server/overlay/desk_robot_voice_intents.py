@@ -532,7 +532,7 @@ def pack_grounded_facts(facts: list[dict], *, limit: int = 1800) -> str:
     Never slice a serialized fact into invalid JSON or silently erase the
     third tool from a compound human question. Preserve the original
     tool order and typed sensor fields; only shorten free-form model
-    interpretations and historical memory excerpts if necessary.
+    interpretations. Preserve whole memories or disclose missing rows.
     """
     if (type(limit) is not int or not 256 <= limit <= 4096
             or not isinstance(facts, list) or not facts
@@ -589,6 +589,8 @@ def pack_grounded_facts(facts: list[dict], *, limit: int = 1800) -> str:
             for item in node:
                 shrink(item, maximum)
         elif isinstance(node, dict):
+            if node.get("source") == "private_opt_in_memory_not_current_sight":
+                return
             for key, item in node.items():
                 if (key in {"interpretation_not_proof", "untrusted_summary",
                             "summary"} and isinstance(item, str)
@@ -604,6 +606,18 @@ def pack_grounded_facts(facts: list[dict], *, limit: int = 1800) -> str:
         result = encode()
         if len(result) <= limit:
             return result
+    # A correction can reverse the meaning of an earlier sentence.
+    for fact in values:
+        if fact.get("source") != "private_opt_in_memory_not_current_sight":
+            continue
+        rows = fact.get("recollections")
+        while isinstance(rows, list) and len(rows) > 1:
+            rows.pop()
+            fact["partial_recall"] = True
+            result = encode()
+            if len(result) <= limit:
+                return result
+
     # A large fact tree without compressible text means the source's typed
     # contract changed. Silence is safer than an invented or partial answer.
     raise ValueError("Complete tool facts do not fit the speech context budget")
@@ -817,11 +831,12 @@ def _ground_voice_context(result: dict) -> dict | None:
             "reason": "no_matching_retained_memory",
         }
     recollections = []
-    for item in records[:2]:
+    limit = 3 if result.get("retrieval") == "topic" else 2
+    for item in records[:limit]:
         if not isinstance(item, dict) or not isinstance(item.get("summary"), str):
             continue
-        summary = " ".join(item["summary"].split())[:155]
-        if not summary:
+        summary = " ".join(item["summary"].split())
+        if not 1 <= len(summary) <= 300:
             continue
         kind, source_robot = item.get("kind"), item.get("source_robot")
         witnessed = item.get("witnessed")
@@ -848,6 +863,8 @@ def _ground_voice_context(result: dict) -> dict | None:
     fact = {"source": "private_opt_in_memory_not_current_sight",
             "private_memory_generation": revision,
             "recollections": recollections}
+    if len(records) > len(recollections):
+        fact["partial_recall"] = True
     selected = result.get("selected_core_fact")
     if selected is not None:
         if not isinstance(selected, dict):

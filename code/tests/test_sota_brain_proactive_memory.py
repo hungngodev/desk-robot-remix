@@ -341,7 +341,8 @@ async def test_long_multilingual_recall_keeps_complete_evidence(settings, tmp_pa
         rows = receipt["data"]["memory_recall"]["episodes"]
         assert 0 < len(rows) < 3
         assert rows[0]["event_id"] == memory.recent(robot, limit=1)[0].event_id
-        assert rows[0]["summary"] == summary[:140]
+        assert rows[0]["summary"] == summary.strip()
+        assert receipt["data"]["memory_recall"]["partial_recall"]
         assert len(json.dumps(receipt["data"], ensure_ascii=True)) <= 1400
     finally:
         await pet.close()
@@ -353,7 +354,9 @@ async def test_targeted_recall_at_model_boundary(settings, tmp_path):
     ids = [r.id for r in settings.robots]
     robot = ids[0]
     memory = MemoryStore(tmp_path, ids)
-    memory.remember(robot, "lamp", "A lamp by the window", kind="object",
+    corrected = ("A lamp by the window. " + "I was there last week. " * 8
+                 + "Correction: the lamp is now in Maya’s room, not mine.")
+    memory.remember(robot, "lamp", corrected, kind="object",
                     source_robot=robot, witnessed=True)
     memory.set_core_fact(robot, "favorite_color", "blue")
     results = []
@@ -376,6 +379,7 @@ async def test_targeted_recall_at_model_boundary(settings, tmp_path):
             )
         hit, miss, fact = results
         assert hit["matched"] and hit["episodes"][0]["event_id"] == "lamp"
+        assert hit["episodes"][0]["summary"] == corrected
         assert not miss["matched"] and not miss["episodes"] and not miss["selected_core_fact"]
         assert fact["matched"] and fact["selected_core_fact"]["value"] == "blue"
         assert not fact["episodes"]

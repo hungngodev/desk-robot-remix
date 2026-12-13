@@ -591,7 +591,7 @@ def _voice_context_payload(robot_id, memory_revision, core, curated, records, qu
         "sensor_cues_are_not_physical_action_confirmation": True,
         "memories": [
             {
-                "summary": entry.summary[:200],
+                "summary": entry.summary,
                 "kind": entry.kind,
                 "witnessed": entry.witnessed,
                 "source_robot": entry.source_robot,

@@ -79,6 +79,8 @@ def _bounded_proactive_receipt(
     while len(json.dumps(selected, ensure_ascii=True, allow_nan=False)) > 1400:
         if isinstance(rows, list) and len(rows) > 1:
             rows.pop()
+            if "memory_recall" in selected:
+                selected["memory_recall"]["partial_recall"] = True
             continue
         raise RuntimeError("No bounded authenticated tool evidence")
     return {
@@ -100,7 +102,7 @@ def _serialize_episode(ep: Any) -> dict[str, object]:
         "provenance": memory_provenance_label(ep),
         "witnessed": bool(getattr(ep, "witnessed", False) and not fictional),
         "fictional": fictional,
-        "summary": " ".join(str(getattr(ep, "summary", "")).split())[:140],
+        "summary": " ".join(str(getattr(ep, "summary", "")).split()),
     }
 
 
