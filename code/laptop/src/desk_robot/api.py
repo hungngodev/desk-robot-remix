@@ -123,6 +123,8 @@ class ChatRequest(BaseModel):
 
     @model_validator(mode="after")
     def bounded_group(self):
+        if not self.topic.strip():
+            raise ValueError("Group topic must not be blank")
         self.utterances = conversation_turns(self.robot_ids, self.utterances)
         return self
 
