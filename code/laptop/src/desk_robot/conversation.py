@@ -420,18 +420,23 @@ class Conversation:
         self, robot_id: str, *, now: float | None = None,
     ) -> list[dict]:
         """Bounded per-pet dialogue continuity, never an actuator permit."""
-        now = time.monotonic() if now is None else now
         record = self._group_activity.get(robot_id)
-        if (record is None or type(now) not in (int, float)
-                or not math.isfinite(now)):
+        if record is None:
             return []
-        age = now - record["updated_at"]
-        if age < 0 or (record["status"] not in {"waiting", "speaking"}
-                       and age > 45):
+        now = time.monotonic() if now is None else now
+        now_continuous = continuous_monotonic()
+        if now is None or now_continuous is None:
             return []
-        if record["status"] in {"waiting", "speaking"} and (
-            self.active is None or self.active.done() or self.active.cancelling()
-        ):
+        age, _ = validate_elapsed_with_sleep(
+            record["updated_at"], record["updated_continuous_at"],
+            now_monotonic=now, now_continuous=now_continuous, require_continuous=True,
+        )
+        if age is None:
+            return []
+        if record["status"] in {"waiting", "speaking"}:
+            if self.active is None or self.active.done() or self.active.cancelling():
+                return []
+        elif age > 45:
             return []
         return [{
             "channel": "mac_activity", "kind": "group_conversation",
@@ -897,13 +902,18 @@ class Conversation:
         self._group_activity_epoch += 1
         epoch = self._group_activity_epoch
         topic_excerpt = " ".join(topic.split())[:100]
+
+        def stamp_activity(record: dict) -> None:
+            record["updated_at"] = time.monotonic()
+            record["updated_continuous_at"] = continuous_monotonic()
+
         for robot in robots:
             self._group_activity[robot.id] = {
                 "epoch": epoch, "status": "waiting",
                 "topic": topic_excerpt, "origin": origin,
                 "sent_segments": 0, "memory_write_failures": 0,
-                "updated_at": time.monotonic(),
             }
+            stamp_activity(self._group_activity[robot.id])
         # Mirror authenticated operator topics into the ONE Runtime-owned
         # volatile attention view. It never authorizes motion or queues speech.
         attention = self.attention
@@ -1039,7 +1049,7 @@ class Conversation:
                             current_robot = robot
                             record = self._group_activity[robot.id]
                             record["status"] = "speaking"
-                            record["updated_at"] = time.monotonic()
+                            stamp_activity(record)
                             async with self.speaker_lock:
                                 # Read only the CURRENT bounded evidence after
                                 # taking the speech lease. The durable chat
@@ -1088,7 +1098,7 @@ class Conversation:
                                         await say_group(robot, segment)
                                         completed_segments.append(segment)
                                         record["sent_segments"] += 1
-                                        record["updated_at"] = time.monotonic()
+                                        stamp_activity(record)
                                         record_sent_attention(robot.id, segment)
                                         if (origin == "autonomous_social"
                                                 and segment_sent is not None):
@@ -1114,7 +1124,7 @@ class Conversation:
                                     await say_group(robot, text)
                                     completed_segments.append(text)
                                     record["sent_segments"] += 1
-                                    record["updated_at"] = time.monotonic()
+                                    stamp_activity(record)
                                     record_sent_attention(robot.id, text)
                                     if (origin == "autonomous_social"
                                             and segment_sent is not None):
@@ -1168,7 +1178,7 @@ class Conversation:
                                     })
                             transcript.append({"robot_id": robot.id, "text": text})
                             record["status"] = "waiting"
-                            record["updated_at"] = time.monotonic()
+                            stamp_activity(record)
                     except BaseException:
                         # Urgently stop the head first. Only completed sends,
                         # never the segment being cancelled or a guessed audio
@@ -1255,7 +1265,7 @@ class Conversation:
                     record = self._group_activity.get(robot.id)
                     if record is not None and record["epoch"] == epoch:
                         record["status"] = outcome
-                        record["updated_at"] = time.monotonic()
+                        stamp_activity(record)
                         revoked = consent.revoked(
                             private_memory_current=private_memory_current(),
                         )
