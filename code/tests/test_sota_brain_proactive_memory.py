@@ -580,6 +580,35 @@ async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp
         await pet.close()
 
 
+@pytest.mark.parametrize("newer", [6, 23])
+async def test_only_targeted_recall_searches_older_curated_slots(settings, tmp_path, newer):
+    robot = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [robot])
+    memory.set_core_fact(robot, "favorite_color", "blue")
+    for index in range(newer):
+        memory.set_core_fact(robot, f"extra_{index}", f"Unrelated preference {index}")
+    recent = memory.core_facts(robot, limit=6)
+    assert all(fact.slot != "favorite_color" for fact in recent)
+    memory.core_facts = Mock(wraps=memory.core_facts)
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        for query, limit, expected in (
+            ("favorite color", 24, {"slot": "favorite_color", "value": "blue"}),
+            ("favorite snack", 24, None),
+            ("   ", 6, {"slot": recent[0].slot, "value": recent[0].value}),
+        ):
+            receipt = await proactive_memory_recall_receipt(pet, robot, query)
+            assert receipt["data"]["memory_recall"] == {
+                "matched": expected is not None,
+                "selected_core_fact": expected,
+                "episodes": [],
+            }
+            memory.core_facts.assert_called_with(robot, limit=limit)
+    finally:
+        await pet.close()
+
+
 def test_mmr_diversity_search_and_curated_fact_matching(tmp_path):
     store = MemoryStore(tmp_path / "private", ["robot-01"])
     for idx in range(4):

@@ -143,7 +143,7 @@ async def proactive_memory_recall_receipt(
     # caller may start the next query, under the original deadline and grants.
     read = conversation._run_tracked_memory_read
     async with asyncio.timeout_at(deadline):
-        core = await read(memory.core_facts, robot_id, limit=6)
+        core = await read(memory.core_facts, robot_id, limit=24 if clean_query else 6)
         require_current()
         if clean_query:
             episodes = await read(memory.search, robot_id, clean_query, own_only=own_only, limit=3)
