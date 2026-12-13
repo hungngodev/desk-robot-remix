@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from handbook_links import _assert_local_link
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -478,36 +479,6 @@ def test_decision_log_routes_current_work_to_the_live_ledger():
     assert f"]({repo}/issues)" in rule
     assert f"]({repo}/issues)" in (DOCS / "../agents/README.md").read_text(encoding="utf-8")
     assert f"[read-only history]({history})" in rule
-
-
-def _markdown_anchors(text):
-    """GitHub-style ATX headings and explicit anchors used by the handbook."""
-    text = re.sub(r"^ {0,3}(```|~~~).*?^ {0,3}\1[ \t]*$", "", text, flags=re.M | re.S)
-    anchors = set()
-    for heading in re.findall(r"^ {0,3}#{1,6}[ \t]+(.+)$", text, re.M):
-        heading = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", heading)
-        heading = re.sub(r"(?<!\w)_+(.+?)_+(?!\w)", r"\1", heading)
-        base = re.sub(r"[^\w -]", "", heading.strip().lower()).replace(" ", "-")
-        slug = base
-        suffix = 0
-        while slug in anchors:
-            suffix += 1
-            slug = f"{base}-{suffix}"
-        anchors.add(slug)
-    anchors.update(re.findall(r"""<a\s+(?:id|name)=["']([^"']+)["']""", text, re.I))
-    return anchors
-
-
-def _assert_local_link(source, link):
-    path, marker, fragment = link.partition("#")
-    target = (source.parent / path).resolve() if path else source
-    assert target.exists(), f"Broken link in {source}: {link}"
-    if marker and target.suffix == ".md":
-        body = target.read_text(encoding="utf-8")
-        if re.fullmatch(r"L[1-9]\d*", fragment):
-            assert int(fragment[1:]) <= len(body.splitlines()), link
-        else:
-            assert fragment in _markdown_anchors(body), f"Broken anchor in {source}: {link}"
 
 
 def test_local_links_check_fragments_relative_to_the_caller(tmp_path):
