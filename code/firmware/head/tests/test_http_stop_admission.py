@@ -328,6 +328,9 @@ int main() {
     wait_until([&] { return req_slow_uart.done.load(std::memory_order_acquire); });
     assert(req_slow_uart.response.find("superseded by urgent stop") != std::string::npos);
     assert(stop_req2.response.find(R"("ok":true)") != std::string::npos);
+
+    // The mock publishes a response before CommandTask releases its slot.
+    wait_until([&] { return bridge.command_workers_.load(std::memory_order_acquire) == 0; });
     // Ordinary command slots cannot consume the reserved HALT worker.
     stop_reached_wroom.store(false);
     bridge.command_workers_.store(Bridge::kMaxCommandWorkers);
