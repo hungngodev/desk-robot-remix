@@ -1564,11 +1564,13 @@ class PetController:
         state.events += 1
         state.last_event = desc
         self._notify_sensor(robot_id, kind, received_at=stamp)
+        # A newer report can advance the window while this observation is saved.
+        repeated = state.session_habituation.recent_repeats(stamp).get(kind, 0) >= 2
         change = SceneChange(kind, desc, 1.0)
         await self._store_observation(robot_id, change)
         if self._closed or not state.enabled or state.generation != generation:
             return False
-        if state.session_habituation.recent_repeats(stamp).get(kind, 0) >= 2:
+        if repeated:
             state.suppress_initiative("repetitive_sound_event")
             return False
         return self._consider_speech(
