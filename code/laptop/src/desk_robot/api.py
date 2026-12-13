@@ -838,20 +838,33 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                     409, "Enable fleet peer text sharing consent before group dialogue"
                 )
             owner = app.state.runtime.conversation
-            if owner.active is not None and not owner.active.done():
-                raise HTTPException(409, "A conversation is already active")
             stop_generation = owner.stop_generation
-            for robot in settings.robots:
-                await app.state.runtime.pet.interrupt(robot.id)
+
+            def check_startup() -> None:
                 if (app.state.runtime.conversation is not owner
                         or owner.stop_generation != stop_generation):
                     raise HTTPException(409, "Conversation startup superseded by STOP")
+                if owner.active is not None and not owner.active.done():
+                    raise HTTPException(409, "A conversation is already active")
+
+            active = owner.active
+            if active is not None and not active.done():
+                if active is not owner.pending_social_owner or active.cancelling():
+                    raise HTTPException(409, "A conversation is already active")
+                # stop() fences late model tokens synchronously. Only our own
+                # cancellation may advance the generation during this handoff.
+                stop_generation += 1
+                await owner.stop()
+                check_startup()
+                if not active.cancelled():
+                    raise HTTPException(409, "Social dialogue release unconfirmed")
+            for robot in settings.robots:
+                await app.state.runtime.pet.interrupt(robot.id)
+                check_startup()
             # Preemption awaits can allow revocation and immediate regrant.
             # An older request must not inherit a newer consent epoch.
-            if settings.mode == "hardware" and (
-                not settings.fleet_text_sharing_enabled
-                or settings.fleet_sharing_consent_generation != sharing_generation
-            ):
+            if ((settings.mode == "hardware" and not settings.fleet_text_sharing_enabled)
+                    or settings.fleet_sharing_consent_generation != sharing_generation):
                 raise HTTPException(409, "Fleet peer text sharing consent changed during startup")
             transcript = await owner.run(
                 request.robot_ids, request.topic, request.utterances
