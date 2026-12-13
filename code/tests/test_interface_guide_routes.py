@@ -54,6 +54,30 @@ def test_mac_rest_route_inventory_matches_source():
     assert documented == actual
 
 
+def test_operator_camera_examples_keep_errors_on_loopback():
+    """Parse the two examples without running shell content from the guide."""
+    import shlex
+
+    from desk_robot.api import VisionQuestion
+
+    guide = (ROOT / "docs/guides/multimodal-voice-video-orchestration.md").read_text()
+    blocks = re.findall(r"```sh\n(.*?)\n```", guide.replace("\\\n", ""), re.DOTALL)
+    examples = [shlex.split(block) for block in blocks if "/v1/pet/robot-01/" in block]
+    assert len(examples) == 2
+    for args, route in zip(examples, ("vision-status", "look"), strict=True):
+        # Only a single local request. No retries, redirects or token in curl argv.
+        expected = [
+            "printf", r"Authorization: Bearer %s\n", "$DESK_ROBOT_API_TOKEN", "|",
+            "curl", "-q", "--noproxy", "*", "--fail-with-body", "-sS", "-H", "@-",
+            f"http://127.0.0.1:8765/v1/pet/robot-01/{route}",
+        ]
+        if route == "look":
+            question = VisionQuestion.model_validate_json(args.pop())
+            assert len(question.question.strip()) >= 3
+            expected += ["-H", "Content-Type: application/json", "-d"]
+        assert args == expected
+
+
 def test_documented_mac_rest_json_fields_match_models_and_runtime(settings, tokens):
     """DRX-1314: check documented JSON request/response fields and catch key drift."""
     import pytest
