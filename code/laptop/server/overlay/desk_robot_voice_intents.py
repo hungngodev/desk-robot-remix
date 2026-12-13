@@ -180,15 +180,32 @@ def _match_latest_pickup(
     return None
 
 
+_POWER_TARGET = r"(?:battery(?: voltage| level| status)?|charge level|power level|cell voltage)"
+
+
+def aux_check_excluding_power(question: str) -> str | None:
+    """Return only an affirmative sensor check with an explicit power exclusion."""
+    normalized = " ".join(question.casefold().split()).strip(" ?!.,")
+    match = re.search(
+        rf"\b(check [\w -]+)(?:, ?| )not (?:the |your |my )?{_POWER_TARGET}"
+        r"(?: please)?(?=$|[,;]| (?:and|then|also)\b)",
+        normalized,
+    )
+    if match and _match_aux_status(question, normalized, match[1]) is not None:
+        return match[1]
+    return None
+
+
 def _match_power_status(
     text: str, spoken: str, polite: str,
 ) -> dict[str, str] | None:
     # A physical battery estimate comes from the real WROOM auxiliary fuel
     # gauge, not from generic motor status. An absent/unqualified gauge must
     # return unavailable rather than a fabricated percentage.
+    if polite.startswith("check "):
+        polite = aux_check_excluding_power(polite) or polite
     if (re.match(r"^(?:check|what|how|is|are|tell|show)\b", polite)
-            and re.search(r"\b(?:battery|charge level|power level|"
-                          r"battery voltage|cell voltage)\b", polite)):
+            and re.search(rf"\b{_POWER_TARGET}\b", polite)):
         return {}
     if re.match(
         r"^(?:how much (?:battery|power) (?:is )?left)\b", polite

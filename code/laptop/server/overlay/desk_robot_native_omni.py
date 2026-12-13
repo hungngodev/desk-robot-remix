@@ -41,6 +41,7 @@ from desk_robot_voice_intents import (
     _advice_only_request,
     addressed_to_other_pet,
     append_prompt_data,
+    aux_check_excluding_power,
     continuous_monotonic,
     fuel_sample_fresh,
     native_grounded_fact,
@@ -2441,6 +2442,8 @@ class NativeOmniSession:
                 self._context_wakeup.set()
                 fact = native_grounded_fact(route, result)
                 if fact is not None:
+                    if route == "aux-status" and aux_check_excluding_power(self._tool_question):
+                        fact = strip_expired_fuel_from_fact(fact)
                     facts[index] = fact
                     fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
                     if fuel_age_ms is not None and (route != "aux-status" or "fuel_gauge" in fact):

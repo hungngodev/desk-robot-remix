@@ -3349,6 +3349,19 @@ def test_native_memory_request_chooses_recent_or_topic_query(
 @pytest.mark.parametrize(
     ("spoken", "routes"),
     [
+        ("Check the humidity, not the battery.", ("aux-status",)),
+        ("Check humidity,not battery.", ("aux-status",)),
+        ("Check the humidity, not battery status.", ("aux-status",)),
+        ("Check the humidity, not the battery please.", ("aux-status",)),
+        ("Check the humidity not the battery", ("aux-status",)),
+        ("Could you check the pressure, not your power level?", ("aux-status",)),
+        ("Check the battery, not the humidity.", ("power-status",)),
+        ("Check the humidity and check the battery.", ("aux-status", "power-status")),
+        ("Check the battery and check the humidity.", ("power-status", "aux-status")),
+        ("Check the humidity, not the battery. Never mind.", ()),
+        ("Check humidity, not battery and check temperature.", ("aux-status",)),
+        ("Check humidity, not battery, and check battery.", ("aux-status", "power-status")),
+        ("Recall the humidity, not the battery.", ("voice-context",)),
         (
             "Can you look around and check your battery status?",
             ("look", "power-status"),
@@ -5647,6 +5660,58 @@ async def test_second_asr_clause_same_human_turn_survives_native_audio_fence(
     assert not session._accept_current_audio_item({
         "item_id": "stale", "transcript": "Old question",
     })
+
+
+@pytest.mark.parametrize(("question", "followup", "valid", "exclude"), [
+    ("Check the humidity, not the battery.", False, True, True),
+    ("Check the humidity, not the battery.", True, True, True),
+    ("Could you check humidity not your battery?", True, False, True),
+    ("Hey Pip, could you check humidity, not your battery level?", False, True, True),
+    ("Check the humidity.", False, True, False),
+])
+async def test_native_sensor_exclusion_in_answer(
+    native_sensor_speech, monkeypatch, question, followup, valid, exclude,
+):
+    make_session, make_http, _, prompts = native_sensor_speech
+    session = make_session()
+    session._live_transcript_enabled = True
+    session._robot_name = "Pip"
+    if followup:
+        session._tool_reply_pending["tool_prior"] = (
+            0, "Check your battery.", "I can't read the battery.",
+        )
+        session._tool_audio_sent("tool_prior", 0)
+        session._advance_human_turn()
+    calls = []
+
+    async def call(current, route, payload):
+        calls.append(route)
+        return {
+            "robot_id": "robot-01",
+            "climate": {"valid": valid, "temp_centi": 2150, "rh_centi": 4400, "age_ms": 10},
+            "power": {"fuel_valid": True, "fuel_seq": 7, "fuel_age_ms": 125,
+                      "soc_centi": 7850, "cell_mv": 3980},
+        }
+
+    await _patch_plugins_tools(monkeypatch, call)
+    assert session._queue_readonly_tool({"item_id": "climate", "transcript": question})
+    session._tool_question = question
+    session._tool_speech_turn = (0, session._readonly_turn)
+    facts = await session._run_readonly_batch([session._readonly_queue.get_nowait()])
+    assert calls == ["aux-status"] and session._readonly_queue.empty()
+    # Excluded fuel must not impose its own expiry on the requested answer.
+    answer = "Humidity is 44%." if valid else "I cannot verify the humidity."
+    await session._speak_tool_results(
+        make_http(answer, sleep_during_model_s=0.4 if exclude else 0),
+        question, facts, *session._tool_speech_turn,
+    )
+    [fact] = prompts.pop()
+    assert ("fuel_gauge" in fact) is not exclude
+    if valid:
+        assert fact["sht41"]["humidity_centi"] == 4400
+    else:
+        assert fact["available"] is False and "sht41" not in fact
+    assert session.native_tool_audio_queued == 1
 
 
 async def test_native_asr_camera_and_battery_clauses_are_spoken_together(
