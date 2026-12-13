@@ -340,10 +340,17 @@ _PREFERENCE_MODIFIERS = frozenset({
 })
 
 
+_PREFERENCE_VERB = re.compile(r"\b(?:(not|never|don['’]t)\s+)?(?:like[ds]?|loves?)\b", re.I)
+
+
+def _preference_polarities(text: str) -> set[str]:
+    return {"negative" if negation else "positive" for negation in _PREFERENCE_VERB.findall(text)}
+
+
 def _informative_tokens(text: str) -> set[str]:
     stripped = _VOICE_RECALL_PREFIX.sub("", unicodedata.normalize("NFC", text.casefold()).strip())
     return {
-        tok for tok in _WORDS.findall(stripped)
+        tok for tok in _WORDS.findall(_PREFERENCE_VERB.sub(" ", stripped))
         if tok not in _QUERY_FILLER and tok not in _PREFERENCE_MODIFIERS
     }
 
@@ -361,10 +368,17 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
         if " " + fact.slot.replace("_", " ").casefold() + " " in words:
             return fact
     q_info = _informative_tokens(query)
-    if not q_info:
+    # Polarity constrains a preference lookup; it is not itself a topic.
+    wanted = _preference_polarities(query)
+    if not q_info or len(wanted) > 1:
         return None
     best: tuple[tuple[int, int, int], CoreFact] | None = None
     for idx, fact in enumerate(core):
+        if wanted:
+            stated = _preference_polarities(fact.value)
+            # A bare value like "chess" can answer a like, but cannot establish a dislike.
+            if stated != wanted and (stated or "negative" in wanted):
+                continue
         s_info = _informative_tokens(fact.slot.replace("_", " "))
         v_info = {t for t in _informative_tokens(fact.value) if len(t) >= 4}
         score: tuple[int, int, int] | None = None
