@@ -1387,11 +1387,11 @@ def test_same_acquisition_conflicting_native_low_g_revokes_pose(
     (0.909, False), (0.91, True), (1.0, True), (1.09, True), (1.091, False),
 ])
 def test_gravity_reference_magnitude_boundaries(magnitude, accepted):
-    reference = handling._gravity_reference([(magnitude, 0.0, 0.0)] * 8)
+    reference = handling.gravity_reference([(magnitude, 0.0, 0.0)] * 8)
     assert (reference is not None) is accepted
     if accepted:
         assert reference == pytest.approx((1.0, 0.0, 0.0))
-    assert handling._gravity_reference([(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)] * 4) is None
+    assert handling.gravity_reference([(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)] * 4) is None
 
 
 @pytest.mark.parametrize("angle", [0, 19, 37.9, 38.1, 90, 179.9, 180])
@@ -1535,3 +1535,29 @@ def test_session_reset_preserves_per_boot_low_g_high_water_without_replaying_con
     assert qualified(gate, _mpu_native_low_g(1, boot_id=2), 109.0) == ()
     assert gate.reference is None
     assert gate.last_low_g_seq == 1
+
+
+def test_sustained_shake_is_one_episode_until_still():
+    gate = HandlingGate()
+    calibrated(gate)
+    shaking = sample(acc=(0, 0, 26000), gyro=(16500, 0, 0))
+    events = []
+    for i in range(51):
+        events.extend(qualified(gate, shaking, 102 + i * 0.15))
+    assert events == ["handling_shake"]
+    assert qualified(gate, sample(), 109.65) == ()
+    assert qualified(gate, shaking, 109.8) == ()
+    assert qualified(gate, shaking, 109.95) == ("handling_shake",)
+
+
+@pytest.mark.parametrize("degrees,accepted", [(0, True), (12.4, True), (12.6, False), (20, False)])
+def test_consistent_gravity_direction_in_rotated_mount_window(degrees, accepted):
+    gate = HandlingGate()
+    for i in range(8):
+        angle = math.radians(45 + (-1) ** i * degrees)
+        axes = (round(16384 * math.sin(angle)), 0, round(16384 * math.cos(angle)))
+        frame = sample(acc=axes)
+        assert qualified(gate, frame, 100 + i * 0.15) == ()
+    assert (gate.reference is not None) is accepted
+    assert qualified(gate, frame, 101.2, new_sample=False) == ()
+    assert not gate.startup_samples
