@@ -119,6 +119,11 @@ struct httpd_req_t {
     std::atomic<bool> done{false};
     std::string response;
     std::string connection_hdr;
+    bool hold_worker = false;
+    bool fail_create = false;
+    void (*worker)(void*) = nullptr;
+    const char* worker_name = nullptr;
+    int priority = 0;
 };
 
 std::size_t httpd_req_get_hdr_value_len(httpd_req_t* req, const char* name) {
@@ -176,7 +181,16 @@ esp_err_t httpd_req_async_handler_begin(httpd_req_t* req, httpd_req_t** out) {
 
 esp_err_t httpd_req_async_handler_complete(httpd_req_t*) { return ESP_OK; }
 
-int xTaskCreate(void (*fn)(void*), const char*, unsigned, void* ctx, int, void*) {
+int xTaskCreate(void (*fn)(void*), const char* name, unsigned stack, void* ctx,
+                int priority, void* handle) {
+    auto* req = static_cast<httpd_req_t*>(ctx);
+    if (req->hold_worker) {
+        assert(!req->worker && stack == 8192 && handle == nullptr);
+        req->worker = fn;
+        req->worker_name = name;
+        req->priority = priority;
+        return req->fail_create ? ESP_FAIL : pdPASS;
+    }
     std::thread([fn, ctx] { fn(ctx); }).detach();
     return pdPASS;
 }
@@ -275,7 +289,39 @@ struct Bridge {
 '''
         + helpers
         + r'''
+// Observe real dispatch while camera and telemetry workers remain queued.
+void check_worker_priorities(bool stream) {
+    Bridge bridge;
+    StubCamera camera;
+    bridge.camera_ = &camera;
+    auto submit = [&](httpd_req_t& req, int method, const char* uri,
+                      void (*worker)(void*), const char* name, int priority) {
+        req.user_ctx = &bridge;
+        req.method = method;
+        req.uri = uri;
+        req.hold_worker = true;
+        assert(bridge.Handle(&req) == ESP_OK);
+        assert(req.worker == worker && req.worker_name && strcmp(req.worker_name, name) == 0);
+        assert(req.priority == priority);
+    };
+
+    httpd_req_t image, status, failed, stop;
+    if (stream)
+        submit(image, HTTP_GET, "/api/camera.mjpg", Bridge::CameraStreamTask, "robot_stream", 1);
+    else
+        submit(image, HTTP_GET, "/api/camera.jpg", Bridge::CameraTask, "robot_camera", 1);
+    submit(status, HTTP_GET, "/api/status", Bridge::BodyReadTask, "robot_body_read", 3);
+    failed.fail_create = true;
+    submit(failed, HTTP_POST, "/api/stop", Bridge::StopTask, "robot_halt", 4);
+    assert(failed.response.find("halt task unavailable") != std::string::npos);
+    assert(!bridge.stop_worker_busy_);
+    submit(stop, HTTP_POST, "/api/stop", Bridge::StopTask, "robot_halt", 4);
+    assert(bridge.camera_busy_ && bridge.body_read_busy_ && bridge.stop_worker_busy_);
+}
+
 int main() {
+    check_worker_priorities(false);
+    check_worker_priorities(true);
     Bridge bridge;
 
     // Case 1: slow POST body recv on /api/command does NOT block HTTPD admitting STOP.
