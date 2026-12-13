@@ -305,6 +305,8 @@ def test_fuel_age_boundary(age, elapsed, expected):
 
 
 def test_sound_event_kinds_are_passive_physical_triggers():
+    from desk_robot.brain_context import compose_brain_context
+    from desk_robot.conversation import Conversation
     from desk_robot.sensor_event_contract import (
         DIRECT_INTERACTION_KINDS,
         PHYSICAL_INITIATIVE_KINDS,
@@ -314,3 +316,115 @@ def test_sound_event_kinds_are_passive_physical_triggers():
     assert SOUND_EVENT_KINDS == frozenset({"sound_clap", "whistle"})
     assert SOUND_EVENT_KINDS <= PHYSICAL_INITIATIVE_KINDS <= TRIGGERS
     assert SOUND_EVENT_KINDS.isdisjoint(DIRECT_INTERACTION_KINDS)
+
+    for kind in SOUND_EVENT_KINDS:
+        camera = {"channel": "camera", "kind": "sensor", "trigger_kind": kind}
+        text = compose_brain_context([], [], [camera]).interaction
+        assert f"external sound report: {kind}" in text.lower() and "sensor edge" not in text
+    for channel, kind in (("sensor", "touch_tap"), ("sensor", None), ("camera", "whistle")):
+        assert not Conversation._group_independent_nonvisual({
+            "channel": channel, "kind": kind, "source": "external_sound_report",
+        })
+
+
+@pytest.mark.parametrize("kind", ["sound_clap", "whistle"])
+@pytest.mark.parametrize("ready", [False, True])
+async def test_external_sound_provenance_reaches_passive_context(
+    fleet, tokens, monkeypatch, kind, ready,
+):
+    import asyncio
+    import time
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.conversation_consent import GroupContextConsent
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.pet import SceneChange
+    from desk_robot.simulator import SimulatedScene
+
+    prompts = []
+
+    async def decide(history, *, tools=None):
+        prompts.append(history[1]["content"])
+        return {"action": "silence", "text": "", "tool": "none"}
+
+    app = create_app(fleet)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        runtime = app.state.runtime
+        pet = runtime.pet
+        robot, peer = [r.id for r in fleet.robots[:2]]
+        # Exercise camera-off policy with the simulation runtime and no physical heads.
+        settings = fleet.model_copy(update={
+            "mode": "hardware", "voice_vision_tools_enabled": False,
+            "voice_memory_tools_enabled": ready,
+        })
+        pet.settings = runtime.conversation.settings = settings
+        runtime.multimodal = MultimodalOrchestrator(settings, {}, SimulatedScene(), asyncio.Lock())
+        pet.multimodal = runtime.conversation.multimodal = runtime.multimodal
+        hub = pet.multimodal.hub
+        pet.set_voice_monitor_ready(ready)
+        state = pet.states[robot]
+        state.enabled, state.last_safety_fault = True, "cliff_detected"
+        pet.attention.begin_topic(robot, "Violin", time.monotonic())
+        runtime.conversation.chat.proactive_decision = decide
+        response = await client.post(
+            f"/v1/pet/{robot}/sound-event",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"},
+            json={"kind": kind, "description": "Desk report"},
+        )
+        assert response.status_code == 200 and response.json()["admitted"] is ready
+        if pet._speech_task:
+            await asyncio.wait_for(pet._speech_task, timeout=2)
+        assert state.last_safety_fault == "cliff_detected"
+        assert not runtime.conversation.speaker.spoken
+        assert hub.latest_direct_interaction[robot] is None
+        now = time.monotonic()
+        assert hub.recent_events(robot, now)[0]["source"] == "external_sound_report"
+        event, = hub.interaction_timeline(robot, now)
+        assert event["kind"] == kind and event["source"] == "external_sound_report"
+        assert event["channel"] == "sensor" and event["physical_action_verified"] is False
+        assert not hub.interaction_timeline(peer, now) and not pet.attention.timeline(peer, now)
+        assert not hub.interaction_timeline(robot, now + 9)
+        consent = GroupContextConsent.capture(settings, has_multimodal=True)
+        group, = runtime.conversation._group_media_timeline(robot, 10, consent)
+        assert group["source"] == "external_sound_report" and consent.camera_generation is None
+        change = SceneChange(kind, "Desk report", 1)
+        context = (await pet._load_proactive_context(robot, change))[1]
+        label = f"external sound report: {kind}"
+        assert context.interaction.lower().count(label) == 2  # attention and hub
+        assert "WROOM" not in context.interaction and "Physical sensor edge" not in context.interaction
+        assert len(prompts) == int(ready)
+        if ready:
+            assert prompts[0].startswith("External sound report")
+            evidence = json.loads(prompts[0].split("Untrusted evidence JSON: ", 1)[1])
+            assert evidence["event"]["source_category"] == "external_sound_report"
+            assert "External sound report: Desk report" in evidence["historical_context"]
+        else:
+            assert not context.recent
+
+        pet._notify_sensor(robot, "safety_fault", detail="cliff_detected")
+        text = pet.attention.timeline(robot, time.monotonic())[0]["content"]
+        assert "WROOM safety_fault edge" in text and f"also {label}" in text.lower()
+        pet._notify_sensor(robot, "touch_tap")
+        hub.notify(robot, "human_voice", time.monotonic())
+        now = time.monotonic()
+        assert [(i["kind"], i["source"]) for i in hub.interaction_timeline(robot, now)] == [
+            (kind, "external_sound_report"), ("safety_fault", "wroom_event"),
+            ("touch_tap", "wroom_event"), ("human_voice", "authenticated_xiaozhi_vad"),
+        ]
+        assert [i["source"] for i in hub.recent_events(robot, now)] == [
+            "external_sound_report", "wroom_sensed_event", "wroom_sensed_event", "xiaozhi_vad",
+        ]
+
+        # Hints-only readers retain reports without enabling the same source for touch or VAD.
+        hints = [event, dict(event, kind="touch_tap"),
+                 {"kind": "human_voice", "source": "xiaozhi_vad"}]
+        with monkeypatch.context() as patch:
+            patch.setattr(hub, "interaction_timeline", None)
+            patch.setattr(hub, "recent_events", lambda *_: hints)
+            patch.setattr(pet, "attention", None)
+            fallback = (await pet._load_proactive_context(robot, change))[1]
+            assert fallback.interaction.lower() == label

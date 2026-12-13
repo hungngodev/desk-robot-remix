@@ -18,6 +18,7 @@ from .memory import FICTIONAL_MEMORY_KINDS, PEER_MEMORY_KINDS, CoreFact, Memory
 from .range_context import visual_range_caveat
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
+    SOUND_EVENT_KINDS,
     TOUCH_EVENT_KINDS,
     touch_burst_summary,
 )
@@ -154,6 +155,9 @@ def memory_provenance_label(entry: Memory) -> str:
     if entry.kind in FICTIONAL_MEMORY_KINDS:
         owner = "My" if entry.source_robot == entry.robot_id else f"{entry.source_robot}'s"
         return f"{owner} fictional dream (imagined, not a physical observation)"
+    if entry.kind in SOUND_EVENT_KINDS:
+        return ("External sound report" if entry.source_robot == entry.robot_id
+                else f"External sound report relayed by {entry.source_robot}")
     if entry.kind == "heard_human":
         return ("I may have heard (uncertain transcription)"
                 if entry.source_robot == entry.robot_id
@@ -491,6 +495,8 @@ def _sensor_cue(item: dict, kind: str) -> str:
             f"WROOM reported latched safety fault{cause} and local disarm; "
             "do not drive, reverse, rearm, or claim a measured cliff."
         )
+    elif kind in SOUND_EVENT_KINDS:
+        phrase = f"External sound report: {kind}"
     elif kind == "stable_putdown":
         phrase = "Physical sensor edge: stable_putdown (context only, no motor rearm)"
     elif kind in TOUCH_EVENT_KINDS and isinstance(item.get("counts"), dict):
@@ -637,10 +643,9 @@ def _camera_cue(item: dict) -> str:
     phrase = "XIAO frame received (contents not inferred)"
     if (isinstance(trigger, str)
             and re.fullmatch(r"[a-z_]{1,40}", trigger)):
-        phrase += (
-            "; scheduled after " + trigger
-            + " sensor edge, not proof of visual contents"
-        )
+        cause = (f"external sound report: {trigger}" if trigger in SOUND_EVENT_KINDS
+                 else f"{trigger} sensor edge")
+        phrase += f"; scheduled after {cause}, not proof of visual contents"
     return phrase
 
 
