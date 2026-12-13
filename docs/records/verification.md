@@ -1,11 +1,37 @@
 # Exact head verification summary
 
-This table records a **historical partial first-unit integration checkpoint**,
-**not a live-head pass** or a claim to be the latest CI result. Shared workers must fetch
-[the current PR #17 head](https://github.com/hungngodev/desk-robot-remix/pull/17/commits)
-and [its checks](https://github.com/hungngodev/desk-robot-remix/pull/17/checks)
-before updating acceptance. The table is manually maintained. A successful
-job for one commit is not evidence that newer commits or an actual robot pass.
+## Current software checks
+
+1. Record the exact head commit SHA of the [open PR](https://github.com/hungngodev/desk-robot-remix/pulls)
+   under review or, when checking the default branch, [`codex/initial-remix`](https://github.com/hungngodev/desk-robot-remix/tree/codex/initial-remix).
+   Match local results to `git rev-parse HEAD`.
+2. In [Host verification](https://github.com/hungngodev/desk-robot-remix/actions/workflows/host-verification.yml),
+   match the event, branch and SHA, not just the newest run. Check each job's
+   **Verify exact source commit under test** step and logs. The [workflow](../../.github/workflows/host-verification.yml)
+   uses the PR head rather than a synthetic merge. Pushes and manual runs use the event SHA.
+3. Record the run link and each job's outcome. Software passes only when every
+   required job succeeds on that SHA. Queued, running, skipped, cancelled or failed
+   jobs do not count. Physical acceptance and purchase approval require separate evidence.
+
+**Simulation.** The [two-robot fixture](../../code/config/simulation.toml) differs
+from the [five-robot demo](../guides/five-robots.md) using [`fleet.simulation.toml`](../../code/config/fleet.simulation.toml).
+[Testing `cli.demo` directly](../../code/tests/test_fleet.py) does not establish
+that the guide's shell command ran.
+
+**Room station.** Run `cd code && uv run --no-sync python scripts/verify_room_station_host.py`
+from the repository root. The [host runner](../../code/scripts/verify_room_station_host.py)
+can run one C++ source in multiple configurations. See the [sanitizer tests](../../code/tests/test_ci_room_station_sanitizers.py),
+[room contracts](../../code/tests/test_room_contracts.py) and [system checks](../../code/tests/test_verify_system.py).
+
+## Historical checkpoints
+
+At [`38e0d419`](https://github.com/hungngodev/desk-robot-remix/commit/38e0d419a89e58674699a72b37cbbd317606fd50),
+the [room-station sanitizer step](https://github.com/hungngodev/desk-robot-remix/actions/runs/47647948759/job/146077141735)
+logged 22 test invocations from 12 distinct C++ sources. These counts describe that run only.
+
+The table below records a **historical partial first-unit integration checkpoint**,
+**not a live-head pass**. References to [merged PR #17](https://github.com/hungngodev/desk-robot-remix/pull/17)
+describe that review, not the revision to verify today.
 
 | Verification gate | Exact source SHA and run | Executed outcome | Physical acceptance |
 | --- | --- | --- | --- |
@@ -15,7 +41,7 @@ job for one commit is not evidence that newer commits or an actual robot pass.
 | ESP32 WROOM firmware compile | Same SHA, job `138035391701` | **SUCCESS** | No physical motor, encoder or camera alignment qualification |
 | Python/head host tests, receipts, generated ledger | Same SHA, job `138035391543` | **CANCELED** before final suite verdict due shared branch activity | No physical sensing, audio or fit evidence |
 | XIAO Sense ESP-IDF 6.1 firmware compile | Same SHA, job `138035391129` | **CANCELED** due shared branch activity | No device VAD, audio/video timing or camera evidence |
-| Combined current PR head | [live PR checks](https://github.com/hungngodev/desk-robot-remix/pull/17/checks) | **UNVERIFIED** until *each required job* completes on the exact checked SHA | **HOLD** |
+| Combined result at this checkpoint | [Historical PR #17 checks](https://github.com/hungngodev/desk-robot-remix/pull/17/checks) | **UNVERIFIED** until *each required job* succeeds on the exact checked SHA | **HOLD** |
 | Previous November 17 source baseline | [historical run 44203205736](https://github.com/hungngodev/desk-robot-remix/actions/runs/44203205736), SHA `91c248a034d0f3ee4b8d8b93608cacc6dadc8fe3` | Host, Body, WROOM, Sense previously passed **only** on that older SHA | Historical software evidence only |
 | Protected pack, charger, dock, final print and real grasp | No actual fitted assembly ID, charge log or measured part-set revision | **NO HARDWARE MEASUREMENTS** | **HOLD** |
 
@@ -114,10 +140,10 @@ purchasing fail-closed default (`motion_enabled=false`,
   (`test_spatial_memory.py`), clarified fleet-vs-first-unit checklist scope in
   `docs/hardware/one-robot-inventory-and-shopping.md`, and synchronized
   `F023`/`F037`/`G029` status notes in `agents/coverage.md`.
-- **Exact-HEAD boundary:** Local software checks (Body C++ ASan/UBSan 47/47,
+- **Historical CI boundary:** Local software checks (Body C++ ASan/UBSan 47/47,
   Room Station C++ ASan/UBSan 7/7, PlatformIO profiles, Ruff, doc/manifest
-  verifiers, and host pytest where `cv2`/`OpenSCAD` are skipped on macOS) must
-  be paired with the pushed PR #17 GitHub Actions `Host verification` run (where
+  verifiers, and host pytest where `cv2`/`OpenSCAD` are skipped on macOS) had
+  to be paired with the pushed PR #17 GitHub Actions `Host verification` run (where
   Ubuntu installs `opencv-python-headless` and `openscad`). Physical A1–A12
   assembly measurements, cutoff proof, acoustic timing, real grasp, dock charge,
   and cart release remain **HOLD**.
