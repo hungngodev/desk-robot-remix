@@ -749,9 +749,20 @@ def _ground_latest_pickup(result: dict) -> dict | None:
     state = result.get("state")
     if state not in ("queued", "running", "succeeded", "failed", "cancelled"):
         state = "unknown"
-    return {"source": "mac_pickup_job",
+    fact = {"source": "mac_pickup_job",
             "state": state if result.get("available") is True else "none",
             "physical_grasp_verified": False}
+    if fact["state"] == "succeeded":
+        # Only the completed Job result identifies the target. The latest
+        # success says nothing about a pickup of the other object.
+        details = result.get("result")
+        target = details.get("target") if isinstance(details, dict) else None
+        supported = ("key", "candy")
+        if target not in supported or result.get("target", target) != target:
+            target = "unknown"
+        fact["target"] = target
+        fact["unconfirmed_targets"] = [name for name in supported if name != target]
+    return fact
 
 
 def _blocked_host_stop_fact(raw: object) -> dict | None:
