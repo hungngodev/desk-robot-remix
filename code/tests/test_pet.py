@@ -10638,7 +10638,7 @@ async def test_privacy_mode_optional_transmission_dedup_across_cooldown_with_ide
             "robot-01", SceneChange("object", "A cliff edge appeared at left", 0.99),
             31, camera_derived=True, received_at=fake_now[0],
         )
-        await wait_for(lambda: state.spoken == 1)
+        await wait_for(lambda: state.spoken == 1 and pet._speech_task is None)
         assert speaker.spoken == [("robot-01", "Whoa, another cliff edge near me!")]
 
         # Simulate explicit local rearm, not an automatic Mac safety clear.
