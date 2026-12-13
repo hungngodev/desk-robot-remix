@@ -5169,6 +5169,109 @@ async def test_b03_transmit_and_native_send_lock_enforce_claim_deadline(
     assert bridge.active_device_id is None
 
 
+@pytest.mark.parametrize(("change", "flushes"), [
+    ("same", 1), ("burst", 1), ("pcm", 2), ("turn", 2), ("playback", 2),
+])
+async def test_repeated_peer_onsets_share_only_an_unchanged_native_stop(
+    bridge, monkeypatch, change, flushes,
+):
+    """Three real VAD edges, one blocked native playback, no Mac lease."""
+    mapping = {f"robot-{i:02}": f"mac-{i:02}" for i in range(1, 6)}
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(mapping))
+    native = _load_real_native_omni_for_bridge(monkeypatch)
+    sent, remote = [], []
+
+    async def send(payload):
+        sent.append(json.loads(payload))
+
+    async def send_json(event):
+        remote.append(event["type"])
+
+    for device in mapping.values():
+        head = conn(device)
+        head.client_listen_mode = "realtime"
+        head.session_id = "session-" + device
+        head.websocket = SimpleNamespace(send=send)
+        bridge.register(head)
+        native._sessions[device] = native.NativeOmniSession(
+            head, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+            model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+        )
+    speaker = native._sessions["mac-05"]
+    speaker.connected = True
+    speaker._socket = SimpleNamespace(send_json=send_json)
+
+    def playback(response):
+        speaker.wire.response_id = response
+        assert speaker._begin_head_playback(response, speaker._generation)
+        speaker.conn.client_is_speaking = True
+        native._output_owner = speaker.device
+
+    async def onset(device):
+        head = bridge.connections[device]
+        previous = speaker._peer_turn
+        for index in range(3):
+            await bridge.interrupt_for_user_voice(head, True)
+            await bridge.interrupt_for_normal_voice(head, True)
+            assert bridge.observe_idle_human_voice(head, True, bytes(640)) is (index == 1)
+        assert bridge.voice_turn_generation[device] == 1
+        assert speaker._peer_turn is not previous
+
+    async def drained():
+        # Task completion precedes the callbacks that retire its ownership.
+        while asyncio.all_tasks() - baseline or speaker._peer_stops or speaker._pending_cancels:
+            await asyncio.sleep(0)
+
+    baseline = asyncio.all_tasks()
+    passive_start = native._last_passive_speech_started_at
+    playback("first")
+    async with asyncio.timeout(2):
+        async with speaker._device_send_lock:
+            await onset("mac-01")
+            if change != "burst":
+                while not speaker.wire.epoch:
+                    await asyncio.sleep(0)
+            if change == "pcm":
+                speaker.queue_mic(bytes(640), True)
+            elif change == "turn":
+                speaker._advance_human_turn()
+            elif change == "playback":
+                playback("second")
+            await onset("mac-02")
+            speaker.latest_jpeg = b"intervening camera cue"
+            read = speaker._readonly_inflight = asyncio.get_running_loop().create_future()
+            await onset("mac-03")
+            assert bridge.fleet_human_generation == 3
+            # Independent peers retire their queued output without waiting on 05.
+            await asyncio.gather(*native._sessions["mac-04"]._peer_stops)
+            await asyncio.sleep(0)
+            assert native._sessions["mac-04"].wire.epoch == 3
+            assert speaker._generation == 3 and not speaker._direct_reply_available
+            assert speaker.latest_jpeg is None and speaker._video_turn >= 3
+            assert read.cancelled()
+            blocked = len(speaker._peer_stops)
+            wrappers = sum(
+                task.get_coro().cr_code is native._finish_peer_stops.__code__
+                for task in asyncio.all_tasks() - baseline
+            )
+            assert not sent and not remote
+        await drained()
+        assert len(sent) == blocked == wrappers == flushes
+        assert speaker._peer_flush is None
+        assert all(m["state"] == "stop" and m["flush"] for m in sent)
+        assert speaker.wire._min_server_epoch == 2 * flushes
+        assert remote.count("response.cancel") == flushes
+        assert remote.count("output_audio_buffer.clear") == flushes
+        assert native._output_owner is None and native._output_owner_unverified is None
+        assert native._last_passive_speech_started_at == passive_start
+
+        playback("next")
+        await onset("mac-04")
+        await drained()
+        assert len(sent) == flushes + 1
+        assert remote[-2:] == ["response.cancel", "output_audio_buffer.clear"]
+
+
 async def test_b03_expired_claim_stop_failure_retains_owner_and_preserves_peer_p2(
     bridge, monkeypatch,
 ):
