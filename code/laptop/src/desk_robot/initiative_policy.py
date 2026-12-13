@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -150,7 +151,7 @@ _CAMERA_SCENE_FILLER = frozenset({
 # Reordering these clauses or erasing spatial prepositions can change the
 # scene or reverse motion direction, while adjacency synonyms still match.
 _CAMERA_SCENE_ORDER_SENSITIVE = frozenset({
-    "not", "no", "left", "right", "behind", "front", "under", "over",
+    "not", "no", "left", "right", "behind", "front", "under", "over", "above", "below",
     "inside", "outside", "before", "after", "moved", "moving", "approached",
     "leaving", "turned", "rotated", "vanished", "disappeared", "removed",
     "picked", "dropped", "fell", "on", "in", "at", "by", "near", "beside",
@@ -158,9 +159,13 @@ _CAMERA_SCENE_ORDER_SENSITIVE = frozenset({
 })
 
 
+def _camera_text(description: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", description.casefold()).split())
+
+
 def camera_scene_signature(description: str) -> str:
     """Group cautious lexical paraphrases without erasing spatial relations."""
-    normalized = " ".join(description.casefold().split())
+    normalized = _camera_text(description)
     if not normalized.isascii():
         return normalized
     canonical = re.sub(
@@ -295,7 +300,7 @@ def visual_episode_identity(
     region_key: str = "",
 ) -> str:
     """Conservative visual episode key scoping recurring paraphrases to one epoch+region."""
-    normalized = " ".join(description.casefold().split())
+    normalized = _camera_text(description)
     if not normalized.isascii():
         return f"{source_epoch}|{region_key}|{kind}|{normalized}"
     canonical = re.sub(

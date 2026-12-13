@@ -5,6 +5,7 @@ import json
 import math
 import sqlite3
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
@@ -1017,14 +1018,24 @@ async def test_one_real_change_initiates_one_grounded_speech_and_memory(fleet, t
     await pet.close()
 
 
-async def test_five_cameras_one_group_speech_and_distinct_eyewitness_memories(fleet, tmp_path):
+@pytest.mark.parametrize("mixed_forms", [False, True])
+async def test_five_cameras_one_group_speech_and_distinct_eyewitness_memories(
+    fleet, tmp_path, mixed_forms,
+):
     cameras = {r.id: ChangingCamera() for r in fleet.robots}
     memory = MemoryStore(tmp_path, list(cameras))
     chat, speaker, scene = GroundedChat(), SimulatedSpeaker(), KeyScene()
+    if mixed_forms:
+        async def compare(before, after):
+            scene.calls += 1
+            form = "NFC" if scene.calls % 2 else "NFD"
+            return SceneChange("key", unicodedata.normalize(form, "Chìa khóa ở cạnh bàn"), .97)
+
+        scene.compare = compare
     conversation = Conversation(fleet, chat, speaker, memory=memory)
     pet = PetController(
         fleet, cameras, conversation, memory, scene,
-        interval=.01, speech_cooldown=120, group_window=3,
+        interval=.01, speech_cooldown=0 if mixed_forms else 120, group_window=3,
     )
     for robot in cameras:
         pet.start(robot)
@@ -1557,10 +1568,22 @@ async def test_cross_camera_paraphrases_keep_distinct_events_and_touches(
         await pet.close()
 
 
+@pytest.mark.parametrize("kind,first,repeat,changed_kind,changed", [
+    ("object", "A red mug appeared beside the laptop", "I noticed a red mug next to the laptop",
+     "key", "A silver key appeared beside the laptop"),
+    ("key", "Một chìa khóa đỏ xuất hiện trên bàn",
+     unicodedata.normalize("NFD", "Một chìa khóa đỏ xuất hiện trên bàn"),
+     "key", "Một chìa khóa đỏ xuất hiện trên bạn"),
+    ("scene", "Chìa khóa ở cạnh bàn", unicodedata.normalize("NFD", "Chìa khóa ở cạnh bàn"),
+     "scene", "Chìa khóa ở cạnh bạn"),
+    ("scene", "red mug above blue book", "the red mug above a blue book",
+     "scene", "blue book above red mug"),
+    ("object", "red mug below blue book", "the red mug below a blue book",
+     "object", "blue book below red mug"),
+])
 async def test_camera_scene_habituation_outlasts_fleet_cooldown(
-    fleet, tmp_path, monkeypatch,
+    fleet, tmp_path, monkeypatch, kind, first, repeat, changed_kind, changed,
 ):
-    """Repeat VLM guesses over 12 minutes, then offer genuinely distinct evidence."""
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
     pet = PetController(
         fleet, {}, Conversation(
@@ -1592,20 +1615,20 @@ async def test_camera_scene_habituation_outlasts_fleet_cooldown(
             await pet._speech_task
 
     try:
-        await offer("object", "A red mug appeared beside the laptop")
+        await offer(kind, first)
         for _ in range(6):
             now[0] += 121
-            await offer("object", "I noticed a red mug next to the laptop")
+            await offer(kind, repeat)
             assert state.last_initiative_suppression == "repeated_camera_scene"
-        assert admitted == ["A red mug appeared beside the laptop"]
+        assert admitted == [first]
         now[0] += 121
-        await offer("key", "A silver key appeared beside the laptop")
-        assert admitted[-1] == "A silver key appeared beside the laptop"
+        await offer(changed_kind, changed)
+        assert admitted[-1] == changed
         assert len(admitted) == 2
         # A finite observation-free interval permits a later same-worded
         # arrival. This is a heuristic, not persistent object tracking.
         now[0] += 901
-        await offer("object", "A red mug appeared beside the laptop")
+        await offer(kind, first)
         assert len(admitted) == 3
     finally:
         await pet.close()
