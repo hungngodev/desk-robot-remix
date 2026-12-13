@@ -375,3 +375,15 @@ def test_reject_quiet_gyro_with_alternating_gravity_directions():
         row["body"]["imu"]["acc"] = [5604 * (-1) ** i, 0, 15396]
     with pytest.raises(ValueError, match="conflicting gravity"):
         analyze(rows)
+
+
+@pytest.mark.parametrize("clock", ["host", "sensor"])
+def test_upright_window_cannot_span_missing_conversions(clock):
+    rows = trials()
+    for row in rows[7:]:
+        if clock == "host":
+            row["time_monotonic_s"] += 1
+        else:
+            row["body"]["imu"]["sample_ms"] += 1000
+    with pytest.raises(ValueError, match="upright"):
+        analyze(rows)

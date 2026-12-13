@@ -320,14 +320,14 @@ def test_repeated_shake_sample_does_not_reconfirm_gesture():
     gate = HandlingGate()
     calibrated(gate)
     shake = sample(acc=(0, 0, 26000), gyro=(16500, 0, 0),
-                   sample_ms=200000)
+                   sample_ms=102000)
     assert qualified(gate, shake, 102.0, new_sample=False) == ()
     for i in range(6):
         assert qualified(gate, shake, 102.05 + .05 * i,
                          new_sample=False) == ()
     assert gate.shake_hits == 1
     assert qualified(gate, sample(acc=(0, 0, 26000), gyro=(16500, 0, 0),
-                                  sample_ms=200001),
+                                  sample_ms=102500),
                      102.5, new_sample=False) == ("handling_shake",)
 
 
@@ -1561,3 +1561,29 @@ def test_consistent_gravity_direction_in_rotated_mount_window(degrees, accepted)
     assert (gate.reference is not None) is accepted
     assert qualified(gate, frame, 101.2, new_sample=False) == ()
     assert not gate.startup_samples
+
+
+@pytest.mark.parametrize("gap_ms", [1000, 1001])
+def test_clustered_callbacks_respect_conversion_gap_and_recover(gap_ms):
+    gate = HandlingGate()
+    for i in range(7):
+        qualified(gate, sample(sample_ms=100 + 50 * i), 100, new_sample=False)
+    stamp = 400 + gap_ms
+    frame = sample(sample_ms=stamp)
+    qualified(gate, frame, 100, new_sample=False)
+    assert (gate.reference is None) == (gap_ms > 1000)
+    qualified(gate, frame, 100.1, new_sample=False)
+    for i in range(1, 8):
+        if gap_ms > 1000:
+            assert gate.reference is None
+        qualified(gate, sample(sample_ms=stamp + 50 * i), 100.1 + i * .05, new_sample=False)
+    assert gate.reference == (0, 0, 1)
+
+
+def test_sensor_gap_retires_pose_before_gesture_even_if_host_callbacks_are_close():
+    gate = HandlingGate()
+    calibrated(gate)
+    for stamp in (200000, 200050):
+        shake = sample(acc=(0, 0, 26000), gyro=(16500, 0, 0), sample_ms=stamp)
+        assert qualified(gate, shake, 102, new_sample=False) == ()
+    assert gate.reference is None

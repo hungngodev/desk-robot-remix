@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
+MAX_IMU_GAP_MS = 1000
 ACC_COUNTS_PER_G = 16384.0  # MPU6050: ACCEL_CONFIG 0x00, +/-2g.
 GYRO_COUNTS_PER_DPS = 131.0  # MPU6050: GYRO_CONFIG 0x00, +/-250dps.
 
@@ -495,7 +496,7 @@ class HandlingGate:
                 and raw_mpu6050(body, request_elapsed_ms=request_elapsed_ms) is not None):
             stamp = imu["sample_ms"]
             if stamp == self.last_sample_ms:
-                if self.last_at is not None and now - self.last_at > 1.0:
+                if self.last_at is not None and now - self.last_at > MAX_IMU_GAP_MS / 1000:
                     # The reader may have reconnected after a long gap while
                     # still exposing the last cached conversion as fresh.
                     # Invalidate the pose/baseline, but retain the exact
@@ -513,18 +514,15 @@ class HandlingGate:
     def _decode_after_gap(
         self, body: dict, now: float, request_elapsed_ms: float,
     ) -> tuple[tuple[float, ...], float] | None:
-        if self.last_at is not None and now - self.last_at > 1.0:
+        if self.last_at is not None and now - self.last_at > MAX_IMU_GAP_MS / 1000:
             # Host reconnect invalidates calibration, not source identity.
             self._revoke_pose_keep_acquisition()
-            # A transport gap invalidates pose, not the gesture cooldown.
         sample = _decode_mpu6050(body, request_elapsed_ms=request_elapsed_ms)
         if sample is None:
             # Bad telemetry invalidates pose, not the last trusted acquisition.
             # Otherwise replaying that conversion after a malformed status
             # could seed a fresh calibration with stale sensor data.
             self._revoke_pose_keep_acquisition()
-            # Bad telemetry revokes pose, not the recent gesture cooldown.
-            # Otherwise a quick recalibration can repeat a shake announcement.
             return None
         return sample
 
@@ -567,6 +565,9 @@ class HandlingGate:
                 # A pre-wrap conversion arriving after wrap looks numerically
                 # newer. Reject implausibly large forward jumps as replay.
                 return False
+            elif sample_ms - self.last_sample_ms > MAX_IMU_GAP_MS:
+                # Buffered callbacks can hide a gap in device acquisition.
+                self._revoke_pose_keep_acquisition()
             elif sample_ms == self.last_sample_ms:
                 return False  # same physical conversion; do not update last_at
         self.last_boot_id = boot_id
