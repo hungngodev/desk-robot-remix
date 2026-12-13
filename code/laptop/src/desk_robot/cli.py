@@ -337,7 +337,7 @@ def _build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--look", action="store_true",
                         help="Also invoke the read-only local vision tool")
     doctor.add_argument("--robot", default=None,
-                        help="Physical robot ID, default first configured")
+                        help="Robot ID for --live or --look only (default: first configured)")
     credentials = sub.add_parser("secrets", help="Create private tokens; never prints their values")
     credentials.add_argument(
         "--add-missing",
@@ -506,6 +506,8 @@ def _run_uvicorn_server(app: object, *, host: str, port: int) -> None:
 def main() -> None:
     p = _build_parser()
     args = p.parse_args()
+    if args.action == "doctor" and args.robot is not None and not (args.live or args.look):
+        p.error("--robot requires --live or --look")
     filesystem_diagnostic = None
     try:
         if args.action == "setup":
