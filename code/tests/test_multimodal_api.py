@@ -79,6 +79,93 @@ def test_manual_raw_camera_requires_operator_token(settings, tokens):
         assert calls == ["operator_snapshot"]
 
 
+def test_operator_vision_status_and_look_outcomes(fleet, tokens):
+    """The stream, a direct snapshot, and a useful interpretation are distinct."""
+    import asyncio
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.transport import HeadError
+    from PIL import Image
+
+    robot = fleet.robots[1].id
+    image = BytesIO()
+    Image.new("RGB", (160, 120), "gray").save(image, "JPEG")
+    snapshot = AsyncMock(return_value=image.getvalue())
+    answer = AsyncMock()
+    visual = MultimodalOrchestrator(
+        fleet, {robot: SimpleNamespace(snapshot=snapshot)},
+        SimpleNamespace(answer=answer), asyncio.Lock(),
+    )
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=fleet.robot), multimodal=None,
+        start=AsyncMock(), close=visual.close,
+    )
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    status = f"/v1/pet/{robot}/vision-status"
+    with TestClient(create_app(fleet, runtime=runtime)) as client:
+        def look(question="What am I holding in front of you?"):
+            return client.post(
+                f"/v1/pet/{robot}/look", headers=auth, json={"question": question},
+            )
+
+        assert client.get(status).status_code == 401
+        absent = client.get(status, headers=auth)
+        assert absent.status_code == 200
+        assert absent.json() == {
+            "robot_id": robot, "available": False, "physical_vad_video_sync_verified": False,
+        }
+        unavailable = look()
+        assert unavailable.status_code == 409 and unavailable.json()["error"]
+
+        runtime.multimodal = visual
+        fleet.vision_model = "local-test"
+        assert look().status_code == 400  # no consent
+        fleet.voice_vision_tools_enabled = True
+        fleet.vision_model = ""
+        assert look().status_code == 400  # no configured model
+        fleet.vision_model = "local-test"
+        schema, trimmed = look("ab"), look(" a ")
+        assert schema.status_code == 422 and schema.json()["detail"]
+        assert trimmed.status_code == 400 and trimmed.json()["error"]
+        snapshot.assert_not_awaited()
+        answer.assert_not_awaited()
+
+        live = client.get(status, headers=auth).json()
+        assert live["robot_id"] == robot and "available" not in live
+        assert live["multimodal_model_configured"] is True
+        assert not live["camera_stream_connected"] and not live["camera_stream_task_active"]
+        assert live["frames_in_ram"] == 0 and live["software_timings"]["camera_requests"] == 0
+        assert live["motor_authorized"] is live["physical_vad_video_sync_verified"] is False
+        for error, expected in [(HeadError("offline"), 409), (TimeoutError("deadline"), 503)]:
+            snapshot.side_effect = error
+            result = look()
+            assert result.status_code == expected and result.json()["error"] == str(error)
+        snapshot.side_effect = None
+        answer.side_effect = TimeoutError()
+        timed_out = look()
+        assert timed_out.status_code == 409 and "timed out" in timed_out.json()["error"]
+
+        answer.side_effect = None
+        for text, receipt in [
+            ("A gray card.", "A gray card."),
+            ("I can't tell from my camera right now.", "observation_unavailable"),
+        ]:
+            answer.return_value = text
+            response = look()
+            assert response.status_code == 200
+            body = response.json()
+            assert body["robot_id"] == robot and body["answer"] == text
+            assert body["frames_used"] == 1 and body["latest_frame_age_ms"] >= 0
+            assert body["source"] == "authenticated_xiao_camera_and_local_vlm"
+            assert body["motor_authorized"] is body["charging_authorized"] is False
+            assert body["image_capture_exposure_verified"] is False
+            assert body["physical_multimodal_latency_verified"] is False
+            assert visual.hub.tool_history[robot][-1][:2] == ("visual_look", receipt)
+
+
 def test_mac_existing_ollama_selects_only_consented_readonly_tools(
     settings, tokens,
 ):

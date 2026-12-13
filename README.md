@@ -18,6 +18,7 @@ Read the [first-robot order review](docs/hardware/first-robot-order-review.md) f
 current sourcing and purchase gates.
 
 The [product definition](docs/product-definition.md) defines accepted behavior.
-[Verification](docs/records/verification.md) and the
-[physical trial ledger](docs/records/physical-trials.csv) record evidence.
+Use [Host verification](https://github.com/hungngodev/desk-robot-remix/actions/workflows/host-verification.yml)
+for the revision under review. [Recorded verification](docs/records/verification.md)
+and the [physical trial ledger](docs/records/physical-trials.csv) are historical evidence.
 See [source attribution](docs/ATTRIBUTION.md) for reused code and geometry.

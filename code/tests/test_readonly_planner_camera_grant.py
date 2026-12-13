@@ -152,3 +152,108 @@ def test_readonly_recent_job_and_interaction_require_human_request(
     assert reply.status_code == 200
     assert [item["route"] for item in reply.json()["tools"]] == expected
     assert reply.json()["motor_authorized"] is False
+
+
+@pytest.mark.parametrize("frames,changed,fault", [
+    (1, False, False), (2, False, False), (3, False, False),
+    (3, True, False), (3, False, True),
+])
+def test_readonly_handling_context_survives_speech_frames(
+    fleet, tokens, monkeypatch, frames, changed, fault,
+):
+    from io import BytesIO
+
+    from desk_robot import api_readonly_context, api_readonly_planner, attention, config, multimodal
+    from PIL import Image
+
+    # Grant predates the whole replay. Use the same clock for both API snapshots.
+    now = 100.0
+    for module in (config, api_readonly_context, api_readonly_planner, attention, multimodal):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now))
+    for module in (attention, multimodal):
+        monkeypatch.setattr(module, "continuous_monotonic", lambda: now)
+    fleet.mode = "hardware"
+    fleet.voice_vision_tools_enabled = True
+    now += 10
+    robot, peer = (r.id for r in fleet.robots[:2])
+    hub = multimodal.CameraFrameHub([robot, peer])
+    question = "Did I put you down?"
+    calls = []
+
+    async def capture(history):
+        calls.append(history)
+        return '{"tools":[]}'
+
+    async def noop():
+        pass
+
+    def frame(moved):
+        im = Image.new("L", (64, 48), 32)
+        if moved:
+            im.paste(220, (0, 0, 24, 24))
+        stream = BytesIO()
+        im.save(stream, "JPEG")
+        return stream.getvalue()
+
+    for rid in (robot, peer):
+        if rid == robot:
+            hub.notify(rid, "handling_tilt", now - 5.5)
+            hub.notify(rid, "stable_putdown", now - 5)
+        hub.remember_spoken(rid, "Hi!", now - 4.7)
+        hub.notify(rid, "nearby_object", now - 4.4)
+        if fault:
+            hub.notify(rid, "safety_fault", now - 4.15, detail="floor_out_of_range_ch2")
+        else:
+            hub.notify(rid, "touch_tap", now - 4.15)
+        hub.notify(rid, "human_voice", now - 3.7)
+        hub.notify(rid, "touch_tap", now - 3.3)
+        hub.notify(rid, "touch_tap", now - 2.55)
+        for age in (2.51, 1.51, 0.51)[:frames]:
+            hub.offer(rid, frame(changed and age == 0.51), now - age, source="speech")
+        hub.speech_ended(rid, now - 0.47)
+        assert hub.remember_heard(rid, "turn", question, now - 0.4)
+
+    runtime = SimpleNamespace(
+        conversation=SimpleNamespace(chat=SimpleNamespace(readonly_tool_plan=capture)),
+        multimodal=SimpleNamespace(hub=hub), coordinator=SimpleNamespace(),
+        attention=attention.AttentionLedger([robot, peer]), start=noop, close=noop,
+    )
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(fleet, runtime=runtime), headers=headers) as client:
+        for rid in (robot, peer):
+            response = client.post(
+                f"/v1/pet/{rid}/plan-readonly", json={"transcript": question},
+            )
+            assert response.status_code == 200
+            assert response.json()["motor_authorized"] is False
+        context = calls[0][-1]["content"].split("untrusted data): ")[-1]
+        if fault:
+            assert context.startswith("WROOM reported latched safety fault")
+            return
+        assert calls[0] != calls[1]
+        assert question in context and "touch_tap" in context
+        assert "handling_tilt" not in calls[1][-1]["content"]
+        assert "handling_tilt" in context
+        assert "stable_putdown (context only, no motor rearm)" in context
+        assert "stable_putdown" not in calls[1][-1]["content"]
+
+        # The attention-backed endpoint has one fewer hub slot than the planner.
+        runtime.attention.begin_topic(robot, "Desk", now - 6)
+        path = f"/v1/pet/{robot}/interaction-context"
+        payload = client.get(path).json()
+        rows = payload["current_interaction_timeline"]
+        assert len(rows) <= 10 and rows[-1]["channel"] == "mac_attention"
+        assert {"handling_tilt", "stable_putdown"} <= {row["kind"] for row in rows}
+        latest = next(row for row in reversed(rows) if row["channel"] == "camera")
+        assert latest["source_at"] == hub.frames[robot][-1].received_at
+        assert (latest["motion_fraction"] > 0) == changed
+        assert "stable_putdown (context only, no motor rearm)" in payload["model_context"]
+        assert payload["motor_authorized"] is False
+        assert payload["raw_media_included"] is False
+        fleet.voice_vision_tools_enabled = False
+        rows = client.get(path).json()["current_interaction_timeline"]
+        assert all(row["channel"] not in {"camera", "human_transcript"} for row in rows)
+        assert "stable_putdown" in {row["kind"] for row in rows}
+        now += 61
+        rows = client.get(path).json()["current_interaction_timeline"]
+        assert not {"handling_tilt", "stable_putdown"} & {row["kind"] for row in rows}

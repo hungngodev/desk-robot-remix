@@ -67,6 +67,13 @@ def fixture_commands(lane, name):
     return restore, pin[1], url[1]
 
 
+def test_local_ai_deployment_guide_matches_restored_server():
+    _, pin, url = fixture_commands("mac-fast", "xiaozhi-esp32-server")
+    guide = (LOCK.parents[1] / "docs/guides/local-ai.md").read_text(encoding="utf-8")
+    targets = re.findall(r"\]\(([^)\s]+/docs/Deployment\.md)\)", guide)
+    assert targets == [f"{url.removesuffix('.git')}/blob/{pin}/docs/Deployment.md"]
+
+
 @pytest.mark.parametrize("lane,name", FIXTURES)
 @pytest.mark.parametrize("stale", [False, True])
 def test_upstream_restore_requires_fresh_directory(tmp_path, lane, name, stale, offline_git):
