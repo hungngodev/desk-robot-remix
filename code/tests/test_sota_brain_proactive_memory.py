@@ -549,6 +549,59 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
         await pet.close()
 
 
+@pytest.mark.parametrize("order", [
+    ("meeting_rule",), ("rest_rule",),
+    ("meeting_rule", "rest_rule"), ("rest_rule", "meeting_rule"),
+])
+def test_curated_preferences_keep_negation_in_voice_and_proactive_recall(settings, tokens, order):
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    base = f"/v1/pet/{robot}"
+    facts = {
+        "meeting_rule": "I do not like jokes in meetings at work.",
+        "rest_rule": "I like jokes on breaks at work.",
+    }
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings)) as client:
+        pet = client.app.state.runtime.pet
+        for slot in order:
+            saved = client.put(base + "/core-memory/" + slot, headers=operator,
+                               json={"value": facts[slot]})
+            assert saved.status_code == 200
+        for query, slot in (
+            ("Do you remember when I do not like jokes at work?", "meeting_rule"),
+            ("Do you remember when I like jokes at work?", "rest_rule"),
+            ("Do you remember when I don’t like jokes at work?", "meeting_rule"),
+            ("What do you remember about jokes in meetings?", "meeting_rule"),
+            ("What do you remember about jokes on breaks?", "rest_rule"),
+            ("What do you remember about bowling?", None),
+            ("What do I not like?", None),
+        ):
+            expected = {"slot": slot, "value": facts[slot]} if slot in order else None
+            voice = client.get(base + "/voice-context", headers=tool, params={"query": query})
+            assert voice.status_code == 200
+            receipt = client.portal.call(proactive_memory_recall_receipt, pet, robot, query)
+            for result in (voice.json(), receipt["data"]["memory_recall"]):
+                assert result["selected_core_fact"] == expected
+                assert result["matched"] is (expected is not None)
+
+
+@pytest.mark.parametrize("negation", ["don't", "never"])
+def test_preference_negation_applies_to_the_verb_not_an_unrelated_word(negation):
+    negative = CoreFact("robot-01", "favorite_jokes", f"I {negation} like jokes in meetings.", 1)
+    positive = CoreFact("robot-01", "rest_rule", "I like jokes, not only on breaks.", 2)
+    neutral = CoreFact("robot-01", "favorite_game", "chess", 3)
+    facts = [negative, positive, neutral]
+    assert match_curated_fact(facts, "When do I not like jokes?") == negative
+    assert match_curated_fact(facts, "When do I never like jokes?") == negative
+    assert match_curated_fact(facts, "When do I like jokes?") == positive
+    assert match_curated_fact(facts, "When do I like and not like jokes?") is None
+    assert match_curated_fact(facts, "I like jokes. What are my favorite jokes?") == negative
+    assert match_curated_fact(facts, "Do I like chess?") == neutral
+    assert match_curated_fact(facts, "Do I not like chess?") is None
+
+
 async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp_path):
     r0 = settings.robots[0].id
     memory = MemoryStore(tmp_path / "private", [r.id for r in settings.robots])
