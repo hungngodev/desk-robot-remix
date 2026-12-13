@@ -49,6 +49,8 @@ from desk_robot_voice_intents import (
     native_tool_speech_violates_facts,
     pack_grounded_facts,
     prompt_data_json,
+    recheck_nose_reading,
+    requested_nose_reading,
     strip_expired_fuel_from_fact,
     tool_receipt_fuel_age_ms,
     withdraws_readonly_request,
@@ -656,8 +658,10 @@ class NativeOmniSession:
         self._spoken_meta: dict[
             str, tuple[str, int | None, str | None]
         ] = {}
-        self._turn_fuel_deadlines: dict[
-            tuple[int, int], dict[int, tuple[float, float, float]]
+        # Retain the exact reading with its clocks, outside prompt data. AUX
+        # fuel expiry may copy the outer fact, but keeps the nested nose object.
+        self._turn_sample_times: dict[
+            tuple[int, int], dict[int, tuple[dict, tuple[float, float, float]]]
         ] = {}
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
@@ -1634,6 +1638,7 @@ class NativeOmniSession:
         """Forget superseded turn work without changing committed dialogue."""
         self._voice_timing = _VoiceStageTiming()
         self._readonly_requests.clear()
+        self._turn_sample_times.clear()
         self._discard_queued_readonly()
         self._readonly_capacity_exceeded = None
         self._tool_speech_turn = None
@@ -1843,23 +1848,21 @@ class NativeOmniSession:
         request_turn: int,
     ) -> tuple[list[dict], list[tuple[float, float, float]], bool]:
         """Drop or fail stale fuel readings before synthesis and speech."""
-        deadlines = getattr(self, "_turn_fuel_deadlines", {}).get(
-            (epoch, request_turn), {},
-        )
+        deadlines = self._turn_sample_times.get((epoch, request_turn), {})
         fresh_deadlines: list[tuple[float, float, float]] = []
         filtered: list[dict] = []
         kept_non_expired = False
         now_mono = time.monotonic()
         now_cont = continuous_monotonic()
         for fact in facts:
-            timing = deadlines.get(id(fact))
-            if timing is None:
+            sample = deadlines.get(id(fact))
+            if sample is None or sample[0] is not fact:
                 filtered.append(fact)
                 kept_non_expired = True
                 continue
-            source_age_s, started_mono, started_cont = timing
+            timing = sample[1]
             if fuel_sample_fresh(
-                source_age_s, started_mono, started_cont,
+                *timing,
                 now_mono=now_mono, now_cont=now_cont,
             ):
                 filtered.append(fact)
@@ -1893,6 +1896,7 @@ class NativeOmniSession:
         facts, fresh_fuel_deadlines, pure_fuel_expired = (
             self._fresh_facts_for_speech(facts, epoch, request_turn)
         )
+        sample_times = self._turn_sample_times.pop((epoch, request_turn), {})
         if pure_fuel_expired or not facts:
             self.native_tool_speech_errors += 1
             if self._tool_speech_turn == (epoch, request_turn):
@@ -1922,6 +1926,11 @@ class NativeOmniSession:
         if (not self._tool_head_current() or self.closed
                 or self._tool_speech_turn != (epoch, request_turn)):
             return
+        for fact in facts:
+            nose = fact.get("as5600_nose")
+            if nose is not None:
+                sample = sample_times.get(id(nose))
+                recheck_nose_reading(fact, sample[1] if sample and sample[0] is nose else None)
         previous_dialogue = self._tool_dialogue_context(time.monotonic())
         try:
             packed_facts = pack_grounded_facts(facts, limit=1800)
@@ -2017,9 +2026,6 @@ class NativeOmniSession:
                 RuntimeError):
             self.native_tool_speech_errors += 1
         finally:
-            deadlines_map = getattr(self, "_turn_fuel_deadlines", None)
-            if isinstance(deadlines_map, dict):
-                deadlines_map.pop((epoch, request_turn), None)
             # A failed backend text+audio request must not retain the
             # speaker floor forever. Preserve the one-answer-per-human-turn
             # fence; never retry stale tools or claim phantom audio.
@@ -2438,14 +2444,18 @@ class NativeOmniSession:
                     facts[index] = fact
                     fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
                     if fuel_age_ms is not None and (route != "aux-status" or "fuel_gauge" in fact):
-                        deadlines_map = self.__dict__.setdefault(
-                            "_turn_fuel_deadlines", {},
-                        )
-                        deadlines_map.setdefault((epoch, request_turn), {})[id(fact)] = (
-                            fuel_age_ms / 1000.0,
-                            started_mono,
-                            started_cont,
-                        )
+                        samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
+                        samples[id(fact)] = fact, (fuel_age_ms / 1000.0, started_mono, started_cont)
+                    if route == "aux-status":
+                        nose = requested_nose_reading(self._tool_question, result)
+                        if nose is None:
+                            continue
+                        fact["as5600_nose"] = nose
+                        if "raw" in nose:
+                            samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
+                            samples[id(nose)] = (
+                                nose, (nose["source_age_ms"] / 1000, started_mono, started_cont),
+                            )
                 elif route != "plan-readonly":
                     # Do not voice the unqualified payload. A valid sibling
                     # fact may only accompany an explicit unavailable clause.
