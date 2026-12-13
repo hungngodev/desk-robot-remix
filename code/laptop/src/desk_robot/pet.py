@@ -4516,10 +4516,6 @@ class PetController:
         peer_generation = (
             self.states[peer_id].generation if peer_id is not None else None
         )
-        if peer_id is not None:
-            self._social_round += 1
-            self._social_last_started = now
-            self._schedule_persist_fleet_cooldowns()
         self._speech_robot = robot_id
         self._speech_participants = frozenset(
             {robot_id, peer_id} if peer_id is not None else {robot_id}
@@ -5201,6 +5197,12 @@ class PetController:
                 )) is not None
                 and seg_age_s <= self.max_observation_age
             )
+
+        def count_invitation() -> None:
+            self._social_round += 1
+            self._social_last_started = time.monotonic()
+            self._schedule_persist_fleet_cooldowns()
+
         # Count each speaker on its first successful transmission, but
         # refresh the fleet cooldown on every segment. Transmission does
         # not prove physical playback, and interruption cannot refund it.
@@ -5221,7 +5223,7 @@ class PetController:
             self.conversation.run(
                 [robot_id, social_peer_id], topic, utterances=2,
                 permission_check=social_permission, origin="autonomous_social",
-                segment_sent=count_sent_segment,
+                invitation_started=count_invitation, segment_sent=count_sent_segment,
             ), timeout=75.0
         )
         if len(turns) == 2:

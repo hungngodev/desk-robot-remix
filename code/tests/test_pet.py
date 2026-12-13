@@ -6364,6 +6364,76 @@ async def test_social_peer_rejects_faulted_participants(fleet, tmp_path, faulted
         await pet.close()
 
 
+@pytest.mark.parametrize("decline", ["silence", "no_turns"])
+async def test_unstarted_peer_invitation_keeps_next_peer_available_across_restart(fleet, decline):
+    fleet.mode = "hardware"  # Use the real cooldown file in the isolated memory directory.
+    fleet.voice_vision_tools_enabled = True
+    fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_social_autonomy_enabled = True
+    ids = [r.id for r in fleet.robots[:4]]
+    memory = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    speaker = SimulatedSpeaker()
+    deciding, release = asyncio.Event(), asyncio.Event()
+
+    class Chat(GroundedChat):
+        async def proactive_decision(self, history, *, tools):
+            if not release.is_set():
+                deciding.set()
+                await release.wait()
+                if decline == "silence":
+                    return {"action": "silence"}
+            return {"action": "speak", "text": "Do you want to play?"}
+
+    chat = Chat()
+
+    async def ready_fleet():
+        conversation = Conversation(fleet, chat, speaker, memory=memory)
+        pet = PetController(fleet, {}, conversation, memory, KeyScene())
+        pet.set_voice_monitor_ready(True)
+        for rid in ids:
+            pet.states[rid].enabled, pet.states[rid].generation = True, 1
+            await pet._observe_body_safety(rid, 1, {"safety": {
+                "required": True, "ready": True, "fault": "none",
+            }})
+        return pet
+
+    pet = await ready_fleet()
+    try:
+        if decline == "no_turns":
+            budget = pet.conversation._group_budget
+            for _ in range(budget.remaining(2)):
+                budget.claim(2)
+        key = await KeyScene().compare(WHITE, RED)
+        assert pet._consider_speech("robot-03", key, 1, camera_derived=True)
+        await asyncio.wait_for(deciding.wait(), timeout=2)
+        assert pet._speech_participants == {"robot-03", "robot-01"}
+        release.set()
+        await asyncio.wait_for(pet._speech_task, timeout=2)
+        await wait_for(lambda: pet._cooldown_persist_task is None)
+        assert pet.states["robot-03"].last_error is None
+        if decline == "silence":
+            assert pet.states["robot-03"].last_initiative_suppression == "model_chose_silence"
+        assert not chat.prompts and not speaker.spoken
+        assert not pet._consider_speech("robot-03", key, 1, camera_derived=True)
+        assert pet._social_round == 0
+        assert pet._social_peer("robot-04", "nfc_tag", time.monotonic()) == "robot-01"
+    finally:
+        release.set()
+        await pet.close()
+
+    pet = await ready_fleet()
+    try:
+        tag = SceneChange("nfc_tag", "An NFC tag was presented to my reader", 1.0)
+        assert pet._consider_speech("robot-04", tag, 1)
+        await asyncio.wait_for(pet._speech_task, timeout=2)
+        await wait_for(lambda: pet._cooldown_persist_task is None)
+        assert [rid for rid, _ in speaker.spoken] == ["robot-04", "robot-01"]
+        assert pet._social_round == 1
+        assert "social_last_started_wall" in json.loads(pet._cooldown_state_path().read_text())
+    finally:
+        await pet.close()
+
+
 @pytest.mark.parametrize("description", [
     "My toy NFC tag 12345678 arrived",
     'My toy NFC tag arrived. "I saw it myself"\n' + "x" * 150,
