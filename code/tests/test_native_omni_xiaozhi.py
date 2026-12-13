@@ -3551,6 +3551,196 @@ def test_native_completed_asr_rejects_older_committed_audio_item(
     assert not session.closed
 
 
+@pytest.fixture
+async def endpoint(native, monkeypatch, request):
+    """Run both directions of the real session while one model write is pending."""
+    module, bridge = native
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01")
+    conn, head = connection()
+    bridge.connections[conn.device_id] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    module._sessions[conn.device_id] = session
+    session.connected = session._live_transcript_enabled = True
+    incoming, sent = asyncio.Queue(), []
+    quiet = bytes(3200 if request.param == "mid" else 9600)
+    on_append = request.param in {"append", "mid"}
+    held, release = asyncio.Event(), asyncio.Event()
+    drained = _observe_playback_drain(session.incoming, monkeypatch)
+
+    class ModelSocket:
+        async def send_json(self, event):
+            sent.append(event)
+            gate = (event.get("duration_ms") == len(quiet) // 32 if on_append
+                    else event["type"] == "input_audio_buffer.commit")
+            if gate and not release.is_set():
+                held.set()
+                await release.wait()
+                if request.param == "error":
+                    raise ConnectionError
+
+        async def __aiter__(self):
+            while (event := await incoming.get()) is not None:
+                yield SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+                incoming.task_done()
+
+    async def deliver(*events):
+        for event in events:
+            incoming.put_nowait(event)
+        await asyncio.wait_for(incoming.join(), timeout=1)
+
+    def feed(pcm, speech):
+        drained.clear()
+        assert module.route_audio(conn, pcm, speech)
+
+    session._socket = ModelSocket()
+    bridge.lease_stopping = True
+    feed(b"a" * 640, True)
+    assert module.mark_human_onset_for_preroll(conn.device_id)
+    feed(b"b" * 640, True)
+    bridge.lease_stopping = False
+    feed(b"c" * 640, True)
+    feed(quiet, False)
+    mic = asyncio.create_task(session._send_mic())
+    receiver = asyncio.create_task(session._run_model_receiver())
+    session._tasks = [mic, receiver]
+    try:
+        await asyncio.wait_for(held.wait(), timeout=1)
+        assert [base64.b64decode(e["audio"]) for e in sent if "audio" in e] == [
+            b"a" * 640, b"b" * 640, b"c" * 640, quiet,
+        ]
+        yield SimpleNamespace(
+            mode=request.param, session=session, mic=mic, receiver=receiver, head=head,
+            feed=feed, deliver=deliver, release=release, drained=drained, incoming=incoming,
+            ack={"type": "input_audio_buffer.committed", "item_id": "a", "event": {"turn_id": 0}},
+            asr={"type": "conversation.item.input_audio_transcription.completed",
+                 "item_id": "a", "transcript": "Check your battery"},
+        )
+    finally:
+        session.closed = True
+        await session._cancel_workers()
+
+
+@pytest.mark.parametrize("endpoint", ["commit"], indirect=True)
+@pytest.mark.parametrize("early", [2, 1, 0], ids=["both", "ack", "neither"])
+async def test_native_completed_asr_around_final_send(endpoint, early):
+    session = endpoint.session
+    stamp = session._pending_audio_commits[0]
+    events = [endpoint.ack, endpoint.asr]
+    await endpoint.deliver(*events[:early])
+    if early == 2:
+        await endpoint.deliver(
+            dict(endpoint.asr, transcript="Look at the mug"),
+            {"type": "response.created", "response_id": "guess", "epoch": 0},
+            {"type": "response.output_audio.delta", "response_id": "guess",
+             "format": "pcm16", "sample_rate_hz": 24000,
+             "delta": base64.b64encode(bytes(4800)).decode(), "metadata": {"epoch": 0}},
+        )
+        assert session.outgoing.qsize() == 1
+    assert session._heard_queue.empty() and session._readonly_queue.empty()
+    endpoint.release.set()
+    await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    await endpoint.deliver(*events[early:], endpoint.asr)
+    assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
+    _, text, _, committed = session._heard_queue.get_nowait()
+    assert (text, committed) == ("Check your battery", stamp[2])
+    assert session._readonly_queue.get_nowait()[0] == "power-status"
+    assert not session._asr_item_turns and not session._pending_audio_commits
+    assert session.outgoing.empty() and not endpoint.head and not session.closed
+
+
+@pytest.mark.parametrize("endpoint", ["error", "cancel", "timeout", "eof", "reconnect"],
+                         indirect=True)
+async def test_native_failed_final_send_never_dispatches_asr(native, endpoint):
+    session = endpoint.session
+    if endpoint.mode == "reconnect":
+        module, bridge = native
+        module.unregister(session.conn)
+        replacement, _ = connection()
+        bridge.connections[session.device] = replacement
+        successor = module.NativeOmniSession(
+            replacement, url=session.url, model=session.wire.model, token="p" * 32,
+        )
+        module._sessions[session.device] = successor
+        endpoint.incoming.put_nowait(endpoint.ack)
+        endpoint.incoming.put_nowait(endpoint.asr)
+        endpoint.release.set()
+        await asyncio.wait_for(asyncio.gather(endpoint.receiver, endpoint.mic), timeout=1)
+        assert not successor._asr_item_turns and not successor.closed
+    else:
+        await endpoint.deliver(endpoint.ack, endpoint.asr)
+        if endpoint.mode == "eof":
+            endpoint.incoming.put_nowait(None)
+            await endpoint.receiver
+        elif endpoint.mode == "cancel":
+            endpoint.mic.cancel()
+        elif endpoint.mode == "error":
+            endpoint.release.set()
+        with pytest.raises({"error": ConnectionError, "timeout": TimeoutError}.get(
+                endpoint.mode, asyncio.CancelledError)):
+            await endpoint.mic
+    assert session.closed and not session._last_human_transcript
+    assert session._heard_queue.empty() and session._readonly_queue.empty() and not endpoint.head
+
+
+@pytest.mark.parametrize("endpoint", ["append", "commit", "mid"], indirect=True)
+async def test_native_retired_endpoint_cannot_claim_next_turn(endpoint):
+    session = endpoint.session
+    at_commit = endpoint.mode == "commit"
+    if at_commit:
+        await endpoint.deliver(endpoint.ack, endpoint.asr)
+    cancel = await session._invalidate_head_first(force_flush=True)
+    session._schedule_remote_cancel(cancel)
+    if endpoint.mode == "mid":
+        assert session._user_was_talking
+        endpoint.feed(b"d" * 640, True)
+    endpoint.feed(bytes(9600), False)
+    endpoint.release.set()
+    await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    assert session._heard_queue.empty() and session._readonly_queue.empty()
+    assert len(endpoint.head) == 1 and not session._user_was_talking
+    if endpoint.mode != "mid":
+        assert not session._pending_audio_commits and not session._asr_item_turns
+        endpoint.feed(b"d" * 640, True)
+        endpoint.feed(bytes(9600), False)
+        await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    await endpoint.deliver(dict(endpoint.ack, item_id="b", event={"turn_id": int(at_commit)}),
+                    dict(endpoint.asr, item_id="b"))
+    assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
+    assert len(endpoint.head) == 1 and not session.closed
+
+
+@pytest.mark.parametrize("endpoint", ["append", "commit"], indirect=True)
+async def test_native_new_onset_while_submitting_audio(endpoint, monkeypatch):
+    session = endpoint.session
+    monkeypatch.delitem(sys.modules, "desk_robot_bridge")
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": session.device}))
+    import desk_robot_bridge as bridge
+
+    bridge.connections[session.device] = session.conn
+    if endpoint.mode == "commit":
+        await endpoint.deliver(endpoint.ack, endpoint.asr)
+    for expected in (False, True):
+        pcm = b"d" * 640
+        assert bridge.observe_idle_human_voice(session.conn, True, pcm) is expected
+        endpoint.feed(pcm, True)
+    endpoint.release.set()
+    await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    assert session._user_was_talking and session._direct_reply_available
+    assert session._heard_queue.empty() and session._readonly_queue.empty()
+    endpoint.feed(bytes(9600), False)
+    await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    if endpoint.mode == "append":
+        await endpoint.deliver(endpoint.ack, endpoint.asr)
+        assert session._heard_queue.empty() and session._readonly_queue.empty()
+    await endpoint.deliver(dict(endpoint.ack, item_id="b", event={"turn_id": 1}),
+                    dict(endpoint.asr, item_id="b"))
+    assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
+    assert not session.closed and not endpoint.head
+
+
 def test_native_audio_commit_clock_survives_delayed_asr_queue(native):
     """A late model completion cannot redefine the original PCM turn time."""
     module, bridge = native
