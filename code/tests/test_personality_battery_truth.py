@@ -218,3 +218,125 @@ async def test_proactive_speaker_blocks_contradictory_and_unbacked_battery_claim
     finally:
         state.enabled = False
         await pet.close()
+
+
+@pytest.mark.parametrize(("source_ms", "awake_ms", "sleep_ms", "inspect_ms", "climate", "again"), [
+    (250, 124, 0, 0, True, True),   # 499 ms: still usable, but superseded on reinspection.
+    (250, 125, 0, 0, True, True),   # 500 ms: only climate remains.
+    (250, 126, 0, 0, False, True),  # No companion reading: omit the whole expired row.
+    (250, 0, 125, 0, True, True),
+    (275, 100, 0, 0, True, True),   # Subtracting receive clocks gives 499.999... ms.
+    (275, 99.6, 0, 0, True, True),  # Still valid; never label the sample as 500 ms.
+    (400, 0, 0, 0, True, True),     # Already stale after the first 125 ms read.
+    (250, 25, 0, 580, True, True),  # Expires while Ollama chooses to inspect.
+    (250, 25, 0, 580, True, False), # Same delay, no replacement.
+    (250, 25, 0, 0, True, False),   # Same receipt still current.
+])
+async def test_proactive_fuel_lifetime_across_inspections(
+    fleet, tmp_path, monkeypatch, source_ms, awake_ms, sleep_ms, inspect_ms, climate, again,
+):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot import multimodal, pet
+    from desk_robot.conversation import Conversation, OllamaChat
+    from desk_robot.memory import MemoryStore
+    from desk_robot.simulator import SimulatedScene, SimulatedSpeaker
+    from desk_robot.vision import SceneChange
+
+    robot = "robot-01"
+    fleet.mode = "hardware"
+    fleet.voice_vision_tools_enabled = True
+    ids = [r.id for r in fleet.robots]
+    hub = multimodal.CameraFrameHub(ids)
+    memory = MemoryStore(tmp_path, ids)
+    speaker = SimulatedSpeaker()
+    now = 64.0
+    slept = 0.0
+    queries = []
+    reads = 0
+
+    async def aux_status():
+        nonlocal reads, now
+        reads += 1
+        if reads == 1:
+            now += 0.125
+        sample = {
+            "robot_id": robot, "force": {"boot_id": 19}, "proximity": {"boot_id": 19},
+            "power": {
+                "fuel_valid": True, "fuel_seq": reads, "cell_mv": 3800,
+                "fuel_age_ms": source_ms if reads == 1 else 0,
+                "soc_centi": 4848 if reads == 1 else 6262,
+            },
+        }
+        if climate:
+            sample["climate"] = {
+                "valid": True, "age_ms": 100, "seq": reads, "temp_centi": 2300, "rh_centi": 4600,
+            }
+        return sample
+
+    async def status():
+        return {"robot_id": robot, "armed": False}
+
+    def decide(request):
+        nonlocal now
+        queries.append(json.loads(request.content)["messages"])
+        if len(queries) == 3:
+            now += inspect_ms / 1000
+        inspect = len(queries) % 2 == 1
+        tool = "aux_status" if again or len(queries) == 1 else "status"
+        decision = {
+            "action": "inspect" if inspect else "silence",
+            "tool": tool if inspect else "none", "text": "",
+        }
+        return httpx.Response(200, json={"message": {"content": json.dumps(decision)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(decide)) as client:
+        owner = pet.PetController(
+            fleet, {robot: SimpleNamespace(aux_status=aux_status, status=status)},
+            Conversation(fleet, OllamaChat(fleet, client), speaker, memory=memory),
+            memory, SimulatedScene(), speech_cooldown=0,
+        )
+        owner.multimodal = SimpleNamespace(hub=hub)
+        owner.set_voice_monitor_ready(True)
+        state = owner.states[robot]
+        state.enabled = True
+        for module in (pet, multimodal):
+            monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now))
+            monkeypatch.setattr(module, "continuous_monotonic", lambda: now + slept)
+
+        async def consider(kind):
+            change = SceneChange(kind, "A sound", 1.0)
+            assert owner._consider_speech(robot, change, state.generation)
+            await asyncio.wait_for(owner._speech_task, timeout=2)
+            assert state.last_error is None
+
+        try:
+            await consider("sound_clap")
+            now += awake_ms / 1000
+            slept += sleep_ms / 1000
+            tools = hub.recent_tool_context(robot, now)
+            timeline = hub.interaction_timeline(robot, now)
+            assert not hub.recent_tool_context("robot-02", now)
+            await consider("whistle")
+            assert reads == 1 + int(again) and len(queries) == 4 and not speaker.spoken
+            age = source_ms + 125 + awake_ms + sleep_ms
+            assert ("4848" in queries[2][1]["content"]) == (age < 500)
+            assert ("4848" in json.dumps(queries[3])) == (not again and age + inspect_ms < 500)
+            assert ("6262" in queries[3][-1]["content"]) == again
+            if not again:
+                assert "sht41" in queries[3][1]["content"]
+            for rows, key in ((tools, "summary"), (timeline, "content")):
+                assert len(rows) == int(climate or age < 500)
+                if rows:
+                    assert "_fuel" not in rows[0]
+                    assert ("4848" in rows[0][key]) == (age < 500)
+                    assert ("sht41" in rows[0][key]) == climate
+                    if age < 500:
+                        assert rows[0]["age_ms"] < 500
+                        assert abs(rows[0]["age_ms"] - age) < 1
+        finally:
+            state.enabled = False
+            await owner.close()
