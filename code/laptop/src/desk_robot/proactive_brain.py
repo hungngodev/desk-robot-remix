@@ -120,32 +120,36 @@ async def proactive_memory_recall_receipt(
     mem_gen = getattr(settings, "voice_memory_consent_generation", 0)
     share_start = bool(getattr(settings, "fleet_text_sharing_enabled", True))
     share_gen = getattr(settings, "fleet_sharing_consent_generation", 0)
-    rev_map = getattr(getattr(owner, "conversation", None), "_private_memory_generation", None)
-    rev_start = rev_map.get(robot_id) if isinstance(rev_map, Mapping) else None
+    conversation = owner.conversation
+    rev_start = conversation._private_memory_generation.get(robot_id)
     clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
     own_only = hw and not share_start
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1.5
 
-    def _read() -> tuple[list[Any], list[Any]]:
-        core = memory.core_facts(robot_id, limit=6)
-        episodes = (
-            memory.search(robot_id, clean_query, own_only=own_only, limit=3)
-            if clean_query else memory.recent(robot_id, own_only=own_only, limit=3)
-        )
-        return list(core), list(episodes)
+    def require_current() -> None:
+        if loop.time() >= deadline:
+            raise TimeoutError
+        if (
+            owner.conversation is not conversation
+            or conversation._private_memory_generation.get(robot_id) != rev_start
+            or (hw and getattr(settings, "voice_memory_tools_enabled", False) is not True)
+            or getattr(settings, "voice_memory_consent_generation", 0) != mem_gen
+            or getattr(settings, "fleet_sharing_consent_generation", 0) != share_gen
+        ):
+            raise RuntimeError("Private memory consent or revision changed during read")
 
-    async with asyncio.timeout(1.5):
-        core, episodes = await owner.conversation._run_tracked_memory_read(_read)
-    rev_after_map = getattr(
-        getattr(owner, "conversation", None), "_private_memory_generation", None,
-    )
-    rev_after = rev_after_map.get(robot_id) if isinstance(rev_after_map, Mapping) else None
-    if (
-        (hw and getattr(settings, "voice_memory_tools_enabled", False) is not True)
-        or getattr(settings, "voice_memory_consent_generation", 0) != mem_gen
-        or getattr(settings, "fleet_sharing_consent_generation", 0) != share_gen
-        or rev_after != rev_start
-    ):
-        raise RuntimeError("Private memory consent or revision changed during read")
+    # Cancellation retires the caller, not a running SQLite worker. Only the
+    # caller may start the next query, under the original deadline and grants.
+    read = conversation._run_tracked_memory_read
+    async with asyncio.timeout_at(deadline):
+        core = await read(memory.core_facts, robot_id, limit=6)
+        require_current()
+        if clean_query:
+            episodes = await read(memory.search, robot_id, clean_query, own_only=own_only, limit=3)
+        else:
+            episodes = await read(memory.recent, robot_id, own_only=own_only, limit=3)
+        require_current()
     if hw and not (share_start and getattr(settings, "fleet_text_sharing_enabled", False)):
         episodes = [
             ep for ep in episodes
