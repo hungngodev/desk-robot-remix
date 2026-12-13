@@ -1206,14 +1206,27 @@ def test_f036_first_unit_anchoring_split_and_reanchor_replay(tmp_path):
     assert spatial.state("robot-01").map_to_odom == new_map_to_odom
 
 
-@pytest.mark.parametrize("stage", ["before_arm", "after_pose"])
-async def test_hardware_navigation_retires_goal_on_body_reboot(settings, tmp_path, stage):
-    """Neither an old permit nor a fresh-looking health reply can cross a WROOM reboot."""
+@pytest.mark.parametrize("stage", ["before_arm", "after_pose", "slow_preflight"])
+async def test_hardware_navigation_retires_goal_on_body_reboot(
+    settings, tmp_path, stage, monkeypatch,
+):
+    """Distinguish stale preflight from a reboot before arming or after pose."""
+    from types import SimpleNamespace
+
+    from desk_robot import controller
     from desk_robot.spatial_frames import PlanarTransform
+
+    # Model transport time independently of host scheduling and asyncio deadlines.
+    clock = time.monotonic()
+    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(controller, "continuous_monotonic", lambda: clock)
+    granted = False
 
     class RebootHead(_HardwarePoseHead):
         async def status(self):
+            nonlocal clock
             body = await super().status()
+            clock += 0.210 if granted and stage == "slow_preflight" else 0.005
             if stage == "after_pose" and self.pose_seq >= 3:
                 self.body_boot = 8
                 body["imu"]["boot_id"] = self.body_boot
@@ -1224,20 +1237,23 @@ async def test_hardware_navigation_retires_goal_on_body_reboot(settings, tmp_pat
     rt = await _setup_hardware_pose_runtime(settings, tmp_path, head, transform)
     try:
         await rt.coordinator.operator_arm("robot-01")
+        granted = True
         if stage == "before_arm":
             head.body_boot = 8
         job = rt.coordinator.navigate("robot-01", goal=(3, 2))
         await asyncio.wait_for(rt.coordinator.tasks[job.id], timeout=5)
         assert job.state == "failed"
-        assert "WROOM boot changed" in (job.error or "")
+        expected = "six-axis IMU missing or stale" if stage == "slow_preflight" else "WROOM boot changed"
+        assert expected in (job.error or "")
         assert not any(command.startswith("drive ") for command in head.commands)
-        if stage == "before_arm":
+        if stage != "after_pose":
             assert "arm" not in head.commands
         assert "halt" in head.commands
         assert not head.armed
         assert "robot-01" not in rt.coordinator.permits
-        assert not rt.spatial.state("robot-01").grid.anchored
-        assert rt.spatial.state("robot-01").map_to_odom is None
+        if stage != "slow_preflight":
+            assert not rt.spatial.state("robot-01").grid.anchored
+            assert rt.spatial.state("robot-01").map_to_odom is None
     finally:
         await rt.close()
 
