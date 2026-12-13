@@ -15,6 +15,7 @@ from pathlib import Path
 
 from desk_robot.handling import (
     GYRO_COUNTS_PER_DPS,
+    MAX_IMU_GAP_MS,
     gravity_reference,
     raw_mpu6050,
     trial_low_g_counter,
@@ -64,7 +65,7 @@ def analyze(records: list[dict]) -> dict:
     last_sample = last_time = None
     previous_low_g_seq = None
     first_sample = first_time = None
-    for record in records:
+    for index, record in enumerate(records):
         if (not isinstance(record, dict)
                 or type(record.get("label")) is not str
                 or record["label"] not in groups):
@@ -125,6 +126,12 @@ def analyze(records: list[dict]) -> dict:
                 )
         else:
             first_sample, first_time = stamp, observed
+        if record["label"] == "upright" and groups["upright"] and (
+            records[index - 1]["label"] != "upright"
+            or observed - last_time > MAX_IMU_GAP_MS / 1000
+            or ((stamp - last_sample) & 0xffffffff) > MAX_IMU_GAP_MS
+        ):
+            raise ValueError("Capture upright samples in one continuous window")
         last_time, last_sample = observed, stamp
         for name, old in (("firmware_commit", firmware), ("mount_id", mount)):
             value = record.get(name)
