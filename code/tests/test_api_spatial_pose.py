@@ -10,6 +10,7 @@ import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.api_spatial_pose import NavigateRequest, register_spatial_pose_route
+from desk_robot.conversation import Conversation
 from desk_robot.transport import HttpHead
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
@@ -291,14 +292,12 @@ def test_readonly_pose_missing_head_adapter_fails_closed(settings, tokens):
         ("query", 400),
     ],
 )
-def test_spatial_memory_read_fences_and_safe_errors(failure, status):
+def test_spatial_memory_read_fences_and_safe_errors(failure, status, settings):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    conversation = Conversation(settings, None, None)
     app = FastAPI()
-    settings = SimpleNamespace(
-        mode="hardware", voice_memory_tools_enabled=True,
-        voice_memory_consent_generation=1,
-    )
     state = SimpleNamespace(epoch=1, body_boot=7, origin_id="odom-1")
-    conversation = SimpleNamespace(_private_memory_generation={"robot-01": 0})
 
     def recall(robot_id, object_key):
         if failure == "sqlite":
@@ -308,7 +307,8 @@ def test_spatial_memory_read_fences_and_safe_errors(failure, status):
         if failure == "query":
             raise ValueError("private database path")
         if failure == "consent":
-            settings.voice_memory_consent_generation += 1
+            settings.voice_memory_tools_enabled = False
+            settings.voice_memory_tools_enabled = True
         if failure == "forget":
             conversation._private_memory_generation[robot_id] += 1
         if failure == "origin":
@@ -373,20 +373,19 @@ def test_navigation_request_is_an_immutable_snapshot():
         ("body_boot_changed", 409, "Spatial origin changed during read"),
         ("origin_changed", 409, "Spatial origin changed during read"),
         ("memory_revision_bumped", 409, "Private memory changed during read"),
+        ("shutdown", 503, "Spatial memory unavailable"),
         ("consent_revoked", 403, "Spatial memory consent changed during read"),
     ],
 )
 async def test_spatial_memory_concurrent_interleaving_fences(
-    mutation, expected_status, expected_detail,
+    mutation, expected_status, expected_detail, settings,
 ):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    conversation = Conversation(settings, None, None)
     app = FastAPI()
-    settings = SimpleNamespace(
-        mode="hardware",
-        voice_memory_tools_enabled=True,
-        voice_memory_consent_generation=1,
-    )
     state = SimpleNamespace(epoch=1, body_boot=7, origin_id="odom-1")
-    conversation = SimpleNamespace(_private_memory_generation={"robot-01": 4})
+    conversation._private_memory_generation["robot-01"] = 4
     recall_entered = threading.Event()
     recall_release = threading.Event()
 
@@ -429,6 +428,8 @@ async def test_spatial_memory_concurrent_interleaving_fences(
                 state.origin_id = "odom-2"
             elif mutation == "memory_revision_bumped":
                 conversation._private_memory_generation["robot-01"] += 1
+            elif mutation == "shutdown":
+                app.state.runtime._closed = True
             elif mutation == "consent_revoked":
                 settings.voice_memory_tools_enabled = False
             recall_release.set()
