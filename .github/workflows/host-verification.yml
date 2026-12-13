@@ -89,12 +89,19 @@ jobs:
           # git ls-files counts sparse-checkout entries even when an entire
           # non-sentinel subtree is absent from the actual worktree. A green
           # source test requires every tracked path to exist on disk.
+          inventory=$(mktemp)
+          trap 'rm -f -- "$inventory"' EXIT
+          git -c safe.directory="$PWD" ls-files -z > "$inventory" || {
+            status=$?
+            echo "::error::Failed to list tracked worktree paths (exit $status)"
+            exit "$status"
+          }
           while IFS= read -r -d '' tracked_path; do
             if [ ! -e "$tracked_path" ] && [ ! -L "$tracked_path" ]; then
               echo "::error::Missing tracked worktree path: $tracked_path"
               exit 1
             fi
-          done < <(git -c safe.directory="$PWD" ls-files -z)
+          done < "$inventory"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: Verify imports with locked runtime dependencies only
         working-directory: code

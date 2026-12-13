@@ -153,23 +153,41 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
             (folder / f"fixture-{index}").touch()
     unusual = tmp_path / "code/scripts/line\nbreak"
     unusual.touch()
+    (tmp_path / "dangling").symlink_to("absent")
+    scratch = tmp_path / "temporary files"
+    scratch.mkdir()
 
     def git(*args):
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
 
-    def verify():
-        return subprocess.run(
-            ["bash", "-e", "-c", guard], cwd=tmp_path, capture_output=True, text=True,
+    def verify(prefix=""):
+        result = subprocess.run(
+            ["bash", "-e", "-c", prefix + guard], cwd=tmp_path, capture_output=True, text=True,
             env={
-                **os.environ, "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
+                **os.environ, "TMPDIR": str(scratch), "GIT_TEST_ASSUME_DIFFERENT_OWNER": "1",
                 "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory",
                 "GIT_CONFIG_VALUE_0": "",
             },
         )
+        assert not any(scratch.iterdir())
+        return result
 
     git("init", "-q")
     git("add", ".")
     assert verify().returncode == 0
+    # Fail only the final inventory; use real Git for sentinels and scoped counts.
+    for output in ("", r"printf 'README.md\0'"):
+        failed = verify(f"""
+            git() {{
+                if [[ "$*" == *" ls-files -z" ]]; then
+                    {output}
+                    return 128
+                fi
+                command git "$@"
+            }}
+        """)
+        assert failed.returncode == 128, (output, failed.stdout, failed.stderr)
+        assert "::error::" in failed.stdout
     for name in ("agents/README.md", "docs/records/requirements-coverage.md"):
         document = tmp_path / name
         document.unlink()
@@ -207,7 +225,7 @@ def test_tree_guard_rejects_missing_worktree_and_partial_index(tmp_path):
     unusual.unlink()
     missing = verify()
     assert missing.returncode != 0
-    assert "Missing tracked worktree path" in missing.stdout
+    assert f"Missing tracked worktree path: {unusual.relative_to(tmp_path)}" in missing.stdout
     unusual.touch()
     git("rm", "-r", "--cached", "-f", "code/firmware/head")
     git("add", "code/firmware/head/sense/config.h")
