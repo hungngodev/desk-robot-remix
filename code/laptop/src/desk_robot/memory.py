@@ -979,6 +979,14 @@ class MemoryStore:
             )
             return recovered or not attempted
 
+    @staticmethod
+    def _insert_receipt(token: str) -> str:
+        # Share the private receipt slot that operator corrections already clear.
+        # A peer relay accepts only bare hex and cannot retract a speech insert.
+        if type(token) is not str or not _RELAY_TOKEN.fullmatch(token):
+            raise ValueError("Invalid episode insert token")
+        return "insert:" + token
+
     def remember(
         self,
         robot_id: str,
@@ -992,6 +1000,7 @@ class MemoryStore:
         confidence: float = 1.0,
         camera_provenance: CameraProvenance | None = None,
         relay_token: str | None = None,
+        insert_token: str | None = None,
         can_commit: Callable[[], bool] | None = None,
     ) -> bool:
         """Retain one episode; duplicates cannot rewrite its evidence kind.
@@ -1016,6 +1025,10 @@ class MemoryStore:
             or _RELAY_TOKEN.fullmatch(relay_token) is None
         ):
             raise ValueError("Only a secondhand copy can carry a relay receipt")
+        if insert_token is not None:
+            if relay_token is not None:
+                raise ValueError("An episode cannot have two insert owners")
+            relay_token = self._insert_receipt(insert_token)
         _validate_memory_text(
             summary, 300, "Bounded nonempty description required",
             invalid_character_message="Invalid description",
@@ -1559,12 +1572,19 @@ class MemoryStore:
     def forget_episode(
         self, robot_id: str, event_id: str, *,
         mutation_generation: int | None = None,
+        if_insert_token: str | None = None,
     ) -> bool:
-        """Explicit per-pet deletion; does not silently mutate peer memories."""
+        """Forget locally, conditionally for a stale speech worker's own insert."""
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid memory event ID")
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            # Check ownership before advancing the mutation ledger or replay fence.
+            if if_insert_token is not None and db.execute(
+                "SELECT 1 FROM memories WHERE event_id=? AND relay_token=?",
+                (event_id, self._insert_receipt(if_insert_token)),
+            ).fetchone() is None:
+                return False
             self._require_episode_mutation(db, event_id, mutation_generation)
             # A forget arriving before a slow writer still fences that ID.
             self._fence_episode_replay(db, event_id)

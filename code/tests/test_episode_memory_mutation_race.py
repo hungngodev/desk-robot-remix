@@ -1,6 +1,8 @@
 """Authenticated episode edits remain ordered across delayed SQLite workers."""
 
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from contextlib import contextmanager
 from threading import Event
 
 import pytest
@@ -9,6 +11,7 @@ from desk_robot.memory import (
     EpisodeMemoryMutationSuperseded,
     MemoryStore,
 )
+from desk_robot.runtime import Runtime
 from fastapi.testclient import TestClient
 
 
@@ -132,3 +135,134 @@ def test_authenticated_episode_mutation_rejects_stale_patch(
     else:
         assert actual is None
     assert reopened.get_episode("robot-02", "slow_episode").summary == "independent peer"
+
+
+@contextmanager
+def _after_commit(client, monkeypatch, path, payload):
+    """Pause the first optional insert while required operator edits can still run."""
+    runtime = client.app.state.runtime
+    remember = runtime.memory.remember
+    committed, resume = Event(), Event()
+    row = []
+
+    def pause(robot, event_id, summary, **kwargs):
+        added = remember(robot, event_id, summary, **kwargs)
+        if added and robot == "robot-01" and not row:
+            row.append((event_id, summary))
+            committed.set()
+            assert resume.wait(8)
+        return added
+
+    monkeypatch.setattr(runtime.memory, "remember", pause)
+    with ThreadPoolExecutor(1) as pool:
+        post = pool.submit(client.post, path, json=payload)
+        try:
+            assert committed.wait(8)
+            yield post, *row[0]
+        finally:
+            resume.set()
+    # The group task may be cancelled while its SQLite worker still owns cleanup.
+    client.portal.call(runtime.memory_admission.drain)
+
+
+@pytest.mark.parametrize("action", ["edit", "reaffirm", "unrelated", "delete", "normal"])
+def test_group_cleanup_only_retracts_its_untouched_insert(settings, tokens, monkeypatch, action):
+    auth = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    base = "/v1/pet/robot-01/memories/"
+    with TestClient(create_app(settings), headers=auth) as client:
+        store = client.app.state.runtime.memory
+        _remember(store, "robot-01", "book")
+        body = {"robot_ids": ["robot-01", "robot-02"], "topic": "Books", "utterances": 2}
+        with _after_commit(client, monkeypatch, "/v1/conversation", body) as (post, event, text):
+            if action in ("edit", "reaffirm"):
+                value = "Corrected line" if action == "edit" else text
+                patch = client.patch(base + event, json={"summary": value})
+                assert patch.json()["corrected"] is (action == "edit")
+            if action in ("reaffirm", "unrelated"):
+                # Same invalidation, same group text, different ownership.
+                assert client.patch(base + "book", json={"summary": "A book"}).json()["corrected"]
+            if action == "delete":
+                assert client.delete(base + event).json()["removed"]
+
+        try:
+            assert post.result().status_code == 200
+        except CancelledError:
+            assert action != "normal"
+        current = store.get_episode("robot-01", event)
+        if action in ("unrelated", "delete"):
+            assert current is None
+            assert not store.remember(
+                "robot-01", event, text, kind="own_utterance", source_robot="robot-01",
+                witnessed=True,
+            )
+        else:
+            assert current is not None
+            assert current.summary == ("Corrected line" if action == "edit" else text)
+
+
+@pytest.mark.parametrize("edit,rollover", [(True, True), (True, False), (False, True)])
+def test_voice_rollover_preserves_acknowledged_transcript_in_recall(
+    settings, tokens, monkeypatch, edit, rollover,
+):
+    # Serve the native route with a simulated runtime, not a device or model.
+    runtime = Runtime(settings)
+    api_settings = settings.model_copy()
+    api_settings.mode = "hardware"
+    api_settings.voice_memory_tools_enabled = True
+    api_settings.voice_transcript_memory_enabled = True
+    auth = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    base = "/v1/pet/robot-01"
+
+    def heard(index, text):
+        now = time.monotonic_ns() // 1000
+        return {
+            "event_id": f"omni_aaaaaaaaaaaa_{index:020d}", "transcript": text,
+            "audio_committed_at_us": now, "accepted_at_us": now, "voice_turn_generation": 2,
+        }
+
+    with TestClient(create_app(api_settings, runtime=runtime), headers=auth) as client:
+        client.portal.call(runtime._on_voice_generations, {"robot-01": 2})
+        route = base + "/omni-heard"
+        first = client.post(route, json=heard(1, "The violin is in the hall."))
+        assert first.json()["stored"]
+        second = heard(2, "I moved the violin to the den.")
+        correction = "I moved the violin to the study."
+        with _after_commit(client, monkeypatch, route, second) as (post, event, _):
+            if edit:
+                patch = client.patch(base + "/memories/" + event, json={"summary": correction})
+                assert patch.json()["corrected"]
+            if rollover:
+                client.portal.call(runtime._on_voice_generations, {"robot-01": 3})
+        assert post.result().status_code == (409 if rollover else 200)
+        reply = client.get(
+            base + "/voice-context", params={"query": "What do you remember about my violin?"},
+        )
+        memories = [row["summary"] for row in reply.json()["memories"]]
+        assert memories == ([correction] if edit else []) + [
+            "Someone spoke (uncertain ASR): The violin is in the hall."
+        ]
+
+
+def test_late_rollback_cannot_claim_a_replacement_or_a_peer_relay(tmp_path):
+    store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
+    original, replacement = "a" * 32, "b" * 32
+    _remember(store, "robot-01", "same_id")
+    args = ("robot-02", "same_id")
+    peer = {"kind": "peer_utterance", "source_robot": "robot-01", "witnessed": False}
+    # An absent row must not acquire a replay fence. The two receipt namespaces
+    # cannot retract each other even if their random digits happen to coincide.
+    assert not store.forget_episode(*args, if_insert_token=original)
+    with pytest.raises(ValueError):
+        store.remember(*args, "Hello", relay_token=original, insert_token=replacement, **peer)
+    assert store.remember(*args, "Hello", relay_token=original, **peer)
+    assert not store.forget_episode(*args, if_insert_token=original)
+    assert store.retract_peer_copy(*args, original)
+    assert store.remember(*args, "Hello", insert_token=replacement, **peer)
+    assert not store.retract_peer_copy(*args, replacement)
+    pending = store.reserve_episode_mutation(*args, "Edited")
+    assert not store.forget_episode(*args, if_insert_token=original)
+    assert store.correct_episode(*args, "Edited", mutation_generation=pending)
+    assert not store.forget_episode(*args, if_insert_token=replacement)
+    assert store.forget_episode(*args)
+    assert not store.remember(*args, "Hello", insert_token=original, **peer)
+    assert store.get_episode("robot-01", "same_id").summary == "A silver key appeared"

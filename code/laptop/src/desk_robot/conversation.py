@@ -563,15 +563,18 @@ class Conversation:
                 # consent for a second pet to durably retain that speaker's
                 # words. Each pet may still retain its own sent speech.
                 continue
+
             def persist_with_consent_cleanup(peer=peer) -> None:
-                if not private_current():
-                    return
-                if (peer.id != speaker.id
-                        and self.settings.mode == "hardware"
+                def sharing_revoked() -> bool:
+                    return (
+                        peer.id != speaker.id and self.settings.mode == "hardware"
                         and (not self.settings.fleet_text_sharing_enabled
-                             or self.settings.fleet_sharing_consent_generation
-                                != sharing_grant)):
+                             or self.settings.fleet_sharing_consent_generation != sharing_grant)
+                    )
+
+                if not private_current() or sharing_revoked():
                     return
+                insert_token = uuid.uuid4().hex
                 inserted = self.memory.remember(
                     peer.id,
                     event_id,
@@ -580,20 +583,16 @@ class Conversation:
                     source_robot=speaker.id,
                     witnessed=(peer.id == speaker.id),
                     confidence=1.0,
+                    insert_token=insert_token,
                 )
-                if inserted and (
-                    not private_current()
-                    or (peer.id != speaker.id
-                        and self.settings.mode == "hardware"
-                        and (not self.settings.fleet_text_sharing_enabled
-                             or self.settings.fleet_sharing_consent_generation
-                                != sharing_grant))
-                ):
-                    # An operator edit retires any still-pending derivative
-                    # of that private prompt, even the speaker's own copy.
-                    # Sharing revocation alone retracts only peer copies.
-                    # The worker owns cleanup even if its await was cancelled.
+                if not inserted:
+                    return
+                # The worker owns cleanup even if its await was cancelled.
+                # Loss of sharing consent takes precedence over a private edit.
+                if sharing_revoked():
                     self.memory.forget_episode(peer.id, event_id)
+                elif not private_current():
+                    self.memory.forget_episode(peer.id, event_id, if_insert_token=insert_token)
 
             record = self._group_activity.get(peer.id)
 
