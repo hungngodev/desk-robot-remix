@@ -1,5 +1,6 @@
 """Three low-cost VL53L0X side/rear directions emit read-only pet events."""
 import asyncio
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -79,7 +80,8 @@ def test_side_masks_and_untrusted_ranges_fail_closed():
                            near_mm=180) == []
 
 
-async def test_real_side_event_is_one_robot_memory_not_motion(tmp_path):
+@pytest.fixture
+def side_settings(tmp_path):
     from desk_robot.side_ranging import SideRangeCalibration
 
     settings = load_settings(
@@ -96,6 +98,11 @@ async def test_real_side_event_is_one_robot_memory_not_motion(tmp_path):
     settings.robots[0].side_interactions_qualified = True
     settings.robots[0].side_near_threshold_mm = 180
     settings.robots[0].side_calibration = side_cal
+    return settings
+
+
+async def test_real_side_event_is_one_robot_memory_not_motion(tmp_path, side_settings):
+    settings = side_settings
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
     speaker = SimulatedSpeaker()
     conversation = Conversation(
@@ -129,6 +136,88 @@ async def test_real_side_event_is_one_robot_memory_not_motion(tmp_path):
         assert state.last_aux_kind == "side_object"
     finally:
         state.enabled = False
+        await pet.close()
+
+
+@pytest.mark.parametrize(("near", "between"), [
+    ((600, 75, 600), None),  # right
+    ((75, 75, 600), None),  # first arrival on each side
+    ((75, 75, 75), None),  # all three lanes
+    ((600, 75, 600), (600, 600, 600)),  # right, rearm, right again
+    ((600, 75, 600), (75, 600, 600)),  # right, left, right
+])
+async def test_side_arrivals_only_habituate_the_same_direction(
+    side_settings, tmp_path, monkeypatch, near, between,
+):
+    from desk_robot.attention import AttentionLedger
+
+    now = 1000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    for module in ("pet", "conversation"):
+        monkeypatch.setattr(f"desk_robot.{module}.time", clock)
+    for module in ("pet", "conversation", "attention"):
+        monkeypatch.setattr(f"desk_robot.{module}.continuous_monotonic", clock.monotonic)
+
+    started = asyncio.Event()
+    prompts = []
+
+    class Chat:
+        async def reply(self, history):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def proactive_decision(self, history, *, tools=None):
+            prompts.append((now, history[1]["content"]))
+            return {"action": "silence", "text": "", "tool": "none"}
+
+    ids = [r.id for r in side_settings.robots]
+    memory = MemoryStore(tmp_path, ids)
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(side_settings, Chat(), speaker, memory=memory)
+    pet = PetController(side_settings, {}, conversation, memory, SimulatedScene())
+    pet.attention = conversation.attention = AttentionLedger(ids)
+    pet.set_voice_monitor_ready(True)
+    state = pet.states[ids[0]]
+    state.enabled, state.generation = True, 3
+    samples = [(600, 600, 600), near, near]
+    expected_events = near.count(75)
+    if between:
+        samples.extend([between, between, near, near])
+        expected_events += between.count(75) + near.count(75)
+    try:
+        for step, mm in enumerate(samples, 1):
+            now += 0.1
+            await pet._observe_side_ranges(
+                ids[0], 3, body(mm=mm, sample_ms=(100 * step,) * 3, boot_id=901),
+            )
+            if pet._speech_task:
+                await pet._speech_task
+        records = [m for m in memory.recent(ids[0]) if m.kind == "side_object"]
+        assert len(records) == expected_events
+        assert memory.count(ids[1]) == 0
+        prompts.clear()
+        turn = asyncio.create_task(conversation.run(ids[:2], "Finish the violin duet"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        pet._reconsider_activity()
+        assert state.last_initiative_gate_reason == "conversation_active"
+        await conversation.stop()
+        assert turn.cancelled()
+
+        previous = pet._group_last_spoken
+        start = now
+        for _ in range(20):
+            now += 45
+            pet._reconsider_activity()
+            if pet._speech_task:
+                await pet._speech_task
+        expected = [900] if between else list(range(45, 901, 45))
+        assert [at - start for at, _ in prompts] == pytest.approx(expected)
+        topics = [at - start for at, text in prompts if "violin" in text]
+        assert topics == pytest.approx([] if between else [45, 90])
+        assert pet._group_last_spoken == previous
+        assert not speaker.spoken
+    finally:
+        await conversation.stop()
         await pet.close()
 
 
