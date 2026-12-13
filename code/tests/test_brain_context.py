@@ -1971,6 +1971,62 @@ async def test_social_group_activity_never_impersonates_operator(
                                origin="untrusted_tool_result")
 
 
+_REHEARSAL = "Our next violin rehearsal is Tuesday at our usual practice room by the gym."
+
+
+@pytest.mark.parametrize("topic", [
+    _REHEARSAL,
+    _REHEARSAL + " Correction: Friday.",
+    _REHEARSAL + " Correction: Sunday.",
+    _REHEARSAL.replace("Tuesday", "Tuesday. Correction: Friday"),
+    "x" * 100,
+    "x" * 101,
+])
+async def test_scheduled_group_topic_survives_attention_handoff(
+    settings, monkeypatch, topic,
+):
+    import json
+
+    from desk_robot import attention, conversation, pet
+    from desk_robot.runtime import Runtime
+
+    settings.fleet_text_sharing_enabled = True
+    runtime = await Runtime.create(settings)
+    now = time.monotonic()
+    for module in (attention, conversation, pet):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    try:
+        await runtime.conversation.run(["robot-02", "robot-01"], topic, 2)
+        change = SceneChange("activity_reconsideration", "Scheduled check", 1.0)
+        expected = topic if len(topic) <= 100 else "x" * 99 + "…"
+        for delay in (0, 46):
+            now += delay
+            loaded = await runtime.pet._load_proactive_context("robot-01", change)
+            history = runtime.pet._build_proactive_history(
+                "robot-01", change, loaded[1], offered_at=now,
+            )
+            assert history[1]["role"] == "user"
+            data = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
+            assert data["event"] is None
+            cues = data["interaction_cues"]
+            assert len(cues) <= 400
+            assert expected in cues
+            if delay == 0:
+                assert "operator topic as context" in cues and "playback unverified" in cues
+            else:
+                assert "Group dialogue" not in cues
+                assert "not motion permission" in cues
+
+        # A subsequent peer game may retain the earlier operator topic, not a stale prefix.
+        runtime.attention.begin_topic("robot-01", "Play", now, origin="autonomous_social")
+        prior, = runtime.attention.timeline("robot-01", now)
+        assert len(prior["content"]) <= 260
+        assert "Earlier completed operator topic" in prior["content"]
+        assert expected in prior["content"]
+    finally:
+        await runtime.close()
+
+
 @pytest.mark.parametrize(
     ("question", "requested"),
     [
