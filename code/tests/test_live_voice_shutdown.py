@@ -10,6 +10,7 @@ from desk_robot.live_voice_events import VoiceEventListener
 
 @pytest.mark.parametrize("owner", ["event", "global", "fallback"])
 async def test_monitor_shutdown_joins_cancellation_resistant_callback(owner):
+    headers = {"X-Desk-Robot-Bridge-Session": "test"}
     entered = asyncio.Event()
     cancellation_seen = asyncio.Event()
     release = asyncio.Event()
@@ -45,10 +46,12 @@ async def test_monitor_shutdown_joins_cancellation_resistant_callback(owner):
             "voice_turn_generations": {"robot-01": 1, "robot-02": 1},
         }
         if request.url.params.get("bootstrap"):
-            return httpx.Response(200, json={**snapshot, "cursor": 0, "events": []})
+            return httpx.Response(
+                200, headers=headers, json={**snapshot, "cursor": 0, "events": []},
+            )
         if owner != "event":
             return httpx.Response(503)
-        return httpx.Response(200, json={
+        return httpx.Response(200, headers=headers, json={
             **snapshot, "cursor": 1, "active_human_robots": ["robot-01"],
             "events": [{
                 "seq": 1, "robot_id": "robot-01", "kind": "speech_start",

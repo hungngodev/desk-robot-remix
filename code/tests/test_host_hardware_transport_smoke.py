@@ -60,7 +60,7 @@ class MockBridge:
             return httpx.Response(200, json={
                 "cursor": 0, "reset": False, "lost": False, "events": [],
                 "active_human_robots": [], "voice_turn_generations": {self.robot.id: 1},
-            })
+            }, headers={"X-Desk-Robot-Bridge-Session": "usb-smoke"})
         if request.url.path == "/interrupt":
             assert request.headers["Authorization"] == "Bearer " + "d" * 40
             payload = json.loads(request.content)
