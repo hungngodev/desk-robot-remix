@@ -57,7 +57,7 @@ from .vision_admission import (
 
 # Keep source-ID deduplication longer than the 30s visible ASR context.
 # A saturated identity fence refuses new context rather than evicting live IDs.
-_HEARD_REPLAY_SECONDS = 60.0
+_HEARD_REPLAY_SECONDS = 90.0
 _HEARD_REPLAY_MAX_IDS = 1024
 _VISUAL_FRAME_MAX_AGE_S = 6.0
 
@@ -277,14 +277,11 @@ class CameraFrameHub:
         # An ASR receipt stays seen even after the four content slots roll
         # over or voice transport clears the transient display. Each pet has
         # its own bounded monotonic replay window with fail-closed capacity.
-        self.heard_seen_ids: dict[str, dict[str, float]] = {
+        # Host admission time and suspend-aware source estimate (None = retracted).
+        self.heard_seen_ids: dict[str, dict[str, tuple[float, float | None]]] = {
             robot: {} for robot in robot_ids
         }
-        # Retractions must outlive the short ASR history slot, otherwise
-        # a replayed authenticated event can resurrect operator-deleted text.
-        self.revoked_heard_ids = {
-            robot: deque(maxlen=128) for robot in robot_ids
-        }
+        self._heard_full_until = {robot: -math.inf for robot in robot_ids}
         # One shared, volatile USB measurement; NEVER copied to any pet memory
         # or treated as an eyewitness, VAD, tool receipt or motor permit.
         self._shared_room: RoomObservation | None = None
@@ -927,6 +924,17 @@ class CameraFrameHub:
         seen[event_id] = mac_now
         return True
 
+    def _heard_fence(self, robot_id: str, now: float) -> dict[str, tuple[float, float | None]]:
+        # Match the HTTP source clock: sleeping must not shorten the replay
+        # fence while the sender's 90-second monotonic window is still open.
+        seen = self.heard_seen_ids[robot_id]
+        while seen:
+            oldest = next(iter(seen))
+            if now - seen[oldest][0] <= _HEARD_REPLAY_SECONDS:
+                break
+            del seen[oldest]
+        return seen
+
     def remember_heard(
         self,
         robot_id: str,
@@ -935,6 +943,7 @@ class CameraFrameHub:
         received_at: float,
         *,
         voice_turn_generation: int | None = None,
+        check: Callable[[float], bool] | None = None,
     ) -> bool:
         """Keep completed model ASR in per-pet RAM for one short conversation.
 
@@ -956,20 +965,18 @@ class CameraFrameHub:
         mac_now = time.monotonic()
         if received_at > mac_now + 1:
             raise ValueError("Future native ASR receipt clock")
-        seen = self.heard_seen_ids[robot_id]
-        # Insertion order is first-admission order, using the host monotonic
-        # clock rather than untrusted transcript text or source timestamps.
-        while seen:
-            oldest = next(iter(seen))
-            if mac_now - seen[oldest] <= _HEARD_REPLAY_SECONDS:
-                break
-            del seen[oldest]
-        if (event_id in self.revoked_heard_ids[robot_id]
-                or event_id in seen):
+        if mac_now - received_at > 30 or received_at < self.voice_started_at[robot_id]:
             return False
-        # Do not evict a still-live ID under flood; losing a new uncertain
-        # transcript is safer than replaying an old operator request.
-        if len(seen) >= _HEARD_REPLAY_MAX_IDS:
+        seen = self._heard_fence(robot_id, mac_now)
+        if (event_id in seen or len(seen) >= _HEARD_REPLAY_MAX_IDS
+                or mac_now <= self._heard_full_until[robot_id]
+                or (seen and mac_now < seen[next(reversed(seen))][0])):
+            return False
+        # Check attention last, before append can evict a live display slot.
+        source_cont = continuous_monotonic() - max(0.0, mac_now - received_at)
+        if not is_valid_clock_sample(source_cont):
+            return False
+        if check is not None and not check(source_cont):
             return False
         self.heard_history[robot_id].append(
             (event_id, " ".join(transcript.split())[:240], received_at)
@@ -980,13 +987,16 @@ class CameraFrameHub:
             eid: gen for eid, gen in self.heard_generations[robot_id].items()
             if eid in live_ids
         }
-        seen[event_id] = mac_now
+        seen[event_id] = (mac_now, source_cont)
         return True
 
     def heard_revoked(self, robot_id: str, event_id: str) -> bool:
         """Read the local replay fence before accepting delayed ASR context."""
         self._check(robot_id)
-        return isinstance(event_id, str) and event_id in self.revoked_heard_ids[robot_id]
+        if not isinstance(event_id, str):
+            return False
+        receipt = self.heard_seen_ids[robot_id].get(event_id)
+        return receipt is not None and receipt[1] is None
 
     def discard_heard(self, robot_id: str, event_id: str) -> None:
         """Retract one ASR event and block its old source ID from replay."""
@@ -994,9 +1004,17 @@ class CameraFrameHub:
         if (not isinstance(event_id, str) or not 1 <= len(event_id) <= 96
                 or not event_id.isascii()):
             raise ValueError("Invalid native ASR retraction identity")
-        revoked = self.revoked_heard_ids[robot_id]
-        if event_id not in revoked:
-            revoked.append(event_id)
+        now = time.monotonic()
+        seen = self._heard_fence(robot_id, now)
+        if seen:
+            now = max(now, seen[next(reversed(seen))][0])
+        seen.pop(event_id, None)
+        if len(seen) < _HEARD_REPLAY_MAX_IDS:
+            seen[event_id] = (now, None)
+        else:
+            # No room for this tombstone: refuse new IDs for this pet
+            # until the last unrecordable retraction is no longer live.
+            self._heard_full_until[robot_id] = now + _HEARD_REPLAY_SECONDS
         entries = self.heard_history[robot_id]
         self.heard_history[robot_id] = deque(
             (item for item in entries if item[0] != event_id),
@@ -1200,7 +1218,13 @@ class CameraFrameHub:
         # The short visible VAD cue may expire before ASR history does.
         # Its persistent per-robot timestamp still fences prior-turn intent.
         for event_id, transcript, stamp in self.heard_history[robot_id]:
-            if stamp >= voice_at and 0 <= now - stamp <= 30:
+            receipt = self.heard_seen_ids[robot_id].get(event_id)
+            if receipt is None or receipt[1] is None or stamp < voice_at:
+                continue
+            age, _ = validate_elapsed_with_sleep(
+                stamp, receipt[1], now_monotonic=now, now_continuous=continuous_monotonic(),
+            )
+            if age is not None and age <= 30:
                 item = {
                     "channel": "human_transcript",
                     "kind": "model_asr_completed",

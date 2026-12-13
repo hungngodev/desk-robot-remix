@@ -28,7 +28,7 @@ from desk_robot.initiative_policy import (
     visual_episode_identity,
 )
 from desk_robot.memory import MemoryStore
-from desk_robot.multimodal import CameraFrameHub
+from desk_robot.multimodal import CameraFrameHub, MultimodalOrchestrator
 from desk_robot.pet import PetController
 from desk_robot.room_station import ROOM_OBSERVATION_SOURCE, STATION, RoomObservation
 from desk_robot.simulator import SimulatedSpeaker
@@ -747,6 +747,7 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
     fleet, tmp_path, tokens,
 ):
     """B02: real /v1/pet/{id}/omni-heard route & hardware camera consent revocation."""
+    import json
     import time as time_mod
     from contextlib import asynccontextmanager
 
@@ -827,6 +828,23 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
 
         # 2. Live /v1/pet/robot-01/omni-heard attributes explicit decline & engagement.
         settings.voice_vision_tools_enabled = True
+
+        # The simulator starts without the hardware route's live context owner.
+        rt.multimodal = MultimodalOrchestrator(
+            settings, rt.coordinator.heads, pet.scene, pet._vision_lock,
+        )
+        url = "/v1/pet/robot-01/omni-heard"
+        tool_headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+        early_us = time_mod.monotonic_ns() // 1000
+        early = {
+            "event_id": "omni_" + "a" * 12 + "_" + "0" * 20,
+            "transcript": "Not now, leave me alone.",
+            "accepted_at_us": early_us,
+            "audio_committed_at_us": early_us,
+            "voice_turn_generation": 1,
+        }
+        initial = await client.post(url, headers=tool_headers, json=early)
+        assert initial.json()["ephemeral_context_added"] and not initial.json()["stored"]
         now2 = time_mod.monotonic()
         cont2 = continuous_monotonic()
         pet._group_last_spoken = -math.inf
@@ -835,21 +853,24 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
             offered_at=now2, offered_continuous_at=cont2,
             camera_derived=False,
         )
-        assert pet.proactive_bids.active_bid_for_robot("robot-01") is not None
-        now_us = int(time_mod.monotonic() * 1_000_000)
-        tool_headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
-        resp = await client.post(
-            "/v1/pet/robot-01/omni-heard",
-            headers=tool_headers,
-            json={
-                "event_id": "omni_" + "a" * 12 + "_" + "1" * 20,
-                "transcript": "Not now, leave me alone.",
-                "accepted_at_us": now_us,
-                "audio_committed_at_us": now_us,
-                "voice_turn_generation": 1,
-            },
-        )
-        assert resp.status_code == 200
+        bid = pet.proactive_bids.active_bid_for_robot("robot-01")
+        assert bid is not None and bid.issued_at > early_us / 1_000_000
+        # A retry of the old refusal cannot settle the new question or teach backoff.
+        replay = await client.post(url, headers=tool_headers, json=early)
+        assert replay.status_code == 200 and not replay.json()["ephemeral_context_added"]
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is bid
+        assert not pet.proactive_bids.has_persisted_state()
+        if pet._cooldown_persist_task is not None:
+            await pet._cooldown_persist_task
+        path = fleet.memory_dir / ".fleet_speech_cooldowns.json"
+        assert "proactive_bids" not in json.loads(path.read_text())
+
+        now_us = time_mod.monotonic_ns() // 1000
+        resp = await client.post(url, headers=tool_headers, json={
+            **early, "event_id": "omni_" + "a" * 12 + "_" + "1" * 20,
+            "accepted_at_us": now_us, "audio_committed_at_us": now_us,
+        })
+        assert resp.status_code == 200 and resp.json()["ephemeral_context_added"]
         assert pet.proactive_bids.streak("robot-01", "person") == 1
         assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
 
@@ -1004,6 +1025,9 @@ async def _run_drx3218_schedule(
         settings.voice_memory_tools_enabled = True
         rt._voice_turn_generations = {"robot-01": 1, "robot-02": 1}
         pet = rt.pet
+        rt.multimodal = MultimodalOrchestrator(
+            settings, rt.coordinator.heads, pet.scene, pet._vision_lock,
+        )
         pet.voice_monitor_ready = True
         state = pet.states["robot-01"]
         state.enabled, state.generation = True, 1

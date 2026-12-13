@@ -184,6 +184,7 @@ def test_live_asr_revoke_during_durable_write_retracts_ephemeral_receipt(
     """An old voice/live grant cannot revive transient ASR on an ON/OFF/ON."""
     import time
 
+    from desk_robot.attention import AttentionLedger
     from desk_robot.multimodal import CameraFrameHub
 
     settings.mode = "hardware"
@@ -194,12 +195,16 @@ def test_live_asr_revoke_during_durable_write_retracts_ephemeral_receipt(
     robot_id = ids[0]
     store = MemoryStore(tmp_path / "private", ids)
     hub = CameraFrameHub(ids)
-    event_id = "omni_" + "a" * 12 + "_" + "f" * 20
+    event_id = "omni_" + "a" * 12 + "_" + "8" * 20
     original = store.remember
-    attention_calls = []
+    attention = AttentionLedger(ids)
+    feedback = []
     original_generation = settings.camera_consent_generation
 
     def live_revoke_while_writing(*args, **kwargs):
+        assert hub.heard_history[robot_id][-1][0] == event_id
+        assert attention._state(robot_id).last_heard_id == event_id
+        assert feedback == [robot_id]
         inserted = original(*args, **kwargs)
         settings.voice_vision_tools_enabled = False
         if regrant:
@@ -210,10 +215,8 @@ def test_live_asr_revoke_during_durable_write_retracts_ephemeral_receipt(
     app = FastAPI()
     app.state.runtime = SimpleNamespace(
         memory=store, multimodal=SimpleNamespace(hub=hub),
-        attention=SimpleNamespace(
-            heard_is_current=lambda *_args: True,
-            heard=lambda *args, **kwargs: attention_calls.append((args, kwargs)),
-        ),
+        attention=attention,
+        pet=SimpleNamespace(observe_human_response=lambda rid, *_a, **_kw: feedback.append(rid)),
     )
     register_native_omni_routes(
         app, settings, authorize=lambda: None,
@@ -234,7 +237,8 @@ def test_live_asr_revoke_during_durable_write_retracts_ephemeral_receipt(
     assert store.get_episode(robot_id, event_id) is not None
     assert not hub.heard_history[robot_id]
     assert not hub.interaction_timeline(robot_id, time.monotonic())
-    assert attention_calls == []
+    assert attention.timeline(robot_id, time.monotonic()) == []
+    assert feedback == [robot_id]
     assert settings.camera_consent_generation == original_generation + 1
     assert settings.voice_vision_tools_enabled is regrant
 
@@ -346,6 +350,141 @@ def test_native_asr_replay_capacity_fails_closed_and_is_per_pet():
     assert not hub.remember_heard(
         "robot-01", "receipt-0", "Replay after clear", now,
     )
+
+
+def test_native_asr_freshness_and_replay_preserve_the_live_slots(monkeypatch):
+    from desk_robot import multimodal
+
+    clock = [100.0, 100.0]
+    monkeypatch.setattr(multimodal, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: clock[1])
+    hub = multimodal.CameraFrameHub(["pet", "peer"])
+    assert hub.remember_heard("pet", "first", "No", 100)
+    hub.discard_heard("pet", "deleted")
+    for i in range(130):
+        hub.discard_heard("pet", f"deleted-{i}")
+    for i in range(4):
+        assert hub.remember_heard("pet", f"live-{i}", "Yes", 100)
+    before = list(hub.heard_history["pet"])
+    assert not hub.remember_heard("pet", "stale", "No", 69)
+    for delta in (29, 30, 31, 59, 60, 61, 89, 90):
+        clock[:] = [100 + delta] * 2
+        assert not hub.remember_heard("pet", "first", "No", clock[0])
+        assert not hub.remember_heard("pet", "deleted", "No", clock[0])
+        assert list(hub.heard_history["pet"]) == before
+    assert hub.remember_heard("peer", "first", "Yes", clock[0])
+    clock[:] = [191, 191]
+    assert hub.remember_heard("pet", "first", "Genuinely new", clock[0])
+    assert hub.interaction_timeline("pet", clock[0])
+    clock[0] -= 1
+    assert not hub.remember_heard("pet", "regression", "No", clock[0])
+    clock[0] += 1
+    clock[1] += 31
+    assert not hub.interaction_timeline("pet", clock[0])
+    assert not hub.remember_heard("pet", "first", "Duplicate after wake", clock[0])
+
+    for i in range(1023):
+        hub.discard_heard("pet", f"full-{i}")
+    hub.discard_heard("pet", "overflow")
+    clock[0] += 5
+    hub.discard_heard("pet", "last")
+    hub.discard_heard("pet", "first")
+    assert hub.heard_revoked("pet", "first")
+    assert list(hub.heard_history["pet"]) == before[1:]
+    clock[0] += 90
+    assert not hub.remember_heard("pet", "last", "No", clock[0])
+    clock[0] += 1
+    assert hub.remember_heard("pet", "new", "Yes", clock[0])
+
+
+def test_only_fresh_joint_admissions_reach_feedback(settings, tmp_path, monkeypatch):
+    from desk_robot import api_native_omni_routes, attention, config, multimodal
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    ids = [r.id for r in settings.robots]
+    pet, peer = ids[:2]
+    hub = multimodal.CameraFrameHub(ids)
+    ledger = attention.AttentionLedger(ids)
+    now = int(time.monotonic()) + 120
+    continuous = now
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: continuous)
+    for owner in (api_native_omni_routes, attention, config, multimodal):
+        monkeypatch.setattr(owner, "time", SimpleNamespace(monotonic=lambda: now))
+    feedback = []
+    runtime = SimpleNamespace(
+        memory=MemoryStore(tmp_path / "private", ids), multimodal=SimpleNamespace(hub=hub),
+        attention=ledger, _voice_turn_generations={pet: 1, peer: 1},
+        pet=SimpleNamespace(observe_human_response=lambda rid, text, now: feedback.append(rid)),
+    )
+    app = FastAPI()
+    app.state.runtime = runtime
+    register_native_omni_routes(
+        app, settings, authorize=lambda: None,
+        coordinator=lambda: SimpleNamespace(robot=settings.robot),
+        native_pet_speech_policy=lambda _robot_id: {},
+    )
+
+    def receipt(index, age=0):
+        return {
+            "event_id": f"omni_aaaaaaaaaaaa_{index:020x}",
+            "transcript": "Not now, leave me alone.",
+            "accepted_at_us": (now - age) * 1_000_000,
+            "audio_committed_at_us": (now - age) * 1_000_000,
+            "voice_turn_generation": 1,
+        }
+
+    with TestClient(app) as client:
+        def post(item, robot=pet):
+            return client.post(f"/v1/pet/{robot}/omni-heard", json=item)
+
+        for age in (91, 90, 89, 61, 60, 59, 31, 30, 29):
+            response = post(receipt(age, age))
+            if age > 90:
+                assert response.status_code == 409
+            else:
+                assert response.status_code == 200 and response.json()["stored"]
+                assert response.json()["ephemeral_context_added"] is (age <= 30)
+        assert feedback == [pet, pet]
+        # The 29s-old item does not get a new 30s/90s window on receipt.
+        assert hub.interaction_timeline(pet, now)
+        continuous += 2
+        assert not hub.interaction_timeline(pet, now)
+        assert ledger.timeline(pet, now, now_continuous=continuous)
+        continuous += 60
+        assert not ledger.timeline(pet, now, now_continuous=continuous)
+        feedback.clear()
+        assert not post(receipt(29, 29)).json()["ephemeral_context_added"]
+        revoked = receipt(10)
+        hub.discard_heard(pet, revoked["event_id"])
+        assert not post(revoked).json()["ephemeral_context_added"]
+        assert post({**receipt(11), "voice_turn_generation": 0}).status_code == 409
+        for i in range(4):
+            assert hub.remember_heard(pet, f"current-{i}", "Recent", now)
+        before = list(hub.heard_history[pet])
+        assert post({**receipt(12), "event_id": "invalid"}).status_code == 422
+        refused = receipt(12)
+        assert ledger.heard(pet, refused["event_id"], "Already accepted", now)
+        assert not post(refused).json()["ephemeral_context_added"]
+        assert list(hub.heard_history[pet]) == before
+        for i in range(1024):
+            hub.remember_heard(pet, f"fill-{i}", "Filler", now)
+        assert not post(receipt(13)).json()["ephemeral_context_added"]
+        assert not feedback
+        assert post(revoked, peer).json()["ephemeral_context_added"]
+        assert feedback == [peer]
+        settings.voice_vision_tools_enabled = False
+        history = post(receipt(14), peer)
+        assert history.json()["stored"] and not history.json()["ephemeral_context_added"]
+        now += 1
+        settings.voice_vision_tools_enabled = True
+        assert not post(receipt(15, 1), peer).json()["ephemeral_context_added"]
+        runtime.attention = None
+        assert post(receipt(16), peer).json()["ephemeral_context_added"]
+        assert feedback == [peer]
+
 
 def test_delayed_native_asr_post_cannot_relabel_prior_speech_as_new_vad(settings):
     """Source stamped before a newer VAD stays historical after FIFO delivery."""

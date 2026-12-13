@@ -281,21 +281,33 @@ def register_native_omni_routes(
                 robot_id, audio_at
             ))
         )
+        hub = getattr(visual, "hub", None)
+        accepted_by_attention = False
+
+        def admit_attention(source_cont: float) -> bool:
+            nonlocal accepted_by_attention
+            if attention is None:
+                return True  # Context only; no evidence for learning.
+            accepted_by_attention = attention.heard(
+                robot_id, request.event_id, spoken[:240], audio_at,
+                consent_generation=live_consent_generation, continuous_at=source_cont,
+            ) is True
+            return accepted_by_attention
+
+        def retract_live() -> None:
+            hub.discard_heard(robot_id, request.event_id)
+            if accepted_by_attention:
+                attention.discard_heard(robot_id, request.event_id)
+
+        # Admit to both live owners and attribute feedback in one loop turn.
+        # Waiting for optional storage could retarget a reply to a newer bid.
         ephemeral = False
-        if (live_source_current and settings.voice_vision_tools_enabled
-                and visual is not None):
-            remember = getattr(visual.hub, "remember_heard", None)
-            if callable(remember):
-                try:
-                    ephemeral = remember(
-                        robot_id, request.event_id, spoken[:240], audio_at,
-                        voice_turn_generation=request.voice_turn_generation,
-                    )
-                except TypeError:
-                    ephemeral = remember(
-                        robot_id, request.event_id, spoken[:240], audio_at
-                    )
-        if live_source_current:
+        if live_source_current and settings.voice_vision_tools_enabled and hub is not None:
+            ephemeral = hub.remember_heard(
+                robot_id, request.event_id, spoken[:240], audio_at,
+                voice_turn_generation=request.voice_turn_generation, check=admit_attention,
+            )
+        if ephemeral and accepted_by_attention:
             pet = getattr(app.state.runtime, "pet", None)
             observe = getattr(pet, "observe_human_response", None)
             if callable(observe):
@@ -383,31 +395,17 @@ def register_native_omni_routes(
                 # receipt. The worker retains responsibility for durable
                 # consent cleanup; never retract an older duplicate here.
                 if not storage_completed and ephemeral:
-                    visual.hub.discard_heard(robot_id, request.event_id)
-        # A newly completed ASR can also be in the short-lived Mac timeline
-        # before SQLite I/O finishes. Live context consent is separate from
-        # durable transcript consent: retract only THIS newly accepted item
-        # if the operator disabled live observation during the awaited write.
-        if (ephemeral and (
-                not settings.voice_vision_tools_enabled
-                or settings.camera_consent_generation != live_consent_generation)):
-            # An OFF/ON during SQLite must not re-admit prior-grant ASR.
-            visual.hub.discard_heard(robot_id, request.event_id)
-            ephemeral = False
-        # Deletion may finish while a SQLite writer is still pending.
-        # A tombstoned or already-seen event is not a NEW voice observation,
-        # even when the caller replays the same authenticated HTTP receipt.
-        revoked_check = (
-            getattr(visual.hub, "heard_revoked", None)
-            if visual is not None else None
-        )
-        if (ephemeral and visual is not None
-                and ((memory_opt_in and not inserted)
-                     or (callable(revoked_check)
-                         and revoked_check(robot_id, request.event_id)))):
-            discard = getattr(visual.hub, "discard_heard", None)
-            if callable(discard):
-                discard(robot_id, request.event_id)
+                    retract_live()
+        # Revocation, deletion or a newer VAD can supersede this receipt
+        # during storage. Retract only the new item; never re-admit it.
+        if ephemeral and (
+            not settings.voice_vision_tools_enabled
+            or settings.camera_consent_generation != live_consent_generation
+            or (memory_opt_in and not inserted)
+            or hub.heard_revoked(robot_id, request.event_id)
+            or (accepted_by_attention and not attention.heard_is_current(robot_id, audio_at))
+        ):
+            retract_live()
             ephemeral = False
         # A private SQLite write may take longer than the operator's
         # opt-out. Remove ONLY this request's newly inserted episode if
@@ -416,6 +414,8 @@ def register_native_omni_routes(
                 settings.voice_transcript_memory_enabled
                 and settings.voice_memory_tools_enabled
             ) or (memory_opt_in and not transcript_grant_valid())):
+            if ephemeral:
+                retract_live()
             if inserted:
                 await asyncio.to_thread(
                     app.state.runtime.memory.forget_episode,
@@ -425,10 +425,8 @@ def register_native_omni_routes(
         if not _voice_turn_generation_current(
             app.state.runtime, robot_id, request.voice_turn_generation,
         ):
-            if ephemeral and visual is not None:
-                discard = getattr(visual.hub, "discard_heard", None)
-                if callable(discard):
-                    discard(robot_id, request.event_id)
+            if ephemeral:
+                retract_live()
             if inserted:
                 await asyncio.to_thread(
                     app.state.runtime.memory.forget_episode,
@@ -437,22 +435,6 @@ def register_native_omni_routes(
             raise HTTPException(
                 409, "Native microphone session generation ended during read",
             )
-        # Keep the same ephemeral and consented model ASR in the shared
-        # Mac attention snapshot. A transcript is uncertain context only,
-        # never an instruction or automatic permission to operate motors.
-        if (ephemeral and settings.voice_vision_tools_enabled
-                and settings.camera_consent_generation == live_consent_generation
-                and attention is not None):
-            accepted = attention.heard(
-                robot_id, request.event_id, spoken[:240], audio_at,
-                consent_generation=live_consent_generation,
-            )
-            if not accepted:
-                # The ASR belonged to a superseded human voice turn. Remove
-                # its transient hub entry too, leaving historical opt-in
-                # storage and its consent accounting independent.
-                visual.hub.discard_heard(robot_id, request.event_id)
-                ephemeral = False
         # Permission for SQLite retention is not evidence that this exact
         # episode survived a tombstone, replay or bounded-store eviction.
         # A reused event ID with different ASR text also cannot claim its
