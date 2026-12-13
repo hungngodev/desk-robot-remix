@@ -223,21 +223,27 @@ async def inspect_live_media(settings: Settings, robot_id: str, *, look: bool = 
 async def demo(settings: Settings) -> dict[str, object]:
     if settings.mode != "simulation":
         raise ValueError("Demo requires the simulation config; it never talks to physical heads")
+    participants = [r.id for r in settings.robots[:5]]
+    solo = len(participants) == 1
     runtime = await Runtime.create(settings)
     try:
-        robot = settings.robots[0].id
+        robot = participants[0]
         await runtime.coordinator.operator_arm(robot)
         job = runtime.coordinator.pickup(robot, "key")
         await runtime.coordinator.tasks[job.id]
-        transcript = await runtime.conversation.run(
-            [r.id for r in settings.robots[:5]], "Take turns describing the desk"
-        )
-        return {
+        report = {
             "mode": "simulation",
             "physical_acceptance_pass": False,
             "pickup": job.data(),
-            "conversation": transcript,
+            "conversation": [],
         }
+        if solo:
+            report["conversation_skipped_reason"] = "single_robot"
+        else:
+            report["conversation"] = await runtime.conversation.run(
+                participants, "Take turns describing the desk"
+            )
+        return report
     finally:
         await runtime.close()
 
@@ -323,7 +329,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="action", required=True)
     setup = sub.add_parser("setup", help="Guide local USB installation setup without arming")
     setup.add_argument("--port", required=True, help="Exact WROOM USB serial device")
-    sub.add_parser("demo", help="Run simulated pickup and a bounded group conversation")
+    demo_help = "Simulate pickup. With two or more robots, also run a group conversation."
+    sub.add_parser("demo", help=demo_help, description=demo_help)
     doctor = sub.add_parser("doctor", help="Check local and optional live read-only prerequisites")
     doctor.add_argument("--live", action="store_true",
                         help="Verify real XIAO JPEG and Mac multimodal context")

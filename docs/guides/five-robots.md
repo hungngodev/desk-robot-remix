@@ -27,6 +27,9 @@ This uses generated camera images and mock conversation/speech, then reports
 utterances**, robot-01 through robot-05 twice. It does not run the real LLM/audio
 models or verify physical robot interaction.
 
+With one simulated robot, `demo` still reports the pickup result. It skips group
+chat and returns `"conversation": []` and `"conversation_skipped_reason": "single_robot"`.
+
 A session supports two to five distinct IDs. Defaults and hard limits are six
 utterances for two/three, eight for four, ten for five, with a five-minute overall
 timeout. One rolling five-minute allowance is shared by all group sessions,
