@@ -11657,6 +11657,7 @@ async def test_lift_context_requires_fresh_range_and_imu_evidence(
     robot_id = "robot-01"
     state = pet.states[robot_id]
     state.enabled, state.generation = True, 4
+    state.handling_gate.upright_at = 2.0
     state.handling_gate.reference = (0.0, 0.0, 1.0)
 
     def notify(rid, kind, *, received_at=None, detail=None):
@@ -11679,9 +11680,12 @@ async def test_lift_context_requires_fresh_range_and_imu_evidence(
             robot_id, 4, body, received_at=2.0, request_elapsed_ms=elapsed,
         )
         assert stopped == [robot_id]
-        assert state.last_safety_was_possible_lift is lift
+        assert (state.lift_reference is not None) is lift
         detail = "floor_out_of_range_upright_lift" if lift else "floor_out_of_range_ch0"
         assert events == [(robot_id, "safety_fault", detail)]
+        state.handling_gate.upright_at = 3.0
+        clear["imu"] = {"valid": True, "age_ms": 0, "acc": [0, 0, 16384]}
+        clear["ranges"] = {"mm": [40] * 5, "valid_mask": 31, "age_ms": [0] * 5}
         await pet._observe_body_safety(robot_id, 4, clear, received_at=3.0)
         assert events[1:] == ([(robot_id, "stable_putdown", None)] if lift else [])
     finally:

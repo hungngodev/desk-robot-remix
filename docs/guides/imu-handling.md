@@ -33,40 +33,43 @@ The USB protocol beneath the guide is `calimu x y z`,
 `calimureset`. These commands are rejected on head UART/network paths. Reset
 clears only the IMU setup namespace and keeps other fault latches intact.
 
-
-Status 2026-11-11: **source integrated and mock tests committed, no real IMU orientation or activity threshold calibrated**. This is one additional part of the original full five-robot product, not a substitute for local cliff/bumper safety.
+Physical orientation and response thresholds still need confirmation on the assembled robot.
 
 ## No new board, bus, motor owner or IMU driver
 
 The first pet already uses an MPU6050 on the WROOM upstream 3.3V I2C bus (SDA GPIO21, SCL GPIO22). Existing code `code/firmware/body/lib/BerryImu/BerryImu.cpp` reads raw acceleration/rotation at up to 20Hz, using the actual MPU6050 manufacturer's registers. It wakes the board, configures `ACCEL_CONFIG 0x00` as ±2g, `GYRO_CONFIG 0x00` as ±250 degrees/s, and publishes `imu.family=4`, `imu.valid`, `imu.age_ms`, `imu.acc[3]`, `imu.gyro[3]` in the already authenticated WROOM body status. This data exists **independently of video and network inference**.
 
-The new `code/laptop/src/desk_robot/handling.py` consumes those exact values and physical scales (16,384 counts/g, 131 counts per degree per second). It adapts the physically grounded distinction used by [xioTechnologies/Fusion](https://github.com/xioTechnologies/Fusion) between a gravity orientation measurement under low rotation and movement where dynamic acceleration makes tilt inference unreliable. **We do not copy or pretend to run its full calibrated AHRS**, because the robot has not measured body axes, temperature drift, or magnetic heading. The read-only handler now computes a provisional per-session gyro zero-rate offset from eight fresh quiet MPU6050 samples. It rejects calibration if any gyro axis wanders more than 1 degree per second from its eight-sample mean, and subtracts the stable bias from subsequent rotation magnitude checks. This is software stationarity screening only, not a measured factory bias, qualified orientation or temperature-compensated AHRS. This small adapter instead uses source raw magnitudes and a startup gravity direction, enough for conservative, opt-in playful pet reactions.
+The new `code/laptop/src/desk_robot/handling.py` consumes those exact values and physical scales (16,384 counts/g, 131 counts per degree per second). It adapts the physically grounded distinction used by [xioTechnologies/Fusion](https://github.com/xioTechnologies/Fusion) between a gravity orientation measurement under low rotation and movement where dynamic acceleration makes tilt inference unreliable. **We do not copy or pretend to run its full calibrated AHRS**, because the robot has not measured body axes, temperature drift, or magnetic heading. The read-only handler now computes a provisional per-session gyro zero-rate offset from eight fresh quiet MPU6050 samples. It rejects calibration if any gyro axis wanders more than 1 degree per second from its eight-sample mean, and subtracts the stable bias from subsequent rotation magnitude checks. This is software stationarity screening only, not a measured factory bias, qualified orientation or temperature-compensated AHRS.
 
 ## Event path and behavior
 
 1. The existing WROOM safety loop polls local cliff/obstacle/bumper/touch and remains the sole motor authority.
 2. The same WROOM firmware separately samples MPU6050 raw six-axis values. No new `Wire.begin()`, mux lane, busy-wait or GPIO is needed.
-3. The XIAO head forwards the existing body status. The Mac's dedicated touch/status task (approximately every 150ms) calls `PetController._observe_imu()` **after** checking WROOM local safety faults.
+3. The XIAO head forwards the existing body status. The Mac evaluates relative attitude once per receipt and defers handling notifications and storage until urgent stops have run.
 4. The Mac demands `family == 4`, `gyro_id == 0x68`, actual source `valid == true`, signed 16-bit integer axis arrays, a nonzero uint32 `boot_id`, a uint32 `sample_ms`, and both commanded wheels at zero with `drive_ms == 0`. The freshness budget is 200 ms total: `age_ms + request_elapsed_ms <= 200`, including the caller-supplied request duration. The canonical `motor.m0/m1` fields take precedence; the decoder also accepts legacy flat `left/right` when the nested motor value is absent or null, and rejects conflicting representations when the nested object is present. These are command-state checks, not independent proof that the wheels or chassis are physically stationary.
-5. Unless both `handling_interactions_qualified` and `handling_thresholds_calibrated` are true, no event or memory is emitted. After explicit opt-in, eight consecutive distinct quiet conversions with acceleration magnitude between 0.91 and 1.09 g and raw gyro magnitude at most 7 degrees/s establish a relative gravity reference and a local zero-rate gyro bias estimate. The operator must place the robot upright; the decoder cannot independently certify that physical pose. An unstable eight-sample gyro mean rejects calibration rather than averaging real movement into zero. Continuous motion or any stale/disconnected source resets that reference.
+5. Eight consecutive distinct quiet conversions with acceleration magnitude between 0.91 and 1.09 g and raw gyro magnitude at most 7 degrees/s establish a relative gravity reference and a local zero-rate gyro bias estimate. The operator must place the robot upright; the decoder cannot independently certify that physical pose. An unstable eight-sample gyro mean rejects calibration rather than averaging real movement into zero. Continuous motion or any stale/disconnected source resets that reference.
 6. Two subsequent sustained samples outside a chosen orientation angle generate a single `handling_tilt` edge. Returning within half that angle clears the event latch. This is a *relative pose change*, not a calibrated absolute axis/roll and not proof that someone picked it up.
 7. Two bursts where acceleration deviates from 1g together with marked gyro rotation generate one `handling_shake` event with a three-second rate limit. The gyro gate is essential: a bump or sensor noise alone must not be called a shake.
 8. `PetController` records an honestly attributed first-hand sensor observation, optionally suggests a short spontaneous reaction when the existing pet speaker lease permits, and triggers the **same** camera frame scheduler through `handling_tilt` or `handling_shake`. That is the intended sensor + camera + speech fusion. No camera image or memory can operate the motors.
 
+## Lift and return context
+
+A floor fault still stops the robot. The Mac adds a possible lift cue only when two fresh downward lanes exceed 120 mm and the same receipt supplies a new stationary conversion within half the tilt threshold of the measured startup vector. Dynamic magnitude outside 0.75–1.25 g or corrected rotation above 70 degrees/s rules out that cue.
+
+The guarded WROOM reports a cliff fault ahead of touch. Touch can therefore appear when the floor fault clears. An upright touch preserves the pending observation. A ready report needs fresh support from all four downward lanes and a fresh upright sample against the same baseline to emit a single return cue. A new baseline, contradictory evidence or an unsupported clear discards the candidate. Neither cue grants motion.
+
 ## Physical setup and exact operator procedure
 
-Before opting in, use the original firmware's read-only USB status and verify the actual labelled MPU6050 breakout, level shifter/pullups (3.3V bus), board orientation, wiring security and stable 1g resting magnitude. Do not assume the photo of a BerryIMU uses MPU6050 sensitivity.
+During assembly, use the original firmware's read-only USB status and verify the actual labelled MPU6050 breakout, level shifter/pullups (3.3V bus), board orientation, wiring security and stable 1g resting magnitude. Do not assume the photo of a BerryIMU uses MPU6050 sensitivity.
 
-The following provisional defaults are safe to leave in the private `code/config/local.toml` under the specific `[[robots]]`; they do not enable handling events:
+Optional sensitivity settings in the robot section of `code/config/local.toml` default to the values below. Remove obsolete handling approval keys from old configurations.
 
 ```toml
-handling_interactions_qualified = false
-handling_thresholds_calibrated = false
 handling_tilt_threshold_deg = 38
 handling_shake_delta_mg = 550
 ```
 
-Place the assembled pet upright on a stable flat desk with actuator power disconnected. With both qualification flags still false, use the read-only capture procedure below to collect upright, tilted and shaking status. No handling event or handling memory is expected at this stage. After the separate physical acceptance checks and explicit operator attestation, enable both flags for supervised pet-mode verification. Start with `quiet = true`, hold the robot still for eight distinct fresh quiet IMU conversions, then gradually tilt and return to neutral, followed by a short careful hand movement. Confirm that each observed event corresponds to real recorded body status before permitting spontaneous voice reactions. Leave both flags false if the IMU module, mounting or thresholds are unverified.
+Place the pet upright on a stable desk with actuator power disconnected. Hold still for eight distinct fresh conversions. Tilt slowly and return to neutral. Check the handling timeline before testing a short shake. Hardware mode learns a new relative baseline automatically. Simulation cannot produce a physical handling memory.
 
 The example thresholds above are **not factory safety settings**; they are software bounds that still require tuning against measured data from the actual hardware. A failed/offline IMU, commands in motion, invalid types, a long sample gap or unknown BerryIMU family must yield **no handling event**. No motor stop, servo permit, automatic roaming or charging result is based on these gestures.
 
@@ -140,12 +143,7 @@ unstable stationary gyro offsets, implausible acceleration and overlapping
 positive versus negative angle or shake distributions. It reports separate
 candidate tilt degrees and shake delta milligravity within runtime bounds,
 together with observed class separation, **not** a physical certificate.
-Only after independently confirming the ten-repeat acceptance trials, hot/cold
-gyro offset behavior, mounting axes, false reactions, sensor timing and lack
-of motor authority may the operator copy those candidate knobs into the
-private local configuration and set both `handling_thresholds_calibrated=true`
-and `handling_interactions_qualified=true`. The separate calibration flag is
-an operator attestation, never inferred from the numerical defaults or JSON fit.
+Use the repeatability trials below to tune the optional sensitivity values. Adjusting them never grants motion authority.
 
 The automated tests of this checker use synthetic frames exclusively to prove
 its failure conditions. Its JSON always reports

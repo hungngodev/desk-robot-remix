@@ -13,7 +13,7 @@ from desk_robot.sensor_event_contract import (
     ProactiveToolData,
     ProactiveToolReceipt,
     fuel_sample_is_fresh,
-    has_upright_floor_loss,
+    has_fresh_floor_loss,
     is_finite_number,
     is_int_in_range,
     is_uint,
@@ -87,13 +87,13 @@ def test_zero_width_integer_ranges():
 def test_floor_loss_requires_explicit_valid_range_wire_fields(ranges, expected):
     ranges = {**ranges, "age_ms": [0] * 5}
     imu = {"valid": True, "acc": [0, 0, 12000], "age_ms": 0}
-    assert has_upright_floor_loss(ranges, imu) is expected
+    assert has_fresh_floor_loss(ranges, imu) is expected
 
 
-@pytest.mark.parametrize("acc", [[0, 0, 11999], [0, False, 12000], [0, 0, 32768]])
-def test_floor_loss_rejects_bad_or_non_upright_acceleration(acc):
+@pytest.mark.parametrize("acc", [[0, 0], [0, False, 12000], [0, 0, 32768]])
+def test_floor_loss_rejects_malformed_acceleration(acc):
     ranges = {"mm": [121, 121, 40, 40, 40], "valid_mask": 31, "age_ms": [0] * 5}
-    assert not has_upright_floor_loss(ranges, {"valid": True, "acc": acc, "age_ms": 0})
+    assert not has_fresh_floor_loss(ranges, {"valid": True, "acc": acc, "age_ms": 0})
 
 
 def _wire_object(body: str, command: str) -> dict:
@@ -292,7 +292,7 @@ def test_proactive_receipt_is_a_projection_not_a_second_wire_schema(body_wire_ob
 def test_lift_fresh_valid_evidence(mask, ages, imu_age, elapsed, expected):
     ranges = {"mm": [121, 121, 40, 40, 40], "valid_mask": mask, "age_ms": ages}
     imu = {"valid": True, "acc": [0, 0, 12000], "age_ms": imu_age}
-    assert has_upright_floor_loss(ranges, imu, request_elapsed_ms=elapsed) is expected
+    assert has_fresh_floor_loss(ranges, imu, request_elapsed_ms=elapsed) is expected
 
 
 @pytest.mark.parametrize(("age", "elapsed", "expected"), [

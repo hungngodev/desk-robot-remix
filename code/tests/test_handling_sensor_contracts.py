@@ -215,7 +215,7 @@ def frame_1(stamp, *, boot=1, motors=0, seq=0, irq=False, acc=(0, 0, 16384)):
 
 
 def observe(gate, sample, now):
-    return gate.observe(sample, now, qualified=True, calibrated=True)
+    return gate.observe(sample, now, hardware=True)
 
 
 def calibrate(gate, *, start=1000, now=100.0, seq=0):

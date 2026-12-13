@@ -252,6 +252,7 @@ async def test_positive_timeout_preserves_completed_reply():
 ])
 def test_putdown_requires_prior_possible_lift(fault, lift_evidence, putdown):
     state = PetState(enabled=True, generation=4)
+    state.handling_gate.upright_at = 11.0
     state.handling_gate.reference = (0.0, 0.0, 1.0)
     events, stops = [], []
 
@@ -279,11 +280,14 @@ def test_putdown_requires_prior_possible_lift(fault, lift_evidence, putdown):
         await observe(fault, False, 11.0, **extra)
         await observe("none", True, 10.5)
         assert events == ["safety_fault"]
-        await observe("none", True, 12.0)
+        state.handling_gate.upright_at = 12.0
+        await observe("none", True, 12.0,
+                      imu={"valid": True, "age_ms": 0, "acc": [0, 0, 16384]},
+                      ranges={"mm": [40] * 5, "valid_mask": 31, "age_ms": [0] * 5})
         await observe("none", True, 13.0)
         assert events == ["safety_fault"] + (["stable_putdown"] if putdown else [])
         assert stops == ["pet"]
-        assert not state.last_safety_was_possible_lift
+        assert state.lift_reference is None
 
     asyncio.run(scenario())
 

@@ -68,7 +68,7 @@ def qualified(gate, body, now, *, new_sample=True):
     if new_sample:
         body["imu"]["sample_ms"] = int(round(now * 1000)) & 0xffffffff
     return gate.observe(
-        body, now, qualified=True, calibrated=True,
+        body, now, hardware=True,
         tilt_threshold_deg=38, shake_delta_mg=550,
     )
 
@@ -98,51 +98,35 @@ def test_mpu_identity_mismatch_cannot_seed_handling_calibration():
         frame = sample()
         frame["imu"]["gyro_id"] = wrong
         assert raw_mpu6050(frame) is None
-        assert gate.observe(frame, 100.0, qualified=True, calibrated=True) == ()
+        assert gate.observe(frame, 100.0, hardware=True) == ()
         assert gate.reference is None and gate.startup_samples == []
     # A correctly identified, fresh acquisition can begin qualification.
     assert qualified(gate, sample(sample_ms=2), 100.2, new_sample=False) == ()
     assert len(gate.startup_samples) == 1
 
 
-def test_imu_disabled_by_default_never_creates_unqualified_event():
+def test_simulated_imu_never_creates_physical_event():
     gate = HandlingGate()
     for i in range(15):
         assert gate.observe(sample(acc=(16000, 0, 0)), 100 + i * .15,
-                            qualified=False) == ()
+                            hardware=False) == ()
     assert gate.reference is None
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"calibrated": False}])
-def test_provisional_thresholds_never_seed_pose_or_emit_events(kwargs):
-    gate = HandlingGate()
-    for i in range(8):
-        assert gate.observe(
-            sample(sample_ms=1000 + i), 100 + i * .15, qualified=True, **kwargs,
-        ) == ()
-    for i in range(2):
-        assert gate.observe(
-            sample(acc=(12551, 0, 10531), sample_ms=1010 + i),
-            102 + i * .15, qualified=True, **kwargs,
-        ) == ()
-    assert gate.reference is None
-    assert gate.startup_samples == []
-
-
-def test_calibration_attestation_revocation_preserves_acquisition_fence():
+def test_hardware_source_revocation_preserves_acquisition_fence():
     gate = HandlingGate()
     calibrated(gate)
     previous = (gate.last_boot_id, gate.last_sample_ms, gate.last_shake)
-    assert gate.observe(sample(), 102.0, qualified=True, calibrated=False) == ()
+    assert gate.observe(sample(), 102.0, hardware=False) == ()
     assert gate.reference is None
     assert gate.gyro_bias_dps is None
     assert (gate.last_boot_id, gate.last_sample_ms, gate.last_shake) == previous
 
 
 @pytest.mark.parametrize("value", [1, "true", None])
-def test_calibration_attestation_requires_real_boolean(value):
-    with pytest.raises(ValueError, match="Physically qualified"):
-        HandlingGate().observe(sample(), 100.0, qualified=True, calibrated=value)
+def test_hardware_source_requires_real_boolean(value):
+    with pytest.raises(ValueError, match="Invalid MPU6050"):
+        HandlingGate().observe(sample(), 100.0, hardware=value)
 
 
 def test_imu_requires_eight_still_upright_baseline_reads():
@@ -171,7 +155,7 @@ def test_stationary_gyro_bias_is_estimated_and_used_for_qualified_tilt():
     assert qualified(gate, tilt, 102.0) == ()
     assert qualified(gate, tilt, 102.2) == ("handling_tilt",)
     # Revoking physical qualification invalidates the bias as well as pose.
-    assert gate.observe(sample(), 102.4, qualified=False) == ()
+    assert gate.observe(sample(), 102.4, hardware=False) == ()
     assert gate.reference is None
     assert gate.gyro_bias_dps is None
 
@@ -252,7 +236,7 @@ def test_invalid_qualification_parameters_refuse_events(bad):
     gate = HandlingGate()
     qualified, angle, delta = bad
     with pytest.raises(ValueError):
-        gate.observe(sample(), 1, qualified=qualified,
+        gate.observe(sample(), 1, hardware=qualified,
                      tilt_threshold_deg=angle, shake_delta_mg=delta)
 
 
@@ -324,9 +308,9 @@ def test_missing_or_malformed_imu_source_identity_fails_quiet():
 ])
 def test_malformed_handling_parameters_raise_value_error_without_state_change(field, value):
     gate = HandlingGate()
-    arguments = {"now": 100.0, "qualified": True, "tilt_threshold_deg": 38.0}
+    arguments = {"now": 100.0, "hardware": True, "tilt_threshold_deg": 38.0}
     arguments[field] = value
-    with pytest.raises(ValueError, match="Physically qualified"):
+    with pytest.raises(ValueError, match="Invalid MPU6050"):
         gate.observe(sample(), **arguments)
     assert gate.reference is None
     assert gate.startup_samples == []
@@ -488,7 +472,7 @@ def test_qualification_reenable_rejects_replayed_conversion():
     assert qualified(gate, frame, 100.0, new_sample=False) == ()
     assert len(gate.startup_samples) == 1
     # Physical qualification may be revoked without a WROOM reboot.
-    assert gate.observe(frame, 100.1, qualified=False) == ()
+    assert gate.observe(frame, 100.1, hardware=False) == ()
     assert gate.reference is None and gate.startup_samples == []
     assert gate.last_boot_id == 1 and gate.last_sample_ms == 4000
     for i in range(8):
@@ -499,18 +483,14 @@ def test_qualification_reenable_rejects_replayed_conversion():
     assert len(gate.startup_samples) == 1
 
 
-@pytest.mark.parametrize("disable_kwargs", [
-    {"qualified": False, "calibrated": True},
-    {"qualified": True, "calibrated": False},
-])
-def test_disabled_interval_conversion_cannot_seed_calibration_on_reenable(disable_kwargs):
+def test_disabled_interval_conversion_cannot_seed_calibration_on_reenable():
     """#470: valid telemetry seen while disabled must not seed calibration upon re-enable."""
     gate = HandlingGate()
     assert qualified(gate, sample(sample_ms=4000), 100.0, new_sample=False) == ()
     assert len(gate.startup_samples) == 1
 
-    # Conversion 4001 arrives while qualification/calibration is disabled.
-    assert gate.observe(sample(sample_ms=4001), 100.1, **disable_kwargs) == ()
+    # Conversion 4001 arrives while the source is simulated.
+    assert gate.observe(sample(sample_ms=4001), 100.1, hardware=False) == ()
     assert gate.reference is None and gate.startup_samples == []
     # Replaying cached 4001 after re-enable must not admit startup_samples.
     for idx in range(3):
@@ -542,9 +522,9 @@ def test_disabled_boot_change_and_faults_preserve_cooldown_without_replaying_old
     cooldown_at = gate.last_shake
 
     # Reboot + invalid conversion occur while disabled.
-    assert gate.observe(sample(boot_id=2, sample_ms=10), 102.2, qualified=False) == ()
+    assert gate.observe(sample(boot_id=2, sample_ms=10), 102.2, hardware=False) == ()
     assert gate.observe(sample(boot_id=2, valid=False, sample_ms=11), 102.3,
-                        qualified=False) == ()
+                        hardware=False) == ()
     assert gate.last_shake == pytest.approx(cooldown_at)
 
     # Replaying disabled boot=2 sample or pre-reboot boot=1 cannot seed calibration.
@@ -953,7 +933,7 @@ def test_qualification_revoke_keeps_shake_cooldown():
 
     # Even a temporarily disabled physical profile revokes pose, not the
     # human facing event cooldown. Explicit reset() still starts a new session.
-    assert gate.observe(sample(), 102.2, qualified=False) == ()
+    assert gate.observe(sample(), 102.2, hardware=False) == ()
     assert gate.reference is None
     assert gate.last_shake == pytest.approx(102.15)
     for i in range(8):
@@ -1187,7 +1167,7 @@ def test_hardware_low_g_counter_survives_missing_host_pulse():
     assert qualified(gate, _mpu_native_low_g(2), 103.4) == ()
     assert gate.reference is None
     assert gate.last_low_g_seq == 2
-    assert gate.observe(_mpu_native_low_g(2), 103.5, qualified=False) == ()
+    assert gate.observe(_mpu_native_low_g(2), 103.5, hardware=False) == ()
     assert gate.last_low_g_seq == 2  # requalify cannot replay old event
 
 
@@ -1351,11 +1331,11 @@ def test_stale_delivered_imu_cannot_confirm_handling_tilt():
     calibrated(gate)
     first = canonical_wroom_sample(acc=(12551, 0, 10531), sample_ms=101200)
     assert gate.observe(
-        first, 101.2, qualified=True, calibrated=True, request_elapsed_ms=10,
+        first, 101.2, hardware=True, request_elapsed_ms=10,
     ) == ()
     late = canonical_wroom_sample(acc=(12551, 0, 10531), sample_ms=101400, age=180)
     assert gate.observe(
-        late, 101.4, qualified=True, calibrated=True, request_elapsed_ms=30,
+        late, 101.4, hardware=True, request_elapsed_ms=30,
     ) == ()
     assert gate.reference is None
 
@@ -1492,25 +1472,25 @@ def test_stationary_gate_rejects_moving_or_malformed_servo_command_state():
     }
     for _ in range(8):
         assert gate.observe(
-            sample_with_servo(settled), qualified=True, calibrated=True, now=now,
+            sample_with_servo(settled), hardware=True, now=now,
         ) == ()
     assert gate.reference is not None
 
     moving_grip = dict(settled, grip_target=75)
     assert gate.observe(
-        sample_with_servo(moving_grip), qualified=True, calibrated=True, now=now,
+        sample_with_servo(moving_grip), hardware=True, now=now,
     ) == ()
     assert gate.reference is None
 
     for _ in range(8):
         assert gate.observe(
-            sample_with_servo(settled), qualified=True, calibrated=True, now=now,
+            sample_with_servo(settled), hardware=True, now=now,
         ) == ()
     assert gate.reference is not None
 
     malformed = {"lift": "90", "grip": 40, "lift_target": 90, "grip_target": 40, "attached": False}
     assert gate.observe(
-        sample_with_servo(malformed), qualified=True, calibrated=True, now=now,
+        sample_with_servo(malformed), hardware=True, now=now,
     ) == ()
     assert gate.reference is None
 
