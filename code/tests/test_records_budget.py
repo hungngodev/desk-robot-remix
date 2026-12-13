@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from handbook_links import _assert_local_link
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -466,8 +467,34 @@ def test_full_feature_sections_live_in_their_existing_canonical_files(doc, headi
     assert "docs/blueprint/" not in body
 
 
+def test_decision_log_routes_current_work_to_the_live_ledger():
+    text = (DOCS / "decision-log.md").read_text(encoding="utf-8")
+    rule = text.partition("\n## Continuing recording rule\n")[2].partition("\n## ")[0]
+    repo = "https://github.com/hungngodev/desk-robot-remix"
+    history = (
+        f"{repo}/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81"
+        "/docs/reviews/PARALLEL_CHAT_HANDOFF.md"
+    )
+    assert "](../agents/README.md)" in rule
+    assert f"]({repo}/issues)" in rule
+    assert f"]({repo}/issues)" in (DOCS / "../agents/README.md").read_text(encoding="utf-8")
+    assert f"[read-only history]({history})" in rule
+
+
+def test_local_links_check_fragments_relative_to_the_caller(tmp_path):
+    page = tmp_path / "page.md"
+    page.write_text("## _Power_ & Voice!\n~~~\n## Example\n~~~\n", encoding="utf-8")
+    (tmp_path / "other.md").write_text(
+        "# A/B\n## AB-1\n### AB\n<a name='manual'></a>\n", encoding="utf-8",
+    )
+    for link in ("#power--voice", "other.md#ab", "other.md#ab-2", "other.md#manual"):
+        _assert_local_link(page, link)
+    for link in ("#power-voice", "#example", "other.md#ab-3", "missing.md"):
+        with pytest.raises(AssertionError, match="Broken"):
+            _assert_local_link(page, link)
+
+
 def test_new_canonical_document_links_are_local_and_resolvable():
-    """Check document paths; external URL validity and GitHub anchors are separate."""
     checked = [
         ROOT.parent / "README.md",
         ROOT.parent / "AGENTS.md",
@@ -480,12 +507,8 @@ def test_new_canonical_document_links_are_local_and_resolvable():
     for file in checked:
         text = file.read_text(encoding="utf-8")
         for link in re.findall(r"\]\(([^)\n]+)\)", text):
-            if link.startswith(("https://", "http://", "mailto:", "#")):
-                continue
-            rel = link.split("#", 1)[0]
-            if rel and not rel.startswith("/"):
-                target = (file.parent / rel).resolve()
-                assert target.exists(), f"Broken link in {file}: {link}"
+            if not link.startswith(("https://", "http://", "mailto:", "/")):
+                _assert_local_link(file, link)
 
 
 def test_source_crosswalk_matches_41_original_html_section_ids():
