@@ -977,6 +977,7 @@ async def test_mac_stop_send_failure_reports_uncertain_physical_speaker_lease(
     current.conn_from_mqtt_gateway = False
     current.session_id = "real-session"
     current.clearSpeakStatus = lambda: None
+    bridge.register(current)
     bridge.lease_ids = frozenset({"mac-01"})
     bridge.lease_until = time.monotonic() + 10
 
@@ -996,6 +997,8 @@ async def test_transmit_clears_speaking_status_when_final_stop_fails(bridge, mon
     )
     connection = conn("mac-01")
     bridge.register(connection)
+    bridge.lease_ids = frozenset({connection.device_id})
+    bridge.lease_until = time.monotonic() + 10
     connection.conn_from_mqtt_gateway = False
     cleared = []
     connection.clearSpeakStatus = lambda: cleared.append(True)
@@ -1075,6 +1078,7 @@ async def test_mac_proactive_tts_claims_and_releases_native_speaker_owner(
         websocket=Socket(), session_id="sid",
         clearSpeakStatus=lambda: calls.append(("clear", None)),
     )
+    bridge.register(current)
     bridge.lease_ids = frozenset({"mac-01"})
     bridge.lease_until = time.monotonic() + 30
     await bridge.transmit(
@@ -1157,6 +1161,7 @@ async def test_mac_tts_bridge_orders_controls_with_native_device_lock(
 
     current.websocket = Socket()
     bridge.interrupt_generation[current.device_id] = 0
+    bridge.register(current)
     bridge.lease_ids = frozenset({current.device_id})
     bridge.lease_until = time.monotonic() + 20
     if interrupt_start:
@@ -1216,6 +1221,7 @@ async def test_human_vad_during_tts_start_cannot_send_obsolete_sentence(
 
     monkeypatch.setattr(bridge, "_native_adapter", lambda: None)
     bridge.interrupt_generation["mac-01"] = 0
+    bridge.register(current)
     bridge.lease_ids = frozenset({"mac-01"})
     bridge.lease_until = time.monotonic() + 10
     with pytest.raises(RuntimeError, match="Speech interrupted"):
@@ -5286,3 +5292,229 @@ async def test_b03_expired_claim_stop_failure_retains_owner_and_preserves_peer_p
         )
     assert omni._last_passive_speech_started_at == float("-inf")
     assert bridge.human_speech_active()
+
+
+def _mac_pair(bridge, monkeypatch):
+    """Two registered heads with real /session, /speak, WAV and decoder ownership."""
+    ids, handlers = fleet_handlers(bridge, monkeypatch)
+    first, second = [bridge.connections[device] for device in ids[:2]]
+    for head in (first, second):
+        head.session_id = f"session-{head.device_id}"
+        head.conn_from_mqtt_gateway = False
+        head.clearSpeakStatus = lambda h=head: setattr(h, "client_is_speaking", False)
+        head.sent = []
+
+        async def send(payload, h=head):
+            h.sent.append(payload if isinstance(payload, bytes) else json.loads(payload))
+
+        head.websocket = SimpleNamespace(send=send)
+
+    async def control(head, state, text=None):
+        await head.websocket.send(json.dumps({
+            "type": "tts", "state": state, "session_id": head.session_id,
+            **({"text": text} if text else {}),
+        }))
+
+    monkeypatch.setitem(sys.modules, "core.handle.sendAudioHandle",
+                        SimpleNamespace(send_tts_message=control))
+    monkeypatch.setattr(bridge, "encode_opus", lambda audio: [b"first", b"second"])
+    wav = base64.b64encode(_pcm_wav_bytes([0] * 1920)).decode()
+
+    def speak(head, **kwargs):
+        return handlers["/speak"](body_request({
+            "device_id": head.device_id, "text": f"Only {head.device_id}", "wav_base64": wav,
+            **kwargs,
+        }))
+
+    return first, second, handlers["/session"], speak
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("where,reason", [
+    ("opus", "cancel"), ("tail", "cancel"), ("opus", "deadline"), ("tail", "deadline"),
+    ("opus", "expired"), ("tail", "expired"), ("send", "failed"),
+    ("start", "cancel"), ("lock", "human"), ("lock", "replaced"),
+    ("tail", "human"), ("tail", "complete"),
+])
+async def test_group_speak_flushes_only_interrupted_audio(
+    bridge, monkeypatch, native, where, reason,
+):
+    omni = _load_real_native_omni_for_bridge(monkeypatch) if native else None
+    a, b, session, speak = _mac_pair(bridge, monkeypatch)
+    lock = (omni._external_device_send_lock(a) if native
+            else bridge._fallback_device_send_lock(a.device_id))
+    await session(body_request({"device_ids": [a.device_id, b.device_id], "enabled": True}))
+    grant = _make_claim_grant(
+        bridge, device_id=a.device_id, lease_id=bridge.lease_token, max_age_s=10,
+        started_mono=time.monotonic(), started_cont=bridge.continuous_monotonic(),
+    )
+    gate, resume = asyncio.Event(), asyncio.Event()
+    timeout = asyncio.timeout
+    deadline = timeout(None)
+
+    async def pace(delay):
+        if where == "lock" and not gate.is_set():
+            await lock.acquire()  # Hold the second packet at the device lock.
+            gate.set()
+        elif where == ("tail" if delay == 0.24 else "opus"):
+            gate.set()
+            await resume.wait()
+
+    if where in {"send", "start"}:
+        send = a.websocket.send
+
+        async def broken_send(payload):
+            await send(payload)
+            if where == "start" and len(a.sent) == 1:
+                gate.set()
+                await resume.wait()
+            if payload == b"first":
+                gate.set()
+                raise ConnectionError("partial Opus send")
+
+        a.websocket.send = broken_send
+    monkeypatch.setattr(bridge.asyncio, "sleep", pace)
+    monkeypatch.setattr(bridge.asyncio, "timeout", lambda t: deadline if t == 40 else timeout(t))
+    task = asyncio.create_task(speak(a, claim_grant=grant))
+    try:
+        async with timeout(2):
+            await gate.wait()
+            if reason == "cancel":
+                task.cancel()
+            elif reason == "deadline":
+                deadline.reschedule(0)
+            else:
+                if reason == "expired":
+                    monkeypatch.setattr(bridge, "time", SimpleNamespace(
+                        monotonic=lambda: time.monotonic() + 11, time=time.time,
+                    ))
+                if reason == "human":
+                    a.client_abort = True
+                if reason == "replaced":
+                    bridge.unregister(a)
+                    bridge.register(conn(a.device_id))
+                if where == "lock":
+                    lock.release()
+                resume.set()
+            if reason == "complete":
+                assert json.loads((await task).text)["physical_playback_verified"] is False
+            else:
+                expected = {"cancel": asyncio.CancelledError, "deadline": TimeoutError,
+                            "failed": ConnectionError}.get(reason, RuntimeError)
+                with pytest.raises(expected):
+                    await task
+    finally:
+        resume.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert not b.sent
+    assert not a.client_is_speaking and bridge.active_device_id is None
+    if reason == "replaced":
+        assert a.sent[2:] == [b"first"]  # No send on the retired connection.
+        assert not bridge.connections[a.device_id].client_is_speaking
+        return
+    states = [m["state"] for m in a.sent if isinstance(m, dict)]
+    if where == "start":
+        assert states == ["start", "stop"] and len(a.sent) == 2
+    else:
+        assert states == ["start", "sentence_start", "stop"]
+        assert a.sent[2:-1] == ([b"first", b"second"] if where == "tail" else [b"first"])
+    assert a.sent[-1] == {
+        "type": "tts", "state": "stop", "session_id": a.session_id,
+        **({} if reason == "complete" else {"flush": True}),
+    }
+
+
+@pytest.mark.parametrize("held", ["stop", "owner", "failed", "replaced"])
+async def test_cancelled_group_stop_retires_exact_native_owner(bridge, monkeypatch, held):
+    omni = _load_real_native_omni_for_bridge(monkeypatch)
+    a, b, session, speak = _mac_pair(bridge, monkeypatch)
+    lease = {"device_ids": [a.device_id], "passive": True}
+    await session(body_request({**lease, "enabled": True}))
+    first, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    send = a.websocket.send
+    cleared = asyncio.Event()
+
+    def clear():
+        a.client_is_speaking = False
+        cleared.set()
+
+    a.clearSpeakStatus = clear
+    sleep = asyncio.sleep
+
+    async def pace(delay):
+        if asyncio.current_task() is task:
+            first.set()
+            await release.wait()
+        else:
+            await sleep(0)
+
+    async def hold(payload):
+        await send(payload)
+        if isinstance(payload, str) and json.loads(payload)["state"] == "stop":
+            stopping.set()
+            await release.wait()
+            if held == "failed":
+                raise ConnectionError("cannot confirm STOP")
+
+    monkeypatch.setattr(bridge.asyncio, "sleep", pace)
+    a.websocket.send = hold
+    task = asyncio.create_task(speak(a))
+    try:
+        async with asyncio.timeout(2):
+            await first.wait()
+            started = omni._last_passive_speech_started_at
+            assert not omni.passive_speech_allowed()
+            task.cancel("first")
+            await stopping.wait()
+            if held == "owner":
+                await omni._output_owner_lock.acquire()
+                release.set()
+                await cleared.wait()
+            if held == "replaced":
+                bridge.unregister(a)
+                replacement = conn(a.device_id)
+                bridge.register(replacement)
+            task.cancel("again")
+            await asyncio.sleep(0)
+            assert not task.done() and bridge.speaker_lock.locked()
+            if held == "owner":
+                assert omni._external_speaker_owner == a.device_id
+                omni._output_owner_lock.release()
+            else:
+                assert not await omni.begin_external_speech(b)
+            release.set()
+            with pytest.raises(asyncio.CancelledError, match="first"):
+                await task
+    finally:
+        release.set()
+        if held == "owner" and omni._output_owner_lock.locked():
+            omni._output_owner_lock.release()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert omni._external_speaker_owner is None
+    assert a.sent[-1].get("flush") is True and len(a.sent) == 4
+    assert omni._last_passive_speech_started_at == started
+    assert not b.sent
+    await session(body_request({**lease, "enabled": False}))
+    if held in {"failed", "replaced"}:
+        assert omni._output_owner_unverified == a.device_id
+        assert not await omni.begin_external_speech(b)
+        # Reconnection is not a STOP. Only a fresh flush of A can permit B.
+        current = bridge.connections[a.device_id]
+        current.session_id = "recovery"
+        recovered = []
+
+        async def recover(payload):
+            recovered.append(json.loads(payload))
+
+        current.websocket = SimpleNamespace(send=recover)
+        await omni.send_external_urgent_stop(current)
+        assert recovered == [{
+            "type": "tts", "state": "stop", "session_id": current.session_id, "flush": True,
+        }]
+    await session(body_request({"device_ids": [b.device_id], "enabled": True}))
+    assert json.loads((await speak(b)).text)["device_id"] == b.device_id
+    assert b.sent[1]["text"] == "Only mac-02"
+    assert b.sent[-1]["state"] == "stop" and "flush" not in b.sent[-1]
+    assert len(a.sent) == 4 and omni._last_passive_speech_started_at == started

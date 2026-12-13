@@ -781,7 +781,8 @@ def _silence_wav_bytes(duration_ms: int = 180) -> bytes:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scenario",
-    ["fresh_fuel", "packet_2_expiry", "suspend_expiry", "non_measured_slow"],
+    ["fresh_fuel", "tail_499ms", "tail_501ms", "packet_2_expiry",
+     "suspend_expiry", "non_measured_slow"],
 )
 async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
     fleet, tmp_path, monkeypatch, scenario,
@@ -867,12 +868,24 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
     ):
         monkeypatch.setitem(sys.modules, mod_name, mod_obj)
 
-    base_mono = time.monotonic
-    base_cont = pet_module.continuous_monotonic
+    # Count both 60 ms frames and the 240 ms tail without charging CI scheduling
+    # to the remaining 40 ms of the fresh fuel claim. Leave the event loop clock alone.
+    base_mono = time.monotonic()
+    base_cont = pet_module.continuous_monotonic()
     offsets = [0.0, 0.0]
-    monkeypatch.setattr(pet_module.time, "monotonic", lambda: base_mono() + offsets[0])
-    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: base_cont() + offsets[1])
-    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: base_cont() + offsets[1])
+    clock = SimpleNamespace(monotonic=lambda: base_mono + offsets[0], time=time.time)
+    for module in (pet_module, bridge):
+        monkeypatch.setattr(module, "time", clock)
+        monkeypatch.setattr(module, "continuous_monotonic", lambda: base_cont + offsets[1])
+
+    async def pace(seconds):
+        if seconds == 0.24:
+            seconds += {"tail_499ms": 0.039, "tail_501ms": 0.041}.get(scenario, 0.0)
+        offsets[0] += seconds
+        offsets[1] += seconds
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(bridge, "asyncio", SimpleNamespace(**dict(vars(asyncio), sleep=pace)))
 
     orig_opus = omni.send_external_opus
     opus_calls = [0]
@@ -956,16 +969,18 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
             await conversation.memory_admission.drain()
             states = [json.loads(item)["state"] for item in sent if isinstance(item, str)]
             opus_pkts = [item for item in sent if isinstance(item, bytes)]
-            if scenario in {"fresh_fuel", "non_measured_slow"}:
+            if scenario in {"fresh_fuel", "tail_499ms", "non_measured_slow"}:
                 assert state.last_error is None
                 assert states == ["start", "sentence_start", "stop"]
+                assert "flush" not in json.loads(sent[-1])
                 assert len(opus_pkts) >= 2
                 assert [item.summary for item in memory.recent("robot-01")] == [phrase]
             else:
                 assert states[:2] == ["start", "sentence_start"]
                 assert len(states) >= 3
                 assert all(item == "stop" for item in states[2:])
-                assert len(opus_pkts) == 1
+                assert len(opus_pkts) == (2 if scenario == "tail_501ms" else 1)
+                assert json.loads(sent[2 + len(opus_pkts)])["flush"] is True
                 assert memory.count("robot-01") == 0
                 assert state.spoken == 0
                 assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
