@@ -30,6 +30,10 @@ models or verify physical robot interaction.
 With one simulated robot, `demo` still reports the pickup result. It skips group
 chat and returns `"conversation": []` and `"conversation_skipped_reason": "single_robot"`.
 
+Check the exit code as well as the JSON. The demo exits 1 if pickup did not
+finish with verified simulated placement or the group did not complete all
+turns in order. A failed pickup still leaves the group transcript available for diagnosis.
+
 A session supports two to five distinct IDs. Defaults and hard limits are six
 utterances for two/three, eight for four, ten for five, with a five-minute overall
 timeout. One rolling five-minute allowance is shared by all group sessions,

@@ -431,6 +431,28 @@ def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, ob
     return result
 
 
+def _demo_exit_code(report: dict[str, object], settings: Settings) -> int:
+    pickup = report.get("pickup")
+    if not isinstance(pickup, dict) or pickup.get("state") != "succeeded":
+        return 1
+    result = pickup.get("result")
+    if not isinstance(result, dict) or result.get("placed_visually_verified") is not True:
+        return 1
+
+    participants = [r.id for r in settings.robots[:5]]
+    turns = report.get("conversation")
+    if len(participants) == 1:
+        skipped = report.get("conversation_skipped_reason") == "single_robot"
+        return 0 if skipped and turns == [] else 1
+    if not isinstance(turns, list) or len(turns) != conversation_turns(participants):
+        return 1
+    for index, turn in enumerate(turns):
+        expected = participants[index % len(participants)]
+        if not isinstance(turn, dict) or turn.get("robot_id") != expected:
+            return 1
+    return 0
+
+
 def _status_state(value: object, robot_id: str) -> str | None:
     if not isinstance(value, dict) or value.get("robot_id") != robot_id:
         return None
@@ -506,14 +528,16 @@ def main() -> None:
             # postpone lifespan cleanup and its independent WROOM STOP attempts.
             _run_uvicorn_server(create_app(settings), host=args.host, port=args.port)
             return
+        exit_code = 0
         if args.action == "doctor":
             result = _doctor_report(args, settings)
         elif args.action == "demo":
             result = asyncio.run(demo(settings))
+            exit_code = _demo_exit_code(result, settings)
         else:
             result = asyncio.run(request(args, settings))
-        # Validate status provenance before exposing the payload or claiming success.
-        exit_code = _status_exit_code(result, args.robot) if args.action == "status" else 0
+            if args.action == "status":
+                exit_code = _status_exit_code(result, args.robot)
         print(json.dumps(result, indent=2))
         if exit_code:
             p.exit(exit_code)
