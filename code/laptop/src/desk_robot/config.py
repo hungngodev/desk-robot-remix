@@ -35,12 +35,17 @@ LocalClockTime = Annotated[
 ]
 
 
+def mac_local_hhmm() -> str:
+    """Mac wall time at minute precision, following local zone and DST."""
+    return time.strftime("%H:%M", time.localtime())
+
+
 def quiet_hours_active(schedule: tuple[str, str] | None) -> bool:
     """Use the Mac's real local wall clock, including midnight and DST."""
     if schedule is None:
         return False
     start, end = schedule
-    now = time.strftime("%H:%M", time.localtime())
+    now = mac_local_hhmm()
     if start < end:
         return start <= now < end
     return now >= start or now < end
