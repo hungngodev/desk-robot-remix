@@ -457,6 +457,123 @@ async def test_native_stop_attempts_head_flush_when_wire_bookkeeping_fails(
     assert trace.confirmed_delivery is False
 
 
+@pytest.mark.parametrize(("event", "transition", "sends"), [
+    ("whistle", "absent", 1),
+    ("whistle", "receptive", 1),
+    ("whistle", "refresh", 1),
+    ("whistle", "peer_focus", 1),
+    ("whistle", "focus", 0),
+    ("whistle", "focus_clear", 0),
+    ("whistle", "dismiss", 0),
+    ("whistle", "dismiss_at_send", 0),
+    ("whistle", "withdraw", 0),
+    ("whistle", "expired", 0),
+    ("whistle", "expired_refresh", 0),
+    ("whistle", "wrong_session", 0),
+    ("whistle", "consent", 0),
+    ("scheduled", "receptive", 1),
+    ("scheduled", "focus_clear", 0),
+    ("scheduled", "before_start", 0),
+    ("touch", "focus", 1),
+    ("camera_touch", "focus", 0),
+    ("battery_low", "focus", 1),
+])
+async def test_supplied_receptivity_at_passive_delivery(
+    fleet, tmp_path, monkeypatch, event, transition, sends,
+):
+    from dataclasses import replace
+
+    from desk_robot import pet as pet_module
+
+    now = time.monotonic()
+    monkeypatch.setattr(pet_module, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    entered, release = asyncio.Event(), asyncio.Event()
+    robot_id = "robot-01"
+    ready = ReceptivitySnapshot(
+        source_id="focus-sensor", observed_at=now, expires_at=now + 1,
+        consent_epoch=fleet.camera_consent_generation, connection_epoch=3,
+        deep_focus=False, uncertainty=0.1, reason="available",
+    )
+    focused = replace(ready, deep_focus=True)
+    dismissed = replace(ready, dismissed_until=now + 1)
+
+    class Chat:
+        async def proactive_decision(self, _history, *, tools=None):
+            entered.set()
+            await release.wait()
+            return {"action": "speak", "text": "Want a tiny desk break?", "tool": "none"}
+
+    handoff = []
+
+    class Speaker(SimulatedSpeaker):
+        async def say(self, robot, text, *, permission_check=None):
+            if transition == "dismiss_at_send":
+                pet.update_receptivity(robot_id, dismissed)
+                handoff.append(permission_check())
+            await super().say(robot, text, permission_check=permission_check)
+
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    speaker = Speaker()
+    pet = PetController(
+        fleet, {}, Conversation(fleet, Chat(), speaker, memory=memory),
+        memory, SimpleNamespace(), speech_cooldown=0.0, interaction_cooldown=0.0,
+    )
+    state = pet.states[robot_id]
+    state.enabled, state.generation = True, 3
+    pet.voice_monitor_ready = True
+    try:
+        if transition != "absent":
+            pet.update_receptivity(robot_id, ready)
+        if event == "whistle":
+            assert await pet.observe_sound_event(robot_id, event)
+        elif event == "scheduled":
+            pet._reconsider_activity()
+        else:
+            change = SceneChange("touch" if event == "camera_touch" else event, "Hello", 1.0)
+            assert pet._consider_speech(robot_id, change, 3, camera_derived=event == "camera_touch")
+        task = pet._speech_task
+        assert task is not None
+        if transition != "before_start":
+            await asyncio.wait_for(entered.wait(), timeout=2)
+        if transition == "focus_clear" and event == "whistle":
+            assert not await pet.observe_sound_event(robot_id, "sound_clap")
+            assert state.deferred_speech_candidate is not None
+        if transition in {"focus", "focus_clear", "before_start"}:
+            pet.update_receptivity(robot_id, focused)
+            if transition != "focus":
+                pet.update_receptivity(robot_id, ready)
+        elif transition == "peer_focus":
+            pet.update_receptivity("robot-02", focused)
+        elif transition == "dismiss":
+            pet.update_receptivity(robot_id, dismissed)
+        elif transition == "wrong_session":
+            pet.update_receptivity(robot_id, replace(ready, connection_epoch=4))
+        elif transition == "consent":
+            pet.update_receptivity(robot_id, replace(ready, consent_epoch=ready.consent_epoch + 1))
+        elif transition == "withdraw":
+            pet.update_receptivity(robot_id, None)
+        elif transition.startswith("expired"):
+            now += 1.1
+        if transition in {"refresh", "expired_refresh"}:
+            pet.update_receptivity(robot_id, replace(ready, observed_at=now, expires_at=now + 2))
+        assert state.deferred_speech_candidate is None
+        release.set()
+        await asyncio.wait_for(task, timeout=2)
+        assert entered.is_set() is (transition != "before_start")
+        assert len(speaker.spoken) == state.spoken == sends
+        if transition == "dismiss_at_send":
+            assert handoff == [False]
+        else:
+            assert state.last_error is None
+        if transition == "expired_refresh":
+            assert await pet.observe_sound_event(robot_id, "sound_clap")
+            await asyncio.wait_for(pet._speech_task, timeout=2)
+            assert len(speaker.spoken) == state.spoken == 1
+    finally:
+        release.set()
+        await pet.close()
+
+
 @pytest.mark.asyncio
 async def test_brain_arbiter_regions_receptivity_and_turn_lease_wired_in_pet(fleet, tmp_path):
     entered_gen = asyncio.Event()
