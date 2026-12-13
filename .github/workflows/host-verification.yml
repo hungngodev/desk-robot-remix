@@ -427,12 +427,39 @@ jobs:
             exit 1
           fi
           grep -F 'runtime error: signed integer overflow' "$probe/output"
-      - name: Configure portable C++ tests
-        run: cmake -S code/firmware/body -B /tmp/desk-robot-body-host -DBODY_SANITIZERS=ON -DCMAKE_BUILD_TYPE=Debug
-      - name: Build
-        run: cmake --build /tmp/desk-robot-body-host --parallel 2
-      - name: Run tests
-        run: ctest --test-dir /tmp/desk-robot-body-host --output-on-failure --no-tests=error
+      - name: Run body CTest and check dispatcher coverage in C++11 and C++17
+        shell: python
+        run: |
+          import json, os, subprocess
+          from pathlib import Path
+
+          for std in ("11", "17"):
+              build = Path(os.environ["RUNNER_TEMP"]) / f"body-{std}"
+              subprocess.run(["cmake", "-S", "code/firmware/body", "-B", build,
+                              "-DBODY_SANITIZERS=ON", "-DCMAKE_BUILD_TYPE=Debug",
+                              f"-DCMAKE_CXX_STANDARD={std}", "-DCMAKE_CXX_STANDARD_REQUIRED=ON",
+                              "-DCMAKE_CXX_EXTENSIONS=OFF", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"],
+                             check=True)
+              subprocess.run(["cmake", "--build", build, "--parallel", "2"], check=True)
+              units = json.loads((build / "compile_commands.json").read_text())
+              for target in ("body_tests", "body_control", "cliff_guard", "berry_imu"):
+                  flags = [[arg for arg in unit["command"].split() if arg.startswith("-std=")]
+                           for unit in units if f"CMakeFiles/{target}.dir/" in unit["command"]]
+                  if not flags or any(mode != [f"-std=c++{std}"] for mode in flags):
+                      raise SystemExit(f"Expected C++{std} for {target}, got {flags}")
+
+              exe = str(build / "body_tests")
+              passed = subprocess.check_output([exe], text=True).splitlines()
+              ctest = ["ctest", "--test-dir", build]
+              tests = json.loads(subprocess.check_output(ctest + ["--show-only=json-v1"]))["tests"]
+              cases = [test for test in tests if test["command"][0] == exe]
+              expected = sorted(f"PASS {test['name']}" for test in cases)
+              if not passed or len(passed) != len(set(passed)) or sorted(passed) != expected:
+                  raise SystemExit(f"Dispatcher and CTest disagree: {passed=} {expected=}")
+              for test in cases:
+                  if test["command"] != [exe, test["name"]]:
+                      raise SystemExit(f"Wrong dispatcher arguments: {test}")
+              subprocess.run(ctest + ["--output-on-failure", "--no-tests=error"], check=True)
       - name: Verify every room station C++ test with sanitizers
         run: python3 code/scripts/verify_room_station_host.py
 
