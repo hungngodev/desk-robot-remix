@@ -11454,7 +11454,7 @@ def native_sensor_speech(native, monkeypatch):
             sess._tool_scheduler._clock = lambda: clock[0]
         return sess
 
-    def make_http(reply_text: str, *, sleep_during_model_s: float = 0.0):
+    def make_http(reply_text: str, *, sleep_during_model_s: float = 0.0, scene=None):
         class Response(_JsonResponseBody):
             status = 200
             async def __aenter__(self):
@@ -11475,7 +11475,7 @@ def native_sensor_speech(native, monkeypatch):
             async def __aexit__(self, *args):
                 return None
             async def json(self):
-                return {
+                info = {
                     "robot_id": "robot-01",
                     "model_context": "Current live scene",
                     "raw_media_included": False,
@@ -11487,6 +11487,9 @@ def native_sensor_speech(native, monkeypatch):
                     "transcript_memory_enabled": False,
                     "voice_monitor_ready": True,
                 }
+                if scene is not None:
+                    await scene(info)
+                return info
 
         class Http:
             def get(self, *_a, **_kw):
@@ -11581,6 +11584,115 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
     assert s4.native_tool_audio_queued == 1
 
 
+@pytest.mark.parametrize("recall,stage", [
+    (False, "grace"), (False, "barge"), (False, "fresh"),
+    (False, "scene"), (False, "sleep"), (True, "scene"),
+    (True, "recall"), (True, "fresh"), (True, "revision"),
+])
+async def test_native_battery_at_final_scene_check(
+    native, native_sensor_speech, monkeypatch, recall, stage,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock
+
+    module, _ = native
+    make_session, make_http, clock, prompts = native_sensor_speech
+    session = make_session()
+    session._tool_speech_turn = None  # Let committed ASR reserve the reply.
+    session._live_transcript_enabled = True
+    session._memory_tools_enabled = recall
+    session._schedule_remote_cancel = lambda events: None
+    question = "Do you remember my violin and check your battery?" if recall else "Check your battery"
+    session._pending_audio_commits.append((0, 0))
+    session._socket = MagicMock()
+    session._socket.__aiter__.return_value = [
+        SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+        for event in (
+            {"type": "input_audio_buffer.committed", "item_id": "q", "event": {"turn_id": 0}},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "q", "transcript": question},
+        )
+    ]
+    calls = []
+    power_started = asyncio.Event()
+
+    async def read(_conn, route, payload):
+        calls.append(route)
+        if route == "voice-context":
+            await power_started.wait()
+            if stage == "recall":
+                clock[:] = [64.32, 64.32]
+            return {"robot_id": "robot-01", "private_memory_generation": 4,
+                    "memories": [{"summary": "The violin was in its case."}]}
+        assert route == "power-status"
+        power_started.set()
+        return {"robot_id": "robot-01", "source": "wroom_aux_fuel_gauge_raw_unqualified",
+                "gauge_available": True, "raw_fuel_acquisition_seq": 7,
+                "raw_fuel_age_ms": 300 if stage in {"grace", "barge"} else 25,
+                "reported_soc_centi": 7850, "reported_cell_mv": 3980}
+
+    await _patch_plugins_tools(monkeypatch, read)
+    entered, resume, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def scene(info):
+        info.update(memory_tools_enabled=recall,
+                    private_memory_generation=5 if stage == "revision" else 4)
+        entered.set()
+        await resume.wait()
+
+    reply = "About 78.5 percent." if stage == "fresh" else "I can't verify my battery."
+    if recall:
+        reply = "The violin was in its case. " + reply
+
+    @asynccontextmanager
+    async def client():
+        yield make_http(reply, scene=scene)
+        finished.set()
+
+    monkeypatch.setattr(module.aiohttp, "ClientSession", client)
+    await session._receive_model()
+    grace = _observe_playback_drain(session._readonly_queue, monkeypatch)
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        await asyncio.wait_for(grace.wait(), 2)
+        assert sorted(calls) == (["power-status", "voice-context"] if recall else ["power-status"])
+        if stage == "barge":
+            grace.clear()
+            session._advance_human_turn()
+            await asyncio.wait_for(grace.wait(), 2)  # Back to waiting for a new turn.
+        else:
+            clock[:] = [value + .25 for value in clock]  # The worker's clause grace.
+            if stage not in {"grace", "recall"}:
+                await asyncio.wait_for(entered.wait(), 2)
+                # 25 ms at source + 250 ms grace + 224/225 ms in scene validation.
+                clock[1] = 64.474 if stage == "fresh" else 64.475
+                if stage != "sleep":
+                    clock[0] = clock[1]
+            resume.set()
+            await asyncio.wait_for(finished.wait(), 2)
+        assert not session._turn_sample_times
+        if stage in {"barge", "revision"}:
+            assert not prompts and session.outgoing.empty()
+            return
+        [facts] = prompts
+        assert len(facts) == 1 + recall
+        if recall:
+            assert any(f.get("recollections", [{}])[0].get("summary") == "The violin was in its case."
+                       for f in facts)
+        if stage == "fresh":
+            assert any(f.get("estimated_percent") == 78.5 and f["cell_mv"] == 3980 for f in facts)
+        else:
+            assert {"source": "wroom_fuel_gauge", "available": False,
+                    "stale_reading_discarded": True} in facts
+            assert "78.5" not in json.dumps(facts) and "3980" not in json.dumps(facts)
+        assert session.native_tool_audio_queued == 1 and session.native_tool_speech_errors == 0
+        assert list(session._tool_reply_pending.values()) == [(1, question, reply)]
+    finally:
+        resume.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
     make_session, make_http, clock, prompts = native_sensor_speech
     climate = {"valid": True, "temp_centi": 2100, "rh_centi": 4600, "age_ms": 50}
@@ -11590,8 +11702,10 @@ async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
     estimate = "About 78.5 percent at 3.98 volts."
     unknown = "I cannot verify a reading."
 
-    async def speak(reply, *, queued=1, delay=0, sleep=0, **readings):
+    async def speak(reply, *, queued=1, delay=0, sleep=0, scene=None, **readings):
+        calls = []
         async def call_aux(_conn, route, _payload):
+            calls.append(route)
             assert route == "aux-status"
             return {"robot_id": "robot-01", "climate": {}, "power": {}, **readings}
 
@@ -11602,8 +11716,9 @@ async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
         clock[0] += delay
         clock[1] += delay
         await session._speak_tool_results(
-            make_http(reply, sleep_during_model_s=sleep), "Show sensor readings", facts, 0, 0,
+            make_http(reply, sleep_during_model_s=sleep, scene=scene), "Show sensor readings", facts, 0, 0,
         )
+        assert calls == ["aux-status"] and len(prompts) == 1
         [fact] = prompts.pop()
         assert fact["source"] == "validated_wroom_raw_aux_not_calibrated"
         assert fact["physical_acceptance_verified"] is False
@@ -11628,6 +11743,12 @@ async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
     assert await speak(unknown, power=gauge, delay=0.375) == empty
     await speak(estimate, power=gauge, delay=0.375, queued=0)
     assert await speak(unknown, power={**gauge, "fuel_age_ms": 275}, delay=0.225) == empty
+    async def expire_during_scene(_info):
+        clock[1] = 64.375
+
+    live = await speak(humidity, climate=climate, power=gauge, scene=expire_during_scene)
+    assert live["sht41"]["humidity_centi"] == 4600 and "fuel_gauge" not in live
+
     dock = {"present": True, "valid": True, "charging_verified": False, "seq": 19,
             "age_ms": 20, "left_seated": True, "right_seated": True,
             "input_good": True, "charge_indicated": True}

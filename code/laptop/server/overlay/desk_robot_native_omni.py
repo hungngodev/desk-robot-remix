@@ -1841,41 +1841,29 @@ class NativeOmniSession:
             for source_age_s, started_mono, started_cont in deadlines
         )
 
+    @staticmethod
     def _fresh_facts_for_speech(
-        self,
         facts: list[dict],
-        epoch: int,
-        request_turn: int,
-    ) -> tuple[list[dict], list[tuple[float, float, float]], bool]:
-        """Drop or fail stale fuel readings before synthesis and speech."""
-        deadlines = self._turn_sample_times.get((epoch, request_turn), {})
+        sample_times: dict[int, tuple[dict, tuple[float, float, float]]],
+    ) -> tuple[list[dict], list[tuple[float, float, float]]]:
+        """Keep the unavailable fact even when the gauge was the only requested read."""
         fresh_deadlines: list[tuple[float, float, float]] = []
         filtered: list[dict] = []
-        kept_non_expired = False
         now_mono = time.monotonic()
         now_cont = continuous_monotonic()
         for fact in facts:
-            sample = deadlines.get(id(fact))
-            if sample is None or sample[0] is not fact:
-                filtered.append(fact)
-                kept_non_expired = True
-                continue
-            timing = sample[1]
-            if fuel_sample_fresh(
-                *timing,
-                now_mono=now_mono, now_cont=now_cont,
-            ):
-                filtered.append(fact)
-                fresh_deadlines.append(timing)
-                kept_non_expired = True
-                continue
-            stripped = strip_expired_fuel_from_fact(fact)
-            if not stripped.get("stale_reading_discarded"):
-                kept_non_expired = True
-            filtered.append(stripped)
-        if not kept_non_expired:
-            return [], [], True
-        return filtered, fresh_deadlines, False
+            sample = sample_times.get(id(fact))
+            if sample is not None and sample[0] is fact:
+                if fuel_sample_fresh(*sample[1], now_mono=now_mono, now_cont=now_cont):
+                    fresh_deadlines.append(sample[1])
+                else:
+                    fact = strip_expired_fuel_from_fact(fact)
+            nose = fact.get("as5600_nose")
+            if nose is not None:
+                sample = sample_times.get(id(nose))
+                recheck_nose_reading(fact, sample[1] if sample and sample[0] is nose else None)
+            filtered.append(fact)
+        return filtered, fresh_deadlines
 
     async def _speak_tool_results(
         self, http: aiohttp.ClientSession, transcript: str,
@@ -1893,15 +1881,7 @@ class NativeOmniSession:
             return
         self._tool_answer_started_turn = (epoch, request_turn)
         audio_queued = False
-        facts, fresh_fuel_deadlines, pure_fuel_expired = (
-            self._fresh_facts_for_speech(facts, epoch, request_turn)
-        )
         sample_times = self._turn_sample_times.pop((epoch, request_turn), {})
-        if pure_fuel_expired or not facts:
-            self.native_tool_speech_errors += 1
-            if self._tool_speech_turn == (epoch, request_turn):
-                self._tool_speech_turn = None
-            return
         endpoint = chat_completion_endpoint(self.url)
         # Keep current physical sensor and camera-tool cues alongside the
         # human question; don't force the next model to invent continuity.
@@ -1926,11 +1906,8 @@ class NativeOmniSession:
         if (not self._tool_head_current() or self.closed
                 or self._tool_speech_turn != (epoch, request_turn)):
             return
-        for fact in facts:
-            nose = fact.get("as5600_nose")
-            if nose is not None:
-                sample = sample_times.get(id(nose))
-                recheck_nose_reading(fact, sample[1] if sample and sample[0] is nose else None)
+        # The scene check can outlive a reading. Use the original receipts, not a new clock.
+        facts, fresh_fuel_deadlines = self._fresh_facts_for_speech(facts, sample_times)
         previous_dialogue = self._tool_dialogue_context(time.monotonic())
         try:
             packed_facts = pack_grounded_facts(facts, limit=1800)
