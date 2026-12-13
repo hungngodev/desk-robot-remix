@@ -641,6 +641,17 @@ def _ground_look(result: dict) -> dict | None:
             "interpretation_not_proof": interpretation[:350]}
 
 
+_AUX_SOURCE = "validated_wroom_raw_aux_not_calibrated"
+
+
+def _with_aux_availability(fact: dict) -> dict:
+    if not any(key in fact for key in (
+        "sht41", "bmp280", "apds9960", "fuel_gauge", "dock_pins", "nfc",
+    )):
+        fact["available"] = False
+    return fact
+
+
 def _ground_aux_status(result: dict) -> dict | None:
     if result.get("available") is False:
         return {"source": "wroom_aux", "available": False}
@@ -655,7 +666,7 @@ def _ground_aux_status(result: dict) -> dict | None:
     # a generated spoken response as supposed physical observations.
 
     observed = {
-        "source": "validated_wroom_raw_aux_not_calibrated",
+        "source": _AUX_SOURCE,
         "physical_acceptance_verified": False,
     }
     temp, humidity = climate.get("temp_centi"), climate.get("rh_centi")
@@ -719,7 +730,7 @@ def _ground_aux_status(result: dict) -> dict | None:
     if (isinstance(nfc, dict) and nfc.get("v") is True
             and _measured(nfc.get("e"), 0, 0xffffffff)):
         observed["nfc"] = {"events": nfc["e"]}
-    return observed
+    return _with_aux_availability(observed)
 
 
 def _ground_power_status(result: dict) -> dict | None:
@@ -986,10 +997,21 @@ def fuel_sample_fresh(
     """True only when WROOM age + transport/model/queue/sleep < max_age_s."""
     if not _valid_clock(source_age_s) or not _valid_clock(max_age_s):
         return False
+    if now_mono is None:
+        now_mono = time.monotonic()
+    if started_cont is not None and now_cont is None:
+        now_cont = continuous_monotonic()
     elapsed = elapsed_with_sleep(
         started_mono, started_cont, now_mono=now_mono, now_cont=now_cont,
     )
-    return elapsed is not None and (source_age_s + elapsed) < max_age_s
+    if elapsed is None or source_age_s + elapsed >= max_age_s:
+        return False
+    # Clock subtraction can round the exact expiry down. Also compare both
+    # absolute deadlines using the gauge's original millisecond precision.
+    remaining = (max_age_s * 1000 - source_age_s * 1000) / 1000
+    return now_mono < started_mono + remaining and (
+        started_cont is None or now_cont < started_cont + remaining
+    )
 
 
 def strip_expired_fuel_from_fact(fact: dict) -> dict:
@@ -1000,18 +1022,8 @@ def strip_expired_fuel_from_fact(fact: dict) -> dict:
             "available": False,
             "stale_reading_discarded": True,
         }
-    obs = fact.get("observed")
-    if isinstance(obs, dict) and "fuel_gauge" in obs:
-        trimmed_obs = {k: v for k, v in obs.items() if k != "fuel_gauge"}
-        if not trimmed_obs:
-            return {
-                "source": "wroom_fuel_gauge",
-                "available": False,
-                "stale_reading_discarded": True,
-            }
-        updated = dict(fact)
-        updated["observed"] = trimmed_obs
-        return updated
+    if fact.get("source") == _AUX_SOURCE and "fuel_gauge" in fact:
+        return _with_aux_availability({k: v for k, v in fact.items() if k != "fuel_gauge"})
     return fact
 
 
@@ -1026,17 +1038,16 @@ def _synthetic_fuel_receipt(facts: list[dict]) -> dict | None:
             mv = fact.get("cell_mv")
             if type(pct) in (int, float) and math.isfinite(pct) and type(mv) is int:
                 data["fuel_gauge"] = {"soc_centi": round(pct * 100), "cell_mv": mv}
-        obs = fact.get("observed")
-        if isinstance(obs, Mapping):
-            fg = obs.get("fuel_gauge")
+        elif fact.get("source") == _AUX_SOURCE:
+            fg = fact.get("fuel_gauge")
             if isinstance(fg, Mapping):
                 soc = fg.get("reported_soc_centi")
                 mv = fg.get("reported_cell_mv")
                 if type(soc) is int and type(mv) is int:
                     data["fuel_gauge"] = {"soc_centi": soc, "cell_mv": mv}
-            sht = obs.get("sht41")
-            if isinstance(sht, Mapping) and type(sht.get("rh_centi")) is int:
-                data["sht41"] = {"rh_centi": sht["rh_centi"]}
+            sht = fact.get("sht41")
+            if isinstance(sht, Mapping) and type(sht.get("humidity_centi")) is int:
+                data["sht41"] = {"rh_centi": sht["humidity_centi"]}
     if not data:
         return None
     return {
