@@ -271,8 +271,12 @@ async def test_pickup_does_not_report_success_without_verified_placement(setting
         await c.operator_arm("robot-01")
         job = c.pickup("robot-01", "key")
         await c.tasks[job.id]
-        assert openings == 2
+        assert openings == 2, job.error
         assert job.state == "failed"
+        if fault == "vanished_on_release":
+            assert "Lost or ambiguous target" in job.error
+        else:
+            assert "Placement unverified: object not stable on calibrated ground" in job.error
         assert job.result is None
         assert head.commands[-1] == "halt"
     finally:
