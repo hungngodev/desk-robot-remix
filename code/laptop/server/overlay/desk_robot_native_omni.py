@@ -147,6 +147,7 @@ MAX_OUTGOING_AUDIO_BYTES = 384_000
 # 16 kHz mono PCM16: 32 bytes per millisecond.
 _PCM16K_BYTES_PER_MS = 32
 _END_OF_TURN_SILENCE_MS = 300
+_MIC_QUEUE_MAX_AGE_S = 1.5
 # Bound single Opus sends to one 60 ms frame so urgent flush_head() can reach
 # the head within the 120 ms digital barge-in cutoff (not physical acoustic proof).
 _OPUS_SEND_TIMEOUT_S = 0.06
@@ -448,6 +449,7 @@ class MicFrame:
     pcm16k: bytes
     speech: bool
     received_at: float
+    peer_turn: object | None = None
 
 
 @dataclass(frozen=True)
@@ -542,6 +544,8 @@ class NativeOmniSession:
         self.latest_frame_time = 0.0
         self._tasks: list[asyncio.Task] = []
         self._pending_cancels: set[asyncio.Task] = set()
+        self._peer_stops: set[asyncio.Task] = set()
+        self._peer_turn: object | None = None
         self._socket = None
         self._socket_lock = asyncio.Lock()
         # One stable lock per physical XIAO device, shared before, during and
@@ -691,7 +695,7 @@ class NativeOmniSession:
             return
         try:
             received_at = time.monotonic()
-            self.incoming.put_nowait(MicFrame(pcm, speech, received_at))
+            self.incoming.put_nowait(MicFrame(pcm, speech, received_at, self._peer_turn))
             self._last_mic_received_at = received_at
         except asyncio.QueueFull:
             # Never quietly drop a block of live speech and then hallucinate
@@ -2780,10 +2784,24 @@ class NativeOmniSession:
     async def _send_mic(self) -> None:
         while not self.closed:
             packet = await self.incoming.get()
+            # A peer onset already admitted on this loop owns the old turn.
+            # Keep capturing PCM, but do not advance this session's next turn
+            # between wire.interrupt() and its two matching remote epoch steps.
+            if self._peer_stops:
+                try:
+                    age = time.monotonic() - packet.received_at
+                    async with asyncio.timeout(_MIC_QUEUE_MAX_AGE_S - age):
+                        while self._peer_stops:
+                            await asyncio.wait(self._peer_stops)
+                except TimeoutError:
+                    self.fail("Native microphone packet expired during peer cancellation")
+                    return
+            if self.closed:
+                return
             # If the realtime socket stalls, queued audio is historical,
             # not a new human voice turn. Do not replay it as fresh speech
             # to the duplex thinker after the connection recovers.
-            if not 0 <= time.monotonic() - packet.received_at <= 1.5:
+            if not 0 <= time.monotonic() - packet.received_at <= _MIC_QUEUE_MAX_AGE_S:
                 self.fail("Native microphone packet expired in input queue")
                 return
             # Upstream vLLM-Omni rejects MiniCPM instruction edits after handshake.
@@ -2796,7 +2814,8 @@ class NativeOmniSession:
                 self._clear_overlap_state(revoke_consent=True)
                 clear_preroll_for_device(self.device, "privacy_revoked")
             was_talking = self._user_was_talking
-            if packet.speech:
+            # Keep pre-onset PCM in the transport, but it cannot open a new turn.
+            if packet.speech and packet.peer_turn is self._peer_turn:
                 self._last_human_speech_at = time.monotonic()
                 self._user_was_talking = True
                 if not was_talking:
@@ -2854,6 +2873,8 @@ class NativeOmniSession:
             if event.get("video_frames"):
                 self._last_video_sent_receipt_us = receipt
                 self.video_frames_forwarded += 1
+            if packet.peer_turn is not self._peer_turn:
+                continue  # An onset during send retired this packet's commit authority.
             if packet.speech:
                 self._silent_pcm_ms = 0
             elif was_talking:
@@ -3593,7 +3614,7 @@ class NativeOmniSession:
             except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError) as exc:
                 self.fail(f"Native model interrupt failed: {type(exc).__name__}")
 
-    def _schedule_remote_cancel(self, events: tuple[dict, ...]) -> None:
+    def _schedule_remote_cancel(self, events: tuple[dict, ...]) -> asyncio.Task | None:
         """After physical flush, free the shared five pet audio floor fast."""
         if not self.connected or self.closed:
             return
@@ -3603,6 +3624,7 @@ class NativeOmniSession:
         task = asyncio.create_task(self._cancel_remote(events))
         self._pending_cancels.add(task)
         task.add_done_callback(self._pending_cancels.discard)
+        return task
 
     async def barge(self) -> None:
         """The actual XIAO gets its flush before remote model cancellation."""
@@ -4287,7 +4309,7 @@ async def flush_head(
                 pass
 
 
-async def preempt_others_for_human(source_device: str) -> None:
+def preempt_others_for_human(source_device: str):
     """Silence every other native model concurrently when any human speaks.
 
     An idle model may already have queued audio before its TTS START event.
@@ -4295,7 +4317,6 @@ async def preempt_others_for_human(source_device: str) -> None:
     WebSocket must not delay other pets' independent local flush requests.
     The shared speaker claim clears only after its own abort succeeds.
     """
-    global _output_owner, _output_owner_unverified
     import desk_robot_bridge as bridge
 
     # Native audio cancellation alone does NOT stop the Mac's proactive
@@ -4321,14 +4342,54 @@ async def preempt_others_for_human(source_device: str) -> None:
         (device, session) for device, session in list(_sessions.items())
         if device != source_device and not session.closed
     ]
+
+    # Reserve each exact session synchronously in the bridge's VAD callback.
+    # A second head can supply its entire onset before a scheduled fanout runs.
+    attempts = []
+    for device, session in peers:
+        session._peer_turn = object()
+        session._user_was_talking = False
+        session._silent_pcm_ms = 0
+        task = asyncio.create_task(_preempt_peer(device, session, bridge.connections.get(device)))
+        session._peer_stops.add(task)
+        task.add_done_callback(session._peer_stops.discard)
+        attempts.append(task)
+    return _finish_peer_stops(peers, attempts, external, external_device)
+
+
+async def _preempt_peer(device: str, session: NativeOmniSession, connection) -> bool:
+    global _output_owner
+    import desk_robot_bridge as bridge
+
+    if (_sessions.get(device) is not session or session.closed
+            or bridge.connections.get(device) is not connection):
+        return False
+    try:
+        events = await session._invalidate_head_first()
+    except (Exception, asyncio.CancelledError):
+        # The local wire may already require two remote epoch advances.
+        # A recovered head STOP alone cannot resynchronize that session.
+        session.fail("Peer preemption failed before remote cancellation")
+        raise
+    remote = session._schedule_remote_cancel(events)
+    if remote is not None:
+        session._peer_stops.add(remote)
+        remote.add_done_callback(session._peer_stops.discard)
+    async with _output_owner_lock:
+        if (_sessions.get(device) is session and bridge.connections.get(device) is connection
+                and _output_owner == device and _output_owner_unverified != device):
+            _output_owner = None
+    return True
+
+
+async def _finish_peer_stops(peers, attempts, external, external_device) -> None:
+    global _output_owner, _output_owner_unverified
+    import desk_robot_bridge as bridge
+
     # A disconnected head can hang inside its physical STOP send. Bound the
     # whole fleet wait instead of holding the human's interrupt callback
     # indefinitely. Timed-out peers retain their speaker lease: cancellation
     # of a Python task is never proof that a decoder stopped.
-    attempts = [
-        asyncio.create_task(session._invalidate_head_first())
-        for _, session in peers
-    ]
     done: set[asyncio.Task] = set()
     try:
         if attempts:
@@ -4342,15 +4403,14 @@ async def preempt_others_for_human(source_device: str) -> None:
                     else completed.exception()
                 )
     safely_invalidated: set[str] = set()
-    for (device, session), task in zip(peers, attempts, strict=True):
+    for (device, _), task in zip(peers, attempts, strict=True):
         if task not in done or task.cancelled():
             continue  # A failed or timed-out STOP is not physical acceptance.
         try:
-            events = task.result()
+            if task.result():
+                safely_invalidated.add(device)
         except Exception:
             continue
-        safely_invalidated.add(device)
-        session._schedule_remote_cancel(events)
 
     # If no live native session owns this Mac speaker, no native session
     # invalidation could have flushed its physical head. Still send urgent
@@ -4419,10 +4479,6 @@ async def preempt_others_for_human(source_device: str) -> None:
                         if _output_owner == uncertain_id:
                             _output_owner = None
                         _output_owner_unverified = None
-    async with _output_owner_lock:
-        if (_output_owner in safely_invalidated
-                and _output_owner_unverified != _output_owner):
-            _output_owner = None
 
 
 async def _retire_opt_out_session(device: str, session: NativeOmniSession) -> None:
