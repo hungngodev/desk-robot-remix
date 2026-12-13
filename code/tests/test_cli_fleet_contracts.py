@@ -1,6 +1,7 @@
 """Consolidated cli fleet contract tests."""
 
 import json
+import os
 import random
 import re
 import signal
@@ -28,6 +29,98 @@ from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from fastapi.testclient import TestClient
 
 # --- Merged from test_cli_demo_startup.py ---
+
+@pytest.fixture(params=["simulation.toml", "fleet.simulation.toml"])
+def demo_config(tmp_path, request):
+    source = cli.ROOT / "config"
+    config = tmp_path / request.param
+    config.write_text(
+        'memory_dir = "memory"\ntrials_file = "trials.csv"\n' + (source / config.name).read_text()
+    )
+    calibration = "calibration.simulation.json"
+    (tmp_path / calibration).write_bytes((source / calibration).read_bytes())
+    return config
+
+
+@pytest.mark.parametrize("contents,mode,explicit", [
+    (None, None, False),
+    ("broken", 0o600, False),
+    ("DESK_ROBOT_DEMO_MARKER=test", 0o644, False),
+    ("DESK_ROBOT_DEMO_MARKER=test", 0o600, False),
+    ("broken", 0o600, True),
+])
+def test_demo_dispatch_skips_private_file(
+    demo_config, monkeypatch, contents, mode, explicit,
+):
+    env = demo_config.with_name("explicit.env" if explicit else "local.env")
+    if contents is not None:
+        env.write_text(contents)
+        env.chmod(mode)
+    args = ["desk-robot", "--config", str(demo_config)]
+    if explicit:
+        args.extend(["--secrets", str(env)])
+    monkeypatch.setattr(sys, "argv", [*args, "demo"])
+    monkeypatch.delenv("DESK_ROBOT_DEMO_MARKER", raising=False)
+    monkeypatch.setattr(cli, "read_private_env", lambda _: pytest.fail("demo read credentials"))
+
+    class DemoStarted(Exception):
+        pass
+
+    async def start(settings):
+        assert settings.mode == "simulation"
+        raise DemoStarted
+
+    monkeypatch.setattr(cli, "demo", start)
+    with pytest.raises(DemoStarted):
+        cli.main()
+    assert os.getenv("DESK_ROBOT_DEMO_MARKER") is None
+
+
+def test_demo_cli_with_private_file_still_runs_offline(demo_config, monkeypatch, capsys):
+    env = demo_config.with_name("local.env")
+    env.write_text("DESK_ROBOT_DEMO_MARKER=test")
+    env.chmod(0o600)
+    monkeypatch.delenv("DESK_ROBOT_DEMO_MARKER", raising=False)
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "--config", str(demo_config), "demo"])
+    cli.main()
+    report = json.loads(capsys.readouterr().out)
+    assert report["mode"] == "simulation" and report["physical_acceptance_pass"] is False
+    assert report["pickup"]["state"] == "succeeded"
+    assert len(report["conversation"]) == (6 if demo_config.name == "simulation.toml" else 10)
+    assert os.getenv("DESK_ROBOT_DEMO_MARKER") is None
+
+
+def test_demo_rejects_hardware_before_env_or_runtime(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "demo"])
+    monkeypatch.setattr(cli, "read_private_env", lambda _: pytest.fail("demo read credentials"))
+    monkeypatch.setattr(cli.Runtime, "create", lambda _: pytest.fail("demo started hardware"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    assert "Demo requires the simulation config" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", [["serve"], ["status", "robot-01"]])
+@pytest.mark.parametrize("contents,mode,error", [
+    ("broken", 0o600, "malformed"), ("DESK_ROBOT_DEMO_MARKER=test", 0o644, "owner-only"),
+])
+def test_simulation_service_keeps_private_file_checks(
+    demo_config, monkeypatch, capsys, command, contents, mode, error,
+):
+    def unexpected_dispatch(*args, **kwargs):
+        pytest.fail("Invalid private file reached server or client dispatch")
+
+    env = demo_config.with_name("local.env")
+    env.write_text(contents)
+    env.chmod(mode)
+    monkeypatch.setattr(cli, "_run_uvicorn_server", unexpected_dispatch)
+    monkeypatch.setattr(cli, "request", unexpected_dispatch)
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "--config", str(demo_config), *command])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 1
+    assert error in capsys.readouterr().err
+
 
 @pytest.mark.asyncio
 async def test_demo_awaits_runtime_factory(settings, monkeypatch):

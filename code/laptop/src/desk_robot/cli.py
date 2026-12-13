@@ -329,7 +329,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Desk robot setup and supervised controls")
     p.add_argument("--config", type=Path, default=ROOT / "config/robots.example.toml")
     p.add_argument("--secrets", type=Path,
-                   help="Private credentials file (default: local.env beside --config)")
+                   help="Private file (default: local.env beside --config); ignored by demo")
     p.add_argument("--url", default="http://127.0.0.1:8765")
     sub = p.add_subparsers(dest="action", required=True)
     setup = sub.add_parser("setup", help="Guide local USB installation setup without arming")
@@ -557,13 +557,14 @@ def main() -> None:
             print(json.dumps(run_imu_setup(args.port), indent=2))
             return
         settings = load_settings(args.config)
-        if args.secrets is None:
-            args.secrets = args.config.resolve().with_name("local.env")
-        if args.action == "secrets":
-            count = write_secrets(args.secrets, settings, add_missing=args.add_missing)
-            print(f"Added {count} private credentials at {args.secrets}; values hidden")
-            return
-        load_env(args.secrets)
+        if args.action != "demo":
+            if args.secrets is None:
+                args.secrets = args.config.resolve().with_name("local.env")
+            if args.action == "secrets":
+                count = write_secrets(args.secrets, settings, add_missing=args.add_missing)
+                print(f"Added {count} private credentials at {args.secrets}; values hidden")
+                return
+            load_env(args.secrets)
         if args.action == "serve":
             from .api import create_app
 
