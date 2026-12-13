@@ -91,6 +91,19 @@ def _select_indices(
     reserve(lambda cue: cue[1]["channel"] == "sensor" and cue[1]["kind"] in direct_kinds)
     for channel in ("tool", "sensor", "room_station", "robot_speech", "sensor_history", "camera"):
         reserve(lambda cue, channel=channel: cue[1]["channel"] == channel)
+    # The composer collapses repeated camera and touch cues. Reserve the
+    # latest handling edge before optional recency fill. If it's a putdown,
+    # the newest tilt must precede it; both remain independent observations.
+    for index in newest:
+        if len(selected) >= limit:
+            break
+        entry = items[index][1]
+        if entry["channel"] == "sensor" and entry["kind"] in {"handling_tilt", "stable_putdown"}:
+            selected.add(index)
+            if entry["kind"] == "stable_putdown":
+                reserve(lambda cue: cue[1]["channel"] == "sensor"
+                        and cue[1]["kind"] == "handling_tilt")
+            break
     for index in newest:
         if len(selected) >= limit:
             break
