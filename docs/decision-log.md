@@ -76,8 +76,12 @@ This is a **planning commitment**, not approval of an exact untested IP5306 boar
 ## Continuing recording rule
 
 Record meaningful decisions, rationale, source/terms and superseded choices in
-these canonical GitHub documents and the repository [parallel chat handoff](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/reviews/PARALLEL_CHAT_HANDOFF.md);
-update inventory only from actual reports. GitHub remains the common source
+these canonical GitHub documents. Track assignments and evidence in
+[GitHub Issues](https://github.com/hungngodev/desk-robot-remix/issues),
+indexed by [agents/README.md](../agents/README.md).
+The parallel chat handoff is [read-only history](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/reviews/PARALLEL_CHAT_HANDOFF.md).
+
+Update inventory only from actual reports. GitHub remains the common source
 of truth for separate coding agents and chats. External memory systems such as
 Cognee, Mem0, Notion or Obsidian are **optional**, never a prerequisite to
 reading or updating the project. Do not copy credentials, raw microphone/video

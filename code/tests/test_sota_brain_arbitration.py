@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
+from copy import deepcopy
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -513,6 +515,54 @@ def test_atomic_room_timeline_stamp_rejects_detached_after_disconnect(fleet, tmp
     assert consent.room_generation is None
 
 
+@pytest.mark.parametrize("case", [
+    "unknown", "foreign", "category", "stale", "declined", "engaged", "cancelled", "expired",
+])
+def test_b02_engagement_only_settles_the_matching_open_bid(case):
+    tracker = ProactiveBidTracker()
+    owner, peer = "robot-01", "robot-02"
+    for robot in (owner, peer):
+        tracker.record_decline(robot, "scene", 9.0)
+        tracker.record_decline(robot, "scene", 10.0)
+        tracker.record_bid(
+            bid_id=robot + ":bid", robot_id=robot, category="scene", generation=2,
+            response_seeking=True, delivery_confirmed=True, voice_monitored=True,
+            user_present=True, issued_at=11.0, response_window_s=30.0 if robot == owner else 60.0,
+        )
+    bid = tracker.active_bid_for_robot(owner)
+    other = tracker.active_bid_for_robot(peer)
+    assert bid and other
+    assert tracker._fleet_streak == 4
+    assert tracker.streak(owner, "scene") == tracker.streak(peer, "scene") == 2
+
+    if case == "declined":
+        assert tracker.record_decline(
+            owner, "scene", 12.0, bid_id=bid.bid_id, current_generation=2,
+        ) > 0
+    elif case == "engaged":
+        assert tracker.record_engagement(owner, "scene", bid_id=bid.bid_id, current_generation=2)
+        assert tracker.streak(owner, "scene") == 1 and tracker.streak(peer, "scene") == 2
+        assert tracker._fleet_streak == 3 and tracker._fleet_blocked_until == -math.inf
+        assert tracker._blocked_until == {(owner, "scene"): -math.inf, (peer, "scene"): 250.0}
+    elif case == "cancelled":
+        assert tracker.cancel_neutral(bid.bid_id)
+    elif case == "expired":
+        assert tracker.finalize_unanswered(bid.bid_id, 41.0, current_generation=2)
+
+    closed = case in {"declined", "engaged", "cancelled", "expired"}
+    assert bid.finalized is closed
+    # Snapshot the records too: mutating a bid in place must not change the expected state.
+    before = deepcopy(vars(tracker))
+    assert tracker.record_engagement(
+        peer if case == "foreign" else owner, "touch" if case == "category" else "scene",
+        bid_id="unknown" if case == "unknown" else bid.bid_id,
+        current_generation=1 if case == "stale" else 2,
+    ) is False
+    assert vars(tracker) == before
+    assert tracker.active_bid_for_robot(owner) is (None if closed else bid)
+    assert tracker.active_bid_for_robot(peer) is other
+
+
 def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
     """DRX-2392 / #340: enforce bid identity/generation scope and restart idle decay."""
     tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0)
@@ -521,13 +571,6 @@ def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
         response_seeking=True, delivery_confirmed=True, voice_monitored=True,
         user_present=True, issued_at=100.0, response_window_s=30.0,
     )
-    # Wrong category or stale generation cannot resolve bid_id.
-    assert tracker.record_engagement(
-        "robot-01", "touch", bid_id="b1", current_generation=2,
-    ) is False
-    assert tracker.record_engagement(
-        "robot-01", "scene", bid_id="b1", current_generation=1,
-    ) is False
     assert tracker.record_decline(
         "robot-01", "scene", 105.0, bid_id="unknown-bid", current_generation=2,
     ) == 0.0
@@ -771,8 +814,12 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         rt._voice_turn_generations = {"robot-01": 1}
         pet = rt.pet
         pet.voice_monitor_ready = True
-        pet.states["robot-01"].enabled = True
-        pet.states["robot-01"].generation = 1
+        for robot in ("robot-01", "robot-02"):
+            pet.states[robot].enabled = True
+            pet.states[robot].generation = 1
+
+        sending, release, interrupted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        release.set()
 
         class ConfirmSpeaker(SimulatedSpeaker):
             last_playback_confirmed = True
@@ -791,11 +838,18 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
                     return
                 if callable(transmission_started):
                     transmission_started()
+                if not release.is_set():
+                    sending.set()
+                    await release.wait()
                 self.spoken.append((robot.id, text))
+
+            async def interrupt(self, robot):
+                interrupted.set()
 
         lines = iter([
             "Want me to check your desk?",
             "Should I check your battery?",
+            "Would you like a desk update?",
             "Want me to look for your keys?",
         ])
 
@@ -857,6 +911,23 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         pet.proactive_bids._blocked_until.clear()
         pet.proactive_bids._fleet_blocked_until = -math.inf
         pet._group_last_spoken = -math.inf
+
+        # Voice onset must retire in-flight speech without scoring it as a reply.
+        release.clear()
+        assert pet._consider_speech("robot-01", SceneChange("person", "At desk", 1.0), 1)
+        try:
+            await asyncio.wait_for(sending.wait(), timeout=2)
+            pending = pet.proactive_bids.active_bid_for_robot("robot-01")
+            assert pending is not None and not interrupted.is_set()
+            await asyncio.wait_for(rt._on_voice_interrupt("robot-01", "speech_start"), timeout=2)
+            assert interrupted.is_set() and pending.finalized
+            assert pet.proactive_bids.streak("robot-01", "person") == 1
+        finally:
+            release.set()
+        await rt._on_voice_interrupt("robot-01", "speech_end")
+
+        # The answer below belongs to a fresh, completed question, not the interrupted one.
+        pet._group_last_spoken = -math.inf
         now3 = time_mod.monotonic()
         cont3 = continuous_monotonic()
         await pet._speak(
@@ -864,6 +935,21 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
             offered_at=now3, offered_continuous_at=cont3,
             camera_derived=False,
         )
+        current = pet.proactive_bids.active_bid_for_robot("robot-01")
+        assert current is not None and current.delivery_confirmed
+
+        async def saved_bids():
+            if pet._cooldown_persist_task is not None:
+                await pet._cooldown_persist_task
+            path = fleet.memory_dir / ".fleet_speech_cooldowns.json"
+            return json.loads(path.read_text()).get("proactive_bids")
+
+        saved = await saved_bids()
+        assert saved["fleet_streak"] == 1
+        assert pet.observe_human_response("robot-02", "Yes", bid_id=current.bid_id) is None
+        assert pet.observe_human_response("robot-01", "Yes", bid_id=pending.bid_id) is None
+        assert await saved_bids() == saved
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is current
         now3_us = int(time_mod.monotonic() * 1_000_000)
         resp2 = await client.post(
             "/v1/pet/robot-01/omni-heard",
@@ -877,6 +963,9 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
             },
         )
         assert resp2.status_code == 200
+        assert current.finalized and await saved_bids() is None
+        assert pet.observe_human_response("robot-01", "Yes", bid_id=current.bid_id) is None
+        assert await saved_bids() is None
         assert pet.proactive_bids.streak("robot-01", "person") == 0
         assert pet.proactive_bids.active_bid_for_robot("robot-01") is None
 

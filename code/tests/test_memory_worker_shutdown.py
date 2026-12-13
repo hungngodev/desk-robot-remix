@@ -59,6 +59,50 @@ def test_cancelled_queued_write_survives_drain_and_close(tmp_path):
     asyncio.run(run())
 
 
+def test_close_joins_admitted_write(tmp_path, monkeypatch):
+    path = tmp_path / "memory.sqlite3"
+    writer = OptionalMemoryWriter(1)
+    inserted, closing_pool, release = Event(), Event(), Event()
+    shutdown = writer._executor.shutdown
+
+    def persist():
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE memories (value TEXT)")
+            db.execute("INSERT INTO memories VALUES ('joined')")
+            inserted.set()
+            assert release.wait(5), "Test did not release the transaction"
+
+    def observed_shutdown(*args, **kwargs):
+        closing_pool.set()
+        return shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(writer._executor, "shutdown", observed_shutdown)
+
+    async def run():
+        write = asyncio.create_task(writer.run(persist))
+        closed = None
+        try:
+            assert await asyncio.to_thread(inserted.wait, 2)
+            closed = asyncio.get_running_loop().run_in_executor(None, writer.close)
+            assert await asyncio.to_thread(closing_pool.wait, 2)
+            done, _ = await asyncio.wait({closed}, timeout=0.1)
+            assert not done, "close returned before the admitted write could commit"
+
+            release.set()
+            await asyncio.wait_for(closed, 2)
+            with closing(sqlite3.connect(path)) as db:
+                assert db.execute("SELECT value FROM memories").fetchall() == [("joined",)]
+            await asyncio.wait_for(write, 2)
+        finally:
+            release.set()
+            await asyncio.to_thread(shutdown, wait=True)
+            await asyncio.gather(write, return_exceptions=True)
+            if closed is not None:
+                await asyncio.gather(closed, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_drain_waits_for_real_sqlite_write_without_blocking_loop(tmp_path):
     path = tmp_path / "memory.sqlite3"
     with closing(sqlite3.connect(path)) as db, db:

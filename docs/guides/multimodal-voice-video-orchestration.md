@@ -497,18 +497,58 @@ voice_vision_tools_enabled = true
 
 Restart the existing Mac runtime and pinned Xiaozhi server after updating their config. The xinnan server overlay registers `desk_robot_look` via its existing function registry and calls `POST /v1/pet/{id}/look`; the model prompt explicitly instructs tool use only for real human questions. The same `DESK_ROBOT_TOOL_TOKEN` already used by the existing pickup/status tools authenticates this read-only path.
 
-For a local **operator** camera test, with the actual robot connected:
+### Check one pet’s camera from the Mac
+
+Use [curl 7.76.0 or newer](https://curl.se/docs/manpage.html#--fail-with-body).
+Replace `robot-01` with the configured ID in both commands. Set
+`DESK_ROBOT_API_TOKEN` privately and leave shell tracing off. The pipe passes
+the operator header on stdin, not in curl’s argument list.
+
+Run each block separately. Read the JSON and check `echo $?` immediately
+after each command. HTTP errors here give curl exit 22 **and** a response
+body; the older `-fsS` hides that body. Exit 0 does not prove a working camera.
+
+**1. Check status without requesting an image.**
 
 ```sh
-curl -fsS http://127.0.0.1:8765/v1/pet/robot-01/vision-status \
-  -H "Authorization: Bearer $DESK_ROBOT_API_TOKEN"
-curl -fsS -X POST http://127.0.0.1:8765/v1/pet/robot-01/look \
-  -H "Authorization: Bearer $DESK_ROBOT_API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"question":"What am I holding in front of you?"}'
+printf 'Authorization: Bearer %s\n' "$DESK_ROBOT_API_TOKEN" | \
+  curl -q --noproxy '*' --fail-with-body -sS -H @- \
+    http://127.0.0.1:8765/v1/pet/robot-01/vision-status
 ```
 
-If `voice_vision_tools_enabled = false` or no model is installed, spoken camera questions return an explicit error, not a fabricated scene. Neither opt-in nor model selection turns on autonomous locomotion. Opt into proactive camera remarks separately using the existing operator `/v1/pet/{id}/start` endpoint.
+Check `robot_id`. HTTP 200 with `available: false` means no vision runtime.
+With a runtime, `available` is absent. Compare `camera_stream_task_active`
+with `camera_stream_connected`: a running task can be disconnected. Inspect
+`frames_in_ram` and `software_timings`; `multimodal_model_configured` only
+means a model is named. A direct look can take a snapshot without a stream.
+
+**2. Ask one question only with explicit camera consent** and
+`voice_vision_tools_enabled = true`. This POST may capture a new frame.
+
+```sh
+printf 'Authorization: Bearer %s\n' "$DESK_ROBOT_API_TOKEN" | \
+  curl -q --noproxy '*' --fail-with-body -sS -H @- \
+    http://127.0.0.1:8765/v1/pet/robot-01/look \
+    -H "Content-Type: application/json" \
+    -d '{"question":"What am I holding in front of you?"}'
+```
+
+On HTTP 200, check `robot_id`, `answer`, `frames_used`, `latest_frame_age_ms`
+and `source`. “I can't tell from my camera right now.” is an abstention
+(recorded as `observation_unavailable`), not an identification. Neither
+response proves exposure time, synchronization or playback, or authorizes
+motion or charging.
+
+| HTTP | What to check |
+|---|---|
+| 400 | Missing camera opt-in or model configuration, or question too short after trimming. |
+| 422 | Request schema: send a JSON `question` string of 3–280 characters. |
+| 409 | No runtime, a superseded question or a look failure. This includes `HeadError` caught as `RuntimeError` inside `look` and vision model timeouts. |
+| 503 | A head error or timeout reached the global handler, e.g. a snapshot deadline. |
+
+Read `error` or `detail` before acting. Do not automatically retry a stale
+question or change permissions to clear an error. Proactive camera remarks
+are separate from a direct look; the operator uses `/v1/pet/{id}/start`.
 
 ## Real physical acceptance still required
 

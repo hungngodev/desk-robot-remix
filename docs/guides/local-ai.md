@@ -31,12 +31,17 @@ uv venv ../.tools/speech-env --python 3.11
 uv pip install --python ../.tools/speech-env/bin/python -r laptop/server/build/xiaozhi/main/xiaozhi-server/requirements.txt
 ```
 
-The pinned upstream asks for torch 2.2.2/numpy 1.26.4. Do not mix these with the
-coordinator's environment. Installation has not been run here; report dependency
-errors explicitly before changing pins. Upstream also requires FFmpeg and Opus
-libraries. Follow its [deployment guide](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/main/docs/Deployment.md)
-for macOS dependencies and SenseVoiceSmall `model.pt` placement. Existing model
-configuration/tokenizer files are present; model weights are not.
+Use the overlay and its isolated Python 3.11 speech environment above, not
+upstream’s Python 3.10 conda recipe. Keep the server’s pinned torch 2.2.2 and
+numpy 1.26.4 separate from the coordinator. This install is unverified; report
+dependency errors before changing pins.
+
+See the pinned [deployment guide](https://github.com/xinnan-tech/xiaozhi-esp32-server/blob/d9c2e8c5d92627b670dec57d72a07a4226a410a3/docs/Deployment.md)
+for FFmpeg, libopus and SenseVoiceSmall. The overlay includes model configuration
+and tokenizer files, not the weights. Place the downloaded weights at
+`laptop/server/build/xiaozhi/main/xiaozhi-server/models/SenseVoiceSmall/model.pt`.
+When changing the server pin in `upstream-lock.json`, update the link and review
+the guide and `main/xiaozhi-server/requirements.txt` at the new revision.
 
 4. Run `uv run python laptop/server/configure.py --server-ip MAC_LAN_IP`, replacing
    the address with the Mac's reachable LAN IPv4. It writes private
