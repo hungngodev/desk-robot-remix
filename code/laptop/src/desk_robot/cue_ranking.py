@@ -7,6 +7,7 @@ from copy import deepcopy
 from typing import Any
 
 from .json_strict import is_finite_number as _finite_stamp
+from .range_context import matching_range_index
 
 Cue = tuple[float, dict[str, Any]]
 
@@ -43,6 +44,7 @@ def rank_cues(
     if len(ordered) <= limit:
         return [deepcopy(entry) for _, entry in ordered]
     selected = _select_indices(ordered, limit, current_voice_at, direct_kinds)
+    _keep_range_evidence(ordered, selected)
     entries = [deepcopy(ordered[index][1]) for index in sorted(selected)]
     current_tools = {
         entry["kind"] for stamp, entry in ordered
@@ -56,6 +58,28 @@ def rank_cues(
                 entry["omitted_current_tool_kinds"] = omitted_tools
                 break
     return entries
+
+
+def _keep_range_evidence(items: list[Cue], selected: set[int]) -> None:
+    # The composer renders only the newest camera cue. Trade an older one
+    # for the actual WROOM receipt, never a claim from the tool's text.
+    cameras = sorted(i for i in selected if items[i][1]["channel"] == "camera")
+    for index in sorted(selected, reverse=True):
+        visual = items[index][1]
+        if visual["channel"] != "tool" or visual["kind"] != "visual_look":
+            continue
+        # P0 already retained the newest fault. Only recover side edges:
+        # older fault rows may carry the newest fault's detail.
+        order = sorted(selected, reverse=True)
+        order.extend(i for i in range(len(items) - 1, -1, -1)
+                     if i not in selected and items[i][1]["kind"] == "side_object")
+        match = matching_range_index(visual, [items[i][1] for i in order])
+        if match is None or order[match] in selected:
+            continue
+        # Without a spare slot, omit the guess rather than lose its caveat.
+        # The existing current-tool accounting will report the omission.
+        selected.remove(cameras.pop(0) if len(cameras) > 1 else index)
+        selected.add(order[match])
 
 
 def _select_indices(
@@ -91,6 +115,19 @@ def _select_indices(
     reserve(lambda cue: cue[1]["channel"] == "sensor" and cue[1]["kind"] in direct_kinds)
     for channel in ("tool", "sensor", "room_station", "robot_speech", "sensor_history", "camera"):
         reserve(lambda cue, channel=channel: cue[1]["channel"] == channel)
+    # The composer collapses repeated camera and touch cues. Reserve the
+    # latest handling edge before optional recency fill. If it's a putdown,
+    # the newest tilt must precede it; both remain independent observations.
+    for index in newest:
+        if len(selected) >= limit:
+            break
+        entry = items[index][1]
+        if entry["channel"] == "sensor" and entry["kind"] in {"handling_tilt", "stable_putdown"}:
+            selected.add(index)
+            if entry["kind"] == "stable_putdown":
+                reserve(lambda cue: cue[1]["channel"] == "sensor"
+                        and cue[1]["kind"] == "handling_tilt")
+            break
     for index in newest:
         if len(selected) >= limit:
             break
