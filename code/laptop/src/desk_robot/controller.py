@@ -2165,7 +2165,14 @@ class Coordinator:
             raise OperationError("Pickup requires motion_enabled=true and measured calibration")
         if self.dock_inhibited(robot_id):
             raise OperationError("Pickup refused: robot is seated or powered on dock")
-        calibration = Calibration.load(robot.calibration)
+        try:
+            if not robot.calibration.is_file():
+                raise OperationError("Pickup calibration is missing or not a regular file")
+            calibration = Calibration.load(robot.calibration)
+        except OSError:
+            raise OperationError("Cannot read pickup calibration file") from None
+        except ValueError:
+            raise OperationError("Invalid pickup calibration file") from None
         calibration.verify_ready(robot_id=robot_id)
         if calibration.simulation_only and self.settings.mode != "simulation":
             raise OperationError("Simulation calibration cannot be used on hardware")
