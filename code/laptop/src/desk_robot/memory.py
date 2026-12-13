@@ -70,6 +70,11 @@ class EpisodeMemoryMutationSuperseded(RuntimeError):
 
 _CORE_SLOT = re.compile(r"[a-z][a-z0-9_]{1,39}\Z")
 _WORDS = re.compile(r"(?u)[^\W_]{2,}")
+# Keep explicit location labels distinct from counts, dates and times.
+_NUMBERED_LOCATOR = re.compile(
+    r"\b(locker|drawer)(?:\s+|\s*[-#]\s*)(\d+)\b"
+    r"(?![.,:/-]\d|\s+(?:am|pm|times?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b)"
+)
 _QUERY_FILLER = frozenset({
     "a", "an", "and", "are", "at", "be", "can", "did", "do", "for", "from",
     "have", "i", "in", "is", "it", "me", "my", "of", "on", "our", "that",
@@ -384,6 +389,7 @@ def _rank_search_rows(
     now: float,
     limit: int,
     own_only: bool = False,
+    query: str = "",
 ) -> list[Memory]:
     ranked = [
         validated
@@ -395,6 +401,14 @@ def _rank_search_rows(
         )
         is not None
     ]
+    # The broad FTS query keeps the noun but not single digits or punctuation.
+    # Check the original pair across all retained candidates before diversity/top-k.
+    locations = set(_NUMBERED_LOCATOR.findall(query.casefold()))
+    if locations:
+        ranked = [
+            (score, memory) for score, memory in ranked
+            if not locations.isdisjoint(_NUMBERED_LOCATOR.findall(memory.summary.casefold()))
+        ]
     ranked.sort(key=lambda entry: entry[0], reverse=True)
     return _diversify_ranked_memories(ranked, limit)
 
@@ -1301,7 +1315,7 @@ class MemoryStore:
                     (expression,),
                 ).fetchall()
         return _rank_search_rows(
-            robot_id, rows, now=time.time(), limit=limit, own_only=own_only,
+            robot_id, rows, now=time.time(), limit=limit, own_only=own_only, query=query,
         )
 
     def reserve_core_fact_mutation(

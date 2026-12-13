@@ -44,6 +44,73 @@ def test_relevant_episodic_recall_is_private_and_does_not_invent_matches(tmp_pat
     assert store.count("robot-01") == 2 and store.count("robot-02") == 1
 
 
+def test_numbered_locations_require_the_whole_label_before_ranking(tmp_path):
+    store = MemoryStore(tmp_path, ["robot-01"])
+    samples = [
+        "Red bag in locker 1.", "Locker 11", "Locker #01", "Drawer-1",
+        "Locker. 1 bag", "locker 1.5", "locker 1:30pm", "locker 1A", "locker 1 day ago",
+    ]
+    # The oldest, low-confidence match must survive a full store and limit=1.
+    for index in range(250):
+        store.remember(
+            "robot-01", f"e{index}", samples[index] if index < len(samples) else "locker 12",
+            kind="object", source_robot="robot-01", witnessed=True,
+            confidence=0.2 if index == 0 else 1.0, observed_at=1000 + index,
+        )
+
+    def hits(query, limit=12):
+        return [row.event_id for row in store.search("robot-01", query, limit=limit)]
+
+    assert store.count("robot-01") == 250
+    assert hits("LOCKER #1?", limit=1) == ["e0"]
+    assert hits('"locker 1"') == ["e0"]
+    assert hits("locker-11") == ["e1"]
+    assert hits("locker 01") == ["e2"]
+    assert hits("drawer 1") == ["e3"]
+    assert hits("locker 9 OR red bag") == []
+    assert set(hits("locker 1 and drawer 1")) == {"e0", "e3"}
+    for query in (
+        "locker", "3 lockers", "locker 2 days ago", "locker 7:30", "locker 7/30", "locker. 7 bags",
+    ):
+        assert len(hits(query)) == 12
+
+
+def test_voice_recall_distinguishes_numbered_locker_from_generic_recall(settings, tokens):
+    settings.voice_memory_tools_enabled = True
+    settings.fleet_text_sharing_enabled = False
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings)) as client:
+        memory = client.app.state.runtime.memory
+        for number, color in enumerate(("red", "tan", "sky", "oak"), start=1):
+            memory.remember(
+                "robot-01", color, f"I put my {color} bag in locker {number}.",
+                kind="heard_human", source_robot="robot-01", witnessed=True,
+                observed_at=1000 + number,
+            )
+        memory.remember(
+            "robot-01", "peer", "The blue bag is in locker 9.",
+            kind="peer_report", source_robot="robot-02", witnessed=False,
+        )
+
+        def recall(topic):
+            response = client.get(
+                "/v1/pet/robot-01/voice-context", headers=headers,
+                params={"query": f"What did I tell you about {topic}?"},
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        assert [row["event_id"] for row in recall("locker 1")["memories"]] == ["red"]
+        missing = recall("locker 9")
+        assert missing["matched"] is False and missing["memories"] == []
+        assert {row["event_id"] for row in recall("locker")["memories"]} == {
+            "red", "tan", "sky", "oak",
+        }
+        settings.fleet_text_sharing_enabled = True
+        shared, = recall("locker 9")["memories"]
+        assert shared["source_robot"] == "robot-02" and shared["witnessed"] is False
+
+
 def test_canonical_duplicates_leave_recall_space_for_distinct_memories(tmp_path):
     store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
     nfc = "Tôi thấy điện thoại ở cạnh cửa sổ"
