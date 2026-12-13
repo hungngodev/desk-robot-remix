@@ -357,9 +357,19 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
     words = " " + " ".join(
         "".join(ch if ch.isalnum() else " " for ch in query.casefold()).split()
     ) + " "
+    width = 0
+    exact = None
     for fact in core:
-        if " " + fact.slot.replace("_", " ").casefold() + " " in words:
-            return fact
+        tokens = fact.slot.casefold().replace("_", " ").split()
+        if " " + " ".join(tokens) + " " not in words:
+            continue
+        if len(tokens) > width:
+            width, exact = len(tokens), fact
+        elif len(tokens) == width:
+            exact = None
+    if width:
+        # Equally specific explicit slots must not fall through to a recency tie-break.
+        return exact
     q_info = _informative_tokens(query)
     if not q_info:
         return None
