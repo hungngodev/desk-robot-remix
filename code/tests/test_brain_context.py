@@ -1325,6 +1325,47 @@ def test_latest_tap_and_voice_keep_mac_receipt_order_after_priority_sort(age, or
     ).interaction
 
 
+def test_current_tap_survives_duplicate_asr_and_object_edges_in_both_prompt_budgets():
+    from desk_robot.attention import AttentionLedger
+
+    now = time.monotonic()
+    hub = CameraFrameHub(["pip"])
+    attention = AttentionLedger(["pip"])
+    previous = "The paper crane looks good on your desk."
+    question = "Did I tap you just now when I was reaching across the table for my coffee mug?"
+    hub.remember_spoken("pip", previous, now - 4)
+    attention.sent("pip", previous, now - 4)
+    for age, kind in [(3813, "touch_tap"), (3613, "nearby_object"), (3413, "side_object")]:
+        hub.notify("pip", kind, now - age / 1000)
+        attention.sensor("pip", kind, now - age / 1000)
+    hub.notify("pip", "human_voice", now - 3.2)
+    attention.human_started("pip", now - 3.2)
+    attention.human_ended("pip", now)
+    event = "omni_" + "a" * 12 + "_" + "b" * 20
+    assert hub.remember_heard("pip", event, question, now)
+    assert attention.heard("pip", event, question, now)
+    rows = hub.interaction_timeline("pip", now) + attention.timeline("pip", now)
+    tap = next(row for row in rows if row["kind"] == "touch_tap")
+
+    def render(items):
+        return compose_brain_context([], [], items).interaction
+
+    without = render([row for row in rows if row is not tap])
+    assert question in without and "touch_tap" not in without
+    text = render(rows)
+    assert len(text) <= 400
+    assert question in text and "Mac touch_tap 613ms before VAD" in text[:350]
+    assert text.index("ASR guess") < text.index("Mac touch_tap")
+    for invalid in ({"age_ms": 8001}, {"age_ms": True}, {"robot_id": "dot"}, {"source": "other"}):
+        assert render([tap | invalid if row is tap else row for row in rows]) == without
+    voice = next(row for row in rows if row["channel"] == "human_voice")
+    index = rows.index(tap)
+    earlier_turn = rows[:index + 1] + [voice | {"age_ms": 3750}] + rows[index + 1:]
+    assert render(earlier_turn) == without
+    after_question = [row for row in rows if row is not tap] + [tap | {"age_ms": 0}]
+    assert render(after_question) == without
+
+
 def test_tap_timing_does_not_displace_fault_requested_tool_or_voice_at_budget():
     now = time.monotonic()
     hub = CameraFrameHub(["pip"])

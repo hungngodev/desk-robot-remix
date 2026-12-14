@@ -514,7 +514,7 @@ def _tap_receipt_order(tap: dict, window: Sequence[dict]) -> str:
     return f"Mac touch_tap {abs(tap_age - voice_age)}ms {order} VAD"
 
 
-def _sensor_cue(item: dict, kind: str, window: Sequence[dict]) -> str:
+def _sensor_cue(item: dict, kind: str, tap_order: str) -> str:
     if kind == "safety_fault":
         # Validate before deduplication: a newer stale or foreign cue
         # must not shadow an older fresh WROOM fault.
@@ -540,8 +540,7 @@ def _sensor_cue(item: dict, kind: str, window: Sequence[dict]) -> str:
     elif kind == "stable_putdown":
         phrase = "Physical sensor edge: stable_putdown (context only, no motor rearm)"
     else:
-        timing = _tap_receipt_order(item, window) if kind == "touch_tap" else ""
-        phrase = timing or f"Physical sensor edge: {_clean(kind, limit=40)}"
+        phrase = tap_order or f"Physical sensor edge: {_clean(kind, limit=40)}"
         if kind not in TOUCH_EVENT_KINDS or not isinstance(item.get("counts"), dict):
             return phrase
         raw_counts = {
@@ -717,10 +716,10 @@ def _robot_speech_cue(item: dict) -> str:
 
 def _format_timeline_cue(
     item: dict, channel: str, kind: str | None, bounded_timeline: Sequence[dict],
-    heard_count: int, heard_requests: list[str], window: Sequence[dict],
+    heard_count: int, heard_requests: list[str], tap_order: str,
 ) -> str:
     if channel == "sensor" and isinstance(kind, str):
-        return _sensor_cue(item, kind, window)
+        return _sensor_cue(item, kind, tap_order)
     if channel == "mac_activity" and kind == "coordinator_job":
         return _coordinator_job_cue(item)
     if channel == "mac_activity" and kind == "host_stop_state":
@@ -768,7 +767,9 @@ def _cue_identity(channel: str, kind: str | None, heard_count: int) -> tuple[str
     )
 
 
-def _cue_priority(channel: str, kind: str | None, heard_count: int) -> float:
+def _cue_priority(
+    channel: str, kind: str | None, heard_count: int, *, current_tap: bool,
+) -> float:
     if (channel == "sensor" and kind == "safety_fault") or (
         channel == "mac_activity" and kind == "host_stop_state"
     ):
@@ -776,7 +777,9 @@ def _cue_priority(channel: str, kind: str | None, heard_count: int) -> float:
     if channel == "mac_activity" and kind == "group_conversation":
         return 0.75
     if channel == "sensor" and isinstance(kind, str) and kind in DIRECT_INTERACTION_KINDS:
-        return 1.75
+        # Pack a tap paired with this question after tools but before
+        # secondary attention, which can repeat the same ASR.
+        return 1.25 if current_tap else 1.75
     if channel == "human_transcript":
         return 0 if heard_count == 0 else 5
     return _CUE_PRIORITIES[channel]
@@ -791,7 +794,7 @@ def _collect_timeline_cues(
     heard_count = 0
     heard_requests: list[str] = []
     omitted_current_tool_kinds: set[str] = set()
-    crossed_voice_boundary = False
+    voice_boundaries = 0
     bounded_timeline, window = _timeline_window(timeline)
     for item in reversed(window):
         if not isinstance(item, dict):
@@ -801,26 +804,32 @@ def _collect_timeline_cues(
             continue
         # Older ASR guesses must not influence the current human turn.
         if channel == "human_voice":
-            crossed_voice_boundary = True
+            voice_boundaries += 1
         if channel == "human_transcript":
-            if heard_count >= 2 or crossed_voice_boundary:
+            if heard_count >= 2 or voice_boundaries:
                 continue
             _omitted_tool_kinds(item, omitted_current_tool_kinds)
         identity = _cue_identity(channel, kind, heard_count)
         if identity in seen_cues:
             continue
+        tap_order = (
+            _tap_receipt_order(item, window) if channel == "sensor" and kind == "touch_tap" else ""
+        )
         phrase = _format_timeline_cue(
-            item, channel, kind, bounded_timeline, heard_count, heard_requests, window,
+            item, channel, kind, bounded_timeline, heard_count, heard_requests, tap_order,
         )
         if not phrase:
             continue
         # A stale or malformed cue must not shadow an older valid one.
         seen_cues.add(identity)
-        priority = _cue_priority(channel, kind, heard_count)
+        priority = _cue_priority(
+            channel, kind, heard_count,
+            current_tap=bool(tap_order) and heard_count > 0 and voice_boundaries <= 1,
+        )
         if channel == "human_transcript":
             heard_count += 1
         cue_parts.append((priority, phrase, kind if channel == "tool" else None,
-                          not crossed_voice_boundary))
+                          voice_boundaries == 0))
     return cue_parts, heard_requests, omitted_current_tool_kinds
 
 
