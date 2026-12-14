@@ -302,9 +302,9 @@ def _match_voice_context(
         # not a search for the literal words "remember" or "anything".
         # Specific memories still use the existing topical SQLite search.
         generic = re.fullmatch(
-            r"(?:do you (?:remember|recall)(?: (?:anything|me|yesterday))?|"
+            r"(?:do you (?:remember|recall)(?: (?:anything|me))?|"
             r"what do you remember|tell me what you remember|"
-            r"(?:can you )?recall anything)(?: (?:from|about) yesterday)?",
+            r"(?:can you )?recall anything)",
             polite,
         )
         return {} if generic else {"question": text[:240]}

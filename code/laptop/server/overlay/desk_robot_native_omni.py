@@ -2328,21 +2328,40 @@ class NativeOmniSession:
         # Defense in depth at the last boundary before the shared tool bridge.
         # A rejected queue item must not become a model-visible observation.
         accepted = []
+        facts: dict[int, dict] = {}
         for entry in entries:
             route = entry[0]
             if (entry[2:] != (epoch, request_turn)
                     or not isinstance(route, str) or route not in batch_routes):
                 self.native_readonly_tools_dropped += 1
                 continue
+            if (route == "voice-context" and self._mac_context_verified
+                    and not self._memory_tools_enabled):
+                # Verified session has private voice memory disabled: emit a
+                # non-searching limitation fact instead of querying `/voice-context`
+                # and silently dropping the turn on HTTP 403.
+                facts[len(accepted)] = {
+                    "source": "private_opt_in_memory_disabled",
+                    "available": False,
+                    "reason": "voice_memory_disabled",
+                    "memory_searched": False,
+                    "physical_action_verified": False,
+                }
+                accepted.append(None)
+                continue
             accepted.append(entry)
         if not accepted:
             return []
-        entries = accepted
         tasks = [
-            asyncio.create_task(invoke(index, route, payload))
-            for index, (route, payload, _, _) in enumerate(entries)
+            asyncio.create_task(invoke(index, entry[0], entry[1]))
+            for index, entry in enumerate(accepted)
+            if entry is not None
         ]
-        facts: dict[int, dict] = {}
+        if not tasks:
+            if (not self._tool_head_current() or self.closed or not self.connected
+                    or self._generation != epoch or self._readonly_turn != request_turn):
+                return []
+            return [facts[index] for index in sorted(facts)]
         rejected_routes: dict[int, str] = {}
         try:
             for completed in asyncio.as_completed(tasks):

@@ -6250,23 +6250,37 @@ class PetController:
         accounting_permitted = transmission_permitted or permitted
         if not accounting_permitted():
             return
+        event_id = uuid.uuid4().hex
         if not room_context_used and permitted():
-            await self._persist_transmitted_proactive_speech(robot_id, text, now, permitted)
+            try:
+                persist_call = self._persist_transmitted_proactive_speech(
+                    robot_id, text, now, permitted, event_id=event_id,
+                )
+            except TypeError:
+                persist_call = self._persist_transmitted_proactive_speech(
+                    robot_id, text, now, permitted,
+                )
+            await persist_call
         if not accounting_permitted():
             return
         state.recent_optional_transmissions.append((text, now))
         if permitted() and not room_context_used and self.multimodal is not None:
             remember_spoken = getattr(self.multimodal.hub, "remember_spoken", None)
             if callable(remember_spoken):
-                remember_spoken(robot_id, text, now)
+                try:
+                    remember_spoken(robot_id, text, now, event_id=event_id)
+                except TypeError:
+                    remember_spoken(robot_id, text, now)
 
     async def _persist_transmitted_proactive_speech(
         self, robot_id: str, text: str, transmitted_at: float, permitted: Callable[[], bool],
+        *, event_id: str | None = None,
     ) -> None:
         if self._closed:
             return
         loop = asyncio.get_running_loop()
-        event_id = uuid.uuid4().hex
+        if event_id is None:
+            event_id = uuid.uuid4().hex
         observed_at = time.time()
         cancelled = Event()
 

@@ -262,6 +262,9 @@ class CameraFrameHub:
         self.spoken_history = {
             robot: deque(maxlen=3) for robot in robot_ids
         }
+        self.spoken_event_ids: dict[str, dict[tuple[str, float, str], str]] = {
+            robot: {} for robot in robot_ids
+        }
         # Native text receipts identify one actually transmitted response.
         self.native_spoken_ids = {
             robot: deque(maxlen=12) for robot in robot_ids
@@ -926,6 +929,7 @@ class CameraFrameHub:
     def remember_spoken(
         self, robot_id: str, text: str, sent_at: float, *,
         source: str = "mac_tts_transmitted_not_speaker_playback_ack",
+        event_id: str | None = None,
     ) -> None:
         """Bounded sent audio text, never proof of acoustic playback."""
         self._check(robot_id)
@@ -936,9 +940,30 @@ class CameraFrameHub:
                     "native_model_text_opus_sent_playback_unverified",
                 }):
             raise ValueError("Invalid actual transmitted pet speech")
-        self.spoken_history[robot_id].append(
-            (" ".join(text.split())[:200], sent_at, source)
+        entry = (" ".join(text.split())[:200], sent_at, source)
+        self.spoken_history[robot_id].append(entry)
+        id_map = self.spoken_event_ids[robot_id]
+        if event_id is not None and isinstance(event_id, str):
+            id_map[entry] = event_id
+        live_entries = set(self.spoken_history[robot_id])
+        for stale_key in [key for key in id_map if key not in live_entries]:
+            del id_map[stale_key]
+
+    def discard_spoken(self, robot_id: str, event_id: str) -> None:
+        """Remove a deleted utterance from short-term live spoken context."""
+        self._check(robot_id)
+        if not isinstance(event_id, str) or not event_id:
+            return
+        id_map = self.spoken_event_ids[robot_id]
+        entries = self.spoken_history[robot_id]
+        kept = deque(
+            (item for item in entries if id_map.get(item) != event_id),
+            maxlen=entries.maxlen,
         )
+        self.spoken_history[robot_id] = kept
+        live_entries = set(kept)
+        for stale_key in [key for key in id_map if key not in live_entries]:
+            del id_map[stale_key]
 
     def remember_native_spoken(
         self, robot_id: str, event_id: str, text: str, sent_at: float, *,
@@ -982,6 +1007,7 @@ class CameraFrameHub:
         self.remember_spoken(
             robot_id, text, sent_at,
             source="native_model_text_opus_sent_playback_unverified",
+            event_id=event_id,
         )
         self.native_spoken_ids[robot_id].append(event_id)
         seen[event_id] = mac_now
@@ -1395,6 +1421,7 @@ class CameraFrameHub:
         self.discard_video(robot_id)
         self.tool_history[robot_id].clear()
         self.spoken_history[robot_id].clear()
+        self.spoken_event_ids[robot_id].clear()
         self.native_spoken_ids[robot_id].clear()
         self.native_spoken_seen[robot_id].clear()
         self.heard_history[robot_id].clear()

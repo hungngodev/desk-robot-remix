@@ -21,6 +21,7 @@ import unicodedata
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, tzinfo
 from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
@@ -113,6 +114,55 @@ def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
     return None, query
 
 
+_TRAILING_TIME_QUALIFIER = re.compile(
+    r"\s+(?:(?:earlier(?:\s+today)?|last\s+time|before|previously|just\s+now)"
+    r"|a\s+(?:moment|minute|while)\s+ago)\Z",
+    re.I,
+)
+_YESTERDAY_TRAILING = re.compile(r"(?:\s+(?:from|about))?\s+yesterday\Z", re.I)
+_YESTERDAY_BARE = re.compile(r"^(?:(?:anything|me)\s+)?(?:(?:from|about)\s+)?yesterday\Z", re.I)
+_HEARD_HUMAN_PREFIX = "someone spoke (uncertain asr): "
+
+
+def _strip_trailing_time_qualifier(text: str) -> str:
+    """Drop trailing temporal modifiers when searchable subject terms precede them."""
+    cleaned = text.strip().rstrip(" ?!.,")
+    match = _TRAILING_TIME_QUALIFIER.search(cleaned)
+    if match is None:
+        return text
+    prefix = cleaned[:match.start()].strip()
+    if any(word not in _QUERY_FILLER for word in _WORDS.findall(prefix)):
+        return prefix
+    return text
+
+
+def yesterday_local_window(now: float, *, tz: tzinfo | None = None) -> tuple[float, float]:
+    """Return [yesterday 00:00, today 00:00) POSIX seconds across DST transitions."""
+    dt = datetime.fromtimestamp(now) if tz is None else datetime.fromtimestamp(now, tz=tz)
+    y_date = (dt - timedelta(days=1)).date()
+    today_midnight = datetime(dt.year, dt.month, dt.day, tzinfo=dt.tzinfo)
+    yesterday_midnight = datetime(y_date.year, y_date.month, y_date.day, tzinfo=dt.tzinfo)
+    return yesterday_midnight.timestamp(), today_midnight.timestamp()
+
+
+def voice_recall_time_scope(query: str | None) -> tuple[str | None, str | None]:
+    """Extract explicit calendar-day scope (e.g. yesterday) without turning it into FTS text."""
+    if query is None:
+        return None, None
+    normalized = unicodedata.normalize("NFC", query.strip())
+    folded = normalized.casefold().rstrip(" ?!.,")
+    wrapper = _VOICE_RECALL_PREFIX.match(folded)
+    remainder = folded[wrapper.end():].strip() if wrapper else folded
+    if _YESTERDAY_BARE.fullmatch(remainder):
+        return "yesterday", None
+    match = _YESTERDAY_TRAILING.search(normalized.rstrip(" ?!.,"))
+    if match is not None and _YESTERDAY_TRAILING.search(remainder):
+        stripped = normalized[:match.start()].strip(" ,?!")
+        if stripped:
+            return "yesterday", stripped
+    return None, query
+
+
 def _fts_query(text: str) -> str:
     """Safely quote bounded Unicode query tokens for SQLite FTS5 MATCH.
 
@@ -130,7 +180,9 @@ def _fts_query(text: str) -> str:
     terms: list[str] = []
     seen_terms: set[str] = set()
     for raw_form in forms:
-        stripped = _VOICE_RECALL_PREFIX.sub("", raw_form.strip(), count=1)
+        stripped = _strip_trailing_time_qualifier(
+            _VOICE_RECALL_PREFIX.sub("", raw_form.strip(), count=1)
+        )
         for term in _WORDS.findall(stripped)[:96]:
             if term not in _QUERY_FILLER and term not in seen_terms:
                 seen_terms.add(term)
@@ -416,7 +468,9 @@ def _entity_roles(text: str, *, strip_prefix: bool = False) -> frozenset[str]:
 
 
 def _informative_tokens(text: str) -> set[str]:
-    stripped = _VOICE_RECALL_PREFIX.sub("", unicodedata.normalize("NFC", text.casefold()).strip())
+    stripped = _strip_trailing_time_qualifier(
+        _VOICE_RECALL_PREFIX.sub("", unicodedata.normalize("NFC", text.casefold()).strip())
+    )
     return {
         tok for tok in _WORDS.findall(_PREFERENCE_VERB.sub(" ", stripped))
         if tok not in _QUERY_FILLER and tok not in _PREFERENCE_MODIFIERS
@@ -471,6 +525,45 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
         if score is not None and (best is None or score > best[0]):
             best = (score, fact)
     return best[1] if best is not None else None
+
+
+def _filter_heard_human_rows(rows: list[_SearchRow], expression: str) -> list[_SearchRow]:
+    """Exclude `heard_human` rows matched only via kind name or generated ASR prefix."""
+    if not any(len(row) >= 4 and row[3] == "heard_human" for row in rows):
+        return rows
+    candidates: list[tuple[int, str]] = []
+    for idx, row in enumerate(rows):
+        if len(row) >= 5 and row[3] == "heard_human" and isinstance(row[4], str):
+            text = row[4]
+            if text.casefold().startswith(_HEARD_HUMAN_PREFIX):
+                text = text[len(_HEARD_HUMAN_PREFIX):]
+            candidates.append((idx, text))
+    if not candidates:
+        return rows
+    matched_indices: set[int] = set()
+    with sqlite3.connect(":memory:") as tmp:
+        tmp.execute("CREATE VIRTUAL TABLE t USING fts5(summary, tokenize='porter unicode61')")
+        tmp.executemany("INSERT INTO t(rowid, summary) VALUES (?, ?)", candidates)
+        matched_indices = {
+            rowid for (rowid,) in tmp.execute("SELECT rowid FROM t WHERE t MATCH ?", (expression,))
+        }
+    return [
+        row for idx, row in enumerate(rows)
+        if not (len(row) >= 4 and row[3] == "heard_human") or idx in matched_indices
+    ]
+
+
+def _validate_time_bounds(
+    since: float | None, until: float | None,
+) -> tuple[float, float | None]:
+    for bound in (since, until):
+        if bound is not None and (
+            type(bound) not in (int, float) or not math.isfinite(bound) or bound < 0
+        ):
+            raise ValueError("Invalid memory time window")
+    return (0.0 if since is None else float(since)), (
+        None if until is None else float(until)
+    )
 
 
 def _rank_search_rows(
@@ -1365,6 +1458,7 @@ class MemoryStore:
     def recent(
         self, robot_id: str, *, limit: int = 12, own_only: bool = False,
         speech_scope: str | None = None,
+        since: float | None = None, until: float | None = None,
     ) -> list[Memory]:
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("Limit must be 1..50")
@@ -1372,6 +1466,7 @@ class MemoryStore:
             raise ValueError("own_only must be a bool")
         if speech_scope not in (None, "human", "conversation"):
             raise ValueError("Invalid speech scope")
+        min_observed, before_observed = _validate_time_bounds(since, until)
         max_observed = time.time() + 60.0
         with self._connect(robot_id) as db:
             if speech_scope:
@@ -1381,34 +1476,39 @@ class MemoryStore:
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= 0 AND observed_at <= ?
+                       WHERE observed_at >= ? AND observed_at <= ?
+                         AND (? IS NULL OR observed_at < ?)
                          AND (kind='heard_human'
                               OR (? AND kind IN ('own_utterance','peer_utterance')))
                          AND (? OR (witnessed=1 AND source_robot=? AND kind!='peer_utterance'))
                        ORDER BY row_number() OVER (
                            PARTITION BY kind='heard_human' ORDER BY observed_at DESC,event_id DESC
                        ),observed_at DESC,event_id DESC LIMIT ?""",
-                    (max_observed, speech_scope == "conversation", not own_only, robot_id, limit),
+                    (min_observed, max_observed, before_observed, before_observed,
+                     speech_scope == "conversation", not own_only, robot_id, limit),
                 ).fetchall()
             elif own_only:
                 rows = db.execute(
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= 0 AND observed_at <= ?
+                       WHERE observed_at >= ? AND observed_at <= ?
+                       AND (? IS NULL OR observed_at < ?)
                        AND witnessed=1 AND source_robot=?
                        AND kind NOT IN (?,?,?)
                        ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
-                    (max_observed, robot_id, *PEER_MEMORY_KINDS, limit),
+                    (min_observed, max_observed, before_observed, before_observed,
+                     robot_id, *PEER_MEMORY_KINDS, limit),
                 ).fetchall()
             else:
                 rows = db.execute(
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= 0 AND observed_at <= ?
+                       WHERE observed_at >= ? AND observed_at <= ?
+                       AND (? IS NULL OR observed_at < ?)
                        ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
-                    (max_observed, limit),
+                    (min_observed, max_observed, before_observed, before_observed, limit),
                 ).fetchall()
         return [
             Memory(robot_id, event_id, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,
@@ -1441,6 +1541,7 @@ class MemoryStore:
     def search(
         self, robot_id: str, query: str, *, limit: int = 6, own_only: bool = False,
         speech_scope: str | None = None,
+        since: float | None = None, until: float | None = None,
     ) -> list[Memory]:
         """Search only this pet's SQLite FTS5 index; never mix peer memories.
 
@@ -1454,6 +1555,7 @@ class MemoryStore:
             raise ValueError("own_only must be a bool")
         if speech_scope not in (None, "human"):
             raise ValueError("Invalid speech scope")
+        min_observed, before_observed = _validate_time_bounds(since, until)
         _validate_memory_text(query, 240, "Bounded memory question and limit required")
         if type(limit) is not int or not 1 <= limit <= 12:
             raise ValueError("Bounded memory question and limit required")
@@ -1470,8 +1572,10 @@ class MemoryStore:
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ? AND m.witnessed=1 AND m.source_robot=?
                        AND m.kind NOT IN (?,?,?)
+                       AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
                        AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
-                    (expression, robot_id, *PEER_MEMORY_KINDS, speech_scope),
+                    (expression, robot_id, *PEER_MEMORY_KINDS,
+                     min_observed, before_observed, before_observed, speech_scope),
                 ).fetchall()
             else:
                 rows = db.execute(
@@ -1481,9 +1585,11 @@ class MemoryStore:
                        FROM memories_fts
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ?
+                       AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
                        AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
-                    (expression, speech_scope),
+                    (expression, min_observed, before_observed, before_observed, speech_scope),
                 ).fetchall()
+        rows = _filter_heard_human_rows(rows, expression)
         return _rank_search_rows(
             robot_id, rows, now=time.time(), limit=limit, own_only=own_only, query=query,
         )
