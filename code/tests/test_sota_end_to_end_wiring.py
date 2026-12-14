@@ -657,6 +657,12 @@ async def test_brain_arbiter_regions_receptivity_and_turn_lease_wired_in_pet(fle
 
 
 def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings, tmp_path):
+    from dataclasses import replace
+
+    from desk_robot.object_targets import ObjectQuery, resolve_object_target
+    from desk_robot.proactive_brain import proactive_spatial_recall_receipt
+    from desk_robot.spatial_capture import bracket_matches_sighting
+
     store = MemoryStore(tmp_path / "spatial-mem", ["robot-01"])
     spatial = SpatialRuntime(settings, store)
     fence = spatial.state("robot-01").pose_fence
@@ -727,6 +733,42 @@ def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings,
     assert projected.x_mm == pytest.approx(173.205, abs=0.05)
     assert evidence.floor_mm == (213, 20)
     assert spatial.record_object_sighting("robot-01", evidence) is True
+
+    earliest, latest = 1_000_010_000, 1_000_110_000
+    owner = spatial.make_owner("robot-01", session_id="s", turn_id="t")
+    query = ObjectQuery(
+        "robot-01", "keys", "s", "t", owner.origin_id, owner.epoch, owner.anchor_id,
+        owner.calibration_id, owner.camera_boot, owner.host_boot_id, owner.camera_grant,
+        earliest, earliest + 31_000_000,
+    )
+
+    def resolve(created=earliest, now_us=1_000_280_000, fresh_us=270_000):
+        return resolve_object_target(
+            replace(query, created_us=created), owner, spatial.state("robot-01").observations,
+            now_us=now_us, fresh_us=fresh_us,
+        )
+
+    assert resolve().confirmed_floor_mm == evidence.floor_mm
+    assert resolve(created=earliest + 1).confirmed_floor_mm is None
+    assert resolve(fresh_us=269_999).confirmed_floor_mm is None
+    assert resolve(now_us=earliest + 29_999_999).search_hint_mm == evidence.floor_mm
+    assert resolve(now_us=earliest + 30_000_000).search_hint_mm is None
+    assert (evidence.captured_us, evidence.capture_latest_us) == (earliest, latest)
+    recalled = proactive_spatial_recall_receipt(
+        SimpleNamespace(settings=settings, spatial=spatial), "robot-01",
+    )["data"]["spatial_recall"]
+    sighting, = recalled["sightings"]
+    assert (sighting["captured_us"], sighting["capture_latest_us"]) == (earliest, latest)
+    assert not recalled["navigation_authorized"]
+
+    def matches(row):
+        return bracket_matches_sighting(
+            bracket, robot_id="robot-01", camera_boot=17, evidence=row,
+        )
+
+    assert matches(evidence)
+    assert not matches(replace(evidence, captured_us=earliest + 1))
+    assert not matches(replace(evidence, capture_latest_us=latest - 1))
 
     # Moving pose between bracket endpoints must fail closed.
     moved = fence.observe(

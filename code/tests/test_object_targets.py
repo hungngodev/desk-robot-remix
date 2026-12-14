@@ -489,6 +489,45 @@ def test_overlapping_rejections_preserve_precedence(query_changes, owner_changes
     assert not result.arrived and not result.may_execute
 
 
+def test_capture_interval_does_not_resurrect_an_older_current_frame():
+    query, _, seen = fixtures()
+    later = replace(seen, frame_seq=24, captured_us=query.created_us - 1,
+                    capture_latest_us=960_000, receipt_us=960_000, floor_mm=(240, 320))
+    for rows in ([seen, later], [later, seen]):
+        result = resolve(rows)
+        assert result.confirmed_floor_mm is None
+        assert result.search_hint_mm == later.floor_mm
+        assert not result.may_execute and not result.arrived
+    for other in (replace(later, camera_grant=11), replace(later, confidence=0.1),
+                  replace(later, capture_latest_us=query.created_us - 1)):
+        assert resolve([seen, other]).confirmed_floor_mm == seen.floor_mm
+
+
+def test_overlapping_capture_cannot_be_ordered_against_another_grant_or_correction():
+    q, _, seen = fixtures()
+    window = replace(seen, captured_us=900_000, capture_latest_us=950_000)
+    narrow = replace(window, capture_latest_us=910_000)
+    report = ObjectEvidence(q.robot_id, q.label, "user_reported", 1800000001.0,
+                            host_boot_id=q.host_boot_id, reported_us=950_000)
+    for rival in (replace(seen, camera_grant=11, captured_us=920_000), report):
+        for rows in ([narrow, window, rival], [rival, window, narrow]):
+            result = resolve(rows, now_us=1_300_001)
+            assert result.reason == "historical_order_uncertain"
+            assert result.search_hint_mm is None and result.source is None
+    later = replace(report, reported_us=950_001)
+    assert resolve([later, window], now_us=1_300_001).status == "user_reported"
+
+
+@pytest.mark.parametrize("bounds", [
+    (None, 950_000), (950_000, True), (950_000, 949_999), (950_000, 950_001),
+])
+def test_invalid_capture_interval_has_no_location(bounds):
+    _, _, seen = fixtures()
+    row = replace(seen, captured_us=bounds[0], capture_latest_us=bounds[1])
+    assert not object_targets.valid_object_evidence(row)
+    assert resolve([row]).status == "unknown"
+
+
 @pytest.mark.parametrize("capture", [None, 950_000, 960_000])
 def test_historical_stream_selection_uses_unique_capture_time(capture):
     query, _, seen = fixtures()

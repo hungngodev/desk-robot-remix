@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .object_detector import DetectorFrame
-from .object_targets import ObjectEvidence
+from .object_targets import ObjectEvidence, valid_object_evidence
 from .sensor_event_contract import is_finite_number
 from .spatial_bracket import BracketError, StationaryBracket, validate_stationary_bracket
 from .spatial_frames import FrameError, odom_base_transform
@@ -81,9 +81,14 @@ def map_sense_timestamp_us(
     )
 
 
+def capture_bounds_us(bracket: StationaryBracket) -> tuple[int, int]:
+    """Round the stationary interval outwards on the Mac monotonic clock."""
+    return (math.floor(bracket.earliest_image_at * 1_000_000),
+            math.ceil(bracket.latest_image_at * 1_000_000))
+
+
 def _within_bracket_window(bracket: StationaryBracket, captured_us: int) -> bool:
-    lo_us = math.floor(bracket.earliest_image_at * 1_000_000)
-    hi_us = math.ceil(bracket.latest_image_at * 1_000_000)
+    lo_us, hi_us = capture_bounds_us(bracket)
     return lo_us <= captured_us <= hi_us
 
 
@@ -123,12 +128,13 @@ def bracket_matches_sighting(
         or bracket.before_seq >= bracket.after_seq
         or bracket.camera_identity[0] != camera_boot
         or evidence.captured_us is None
-        or not _within_bracket_window(bracket, evidence.captured_us)
+        or (evidence.frame_seq is not None and bracket.camera_identity[1] != evidence.frame_seq)
     ):
         return False
-    if evidence.frame_seq is not None and bracket.camera_identity[1] != evidence.frame_seq:
-        return False
-    return True
+    if evidence.capture_latest_us is not None:
+        bounds = evidence.captured_us, evidence.capture_latest_us
+        return valid_object_evidence(evidence) and bounds == capture_bounds_us(bracket)
+    return _within_bracket_window(bracket, evidence.captured_us)
 
 
 def capture_stationary_frame(

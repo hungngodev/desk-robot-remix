@@ -239,9 +239,9 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
             or ev.origin_id != origin_id
             or (ev.epoch is not None and ev.epoch != epoch)
             or (ev.host_boot_id is not None and ev.host_boot_id != host_boot)
+            or ((hardware or ev.capture_latest_us is not None) and not valid_object_evidence(ev))
             or (hardware and (
-                not valid_object_evidence(ev)
-                or ev.camera_grant != camera_grant
+                ev.camera_grant != camera_grant
                 or ev.camera_boot != getattr(rstate, "camera_boot", None)
             ))
             or not is_nonnegative_finite_number(ev.seen_at_wall_s)
@@ -279,6 +279,8 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
             "current_presence": "unknown",
             "newer_camera_not_seen_at_wall_s": newer_not_seen.get(label),
         }
+        if ev.capture_latest_us is not None:
+            seen[label]["capture_latest_us"] = ev.capture_latest_us
         if len(seen) >= 3:
             break
     payload: dict[str, object] = {

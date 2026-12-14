@@ -73,11 +73,13 @@ class ObjectEvidence:
     floor_mm: tuple[int, int] | None = None
     projection_qualified: bool = False
     confidence: float = 0.0
-    # Original capture mapped to the same Mac monotonic host boot. Legacy
-    # receipt-only evidence may be historical but never a current sighting.
+    # Same-host monotonic capture, or its conservative lower bound for a bracket.
+    # Legacy receipt-only evidence is historical, never a current sighting.
     captured_us: int | None = None
     # Mac admission time for a human correction, never a camera receipt.
     reported_us: int | None = None
+    # Only the stationary projector supplies an interval instead of a point.
+    capture_latest_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +141,12 @@ def valid_object_evidence(e: object) -> bool:
             or type(e.confidence) not in (float, int)
             or not 0 <= e.confidence <= 1
             or e.projection_qualified is not True and e.projection_qualified is not False):
+        return False
+    if e.capture_latest_us is not None and not (
+        e.source == "camera_seen" and type(e.captured_us) is int
+        and type(e.capture_latest_us) is int and type(e.receipt_us) is int
+        and e.captured_us <= e.capture_latest_us <= e.receipt_us
+    ):
         return False
     if e.source == "user_reported":
         # A human report never silently acquires a camera, pose or metric proof.
@@ -232,13 +240,15 @@ def _same_map(e: ObjectEvidence, query: ObjectQuery) -> bool:
              query.calibration_id))
 
 
+def _same_camera(e: ObjectEvidence, query: ObjectQuery) -> bool:
+    return (_same_map(e, query) and e.camera_boot == query.camera_boot
+            and e.host_boot_id == query.host_boot_id and e.camera_grant == query.camera_grant)
+
+
 def _fresh(
     e: ObjectEvidence, query: ObjectQuery, owner: ObjectOwner, now_us: int, fresh_us: int,
 ) -> bool:
-    return (owner.camera_allowed and _same_map(e, query)
-            and e.camera_boot == query.camera_boot
-            and e.host_boot_id == query.host_boot_id
-            and e.camera_grant == query.camera_grant
+    return (owner.camera_allowed and _same_camera(e, query)
             and e.receipt_us is not None
             and e.captured_us is not None
             and query.created_us <= e.captured_us <= e.receipt_us <= now_us
@@ -273,6 +283,14 @@ def _latest_fresh_frames(
                       default=None)
     latest_absent = max(negatives, key=lambda e: (e.frame_seq, e.receipt_us),
                         default=None)
+    # An uncertain later frame cannot prove current presence, nor can we
+    # promote the older view it superseded in the same camera stream.
+    if latest_seen is not None and any(
+        e.capture_latest_us is not None and e.frame_seq > latest_seen.frame_seq
+        and e.capture_latest_us >= latest_seen.captured_us and _same_camera(e, query)
+        for e in seen
+    ):
+        latest_seen = None
     return latest_seen, latest_absent
 
 
@@ -315,7 +333,9 @@ def _historical_candidates(seen: list[ObjectEvidence]) -> list[ObjectEvidence]:
     return list(streams.values())
 
 
-def _select_past(candidates: list[ObjectEvidence]) -> ObjectEvidence | None:
+def _select_past(
+    candidates: list[ObjectEvidence], seen: list[ObjectEvidence],
+) -> ObjectEvidence | None:
     if len(candidates) == 1:
         return candidates[0]
     if len({e.host_boot_id for e in candidates}) != 1:
@@ -326,7 +346,17 @@ def _select_past(candidates: list[ObjectEvidence]) -> ObjectEvidence | None:
     if None in times:
         return None
     latest = max(times)
-    return candidates[times.index(latest)] if times.count(latest) == 1 else None
+    if times.count(latest) != 1:
+        return None
+    winner = candidates[times.index(latest)]
+    # Compare against every interval for each rival stream's selected frame.
+    # Receipt order cannot break a tie between overlapping capture windows.
+    rivals = {_frame_identity(e) for e in candidates
+              if e is not winner and e.source == "camera_seen"}
+    if any(e.capture_latest_us is not None and e.capture_latest_us >= latest
+           and _frame_identity(e) in rivals for e in seen):
+        return None
+    return winner
 
 
 def _resolve_past(
@@ -363,7 +393,7 @@ def _resolve_history(
             candidates = current_host
     if not candidates:
         return _result(query, "unknown", "no_qualified_observation")
-    past = _select_past(candidates)
+    past = _select_past(candidates, seen)
     if past is None or (past.host_boot_id == query.host_boot_id
                         and past.reported_us is not None and past.reported_us > now_us):
         # Never fall back to a metric hint when a correction cannot be ordered.

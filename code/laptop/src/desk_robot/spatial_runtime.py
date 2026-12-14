@@ -26,7 +26,7 @@ from .object_targets import (
 from .route_planner import GridSnapshot, RouteRequest, RouteResult, SafetyEnvelope, plan_route
 from .sensor_event_contract import is_finite_number
 from .spatial_bracket import StationaryBracket, validate_stationary_bracket
-from .spatial_capture import bracket_matches_frame, bracket_matches_sighting
+from .spatial_capture import bracket_matches_frame, bracket_matches_sighting, capture_bounds_us
 from .spatial_frames import FrameError, PlanarTransform, odom_base_transform, wrap_yaw_rad
 from .spatial_grid import CELL_MM, GridEvidenceError, RangeCellBatch, SpatialGrid
 from .spatial_memory import SpatialEvidence, SpatialMemory, SpatialSighting
@@ -415,15 +415,13 @@ class SpatialRuntime:
         )
         map_base = state.map_to_odom.compose(bracket.odom_base)
         x_map_mm, y_map_mm = map_base.point(projected.x_mm, projected.y_mm)
-        mid_us = int(
-            round(((bracket.earliest_image_at + bracket.latest_image_at) / 2.0) * 1_000_000)
-        )
+        earliest_us, latest_us = capture_bounds_us(bracket)
         evidence = ObjectEvidence(
             robot_id=robot_id,
             label=label.strip(),
             source="camera_seen",
             seen_at_wall_s=time.time() if seen_at_wall_s is None else seen_at_wall_s,
-            receipt_us=int(round(camera_received_at * 1_000_000)),
+            receipt_us=latest_us,
             origin_id=state.origin_id,
             epoch=state.epoch,
             anchor_id=state.anchor_id,
@@ -435,7 +433,8 @@ class SpatialRuntime:
             floor_mm=(round(x_map_mm), round(y_map_mm)),
             projection_qualified=bool(calibration.measured),
             confidence=float(confidence),
-            captured_us=mid_us,
+            captured_us=earliest_us,
+            capture_latest_us=latest_us,
         )
         return bracket, projected, evidence
 
