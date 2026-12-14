@@ -87,6 +87,30 @@ async def test_fragmented_utf8_and_json_terminal_sentences_close_at_eof():
 
 
 @pytest.mark.parametrize("terminal", [False, True])
+@pytest.mark.parametrize("size", [4, 128])
+async def test_queued_cancel_preempts_ready_burst_before_next_sentence(terminal, size):
+    class Buffered(Body):
+        async def __aiter__(self):
+            yield frame("Earlier sentence. ")
+            if terminal:
+                yield frame("Unsent.", True)
+            # Queue the stop after any terminal marker, just before the ready lines.
+            asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            yield (b" \t\n" if terminal else frame("")) * size
+            if not terminal:
+                yield frame("Unsent.", True)
+
+    body = Buffered()
+    async with client_for(body) as client:
+        async with aclosing(chat(client).stream_reply([])) as stream:
+            assert await anext(stream) == "Earlier sentence."
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(anext(stream))
+            assert body.closed
+            assert not client.is_closed
+
+
+@pytest.mark.parametrize("terminal", [False, True])
 async def test_external_cancel_while_reading_closes_response(terminal):
     body = Body(frame("Earlier sentence. "), frame("Pending sentence. ", terminal),
                 stall=True)
