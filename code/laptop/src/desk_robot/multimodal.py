@@ -36,6 +36,8 @@ from .scene_motion import change_fraction
 from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
     DIRECT_INTERACTION_KINDS,
+    EXTERNAL_SOUND_REPORT,
+    SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
     TOUCH_EVENT_KINDS,
     TRIGGERS,
@@ -751,6 +753,7 @@ class CameraFrameHub:
                 "kind": events[i][0],
                 "age_ms": round(1000 * (now - events[i][1])),
                 "source": ("xiaozhi_vad" if events[i][0] == "human_voice"
+                           else EXTERNAL_SOUND_REPORT if events[i][0] in SOUND_EVENT_KINDS
                            else "wroom_sensed_event"),
                 **self._touch_burst_extra(robot_id, events[i][0], events[i][1], now),
                 **(
@@ -1077,7 +1080,9 @@ class CameraFrameHub:
             "channel": "human_voice" if voice else "sensor",
             "kind": kind,
             "age_ms": round(1000 * (now - stamp)),
-            "source": "authenticated_xiaozhi_vad" if voice else "wroom_event",
+            "source": ("authenticated_xiaozhi_vad" if voice
+                       else EXTERNAL_SOUND_REPORT if kind in SOUND_EVENT_KINDS
+                       else "wroom_event"),
             "content": None,
             "physical_action_verified": False,
         }

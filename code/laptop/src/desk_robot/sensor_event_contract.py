@@ -12,6 +12,7 @@ from typing import Literal, NotRequired, TypedDict, TypeGuard
 from .json_strict import is_finite_number as is_finite_number
 
 SOUND_EVENT_KINDS = frozenset({"sound_clap", "whistle"})
+EXTERNAL_SOUND_REPORT = "external_sound_report"
 
 PHYSICAL_INITIATIVE_KINDS = frozenset({
     "touch", "touch_tap", "touch_double", "touch_hold", "petting_zone",
@@ -38,6 +39,13 @@ assert PHYSICAL_INITIATIVE_KINDS <= TRIGGERS
 TOUCH_EVENT_KINDS = frozenset({"touch", "touch_tap", "touch_double", "touch_hold"})
 TOUCH_BURST_WINDOW_S = 0.5
 _TOUCH_KIND_PRIORITY = {"touch": 0, "touch_tap": 1, "touch_double": 2, "touch_hold": 3}
+
+
+def is_external_sound_report(item: dict) -> bool:
+    """A report source alone cannot admit unrelated data with live media off."""
+    kind = item.get("kind")
+    return (item.get("source") == EXTERNAL_SOUND_REPORT
+            and type(kind) is str and kind in SOUND_EVENT_KINDS)
 
 
 def touch_burst_representative(current: str, incoming: str) -> str:

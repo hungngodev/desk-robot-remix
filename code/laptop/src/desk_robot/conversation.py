@@ -23,6 +23,7 @@ from .conversation_consent import GroupContextConsent
 from .fleet_dialogue_budget import RollingGroupBudget, group_utterance_limit
 from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
+from .sensor_event_contract import is_external_sound_report
 from .sleep_clock import (
     continuous_monotonic,
     is_valid_clock_sample,
@@ -711,10 +712,11 @@ class Conversation:
 
     @staticmethod
     def _group_independent_nonvisual(item: dict) -> bool:
-        # WROOM and shared room observations are independent of camera consent.
+        # Body, external sound and shared room reports are independent of camera consent.
         return (
             (item.get("channel") == "sensor"
-             and item.get("source") in {"wroom_event", "wroom_sensed_event"})
+             and (item.get("source") in {"wroom_event", "wroom_sensed_event"}
+                  or is_external_sound_report(item)))
             or (item.get("channel") == "sensor_history"
                 and item.get("source") == "wroom_event_history")
             or (item.get("channel") == "room_station"
