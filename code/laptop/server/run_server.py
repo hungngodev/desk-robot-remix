@@ -60,6 +60,32 @@ def fleet_device_and_voice_maps(robots: list[dict]) -> tuple[dict[str, str], dic
     return devices, voices
 
 
+def fleet_character_map(robots: list[dict]) -> dict[str, dict[str, str]]:
+    """Extract trusted pet display names and personas for provisioned heads."""
+    characters: dict[str, dict[str, str]] = {}
+    for robot in robots:
+        if not isinstance(robot, dict) or robot.get("device_id", "") == "":
+            continue
+        robot_id = robot.get("id")
+        if not is_private_robot_id(robot_id):
+            raise ValueError("Provisioned robot needs an ID, device and Kokoro voice")
+        assert isinstance(robot_id, str)
+        entry: dict[str, str] = {}
+        for field in ("name", "persona"):
+            value = robot.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"Provisioned robot {field} must be a string")
+            cleaned = value.strip()
+            if any(ord(ch) < 32 and ch not in "\t " for ch in cleaned):
+                raise ValueError(f"Provisioned robot {field} cannot contain control characters")
+            if cleaned:
+                entry[field] = cleaned
+        characters[robot_id] = entry
+    return characters
+
+
 def verified_xiaozhi_auth_config(path: Path) -> None:
     """Refuse native pet identity if upstream could bypass device token auth.
 
@@ -124,6 +150,7 @@ def main() -> None:
             secrets_path = args.config.resolve().with_name("local.env")
         credentials = read_private_env(secrets_path)
         mapping, voices = fleet_device_and_voice_maps(config["robots"])
+        characters = fleet_character_map(config["robots"])
         for key, value in credentials.items():
             os.environ.setdefault(key, value)
         coordinator_url = coordinator_base_url()
@@ -131,6 +158,7 @@ def main() -> None:
         p.error(str(exc))
     os.environ["DESK_ROBOT_DEVICE_MAP"] = json.dumps(mapping)
     os.environ["DESK_ROBOT_NATIVE_VOICE_MAP"] = json.dumps(voices)
+    os.environ["DESK_ROBOT_NATIVE_CHARACTER_MAP"] = json.dumps(characters)
     os.environ["DESK_ROBOT_COORDINATOR_URL"] = coordinator_url
     server = ROOT / "laptop/server/build/xiaozhi/main/xiaozhi-server"
     local_config = server / "data/.config.yaml"

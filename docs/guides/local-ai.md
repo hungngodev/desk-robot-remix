@@ -45,10 +45,17 @@ the guide and `main/xiaozhi-server/requirements.txt` at the new revision.
 
 4. Run `uv run python laptop/server/configure.py --server-ip MAC_LAN_IP`, replacing
    the address with the Mac's reachable LAN IPv4. It writes private
-   `data/.config.yaml` once with a generated authentication secret and the local
-   FunASR/SenseVoice, Ollama and Kokoro providers. Credential values are hidden.
-   The ignored file is never overwritten. Follow the pinned server's authentication
-   and OTA guide when connecting the head.
+   `data/.config.yaml` once with a generated authentication secret, English
+   Kokoro reply language defaults (`TTS.CustomTTS.language: English`,
+   `params.lang_code: a`), `selected_module.VLLM: null` (preventing cloud vision
+   fallback), and the local FunASR/SenseVoice, Ollama and Kokoro providers.
+   Credential values are hidden. The ignored file is never overwritten. If you
+   already generated an earlier private `data/.config.yaml`, add
+   `VLLM: null` under `selected_module:` (or configure a loopback `VLLM`
+   provider) and set `TTS.CustomTTS.language: English` plus
+   `TTS.CustomTTS.params.lang_code: a` (or your chosen Kokoro language code)
+   by hand instead of overwriting your private file. Follow the pinned
+   server's authentication and OTA guide when connecting the head.
 5. Copy `config/robots.example.toml` to `config/local.toml`. Enter the real head
    IP and its Xiaozhi `device-id` from its boot/server connection. Keep movement
    disabled until stand tests and measured calibration pass.

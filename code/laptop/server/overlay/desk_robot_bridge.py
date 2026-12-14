@@ -11,6 +11,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -24,6 +25,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from io import BytesIO
+from urllib.parse import urlsplit
 
 from aiohttp import web
 from desk_robot_json_strict import loads_strict
@@ -354,6 +356,76 @@ def native_tts_config(conn):
     isolated = copy.deepcopy(config)
     isolated["TTS"]["CustomTTS"]["params"]["voice"] = voice
     return isolated
+
+
+def _is_loopback_vllm_entry(entry: object) -> bool:
+    """Return True only when a VLLM provider config targets loopback with a model."""
+    if not isinstance(entry, dict):
+        return False
+    model = entry.get("model_name")
+    endpoint = entry.get("base_url") if "base_url" in entry else entry.get("url")
+    if not isinstance(model, str) or not model.strip() or not isinstance(endpoint, str):
+        return False
+    parsed = urlsplit(endpoint.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def select_vllm_module(config: dict) -> str | None:
+    """Block cloud VLLM fallback in local mode while preserving explicit local providers."""
+    selected = (config.get("selected_module") or {}).get("VLLM")
+    if config.get("read_config_from_api") is True or not selected:
+        return selected
+    providers = config.get("VLLM") if isinstance(config.get("VLLM"), dict) else {}
+    if _is_loopback_vllm_entry(providers.get(selected)):
+        return selected
+    local_candidates = [
+        name for name, cfg in providers.items() if _is_loopback_vllm_entry(cfg)
+    ]
+    if len(local_candidates) == 1:
+        return local_candidates[0]
+    raise ValueError(
+        "Local camera explanation requires a loopback VLLM provider; "
+        "refusing cloud fallback"
+    )
+
+
+def native_prompt_text(conn) -> str:
+    """Return connection-scoped base prompt with trusted pet identity, if mapped."""
+    base_prompt = str((getattr(conn, "config", None) or {}).get("prompt") or "")
+    device = getattr(conn, "device_id", None)
+    robot = robot_for_device(device)
+    if robot is None or connections.get(device) is not conn:
+        return base_prompt
+    raw_map = os.environ.get("DESK_ROBOT_NATIVE_CHARACTER_MAP", "")
+    if not raw_map.strip():
+        return base_prompt
+    try:
+        characters = _strict_trusted_json_object(
+            "DESK_ROBOT_NATIVE_CHARACTER_MAP",
+            "Invalid trusted native character map",
+        )
+    except ValueError as exc:
+        raise RuntimeError("Invalid trusted native character map") from exc
+    if robot not in characters or not isinstance(characters[robot], dict):
+        return base_prompt
+    entry = characters[robot]
+    lines = []
+    for label, key in (("Robot name", "name"), ("Character persona", "persona")):
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            lines.append(f"{label}: {val.strip()}")
+    if not lines:
+        return base_prompt
+    identity = "\n".join(lines)
+    return f"{identity}\n\n{base_prompt}" if base_prompt else identity
 
 
 def _log_optional_failure(operation: str, exc: Exception) -> None:
