@@ -1874,6 +1874,8 @@ class PetController:
     def _record_stored_change_event_id(
         self, robot_id: str, change: SceneChange, event_id: str,
     ) -> None:
+        if change.kind in SOUND_EVENT_KINDS:
+            return
         ids = getattr(self, "_stored_change_event_ids", None)
         if not isinstance(ids, OrderedDict):
             return
