@@ -395,32 +395,6 @@ unsigned servo_duty(int degrees) {
   return body_pins::servo_duty_for_degrees(
       degrees, body_pins::kServoMinUs, body_pins::kServoMaxUs);
 }
-
-void sync_servo_channel(int pin, int channel, bool want_attached,
-                        int angle, bool& attached, int& applied) {
-  if (!want_attached) {
-    if (attached) {
-      digitalWrite(pin, LOW);  // preload before switching away from LEDC
-      ledcDetachPin(pin);
-      pinMode(pin, OUTPUT);
-      attached = false;
-      applied = -1;
-    }
-    return;
-  }
-  const unsigned duty = servo_duty(angle);
-  if (duty == 0U) return;
-  if (!attached) {
-    // Program duty before attaching: never emit a default zero-width command.
-    ledcWrite(channel, duty);
-    ledcAttachPin(pin, channel);
-    attached = true;
-    applied = angle;
-  } else if (angle != applied) {
-    ledcWrite(channel, duty);
-    applied = angle;
-  }
-}
 #endif
 
 #if defined(DESK_ROBOT_ENABLE_DC_WATCHDOG) && DESK_ROBOT_ENABLE_DC_WATCHDOG
@@ -466,10 +440,17 @@ void apply_outputs() {
   if (!pwm_ready) {
     control.force_disarm();
     zero_motor_pwm();
-    sync_servo_channel(body_pins::kLiftServo, body_pins::kServoChannels[0],
-                       false, 0, lift_pwm_attached, applied_lift);
-    sync_servo_channel(body_pins::kGripServo, body_pins::kServoChannels[1],
-                       false, 0, grip_pwm_attached, applied_grip);
+    if (lift_pwm_attached || grip_pwm_attached) {
+      for (int pin : body_pins::kServoPins) {
+        digitalWrite(pin, LOW);
+        ledcDetachPin(pin);
+        pinMode(pin, OUTPUT);
+      }
+      lift_pwm_attached = false;
+      grip_pwm_attached = false;
+      applied_lift = -1;
+      applied_grip = -1;
+    }
 #if !DESK_ROBOT_STEPPER && DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED
     left_duty_ramp.reset();
     right_duty_ramp.reset();
@@ -517,10 +498,42 @@ void apply_outputs() {
   write_motor_pair(body_pins::kMotorChannels[2], body_pins::kMotorChannels[3], applied_right);
 #endif
 #endif
-  sync_servo_channel(body_pins::kLiftServo, body_pins::kServoChannels[0],
-                     state.lift_attached, state.lift, lift_pwm_attached, applied_lift);
-  sync_servo_channel(body_pins::kGripServo, body_pins::kServoChannels[1],
-                     state.grip_attached, state.grip, grip_pwm_attached, applied_grip);
+  if (!state.lift_attached && lift_pwm_attached) {
+    digitalWrite(body_pins::kLiftServo, LOW);  // preload before switching away from LEDC
+    ledcDetachPin(body_pins::kLiftServo);
+    pinMode(body_pins::kLiftServo, OUTPUT);
+    lift_pwm_attached = false;
+    applied_lift = -1;
+  }
+  if (!state.grip_attached && grip_pwm_attached) {
+    digitalWrite(body_pins::kGripServo, LOW);  // preload before switching away from LEDC
+    ledcDetachPin(body_pins::kGripServo);
+    pinMode(body_pins::kGripServo, OUTPUT);
+    grip_pwm_attached = false;
+    applied_grip = -1;
+  }
+  if (state.servos_attached) {
+    if (state.lift_attached && !lift_pwm_attached && servo_duty(state.lift) > 0U) {
+      ledcWrite(body_pins::kServoChannels[0], servo_duty(state.lift));
+      ledcAttachPin(body_pins::kLiftServo, body_pins::kServoChannels[0]);
+      lift_pwm_attached = true;
+      applied_lift = state.lift;
+    } else if (lift_pwm_attached && state.lift != applied_lift &&
+               servo_duty(state.lift) > 0U) {
+      ledcWrite(body_pins::kServoChannels[0], servo_duty(state.lift));
+      applied_lift = state.lift;
+    }
+    if (state.grip_attached && !grip_pwm_attached && servo_duty(state.grip) > 0U) {
+      ledcWrite(body_pins::kServoChannels[1], servo_duty(state.grip));
+      ledcAttachPin(body_pins::kGripServo, body_pins::kServoChannels[1]);
+      grip_pwm_attached = true;
+      applied_grip = state.grip;
+    } else if (grip_pwm_attached && state.grip != applied_grip &&
+               servo_duty(state.grip) > 0U) {
+      ledcWrite(body_pins::kServoChannels[1], servo_duty(state.grip));
+      applied_grip = state.grip;
+    }
+  }
 #endif  // DESK_ROBOT_FULL_SENSORS
 }
 
