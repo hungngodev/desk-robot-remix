@@ -12842,6 +12842,8 @@ async def test_touch_burst_coalesces_memory_while_keeping_stop_and_hold_quiet_im
         ("silence", "none", ["person_detected"], False),
         ("speak", "happy", ["mood:happy"], True),
         ("vad_preempt", "happy", [], False),
+        ("deferred_silence", "happy", ["person_detected"], False),
+        ("deferred_speak", "happy", ["person_detected"], True),
     ],
 )
 async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
@@ -12854,6 +12856,9 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
     fleet.mode = "hardware"
     fleet.voice_vision_tools_enabled = True
     fleet.vision_model = "local-vision"
+    deferred = outcome.startswith("deferred_")
+    comparing = asyncio.Event()
+    peer_deciding = asyncio.Event()
     decided_entered = asyncio.Event()
     release_decide = asyncio.Event()
 
@@ -12868,12 +12873,18 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
             for frame in (WHITE, WHITE, RED, RED, RED):
                 yield frame, time.monotonic()
                 await asyncio.sleep(0.28)
+            if deferred:
+                # Keep the feed connected while the peer decides, until visual.close().
+                await asyncio.Event().wait()
 
         async def face_event(self, event: str):
             self.face_events.append(event)
 
     class PersonScene:
         async def compare(self, before, after):
+            if deferred:
+                comparing.set()
+                await peer_deciding.wait()
             return SceneChange("person", "Someone walked up to the desk", 0.96)
 
     class DecisionChat:
@@ -12882,10 +12893,14 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
 
         async def proactive_decision(self, history, *, tools=None):
             self.calls += 1
+            if deferred and self.calls == 1:
+                peer_deciding.set()
+                await release_decide.wait()
+                return {"action": "silence", "text": "", "mood": "none", "tool": "none"}
             decided_entered.set()
             if outcome == "vad_preempt":
                 await release_decide.wait()
-            action = "speak" if outcome == "speak" else "silence"
+            action = "speak" if outcome in ("speak", "deferred_speak") else "silence"
             text = "Hi there, good timing." if action == "speak" else ""
             return {"action": action, "text": text, "mood": mood, "tool": "none"}
 
@@ -12914,6 +12929,14 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
     visual.start_streams()
     observer = asyncio.create_task(pet._observe("robot-01", 21))
     try:
+        if deferred:
+            await asyncio.wait_for(comparing.wait(), timeout=5)
+            peer = pet.states["robot-02"]
+            peer.enabled, peer.generation = True, 21
+            await pet._remember_touch("robot-02", 21, "touch_tap", "Someone tapped me")
+            await wait_for(lambda: head.face_events == ["person_detected"], timeout=5)
+            assert state.deferred_speech_candidate is not None
+            release_decide.set()
         await asyncio.wait_for(decided_entered.wait(), timeout=5)
         if outcome == "vad_preempt":
             visual.voice_started("robot-01")
@@ -12934,7 +12957,7 @@ async def test_camera_person_observation_coalesces_to_at_most_one_cosmetic_cue(
             await asyncio.wait_for(state.face_cue_task, timeout=2)
         if pet._speech_task is not None:
             await asyncio.wait_for(pet._speech_task, timeout=2)
-        assert chat.calls == 1
+        assert chat.calls == (2 if deferred else 1)
         assert head.face_events == expected_cues
         assert len(head.face_events) <= 1
         if not expect_spoken:

@@ -5871,6 +5871,7 @@ class PetController:
         offered_continuous_at: float | None = None,
         evidence: ProactiveEvidence | None = None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        camera_derived: bool = False,
     ) -> str | None:
         """Bound the existing local model and optional read-only tool decision."""
         if evidence is None:
@@ -5958,11 +5959,14 @@ class PetController:
             if scheduled_activity:
                 state.last_activity_decision = "defer"
             return None
-        await PetController._dispatch_proactive_face_cue(
-            self, robot_id, action=choice["action"], mood=choice.get("mood", "none"),
-            model_context_permitted=model_context_permitted,
-            person_cue_fallback=person_cue_fallback,
-        )
+        # The observer schedules the person cue immediately on deferral. Only
+        # an immediate decision still owns that callback and may substitute a mood.
+        if not (camera_derived and change.kind == "person" and person_cue_fallback is None):
+            await PetController._dispatch_proactive_face_cue(
+                self, robot_id, action=choice["action"], mood=choice.get("mood", "none"),
+                model_context_permitted=model_context_permitted,
+                person_cue_fallback=person_cue_fallback,
+            )
         if choice["action"] != "speak":
             PetController._record_non_speak_decision(
                 self, state, action=choice["action"],
@@ -6683,6 +6687,7 @@ class PetController:
                 offered_continuous_at=offered_continuous_at, evidence=evidence,
                 model_context_permitted=lambda: permitted() and idle_plan_current(),
                 person_cue_fallback=person_cue_fallback,
+                camera_derived=camera_derived,
             )
             if text is None:
                 return
