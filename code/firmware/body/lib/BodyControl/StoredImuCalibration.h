@@ -1,55 +1,48 @@
 #pragma once
 
 #include "BodyControl.h"
-#include "StoredCliffCalibration.h"
+#include "StoredCalibrationCodec.h"
 
 namespace desk_robot {
 
 // Explicit bytes: magic, version, MPU6050 +/-2g format, factory owner,
 // installed upright vector, policy limits and checksum. Never persist a struct.
 using StoredImuCalibration = std::array<std::uint8_t, 28>;
+constexpr std::uint32_t kImuCalibrationMagic = 0x494d5531U;  // "IMU1"
 
 inline std::uint32_t stored_imu_checksum(const StoredImuCalibration& bytes) {
-  std::uint32_t hash = 2166136261U;
-  for (std::size_t i = 0; i < 24; ++i) hash = (hash ^ bytes[i]) * 16777619U;
-  return hash;
+  return fnv1a_calibration_checksum(bytes.data(), bytes.size() - 4U);
 }
 
 inline StoredImuCalibration encode_stored_imu_calibration(
     const ImuAttitudeLimits& limits, const CliffCalibrationOwner& owner) {
   StoredImuCalibration bytes{};
-  write_calibration_le(bytes, 0, 4, 0x494d5531U);
-  bytes[4] = 1;
-  bytes[5] = 1;
-  std::copy(owner.begin(), owner.end(), bytes.begin() + 6);
   for (unsigned i = 0; i < 3; ++i)
-    write_calibration_le(bytes, 12 + 2 * i, 2,
-        static_cast<std::uint16_t>(limits.upright_accel[i]));
+    write_calibration_le(bytes, 12U + 2U * i, 2,
+                         static_cast<std::uint16_t>(limits.upright_accel[i]));
   write_calibration_le(bytes, 18, 2, limits.min_projection_permille);
   write_calibration_le(bytes, 20, 2, limits.min_accel_norm_raw);
   write_calibration_le(bytes, 22, 2, limits.max_accel_norm_raw);
-  write_calibration_le(bytes, 24, 4, stored_imu_checksum(bytes));
+  finalize_bound_calibration(bytes, kImuCalibrationMagic, 1U, 1U, owner);
   return bytes;
 }
 
 inline bool decode_stored_imu_calibration(
     const StoredImuCalibration& bytes, const CliffCalibrationOwner& owner,
     ImuAttitudeLimits& limits) {
-  if (!valid_cliff_calibration_owner(owner) ||
-      read_calibration_le(bytes, 0, 4) != 0x494d5531U ||
-      bytes[4] != 1 || bytes[5] != 1 ||
-      !std::equal(owner.begin(), owner.end(), bytes.begin() + 6) ||
-      read_calibration_le(bytes, 24, 4) != stored_imu_checksum(bytes)) return false;
+  if (!valid_bound_calibration_header(
+          bytes, kImuCalibrationMagic, 1U, 1U, owner))
+    return false;
   ImuAttitudeLimits decoded{};
-  for (unsigned i = 0; i < 3; ++i) {
-    const auto raw = read_calibration_le(bytes, 12 + 2 * i, 2);
-    decoded.upright_accel[i] = static_cast<std::int16_t>(
-        raw <= 32767U ? static_cast<std::int32_t>(raw) :
-                        static_cast<std::int32_t>(raw) - 65536);
-  }
-  decoded.min_projection_permille = read_calibration_le(bytes, 18, 2);
-  decoded.min_accel_norm_raw = read_calibration_le(bytes, 20, 2);
-  decoded.max_accel_norm_raw = read_calibration_le(bytes, 22, 2);
+  for (unsigned i = 0; i < 3; ++i)
+    decoded.upright_accel[i] =
+        decode_signed_le16(read_calibration_le(bytes, 12U + 2U * i, 2));
+  decoded.min_projection_permille =
+      static_cast<std::uint16_t>(read_calibration_le(bytes, 18, 2));
+  decoded.min_accel_norm_raw =
+      static_cast<std::uint16_t>(read_calibration_le(bytes, 20, 2));
+  decoded.max_accel_norm_raw =
+      static_cast<std::uint16_t>(read_calibration_le(bytes, 22, 2));
   if (!valid_imu_attitude_limits(decoded)) return false;
   limits = decoded;
   return true;
@@ -58,10 +51,8 @@ inline bool decode_stored_imu_calibration(
 template <typename Storage>
 bool read_stored_imu_calibration(Storage& storage,
     const CliffCalibrationOwner& owner, ImuAttitudeLimits& limits) {
-  StoredImuCalibration bytes{};
-  return storage.getBytesLength("calibration") == bytes.size() &&
-      storage.getBytes("calibration", bytes.data(), bytes.size()) == bytes.size() &&
-      decode_stored_imu_calibration(bytes, owner, limits);
+  return read_bound_calibration<28U>(
+      storage, "calibration", owner, limits, decode_stored_imu_calibration);
 }
 
 template <typename Storage>
@@ -69,14 +60,9 @@ bool write_stored_imu_calibration(Storage& storage,
     const CliffCalibrationOwner& owner, const ImuAttitudeLimits& limits) {
   if (!valid_cliff_calibration_owner(owner) || !valid_imu_attitude_limits(limits))
     return false;
-  const auto bytes = encode_stored_imu_calibration(limits, owner);
-  if (storage.putBytes("calibration", bytes.data(), bytes.size()) != bytes.size())
-    return false;
-  StoredImuCalibration readback{};
-  ImuAttitudeLimits decoded{};
-  return storage.getBytesLength("calibration") == bytes.size() &&
-      storage.getBytes("calibration", readback.data(), readback.size()) == bytes.size() &&
-      readback == bytes && decode_stored_imu_calibration(readback, owner, decoded);
+  return write_bound_calibration<28U>(
+      storage, "calibration", owner, limits,
+      encode_stored_imu_calibration, decode_stored_imu_calibration);
 }
 
 }  // namespace desk_robot

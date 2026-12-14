@@ -5,39 +5,95 @@ import json
 import math
 import re
 import time
+from dataclasses import dataclass
 
 from .command_framing import expected_ack
 from .handling import ACC_COUNTS_PER_G, raw_mpu6050, trial_low_g_counter
 from .serial_device import require_local_serial_device
 
 USB_REPLY_CAPACITY = 1920
+_ZERO_ARG_CAL_OPS = frozenset({
+    "calimucommit", "calimuabort", "calimureset",
+    "calcommit", "calabort",
+    "calliftcommit", "calliftabort", "calliftreset",
+    "caljawcommit", "caljawabort", "caljawreset",
+})
 
 
-def _imu_setup_ack(command: str) -> str:
+@dataclass(frozen=True)
+class FloorSetupOptions:
+    floor_min_mm: int = 40
+    floor_max_mm: int = 65
+    front_obstacle_mm: int = 150
+    front_max_mm: int = 1000
+    freshness_ms: int = 100
+
+
+@dataclass(frozen=True)
+class LiftLimits:
+    min_deg: int
+    max_deg: int
+
+
+@dataclass(frozen=True)
+class JawLimits:
+    open_deg: int
+    closed_deg: int
+    force_sign: int
+    max_delta_adc: int
+    baseline_adc: int | None = None
+
+
+def _valid_cal_args(op: str, ints: list[int]) -> bool:
+    if op == "calimu" and len(ints) == 3:
+        return all(-32768 <= x <= 32767 for x in ints)
+    if op == "calimubounds" and len(ints) == 3:
+        return 500 <= ints[0] <= 990 and 8000 <= ints[1] < ints[2] <= 30000
+    if op == "calfloor" and len(ints) == 3:
+        return 0 <= ints[0] < 4 and 30 <= ints[1] <= ints[2] <= 1300
+    if op == "calfront" and len(ints) == 2:
+        return 30 <= ints[0] < ints[1] <= 1300
+    if op == "calfresh" and len(ints) == 1:
+        return 30 <= ints[0] <= 200
+    if op == "callift" and len(ints) == 2:
+        return 60 <= ints[0] < ints[1] <= 120 and ints[0] <= 90 <= ints[1]
+    if op == "caljaw" and len(ints) == 2:
+        lo, hi = min(ints), max(ints)
+        return 60 <= lo < hi <= 120 and lo <= 90 <= hi
+    if op == "caljawforce" and len(ints) == 3:
+        base, sign, delta = ints
+        limit = base + sign * delta
+        return (
+            -32767 <= base <= 32766
+            and sign in (-1, 1)
+            and 1 <= delta <= 30000
+            and -32767 <= limit <= 32766
+        )
+    return False
+
+
+def _local_setup_ack(command: str) -> str:
     if not re.fullmatch(r"[a-z0-9 -]{1,95}", command):
-        raise ValueError("Invalid local IMU setup command")
+        raise ValueError("Invalid local calibration command")
     parts = command.split(" ")
     op, values = parts[0], parts[1:]
-    if op in {"calimucommit", "calimuabort", "calimureset"} and not values:
+    if op in _ZERO_ARG_CAL_OPS and not values:
         return f"OK {op}"
-    if (op not in {"calimu", "calimubounds"} or len(values) != 3
-            or not all(re.fullmatch(r"-?[0-9]{1,6}", x) for x in values)):
-        raise ValueError("Invalid local IMU setup arguments")
-    a, b, c = map(int, values)
-    valid = (all(-32768 <= x <= 32767 for x in (a, b, c)) if op == "calimu"
-             else 500 <= a <= 990 and 8000 <= b < c <= 30000)
-    if not valid:
-        raise ValueError("Local IMU setup arguments outside firmware bounds")
+    if not values or not all(re.fullmatch(r"-?[0-9]{1,6}", x) for x in values):
+        raise ValueError("Invalid local calibration arguments")
+    if not _valid_cal_args(op, [int(x) for x in values]):
+        raise ValueError("Local calibration arguments outside firmware bounds")
     return f"OK {op}"
 
 
 def transact_serial(port, command: str, *, receipt: dict | None = None) -> dict | str:
     """One bounded USB request; never accept a partial or short-written frame."""
     # Validate the complete command BEFORE writing any bytes to the body.
+    is_json = command in {"status", "aux"}
     expected = (
-        None if command == "status"
+        None if is_json
         else "OK rearm" if command == "rearm"
-        else _imu_setup_ack(command) if command.startswith("calimu")
+        else _local_setup_ack(command) if command.startswith("cal")
         else expected_ack(command)
     )
     request = (command + "\n").encode("ascii")
@@ -69,11 +125,11 @@ def transact_serial(port, command: str, *, receipt: dict | None = None) -> dict 
         line = raw.decode("ascii", errors="strict")
         if line.startswith("ERR "):
             raise RuntimeError(line)
-        if command == "status" and line.startswith("{"):
+        if is_json and line.startswith("{"):
             response = json.loads(line)
             if not isinstance(response, dict):
-                raise ValueError("Expected one body JSON object")
-        elif command != "status" and line == expected:
+                raise ValueError(f"Expected one body JSON object for {command}")
+        elif not is_json and line == expected:
             response = line
         else:
             continue
@@ -85,6 +141,14 @@ def transact_serial(port, command: str, *, receipt: dict | None = None) -> dict 
             )
         return response
     raise TimeoutError("Uncertain USB response; no movement command will be retried")
+
+
+def _require_disarmed_detached(port) -> dict:
+    body = transact_serial(port, "status")
+    servo = body.get("servo", {})
+    if body.get("armed") is not False or servo.get("attached") is not False:
+        raise ValueError("Setup requires a disarmed body with detached servos")
+    return body
 
 
 def configure_imu(port, *, pause=time.sleep) -> dict:
@@ -146,15 +210,169 @@ def configure_imu(port, *, pause=time.sleep) -> dict:
             "accel_norm_g": [0.75, 1.25]}
 
 
-def run_imu_setup(port_name: str) -> dict:
+def configure_floor(port, options: FloorSetupOptions | None = None) -> dict:
+    """Commit four floor intervals, front clearance, and freshness to WROOM NVS."""
+    cfg = FloorSetupOptions() if options is None else options
+    transact_serial(port, "disarm")
+    _require_disarmed_detached(port)
+    commands = [
+        "calabort",
+        *(f"calfloor {ch} {cfg.floor_min_mm} {cfg.floor_max_mm}" for ch in range(4)),
+        f"calfront {cfg.front_obstacle_mm} {cfg.front_max_mm}",
+        f"calfresh {cfg.freshness_ms}",
+        "calcommit",
+    ]
+    for command in commands:
+        transact_serial(port, command)
+    return {
+        "stage": "floor",
+        "saved": True,
+        "floor_mm": [cfg.floor_min_mm, cfg.floor_max_mm],
+        "front_mm": [cfg.front_obstacle_mm, cfg.front_max_mm],
+        "freshness_ms": cfg.freshness_ms,
+        "rearm_required": True,
+    }
+
+
+def configure_lift(port, limits: LiftLimits) -> dict:
+    """Commit measured lift servo endstops to WROOM NVS."""
+    transact_serial(port, "disarm")
+    _require_disarmed_detached(port)
+    for command in (
+        "calliftreset",
+        f"callift {limits.min_deg} {limits.max_deg}",
+        "calliftcommit",
+    ):
+        transact_serial(port, command)
+    return {
+        "stage": "lift",
+        "saved": True,
+        "min_deg": limits.min_deg,
+        "max_deg": limits.max_deg,
+    }
+
+
+def _measure_open_jaw_baseline_adc(port, *, pause=time.sleep) -> int:
+    samples: list[int] = []
+    previous: tuple[int, int] | None = None
+    for _ in range(16):
+        aux = transact_serial(port, "aux")
+        force = aux.get("force") if isinstance(aux, dict) else None
+        adc = force.get("adc") if isinstance(force, dict) else None
+        seq = force.get("jaw_seq") if isinstance(force, dict) else None
+        boot_id = force.get("boot_id") if isinstance(force, dict) else None
+        age_ms = force.get("jaw_age_ms") if isinstance(force, dict) else None
+        if (
+            not isinstance(force, dict)
+            or force.get("jaw_valid") is not True
+            or not isinstance(adc, list) or len(adc) < 2
+            or type(adc[1]) is not int
+            or adc[1] <= -32768 or adc[1] >= 32767
+            or type(seq) is not int or seq <= 0
+            or type(boot_id) is not int or boot_id <= 0
+            or type(age_ms) is not int or not 0 <= age_ms < 500
+        ):
+            raise ValueError("Jaw ADC setup requires fresh valid open ADS1115 telemetry")
+        if previous is not None:
+            old_boot, old_seq = previous
+            if boot_id != old_boot or seq < old_seq:
+                raise ValueError("Jaw ADC continuity interrupted during setup")
+            if seq == old_seq:
+                pause(0.05)
+                continue
+        previous = (boot_id, seq)
+        samples.append(adc[1])
+        if len(samples) == 4:
+            return round(sum(samples) / len(samples))
+        pause(0.05)
+    raise ValueError("Four fresh open jaw ADC samples were not received")
+
+
+def configure_jaw(port, limits: JawLimits, *, pause=time.sleep) -> dict:
+    """Commit jaw endstops and open ADC baseline/force thresholds to WROOM NVS."""
+    transact_serial(port, "disarm")
+    _require_disarmed_detached(port)
+    baseline = (
+        limits.baseline_adc
+        if limits.baseline_adc is not None
+        else _measure_open_jaw_baseline_adc(port, pause=pause)
+    )
+    for command in (
+        "caljawreset",
+        f"caljaw {limits.open_deg} {limits.closed_deg}",
+        f"caljawforce {baseline} {limits.force_sign} {limits.max_delta_adc}",
+        "caljawcommit",
+    ):
+        transact_serial(port, command)
+    return {
+        "stage": "jaw",
+        "saved": True,
+        "open_deg": limits.open_deg,
+        "closed_deg": limits.closed_deg,
+        "baseline_adc": baseline,
+        "force_sign": limits.force_sign,
+        "max_delta_adc": limits.max_delta_adc,
+    }
+
+
+def _open_local_serial(port_name: str):
     require_local_serial_device(port_name)
     try:
         import serial
     except ImportError as exc:
         raise ValueError("Install USB setup support with uv sync --extra setup --locked") from exc
-    input("Place the empty robot upright on a flat support, clear its actuators, "
-          "and press Enter to measure and save its installed IMU orientation: ")
-    with serial.Serial(port_name, 115200, timeout=0.03, write_timeout=0.15) as port:
+    return serial.Serial(port_name, 115200, timeout=0.03, write_timeout=0.15)
+
+
+def run_setup(
+    port_name: str,
+    *,
+    stage: str = "imu",
+    floor_options: FloorSetupOptions | None = None,
+    lift_limits: LiftLimits | None = None,
+    jaw_limits: JawLimits | None = None,
+) -> dict:
+    valid_stages = {"imu", "floor", "lift", "jaw", "all"}
+    if stage not in valid_stages:
+        raise ValueError(f"Unsupported setup stage: {stage}")
+    require_local_serial_device(port_name)
+    if stage in {"lift", "all"} and lift_limits is None:
+        raise ValueError("Lift setup requires measured --lift-min and --lift-max degrees")
+    if stage in {"jaw", "all"} and jaw_limits is None:
+        raise ValueError("Jaw setup requires --jaw-open, --jaw-closed, --jaw-sign, --jaw-max-delta")
+    prompt = (
+        "Place the empty robot upright on a flat support, clear its actuators, "
+        f"and press Enter to run local USB setup ({stage}): "
+    )
+    input(prompt)
+    with _open_local_serial(port_name) as port:
+        time.sleep(2)
+        port.reset_input_buffer()
+        if stage == "imu":
+            return configure_imu(port)
+        if stage == "floor":
+            return configure_floor(port, floor_options)
+        if stage == "lift":
+            assert lift_limits is not None
+            return configure_lift(port, lift_limits)
+        if stage == "jaw":
+            assert jaw_limits is not None
+            return configure_jaw(port, jaw_limits)
+        assert lift_limits is not None and jaw_limits is not None
+        return {
+            "stage": "all",
+            "imu": configure_imu(port),
+            "floor": configure_floor(port, floor_options),
+            "lift": configure_lift(port, lift_limits),
+            "jaw": configure_jaw(port, jaw_limits),
+        }
+
+
+def run_imu_setup(port_name: str) -> dict:
+    require_local_serial_device(port_name)
+    with _open_local_serial(port_name) as port:
+        input("Place the empty robot upright on a flat support, clear its actuators, "
+              "and press Enter to measure and save its installed IMU orientation: ")
         time.sleep(2)
         port.reset_input_buffer()
         return configure_imu(port)

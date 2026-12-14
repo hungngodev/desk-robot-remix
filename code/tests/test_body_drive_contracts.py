@@ -151,20 +151,20 @@ def test_body_host_registration_rejects_uncompiled_sources(tmp_path, orphan, reg
 ROOT_1 = Path(__file__).resolve().parents[2]
 
 
-def test_full_profile_grip_force_limit_is_compiled_only_from_measured_values():
+def test_full_profile_joint_limits_use_nvs_and_fail_closed():
     firmware = (ROOT_1 / "code/firmware/body/src/main.cpp").read_text()
+    assert "control.require_lift_travel_limits(true);" in firmware
     assert "control.require_grip_feedback(true);" in firmware
-    assert "DESK_ROBOT_JAW_FORCE_LIMITS_QUALIFIED" in firmware
-    for key in (
-        "DESK_ROBOT_JAW_OPEN_DEG", "DESK_ROBOT_JAW_CLOSED_DEG",
-        "DESK_ROBOT_JAW_EMPTY_ADC", "DESK_ROBOT_JAW_FORCE_SIGN",
-        "DESK_ROBOT_JAW_MAX_DELTA_ADC",
-    ):
-        assert key in firmware
-    assert "control.configure_jaw_force_limits(jaw_limits)" in firmware
+    assert '"liftsafety"' in firmware
+    assert '"jawsafety"' in firmware
+    assert "DESK_ROBOT_LIFT_LIMITS_QUALIFIED" not in firmware
+    assert "DESK_ROBOT_JAW_FORCE_LIMITS_QUALIFIED" not in firmware
+    assert "control.configure_lift_travel_limits" in firmware
+    assert "control.configure_jaw_force_limits" in firmware
     assert "jaw_force_limits_unqualified jaw_locked" in firmware
 
     controller = (ROOT_1 / "code/firmware/body/lib/BodyControl/BodyControl.cpp").read_text()
+    assert "ERR lift travel_unqualified" in controller
     assert "ERR grip local_force_limits_missing" in controller
     assert "ERR grip local_force_limit_or_reversal" in controller
     assert "jaw_force_allows_closing()" in controller

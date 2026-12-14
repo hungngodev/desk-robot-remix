@@ -334,6 +334,19 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="action", required=True)
     setup = sub.add_parser("setup", help="Guide local USB installation setup without arming")
     setup.add_argument("--port", required=True, help="Exact WROOM USB serial device")
+    setup.add_argument(
+        "--stage",
+        choices=["imu", "floor", "lift", "jaw", "all"],
+        default="imu",
+        help="Setup stage to measure and commit over local USB (default: imu)",
+    )
+    setup.add_argument("--lift-min", type=int, default=None)
+    setup.add_argument("--lift-max", type=int, default=None)
+    setup.add_argument("--jaw-open", type=int, default=None)
+    setup.add_argument("--jaw-closed", type=int, default=None)
+    setup.add_argument("--jaw-sign", type=int, choices=[-1, 1], default=None)
+    setup.add_argument("--jaw-max-delta", type=int, default=None)
+    setup.add_argument("--jaw-baseline", type=int, default=None)
     demo_help = "Simulate pickup. With two or more robots, also run a group conversation."
     sub.add_parser("demo", help=demo_help, description=demo_help)
     doctor = sub.add_parser("doctor", help="Check local and optional live read-only prerequisites")
@@ -552,9 +565,31 @@ def main() -> None:
     filesystem_diagnostic = None
     try:
         if args.action == "setup":
-            from .body_setup import run_imu_setup
+            from .body_setup import JawLimits, LiftLimits, run_imu_setup, run_setup
 
-            print(json.dumps(run_imu_setup(args.port), indent=2))
+            if args.stage == "imu":
+                print(json.dumps(run_imu_setup(args.port), indent=2))
+                return
+            lift_limits = (
+                LiftLimits(args.lift_min, args.lift_max)
+                if args.lift_min is not None and args.lift_max is not None
+                else None
+            )
+            jaw_limits = (
+                JawLimits(
+                    args.jaw_open, args.jaw_closed, args.jaw_sign,
+                    args.jaw_max_delta, baseline_adc=args.jaw_baseline,
+                )
+                if None not in (args.jaw_open, args.jaw_closed, args.jaw_sign, args.jaw_max_delta)
+                else None
+            )
+            print(json.dumps(
+                run_setup(
+                    args.port, stage=args.stage,
+                    lift_limits=lift_limits, jaw_limits=jaw_limits,
+                ),
+                indent=2,
+            ))
             return
         settings = load_settings(args.config)
         if args.action != "demo":

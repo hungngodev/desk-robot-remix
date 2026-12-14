@@ -86,6 +86,7 @@
 #include "CliffGuard.h"
 #include "StoredCliffCalibration.h"
 #include "StoredImuCalibration.h"
+#include "StoredJointCalibration.h"
 #include "BerryImu.h"
 #include "StepperDrive.h"
 #include "DcDutyRamp.h"
@@ -237,35 +238,83 @@ bool save_calibration() {
   return written == saved.size();
 }
 
-bool load_imu_calibration() {
+template <typename Limits, typename ReadFn, typename ConfigureFn>
+bool load_nvs_limits(const char* ns, ReadFn reader, ConfigureFn configure) {
   desk_robot::CliffCalibrationOwner owner{};
   if (esp_efuse_mac_get_default(owner.data()) != ESP_OK) return false;
   Preferences preferences;
-  if (!preferences.begin("imusafety", true)) return false;
-  desk_robot::ImuAttitudeLimits limits{};
-  const bool loaded = desk_robot::read_stored_imu_calibration(preferences, owner, limits);
+  if (!preferences.begin(ns, true)) return false;
+  Limits limits{};
+  const bool loaded = reader(preferences, owner, limits);
   preferences.end();
-  return loaded && control.configure_imu_attitude_limits(limits);
+  return loaded && configure(limits);
 }
 
-bool save_imu_calibration() {
+template <typename Limits, typename WriteFn>
+bool save_nvs_limits(const char* ns, bool ready, const Limits& limits,
+                     WriteFn writer) {
   desk_robot::CliffCalibrationOwner owner{};
-  if (!control.imu_attitude_configured() ||
-      esp_efuse_mac_get_default(owner.data()) != ESP_OK) return false;
+  if (!ready || esp_efuse_mac_get_default(owner.data()) != ESP_OK) return false;
   Preferences preferences;
-  if (!preferences.begin("imusafety", false)) return false;
-  const bool saved = desk_robot::write_stored_imu_calibration(
-      preferences, owner, control.imu_attitude_limits());
+  if (!preferences.begin(ns, false)) return false;
+  const bool saved = writer(preferences, owner, limits);
   preferences.end();
   return saved;
 }
 
-bool erase_imu_calibration() {
+bool erase_nvs_namespace(const char* ns) {
   Preferences preferences;
-  if (!preferences.begin("imusafety", false)) return false;
+  if (!preferences.begin(ns, false)) return false;
   const bool cleared = preferences.clear();
   preferences.end();
   return cleared;
+}
+
+bool load_imu_calibration() {
+  return load_nvs_limits<desk_robot::ImuAttitudeLimits>(
+      "imusafety",
+      desk_robot::read_stored_imu_calibration<Preferences>,
+      [](const desk_robot::ImuAttitudeLimits& limits) {
+        return control.configure_imu_attitude_limits(limits);
+      });
+}
+
+bool save_imu_calibration() {
+  return save_nvs_limits(
+      "imusafety", control.imu_attitude_configured(),
+      control.imu_attitude_limits(),
+      desk_robot::write_stored_imu_calibration<Preferences>);
+}
+
+bool load_lift_calibration() {
+  return load_nvs_limits<desk_robot::LiftTravelLimits>(
+      "liftsafety",
+      desk_robot::read_stored_lift_calibration<Preferences>,
+      [](const desk_robot::LiftTravelLimits& limits) {
+        return control.configure_lift_travel_limits(limits);
+      });
+}
+
+bool save_lift_calibration() {
+  return save_nvs_limits(
+      "liftsafety", control.lift_limits_configured(), control.lift_limits(),
+      desk_robot::write_stored_lift_calibration<Preferences>);
+}
+
+bool load_jaw_calibration() {
+  return load_nvs_limits<desk_robot::JawForceLimits>(
+      "jawsafety",
+      desk_robot::read_stored_jaw_calibration<Preferences>,
+      [](const desk_robot::JawForceLimits& limits) {
+        return control.configure_jaw_force_limits(limits);
+      });
+}
+
+bool save_jaw_calibration() {
+  return save_nvs_limits(
+      "jawsafety", control.jaw_force_limits_configured(),
+      control.jaw_force_limits(),
+      desk_robot::write_stored_jaw_calibration<Preferences>);
 }
 
 #else
@@ -283,7 +332,8 @@ ReplyQueue head_replies;
 ReplyQueue usb_replies;
 bool pwm_ready = false;
 #if DESK_ROBOT_FULL_SENSORS
-bool servo_attached = false;
+bool lift_pwm_attached = false;
+bool grip_pwm_attached = false;
 int applied_lift = -1;
 int applied_grip = -1;
 #endif
@@ -345,6 +395,32 @@ unsigned servo_duty(int degrees) {
   return body_pins::servo_duty_for_degrees(
       degrees, body_pins::kServoMinUs, body_pins::kServoMaxUs);
 }
+
+void sync_servo_channel(int pin, int channel, bool want_attached,
+                        int angle, bool& attached, int& applied) {
+  if (!want_attached) {
+    if (attached) {
+      digitalWrite(pin, LOW);  // preload before switching away from LEDC
+      ledcDetachPin(pin);
+      pinMode(pin, OUTPUT);
+      attached = false;
+      applied = -1;
+    }
+    return;
+  }
+  const unsigned duty = servo_duty(angle);
+  if (duty == 0U) return;
+  if (!attached) {
+    // Program duty before attaching: never emit a default zero-width command.
+    ledcWrite(channel, duty);
+    ledcAttachPin(pin, channel);
+    attached = true;
+    applied = angle;
+  } else if (angle != applied) {
+    ledcWrite(channel, duty);
+    applied = angle;
+  }
+}
 #endif
 
 #if defined(DESK_ROBOT_ENABLE_DC_WATCHDOG) && DESK_ROBOT_ENABLE_DC_WATCHDOG
@@ -390,16 +466,10 @@ void apply_outputs() {
   if (!pwm_ready) {
     control.force_disarm();
     zero_motor_pwm();
-    if (servo_attached) {
-      for (int pin : body_pins::kServoPins) {
-        digitalWrite(pin, LOW);
-        ledcDetachPin(pin);
-        pinMode(pin, OUTPUT);
-      }
-      servo_attached = false;
-      applied_lift = -1;
-      applied_grip = -1;
-    }
+    sync_servo_channel(body_pins::kLiftServo, body_pins::kServoChannels[0],
+                       false, 0, lift_pwm_attached, applied_lift);
+    sync_servo_channel(body_pins::kGripServo, body_pins::kServoChannels[1],
+                       false, 0, grip_pwm_attached, applied_grip);
 #if !DESK_ROBOT_STEPPER && DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED
     left_duty_ramp.reset();
     right_duty_ramp.reset();
@@ -447,36 +517,18 @@ void apply_outputs() {
   write_motor_pair(body_pins::kMotorChannels[2], body_pins::kMotorChannels[3], applied_right);
 #endif
 #endif
-  if (state.servos_attached && !servo_attached) {
-    if (servo_duty(state.lift) > 0U && servo_duty(state.grip) > 0U) {
-      // Program duty before attaching: never emit a default zero-width command.
-      ledcWrite(body_pins::kServoChannels[0], servo_duty(state.lift));
-      ledcWrite(body_pins::kServoChannels[1], servo_duty(state.grip));
-      ledcAttachPin(body_pins::kLiftServo, body_pins::kServoChannels[0]);
-      ledcAttachPin(body_pins::kGripServo, body_pins::kServoChannels[1]);
-      servo_attached = true;
-      applied_lift = state.lift;
-      applied_grip = state.grip;
-    }
-  } else if (!state.servos_attached && servo_attached) {
-    for (int pin : body_pins::kServoPins) {
-      digitalWrite(pin, LOW);  // preload before switching away from LEDC
-      ledcDetachPin(pin);
-      pinMode(pin, OUTPUT);
-    }
-    servo_attached = false;
-    applied_lift = -1;
-    applied_grip = -1;
-  }
-  if (servo_attached && state.lift != applied_lift && servo_duty(state.lift) > 0U) {
-    ledcWrite(body_pins::kServoChannels[0], servo_duty(state.lift));
-    applied_lift = state.lift;
-  }
-  if (servo_attached && state.grip != applied_grip && servo_duty(state.grip) > 0U) {
-    ledcWrite(body_pins::kServoChannels[1], servo_duty(state.grip));
-    applied_grip = state.grip;
-  }
+  sync_servo_channel(body_pins::kLiftServo, body_pins::kServoChannels[0],
+                     state.lift_attached, state.lift, lift_pwm_attached, applied_lift);
+  sync_servo_channel(body_pins::kGripServo, body_pins::kServoChannels[1],
+                     state.grip_attached, state.grip, grip_pwm_attached, applied_grip);
 #endif  // DESK_ROBOT_FULL_SENSORS
+}
+
+const char* arm_command_verb(const char* reply) {
+  if (strcmp(reply, "OK arm") == 0) return "arm";
+  if (strcmp(reply, "OK armdrive") == 0) return "armdrive";
+  if (strcmp(reply, "OK armlift") == 0) return "armlift";
+  return nullptr;
 }
 
 void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
@@ -500,16 +552,13 @@ void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
 #endif
     const bool completed = receiver.feed(received, millis(), control, reply,
                                           sizeof(reply), sample_us);
-    const char* arm_verb = completed && strcmp(reply, "OK armdrive") == 0
-        ? "armdrive" : "arm";
-    if (completed && !pwm_ready &&
-        (strcmp(reply, "OK arm") == 0 || strcmp(reply, "OK armdrive") == 0)) {
+    const char* arm_verb = completed ? arm_command_verb(reply) : nullptr;
+    if (arm_verb != nullptr && !pwm_ready) {
       control.force_disarm();
       desk_robot::format_reply(reply, sizeof(reply), "ERR %s pwm_unavailable", arm_verb);
     }
 #if DESK_ROBOT_STEPPER && !DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED
-    if (completed && (strcmp(reply, "OK arm") == 0 ||
-                      strcmp(reply, "OK armdrive") == 0)) {
+    if (arm_verb != nullptr) {
       control.force_disarm();
       desk_robot::format_reply(reply, sizeof(reply), "ERR %s stepper_cutoff_unqualified", arm_verb);
     }
@@ -531,12 +580,32 @@ void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
     if (completed && local_usb && strcmp(reply, "OK calimucommit") == 0 &&
         !save_imu_calibration()) {
       control.invalidate_imu_attitude_calibration();
-      erase_imu_calibration();
+      erase_nvs_namespace("imusafety");
       desk_robot::format_reply(reply, sizeof(reply), "ERR calimucommit nvs_write_failed");
     }
     if (completed && local_usb && strcmp(reply, "OK calimureset") == 0 &&
-        !erase_imu_calibration()) {
+        !erase_nvs_namespace("imusafety")) {
       desk_robot::format_reply(reply, sizeof(reply), "ERR calimureset nvs_erase_failed");
+    }
+    if (completed && local_usb && strcmp(reply, "OK calliftcommit") == 0 &&
+        !save_lift_calibration()) {
+      control.invalidate_lift_travel_limits();
+      erase_nvs_namespace("liftsafety");
+      desk_robot::format_reply(reply, sizeof(reply), "ERR calliftcommit nvs_write_failed");
+    }
+    if (completed && local_usb && strcmp(reply, "OK calliftreset") == 0 &&
+        !erase_nvs_namespace("liftsafety")) {
+      desk_robot::format_reply(reply, sizeof(reply), "ERR calliftreset nvs_erase_failed");
+    }
+    if (completed && local_usb && strcmp(reply, "OK caljawcommit") == 0 &&
+        !save_jaw_calibration()) {
+      control.invalidate_jaw_force_limits();
+      erase_nvs_namespace("jawsafety");
+      desk_robot::format_reply(reply, sizeof(reply), "ERR caljawcommit nvs_write_failed");
+    }
+    if (completed && local_usb && strcmp(reply, "OK caljawreset") == 0 &&
+        !erase_nvs_namespace("jawsafety")) {
+      desk_robot::format_reply(reply, sizeof(reply), "ERR caljawreset nvs_erase_failed");
     }
 #else
     (void)local_usb;
@@ -661,45 +730,19 @@ void setup() {
     Serial.println("WARN imu_setup_required use_local_usb_calimu_calimubounds_calimucommit");
   }
 
-  // ARM energizes BOTH positional MG90S channels. A generic 60..120 degree
-  // parser range does not qualify the actual lift horn, linkage or chassis.
-  // The default firmware leaves the lift and jaw unpowered at boot.
+  // Default firmware leaves lift and jaw unpowered until local USB NVS setup.
   control.require_lift_travel_limits(true);
-#if defined(DESK_ROBOT_LIFT_LIMITS_QUALIFIED) && DESK_ROBOT_LIFT_LIMITS_QUALIFIED
-#if !defined(DESK_ROBOT_LIFT_MIN_DEG) || !defined(DESK_ROBOT_LIFT_MAX_DEG)
-#error Qualified lift travel requires measured minimum and maximum degrees
-#endif
-  const desk_robot::LiftTravelLimits lift_limits{
-      DESK_ROBOT_LIFT_MIN_DEG, DESK_ROBOT_LIFT_MAX_DEG};
-  if (!control.configure_lift_travel_limits(lift_limits)) {
-    control.force_disarm();
-    Serial.println("ERR lift_travel_limits_invalid servos_locked");
+  if (load_lift_calibration()) {
+    Serial.println("OK lift_calibration_loaded");
+  } else {
+    Serial.println("WARN lift_travel_unqualified servos_locked");
   }
-#else
-  Serial.println("WARN lift_travel_unqualified servos_locked");
-#endif
-  // A full physical jaw cannot execute a queued close while its own
-  // ADS1115 feedback has gone stale. Bench-only fixtures remain opt-in.
   control.require_grip_feedback(true);
-#if defined(DESK_ROBOT_JAW_FORCE_LIMITS_QUALIFIED) && DESK_ROBOT_JAW_FORCE_LIMITS_QUALIFIED
-  // Explicit measured values for the installed assembly ONLY. Stock images
-  // have none and cannot close the jaw; a compile flag is not physical proof.
-#if !defined(DESK_ROBOT_JAW_OPEN_DEG) || !defined(DESK_ROBOT_JAW_CLOSED_DEG) || \
-    !defined(DESK_ROBOT_JAW_EMPTY_ADC) || !defined(DESK_ROBOT_JAW_FORCE_SIGN) || \
-    !defined(DESK_ROBOT_JAW_MAX_DELTA_ADC)
-#error Qualified jaw calibration requires all five physical measurements
-#endif
-  const desk_robot::JawForceLimits jaw_limits{
-      DESK_ROBOT_JAW_OPEN_DEG, DESK_ROBOT_JAW_CLOSED_DEG,
-      DESK_ROBOT_JAW_EMPTY_ADC, DESK_ROBOT_JAW_FORCE_SIGN,
-      DESK_ROBOT_JAW_MAX_DELTA_ADC};
-  if (!control.configure_jaw_force_limits(jaw_limits)) {
-    control.force_disarm();
-    Serial.println("ERR jaw_force_limits_invalid jaw_locked");
+  if (load_jaw_calibration()) {
+    Serial.println("OK jaw_force_limits_loaded");
+  } else {
+    Serial.println("WARN jaw_force_limits_unqualified jaw_locked");
   }
-#else
-  Serial.println("WARN jaw_force_limits_unqualified jaw_locked");
-#endif
   // The same upstream Wire bus can read WHO_AM_I from the owned BerryIMU
   // before motion is ever enabled. No IMU driver, sensor fusion, second
   // controller or unqualified safety thresholds are silently installed.

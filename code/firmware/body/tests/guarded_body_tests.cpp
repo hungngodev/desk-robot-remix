@@ -2,6 +2,7 @@
 #include <cmath>
 #include "BodyControl.h"
 #include "StoredImuCalibration.h"
+#include "StoredJointCalibration.h"
 #include "TouchDebounce.h"
 #include "CliffGuard.h"
 #include "ReplyTxQueue.h"
@@ -4847,13 +4848,13 @@ static void haptic_in_flight_blocks_arm_and_drive_through_recovery() {
   }
 }
 
-struct ImuCalibrationStorage {
-  desk_robot::StoredImuCalibration bytes{};
+template <std::size_t N>
+struct FixedCalibrationStorage {
+  std::array<std::uint8_t, N> bytes{};
   std::size_t length = 0;
   bool fail_write = false, fail_read = false, corrupt_read = false;
   std::size_t putBytes(const char*, const void* data, std::size_t size) {
-    if (fail_write) return 0;
-    if (size != bytes.size()) return 0;
+    if (fail_write || size != bytes.size()) return 0;
     std::memcpy(bytes.data(), data, size);
     length = size;
     return size;
@@ -4866,6 +4867,7 @@ struct ImuCalibrationStorage {
     return size;
   }
 };
+using ImuCalibrationStorage = FixedCalibrationStorage<28>;
 
 static void installed_imu_storage_requires_owner_and_verified_write() {
   const desk_robot::CliffCalibrationOwner owner{{2, 1, 2, 3, 4, 5}};
@@ -5035,6 +5037,63 @@ static void wheel_arming_does_not_require_or_attach_unconfigured_servos() {
   CHECK(holding.state().servos_attached && !holding.state().armed);
 }
 
+static void joint_calibration_nvs_and_armlift() {
+  const desk_robot::CliffCalibrationOwner owner{{2, 1, 2, 3, 4, 6}};
+  auto other = owner;
+  ++other[5];
+  FixedCalibrationStorage<20> lift_store;
+  const desk_robot::LiftTravelLimits lift_limits{75, 115};
+  desk_robot::LiftTravelLimits decoded_lift{};
+  CHECK(!desk_robot::read_stored_lift_calibration(lift_store, owner, decoded_lift));
+  CHECK(desk_robot::write_stored_lift_calibration(lift_store, owner, lift_limits));
+  CHECK(desk_robot::read_stored_lift_calibration(lift_store, owner, decoded_lift));
+  CHECK(decoded_lift.min_deg == 75 && decoded_lift.max_deg == 115);
+  CHECK(!desk_robot::read_stored_lift_calibration(lift_store, other, decoded_lift));
+  lift_store.bytes[12] ^= 1U;
+  CHECK(!desk_robot::read_stored_lift_calibration(lift_store, owner, decoded_lift));
+
+  FixedCalibrationStorage<26> jaw_store;
+  const desk_robot::JawForceLimits jaw_limits{65, 105, -2500, 1, 1500};
+  desk_robot::JawForceLimits decoded_jaw{};
+  CHECK(!desk_robot::read_stored_jaw_calibration(jaw_store, owner, decoded_jaw));
+  CHECK(desk_robot::write_stored_jaw_calibration(jaw_store, owner, jaw_limits));
+  CHECK(desk_robot::read_stored_jaw_calibration(jaw_store, owner, decoded_jaw));
+  CHECK(decoded_jaw.open_deg == 65 && decoded_jaw.closed_deg == 105 &&
+        decoded_jaw.baseline_adc == -2500 && decoded_jaw.force_sign == 1 &&
+        decoded_jaw.max_delta_adc == 1500);
+  CHECK(!desk_robot::read_stored_jaw_calibration(jaw_store, other, decoded_jaw));
+  jaw_store.bytes[18] = 2U;
+  CHECK(!desk_robot::read_stored_jaw_calibration(jaw_store, owner, decoded_jaw));
+
+  desk_robot::CliffGuard guard;
+  CHECK(guard.configure(config()));
+  fresh(guard, 10);
+  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
+  body.require_lift_travel_limits(true);
+  body.require_grip_feedback(true);
+  CHECK(send(body, "rearm", 10, true) == "OK rearm");
+  CHECK(send(body, "arm", 10) == "ERR arm lift_limits_unqualified");
+  CHECK(send(body, "armlift", 10) == "ERR armlift lift_limits_unqualified");
+  // Network/UART cannot calibrate joints; local USB disarmed only.
+  CHECK(send(body, "callift 75 115", 10, false) == "ERR calibration local_usb_only");
+  CHECK(send(body, "callift 75 115", 10, true) == "OK callift");
+  CHECK(send(body, "calliftcommit", 10, true) == "OK calliftcommit");
+  CHECK(send(body, "arm", 10) == "ERR arm jaw_limits_unqualified");
+  CHECK(send(body, "armlift", 10) == "OK armlift");
+  CHECK(body.state().lift_attached && !body.state().grip_attached);
+  CHECK(send(body, "lift 105", 10) == "OK lift angle=105");
+  CHECK(send(body, "grip 100", 10) == "ERR grip actuator_disarmed");
+  // Cannot reset calibration while servo PWM is attached.
+  CHECK(send(body, "calliftreset", 10, true) == "ERR calibration disarm_first");
+  CHECK(send(body, "disarm", 10) == "OK disarm");
+  CHECK(send(body, "caljaw 65 105", 10, true) == "OK caljaw");
+  CHECK(send(body, "caljawforce 1000 1 2000", 10, true) == "OK caljawforce");
+  CHECK(send(body, "caljawcommit", 10, true) == "OK caljawcommit");
+  const auto st = send(body, "status", 10);
+  CHECK(st.find("\"setup\":{\"imu\":false,\"lift\":true,\"grip\":true}") != std::string::npos);
+  CHECK(st.size() < desk_robot::kReplyCapacity);
+}
+
 int main() {
   status_reports_full_width_acquisitions_without_truncation();
   try {
@@ -5166,6 +5225,8 @@ int main() {
     std::cout << "PASS guarded actuator arbitration serializes drive, lift, and jaw\n";
     haptic_in_flight_blocks_arm_and_drive_through_recovery();
     std::cout << "PASS haptic in-flight and monostable recovery blocks arm and drive\n";
+    joint_calibration_nvs_and_armlift();
+    std::cout << "PASS NVS joint calibration and independent armlift\n";
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';
     return 1;

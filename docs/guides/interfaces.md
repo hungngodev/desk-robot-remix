@@ -35,6 +35,7 @@ partial JSON.
 | `ir` | JSON with independent direct left/right 34-symbol NEC frames, 200ms freshness, matched code and zero movement/charging authority |
 | `arm` | Operator-only wheel and joint session; requires applicable joint setup |
 | `armdrive` | Operator-only wheel session; requires detached servos and never attaches them |
+| `armlift` | Operator-only wheel and lift session; requires detached gripper and never attaches jaw PWM |
 | `disarm` | Stop and detach; never issued automatically to discard a held object |
 | `drive L R MS` | Atomic signed wheel percentages (-100..100 input), capped to 40% by default; duration 1..250 ms |
 | `drive L R` | Same, default 250 ms, unlike unbounded upstream behavior |

@@ -26,8 +26,8 @@ def validate_command(command: str) -> str:
     # Status returns structured JSON, not a textual command acknowledgement.
     if op == "status" and len(tokens) == 1:
         raise ValueError("Use the dedicated status read")
-    if (len(tokens) == 1
-            and op in {"ping", "arm", "armdrive", "disarm", "stop", "halt", "keepalive"}):
+    single_ops = {"ping", "arm", "armdrive", "armlift", "disarm", "stop", "halt", "keepalive"}
+    if len(tokens) == 1 and op in single_ops:
         return op
     if op == "drive" and len(tokens) in (3, 4):
         values = tokens[1:]

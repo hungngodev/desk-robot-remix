@@ -41,6 +41,8 @@ class SimulatedHead:
         self.id = robot_id
         self.armed = False
         self.servos_attached = False
+        self.lift_attached = False
+        self.grip_attached = False
         self._max_history = _validate_max_history(max_history)
         self.commands: list[str] = []
         self._last_control_ms = 0
@@ -166,10 +168,12 @@ class SimulatedHead:
         if self.fail_command and command.startswith(self.fail_command):
             raise HeadError("Simulated uncertain ACK")
         if (self._body_replay is not None
-                and op in {"arm", "armdrive", "drive", "lift", "grip", "keepalive"}):
+                and op in {"arm", "armdrive", "armlift", "drive", "lift", "grip", "keepalive"}):
             raise HeadError("Simulated body replay has no motion authority")
-        if op in {"arm", "armdrive"}:
+        if op in {"arm", "armdrive", "armlift"}:
             if op == "armdrive" and self.servos_attached:
+                raise HeadError("Body retains actuator PWM; preserve its hold")
+            if op == "armlift" and self.grip_attached:
                 raise HeadError("Body retains actuator PWM; preserve its hold")
             if self._command_timeout_latched:
                 raise HeadError("Simulated command timeout latched; local rearm required")
@@ -179,6 +183,11 @@ class SimulatedHead:
             self._last_motion_ms = now
             self.armed = True
             if op == "arm":
+                self.lift_attached = True
+                self.grip_attached = True
+                self.servos_attached = True
+            elif op == "armlift":
+                self.lift_attached = True
                 self.servos_attached = True
         elif op in {"disarm", "halt"}:
             self._stop_motion()
@@ -188,12 +197,16 @@ class SimulatedHead:
         elif op in {"drive", "lift", "grip", "keepalive"} and not self.armed:
             raise HeadError("Body disarmed")
         if op == "disarm":
+            self.lift_attached = False
+            self.grip_attached = False
             self.servos_attached = False
-        if op in {"lift", "grip"} and not self.servos_attached:
-            raise HeadError("Actuator disarmed")
-        if op in {"arm", "armdrive", "drive", "lift", "grip", "keepalive"} or (
-            op == "stop" and self.armed
+        if (op == "lift" and not self.lift_attached) or (
+            op == "grip" and not self.grip_attached
         ):
+            raise HeadError("Actuator disarmed")
+        if op in {
+            "arm", "armdrive", "armlift", "drive", "lift", "grip", "keepalive",
+        } or (op == "stop" and self.armed):
             self._last_control_ms = now
         if op == "drive":
             left, right, duration = drive_arguments(command)

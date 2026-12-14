@@ -104,6 +104,7 @@ void veto_motion_ack(char* reply, std::size_t capacity, MotionAckVeto fault) {
   const char* command = nullptr;
   if (std::strcmp(reply, "OK arm") == 0) command = "arm";
   else if (std::strcmp(reply, "OK armdrive") == 0) command = "armdrive";
+  else if (std::strcmp(reply, "OK armlift") == 0) command = "armlift";
   else if (std::strcmp(reply, "OK rearm") == 0) command = "rearm";
   else if (std::strcmp(reply, "OK keepalive") == 0) command = "keepalive";
   else if (std::strncmp(reply, "OK drive ", 9) == 0) command = "drive";
@@ -144,14 +145,39 @@ void BodyControl::veto_unapplied_motion_ack(char* reply, std::size_t capacity) c
   }
 }
 
+bool valid_lift_travel_limits(const LiftTravelLimits& limits) {
+  return limits.min_deg >= kServoMinDegrees &&
+         limits.max_deg <= kServoMaxDegrees &&
+         limits.min_deg < limits.max_deg &&
+         limits.min_deg <= 90 && 90 <= limits.max_deg;
+}
+
+bool valid_jaw_force_limits(const JawForceLimits& limits) {
+  if (limits.open_deg < kServoMinDegrees ||
+      limits.open_deg > kServoMaxDegrees ||
+      limits.closed_deg < kServoMinDegrees ||
+      limits.closed_deg > kServoMaxDegrees ||
+      limits.open_deg == limits.closed_deg ||
+      limits.baseline_adc <= -32768 || limits.baseline_adc >= 32767 ||
+      (limits.force_sign != 1 && limits.force_sign != -1) ||
+      limits.max_delta_adc < 1 || limits.max_delta_adc > 30000)
+    return false;
+  const int low = limits.open_deg < limits.closed_deg ?
+      limits.open_deg : limits.closed_deg;
+  const int high = limits.open_deg > limits.closed_deg ?
+      limits.open_deg : limits.closed_deg;
+  if (90 < low || 90 > high) return false;
+  const int32_t limit_adc = static_cast<int32_t>(limits.baseline_adc) +
+      static_cast<int32_t>(limits.force_sign) * limits.max_delta_adc;
+  return limit_adc > -32768 && limit_adc < 32767;
+}
+
 bool BodyControl::configure_lift_travel_limits(const LiftTravelLimits& limits) {
-  // Limit selection is a boot-time physical measurement, not a UART or
-  // model command. Never adjust a live attached servo's safety envelope.
-  if (lift_limits_configured_ || state_.armed || state_.servos_attached ||
-      state_.lift != state_.lift_target ||
-      limits.min_deg < kServoMinDegrees ||
-      limits.max_deg > kServoMaxDegrees ||
-      limits.min_deg >= limits.max_deg ||
+  // Limit selection is a measured commissioning boundary, not a remote
+  // drive/model command. Never adjust a live attached servo's safety envelope.
+  if (lift_limits_configured_ || state_.armed || state_.lift_attached ||
+      state_.servos_attached || state_.lift != state_.lift_target ||
+      !valid_lift_travel_limits(limits) ||
       state_.lift < limits.min_deg || state_.lift > limits.max_deg) {
     return false;
   }
@@ -160,31 +186,39 @@ bool BodyControl::configure_lift_travel_limits(const LiftTravelLimits& limits) {
   return true;
 }
 
+void BodyControl::invalidate_lift_travel_limits() {
+  force_disarm();
+  lift_limits_ = LiftTravelLimits{};
+  lift_limits_configured_ = false;
+  lift_calibration_stage_ = LiftTravelLimits{};
+  lift_calibration_stage_mask_ = 0;
+}
+
 bool BodyControl::configure_jaw_force_limits(const JawForceLimits& limits) {
   // A running session cannot revise its own jaw safety authority.
-  if (jaw_limits_configured_ || state_.armed ||
-      state_.grip != state_.grip_target ||
-      limits.open_deg < kServoMinDegrees ||
-      limits.open_deg > kServoMaxDegrees ||
-      limits.closed_deg < kServoMinDegrees ||
-      limits.closed_deg > kServoMaxDegrees ||
-      limits.open_deg == limits.closed_deg ||
-      limits.baseline_adc <= -32768 || limits.baseline_adc >= 32767 ||
-      (limits.force_sign != 1 && limits.force_sign != -1) ||
-      limits.max_delta_adc < 1 || limits.max_delta_adc > 30000) {
+  if (jaw_limits_configured_ || state_.armed || state_.grip_attached ||
+      state_.servos_attached || state_.grip != state_.grip_target ||
+      !valid_jaw_force_limits(limits)) {
     return false;
   }
-  const int32_t limit_adc = static_cast<int32_t>(limits.baseline_adc) +
-      static_cast<int32_t>(limits.force_sign) * limits.max_delta_adc;
-  if (limit_adc <= -32768 || limit_adc >= 32767 ||
-      state_.grip < (limits.open_deg < limits.closed_deg ?
-                     limits.open_deg : limits.closed_deg) ||
-      state_.grip > (limits.open_deg > limits.closed_deg ?
-                     limits.open_deg : limits.closed_deg)) return false;
+  const int low = limits.open_deg < limits.closed_deg ?
+      limits.open_deg : limits.closed_deg;
+  const int high = limits.open_deg > limits.closed_deg ?
+      limits.open_deg : limits.closed_deg;
+  if (state_.grip < low || state_.grip > high) return false;
   jaw_limits_ = limits;
   jaw_limits_configured_ = true;
   jaw_sample_motion_budget_ = 0;
   return true;
+}
+
+void BodyControl::invalidate_jaw_force_limits() {
+  force_disarm();
+  jaw_limits_ = JawForceLimits{};
+  jaw_limits_configured_ = false;
+  jaw_sample_motion_budget_ = 0;
+  jaw_calibration_stage_ = JawForceLimits{};
+  jaw_calibration_stage_mask_ = 0;
 }
 
 bool BodyControl::jaw_target_within_limits(int target) const {
@@ -1089,6 +1123,8 @@ void BodyControl::motor_watchdog_trip() {
 void BodyControl::force_disarm() {
   stop_motion();
   state_.armed = false;
+  state_.lift_attached = false;
+  state_.grip_attached = false;
   state_.servos_attached = false;
 }
 
@@ -1239,7 +1275,8 @@ void BodyControl::tick(std::uint32_t now_ms) {
   // If the jaw feedback disappears AFTER a valid command, freeze
   // the target before the next servo ramp. Leave PWM attached to retain
   // an already held object rather than dropping it on I2C loss.
-  if (grip_feedback_required_ && state_.grip != state_.grip_target &&
+  if (state_.grip_attached && grip_feedback_required_ &&
+      state_.grip != state_.grip_target &&
       (!grip_feedback_fresh(now_ms) ||
        !jaw_target_within_limits(state_.grip_target) ||
        (jaw_target_closes(state_.grip_target) &&
@@ -1258,8 +1295,8 @@ void BodyControl::tick(std::uint32_t now_ms) {
     const bool wheels_active = guarded_motion_profile() &&
         drive_remaining(now_ms) != 0 &&
         (state_.left != 0 || state_.right != 0);
-    const bool allow_grip_step = !wheels_active;
-    const bool allow_lift_step = !wheels_active &&
+    const bool allow_grip_step = state_.grip_attached && !wheels_active;
+    const bool allow_lift_step = state_.lift_attached && !wheels_active &&
         (!guarded_motion_profile() || state_.grip == state_.grip_target);
     if (allow_lift_step) move_toward(state_.lift, state_.lift_target, steps);
     std::uint32_t jaw_steps = allow_grip_step ? steps : 0U;
@@ -1301,6 +1338,122 @@ void BodyControl::tick(std::uint32_t now_ms) {
   }
 }
 
+void BodyControl::handle_joint_calibration(
+    const char* command, char* const* tokens, char* reply, std::size_t capacity) {
+  if (std::strncmp(command, "callift", 7) == 0) {
+    if (std::strcmp(command, "calliftreset") == 0) {
+      invalidate_lift_travel_limits();
+      format_reply(reply, capacity, "OK calliftreset");
+      return;
+    }
+    if (std::strcmp(command, "calliftabort") == 0) {
+      lift_calibration_stage_ = LiftTravelLimits{};
+      lift_calibration_stage_mask_ = 0;
+      format_reply(reply, capacity, "OK calliftabort");
+      return;
+    }
+    if (lift_limits_configured_) {
+      format_reply(reply, capacity, "ERR %s reset_before_update", command);
+      return;
+    }
+    if (std::strcmp(command, "callift") == 0) {
+      LiftTravelLimits staged{};
+      if (!parse_integer(tokens[1], staged.min_deg) ||
+          !parse_integer(tokens[2], staged.max_deg)) {
+        format_reply(reply, capacity, "ERR callift integer_required");
+        return;
+      }
+      if (!valid_lift_travel_limits(staged)) {
+        format_reply(reply, capacity, "ERR callift invalid_limits");
+        return;
+      }
+      lift_calibration_stage_ = staged;
+      lift_calibration_stage_mask_ = 1U;
+      format_reply(reply, capacity, "OK callift");
+      return;
+    }
+    if (lift_calibration_stage_mask_ != 1U) {
+      format_reply(reply, capacity, "ERR calliftcommit incomplete_stage");
+      return;
+    }
+    if (!configure_lift_travel_limits(lift_calibration_stage_)) {
+      format_reply(reply, capacity, "ERR calliftcommit invalid_limits");
+      return;
+    }
+    lift_calibration_stage_ = LiftTravelLimits{};
+    lift_calibration_stage_mask_ = 0;
+    format_reply(reply, capacity, "OK calliftcommit");
+    return;
+  }
+  if (std::strcmp(command, "caljawreset") == 0) {
+    invalidate_jaw_force_limits();
+    format_reply(reply, capacity, "OK caljawreset");
+    return;
+  }
+  if (std::strcmp(command, "caljawabort") == 0) {
+    jaw_calibration_stage_ = JawForceLimits{};
+    jaw_calibration_stage_mask_ = 0;
+    format_reply(reply, capacity, "OK caljawabort");
+    return;
+  }
+  if (jaw_limits_configured_) {
+    format_reply(reply, capacity, "ERR %s reset_before_update", command);
+    return;
+  }
+  if (std::strcmp(command, "caljaw") == 0) {
+    int open_deg = 0, closed_deg = 0;
+    if (!parse_integer(tokens[1], open_deg) || !parse_integer(tokens[2], closed_deg)) {
+      format_reply(reply, capacity, "ERR caljaw integer_required");
+      return;
+    }
+    const int low = open_deg < closed_deg ? open_deg : closed_deg;
+    const int high = open_deg > closed_deg ? open_deg : closed_deg;
+    if (low < kServoMinDegrees || high > kServoMaxDegrees ||
+        open_deg == closed_deg || 90 < low || 90 > high) {
+      format_reply(reply, capacity, "ERR caljaw invalid_endstops");
+      return;
+    }
+    jaw_calibration_stage_.open_deg = open_deg;
+    jaw_calibration_stage_.closed_deg = closed_deg;
+    jaw_calibration_stage_mask_ |= 1U;
+    format_reply(reply, capacity, "OK caljaw");
+    return;
+  }
+  if (std::strcmp(command, "caljawforce") == 0) {
+    int baseline = 0, sign = 0, max_delta = 0;
+    if (!parse_integer(tokens[1], baseline) ||
+        !parse_integer(tokens[2], sign) || !parse_integer(tokens[3], max_delta)) {
+      format_reply(reply, capacity, "ERR caljawforce integer_required");
+      return;
+    }
+    const int32_t limit = static_cast<int32_t>(baseline) +
+        static_cast<int32_t>(sign) * max_delta;
+    if (baseline <= -32768 || baseline >= 32767 ||
+        (sign != 1 && sign != -1) || max_delta < 1 || max_delta > 30000 ||
+        limit <= -32768 || limit >= 32767) {
+      format_reply(reply, capacity, "ERR caljawforce out_of_range");
+      return;
+    }
+    jaw_calibration_stage_.baseline_adc = baseline;
+    jaw_calibration_stage_.force_sign = sign;
+    jaw_calibration_stage_.max_delta_adc = max_delta;
+    jaw_calibration_stage_mask_ |= 2U;
+    format_reply(reply, capacity, "OK caljawforce");
+    return;
+  }
+  if (jaw_calibration_stage_mask_ != 3U) {
+    format_reply(reply, capacity, "ERR caljawcommit incomplete_stage");
+    return;
+  }
+  if (!configure_jaw_force_limits(jaw_calibration_stage_)) {
+    format_reply(reply, capacity, "ERR caljawcommit invalid_limits");
+    return;
+  }
+  jaw_calibration_stage_ = JawForceLimits{};
+  jaw_calibration_stage_mask_ = 0;
+  format_reply(reply, capacity, "OK caljawcommit");
+}
+
 void BodyControl::execute(const char* line, std::size_t length,
                           std::uint32_t now_ms, char* reply,
                           std::size_t capacity, bool local_safety_rearm,
@@ -1318,7 +1471,8 @@ void BodyControl::execute(const char* line, std::size_t length,
   const bool lift = std::strcmp(command, "lift") == 0;
   const bool grip = std::strcmp(command, "grip") == 0;
   const bool armdrive = std::strcmp(command, "armdrive") == 0;
-  const bool arm = std::strcmp(command, "arm") == 0 || armdrive;
+  const bool armlift = std::strcmp(command, "armlift") == 0;
+  const bool arm = std::strcmp(command, "arm") == 0 || armdrive || armlift;
   const bool rearm = std::strcmp(command, "rearm") == 0;
   const bool disarm = std::strcmp(command, "disarm") == 0;
   const bool stop = std::strcmp(command, "stop") == 0;
@@ -1342,8 +1496,20 @@ void BodyControl::execute(const char* line, std::size_t length,
   const bool calimureset = std::strcmp(command, "calimureset") == 0;
   const bool imu_calibration = calimu || calimubounds || calimucommit ||
                                calimuabort || calimureset;
+  const bool callift = std::strcmp(command, "callift") == 0;
+  const bool calliftcommit = std::strcmp(command, "calliftcommit") == 0;
+  const bool calliftabort = std::strcmp(command, "calliftabort") == 0;
+  const bool calliftreset = std::strcmp(command, "calliftreset") == 0;
+  const bool caljaw = std::strcmp(command, "caljaw") == 0;
+  const bool caljawforce = std::strcmp(command, "caljawforce") == 0;
+  const bool caljawcommit = std::strcmp(command, "caljawcommit") == 0;
+  const bool caljawabort = std::strcmp(command, "caljawabort") == 0;
+  const bool caljawreset = std::strcmp(command, "caljawreset") == 0;
+  const bool joint_calibration = callift || calliftcommit || calliftabort ||
+      calliftreset || caljaw || caljawforce || caljawcommit ||
+      caljawabort || caljawreset;
   const bool calibration = calfloor || calfront || calfresh || calcommit ||
-                           calabort || imu_calibration;
+                           calabort || imu_calibration || joint_calibration;
   if (!(drive || lift || grip || arm || rearm || disarm || stop || keepalive || ping || status || aux || ir || optics || pose || halt || calibration)) {
     // Do not interpolate attacker-controlled input into reply lines.
     format_reply(reply, capacity, "ERR input unknown_command");
@@ -1351,10 +1517,11 @@ void BodyControl::execute(const char* line, std::size_t length,
   }
   if ((drive && count != 3 && count != 4) ||
       ((lift || grip || calfresh) && count != 2) ||
-      (calfront && count != 3) ||
-      ((calfloor || calimu || calimubounds) && count != 4) ||
+      ((calfront || callift || caljaw) && count != 3) ||
+      ((calfloor || calimu || calimubounds || caljawforce) && count != 4) ||
       (!(drive || lift || grip || calfloor || calfront || calfresh ||
-         calimu || calimubounds) && count != 1)) {
+         calimu || calimubounds || callift || caljaw || caljawforce) &&
+       count != 1)) {
     format_reply(reply, capacity, "ERR %s bad_arguments", command);
     return;
   }
@@ -1447,6 +1614,10 @@ void BodyControl::execute(const char* line, std::size_t length,
     // an actuator remains energized. Require an explicit disarm first.
     if (state_.armed || state_.servos_attached) {
       format_reply(reply, capacity, "ERR calibration disarm_first");
+      return;
+    }
+    if (joint_calibration) {
+      handle_joint_calibration(command, tokens, reply, capacity);
       return;
     }
     if (imu_calibration) {
@@ -1856,9 +2027,8 @@ void BodyControl::execute(const char* line, std::size_t length,
     const bool local_motion_ready = cliff_ready && !driver_unhealthy &&
         !motor_cutoff_unqualified_ &&
         // Unconfigured detached joints do not veto independent wheel safety.
-        (!state_.servos_attached ||
-         ((!lift_limits_required_ || lift_limits_configured_) &&
-          (!grip_feedback_required_ || jaw_limits_configured_))) &&
+        (!state_.lift_attached || !lift_limits_required_ || lift_limits_configured_) &&
+        (!state_.grip_attached || !grip_feedback_required_ || jaw_limits_configured_) &&
         !haptic_pulse_busy_ &&
         !bumper_fault_latched_ && !battery_fault_latched_ &&
         !fuel_monitor_fault_latched_ &&
@@ -1916,9 +2086,9 @@ void BodyControl::execute(const char* line, std::size_t length,
         battery_below_arm_min ? "battery_low" :
         fuel_monitor_required_ && !fuel_monitor_fresh(now_ms) ?
             "fuel_monitor_missing_or_stale" :
-        state_.servos_attached && guarded_motion_profile() && lift_limits_required_ &&
+        state_.lift_attached && guarded_motion_profile() && lift_limits_required_ &&
             !lift_limits_configured_ ? "lift_limits_unqualified" :
-        state_.servos_attached && guarded_motion_profile() && grip_feedback_required_ &&
+        state_.grip_attached && guarded_motion_profile() && grip_feedback_required_ &&
             !jaw_limits_configured_ ? "jaw_limits_unqualified" :
         haptic_pulse_busy_ ? "haptic_pulse_active" :
         command_timeout_latched_ ? "command_timeout_latched" :
@@ -2119,7 +2289,8 @@ void BodyControl::execute(const char* line, std::size_t length,
       format_reply(reply, capacity, "ERR %s motor_cutoff_unqualified", command);
       return;
     }
-    if (armdrive && state_.servos_attached) {
+    if ((armdrive && state_.servos_attached) ||
+        (armlift && state_.grip_attached)) {
       format_reply(reply, capacity, "ERR %s actuator_hold_active", command);
       return;
     }
@@ -2128,8 +2299,8 @@ void BodyControl::execute(const char* line, std::size_t length,
       format_reply(reply, capacity, "ERR %s lift_limits_unqualified", command);
       return;
     }
-    if (!armdrive && guarded_motion_profile() && grip_feedback_required_ &&
-        !jaw_limits_configured_) {
+    if (!armdrive && !armlift && guarded_motion_profile() &&
+        grip_feedback_required_ && !jaw_limits_configured_) {
       format_reply(reply, capacity, "ERR %s jaw_limits_unqualified", command);
       return;
     }
@@ -2226,7 +2397,9 @@ void BodyControl::execute(const char* line, std::size_t length,
     // Explicit re-arm also clears earlier targets; it never resumes old motion.
     stop_motion();
     state_.armed = true;
-    state_.servos_attached = !armdrive;
+    state_.lift_attached = !armdrive;
+    state_.grip_attached = !armdrive && !armlift;
+    state_.servos_attached = state_.lift_attached || state_.grip_attached;
     last_control_ms_ = now_ms;
     last_servo_step_ms_ = now_ms;
     format_reply(reply, capacity, "OK %s", command);
@@ -2247,7 +2420,7 @@ void BodyControl::execute(const char* line, std::size_t length,
   } else if (!state_.armed) {
     format_reply(reply, capacity, "ERR %s disarmed", command);
   } else {
-    if ((lift || grip) && !state_.servos_attached) {
+    if ((lift && !state_.lift_attached) || (grip && !state_.grip_attached)) {
       format_reply(reply, capacity, "ERR %s actuator_disarmed", command);
       return;
     }

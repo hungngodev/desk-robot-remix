@@ -30,8 +30,8 @@ separate. Normal operation uses Motion, Camera and Mic Mute.
 | 04 | Consolidate error, cancellation, SQLite and shutdown ownership | Memory worker ownership and failed reads in #1190. Voice restart handling in #1191. Check remaining async paths separately. |
 | 05 | Independent Motion, Camera and real device Mic Mute controls | Pending; separate camera consent from live voice consent. |
 | 06 | Derived per-capability readiness with actionable setup/fault reasons | `desk_robot.readiness.derive_capability_readiness` wired into `GET /v1/robots/{robot_id}/status` (`capabilities`), deriving live `wheels`, `lift`, `grip`, `camera`, `spatial`, and `dock` readiness fail-closed with zero manual switches. |
-| 07 | Resumable persistent setup for floor, joints, encoders and installation | IMU setup merged; remaining stages pending. |
-| 08 | Independent actuator attachment and explicit operator recovery | Wheels in #1168; independent joints/recovery pending. |
+| 07 | Resumable persistent setup for floor, joints, encoders and installation | IMU, floor (`calcommit`), lift (`LFT1` in `"liftsafety"`), and jaw (`JAW1` in `"jawsafety"`, auto-measuring open ADS1115 baseline) NVS setup stages shipped in `body_setup.py` / `cli.py --stage`; encoder/odometry setup remains pending. |
+| 08 | Independent actuator attachment and explicit operator recovery | Wheels (`armdrive`), wheel+lift (`armlift` with independent `lift_attached`/`grip_attached` PWM ownership), and explicit operator recovery implemented cleanly without compile-time bypass macros. |
 | 09 | Exact protected pack, NTC, charger carrier, shunt and harness design | Pending; BQ24075 chip selection is not an orderable carrier. |
 | 10 | Selected stepper's actual independent rail cutoff and current acquisition | Pending; ULN2003 has no enable input; DC tests do not establish this. |
 | 11 | Production encoder/yaw/odometry setup and startup | Pending; existing classes are not configured by startup. |
