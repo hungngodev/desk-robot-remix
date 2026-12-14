@@ -40,12 +40,10 @@ struct Sync {
   int token() { return 0; }
   bool take_revoked() { return false; }
 } usb_epoch_sync, thermal_consent;
-struct Radar {
-  void begin_poll() {}
-  void read() {}
-  bool take_completed_data_frame() { return false; }
+struct RadarUart {
+  bool poll(uint32_t) { return false; }
   int completed_sample() { return 0; }
-} radar, radar_uart;
+} radar_uart;
 int radar_completed;
 struct RadarClock {
   void observe(bool, bool, uint32_t) {}

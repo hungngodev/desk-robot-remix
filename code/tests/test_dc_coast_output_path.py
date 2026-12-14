@@ -69,6 +69,7 @@ struct BodyControl {
     void tick(unsigned) {}
     void force_disarm() { std::abort(); }
     void invalidate_pose_continuity() { pose_valid = false; }
+    bool verify_jaw_attach(unsigned) { return true; }
     void stop_motion();
     void motor_watchdog_trip();
 } control;
