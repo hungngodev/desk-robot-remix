@@ -6,6 +6,7 @@ is created here. Fragments are never treated as machine commands.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import AsyncIterable, AsyncIterator
@@ -72,6 +73,8 @@ async def ollama_speech_segments(
     emitted = False
     done = False
     async for line in lines:
+        # HTTPX can deliver buffered lines, including blanks after done, without yielding.
+        await asyncio.sleep(0)
         if not line.strip():
             continue
         if done:
