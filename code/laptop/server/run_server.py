@@ -60,9 +60,9 @@ def fleet_device_and_voice_maps(robots: list[dict]) -> tuple[dict[str, str], dic
     return devices, voices
 
 
-def fleet_character_map(robots: list[dict]) -> dict[str, dict[str, str]]:
+def fleet_character_map(robots: list[dict]) -> dict[tuple[str, str], str]:
     """Extract trusted pet display names and personas for provisioned heads."""
-    characters: dict[str, dict[str, str]] = {}
+    characters: dict[tuple[str, str], str] = {}
     for robot in robots:
         if not isinstance(robot, dict) or robot.get("device_id", "") == "":
             continue
@@ -70,8 +70,8 @@ def fleet_character_map(robots: list[dict]) -> dict[str, dict[str, str]]:
         if not is_private_robot_id(robot_id):
             raise ValueError("Provisioned robot needs an ID, device and Kokoro voice")
         assert isinstance(robot_id, str)
-        entry: dict[str, str] = {}
-        for field in ("name", "persona"):
+        lines = []
+        for label, field in (("Robot name", "name"), ("Character persona", "persona")):
             value = robot.get(field)
             if value is None:
                 continue
@@ -81,8 +81,9 @@ def fleet_character_map(robots: list[dict]) -> dict[str, dict[str, str]]:
             if any(ord(ch) < 32 and ch not in "\t " for ch in cleaned):
                 raise ValueError(f"Provisioned robot {field} cannot contain control characters")
             if cleaned:
-                entry[field] = cleaned
-        characters[robot_id] = entry
+                lines.append(f"{label}: {cleaned}")
+        if lines:
+            characters[robot_id, robot["device_id"]] = "\n".join(lines)
     return characters
 
 
@@ -158,7 +159,6 @@ def main() -> None:
         p.error(str(exc))
     os.environ["DESK_ROBOT_DEVICE_MAP"] = json.dumps(mapping)
     os.environ["DESK_ROBOT_NATIVE_VOICE_MAP"] = json.dumps(voices)
-    os.environ["DESK_ROBOT_NATIVE_CHARACTER_MAP"] = json.dumps(characters)
     os.environ["DESK_ROBOT_COORDINATOR_URL"] = coordinator_url
     server = ROOT / "laptop/server/build/xiaozhi/main/xiaozhi-server"
     local_config = server / "data/.config.yaml"
@@ -176,7 +176,8 @@ def main() -> None:
         p.error(str(exc))
     sys.path.insert(0, str(server))
     os.chdir(server)
-    runpy.run_path(str(server / "app.py"), run_name="__main__")
+    runpy.run_path(str(server / "app.py"), run_name="__main__",
+                   init_globals={"_desk_voice_characters": characters})
 
 
 if __name__ == "__main__":
