@@ -181,3 +181,79 @@ def test_revoking_consent_cancels_running_observation(
     assert response.status_code == status
     assert cancelled == [robot_id]
     assert "pose" not in response.text
+
+
+@pytest.mark.parametrize("suppress_cancel", [False, True])
+@pytest.mark.parametrize(("event", "status"), [
+    ("finish", 200), ("disconnect", 499), ("disconnect_finish", 499),
+    ("revoke", 403), ("regrant", 409), ("disconnect_revoke", 403),
+    ("child_cancel", None), ("parent_cancel", None), ("parent_regrant", None),
+])
+async def test_passive_observation_lifetime(
+    settings, tokens, monkeypatch, suppress_cancel, event, status,
+):
+    settings.voice_vision_tools_enabled = True
+    robot_id = settings.robots[0].id
+    entered, finish = asyncio.Event(), asyncio.Event()
+    observation = None
+
+    async def observe(head, robot, *, consent_valid):
+        nonlocal observation
+        observation = asyncio.current_task()
+        entered.set()
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            if not suppress_cancel:
+                raise
+        return {"phase": "hold", "pose": "synthetic"}
+
+    async def close():
+        pass
+
+    monkeypatch.setattr("desk_robot.api_dock_routes.observe_actual_dock", observe)
+    coord = SimpleNamespace(robot=settings.robot, heads={robot_id: object()})
+    app = create_app(settings, runtime=SimpleNamespace(coordinator=coord, close=close))
+    scope = {
+        "type": "http", "method": "GET", "path": f"/v1/robots/{robot_id}/dock/observe",
+        "query_string": b"", "headers": [
+            (b"authorization", b"Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"].encode()),
+        ],
+    }
+    incoming = asyncio.Queue()
+    incoming.put_nowait({"type": "http.request", "body": b""})
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async with app.router.lifespan_context(app):
+        request = asyncio.create_task(app(scope, incoming.get, send))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            if event.startswith("disconnect"):
+                incoming.put_nowait({"type": "http.disconnect"})
+            if event.endswith("finish"):
+                finish.set()
+            if event.startswith("parent"):
+                request.cancel()
+            if event == "child_cancel":
+                observation.cancel()
+            if event.endswith(("revoke", "regrant")):
+                settings.voice_vision_tools_enabled = False
+                if event.endswith("regrant"):
+                    settings.voice_vision_tools_enabled = True
+
+            if status is None:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(request, 1)
+                assert not sent
+            else:
+                await asyncio.wait_for(request, 1)
+                assert sent[0]["status"] == status
+                assert (b"synthetic" in sent[-1]["body"]) == (status == 200)
+            assert incoming.empty() and observation.done()
+        finally:
+            finish.set()
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
