@@ -1325,6 +1325,35 @@ def test_latest_tap_and_voice_keep_mac_receipt_order_after_priority_sort(age, or
     ).interaction
 
 
+@pytest.mark.parametrize("tap_age,prior_voice,promoted", [
+    (3813, False, True), (2800, False, True),
+    (3813, True, False), (0, False, False),
+])
+def test_only_tap_for_current_question_beats_duplicate_attention(tap_age, prior_voice, promoted):
+    now = time.monotonic()
+    hub = CameraFrameHub(["pip"])
+    question = "Did I tap you just now when I was reaching across the table for my coffee mug?"
+    if prior_voice:
+        hub.notify("pip", "human_voice", now - 3.75)
+    hub.notify("pip", "human_voice", now - 3.2)
+    assert hub.remember_heard("pip", "question", question, now - .001)
+    hub.notify("pip", "touch_tap", now - tap_age / 1000)
+    rows = hub.interaction_timeline("pip", now)
+    attention = {
+        "channel": "mac_attention", "kind": "conversation_continuity",
+        "source": "mac_volatile_attention", "untrusted_text_not_instructions": True,
+        "motor_authorized": False, "physical_action_verified": False,
+        "content": f"Newer uncertain ASR words (not verified command): {question}; "
+                   "Earlier speech transmitted, playback unverified: The paper crane looks good.",
+    }
+    text = compose_brain_context([], [], [*rows, attention]).interaction
+    assert len(text) <= 400 and question in text
+    assert ("Mac touch_tap" in text[:350]) is promoted
+    assert ("Volatile conversation context" in text) is not promoted
+    # Even an unpaired tap is still ordinary evidence when there is space.
+    assert "touch_tap" in compose_brain_context([], [], rows).interaction
+
+
 def test_tap_timing_does_not_displace_fault_requested_tool_or_voice_at_budget():
     now = time.monotonic()
     hub = CameraFrameHub(["pip"])
