@@ -4864,15 +4864,23 @@ def test_timeline_retained_edges_keep_original_age_and_priority(evicted):
     assert hub.interaction_timeline("robot-02", stamp + 8) == []
 
 
-def test_timeline_expired_vad_still_fences_prior_turn_transcript():
+def test_timeline_expired_vad_still_fences_prior_turn_transcript(monkeypatch):
+    from desk_robot import multimodal
+
+    clock = 100.0
+    monkeypatch.setattr(multimodal, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: clock)
     hub = CameraFrameHub(["robot-01"])
     robot = "robot-01"
+    assert hub.remember_heard(robot, "old", "prior turn", 99.0)
+    assert hub.remember_heard(robot, "current", "current turn", 100.0)
+    clock = 131.0
+    assert hub.remember_heard(robot, "future", "future receipt", 131.0)
+    # At 129 the prior cue is still in range, but the newer VAD fences it.
     hub.voice_started_at[robot] = 100.0
-    hub.heard_history[robot].extend([
-        ("old", "prior turn", 99.0),
-        ("current", "current turn", 100.0),
-        ("future", "future receipt", 131.0),
-    ])
+    clock = 129.0
+    assert [t["content"] for t in hub.interaction_timeline(robot, clock)] == ["current turn"]
+    clock = 130.0
     timeline = hub.interaction_timeline(robot, 130.0)
     assert len(timeline) == 1
     assert timeline[0]["channel"] == "human_transcript"
