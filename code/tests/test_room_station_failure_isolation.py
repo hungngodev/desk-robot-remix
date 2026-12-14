@@ -82,12 +82,8 @@ struct EpochSync {
   bool consume(uint8_t) { return false; }
   int token() { return 0; }
 } usb_epoch_sync;
-struct Radar {
-  void read() {}
-} radar;
 struct RadarUart {
-  void begin_poll() {}
-  bool take_completed_data_frame() { return true; }
+  bool poll(uint32_t) { return true; }
   desk_robot_room::RadarTargetSample completed_sample() {
     return {true, false, true, 0, static_cast<uint16_t>(49 + clock_ms / 1000)};
   }

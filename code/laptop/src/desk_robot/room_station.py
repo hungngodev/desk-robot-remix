@@ -123,9 +123,9 @@ def _valid_reading(sensor: str, data: dict, clock: int) -> bool:
         _value(data, "temp_c", -40, 125)
         _value(data, "humidity_pct", 0, 100)
     elif sensor == "bme688":
-        _value(data, "temp_c", -40, 125)
+        _value(data, "temp_c", -40, 85)
         _value(data, "humidity_pct", 0, 100)
-        _value(data, "pressure_pa", 30000, 125000)
+        _value(data, "pressure_pa", 30000, 110000)
         # Pinned BME680 2.0.5 uses zero as the unstable heater sentinel.
         _value(data, "gas_ohms", 1, 1e9)
         if type(data["gas_ohms"]) is not int:

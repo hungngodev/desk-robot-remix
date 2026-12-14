@@ -4478,12 +4478,89 @@ static void guarded_startup_never_attaches_unmeasured_jaw_pwm() {
     fresh(guard, 11);
     CHECK(send(body, "status", 11).find("\"ready\":true") !=
           std::string::npos);
-    CHECK(send(body, "arm", 11) == "OK arm");
-    CHECK(body.state().armed && body.state().servos_attached);
-    CHECK(send(body, "stop", 12) == "OK stop");
+    // Live channel-1 force evidence is required before first jaw attachment.
+    CHECK(send(body, "arm", 11) == "ERR arm force_missing_or_stale");
+    CHECK(!body.state().armed && !body.state().grip_attached);
+    // Independent armdrive / armlift stay available without jaw evidence.
+    CHECK(send(body, "armlift", 11) == "OK armlift");
+    CHECK(body.state().armed && body.state().lift_attached &&
+          !body.state().grip_attached);
+    CHECK(send(body, "disarm", 12) == "OK disarm");
+
+    // Reject stale, clipped, high-force, and reverse-overloaded samples.
+    desk_robot::AccessoryReadings readings{};
+    readings.force.present = readings.force.valid = true;
+    readings.force.valid_mask = 2U;
+    readings.force.adc[1] = 1000;
+    readings.force.jaw_sample_seq = 1U;
+    readings.force.at_ms = readings.force.jaw_at_ms = 20U;
+    body.set_accessories(readings, 20U);
+    for (std::uint32_t step_ms = 90U; step_ms < 520U; step_ms += 80U)
+      fresh(guard, step_ms);
+    fresh(guard, 520U);
+    CHECK(send(body, "arm", 520U) == "ERR arm force_missing_or_stale");
+
+    std::uint32_t next_at = 521U;
+    for (const int endpoint : {-32768, 32767}) {
+      ++readings.force.jaw_sample_seq;
+      readings.force.adc[1] = static_cast<std::int16_t>(endpoint);
+      readings.force.at_ms = readings.force.jaw_at_ms = next_at;
+      body.set_accessories(readings, next_at);
+      fresh(guard, next_at);
+      CHECK(send(body, "arm", next_at) == "ERR arm force_missing_or_stale");
+      ++next_at;
+    }
+
+    for (const std::int16_t bad_adc : {std::int16_t(1300), std::int16_t(899)}) {
+      ++readings.force.jaw_sample_seq;
+      readings.force.adc[1] = bad_adc;
+      readings.force.at_ms = readings.force.jaw_at_ms = next_at;
+      body.set_accessories(readings, next_at);
+      fresh(guard, next_at);
+      CHECK(send(body, "arm", next_at) == "ERR arm local_force_limit_or_reversal");
+      CHECK(!body.state().armed && !body.state().grip_attached);
+      ++next_at;
+    }
+
+    // Fresh safe channel-1 evidence admits first attachment.
+    ++readings.force.jaw_sample_seq;
+    readings.force.adc[1] = 1000;
+    readings.force.at_ms = readings.force.jaw_at_ms = next_at;
+    body.set_accessories(readings, next_at);
+    fresh(guard, next_at);
+    CHECK(send(body, "arm", next_at) == "OK arm");
+    CHECK(body.verify_jaw_attach(next_at));
+    CHECK(body.state().armed && body.state().servos_attached &&
+          body.state().grip_attached);
+    CHECK(send(body, "stop", next_at + 1U) == "OK stop");
     CHECK(body.state().servos_attached); // preserve confirmed holding PWM
-    CHECK(send(body, "disarm", 13) == "OK disarm");
-    CHECK(!body.state().servos_attached);
+    // Transient jaw expiry preserves already-attached holding PWM on halt/re-arm.
+    CHECK(send(body, "halt", next_at + 2U) == "OK halt");
+    for (std::uint32_t step_ms = 600U; step_ms < 1100U; step_ms += 80U)
+      fresh(guard, step_ms);
+    fresh(guard, 1100U);
+    CHECK(!body.grip_feedback_fresh(1100U));
+    CHECK(send(body, "arm", 1100U) == "OK arm");
+    CHECK(body.state().armed && body.state().grip_attached);
+    CHECK(send(body, "disarm", 1101U) == "OK disarm");
+    CHECK(!body.state().servos_attached && !body.state().grip_attached);
+
+    // Expiry between command acceptance and PWM attach must disarm & veto ACK.
+    ++readings.force.jaw_sample_seq;
+    readings.force.at_ms = readings.force.jaw_at_ms = 1200U;
+    for (std::uint32_t step_ms = 1180U; step_ms < 1699U; step_ms += 80U)
+      fresh(guard, step_ms);
+    body.set_accessories(readings, 1200U);
+    fresh(guard, 1699U);
+    char reply[128]{};
+    const char cmd[] = "arm";
+    body.execute(cmd, sizeof(cmd) - 1, 1699U, reply, sizeof(reply));
+    CHECK(std::string(reply) == "OK arm");
+    CHECK(!body.verify_jaw_attach(1700U));
+    CHECK(!body.state().armed && !body.state().grip_attached &&
+          !body.state().servos_attached);
+    body.veto_unapplied_motion_ack(reply, sizeof(reply));
+    CHECK(std::string(reply) == "ERR arm safety_interlock");
   }
 }
 

@@ -41,7 +41,7 @@ struct Rig {
     CHECK(cap.begin(Wire) && cap.present() && cap.verified());
     CHECK(pulse.begin(Wire) && pulse.mux_present() && pulse.sample().present);
     tof.note_optional_mux_present();
-    CHECK(tof.begin(21, 22, -1) && tof.ready());
+    CHECK(tof.begin(21, 22) && tof.ready());
     tick_tof(6);
     now_ms += 10U;
     fake_arduino_millis() = now_ms;

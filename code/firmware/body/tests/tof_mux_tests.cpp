@@ -34,7 +34,7 @@ static desk_robot::CliffConfig calibration() {
 
 static void ready(desk_robot::TofBus& bus, desk_robot::CliffGuard& guard) {
   CHECK(guard.configure(calibration()));
-  CHECK(bus.begin(21, 22, -1));
+  CHECK(bus.begin(21, 22));
   CHECK(bus.ready());
   CHECK(bus.boot_health_mask() == (DESK_ROBOT_EXTRA_RANGERS ? 0xffU : 0x1fU));
   CHECK(Wire.getTimeOut() == desk_robot::kTofWireTimeoutMs);
@@ -102,7 +102,7 @@ static void dropout_matrix_and_partial_mux_recovery() {
       desk_robot::TofBus bus;
       desk_robot::CliffGuard guard;
       CHECK(guard.configure(calibration()));
-      CHECK(bus.begin(21, 22, -1));
+      CHECK(bus.begin(21, 22));
       const std::uint8_t order[] = {0, 1, 2, 3, 4, 5, 0, 1, 2,
                                    3, 4, 6, 0, 1, 2, 3, 4, 7};
       unsigned phase = 0;
@@ -491,15 +491,14 @@ int main() {
     // including reads. Cover every GPIO, hence both motor harnesses and the
     // DC heartbeat, plus the disabled reset sentinel and invalid values.
     for (int pin = -2; pin <= 40; ++pin) {
-      for (unsigned argument = 0; argument < 3; ++argument) {
+      for (unsigned argument = 0; argument < 2; ++argument) {
         const int sda = argument == 0 ? pin : 21;
         const int scl = argument == 1 ? pin : 22;
-        const int reset = argument == 2 ? pin : -1;
-        if (sda == 21 && scl == 22 && reset == -1) continue;
+        if (sda == 21 && scl == 22) continue;
         Wire = TwoWire{};
         fake_i2c_lines() = FakeI2cLines{};
         desk_robot::TofBus bus;
-        CHECK(!bus.begin(sda, scl, reset));
+        CHECK(!bus.begin(sda, scl));
         CHECK(!bus.ready() && Wire.begin_calls == 0 && Wire.transactions == 0);
         CHECK(fake_i2c_lines().gpio_reads == 0 &&
               fake_i2c_lines().gpio_modes == 0 &&
@@ -738,7 +737,7 @@ int main() {
           desk_robot::TofBus bus;
           desk_robot::CliffGuard guard;
           CHECK(guard.configure(calibration()));
-          CHECK(bus.begin(21, 22, -1));
+          CHECK(bus.begin(21, 22));
           for (std::uint32_t i = 0; i < 5; ++i) {
             fake_arduino_millis() = base + 20U * i;
             bus.poll(guard, millis());
@@ -1112,11 +1111,11 @@ int main() {
       Wire = TwoWire{};
       Wire.optional_mux_installed = false;
       desk_robot::TofBus bus;
-      CHECK(bus.begin(21, 22, -1)); // legitimate five-sensor startup
+      CHECK(bus.begin(21, 22)); // legitimate five-sensor startup
       bus.note_optional_mux_present(); // independently observed later
       Wire.extras = 1; // previous optional 0x29 lane might remain selected
       const auto prior = Wire.tof_samples;
-      CHECK(!bus.begin(21, 22, -1)); // temporary 0x71 NACK: fail closed
+      CHECK(!bus.begin(21, 22)); // temporary 0x71 NACK: fail closed
       CHECK(!bus.ready());
       CHECK(Wire.tof_samples == prior);
       desk_robot::CliffGuard guard;
@@ -1127,7 +1126,7 @@ int main() {
       // The same object can recover only once the previously known mux
       // acknowledges a verified disconnect of its selected branch.
       Wire.optional_mux_installed = true;
-      CHECK(bus.begin(21, 22, -1));
+      CHECK(bus.begin(21, 22));
       CHECK(bus.ready());
       CHECK(Wire.extras == 0);
     }
@@ -1138,11 +1137,11 @@ int main() {
       Wire.optional_mux_installed = false;
       desk_robot::TofBus bus;
       bus.note_optional_mux_present();
-      CHECK(!bus.begin(21, 22, -1));
+      CHECK(!bus.begin(21, 22));
       CHECK(!bus.ready());
       CHECK(Wire.ranges == 0 && Wire.tof_samples == 0);
       Wire.optional_mux_installed = true;
-      CHECK(bus.begin(21, 22, -1));
+      CHECK(bus.begin(21, 22));
       CHECK(bus.ready() && Wire.extras == 0);
     }
     {
@@ -1178,7 +1177,7 @@ int main() {
       desk_robot::TofBus bus;
       CHECK(!bus.bus_accessible());
       Wire.fail_begin = true;
-      CHECK(!bus.begin(21, 22, -1));
+      CHECK(!bus.begin(21, 22));
       CHECK(!bus.ready() && !bus.bus_accessible());
       CHECK(Wire.transactions == 0);
       CHECK(bus.probe_imu().family == 0 && Wire.transactions == 0);
@@ -1223,7 +1222,7 @@ int main() {
       fake_i2c_lines() = FakeI2cLines{};
       Wire.hold_sda_on_range_disconnect = true;
       desk_robot::TofBus bus;
-      CHECK(!bus.begin(21, 22, -1));
+      CHECK(!bus.begin(21, 22));
       CHECK(!bus.ready() && !bus.bus_accessible());
       CHECK(Wire.ranges == 0 && Wire.extras == 0);
       CHECK(!Wire.hold_sda_on_range_disconnect);
@@ -1233,13 +1232,13 @@ int main() {
       Wire = TwoWire{};
       Wire.range_mux_stuck = true; // init must reject unverified lane
       desk_robot::TofBus bus;
-      CHECK(!bus.begin(21, 22, -1));
+      CHECK(!bus.begin(21, 22));
       CHECK(!bus.ready());
     }
     {
       Wire = TwoWire{};
       desk_robot::TofBus bus;
-      CHECK(bus.begin(21, 22, -1));
+      CHECK(bus.begin(21, 22));
       CHECK(Wire.ranges == 0 && Wire.extras == 0);
       // Simulate a previous selected range lane.
       // An ACKed but ineffective disconnect must NOT probe a downstream IMU.
@@ -1356,7 +1355,7 @@ int main() {
     {
       Wire = TwoWire{};
       desk_robot::TofBus bus;
-      CHECK(bus.begin(21, 22, -1));
+      CHECK(bus.begin(21, 22));
       Wire.fail_imu_register_write = true;
       const auto before = Wire.imu_terminated_transmissions;
       CHECK(bus.probe_imu().family == 0);
@@ -1424,7 +1423,7 @@ int main() {
                                         VL53L0X::fail_start_status();
         injected = true;
         desk_robot::TofBus bus;
-        CHECK(!bus.begin(21, 22, -1));
+        CHECK(!bus.begin(21, 22));
         CHECK(!bus.ready());
         CHECK(bus.boot_health_mask() == 0 && Wire.ranges == 0);
         injected = false;
@@ -1445,13 +1444,13 @@ int main() {
       Wire = TwoWire{};
       fake_i2c_lines() = FakeI2cLines{};
       desk_robot::TofBus bus;
-      CHECK(bus.begin(21, 22, -1));
+      CHECK(bus.begin(21, 22));
       CHECK(bus.boot_health_mask() == (DESK_ROBOT_EXTRA_RANGERS ? 0xffU : 0x1fU));
       Wire.tof_missing_lanes = 1;
-      CHECK(!bus.begin(21, 22, -1));
+      CHECK(!bus.begin(21, 22));
       CHECK(!bus.ready() && bus.boot_health_mask() == 0 && Wire.ranges == 0);
       Wire.tof_missing_lanes = 0;
-      CHECK(bus.begin(21, 22, -1));
+      CHECK(bus.begin(21, 22));
       CHECK(bus.ready());
     }
     {
@@ -1467,7 +1466,7 @@ int main() {
           fake_arduino_millis() = 0;
           Wire.*fault = mask;
           desk_robot::TofBus bus;
-          CHECK(!bus.begin(21, 22, -1));
+          CHECK(!bus.begin(21, 22));
           CHECK(!bus.ready());
           CHECK(bus.boot_health_mask() == static_cast<unsigned>(mask - 1U));
           CHECK(Wire.ranges == 0);
@@ -1516,7 +1515,7 @@ int main() {
         if (accessory_retained) Wire.extras = 1;
         else Wire.ranges = 16;
         desk_robot::TofBus bus;
-        CHECK(bus.begin(21, 22, -1));
+        CHECK(bus.begin(21, 22));
         CHECK(Wire.ranges == 0 && Wire.extras == 0);
         CHECK(!Wire.unsafe_parallel_mux);
       }
@@ -2124,7 +2123,7 @@ int main() {
         fake_i2c_lines() = FakeI2cLines{};
         Wire.fail_tof_write_index = fail_step;
         desk_robot::TofBus bus;
-        CHECK(!bus.begin(21, 22, -1));
+        CHECK(!bus.begin(21, 22));
         CHECK(!bus.ready());
         CHECK(bus.boot_health_mask() == (fail_step <= 14 ? 0U : 1U));
         CHECK(Wire.ranges == 0 && Wire.extras == 0 && !Wire.unsafe_parallel_mux);

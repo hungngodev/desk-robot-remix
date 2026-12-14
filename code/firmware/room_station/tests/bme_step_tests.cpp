@@ -134,13 +134,13 @@ int main() {
     if (fault == 4) bme.next_gas = 1000000001U;
     if (fault == 5) bme.next_temp = -41;
     if (fault == 6) bme.next_pressure = 29999;
-    if (fault == 7) bme.next_pressure = 125001;
+    if (fault == 7) bme.next_pressure = 110001;
     if (fault == 8) bme.remaining = -1;
     if (fault == 9) bme.next_humidity = -0.01f;
     if (fault == 10) bme.next_humidity = 100.01f;
     if (fault == 11) bme.next_humidity = std::numeric_limits<float>::quiet_NaN();
     if (fault == 12) bme.next_temp = std::numeric_limits<float>::infinity();
-    if (fault == 13) bme.next_temp = 125.01f;
+    if (fault == 13) bme.next_temp = 85.01f;
     if (fault == 14) bme.next_pressure = UINT32_MAX;
     step(2200); assert(!bme_completed.valid && !bme_started && !bme_pending);
   }
@@ -186,10 +186,10 @@ int main() {
   assert(bme_completed.fresh(4000, kBmeStaleMs));
   assert(bme_completed.temperature_c == -40 && bme_completed.humidity_pct == 0);
   assert(bme_completed.pressure_pa == 30000 && bme_completed.gas_ohms == 1);
-  reset(); bme.next_temp = 125; bme.next_humidity = 100;
-  bme.next_pressure = 125000; bme.next_gas = 1000000000U;
+  reset(); bme.next_temp = 85; bme.next_humidity = 100;
+  bme.next_pressure = 110000; bme.next_gas = 1000000000U;
   step(1000); step(1200);
   assert(bme_completed.fresh(1200, kBmeStaleMs));
-  assert(bme_completed.temperature_c == 125 && bme_completed.humidity_pct == 100);
-  assert(bme_completed.pressure_pa == 125000 && bme_completed.gas_ohms == 1000000000U);
+  assert(bme_completed.temperature_c == 85 && bme_completed.humidity_pct == 100);
+  assert(bme_completed.pressure_pa == 110000 && bme_completed.gas_ohms == 1000000000U);
 }

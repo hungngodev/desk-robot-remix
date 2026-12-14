@@ -1,6 +1,7 @@
 // One shared stationary USB room sensor, NOT a sixth robot or motor owner.
-// Reuse pinned upstream Sensirion SCD4x, Adafruit BME68x/AMG88xx and
-// ncmreynolds LD2410 Arduino drivers. Existing Adafruit Feather nRF52840.
+// Reuse pinned upstream Sensirion SCD4x and Adafruit BME68x/AMG88xx Arduino drivers,
+// plus Hi-Link LD2410C UART framing parsed through RadarDataFrameGate.
+// Existing Adafruit Feather nRF52840 / XIAO nRF52840.
 // These are read-only environmental / proximity observations. No person
 // identity, medical claims, motor command, battery or charger control.
 // Hardware, serial electrical levels, I2C fit, gas warmup and thermal
@@ -12,7 +13,6 @@
 #include <SensirionI2cScd4x.h>
 #include <Adafruit_BME680.h>
 #include <Adafruit_AMG88xx.h>
-#include <ld2410.h>
 #include <math.h>
 #include <string.h>
 #include "thermal_pixels.h"
@@ -257,58 +257,34 @@ class AmgRecovery {
   bool ready_ = false;
 };
 AmgRecovery amg_recovery;
-// Pass every radar byte to the pinned decoder unchanged while independently
-// recognizing complete validated data frames. A stray UART byte or command
-// ACK must not refresh the timestamp of cached target data.
-class RadarObservedUart final : public Stream {
+// Bound UART draining per loop pass while recognizing complete validated
+// LD2410C data frames. A stray UART byte or command ACK must not refresh
+// the timestamp of cached target data.
+class RadarUartReader {
  public:
-  explicit RadarObservedUart(Stream& source) : source_(source) {}
-  void begin_poll() {
-    gate_.expire_partial(millis(), kRadarStaleMs);
-    remaining_ = kReadBudget;
-  }
-  int available() override {
-    if (remaining_ == 0) return 0;
-    const int count = source_.available();
-    if (count <= 0) return 0;
-    return count < remaining_ ? count : remaining_;
-  }
-  int peek() override { return remaining_ ? source_.peek() : -1; }
-  int read() override {
-    if (remaining_ == 0) return -1;
-    --remaining_;
-    const int value = source_.read();
-    if (value < 0) {
-      remaining_ = 0;
-      return value;
+  explicit RadarUartReader(Stream& source) : source_(source) {}
+  bool poll(uint32_t now_ms) {
+    gate_.expire_partial(now_ms, kRadarStaleMs);
+    bool completed = false;
+    for (int remaining = kReadBudget;
+         remaining > 0 && source_.available() > 0; --remaining) {
+      const int value = source_.read();
+      if (value < 0) break;
+      if (gate_.consume_at(static_cast<uint8_t>(value), now_ms, kRadarStaleMs))
+        completed = true;
     }
-    if (gate_.consume_at(static_cast<uint8_t>(value), millis(), kRadarStaleMs))
-      data_frame_complete_ = true;
-    return value;
+    return completed;
   }
-  void flush() override { source_.flush(); }
-  size_t write(uint8_t value) override { return source_.write(value); }
-  using Print::write;
   const desk_robot_room::RadarTargetSample& completed_sample() const {
     return gate_.completed_sample();
   }
-  bool take_completed_data_frame() {
-    const bool complete = data_frame_complete_;
-    data_frame_complete_ = false;
-    return complete;
-  }
 
  private:
-  // The pinned decoder drains until available() is zero. Bound one pass
-  // below its 256-byte ring size; frame parser state survives across polls.
   static constexpr int kReadBudget = 128;
-  int remaining_ = 0;
   Stream& source_;
   desk_robot_room::RadarDataFrameGate gate_;
-  bool data_frame_complete_ = false;
 };
-RadarObservedUart radar_uart(Serial1);
-ld2410 radar;
+RadarUartReader radar_uart(Serial1);
 desk_robot_room::RadarSampleClock radar_sample_clock;
 desk_robot_room::RadarTargetSample radar_completed;
 desk_robot_room::UsbEpochSync usb_epoch_sync;
@@ -339,6 +315,9 @@ uint32_t thermal_sample_ms = 0;
 
 bool finite_temperature(float temp) {
   return isfinite(temp) && temp >= -40.0f && temp <= 125.0f;
+}
+bool bme_temperature_valid(float temp) {
+  return isfinite(temp) && temp >= -40.0f && temp <= 85.0f;
 }
 void jsbool(bool value) { telemetry.print(value ? F("true") : F("false")); }
 void number(float value, int decimals = 2) {
@@ -430,11 +409,11 @@ void bme_step(uint32_t now) {
   }
   // A delayed loop or bus read must not relabel old measurements as fresh.
   const bool complete = millis() - bme_last_start_ms <= kBmeStaleMs
-      && finite_temperature(bme.temperature)
+      && bme_temperature_valid(bme.temperature)
       && isfinite(bme.humidity) && bme.humidity >= 0 && bme.humidity <= 100
       // Match the Mac room decoder. An out-of-range BME must not
       // poison the entire USB frame and hide independent room sensors.
-      && bme.pressure >= 30000U && bme.pressure <= 125000U
+      && bme.pressure >= 30000U && bme.pressure <= 110000U
       && bme.gas_resistance >= 1U
       && bme.gas_resistance <= 1000000000U;
   if (complete) {
@@ -465,10 +444,8 @@ void bme_observation(uint32_t now) {
   telemetry.print('}');
 }
 void radar_observation(uint32_t now) {
-  // The pinned v0.2.2 driver's read_frame_ can leave queued frames, and
-  // isConnected() can parse another frame. Never mix those live getters
-  // with the raw packet receipt clock. Expire the completed tuple locally.
-  // A static/moving echo is not authentication or a particular human.
+  // Validated data-frame timing owns radar freshness directly. Expire the
+  // completed tuple locally; an echo is not authentication or human ID.
   const bool connected = radar_sample_clock.fresh(now, kRadarStaleMs);
   telemetry.print(F("\"ld2410c\":{\"valid\":")); jsbool(connected);
   if (connected) {
@@ -682,13 +659,9 @@ void setup() {
   Serial.begin(115200);
   Wire.begin();
   Wire.setClock(100000);
-  // Probes now run through recover_sensors() so a missing module at boot
-  // is retried without deliberately sleeping through radar/USB service.
+  // Optional LD2410C streams on Serial1 at 256000 baud; missing hardware stays
+  // non-blocking so the shared climate and thermal station boots independently.
   Serial1.begin(256000);  // LD2410C, different UART from USB CDC Serial
-  // Pinned ld2410 v0.2.2 otherwise blocks probing the optional radar
-  // firmware for up to one second when the board is missing. Keep the
-  // shared climate and thermal station independently bootable.
-  radar.begin(radar_uart, false);
 #if ROOM_SOIL_FITTED
   analogReadResolution(12);
 #endif
@@ -709,12 +682,9 @@ void loop() {
       revoke_thermal_scan();
     }
   }
-  radar_uart.begin_poll();
-  radar.read();
   uint32_t now = millis();
-  // ld2410::read() returns true on any byte, even an incomplete frame.
   // Only a complete protocol-validated *data* packet can renew acquisition.
-  if (radar_uart.take_completed_data_frame()) {
+  if (radar_uart.poll(now)) {
     radar_completed = radar_uart.completed_sample();
     radar_sample_clock.observe(true, true, now);
   }

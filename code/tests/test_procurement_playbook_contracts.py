@@ -334,4 +334,4 @@ def test_attribution_is_not_software_or_physical_acceptance() -> None:
         in normalized
     )
     assert "records/verification.md" in attribution
-    assert "Static binary distribution remains on HOLD" in attribution
+    assert "not compiled or linked in current firmware" in attribution

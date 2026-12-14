@@ -204,7 +204,9 @@ def test_room_station_preinstall_requires_complete_owners(monkeypatch):
 def test_room_station_root_lgpl_notice_matches_lock():
     root = CODE.parent
     notices = (root / 'THIRD_PARTY_NOTICES.md').read_text()
-    assert LOCK['direct_libraries']['ld2410']['notice'] in notices
+    assert 'ld2410' not in LOCK['direct_libraries']
+    assert 'ncmreynolds/ld2410' in notices
+    assert 'no longer compiles or links' in notices
     assert '(code/toolchain-lock.json)' in notices
     assert '(docs/licenses/ld2410-LGPL-2.1.txt)' in notices
     assert (root / 'docs/licenses/ld2410-LGPL-2.1.txt').is_file()

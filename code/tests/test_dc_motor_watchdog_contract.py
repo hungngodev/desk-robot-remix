@@ -294,7 +294,14 @@ def test_drivetrain_compile_guard_matrix():
     dc = {"STEPPER": 0, "FULL_SENSORS": 1}
     stepper = {"STEPPER": 1, "FULL_SENSORS": 1}
     legacy = {"STEPPER": 0, "FULL_SENSORS": 0}
-    guarded = {**dc, "ENABLE_DC_WATCHDOG": 1, "REQUIRE_DC_NFAULT": 1}
+    guarded = {
+        **dc,
+        "ENABLE_DC_WATCHDOG": 1,
+        "REQUIRE_DC_NFAULT": 1,
+        "REQUIRE_DOCK_MONITOR": 1,
+        "REQUIRE_FUEL_MONITOR": 1,
+        "ENABLE_BUMPER": 1,
+    }
     cases = (
         (legacy, None),
         (stepper, None),
@@ -311,6 +318,9 @@ def test_drivetrain_compile_guard_matrix():
         ),
         ({**guarded, "REQUIRE_DC_NFAULT": 0}, "nFAULT monitor"),
         ({**guarded, "REQUIRE_DC_NFAULT": 2}, "nFAULT monitor"),
+        ({**guarded, "REQUIRE_DOCK_MONITOR": 0}, "dock, fuel and bumper interlocks"),
+        ({**guarded, "REQUIRE_FUEL_MONITOR": 0}, "dock, fuel and bumper interlocks"),
+        ({**guarded, "ENABLE_BUMPER": 0}, "dock, fuel and bumper interlocks"),
         (dc, "independent motor watchdog heartbeat"),
         ({**guarded, "ENABLE_DC_WATCHDOG": 0}, "independent motor watchdog heartbeat"),
         ({**guarded, "ENABLE_DC_WATCHDOG": 2}, "independent motor watchdog heartbeat"),
@@ -530,3 +540,48 @@ def test_all_dc_environments_require_watchdog_at_compile_time():
                 assert "independent motor watchdog heartbeat" in result.stderr, name
             else:
                 assert result.returncode == 0, (name, result.stderr)
+
+
+def test_all_dc_environments_require_dock_fuel_and_bumper_at_compile_time():
+    """Every full DC profile must refuse compilation if dock, fuel or bumper is omitted."""
+    ini = ConfigParser(interpolation=None)
+    ini.read_string((BODY / "platformio.ini").read_text(encoding="utf-8"))
+
+    def effective_flags(section):
+        flags = []
+        for token in shlex.split(ini[section]["build_flags"]):
+            if token.startswith("${") and token.endswith(".build_flags}"):
+                flags.extend(effective_flags(token[2:-len(".build_flags}")]))
+            else:
+                flags.append(token)
+        return flags
+
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable for firmware guard syntax test")
+    main = (BODY / "src/main.cpp").read_text(encoding="utf-8")
+    start = main.index("#ifndef DESK_ROBOT_FULL_SENSORS")
+    end = main.index('#if DESK_ROBOT_FULL_SENSORS\n#include "CliffGuard.h"', start)
+    prelude = main[start:end]
+    required = (
+        "-DDESK_ROBOT_REQUIRE_DOCK_MONITOR",
+        "-DDESK_ROBOT_REQUIRE_FUEL_MONITOR",
+        "-DDESK_ROBOT_ENABLE_BUMPER",
+    )
+    environments = [name for name in ini.sections() if name.startswith("env:esp32_dc_")]
+    assert "env:esp32_dc_full" in environments
+    for name in environments:
+        flags = effective_flags(name)
+        for macro in required:
+            assert macro + "=1" in flags, (name, macro)
+            stripped = [
+                f"{macro}=0" if flag.split("=", 1)[0] == macro else flag
+                for flag in flags
+            ]
+            result = subprocess.run(
+                [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                 "-I", str(BODY / "lib/BodyControl"), *stripped, "-x", "c++", "-"],
+                input=prelude, text=True, capture_output=True, check=False, timeout=10,
+            )
+            assert result.returncode != 0, (name, macro)
+            assert "dock, fuel and bumper interlocks" in result.stderr, (name, macro)
