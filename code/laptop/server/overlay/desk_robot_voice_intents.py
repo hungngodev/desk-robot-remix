@@ -16,6 +16,35 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 
+def strip_own_address_prefix(
+    text: str, *, robot_name: str | None = None,
+    fleet_names: tuple[str, ...] = (),
+) -> str | None:
+    """Strip a single leading own vocative while preserving case and Unicode spelling."""
+    collapsed = " ".join(text.split())
+    names = (
+        ("robot", "pip", "dot") if robot_name is None
+        else ("robot", robot_name, *fleet_names)
+    )
+    own_cf = robot_name.casefold() if isinstance(robot_name, str) else None
+    for candidate in sorted({
+        name.strip() for name in names
+        if isinstance(name, str) and 1 <= len(name.strip()) <= 32
+    }, key=lambda item: len(item.casefold()), reverse=True):
+        match = re.match(
+            r"^hey\s+" + re.escape(candidate) + r"(?:[,!]\s*|\s+)",
+            collapsed,
+            flags=re.IGNORECASE,
+        )
+        if match is None:
+            continue
+        cand_cf = candidate.casefold()
+        if own_cf is not None and cand_cf != "robot" and cand_cf != own_cf:
+            return None
+        return collapsed[match.end():].strip()
+    return collapsed
+
+
 def _addressed_request_text(
     text: str, *, robot_name: str | None = None,
     fleet_names: tuple[str, ...] = (),
@@ -25,26 +54,10 @@ def _addressed_request_text(
     The unbound legacy parser retains its old Pip/Dot compatibility. Native
     sessions instead supply verified Mac-configured names for ALL pets.
     """
-    normalized = " ".join(text.casefold().split())
-    names = (
-        ("robot", "pip", "dot") if robot_name is None
-        else ("robot", robot_name, *fleet_names)
+    stripped = strip_own_address_prefix(
+        text, robot_name=robot_name, fleet_names=fleet_names,
     )
-    for candidate in sorted({
-        name.casefold() for name in names
-        if isinstance(name, str) and 1 <= len(name) <= 32
-    }, key=len, reverse=True):
-        match = re.match(
-            r"^hey\s+" + re.escape(candidate) + r"(?:[,!]\s*|\s+)",
-            normalized,
-        )
-        if match is None:
-            continue
-        if (robot_name is not None and candidate != "robot"
-                and candidate != robot_name.casefold()):
-            return None
-        return normalized[match.end():].strip()
-    return normalized
+    return stripped.casefold() if stripped is not None else None
 
 
 def addressed_to_other_pet(
@@ -317,14 +330,14 @@ class _IntentRule(NamedTuple):
 
 
 # Insertion order is grammar precedence, not tool execution priority.
-# A camera question may mention a battery; dedicated power precedes status.
+# Explicit historical recall outranks live status terms within a clause.
 _INTENT_RULES: Mapping[str, _IntentRule] = MappingProxyType({
     "look": _IntentRule(_match_look, question_limit=280, question_required=True),
+    "voice-context": _IntentRule(_match_voice_context, question_limit=240),
     "latest-pickup": _IntentRule(_match_latest_pickup),
     "power-status": _IntentRule(_match_power_status),
     "aux-status": _IntentRule(_match_aux_status),
     "status": _IntentRule(_match_status),
-    "voice-context": _IntentRule(_match_voice_context, question_limit=240),
     "interaction-context": _IntentRule(_match_interaction_context),
 })
 
@@ -379,12 +392,103 @@ def native_readonly_request(
         text, robot_name=robot_name, fleet_names=fleet_names,
     ):
         return None
+    addressed_text = strip_own_address_prefix(
+        text, robot_name=robot_name, fleet_names=fleet_names,
+    )
+    if addressed_text is None:
+        return None
     for route, rule in _INTENT_RULES.items():
-        payload = rule.handler(text, spoken, polite)
+        arg_text = addressed_text if route == "voice-context" else text
+        payload = rule.handler(arg_text, spoken, polite)
         if payload is not None:
             # An invalid matched rule is not permission to try another route.
             return (route, payload) if _valid_intent_payload(rule, payload) else None
     return None
+
+
+def _extract_clause_candidates(
+    sentence: str, *, robot_name: str | None = None,
+    fleet_names: tuple[str, ...] = (),
+) -> list[tuple[str, dict] | None]:
+    # Split only at a new spoken request, not an object list such as
+    # "look at the key and the mug and check the battery".
+    boundary = (
+        r"(?:\s+(?:and(?:\s+then)?|then|also)\s+|[,;]\s+)"
+        r"(?=(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:{})\b)"
+    )
+    clauses = re.split(
+        boundary.format(
+            "what|where|how|is|are|did|do|does|have|has|"
+            "check|look|tell|show|describe|inspect|remember|recall|"
+            "remind|pick|drive|move|start"
+        ),
+        sentence, flags=re.IGNORECASE,
+    )
+    if (
+        len(clauses) > 1
+        and _advice_only_request(
+            sentence, robot_name=robot_name, fleet_names=fleet_names,
+        )
+    ):
+        kept: list[str] = []
+        for idx, clause in enumerate(clauses):
+            if idx == 0:
+                continue
+            stripped = strip_own_address_prefix(
+                clause, robot_name=robot_name, fleet_names=fleet_names,
+            )
+            if stripped is None:
+                continue
+            has_own_address = stripped != " ".join(clause.split())
+            explicit_request = re.match(
+                r"^(?:can|could|would|will)\s+you\b", stripped, flags=re.IGNORECASE,
+            )
+            if has_own_address or explicit_request is not None:
+                kept.append(clause)
+        clauses = kept
+    candidates: list[tuple[str, dict] | None] = []
+    for clause in clauses:
+        parts = re.split(boundary.format("read|count"), clause, flags=re.IGNORECASE)
+        if len(parts) > 1 and not re.search(r"""["“”‘]|(?<!\w)'|\bwhat did\b""", clause, re.I):
+            parsed = [
+                native_readonly_request(part, robot_name=robot_name, fleet_names=fleet_names)
+                for part in parts
+            ]
+            if all(parsed) and parsed[0][0] not in {"voice-context", "interaction-context"}:
+                candidates.extend(parsed)
+                continue
+        candidates.append(native_readonly_request(
+            clause, robot_name=robot_name, fleet_names=fleet_names,
+        ))
+    return candidates
+
+
+def routed_question_text(
+    transcript: str, *, robot_name: str | None = None,
+    fleet_names: tuple[str, ...] = (),
+) -> str:
+    """Return the routed short question when a >280-char utterance selects its tail."""
+    if not isinstance(transcript, str):
+        return ""
+    cleaned = " ".join(transcript.split())
+    if len(cleaned) <= 280:
+        return cleaned
+    if len(transcript) <= 2400:
+        clauses_by_sentence = re.split(r"(?<=[.!?])\s+", transcript.strip())
+        tail = " ".join(clauses_by_sentence[-1].split())
+        if (
+            len(clauses_by_sentence) >= 2
+            and tail.endswith("?")
+            and 3 <= len(tail) <= 280
+            and not addressed_to_other_pet(
+                transcript, robot_name=robot_name, fleet_names=fleet_names,
+            )
+            and not withdraws_readonly_request(
+                transcript, robot_name=robot_name, fleet_names=fleet_names,
+            )
+        ):
+            return tail
+    return cleaned[:280]
 
 
 
@@ -432,37 +536,11 @@ def native_readonly_requests_with_capacity(
     whole = native_readonly_request(
         transcript, robot_name=robot_name, fleet_names=fleet_names,
     )
-    # Split only at a new spoken request, not an object list such as
-    # "look at the key and the mug and check the battery".
-    boundary = (
-        r"(?:\s+(?:and(?:\s+then)?|then|also)\s+|[,;]\s+)"
-        r"(?=(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:{})\b)"
-    )
-    clauses = re.split(
-        boundary.format(
-            "what|where|how|is|are|did|do|does|have|has|"
-            "check|look|tell|show|describe|inspect|remember|recall|"
-            "remind|pick|drive|move|start"
-        ),
-        transcript, flags=re.IGNORECASE,
-    )
-    # Inspect a fourth distinct read before truncating so overflow remains visible.
-    # "I stopped and read the humidity" is narration. Split ambiguous verbs
-    # only when the same unquoted clause starts with a live request and
-    # every part stands alone (keep "look at the mug and read the label").
-    candidates = []
-    for clause in clauses:
-        parts = re.split(boundary.format("read|count"), clause, flags=re.IGNORECASE)
-        if len(parts) > 1 and not re.search(r"""["“”‘]|(?<!\w)'|\bwhat did\b""", clause, re.I):
-            parsed = [
-                native_readonly_request(part, robot_name=robot_name, fleet_names=fleet_names)
-                for part in parts
-            ]
-            if all(parsed) and parsed[0][0] not in {"voice-context", "interaction-context"}:
-                candidates.extend(parsed)
-                continue
-        candidates.append(native_readonly_request(
-            clause, robot_name=robot_name, fleet_names=fleet_names,
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", transcript.strip()) if s]
+    candidates: list[tuple[str, dict] | None] = []
+    for sentence in sentences:
+        candidates.extend(_extract_clause_candidates(
+            sentence, robot_name=robot_name, fleet_names=fleet_names,
         ))
     found: list[tuple[str, dict]] = []
     seen: dict[str, int] = {}

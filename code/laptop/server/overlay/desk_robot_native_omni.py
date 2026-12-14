@@ -53,7 +53,9 @@ from desk_robot_voice_intents import (
     prompt_data_json,
     recheck_nose_reading,
     requested_nose_reading,
+    routed_question_text,
     strip_expired_fuel_from_fact,
+    strip_own_address_prefix,
     tool_receipt_fuel_age_ms,
     withdraws_readonly_request,
 )
@@ -398,8 +400,7 @@ def status(device: str) -> dict:
             and s._camera_stream_connected
             and s._last_mic_forwarded_at is not None
             and 0 <= time.monotonic() - s._last_mic_forwarded_at < 1.5
-            and 0 <= time.monotonic() - s._last_video_selected_at < 2.5
-            and s.video_frames_forwarded > 0
+            and 0 <= time.monotonic() - s._last_video_forwarded_at < 2.5
         ),
         "jpeg_frames_forwarded": s.video_frames_forwarded,
         "camera_frames_selected": s.video_frames_selected,
@@ -546,6 +547,7 @@ class NativeOmniSession:
         self.head_packets = 0
         self.latest_jpeg: bytes | None = None
         self.latest_frame_time = 0.0
+        self.latest_frame_continuous_time: float | None = None
         self._tasks: list[asyncio.Task] = []
         self._pending_cancels: set[asyncio.Task] = set()
         self._peer_stops: set[asyncio.Task] = set()
@@ -690,6 +692,7 @@ class NativeOmniSession:
         self._video_turn_started_us = 0
         self._last_video_sent_receipt_us: int | None = None
         self._last_video_selected_at = float("-inf")
+        self._last_video_forwarded_at = float("-inf")
         self.video_frames_selected = 0
         self.video_frames_skipped_static = 0
         self.video_frames_skipped_duplicate = 0
@@ -1889,6 +1892,8 @@ class NativeOmniSession:
         if (not facts or not self._tool_head_current() or self.closed or not self.connected or
                 self._tool_speech_turn != (epoch, request_turn)
                 or self._tool_answer_started_turn == (epoch, request_turn)):
+            if self._tool_speech_turn != (epoch, request_turn):
+                self._turn_sample_times.pop((epoch, request_turn), None)
             return
         self._tool_answer_started_turn = (epoch, request_turn)
         audio_queued = False
@@ -2096,8 +2101,17 @@ class NativeOmniSession:
             # the previous Mac tool result. The previous sight question must
             # have an actually transmitted tool reply in this pet's RAM.
             transcript = event.get("transcript")
-            simple = (" ".join(transcript.casefold().split()).strip(" ?!.,")
-                      if isinstance(transcript, str) else "")
+            addressed_raw = (
+                strip_own_address_prefix(
+                    transcript, robot_name=self._robot_name,
+                    fleet_names=self._fleet_pet_names,
+                )
+                if isinstance(transcript, str) else None
+            )
+            simple = (
+                addressed_raw.casefold().strip(" ?!.,")
+                if addressed_raw is not None else ""
+            )
             visual_followup = (
                 re.match(
                     r"^(?:and |but )?(?:what (?:about|colou?r|shape|size)|"
@@ -2123,10 +2137,11 @@ class NativeOmniSession:
                     ) or (None,))[0] == "look"
                 ), "")
                 if previous_question:
+                    followup_text = addressed_raw or transcript
                     requests = (("look", {"question": (
                         "Prior completed user visual question: "
                         + previous_question[:105]
-                        + ". Current visual follow-up: " + transcript[:145]
+                        + ". Current visual follow-up: " + followup_text[:145]
                     )[:280]}),)
         if not requests:
             transcript = event.get("transcript")
@@ -2492,87 +2507,90 @@ class NativeOmniSession:
                     or not self.connected):
                 continue
             collected: list[dict] = []
-            while not self.closed:
-                batch = [first]
-                look_index = 0 if first[0] == "look" else None
-                for _ in range(2):
-                    try:
-                        item = self._readonly_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    if item[2:] != (epoch, request_turn):
-                        self.native_readonly_tools_dropped += 1
-                        continue
-                    # Concurrent looks for one head supersede each other on the Mac.
-                    # Join only pending clauses, never a request already in flight.
-                    if item[0] == "look" and look_index is not None:
-                        joined = join_look_questions(batch[look_index][1], item[1])
-                        if joined is None:
-                            self._readonly_capacity_exceeded = (epoch, request_turn)
-                        else:
-                            batch[look_index] = ("look", joined, epoch, request_turn)
-                        continue
-                    if item[0] == "look":
-                        look_index = len(batch)
-                    batch.append(item)
-                pending = asyncio.create_task(self._run_readonly_batch(batch))
-                self._readonly_inflight = pending
-                try:
-                    collected.extend(await pending)
-                except asyncio.CancelledError:
-                    if asyncio.current_task().cancelling():
-                        raise
-                    # A new human turn invalidated this optional batch.
-                    break
-                finally:
-                    if self._readonly_inflight is pending:
-                        self._readonly_inflight = None
-                if (self.closed or epoch != self._generation
-                        or request_turn != self._readonly_turn):
-                    break
-                try:
-                    first = await asyncio.wait_for(
-                        self._readonly_queue.get(), timeout=0.25,
-                    )
-                except TimeoutError:
-                    break
-                if first[2:] != (epoch, request_turn):
-                    carry = first
-                    break
-            if (self._readonly_capacity_exceeded == (epoch, request_turn)
-                    and self._tool_speech_turn == (epoch, request_turn)):
-                # Never treat three admitted tools as a complete answer
-                # when another explicitly requested read was never run.
-                # Give the model an explicit limitation, not partial facts.
-                collected = [{
-                    "source": "complete_tool_results_over_capacity",
-                    "complete_answer_available": False,
-                    "tool_measurements_included": False,
-                }]
-                self._readonly_capacity_exceeded = None
-            if (collected and self.connected and not self.closed
-                    and self._tool_speech_turn == (epoch, request_turn)):
-                async with aiohttp.ClientSession() as chat_http:
-                    # A human can barge while the SAME MiniCPM model is
-                    # producing 24s of optional tool speech. The VAD owner
-                    # must be able to cancel that HTTP, not just the Mac
-                    # read-only lookup that has already completed.
-                    pending = asyncio.create_task(self._speak_tool_results(
-                        chat_http, self._tool_question,
-                        collected, epoch, request_turn,
-                    ))
+            try:
+                while not self.closed:
+                    batch = [first]
+                    look_index = 0 if first[0] == "look" else None
+                    for _ in range(2):
+                        try:
+                            item = self._readonly_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if item[2:] != (epoch, request_turn):
+                            self.native_readonly_tools_dropped += 1
+                            continue
+                        # Concurrent looks for one head supersede each other on the Mac.
+                        # Join only pending clauses, never a request already in flight.
+                        if item[0] == "look" and look_index is not None:
+                            joined = join_look_questions(batch[look_index][1], item[1])
+                            if joined is None:
+                                self._readonly_capacity_exceeded = (epoch, request_turn)
+                            else:
+                                batch[look_index] = ("look", joined, epoch, request_turn)
+                            continue
+                        if item[0] == "look":
+                            look_index = len(batch)
+                        batch.append(item)
+                    pending = asyncio.create_task(self._run_readonly_batch(batch))
                     self._readonly_inflight = pending
                     try:
-                        await pending
+                        collected.extend(await pending)
                     except asyncio.CancelledError:
                         if asyncio.current_task().cancelling():
                             raise
-                        # New human voice owns the decoder and model; keep
-                        # the permanent worker available for their tool.
-                        continue
+                        # A new human turn invalidated this optional batch.
+                        break
                     finally:
                         if self._readonly_inflight is pending:
                             self._readonly_inflight = None
+                    if (self.closed or epoch != self._generation
+                            or request_turn != self._readonly_turn):
+                        break
+                    try:
+                        first = await asyncio.wait_for(
+                            self._readonly_queue.get(), timeout=0.25,
+                        )
+                    except TimeoutError:
+                        break
+                    if first[2:] != (epoch, request_turn):
+                        carry = first
+                        break
+                if (self._readonly_capacity_exceeded == (epoch, request_turn)
+                        and self._tool_speech_turn == (epoch, request_turn)):
+                    # Never treat three admitted tools as a complete answer
+                    # when another explicitly requested read was never run.
+                    # Give the model an explicit limitation, not partial facts.
+                    collected = [{
+                        "source": "complete_tool_results_over_capacity",
+                        "complete_answer_available": False,
+                        "tool_measurements_included": False,
+                    }]
+                    self._readonly_capacity_exceeded = None
+                if (collected and self.connected and not self.closed
+                        and self._tool_speech_turn == (epoch, request_turn)):
+                    async with aiohttp.ClientSession() as chat_http:
+                        # A human can barge while the SAME MiniCPM model is
+                        # producing 24s of optional tool speech. The VAD owner
+                        # must be able to cancel that HTTP, not just the Mac
+                        # read-only lookup that has already completed.
+                        pending = asyncio.create_task(self._speak_tool_results(
+                            chat_http, self._tool_question,
+                            collected, epoch, request_turn,
+                        ))
+                        self._readonly_inflight = pending
+                        try:
+                            await pending
+                        except asyncio.CancelledError:
+                            if asyncio.current_task().cancelling():
+                                raise
+                            # New human voice owns the decoder and model; keep
+                            # the permanent worker available for their tool.
+                            continue
+                        finally:
+                            if self._readonly_inflight is pending:
+                                self._readonly_inflight = None
+            finally:
+                self._turn_sample_times.pop((epoch, request_turn), None)
             # A read-only Mac lookup can return no trustworthy facts, and the
             # optional MiniCPM audio endpoint may fail. In either case there
             # is NO audio response to close the reserved tool speech turn.
@@ -2667,11 +2685,19 @@ class NativeOmniSession:
                                 raise ValueError("Untrusted Mac camera event")
                             age = data.get("camera_age_ms")
                             receipt = data.get("camera_receipt_us")
+                            cont_receipt = data.get("camera_receipt_continuous_us")
                             motion = data.get("motion_ppm")
                             encoded = data.get("jpeg_base64")
                             if (type(age) is not int or not 0 <= age <= 1000
                                     or type(receipt) is not int
                                     or not 0 < receipt < 0x7fffffffffffffff
+                                    or (
+                                        cont_receipt is not None
+                                        and (
+                                            type(cont_receipt) is not int
+                                            or not 0 < cont_receipt < 0x7fffffffffffffff
+                                        )
+                                    )
                                     or type(motion) is not int
                                     or not 0 <= motion <= 1_000_000
                                     or not isinstance(encoded, str)
@@ -2683,12 +2709,18 @@ class NativeOmniSession:
                             # Read-only image input belongs to the selected
                             # model even if no one is currently talking.
                             now = time.monotonic()
+                            cont_now = continuous_monotonic()
                             # Both processes run on the same Mac monotonic
                             # clock. The producer's age is measured BEFORE
                             # network delivery; trust its original receipt,
                             # never reinterpret a delayed frame as fresh.
                             live_age_ms = (now * 1_000_000 - receipt) / 1000
+                            cont_age_ok = (
+                                cont_receipt is None
+                                or 0 <= (cont_now * 1_000_000 - cont_receipt) / 1000 <= 1000
+                            )
                             if (not 0 <= live_age_ms <= 1000
+                                    or not cont_age_ok
                                     or receipt <= self._video_turn_started_us):
                                 self.video_frames_skipped_stale += 1
                                 continue
@@ -2702,6 +2734,10 @@ class NativeOmniSession:
                                   or now - self._last_video_selected_at >= 0.95):
                                 self.latest_jpeg = jpeg
                                 self.latest_frame_time = receipt / 1_000_000
+                                self.latest_frame_continuous_time = (
+                                    cont_receipt / 1_000_000
+                                    if cont_receipt is not None else None
+                                )
                                 self._latest_frame_receipt_us = receipt
                                 self._last_video_selected_at = now
                                 self.video_frames_selected += 1
@@ -2709,7 +2745,9 @@ class NativeOmniSession:
                                 self.video_frames_skipped_static += 1
                 # An ended subscription is NOT a valid last scene.
                 self._camera_stream_connected = False
+                self._last_video_forwarded_at = float("-inf")
                 self.latest_jpeg = None
+                self.latest_frame_continuous_time = None
                 self._latest_frame_receipt_us = None
                 if immediate_recheck_available:
                     immediate_recheck_available = False
@@ -2859,7 +2897,12 @@ class NativeOmniSession:
                 candidate_age = round(
                     (time.monotonic() - self.latest_frame_time) * 1000
                 )
-                if 0 <= candidate_age <= 1000:
+                cont_time = getattr(self, "latest_frame_continuous_time", None)
+                cont_fresh = (
+                    cont_time is None
+                    or 0 <= (continuous_monotonic() - cont_time) * 1000 <= 1000
+                )
+                if 0 <= candidate_age <= 1000 and cont_fresh:
                     jpeg, age = self.latest_jpeg, candidate_age
                     receipt = self._latest_frame_receipt_us
             event = self.wire.append_audio(
@@ -2891,6 +2934,7 @@ class NativeOmniSession:
             # one-second audio unit; do not offer the same receipt again.
             if event.get("video_frames"):
                 self._last_video_sent_receipt_us = receipt
+                self._last_video_forwarded_at = time.monotonic()
                 self.video_frames_forwarded += 1
             if packet.peer_turn is not self._peer_turn:
                 continue  # An onset during send retired this packet's commit authority.
@@ -3119,7 +3163,11 @@ class NativeOmniSession:
             self._voice_timing.intent(
                 self._accepted_audio_committed_at_us, time.monotonic(),
             )
-            clause = " ".join(str(event.get("transcript", "")).split())
+            clause = routed_question_text(
+                str(event.get("transcript", "")),
+                robot_name=self._robot_name,
+                fleet_names=self._fleet_pet_names,
+            )
             if self._tool_question and clause and (
                     clause.casefold() not in self._tool_question.casefold()):
                 self._tool_question = (

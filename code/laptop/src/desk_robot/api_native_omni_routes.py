@@ -22,6 +22,7 @@ from .brain_context import compose_brain_context
 from .config import Settings
 from .controller import OperationError
 from .sensor_event_contract import is_finite_number
+from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 
 _wall_time = time.time
 _UNTRACKED_GENERATIONS = object()
@@ -91,14 +92,24 @@ class NativeSpokenRequest(BaseModel):
 
 
 def _native_frame_metadata(
-    received_at: float, motion_fraction: float, now: float,
+    received_at: float,
+    motion_fraction: float,
+    now: float,
+    *,
+    received_continuous_at: float | None = None,
+    now_continuous: float | None = None,
 ) -> tuple[int, int, int] | None:
     # Check the original receipt before rounding it for transport. Rounding
     # first can admit slightly future or expired evidence and raise on NaN.
     if not (is_finite_number(received_at) and is_finite_number(motion_fraction)):
         return None
-    age = now - received_at
-    if not 0 <= age <= 1.0:
+    age, reason = validate_elapsed_with_sleep(
+        received_at,
+        received_continuous_at,
+        now_monotonic=now,
+        now_continuous=now_continuous,
+    )
+    if reason is not None or age is None or not 0 <= age <= 1.0:
         return None
     return (
         round(age * 1000),
@@ -581,14 +592,19 @@ def register_native_omni_routes(
                         or not settings.voice_vision_tools_enabled
                         or settings.camera_consent_generation != camera_grant):
                     return
+                received_cont = getattr(frame, "received_continuous_at", None)
                 metadata = _native_frame_metadata(
-                    frame.received_at, frame.motion_fraction, time.monotonic(),
+                    frame.received_at,
+                    frame.motion_fraction,
+                    time.monotonic(),
+                    received_continuous_at=received_cont,
+                    now_continuous=continuous_monotonic(),
                 )
                 if metadata is None or frame.received_at - last_sent < 0.85:
                     continue
                 age_ms, receipt_us, motion_ppm = metadata
                 last_sent = frame.received_at
-                yield (json.dumps({
+                payload = {
                     "robot_id": robot_id,
                     "camera_age_ms": age_ms,
                     "camera_receipt_us": receipt_us,
@@ -597,7 +613,12 @@ def register_native_omni_routes(
                     "jpeg_base64": base64.b64encode(frame.jpeg).decode("ascii"),
                     "motor_authorized": False,
                     "charging_authorized": False,
-                }, separators=(",", ":")) + "\n").encode("ascii")
+                }
+                if is_finite_number(received_cont) and received_cont > 0:
+                    payload["camera_receipt_continuous_us"] = round(
+                        received_cont * 1_000_000
+                    )
+                yield (json.dumps(payload, separators=(",", ":")) + "\n").encode("ascii")
         return StreamingResponse(
             events(), media_type="application/x-ndjson",
             headers={"Cache-Control": "no-store", "X-Desk-Robot-Id": robot_id,
@@ -630,7 +651,11 @@ def register_native_omni_routes(
                 or settings.camera_consent_generation != camera_grant):
             raise HTTPException(403, "Camera consent revoked during capture")
         metadata = _native_frame_metadata(
-            evidence.received_at, getattr(evidence, "motion_fraction", 0.0), time.monotonic(),
+            evidence.received_at,
+            getattr(evidence, "motion_fraction", 0.0),
+            time.monotonic(),
+            received_continuous_at=getattr(evidence, "received_continuous_at", None),
+            now_continuous=continuous_monotonic(),
         )
         if metadata is None:
             raise OperationError(
