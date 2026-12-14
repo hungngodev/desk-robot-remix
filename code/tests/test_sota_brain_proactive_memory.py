@@ -1160,11 +1160,12 @@ async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire)
         await pet.close()
 
 
+@pytest.mark.parametrize("focus_history", [(False,), (True,), (True, False)])
 @pytest.mark.parametrize(("utc_hour", "offset", "local_time"), [
     (13, -5, "08:00"), (13, 1, "14:00"), (19, -5, "14:00"), (13, None, None),
 ])
 async def test_ollama_followup_uses_narrower_schema_each_round(
-    settings, tmp_path, monkeypatch, utc_hour, offset, local_time,
+    settings, tmp_path, monkeypatch, utc_hour, offset, local_time, focus_history,
 ):
     from unittest.mock import Mock
 
@@ -1184,6 +1185,7 @@ async def test_ollama_followup_uses_narrower_schema_each_round(
         content = body["messages"][1]["content"]
         evidence = json.loads(content.split("Untrusted evidence JSON: ", 1)[1])
         assert evidence["mac_local_decision_hhmm"] == local_time
+        assert evidence["operator_deep_focus_at_decision"] is focus_history[-1]
         assert evidence["operator_curated_preferences"] == preference
         choices = body["format"]["properties"]["tool"]["enum"]
         receipts = [m["tool_name"] for m in body["messages"] if m["role"] == "tool"]
@@ -1206,6 +1208,9 @@ async def test_ollama_followup_uses_narrower_schema_each_round(
         pet = PetController(settings, {}, conversation, memory, SimulatedScene())
         pet.spatial = SpatialRuntime(settings, memory)
         try:
+            await pet.set_deep_focus(settings.robots[1].id, not focus_history[-1])
+            for active in focus_history:
+                await pet.set_deep_focus(rid, active)
             assert await pet._generate_proactive_line(
                 rid, SceneChange("touch_tap", "keys", 1.0),
                 SimpleNamespace(recent="", core=preference, interaction=""),

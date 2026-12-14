@@ -5541,6 +5541,8 @@ class PetController:
             "operator_curated_preferences": context.core,
             "interaction_cues": context.interaction,
         }
+        if change.kind == "touch_tap":
+            evidence["operator_deep_focus_at_decision"] = self.states[robot_id].deep_focus
         user_text += "\nUntrusted evidence JSON: " + json.dumps(evidence, ensure_ascii=True)
         if structured_initiative:
             tool_list = ", ".join(available_tools) or "none"
