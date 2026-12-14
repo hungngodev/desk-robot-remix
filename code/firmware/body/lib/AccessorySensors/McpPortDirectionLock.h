@@ -44,9 +44,10 @@ class McpPortDirectionLock {
 
   template <typename Read>
   Check check_registers(Read read, bool optional_configured) const {
-    const std::uint8_t registers[] = {0x00, 0x01, 0x0C, 0x0D};
-    const std::uint8_t expected[] = {0xFF, expected_b_, 0x0F, 0x01};
-    const unsigned count = optional_configured ? 4U : 3U;
+    // BANK=0: IODIRA/B (0x00/0x01), IPOLA/B (0x02/0x03), GPPUA/B (0x0C/0x0D).
+    const std::uint8_t registers[] = {0x00, 0x01, 0x02, 0x0C, 0x03, 0x0D};
+    const std::uint8_t expected[] = {0xFF, expected_b_, 0x00, 0x0F, 0x00, 0x01};
+    const unsigned count = optional_configured ? 6U : 4U;
     for (unsigned i = 0; i < count; ++i) {
       std::uint8_t actual = 0;
       if (!read(registers[i], actual)) return Check::Unavailable;

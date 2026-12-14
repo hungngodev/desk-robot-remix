@@ -198,7 +198,7 @@ static void check_external_bus_invalidation() {
 }
 
 static void check_runtime_port_configuration_fault() {
-  for (unsigned fault = 0; fault < 4; ++fault) {
+  for (unsigned fault = 0; fault < 6; ++fault) {
     TwoWire wire;
     wire.dock_gpioA = 0x0C;
     desk_robot::AccessorySensors bus;
@@ -213,6 +213,8 @@ static void check_runtime_port_configuration_fault() {
     if (fault == 1) wire.mcp_iodirb = 0xF9;
     if (fault == 2) wire.mcp_gppua = 0;
     if (fault == 3) wire.mcp_gppub = 0;
+    if (fault == 4) wire.mcp_ipola = 0x05;
+    if (fault == 5) wire.mcp_ipolb = 0x02;
     scan(bus, 60, 132);
     CHECK(!bus.readings().dock.valid && bus.readings().dock.sample_seq == seq);
     CHECK(!bus.readings().optional_inputs.valid);
@@ -223,6 +225,8 @@ static void check_runtime_port_configuration_fault() {
     // Even restored registers cannot rearm a latched configuration fault.
     wire.mcp_gppua = 0x0F;
     wire.mcp_gppub = 0x01;
+    wire.mcp_ipola = 0;
+    wire.mcp_ipolb = 0;
     scan(bus, 144, 216);
     CHECK(!bus.readings().dock.valid && !bus.haptic_ready());
     CHECK(wire.haptic_rising_edges == 1 && !wire.unsafe_parallel_mux);
@@ -253,13 +257,15 @@ static void check_unverified_direction_blocks_latch() {
 // DRX-1426: every single-bit direction/pullup mutation must latch a fault.
 // Normal verification is read-only; recovery may only make pins inputs.
 static void check_direction_lock_bit_mutations() {
-  const std::uint8_t addresses[] = {0x00, 0x01, 0x0C, 0x0D};
+  const std::uint8_t addresses[] = {0x00, 0x01, 0x02, 0x03, 0x0C, 0x0D};
   for (bool haptic : {false, true}) {
     for (auto address : addresses) {
       for (unsigned bit = 0; bit < 8; ++bit) {
         std::uint8_t regs[0x16]{};
         regs[0x00] = 0xFF;
         regs[0x01] = haptic ? 0xFB : 0xFF;
+        regs[0x02] = 0x00;
+        regs[0x03] = 0x00;
         regs[0x0C] = 0x0F;
         regs[0x0D] = 0x01;
         regs[0x15] = haptic ? 0x04 : 0x00;
@@ -284,6 +290,8 @@ static void check_direction_lock_bit_mutations() {
         CHECK(!lock.verify(read, write, true));
         CHECK(lock.faulted() && !lock.verified() && writes == 3);
         CHECK(regs[0x00] == 0xFF && regs[0x01] == 0xFF && regs[0x15] == 0);
+        regs[0x02] = 0x00;
+        regs[0x03] = 0x00;
         regs[0x0C] = 0x0F;
         regs[0x0D] = 0x01;
         CHECK(!lock.verify(read, write, true));

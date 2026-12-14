@@ -60,6 +60,31 @@ static void check_every_direction_bit() {
   }
 }
 
+static void check_every_ipol_bit() {
+  for (const bool haptic : {false, true}) {
+    for (const unsigned reg : {0x02U, 0x03U}) {
+      for (unsigned bit = 0; bit < 8; ++bit) {
+        Registers regs;
+        desk_robot::McpPortDirectionLock lock;
+        if (haptic) {
+          lock.expect_haptic_output();
+          regs.values[1] = 0xFB;
+        }
+        CHECK(regs.verify(lock) && lock.verified() && regs.writes == 0);
+        regs.values[reg] = static_cast<std::uint8_t>(1U << bit);
+        regs.values[0x15] = haptic ? 0x04 : 0;
+        CHECK(!regs.verify(lock) && lock.faulted() && !lock.verified());
+        CHECK(regs.values[0] == 0xFF && regs.values[1] == 0xFF);
+        CHECK(regs.values[0x15] == 0 && regs.latch_writes == 1);
+        const auto writes = regs.writes;
+        regs.values[reg] = 0x00;
+        CHECK(!regs.verify(lock) && lock.faulted() && !lock.verified());
+        CHECK(regs.writes == writes);
+      }
+    }
+  }
+}
+
 // Verify every pullup byte, including extra enabled pullups on externally
 // biased inputs. Fault containment may only change direction and OLATB.
 static void check_every_pullup_value() {
@@ -176,7 +201,7 @@ static void check_expectation_change_revokes_verification() {
 }
 
 static void check_optional_work_cannot_restore_faulted_verification() {
-  for (const int failed_register : {0x00, 0x01, 0x0C, 0x0D}) {
+  for (const int failed_register : {0x00, 0x01, 0x02, 0x03, 0x0C, 0x0D}) {
     Registers regs;
     desk_robot::McpPortDirectionLock lock;
     lock.expect_haptic_output();
@@ -188,6 +213,13 @@ static void check_optional_work_cannot_restore_faulted_verification() {
     regs.fail_read = -1;
     CHECK(regs.verify(lock) && lock.verified());
   }
+
+  Registers dock_only_ipol;
+  desk_robot::McpPortDirectionLock dock_only_lock;
+  dock_only_ipol.fail_read = 0x03;
+  CHECK(dock_only_ipol.verify(dock_only_lock, false) && dock_only_lock.verified());
+  dock_only_ipol.values[0x02] = 0x01;
+  CHECK(!dock_only_ipol.verify(dock_only_lock, false) && dock_only_lock.faulted());
 
   // Removing the optional device from the poll must not clear a mismatch
   // that was already observed while the optional device was configured.
@@ -211,6 +243,7 @@ static void check_optional_work_cannot_restore_faulted_verification() {
 int main() {
   try {
     check_every_direction_bit();
+    check_every_ipol_bit();
     check_every_pullup_value();
     check_reset_and_transport_faults();
     check_direction_drift_after_verified_reset();

@@ -76,6 +76,7 @@ void AccessorySensors::invalidate_cached() {
     data_.proximity.valid = data_.gauge.fuel_valid =
     data_.gauge.monitor_valid = data_.dock.valid = false;
   data_.gauge.pack_current_valid = false;
+  monitor_reprime_ = true;  // consume any pre-fault latched INA226 CVRF
   // Reset any in-flight PN532 command/response phase while preserving Disabled.
   reset_nfc_protocol(last_ms_);
   // Invalidate the complete ADS1115 acquisition pair. Otherwise a single
@@ -270,12 +271,14 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
   {
     data_.dock.present = probe(0x20) &&
         write8(0x20, 0x00, 0xFF) &&  // all GPIOA inputs
+        write8(0x20, 0x02, 0x00) &&  // normal polarity GPIOA
         write8(0x20, 0x0C, 0x0F);    // 3.3V pullups GPA0..3
     // GPIOB is a separate slow read-only optional input port. Moving reed
     // and PIR here keeps WROOM GPIO36/39 free for timer-capable dock IR.
     // Never make GPIOB validity a substitute for required GPIOA freshness.
     data_.optional_inputs.present = data_.dock.present &&
         write8(0x20, 0x01, 0xFF) && // all GPIOB inputs, no output drivers
+        write8(0x20, 0x03, 0x00) && // normal polarity GPIOB
         write8(0x20, 0x0D, 0x01);   // B0 reed pullup; B1 PIR externally biased
 #if DESK_ROBOT_ENABLE_HAPTIC
     // MCP23017 BANK=0: GPB2 is an edge into an EXTERNALLY CURRENT-LIMITED,
@@ -553,17 +556,18 @@ void AccessorySensors::power(std::uint32_t now_ms) {
   auto& g = data_.gauge;
   if (g.fuel_present) {
     std::uint16_t cell = 0, state_of_charge = 0;
-    g.fuel_valid = read16(0x36, 0x02, cell) &&
-                   read16(0x36, 0x04, state_of_charge);
+    const bool read_ok = read16(0x36, 0x02, cell) &&
+                         read16(0x36, 0x04, state_of_charge);
+    const int cell_mv = read_ok ? max17048_cell_mv(cell) : 0;
+    const int soc_centi = read_ok ? max17048_soc_centi(state_of_charge) : 0;
+    g.fuel_valid = read_ok &&
+                   cell_mv >= 2500 && cell_mv <= 4500 &&
+                   soc_centi <= 10000;
     if (g.fuel_valid) {
-      g.cell_mv = max17048_cell_mv(cell);
-      g.soc_centi = max17048_soc_centi(state_of_charge);
-      g.fuel_valid = g.cell_mv >= 2500 && g.cell_mv <= 4500 &&
-                     g.soc_centi <= 10000;
-      if (g.fuel_valid) {
-        g.fuel_sample_seq = next_nonzero_sensor_sequence(g.fuel_sample_seq);
-        g.fuel_at_ms = now_ms;
-      }
+      g.cell_mv = cell_mv;
+      g.soc_centi = soc_centi;
+      g.fuel_sample_seq = next_nonzero_sensor_sequence(g.fuel_sample_seq);
+      g.fuel_at_ms = now_ms;
     }
   }
   if (g.monitor_present) {

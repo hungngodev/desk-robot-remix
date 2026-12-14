@@ -37,6 +37,8 @@ class TwoWire {
   bool fail_fuel_register_read = false;
   bool fail_fuel_version_read = false;
   std::uint16_t fuel_version = 0x0011U;
+  std::uint16_t fuel_vcell_raw = 0xB400U;
+  std::uint16_t fuel_soc_raw = 0x3200U;
   int fail_ina_read_register = -1;
   bool fail_sht_command = false;
   bool bmp_connected = false; // explicit opt-in; partial bus default omits BMP280
@@ -108,10 +110,13 @@ class TwoWire {
   std::uint8_t mcp_olatb = 0;  // BANK=0 OLATB 0x15
   std::uint8_t mcp_iodira = 0xFF; // BANK=0 IODIRA 0x00
   std::uint8_t mcp_iodirb = 0xFF; // BANK=0 IODIRB 0x01
+  std::uint8_t mcp_ipola = 0;     // BANK=0 IPOLA 0x02
+  std::uint8_t mcp_ipolb = 0;     // BANK=0 IPOLB 0x03
   std::uint8_t mcp_gppua = 0, mcp_gppub = 0;
   unsigned haptic_rising_edges = 0;
   bool fail_mcp_latch_readback = false;
   bool fail_mcp_direction_readback = false;
+  bool fail_mcp_ipol_readback = false;
   bool nfc_connected = false;
   bool nfc_tag_present = false;
   // One complete I2C ACK with a broken PN532 checksum, not a tag removal.
@@ -425,6 +430,8 @@ class TwoWire {
         }
         if (register_address == 0x00) mcp_iodira = outbound[1];
         if (register_address == 0x01) mcp_iodirb = outbound[1];
+        if (register_address == 0x02) mcp_ipola = outbound[1];
+        if (register_address == 0x03) mcp_ipolb = outbound[1];
         if (register_address == 0x0C) mcp_gppua = outbound[1];
         if (register_address == 0x0D) mcp_gppub = outbound[1];
       }
@@ -607,11 +614,11 @@ class TwoWire {
     } else if (addr == 0x20 && register_address == 0x12) {
       if (fail_dock_gpio) return 0;
       ++dock_gpio_reads;
-      inbound = {dock_gpioA};
+      inbound = {static_cast<std::uint8_t>(dock_gpioA ^ mcp_ipola)};
     } else if (addr == 0x20 && register_address == 0x13) {
       if (fail_optional_gpio) return 0;
       ++optional_gpio_reads;
-      inbound = {optional_gpioB};
+      inbound = {static_cast<std::uint8_t>(optional_gpioB ^ mcp_ipolb)};
     } else if (addr == 0x20 && register_address == 0x15) {
       if (fail_mcp_latch_readback) return 0;
       inbound = {mcp_olatb};
@@ -621,6 +628,12 @@ class TwoWire {
     } else if (addr == 0x20 && register_address == 0x01) {
       if (fail_mcp_direction_readback) return 0;
       inbound = {mcp_iodirb};
+    } else if (addr == 0x20 && register_address == 0x02) {
+      if (fail_mcp_ipol_readback) return 0;
+      inbound = {mcp_ipola};
+    } else if (addr == 0x20 && register_address == 0x03) {
+      if (fail_mcp_ipol_readback) return 0;
+      inbound = {mcp_ipolb};
     } else if (addr == 0x20 && register_address == 0x0C) {
       inbound = {mcp_gppua};
     } else if (addr == 0x20 && register_address == 0x0D) {
@@ -725,9 +738,11 @@ class TwoWire {
       inbound = {static_cast<std::uint8_t>(fuel_version >> 8),
                  static_cast<std::uint8_t>(fuel_version)};
     else if (addr == 0x36 && extras == 16 && register_address == 0x02)
-      inbound = {0xB4, 0x00};
+      inbound = {static_cast<std::uint8_t>(fuel_vcell_raw >> 8),
+                 static_cast<std::uint8_t>(fuel_vcell_raw)};
     else if (addr == 0x36 && extras == 16 && register_address == 0x04)
-      inbound = {0x32, 0x00};
+      inbound = {static_cast<std::uint8_t>(fuel_soc_raw >> 8),
+                 static_cast<std::uint8_t>(fuel_soc_raw)};
     else if (addr == 0x40 && register_address == 0xFE)
       inbound = {0x54, 0x49};
     else if (addr == 0x40 && register_address == 0x06) {
