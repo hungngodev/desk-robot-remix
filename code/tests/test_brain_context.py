@@ -1229,6 +1229,78 @@ def test_new_voice_without_completed_asr_cannot_reuse_prior_question():
 
 
 
+@pytest.mark.parametrize("age,order", [
+    (4400, "1200ms before VAD"), (2000, "1200ms after VAD"),
+    (7300, "4100ms before VAD"), (3200, "VAD order unclear"),
+])
+def test_latest_tap_and_voice_keep_mac_receipt_order_after_priority_sort(age, order):
+    now = time.monotonic()
+    hub = CameraFrameHub(["pip", "dot"])
+    hub.notify("pip", "human_voice", now - 7.9)
+    hub.notify("pip", "touch_tap", now - 7.9)
+    hub.notify("pip", "touch_tap", now - age / 1000)
+    hub.notify("pip", "human_voice", now - 3.2)
+    hub.notify("dot", "human_voice", now - .1)
+    hub.notify("dot", "touch_tap", now)
+    hub.remember_heard("pip", "question", "Did I tap you while speaking?", now)
+    rows = hub.interaction_timeline("pip", now)
+    text = compose_brain_context([], [], rows).interaction
+    assert text.count("touch_tap") == 1 and order in text
+    assert text.index("ASR guess") < text.index("Mac touch_tap") < text.index("Authenticated")
+    assert len(text) <= 350
+    assert "touch_tap" not in compose_brain_context(
+        [], [], hub.interaction_timeline("pip", now + 8.001)
+    ).interaction
+
+
+def test_tap_timing_does_not_displace_fault_requested_tool_or_voice_at_budget():
+    now = time.monotonic()
+    hub = CameraFrameHub(["pip"])
+    hub.notify("pip", "safety_fault", now - 6)
+    hub.notify("pip", "touch_tap", now - 4.4)
+    hub.notify("pip", "human_voice", now - 3.2)
+    hub.remember_heard(
+        "pip", "question",
+        "Did I tap you while speaking and check your battery? Please tell me", now - 2,
+    )
+    hub.remember_tool("pip", "robot_status", "Battery at 42 percent", now - 1)
+    hub.notify("pip", "nearby_object", now)
+    text = compose_brain_context([], [], hub.interaction_timeline("pip", now)).interaction
+    assert len(text) == 400
+    assert text.index("latched safety fault") < text.index("ASR guess") < text.index("Battery at")
+    assert text.index("Battery at") < text.index("1200ms before VAD") < text.index("nearby_object")
+    assert "Authenticated human voice turn" in text
+
+
+def test_tap_receipt_order_requires_current_valid_pair():
+    hub = CameraFrameHub(["pip"])
+    now = time.monotonic()
+    hub.notify("pip", "touch_tap", now - 8)
+    hub.notify("pip", "human_voice", now)
+    tap, voice = hub.interaction_timeline("pip", now)
+    assert "8000ms before VAD" in compose_brain_context([], [], [tap, voice]).interaction
+    for invalid in ({"age_ms": True}, {"age_ms": -1}, {"age_ms": 8001},
+                    {"source": "other"}, {"robot_id": "dot"}):
+        for rows in ([tap | invalid, voice], [tap, voice, voice | invalid]):
+            assert "VAD" not in compose_brain_context([], [], rows).interaction
+    for rows in ([tap], [voice], [voice, *([{"channel": "camera"}] * 63), tap]):
+        assert "VAD" not in compose_brain_context([], [], rows).interaction
+
+
+def test_tap_burst_preserves_count_and_does_not_guess_mixed_or_straddled_timing():
+    now = time.monotonic()
+    for kind, voice_age, timed in (
+        ("touch_tap", .5, True), ("touch_tap", .3, False), ("touch", .5, False),
+    ):
+        hub = CameraFrameHub(["pip"])
+        hub.notify("pip", "touch_tap", now - .4)
+        hub.notify("pip", "human_voice", now - voice_age)
+        hub.notify("pip", kind, now - .2)
+        text = compose_brain_context([], [], hub.interaction_timeline("pip", now)).interaction
+        assert "touch_tap:" in text and "400..200ms ago" in text
+        assert ("after VAD" in text) == timed
+
+
 def test_expired_vad_cue_cannot_resurrect_previous_transcript():
     now = time.monotonic()
     hub = CameraFrameHub(["robot-01", "robot-02"])
@@ -1242,7 +1314,10 @@ def test_expired_vad_cue_cannot_resurrect_previous_transcript():
         assert not any(item["channel"] == "human_transcript" for item in timeline)
         prompt = compose_brain_context([], [], timeline).interaction
         assert "Check your battery" not in prompt
-        assert "Physical sensor edge: touch_tap" in prompt
+        if stamp <= now - 2:
+            assert "Mac touch_tap 7000ms after VAD" in prompt
+        else:
+            assert "Physical sensor edge: touch_tap" in prompt
 
     assert hub.remember_heard(robot, "new1", "Tell me a joke", now - 9)
     assert hub.remember_heard(robot, "new2", "Make it short", now - 8.5)
