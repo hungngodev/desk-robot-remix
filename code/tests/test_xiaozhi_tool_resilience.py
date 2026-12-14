@@ -1048,6 +1048,86 @@ async def test_pickup_accepted_after_new_speech_remains_queryable_after_reconnec
     ]
 
 
+@pytest.mark.parametrize("state", ["failed", "cancelled", None])
+@pytest.mark.parametrize("compound", [False, True])
+async def test_native_pickup_job_failure_is_not_a_lookup_failure(
+    bridge_tools, monkeypatch, state, compound,
+):
+    from desk_robot.controller import Job
+
+    overlay = Path(bridge_tools.__file__).parent
+    monkeypatch.syspath_prepend(str(overlay))
+    spec = importlib.util.spec_from_file_location(
+        "pickup_native", overlay / "desk_robot_native_omni.py",
+    )
+    native = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, native)
+    spec.loader.exec_module(native)
+    monkeypatch.setitem(sys.modules, "plugins_func.functions.desk_robot_tools", bridge_tools)
+    head = bridge_tools.registered_head
+    head.client_listen_mode = "realtime"
+    head.session_id = "test-head"
+    session = native.NativeOmniSession(
+        head, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="s" * 40,
+    )
+    session.connected = True
+    calls = []
+    original = httpx.AsyncClient
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.url.path.endswith("/interaction-context"):
+            return httpx.Response(200, json={
+                "robot_id": "robot-01", "persistent_memory_included": False,
+                "raw_media_included": False, "model_context": "A tap",
+            })
+        if state is None:
+            return httpx.Response(503)
+        job = Job("one", "robot-01", "pickup", state=state, error="private detail")
+        return httpx.Response(200, json={"available": True, **job.data()})
+
+    monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", lambda **kwargs:
+                        original(transport=httpx.MockTransport(handler), **kwargs))
+    question = "Is the pickup job done" + (", and what just happened?" if compound else "?")
+    facts = await session._run_readonly_batch([
+        (route, payload, 0, 0) for route, payload in native.native_readonly_requests(question)
+    ])
+    assert calls.count(("GET", "/v1/robots/robot-01/jobs/latest-pickup")) == 1
+    assert len(calls) == (2 if compound else 1)
+    assert all(method == "GET" for method, _ in calls)
+    if compound:
+        assert facts[-1]["source"] == "transient_mac_events"
+    if state is not None:
+        assert len(facts) == len(calls)
+        assert facts[0] == {
+            "source": "mac_pickup_job", "state": state, "physical_grasp_verified": False,
+        }
+    elif compound:
+        assert facts[0]["source"] == "mac_tool_execution_unavailable"
+    else:
+        assert facts == []
+
+
+@pytest.mark.parametrize("reason", ["private detail", "object_lost: private detail"])
+@pytest.mark.parametrize("suffix", ["", "; STOP failed"])
+def test_terminal_pickup_receipt_keeps_progress_not_raw_diagnostics(bridge_tools, reason, suffix):
+    from desk_robot.controller import Job
+
+    progress = "observation before failure"
+    job = Job("one", "robot-01", "pickup", state="failed",
+              error=reason + suffix, events=[progress, reason])
+    payload = {"available": True, **job.data()}
+    response = SimpleNamespace(status_code=200, json=lambda: payload)
+    result = bridge_tools._format_receipt(response, "latest-pickup", "robot-01", True)
+    legacy = bridge_tools.voice_turn_response(result).result
+    assert legacy["state"] == "failed"
+    assert "private detail" not in str(legacy)
+    assert progress in legacy["events"]
+    assert ("object_lost:" in str(legacy)) == reason.startswith("object_lost:")
+    assert payload == {"available": True, **job.data()}
+
+
 @pytest.mark.parametrize("code", [200, 409, 500])
 async def test_stop_never_replays_previous_turn_after_new_speech(
     bridge_tools, monkeypatch, code,

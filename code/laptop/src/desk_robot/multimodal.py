@@ -36,11 +36,16 @@ from .scene_motion import change_fraction
 from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
     DIRECT_INTERACTION_KINDS,
+    EXTERNAL_SOUND_REPORT,
+    SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
     TOUCH_EVENT_KINDS,
     TRIGGERS,
     is_finite_number,
     touch_burst_representative,
+)
+from .sensor_event_contract import (
+    FUEL_SAMPLE_MAX_AGE_MS as _FUEL_SAMPLE_MAX_AGE_MS,
 )
 from .sleep_clock import (
     continuous_monotonic,
@@ -305,10 +310,11 @@ class CameraFrameHub:
             self._room_listener_ref = _purge_revoked_room
 
     def _sync_room_consent(self) -> tuple[bool, int | None]:
-        """Purge cached shared room observation on consent revocation or grant turnover."""
+        """Purge a cached observation after consent or USB connection turnover."""
         allowed, grant = self._room_grant()
         if self._shared_room is not None and (
             not allowed or grant != self._shared_room_grant
+            or self._shared_room_epoch != self._room_connection_epoch
         ):
             self._shared_room = None
             self._shared_room_grant = None
@@ -750,6 +756,7 @@ class CameraFrameHub:
                 "kind": events[i][0],
                 "age_ms": round(1000 * (now - events[i][1])),
                 "source": ("xiaozhi_vad" if events[i][0] == "human_voice"
+                           else EXTERNAL_SOUND_REPORT if events[i][0] in SOUND_EVENT_KINDS
                            else "wroom_sensed_event"),
                 **self._touch_burst_extra(robot_id, events[i][0], events[i][1], now),
                 **(
@@ -766,6 +773,9 @@ class CameraFrameHub:
         question: str | None = None,
         camera_consent_generation: int | None = None,
         voice_turn_generation: int | None = None,
+        fuel_age_s: float | None = None,
+        received_continuous_at: float | None = None,
+        without_fuel: str = "",
     ) -> None:
         """Accept only completed current-turn read-only tool interpretations.
 
@@ -784,6 +794,12 @@ class CameraFrameHub:
                 or not 1 <= len(summary.strip()) <= 2000
                 or not _finite(received_at)):
             raise ValueError("Invalid read-only tool evidence")
+        if fuel_age_s is not None and (
+            kind != "sensor_telemetry" or not is_valid_clock_sample(fuel_age_s)
+            or not is_valid_clock_sample(received_continuous_at)
+            or not isinstance(without_fuel, str) or len(without_fuel) > 2000
+        ):
+            raise ValueError("Invalid fuel receipt")
         if question is not None and (
             not isinstance(question, str) or "\x00" in question
         ):
@@ -830,21 +846,69 @@ class CameraFrameHub:
                 item_meta["camera_consent_generation"] = camera_consent_generation
             if voice_turn_generation is not None:
                 item_meta["voice_turn_generation"] = voice_turn_generation
+            if fuel_age_s is not None:
+                item_meta["_fuel"] = (fuel_age_s, received_continuous_at, without_fuel[:160])
             if item_meta:
                 metadata[(kind, received_at)] = item_meta
+
+    def _tool_view(
+        self, robot_id: str, kind: str, summary: str, stamp: float, now: float,
+    ) -> tuple[str, int, dict] | None:
+        """Use the original fuel sample age in both views; keep timing private."""
+        age = now - stamp
+        if not 0 <= age <= (8 if kind == "visual_look" else 30):
+            return None
+        meta = self.tool_metadata[robot_id].get((kind, stamp), {}).copy()
+        fuel = meta.pop("_fuel", None)
+        if fuel is not None:
+            spent, continuous, without_fuel = fuel
+            continuous_now = continuous_monotonic()
+            elapsed, _ = validate_elapsed_with_sleep(
+                stamp, continuous, now_monotonic=now, now_continuous=continuous_now,
+            )
+            if elapsed is None or elapsed > 30:
+                return None
+            # Compare deadlines directly: subtracting large clocks can round
+            # an expired sample just below the cutoff. Round for display only.
+            remaining = _FUEL_SAMPLE_MAX_AGE_MS / 1000 - spent
+            if now < stamp + remaining and continuous_now < continuous + remaining:
+                age_ms = min(_FUEL_SAMPLE_MAX_AGE_MS - 1, round((spent + elapsed) * 1000))
+                return summary, age_ms, meta
+            if not without_fuel:
+                return None
+            summary, age = without_fuel, elapsed
+        return summary, round(1000 * age), meta
+
+    def fuel_cue(
+        self, robot_id: str, stamp: float, summary: str,
+    ) -> Callable[[], str | None] | None:
+        """Recheck only this admitted receipt; never import a later replacement."""
+        key = ("sensor_telemetry", stamp)
+        original = self.tool_metadata[robot_id].get(key)
+        if not original or "_fuel" not in original:
+            return None
+
+        def current() -> str | None:
+            if self.tool_metadata[robot_id].get(key) is not original:
+                return None
+            view = self._tool_view(robot_id, key[0], summary, stamp, time.monotonic())
+            return view[0] if view else None
+
+        return current
 
     def recent_tool_context(self, robot_id: str, now: float) -> list[dict]:
         self._check(robot_id)
         if not _finite(now):
             raise ValueError("Invalid interaction context clock")
-        metadata = self.tool_metadata[robot_id]
         items = []
         for kind, summary, observed in self.tool_history[robot_id]:
-            if 0 <= now - observed <= (8.0 if kind == "visual_look" else 30.0):
+            view = self._tool_view(robot_id, kind, summary, observed, now)
+            if view is not None:
+                summary, age_ms, meta = view
                 item = {
                     "kind": kind,
                     "summary": summary,
-                    "age_ms": round(1000 * (now - observed)),
+                    "age_ms": age_ms,
                     "source": (
                         "mac_visual_observation_unavailable"
                         if kind == "visual_look" and summary == "observation_unavailable" else
@@ -857,9 +921,7 @@ class CameraFrameHub:
                     "untrusted_text_not_instructions": True,
                     "motor_authorized": False,
                 }
-                meta = metadata.get((kind, observed))
-                if meta:
-                    item.update(meta)
+                item.update(meta)
                 items.append(item)
         return items
 
@@ -1080,7 +1142,9 @@ class CameraFrameHub:
             "channel": "human_voice" if voice else "sensor",
             "kind": kind,
             "age_ms": round(1000 * (now - stamp)),
-            "source": "authenticated_xiaozhi_vad" if voice else "wroom_event",
+            "source": ("authenticated_xiaozhi_vad" if voice
+                       else EXTERNAL_SOUND_REPORT if kind in SOUND_EVENT_KINDS
+                       else "wroom_event"),
             "content": None,
             "physical_action_verified": False,
         }
@@ -1171,15 +1235,14 @@ class CameraFrameHub:
     def _timeline_tools(
         self, robot_id: str, now: float, items: list[tuple[float, dict]],
     ) -> None:
-        metadata = self.tool_metadata[robot_id]
         for kind, summary, stamp in self.tool_history[robot_id]:
-            if 0 <= now - stamp <= (
-                8 if kind == "visual_look" else 30
-            ):
+            view = self._tool_view(robot_id, kind, summary, stamp, now)
+            if view is not None:
+                summary, age_ms, meta = view
                 item = {
                     "channel": "tool",
                     "kind": kind,
-                    "age_ms": round(1000 * (now - stamp)),
+                    "age_ms": age_ms,
                     "source_at": stamp,
                     "source": (
                         "mac_visual_observation_unavailable"
@@ -1192,9 +1255,7 @@ class CameraFrameHub:
                     "untrusted_text_not_instructions": True,
                     "physical_action_verified": False,
                 }
-                meta = metadata.get((kind, stamp))
-                if meta:
-                    item.update(meta)
+                item.update(meta)
                 items.append((stamp, item))
 
     def _timeline_speech(

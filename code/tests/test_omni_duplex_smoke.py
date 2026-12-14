@@ -931,6 +931,104 @@ def test_fleet_cli_does_not_label_audio_only_turns_as_full_av(monkeypatch, tmp_p
     smoke.main()
     report = json.loads(capsys.readouterr().out)
     assert report["backend_turns_completed"] == 2
-    assert report["full_av_turns_completed"] == 0
+    assert report["sessions_with_video_submission_and_decision"] == 0
     assert report["input_output_overlap_sessions"] == 1
     assert report["five_physical_robots_verified"] is False
+
+
+@pytest.mark.parametrize("mode", ["speak", "listen", "audio_only", "send_error"])
+def test_fleet_cli_delayed_decision_does_not_confirm_video(mode, monkeypatch, tmp_path, capsys):
+    """Hold a 900 ms decision until the JPEG append without processing that frame."""
+    import sys
+    from types import SimpleNamespace
+
+    smoke = smoke_module()
+    video = mode != "audio_only"
+    sockets = []
+
+    class Socket:
+        def __init__(self):
+            self.release = asyncio.Event()
+
+        async def send_json(self, event):
+            if event["type"] == "session.update":
+                # vllm-project/vllm-omni@4a705d4231bb9a6fc4772ab8c2153c431b3660d0
+                # docs/serving/realtime_duplex_api.md:1546-1580. Skip input-clock
+                # video: MiniCPM-o 4.5 rejects it, so no positive AV receipt exists.
+                assert "clock" not in event["session"]["extra_body"]
+            if event["type"] != "input_audio_buffer.append":
+                return
+            if event["audio_end_ms"] == 900:
+                assert "video_frames" not in event
+                self.pending = [{"type": "response.listen", "epoch": 0}] if mode == "listen" else [
+                    {"type": "response.created", "response_id": "r", "epoch": 0},
+                    {"type": "response.output_audio.delta", "response_id": "r",
+                     "metadata": {"epoch": 0}, "format": "pcm16", "sample_rate_hz": 24000,
+                     "delta": "AAA="},
+                    {"type": "response.done", "response_id": "r",
+                     "response": {"id": "r", "status": "completed"}},
+                ]
+            if event["audio_end_ms"] == 1000:
+                assert bool(event.get("video_frames")) is video
+                if mode == "send_error":
+                    raise OSError("JPEG send failed")
+                self.release.set()
+
+        async def receive_json(self, **kwargs):
+            return {"type": "session.created", "session": {
+                "model": "openbmb/MiniCPM-o-4_5",
+                "input_audio_format": "pcm16", "output_audio_format": "pcm16",
+                "audio": {"input": {"sample_rate_hz": 16000},
+                          "output": {"format": {"type": "audio/pcm", "rate": 24000}}},
+                "capabilities": {"implementation_level": "model_native_duplex",
+                                 "supports_input_append": True, "supports_barge_in": True,
+                                 "chunk_period_ms": 1000},
+            }}
+
+        async def __aiter__(self):
+            await self.release.wait()
+            # One socket has no receipt; the other's events cannot confirm this AV unit.
+            if self is sockets[1]:
+                for status in ("speak", "cancelled", "aborted", "timed_out"):
+                    self.pending.insert(0, {
+                        "type": "input_audio_buffer.processed",
+                        "units": [{"end_ms": 900 if status == "speak" else 1000,
+                                   "decision": status}],
+                    })
+                self.pending.insert(0, {"type": "input_audio_buffer.processed",
+                                        "decision": "rejected", "units": []})
+            for event in self.pending:
+                yield SimpleNamespace(type=smoke.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+
+        async def close(self):
+            pass
+
+    async def connect(*args, **kwargs):
+        sockets.append(Socket())
+        return sockets[-1]
+
+    monkeypatch.setattr(smoke.aiohttp.ClientSession, "ws_connect", connect)
+    monkeypatch.setattr(smoke, "read_wav", lambda path: bytes(32000))
+    frame = tmp_path / "frame.jpg"
+    frame.write_bytes(b"\xff\xd8test frame\xff\xd9")
+    argv = ["smoke", "--input-wav", "input.wav", "--output-wav", str(tmp_path / "out.wav"),
+            "--fleet-sessions", "2", "--deadline-s", "5"]
+    if video:
+        argv.extend(["--frame-jpeg", str(frame)])
+    if mode == "listen":
+        argv.append("--quiet-input")
+    monkeypatch.setattr(sys, "argv", argv)
+    if mode == "send_error":
+        with pytest.raises(OSError, match="JPEG send failed"):
+            smoke.main()
+        assert not capsys.readouterr().out
+        return
+    smoke.main()
+    report = json.loads(capsys.readouterr().out)
+    assert "full_av_turns_completed" not in report
+    assert report["sessions_with_video_submission_and_decision"] == (2 if video else 0)
+    assert report["backend_turns_completed"] == len(sockets) == 2
+    for row in report["per_session"]:
+        assert row["model_decision"] == ("listen" if mode == "listen" else "speak")
+        assert row["video_frames_sent"] == int(video)
+        assert row["video_frames_processed"] == (None if video else 0)

@@ -44,6 +44,78 @@ def test_relevant_episodic_recall_is_private_and_does_not_invent_matches(tmp_pat
     assert store.count("robot-01") == 2 and store.count("robot-02") == 1
 
 
+def test_numbered_locations_require_the_whole_label_before_ranking(tmp_path):
+    store = MemoryStore(tmp_path, ["robot-01"])
+    samples = [
+        "Red bag in locker 1.", "Locker 11", "Locker #01", "Drawer-1",
+        "Locker. 1 bag", "locker 1.5", "locker 1:30pm", "locker 1A", "locker 1 day ago",
+    ]
+    # The oldest, low-confidence match must survive a full store and limit=1.
+    for index in range(250):
+        store.remember(
+            "robot-01", f"e{index}", samples[index] if index < len(samples) else "locker 12",
+            kind="object", source_robot="robot-01", witnessed=True,
+            confidence=0.2 if index == 0 else 1.0, observed_at=1000 + index,
+        )
+
+    def hits(query, limit=12):
+        return [row.event_id for row in store.search("robot-01", query, limit=limit)]
+
+    assert store.count("robot-01") == 250
+    assert hits("LOCKER #1?", limit=1) == ["e0"]
+    assert hits('"locker 1"') == ["e0"]
+    assert hits("locker-11") == ["e1"]
+    assert hits("locker 01") == ["e2"]
+    assert hits("drawer 1") == ["e3"]
+    assert hits("locker 9 OR red bag") == []
+    assert set(hits("locker 1 and drawer 1")) == {"e0", "e3"}
+    for query in (
+        "locker", "3 lockers", "locker 2 days ago", "locker 7:30", "locker 7/30", "locker. 7 bags",
+    ):
+        assert len(hits(query)) == 12
+
+
+def test_voice_recall_distinguishes_numbered_locker_from_generic_recall(settings, tokens):
+    settings.voice_memory_tools_enabled = True
+    settings.fleet_text_sharing_enabled = False
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings)) as client:
+        memory = client.app.state.runtime.memory
+        for number, color in enumerate(("red", "tan", "sky", "oak"), start=1):
+            memory.remember(
+                "robot-01", color, f"I put my {color} bag in locker {number}.",
+                kind="heard_human", source_robot="robot-01", witnessed=True,
+                observed_at=1000 + number,
+            )
+        memory.remember(
+            "robot-01", "peer", "The blue bag is in locker 9.",
+            kind="peer_report", source_robot="robot-02", witnessed=False,
+        )
+
+        def recall(question):
+            response = client.get(
+                "/v1/pet/robot-01/voice-context", headers=headers, params={"query": question},
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        first = recall("What did I tell you about locker 1?")
+        assert [row["event_id"] for row in first["memories"]] == ["red"]
+        personal = "What did I tell you about locker 9?"
+        generic = "Do you remember locker 9?"
+        missing = recall(personal)
+        assert missing["matched"] is False and missing["memories"] == []
+        assert recall(generic)["matched"] is False
+        all_lockers = recall("What did I tell you about locker?")
+        assert {row["event_id"] for row in all_lockers["memories"]} == {
+            "red", "tan", "sky", "oak",
+        }
+        settings.fleet_text_sharing_enabled = True
+        assert recall(personal)["matched"] is False
+        shared, = recall(generic)["memories"]
+        assert shared["source_robot"] == "robot-02" and shared["witnessed"] is False
+
+
 def test_canonical_duplicates_leave_recall_space_for_distinct_memories(tmp_path):
     store = MemoryStore(tmp_path, ["robot-01", "robot-02"])
     nfc = "Tôi thấy điện thoại ở cạnh cửa sổ"
@@ -884,6 +956,38 @@ def test_full_recall_candidate_ranking_is_stable_across_row_order():
             result = _rank_search_rows("robot-01", candidates, now=now, limit=limit)
             assert [item.event_id for item in result] == expected[:limit]
     assert _rank_search_rows("robot-01", [], now=now, limit=12) == []
+
+
+def test_recall_accepts_up_to_one_minute_of_clock_skew():
+    from desk_robot.memory import _rank_search_rows
+
+    now = 1_700_000_000.0
+    for offset, expected in ((59, ["key"]), (60, ["key"]), (61, [])):
+        row = ("key", "robot-01", 1, "object", "silver key", now + offset, 0.8, -0.4)
+        result = _rank_search_rows("robot-01", [row], now=now, limit=1, own_only=True)
+        assert [item.event_id for item in result] == expected, offset
+
+
+def test_recall_fills_remaining_space_with_the_best_deferred_repeat():
+    from desk_robot.memory import _rank_search_rows
+
+    now = 1_700_000_000.0
+    rows = [
+        ("top", "robot-01", 1, "object", "silver key", now, 0.8, -0.4),
+        ("dup1", "robot-01", 1, "object", "SILVER KEY", now, 0.8, -0.3),
+        ("dup2", "robot-01", 1, "object", "silver   key", now, 0.8, -0.2),
+        ("distinct", "robot-01", 1, "object", "brass key in a drawer", now, 0.8, -0.1),
+    ]
+    expected_by_limit = {
+        1: ["top"],
+        2: ["top", "distinct"],
+        3: ["top", "distinct", "dup1"],
+        4: ["top", "dup1", "dup2", "distinct"],
+    }
+    for candidates in (rows, rows[::-1]):
+        for limit, expected in expected_by_limit.items():
+            result = _rank_search_rows("robot-01", candidates, now=now, limit=limit, own_only=True)
+            assert [item.event_id for item in result] == expected, limit
 
 
 def test_search_isolates_malformed_persisted_sqlite_rows_and_preserves_provenance(tmp_path):

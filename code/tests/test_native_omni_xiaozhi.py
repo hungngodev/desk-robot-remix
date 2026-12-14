@@ -1453,6 +1453,138 @@ async def test_native_speaker_refuses_orphan_or_closed_prior_owner(
         module._sessions.clear()
 
 
+@pytest.mark.parametrize("count", [2, 5])
+@pytest.mark.parametrize("order", [
+    "drained", "same_tick", "remote_pending", "old_input", "sending_speech", "sending_silence",
+])
+async def test_earlier_fleet_vad_preserves_newer_peer_reply(native, monkeypatch, count, order):
+    """A speaks first. Paused B may answer its subsequent human turn exactly once."""
+    module, _ = native
+    spec = importlib.util.spec_from_file_location(
+        "desk_robot_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
+    )
+    bridge = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, bridge)
+    spec.loader.exec_module(bridge)
+    mapping = {f"robot-{i:02}": f"mac-{i:02}" for i in range(1, count + 1)}
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(mapping))
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", ",".join(list(mapping)[1:]))
+    for device in mapping.values():
+        head, sent = connection()
+        head.device_id = device
+        bridge.register(head)
+        if device != "mac-01":
+            module._sessions[device] = module.NativeOmniSession(
+                head, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+                model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+            )
+        if device == "mac-02":
+            packets = sent
+    peer = module._sessions["mac-02"]
+    peer._pet_autonomy_enabled = False
+    peer.connected = True
+    cancel, release, sending = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    blocked_at = {"sending_speech": 2, "sending_silence": 5}.get(order, 0)
+    earlier_input = order == "old_input" or bool(blocked_at)
+    drained = _observe_playback_drain(peer.incoming, monkeypatch)
+    events = []
+
+    async def send_json(event):
+        kind = event["type"]
+        events.append(kind)
+        if kind == "response.cancel":
+            cancel.set()
+            await release.wait()
+        if len(events) == blocked_at:
+            sending.set()
+            await release.wait()
+
+    async def frames(device, speech, n):
+        head = bridge.connections[device]
+        pcm = bytes(3200)
+        for _ in range(n):
+            await bridge.interrupt_for_user_voice(head, speech)
+            await bridge.interrupt_for_normal_voice(head, speech)
+            bridge.observe_idle_human_voice(head, speech, pcm)
+            module.route_audio(head, pcm, speech)
+
+    peer._socket = SimpleNamespace(send_json=send_json)
+    worker = asyncio.create_task(peer._send_mic())
+    try:
+        async with asyncio.timeout(2):
+            if earlier_input:
+                # Neither queued nor in-flight old PCM can commit under the newer turn.
+                await frames("mac-02", True, 2)
+                await frames("mac-02", False, 8)
+                if blocked_at:
+                    await sending.wait()
+            await frames("mac-01", True, 2)
+            if order == "drained":
+                release.set()
+                await cancel.wait()
+                await asyncio.gather(*peer._pending_cancels)
+            if order == "remote_pending":
+                await cancel.wait()
+            if earlier_input:
+                release.set()
+                await drained.wait()
+                assert not peer._direct_reply_available and not peer._pending_audio_commits
+            await frames("mac-02", True, 2)
+            release.set()
+            await frames("mac-02", True, 3)
+            await frames("mac-02", False, 8)
+            await frames("mac-01", False, 8)
+            drained.clear()
+            await drained.wait()
+            assert events.count("input_audio_buffer.commit") == 1
+            until = max(bridge.human_vad_until.values())
+            monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: until))
+            assert not bridge.human_speech_active()
+            peer.wire.handle_event({
+                "type": "response.created", "response_id": "new",
+                "response": {"id": "new", "metadata": {"duplex_event": {"epoch": 2}}},
+            })
+            assert peer.wire.handle_event({
+                "type": "response.output_audio.delta", "response_id": "new",
+                "format": "pcm16", "sample_rate_hz": 24000,
+                "delta": base64.b64encode(bytes(4800)).decode(),
+                "metadata": {"epoch": 2},
+            }) is not None
+            assert peer._begin_head_playback("new", peer._generation)
+            started = await peer._send_device_state("start", peer._generation, response_id="new")
+            assert started
+            assert [json.loads(frame)["state"] for frame in packets] == ["start"]
+            assert not peer._direct_reply_available
+            assert events[blocked_at:blocked_at + 2] == [
+                "response.cancel", "output_audio_buffer.clear",
+            ]
+            assert events.count("input_audio_buffer.append") == (23 if earlier_input else 13)
+    finally:
+        release.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_peer_stop_cannot_retire_replacement_session(native):
+    module, bridge = native
+    old, _ = connection()
+    bridge.connections[old.device_id] = old
+    options = {"url": "ws://127.0.0.1:8099/v1/realtime?duplex=1",
+               "model": "openbmb/MiniCPM-o-4_5", "token": "p" * 32}
+    module._sessions[old.device_id] = module.NativeOmniSession(old, **options)
+    stop = module.preempt_others_for_human("mac-02")
+    fresh, sent = connection()
+    bridge.connections[fresh.device_id] = fresh
+    session = module.NativeOmniSession(fresh, **options)
+    module._sessions[fresh.device_id] = session
+    session._advance_human_turn()
+    module._output_owner = fresh.device_id
+    fresh.client_is_speaking = True
+    await stop
+    assert session._direct_reply_available and not sent
+    assert module._output_owner == fresh.device_id
+
+
 async def test_fleet_native_speaker_claim_flushes_old_pet_before_second_pet_talks(native):
     module, bridge = native
     first, sent = connection()
@@ -3349,6 +3481,19 @@ def test_native_memory_request_chooses_recent_or_topic_query(
 @pytest.mark.parametrize(
     ("spoken", "routes"),
     [
+        ("Check the humidity, not the battery.", ("aux-status",)),
+        ("Check humidity,not battery.", ("aux-status",)),
+        ("Check the humidity, not battery status.", ("aux-status",)),
+        ("Check the humidity, not the battery please.", ("aux-status",)),
+        ("Check the humidity not the battery", ("aux-status",)),
+        ("Could you check the pressure, not your power level?", ("aux-status",)),
+        ("Check the battery, not the humidity.", ("power-status",)),
+        ("Check the humidity and check the battery.", ("aux-status", "power-status")),
+        ("Check the battery and check the humidity.", ("power-status", "aux-status")),
+        ("Check the humidity, not the battery. Never mind.", ()),
+        ("Check humidity, not battery and check temperature.", ("aux-status",)),
+        ("Check humidity, not battery, and check battery.", ("aux-status", "power-status")),
+        ("Recall the humidity, not the battery.", ("voice-context",)),
         (
             "Can you look around and check your battery status?",
             ("look", "power-status"),
@@ -3388,6 +3533,53 @@ def test_native_compound_speech_dispatches_only_explicit_readonly_tools(
 @pytest.mark.parametrize(
     ("spoken", "routes", "visual_question"),
     [
+        ("Check your battery and read the humidity.", ("power-status", "aux-status"), None),
+        ("Read your BMP280 pressure and check your battery.", ("aux-status", "power-status"), None),
+        (
+            "Check your battery and count the mugs on my desk.",
+            ("power-status", "look"),
+            "count the mugs on my desk.",
+        ),
+        (
+            "Count the mugs on my desk and check your battery.",
+            ("look", "power-status"),
+            "Count the mugs on my desk",
+        ),
+        (
+            "Check your battery, check your status and read the humidity.",
+            ("power-status", "status", "aux-status"),
+            None,
+        ),
+        (
+            "Check the battery, then remember when I stopped and read the humidity.",
+            ("power-status", "voice-context"),
+            None,
+        ),
+        (
+            "Check your battery and read the humidity and what did I say about my dog?",
+            ("power-status", "aux-status", "voice-context"),
+            None,
+        ),
+        (
+            "Look at the mug and read the label, check your battery",
+            ("look", "power-status"),
+            "Look at the mug and read the label",
+        ),
+        (
+            "Check your battery and read the humidity and count the mugs on my desk.",
+            ("power-status", "aux-status", "look"),
+            "count the mugs on my desk.",
+        ),
+        ("I stopped and read the humidity.", (), None),
+        ("I sit and count the mugs on my desk.", (), None),
+        ("Can you remember when I sat and read the humidity?", ("voice-context",), None),
+        ("What did I say about work and count the mugs on my desk?", ("voice-context",), None),
+        (
+            'Look at the sign saying "stand and read the humidity".',
+            ("look",),
+            'Look at the sign saying "stand and read the humidity".',
+        ),
+        ("Check your battery and count the mugs on my desk, never mind.", (), None),
         (
             "Look at the key and the mug and check your battery status?",
             ("look", "power-status"),
@@ -3437,7 +3629,7 @@ def test_native_compound_clauses_preserve_multi_object_questions(
     requests = module.native_readonly_requests(spoken)
     assert tuple(route for route, _ in requests) == routes
     if visual_question is not None:
-        assert requests[0][1]["question"] == visual_question
+        assert dict(requests)["look"]["question"] == visual_question
 
 
 def test_native_long_natural_asr_uses_only_explicit_final_readonly_question(native):
@@ -3549,6 +3741,196 @@ def test_native_completed_asr_rejects_older_committed_audio_item(
     })
     assert session.native_readonly_tools_dropped == 1
     assert not session.closed
+
+
+@pytest.fixture
+async def endpoint(native, monkeypatch, request):
+    """Run both directions of the real session while one model write is pending."""
+    module, bridge = native
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01")
+    conn, head = connection()
+    bridge.connections[conn.device_id] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    module._sessions[conn.device_id] = session
+    session.connected = session._live_transcript_enabled = True
+    incoming, sent = asyncio.Queue(), []
+    quiet = bytes(3200 if request.param == "mid" else 9600)
+    on_append = request.param in {"append", "mid"}
+    held, release = asyncio.Event(), asyncio.Event()
+    drained = _observe_playback_drain(session.incoming, monkeypatch)
+
+    class ModelSocket:
+        async def send_json(self, event):
+            sent.append(event)
+            gate = (event.get("duration_ms") == len(quiet) // 32 if on_append
+                    else event["type"] == "input_audio_buffer.commit")
+            if gate and not release.is_set():
+                held.set()
+                await release.wait()
+                if request.param == "error":
+                    raise ConnectionError
+
+        async def __aiter__(self):
+            while (event := await incoming.get()) is not None:
+                yield SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+                incoming.task_done()
+
+    async def deliver(*events):
+        for event in events:
+            incoming.put_nowait(event)
+        await asyncio.wait_for(incoming.join(), timeout=1)
+
+    def feed(pcm, speech):
+        drained.clear()
+        assert module.route_audio(conn, pcm, speech)
+
+    session._socket = ModelSocket()
+    bridge.lease_stopping = True
+    feed(b"a" * 640, True)
+    assert module.mark_human_onset_for_preroll(conn.device_id)
+    feed(b"b" * 640, True)
+    bridge.lease_stopping = False
+    feed(b"c" * 640, True)
+    feed(quiet, False)
+    mic = asyncio.create_task(session._send_mic())
+    receiver = asyncio.create_task(session._run_model_receiver())
+    session._tasks = [mic, receiver]
+    try:
+        await asyncio.wait_for(held.wait(), timeout=1)
+        assert [base64.b64decode(e["audio"]) for e in sent if "audio" in e] == [
+            b"a" * 640, b"b" * 640, b"c" * 640, quiet,
+        ]
+        yield SimpleNamespace(
+            mode=request.param, session=session, mic=mic, receiver=receiver, head=head,
+            feed=feed, deliver=deliver, release=release, drained=drained, incoming=incoming,
+            ack={"type": "input_audio_buffer.committed", "item_id": "a", "event": {"turn_id": 0}},
+            asr={"type": "conversation.item.input_audio_transcription.completed",
+                 "item_id": "a", "transcript": "Check your battery"},
+        )
+    finally:
+        session.closed = True
+        await session._cancel_workers()
+
+
+@pytest.mark.parametrize("endpoint", ["commit"], indirect=True)
+@pytest.mark.parametrize("early", [2, 1, 0], ids=["both", "ack", "neither"])
+async def test_native_completed_asr_around_final_send(endpoint, early):
+    session = endpoint.session
+    stamp = session._pending_audio_commits[0]
+    events = [endpoint.ack, endpoint.asr]
+    await endpoint.deliver(*events[:early])
+    if early == 2:
+        await endpoint.deliver(
+            dict(endpoint.asr, transcript="Look at the mug"),
+            {"type": "response.created", "response_id": "guess", "epoch": 0},
+            {"type": "response.output_audio.delta", "response_id": "guess",
+             "format": "pcm16", "sample_rate_hz": 24000,
+             "delta": base64.b64encode(bytes(4800)).decode(), "metadata": {"epoch": 0}},
+        )
+        assert session.outgoing.qsize() == 1
+    assert session._heard_queue.empty() and session._readonly_queue.empty()
+    endpoint.release.set()
+    await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    await endpoint.deliver(*events[early:], endpoint.asr)
+    assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
+    _, text, _, committed = session._heard_queue.get_nowait()
+    assert (text, committed) == ("Check your battery", stamp[2])
+    assert session._readonly_queue.get_nowait()[0] == "power-status"
+    assert not session._asr_item_turns and not session._pending_audio_commits
+    assert session.outgoing.empty() and not endpoint.head and not session.closed
+
+
+@pytest.mark.parametrize("endpoint", ["error", "cancel", "timeout", "eof", "reconnect"],
+                         indirect=True)
+async def test_native_failed_final_send_never_dispatches_asr(native, endpoint):
+    session = endpoint.session
+    if endpoint.mode == "reconnect":
+        module, bridge = native
+        module.unregister(session.conn)
+        replacement, _ = connection()
+        bridge.connections[session.device] = replacement
+        successor = module.NativeOmniSession(
+            replacement, url=session.url, model=session.wire.model, token="p" * 32,
+        )
+        module._sessions[session.device] = successor
+        endpoint.incoming.put_nowait(endpoint.ack)
+        endpoint.incoming.put_nowait(endpoint.asr)
+        endpoint.release.set()
+        await asyncio.wait_for(asyncio.gather(endpoint.receiver, endpoint.mic), timeout=1)
+        assert not successor._asr_item_turns and not successor.closed
+    else:
+        await endpoint.deliver(endpoint.ack, endpoint.asr)
+        if endpoint.mode == "eof":
+            endpoint.incoming.put_nowait(None)
+            await endpoint.receiver
+        elif endpoint.mode == "cancel":
+            endpoint.mic.cancel()
+        elif endpoint.mode == "error":
+            endpoint.release.set()
+        with pytest.raises({"error": ConnectionError, "timeout": TimeoutError}.get(
+                endpoint.mode, asyncio.CancelledError)):
+            await endpoint.mic
+    assert session.closed and not session._last_human_transcript
+    assert session._heard_queue.empty() and session._readonly_queue.empty() and not endpoint.head
+
+
+@pytest.mark.parametrize("endpoint", ["append", "commit", "mid"], indirect=True)
+async def test_native_retired_endpoint_cannot_claim_next_turn(endpoint):
+    session = endpoint.session
+    at_commit = endpoint.mode == "commit"
+    if at_commit:
+        await endpoint.deliver(endpoint.ack, endpoint.asr)
+    cancel = await session._invalidate_head_first(force_flush=True)
+    session._schedule_remote_cancel(cancel)
+    if endpoint.mode == "mid":
+        assert session._user_was_talking
+        endpoint.feed(b"d" * 640, True)
+    endpoint.feed(bytes(9600), False)
+    endpoint.release.set()
+    await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    assert session._heard_queue.empty() and session._readonly_queue.empty()
+    assert len(endpoint.head) == 1 and not session._user_was_talking
+    if endpoint.mode != "mid":
+        assert not session._pending_audio_commits and not session._asr_item_turns
+        endpoint.feed(b"d" * 640, True)
+        endpoint.feed(bytes(9600), False)
+        await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    await endpoint.deliver(dict(endpoint.ack, item_id="b", event={"turn_id": int(at_commit)}),
+                    dict(endpoint.asr, item_id="b"))
+    assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
+    assert len(endpoint.head) == 1 and not session.closed
+
+
+@pytest.mark.parametrize("endpoint", ["append", "commit"], indirect=True)
+async def test_native_new_onset_while_submitting_audio(endpoint, monkeypatch):
+    session = endpoint.session
+    monkeypatch.delitem(sys.modules, "desk_robot_bridge")
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps({"robot-01": session.device}))
+    import desk_robot_bridge as bridge
+
+    bridge.connections[session.device] = session.conn
+    if endpoint.mode == "commit":
+        await endpoint.deliver(endpoint.ack, endpoint.asr)
+    for expected in (False, True):
+        pcm = b"d" * 640
+        assert bridge.observe_idle_human_voice(session.conn, True, pcm) is expected
+        endpoint.feed(pcm, True)
+    endpoint.release.set()
+    await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    assert session._user_was_talking and session._direct_reply_available
+    assert session._heard_queue.empty() and session._readonly_queue.empty()
+    endpoint.feed(bytes(9600), False)
+    await asyncio.wait_for(endpoint.drained.wait(), timeout=1)
+    if endpoint.mode == "append":
+        await endpoint.deliver(endpoint.ack, endpoint.asr)
+        assert session._heard_queue.empty() and session._readonly_queue.empty()
+    await endpoint.deliver(dict(endpoint.ack, item_id="b", event={"turn_id": 1}),
+                    dict(endpoint.asr, item_id="b"))
+    assert session._heard_queue.qsize() == session._readonly_queue.qsize() == 1
+    assert not session.closed and not endpoint.head
 
 
 def test_native_audio_commit_clock_survives_delayed_asr_queue(native):
@@ -3924,6 +4306,27 @@ def test_native_ambient_tool_rejects_invalid_sample_age(native, sensor, age):
     result = module.native_grounded_fact("aux-status", response)
     assert ("sht41" in result) is (sensor != "climate")
     assert ("bmp280" in result) is (sensor != "bmp280")
+
+
+@pytest.mark.parametrize(("receipt", "target", "unconfirmed"), [
+    ({"result": {"target": "key"}}, "key", ["candy"]),
+    ({"result": {"target": "candy"}}, "candy", ["key"]),
+    ({"target": "key", "result": {"target": "candy"}}, "unknown", ["key", "candy"]),
+    ({"target": "key"}, "unknown", ["key", "candy"]),
+    ({"result": {"target": ["key"]}}, "unknown", ["key", "candy"]),
+    ({"result": {"target": "key or candy"}}, "unknown", ["key", "candy"]),
+])
+def test_native_pickup_success_only_answers_for_its_recorded_target(
+    native, receipt, target, unconfirmed,
+):
+    module, _ = native
+    fact = module.native_grounded_fact("latest-pickup", {
+        "kind": "pickup", "available": True, "state": "succeeded", **receipt,
+    })
+    assert json.loads(module.pack_grounded_facts([fact])) == [{
+        "source": "mac_pickup_job", "state": "succeeded", "target": target,
+        "unconfirmed_targets": unconfirmed, "physical_grasp_verified": False,
+    }]
 
 
 def test_native_grounded_tool_discards_unbounded_status_and_pickup_strings(native):
@@ -5649,6 +6052,58 @@ async def test_second_asr_clause_same_human_turn_survives_native_audio_fence(
     })
 
 
+@pytest.mark.parametrize(("question", "followup", "valid", "exclude"), [
+    ("Check the humidity, not the battery.", False, True, True),
+    ("Check the humidity, not the battery.", True, True, True),
+    ("Could you check humidity not your battery?", True, False, True),
+    ("Hey Pip, could you check humidity, not your battery level?", False, True, True),
+    ("Check the humidity.", False, True, False),
+])
+async def test_native_sensor_exclusion_in_answer(
+    native_sensor_speech, monkeypatch, question, followup, valid, exclude,
+):
+    make_session, make_http, _, prompts = native_sensor_speech
+    session = make_session()
+    session._live_transcript_enabled = True
+    session._robot_name = "Pip"
+    if followup:
+        session._tool_reply_pending["tool_prior"] = (
+            0, "Check your battery.", "I can't read the battery.",
+        )
+        session._tool_audio_sent("tool_prior", 0)
+        session._advance_human_turn()
+    calls = []
+
+    async def call(current, route, payload):
+        calls.append(route)
+        return {
+            "robot_id": "robot-01",
+            "climate": {"valid": valid, "temp_centi": 2150, "rh_centi": 4400, "age_ms": 10},
+            "power": {"fuel_valid": True, "fuel_seq": 7, "fuel_age_ms": 125,
+                      "soc_centi": 7850, "cell_mv": 3980},
+        }
+
+    await _patch_plugins_tools(monkeypatch, call)
+    assert session._queue_readonly_tool({"item_id": "climate", "transcript": question})
+    session._tool_question = question
+    session._tool_speech_turn = (0, session._readonly_turn)
+    facts = await session._run_readonly_batch([session._readonly_queue.get_nowait()])
+    assert calls == ["aux-status"] and session._readonly_queue.empty()
+    # Excluded fuel must not impose its own expiry on the requested answer.
+    answer = "Humidity is 44%." if valid else "I cannot verify the humidity."
+    await session._speak_tool_results(
+        make_http(answer, sleep_during_model_s=0.4 if exclude else 0),
+        question, facts, *session._tool_speech_turn,
+    )
+    [fact] = prompts.pop()
+    assert ("fuel_gauge" in fact) is not exclude
+    if valid:
+        assert fact["sht41"]["humidity_centi"] == 4400
+    else:
+        assert fact["available"] is False and "sht41" not in fact
+    assert session.native_tool_audio_queued == 1
+
+
 async def test_native_asr_camera_and_battery_clauses_are_spoken_together(
     native, monkeypatch,
 ):
@@ -6063,6 +6518,109 @@ async def test_two_completed_asr_clauses_keep_whole_question_and_one_reply(
     assert session._accept_current_audio_item(late)
     assert not session._queue_readonly_tool(late)
     assert session._readonly_queue.empty()
+
+
+@pytest.mark.parametrize("case", [
+    "queued", "reverse", "aux", "late", "barge", "limit", "overflow", "abstain",
+])
+async def test_split_camera_targets_share_one_grounded_reply(native, monkeypatch, case):
+    import re
+    from unittest.mock import AsyncMock, MagicMock
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token="p" * 32,
+    )
+    session.connected = session._live_transcript_enabled = True
+    session._schedule_remote_cancel = lambda events: None
+    session._current_tool_scene = AsyncMock(return_value="")
+    session._socket = MagicMock()
+    post = MagicMock(side_effect=OSError("stop before inference"))
+    monkeypatch.setattr(module.aiohttp.ClientSession, "post", post)
+
+    async def feed(index, clause):
+        session._pending_audio_commits.append((session._input_generation, session._readonly_turn))
+        session._socket.__aiter__.return_value = [
+            SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+            for event in (
+                {"type": "input_audio_buffer.committed", "item_id": str(index),
+                 "event": {"turn_id": index}},
+                {"type": "conversation.item.input_audio_transcription.completed",
+                 "item_id": str(index), "transcript": clause},
+            )
+        ]
+        await session._receive_model()
+
+    looks = []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def read(_conn, route, payload):
+        if route == "aux-status":
+            await started.wait()
+            release.set()
+            return {"robot_id": "robot-01", "climate": {
+                "valid": True, "temp_centi": 2000, "rh_centi": 4400}, "power": {}}
+        question = payload["question"]
+        looks.append(question)
+        started.set()
+        if case in {"late", "barge", "aux"}:
+            await release.wait()
+        answer = " ".join(re.findall(r"\b(mug|key)\b", question)) + " seen"
+        if case == "abstain":
+            answer = "I can't tell from my camera right now."
+        return {"robot_id": "robot-01", "source": "authenticated_xiao_camera_and_local_vlm",
+                "answer": answer}
+
+    await _patch_plugins_tools(monkeypatch, read)
+    first, second = ("key", "mug") if case == "reverse" else ("mug", "key")
+    later = f"look at the {second}."
+    earlier = f"Look at the {first},"
+    if case in {"limit", "overflow"}:
+        length = (280 if case == "limit" else 281) - 1 - len(later)
+        earlier = "Look at the " + "x" * (length - len(earlier) - 1) + f" {first},"
+    await feed(0, earlier)
+    if case == "aux":
+        await feed(1, "Check the humidity")
+    delayed = case in {"late", "barge"}
+    if not delayed:
+        await feed(2 if case == "aux" else 1, later)
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        if delayed:
+            await asyncio.wait_for(started.wait(), 2)
+            if case == "barge":
+                session._advance_human_turn()
+            await feed(1, later)
+            assert len(looks) == 1
+            release.set()
+        with pytest.raises(OSError, match="stop before inference"):
+            await asyncio.wait_for(worker, 2)
+    finally:
+        release.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    post.assert_called_once()
+    prompt = post.call_args.kwargs["json"]["messages"][1]["content"]
+    facts = json.loads(prompt.split("Completed Mac tool facts: ")[1].splitlines()[0])
+    assert len(looks) == (2 if delayed else 1)
+    if case == "overflow":
+        assert facts[0]["complete_answer_available"] is False
+        assert "seen" not in prompt
+    elif case == "abstain":
+        assert facts == [{"source": "local_camera_model_guess", "route": "look", "available": False}]
+    elif case == "barge":
+        assert first not in prompt and "key seen" in prompt
+    elif case == "late":
+        assert [f["interpretation_not_proof"] for f in facts] == ["mug seen", "key seen"]
+    else:
+        assert looks == [earlier + " " + later]
+        assert earlier in prompt and later in prompt
+        assert facts[0]["interpretation_not_proof"] == f"{first} {second} seen"
+        if case == "aux":
+            assert facts[1]["sht41"]["humidity_centi"] == 4400
 
 
 async def test_native_tool_reservation_fences_model_pcm_without_dropping_tools(
@@ -7742,6 +8300,7 @@ async def test_human_on_one_robot_interrupts_other_mac_proactive_sender(
     if has_native_session:
         class Session:
             closed = False
+            _peer_stops = set()
             async def _invalidate_head_first(self):
                 await head_b.websocket.send(json.dumps({
                     "type": "tts", "state": "stop", "flush": True,
@@ -7808,6 +8367,7 @@ async def test_human_fleet_preemption_cancels_idle_queued_audio_while_peer_head_
             self.closed = False
             self.conn = SimpleNamespace(client_is_speaking=speaking)
             self.slow = slow
+            self._peer_stops = set()
 
         async def _invalidate_head_first(self):
             stopped.append(self.device)
@@ -7849,6 +8409,7 @@ async def test_human_fleet_failed_head_flush_keeps_audio_owner_blocked(native):
 
     class Broken:
         closed = False
+        _peer_stops = set()
         conn = SimpleNamespace(client_is_speaking=True)
 
         async def _invalidate_head_first(self):
@@ -7857,8 +8418,12 @@ async def test_human_fleet_failed_head_flush_keeps_audio_owner_blocked(native):
         def _schedule_remote_cancel(self, events):
             raise AssertionError("Failed head cannot report physical flush")
 
+        def fail(self, reason):
+            self.closed = True
+
     class Healthy:
         closed = False
+        _peer_stops = set()
         conn = SimpleNamespace(client_is_speaking=False)
 
         async def _invalidate_head_first(self):
@@ -7874,6 +8439,7 @@ async def test_human_fleet_failed_head_flush_keeps_audio_owner_blocked(native):
     module._output_owner = "mac-02"
     await module.preempt_others_for_human("mac-01")
     assert invalidated == ["queued model cancelled"]
+    assert module._sessions["mac-02"].closed
     assert module._output_owner == "mac-02"
 
 
@@ -8259,6 +8825,7 @@ async def test_human_preemption_bounds_wedged_peer_without_faking_stop_ack(nativ
 
     class WedgedHead:
         closed = False
+        _peer_stops = set()
         conn = SimpleNamespace(client_is_speaking=True)
 
         async def _invalidate_head_first(self):
@@ -8270,8 +8837,12 @@ async def test_human_preemption_bounds_wedged_peer_without_faking_stop_ack(nativ
         def _schedule_remote_cancel(self, events):
             raise AssertionError("Unacknowledged STOP may not cancel model")
 
+        def fail(self, reason):
+            self.closed = True
+
     class HealthyHead:
         closed = False
+        _peer_stops = set()
         conn = SimpleNamespace(client_is_speaking=True)
 
         async def _invalidate_head_first(self):
@@ -9974,6 +10545,11 @@ def test_native_four_distinct_readonly_requests_report_cap_without_silent_drop(n
         "look", "power-status", "aux-status",
     ]
     assert module.native_readonly_requests(transcript) == selected
+    counted, overflow = module.native_readonly_requests_with_capacity(
+        "Check your battery, check the humidity, check your status and count the mugs on my desk"
+    )
+    assert overflow
+    assert [route for route, _ in counted] == ["power-status", "aux-status", "status"]
     # A repeated request for the same route does not consume a fourth slot.
     repeated, repeated_overflow = module.native_readonly_requests_with_capacity(
         "Look at my desk and check your battery "
@@ -11414,10 +11990,8 @@ async def test_native_readonly_batch_cancels_unretired_scheduler_call_on_timeout
     assert len(scheduler._active) == 0
 
 
-async def test_native_tool_speech_fuel_freshness_and_claim_contract(
-    native, monkeypatch,
-):
-    """Native tool-to-PCM speech rejects expired or contradicting fuel claims (#282)."""
+@pytest.fixture
+def native_sensor_speech(native, monkeypatch):
     import io
     import wave
 
@@ -11433,10 +12007,15 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
         wav.writeframes(b"\x00" * 4800)
     encoded_wav = base64.b64encode(audio.getvalue()).decode()
 
-    clock = [time.monotonic(), module.continuous_monotonic()]
-    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
     import desk_robot_voice_intents as vi
-    monkeypatch.setattr(vi.time, "monotonic", lambda: clock[0])
+
+    prompts = []
+    clock = [64.0, 64.0]
+    # Do not move asyncio's clock when advancing the two sample clocks.
+    timer = SimpleNamespace(**vars(time))
+    timer.monotonic = lambda: clock[0]
+    monkeypatch.setattr(module, "time", timer)
+    monkeypatch.setattr(vi, "time", timer)
     monkeypatch.setattr(vi, "continuous_monotonic", lambda: clock[1])
     monkeypatch.setattr(module, "continuous_monotonic", lambda: clock[1])
 
@@ -11451,7 +12030,7 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
             sess._tool_scheduler._clock = lambda: clock[0]
         return sess
 
-    def make_http(reply_text: str, *, sleep_during_model_s: float = 0.0):
+    def make_http(reply_text: str, *, sleep_during_model_s: float = 0.0, scene=None):
         class Response(_JsonResponseBody):
             status = 200
             async def __aenter__(self):
@@ -11472,7 +12051,7 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
             async def __aexit__(self, *args):
                 return None
             async def json(self):
-                return {
+                info = {
                     "robot_id": "robot-01",
                     "model_context": "Current live scene",
                     "raw_media_included": False,
@@ -11484,15 +12063,29 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
                     "transcript_memory_enabled": False,
                     "voice_monitor_ready": True,
                 }
+                if scene is not None:
+                    await scene(info)
+                return info
 
         class Http:
             def get(self, *_a, **_kw):
                 return Context()
             def post(self, *_a, **_kw):
+                content = _kw["json"]["messages"][1]["content"]
+                packed = content.split("Completed Mac tool facts: ")[1].splitlines()[0]
+                prompts.append(json.loads(packed))
                 return Response()
 
         return Http()
 
+    return make_session, make_http, clock, prompts
+
+
+async def test_native_tool_speech_fuel_freshness_and_claim_contract(
+    native_sensor_speech, monkeypatch,
+):
+    """Native tool-to-PCM speech rejects expired or contradicting fuel claims (#282)."""
+    make_session, make_http, clock, _ = native_sensor_speech
     fresh_power = {
         "robot_id": "robot-01",
         "source": "wroom_aux_fuel_gauge_raw_unqualified",
@@ -11565,6 +12158,295 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
         "Check desk and battery", facts4, 0, 0,
     )
     assert s4.native_tool_audio_queued == 1
+
+
+@pytest.mark.parametrize("recall,stage", [
+    (False, "grace"), (False, "barge"), (False, "fresh"),
+    (False, "scene"), (False, "sleep"), (True, "scene"),
+    (True, "recall"), (True, "fresh"), (True, "revision"),
+])
+async def test_native_battery_at_final_scene_check(
+    native, native_sensor_speech, monkeypatch, recall, stage,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock
+
+    module, _ = native
+    make_session, make_http, clock, prompts = native_sensor_speech
+    session = make_session()
+    session._tool_speech_turn = None  # Let committed ASR reserve the reply.
+    session._live_transcript_enabled = True
+    session._memory_tools_enabled = recall
+    session._schedule_remote_cancel = lambda events: None
+    question = "Do you remember my violin and check your battery?" if recall else "Check your battery"
+    session._pending_audio_commits.append((0, 0))
+    session._socket = MagicMock()
+    session._socket.__aiter__.return_value = [
+        SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+        for event in (
+            {"type": "input_audio_buffer.committed", "item_id": "q", "event": {"turn_id": 0}},
+            {"type": "conversation.item.input_audio_transcription.completed",
+             "item_id": "q", "transcript": question},
+        )
+    ]
+    calls = []
+    power_started = asyncio.Event()
+
+    async def read(_conn, route, payload):
+        calls.append(route)
+        if route == "voice-context":
+            await power_started.wait()
+            if stage == "recall":
+                clock[:] = [64.32, 64.32]
+            return {"robot_id": "robot-01", "private_memory_generation": 4,
+                    "memories": [{"summary": "The violin was in its case."}]}
+        assert route == "power-status"
+        power_started.set()
+        return {"robot_id": "robot-01", "source": "wroom_aux_fuel_gauge_raw_unqualified",
+                "gauge_available": True, "raw_fuel_acquisition_seq": 7,
+                "raw_fuel_age_ms": 300 if stage in {"grace", "barge"} else 25,
+                "reported_soc_centi": 7850, "reported_cell_mv": 3980}
+
+    await _patch_plugins_tools(monkeypatch, read)
+    entered, resume, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def scene(info):
+        info.update(memory_tools_enabled=recall,
+                    private_memory_generation=5 if stage == "revision" else 4)
+        entered.set()
+        await resume.wait()
+
+    reply = "About 78.5 percent." if stage == "fresh" else "I can't verify my battery."
+    if recall:
+        reply = "The violin was in its case. " + reply
+
+    @asynccontextmanager
+    async def client():
+        yield make_http(reply, scene=scene)
+        finished.set()
+
+    monkeypatch.setattr(module.aiohttp, "ClientSession", client)
+    await session._receive_model()
+    grace = _observe_playback_drain(session._readonly_queue, monkeypatch)
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        await asyncio.wait_for(grace.wait(), 2)
+        assert sorted(calls) == (["power-status", "voice-context"] if recall else ["power-status"])
+        if stage == "barge":
+            grace.clear()
+            session._advance_human_turn()
+            await asyncio.wait_for(grace.wait(), 2)  # Back to waiting for a new turn.
+        else:
+            clock[:] = [value + .25 for value in clock]  # The worker's clause grace.
+            if stage not in {"grace", "recall"}:
+                await asyncio.wait_for(entered.wait(), 2)
+                # 25 ms at source + 250 ms grace + 224/225 ms in scene validation.
+                clock[1] = 64.474 if stage == "fresh" else 64.475
+                if stage != "sleep":
+                    clock[0] = clock[1]
+            resume.set()
+            await asyncio.wait_for(finished.wait(), 2)
+        assert not session._turn_sample_times
+        if stage in {"barge", "revision"}:
+            assert not prompts and session.outgoing.empty()
+            return
+        [facts] = prompts
+        assert len(facts) == 1 + recall
+        if recall:
+            assert any(f.get("recollections", [{}])[0].get("summary") == "The violin was in its case."
+                       for f in facts)
+        if stage == "fresh":
+            assert any(f.get("estimated_percent") == 78.5 and f["cell_mv"] == 3980 for f in facts)
+        else:
+            assert {"source": "wroom_fuel_gauge", "available": False,
+                    "stale_reading_discarded": True} in facts
+            assert "78.5" not in json.dumps(facts) and "3980" not in json.dumps(facts)
+        assert session.native_tool_audio_queued == 1 and session.native_tool_speech_errors == 0
+        assert list(session._tool_reply_pending.values()) == [(1, question, reply)]
+    finally:
+        resume.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
+    make_session, make_http, clock, prompts = native_sensor_speech
+    climate = {"valid": True, "temp_centi": 2100, "rh_centi": 4600, "age_ms": 50}
+    gauge = {"fuel_valid": True, "fuel_seq": 7, "fuel_age_ms": 125,
+             "soc_centi": 7850, "cell_mv": 3980}
+    humidity = "It is 46% humidity."
+    estimate = "About 78.5 percent at 3.98 volts."
+    unknown = "I cannot verify a reading."
+
+    async def speak(reply, *, queued=1, delay=0, sleep=0, scene=None, **readings):
+        calls = []
+        async def call_aux(_conn, route, _payload):
+            calls.append(route)
+            assert route == "aux-status"
+            return {"robot_id": "robot-01", "climate": {}, "power": {}, **readings}
+
+        await _patch_plugins_tools(monkeypatch, call_aux)
+        clock[:] = [64.0, 64.0]
+        session = make_session()
+        facts = await session._run_readonly_batch([("aux-status", {}, 0, 0)])
+        clock[0] += delay
+        clock[1] += delay
+        await session._speak_tool_results(
+            make_http(reply, sleep_during_model_s=sleep, scene=scene), "Show sensor readings", facts, 0, 0,
+        )
+        assert calls == ["aux-status"] and len(prompts) == 1
+        [fact] = prompts.pop()
+        assert fact["source"] == "validated_wroom_raw_aux_not_calibrated"
+        assert fact["physical_acceptance_verified"] is False
+        assert session.native_tool_audio_queued == queued
+        assert session.native_tool_speech_errors == 1 - queued
+        return fact
+
+    assert (await speak(humidity, climate=climate))["sht41"]["humidity_centi"] == 4600
+    await speak("It is 62% humidity.", climate=climate, queued=0)
+    fresh = await speak(estimate, power=gauge, delay=0.374)
+    assert fresh["fuel_gauge"] == {
+        "reported_soc_centi": 7850, "reported_cell_mv": 3980, "qualified": False,
+    }
+    await speak("About 60 percent at 3.98 volts.", power=gauge, queued=0)
+    await speak("About 78.5 percent at 4.2 volts.", power=gauge, queued=0)
+    await speak("Charging verified.", power=gauge, queued=0)
+    await speak(estimate, power=gauge, sleep=0.375, queued=0)
+    await speak(humidity, climate=climate, power={**gauge, "fuel_seq": 0}, sleep=0.4)
+
+    empty = await speak(unknown)
+    assert empty["available"] is False
+    assert await speak(unknown, power=gauge, delay=0.375) == empty
+    await speak(estimate, power=gauge, delay=0.375, queued=0)
+    assert await speak(unknown, power={**gauge, "fuel_age_ms": 275}, delay=0.225) == empty
+    async def expire_during_scene(_info):
+        clock[1] = 64.375
+
+    live = await speak(humidity, climate=climate, power=gauge, scene=expire_during_scene)
+    assert live["sht41"]["humidity_centi"] == 4600 and "fuel_gauge" not in live
+
+    dock = {"present": True, "valid": True, "charging_verified": False, "seq": 19,
+            "age_ms": 20, "left_seated": True, "right_seated": True,
+            "input_good": True, "charge_indicated": True}
+    mixed = await speak(humidity, climate=climate, power=gauge, dock=dock,
+                        nfc={"v": True, "e": 0}, delay=0.375)
+    assert "fuel_gauge" not in mixed and "available" not in mixed
+    assert mixed["sht41"]["humidity_centi"] == 4600
+    assert mixed["dock_pins"]["charging_verified"] is False
+    assert mixed["nfc"] == {"events": 0}
+
+
+@pytest.fixture
+def native_nose_read(native_sensor_speech, monkeypatch):
+    make_session, make_http, clock, prompts = native_sensor_speech
+
+    async def read(*, raw=1729, patch=None, siblings=None, question=None, count=1):
+        session = make_session()
+        session._tool_question = question or "What is the raw AS5600 magnetic angle for your nose?"
+        angles = {"boot_id": 123, "present_mask": 1, "valid_mask": 1, "magnet": [32, 0, 0],
+                  "raw": [raw, 1111, 2222], "seq": [13, 0, 0], "age_ms": [4, 0, 0]}
+
+        async def call_aux(_conn, route, _payload):
+            assert route == "aux-status"
+            clock[:] = [64.025, 64.025]  # Include transport before the worker's grace.
+            return {"robot_id": "robot-01", "force": {"boot_id": 123},
+                    "proximity": {"boot_id": 123}, "angles": {**angles, **(patch or {})},
+                    "climate": {}, "power": {}, **(siblings or {})}
+
+        await _patch_plugins_tools(monkeypatch, call_aux)
+        clock[:] = [64.0, 64.0]
+        facts = await session._run_readonly_batch([("aux-status", {}, 0, 0)] * count)
+        clock[:] = [64.275, 64.275]  # Another 250 ms in the native queue.
+        return session, facts
+
+    return read, make_http, clock, prompts
+
+
+async def test_native_raw_nose_read_rechecks_after_scene(native_nose_read):
+    read, make_http, clock, prompts = native_nose_read
+
+    async def answer(*, scene_ms=70, **kwargs):
+        session, facts = await read(**kwargs)
+        scene = session._current_tool_scene
+
+        async def delayed_scene(*args, **kw):
+            result = await scene(*args, **kw)
+            clock[1] = 64 + (275 + scene_ms) / 1000  # Sleep advances only the continuous clock.
+            return result
+
+        session._current_tool_scene = delayed_scene
+        await session._speak_tool_results(
+            make_http("Only a raw reading."), session._tool_question, facts, 0, 0,
+        )
+        [fact] = prompts.pop()
+        return fact
+
+    for raw in (0, 1729, 2881, 4095):
+        fact = await answer(raw=raw)
+        assert fact["as5600_nose"] == {"lane": 0, "raw": raw, "boot_id": 123,
+                                      "seq": 13, "source_age_ms": 4}
+        assert "available" not in fact and fact["physical_acceptance_verified"] is False
+    assert "as5600_nose" not in await answer(question="What is the humidity?")
+    assert "as5600_nose" not in await answer(question="What is the wheel AS5600 angle?")
+    for patch in ({"present_mask": 0}, {"valid_mask": 0}, {"boot_id": 124},
+                  {"seq": [0, 0, 0]}, {"age_ms": None}, {"magnet": [16, 0, 0]},
+                  {"wheel_travel_qualified": True}, {"raw": [1]}, {"age_ms": [350, 0, 0]},
+                  {"raw": [True, 0, 0]}, {"raw": [4096, 0, 0]}):
+        fact = await answer(patch=patch)
+        assert fact["as5600_nose"] == {"available": False}
+        assert fact["available"] is False
+
+    missing = await answer(siblings={"angles": None, "nfc": {"v": True, "e": 3}})
+    assert missing["as5600_nose"] == {"available": False}
+    assert missing["nfc"] == {"events": 3} and "available" not in missing
+
+    power = {"fuel_valid": True, "fuel_seq": 7, "soc_centi": 7850, "cell_mv": 3980}
+    fresh = await answer(siblings={"power": {**power, "fuel_age_ms": 250}})
+    assert fresh["as5600_nose"]["raw"] == 1729 and "fuel_gauge" not in fresh
+    expired = await answer(scene_ms=71, siblings={"power": {**power, "fuel_age_ms": 5}})
+    assert expired["as5600_nose"] == {"available": False}
+    assert "fuel_gauge" in expired and "available" not in expired
+
+
+async def test_native_nose_duplicates_require_their_own_receipt(native_nose_read):
+    read, make_http, _, prompts = native_nose_read
+    session, facts = await read(count=2)
+    facts[0]["as5600_nose"] = dict(facts[0]["as5600_nose"])
+    await session._speak_tool_results(
+        make_http("Only a raw reading."), session._tool_question, facts, 0, 0,
+    )
+    copied, original = prompts.pop()
+    assert copied["as5600_nose"] == {"available": False}
+    assert original["as5600_nose"]["raw"] == 1729
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_native_nose_scene_loses_turn(native_nose_read, replace):
+    read, make_http, _, prompts = native_nose_read
+    session, facts = await read()
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def blocked_scene(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return ""
+
+    session._current_tool_scene = blocked_scene
+    task = asyncio.create_task(session._speak_tool_results(
+        make_http("Only a raw reading."), session._tool_question, facts, 0, 0,
+    ))
+    await asyncio.wait_for(entered.wait(), 1)
+    if replace:
+        session.conn.session_id = "replacement"
+        resume.set()
+        await task
+    else:
+        session._readonly_inflight = task
+        session._advance_human_turn()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not prompts and session.outgoing.empty()
+    assert not session._turn_sample_times
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])

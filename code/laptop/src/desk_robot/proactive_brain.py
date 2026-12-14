@@ -73,11 +73,22 @@ def _bounded_proactive_receipt(
 ) -> ProactiveContextReceipt:
     if not selected:
         raise RuntimeError("No bounded authenticated tool evidence")
-    rows = selected.get("memory_recall", {}).get("episodes")
+
+    def over_budget(data: ProactiveContextData) -> bool:
+        return len(json.dumps(data, ensure_ascii=True, allow_nan=False)) > 1400
+
+    recall = selected.get("memory_recall", {})
+    rows = recall.get("episodes")
     if rows is None:
         rows = selected.get("spatial_recall", {}).get("sightings")
-    while len(json.dumps(selected, ensure_ascii=True, allow_nan=False)) > 1400:
-        if isinstance(rows, list) and len(rows) > 1:
+    elif rows and recall.get("selected_core_fact"):
+        # Only give up the last episode for a complete preference that fits.
+        fact_only = {**recall, "episodes": [], "partial_recall": True}
+        if over_budget({"memory_recall": fact_only}):
+            recall.update(selected_core_fact=None, partial_recall=True)
+    minimum_rows = 0 if recall.get("selected_core_fact") else 1
+    while over_budget(selected):
+        if isinstance(rows, list) and len(rows) > minimum_rows:
             rows.pop()
             if "memory_recall" in selected:
                 selected["memory_recall"]["partial_recall"] = True
@@ -96,12 +107,16 @@ def _bounded_proactive_receipt(
 def _serialize_episode(ep: Any) -> dict[str, object]:
     kind = str(getattr(ep, "kind", ""))
     fictional = kind in FICTIONAL_MEMORY_KINDS
+    timestamp = getattr(ep, "observed_at", None)
+    if not is_nonnegative_finite_number(timestamp):
+        timestamp = None
     return {
         "event_id": str(getattr(ep, "event_id", ""))[:96],
         "kind": kind[:40],
         "provenance": memory_provenance_label(ep),
         "witnessed": bool(getattr(ep, "witnessed", False) and not fictional),
         "fictional": fictional,
+        ("recorded_at" if fictional else "observed_at"): timestamp,
         "summary": " ".join(str(getattr(ep, "summary", "")).split()),
     }
 
@@ -120,32 +135,36 @@ async def proactive_memory_recall_receipt(
     mem_gen = getattr(settings, "voice_memory_consent_generation", 0)
     share_start = bool(getattr(settings, "fleet_text_sharing_enabled", True))
     share_gen = getattr(settings, "fleet_sharing_consent_generation", 0)
-    rev_map = getattr(getattr(owner, "conversation", None), "_private_memory_generation", None)
-    rev_start = rev_map.get(robot_id) if isinstance(rev_map, Mapping) else None
+    conversation = owner.conversation
+    rev_start = conversation._private_memory_generation.get(robot_id)
     clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
     own_only = hw and not share_start
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 1.5
 
-    def _read() -> tuple[list[Any], list[Any]]:
-        core = memory.core_facts(robot_id, limit=6)
-        episodes = (
-            memory.search(robot_id, clean_query, own_only=own_only, limit=3)
-            if clean_query else memory.recent(robot_id, own_only=own_only, limit=3)
-        )
-        return list(core), list(episodes)
+    def require_current() -> None:
+        if loop.time() >= deadline:
+            raise TimeoutError
+        if (
+            owner.conversation is not conversation
+            or conversation._private_memory_generation.get(robot_id) != rev_start
+            or (hw and getattr(settings, "voice_memory_tools_enabled", False) is not True)
+            or getattr(settings, "voice_memory_consent_generation", 0) != mem_gen
+            or getattr(settings, "fleet_sharing_consent_generation", 0) != share_gen
+        ):
+            raise RuntimeError("Private memory consent or revision changed during read")
 
-    async with asyncio.timeout(1.5):
-        core, episodes = await owner.conversation._run_tracked_memory_read(_read)
-    rev_after_map = getattr(
-        getattr(owner, "conversation", None), "_private_memory_generation", None,
-    )
-    rev_after = rev_after_map.get(robot_id) if isinstance(rev_after_map, Mapping) else None
-    if (
-        (hw and getattr(settings, "voice_memory_tools_enabled", False) is not True)
-        or getattr(settings, "voice_memory_consent_generation", 0) != mem_gen
-        or getattr(settings, "fleet_sharing_consent_generation", 0) != share_gen
-        or rev_after != rev_start
-    ):
-        raise RuntimeError("Private memory consent or revision changed during read")
+    # Cancellation retires the caller, not a running SQLite worker. Only the
+    # caller may start the next query, under the original deadline and grants.
+    read = conversation._run_tracked_memory_read
+    async with asyncio.timeout_at(deadline):
+        core = await read(memory.core_facts, robot_id, limit=24 if clean_query else 6)
+        require_current()
+        if clean_query:
+            episodes = await read(memory.search, robot_id, clean_query, own_only=own_only, limit=3)
+        else:
+            episodes = await read(memory.recent, robot_id, own_only=own_only, limit=3)
+        require_current()
     if hw and not (share_start and getattr(settings, "fleet_text_sharing_enabled", False)):
         episodes = [
             ep for ep in episodes
@@ -156,7 +175,7 @@ async def proactive_memory_recall_receipt(
     payload: dict[str, object] = {
         "matched": bool(episodes or curated is not None),
         "selected_core_fact": (
-            {"slot": str(curated.slot), "value": str(curated.value)[:120]}
+            {"slot": str(curated.slot), "value": str(curated.value)}
             if curated is not None else None
         ),
         "episodes": [_serialize_episode(ep) for ep in episodes[:3]],

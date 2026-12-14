@@ -28,6 +28,7 @@ from .memory import (
     EpisodeMemoryMutationSuperseded,
     Memory,
     match_curated_fact,
+    voice_recall_scope,
 )
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
@@ -422,12 +423,16 @@ def _admit_voice_context(app, settings, request, robot_id, requested_tool_contex
 
 
 async def _read_voice_records(memory, robot_id, query, sharing_at_start):
-    method = memory.recent if query is None else memory.search
-    kwargs = {"own_only": not sharing_at_start}
+    kwargs = {"own_only": not sharing_at_start, "limit": 6}
     try:
+        scope, query = voice_recall_scope(query)
+        if scope:
+            kwargs["speech_scope"] = scope
         if query is None:
-            return await asyncio.to_thread(method, robot_id, limit=6, **kwargs)
-        return await asyncio.to_thread(method, robot_id, query, limit=6, **kwargs)
+            records = await asyncio.to_thread(memory.recent, robot_id, **kwargs)
+        else:
+            records = await asyncio.to_thread(memory.search, robot_id, query, **kwargs)
+        return records, query, scope
     except ValueError as exc:
         detail = str(exc)
         if detail != "Bounded memory question and limit required":
@@ -543,7 +548,7 @@ def _validate_voice_revision(
         )
 
 
-def _publish_voice_recall(owner, robot_id, core, records, query, remember_tool_context):
+def _publish_voice_recall(owner, robot_id, core, records, query, remember_tool_context, scope):
     # Topical curated facts take precedence; general recall remains episode-first.
     curated = (
         _matching_curated_fact(core, query)
@@ -558,6 +563,8 @@ def _publish_voice_recall(owner, robot_id, core, records, query, remember_tool_c
             item = records[0]
             provenance = memory_provenance_label(item)
             summary = provenance + ": " + item.summary[:160]
+        elif scope == "human":
+            summary = "No matching retained human statement"
         else:
             summary = "No matching historical memories for this query"
         remember_tool_context(
@@ -616,15 +623,16 @@ def register_voice_context_route(
         owner, conversation, memory_revision, grant = _admit_voice_context(
             app, settings, request, robot_id, requested_tool_context,
         )
-        records = await _read_voice_records(
+        records, query, scope = await _read_voice_records(
             app.state.runtime.memory, robot_id, query, grant.sharing_at_start,
         )
-        core = await asyncio.to_thread(
+        # Curated preferences are not evidence of who said something.
+        core = [] if scope else await asyncio.to_thread(
             app.state.runtime.memory.core_facts, robot_id, limit=8
         )
         core_for_match = core
         if (
-            query is not None
+            not scope and query is not None
             and _matching_curated_fact(core, query) is None
             and (
                 len(core) >= 8
@@ -641,8 +649,11 @@ def register_voice_context_route(
             app, robot_id, conversation, memory_revision, owner, current_tool_context,
         )
         curated = _publish_voice_recall(
-            owner, robot_id, core_for_match, records, query, remember_tool_context,
+            owner, robot_id, core_for_match, records, query, remember_tool_context, scope,
         )
-        return _voice_context_payload(
+        payload = _voice_context_payload(
             robot_id, memory_revision, core[:8], curated, records, query, cues,
         )
+        if scope:
+            payload["speech_scope"] = scope
+        return payload

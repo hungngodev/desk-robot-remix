@@ -41,6 +41,8 @@ _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 FICTIONAL_MEMORY_KINDS = ("dream", "fictional_dream")
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
 
+SENT_HISTORY_WINDOW_S = 3600
+
 # Every retained operator edit ID is an exact cross-restart replay prohibition.
 # Unlike bounded episode rows, tombstones CANNOT be silently evicted.
 # At this generous per-pet budget, seal NEW episode writes durably.
@@ -70,6 +72,11 @@ class EpisodeMemoryMutationSuperseded(RuntimeError):
 
 _CORE_SLOT = re.compile(r"[a-z][a-z0-9_]{1,39}\Z")
 _WORDS = re.compile(r"(?u)[^\W_]{2,}")
+# Keep explicit location labels distinct from counts, dates and times.
+_NUMBERED_LOCATOR = re.compile(
+    r"\b(locker|drawer)(?:\s+|\s*[-#]\s*)(\d+)\b"
+    r"(?![.,:/-]\d|\s+(?:am|pm|times?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b)"
+)
 _QUERY_FILLER = frozenset({
     "a", "an", "and", "are", "at", "be", "can", "did", "do", "for", "from",
     "have", "i", "in", "is", "it", "me", "my", "of", "on", "our", "that",
@@ -83,10 +90,27 @@ _QUERY_FILLER = frozenset({
 _VOICE_RECALL_PREFIX = re.compile(
     r"^(?:(?:could|would|can) you\s+(?:please\s+)?|please\s+)*"
     r"(?:tell me what you remember|what do you remember|"
-    r"do you (?:remember|recall)|what did i (?:tell|say)(?: you)?|"
-    r"what did we (?:discuss|talk about)|have we (?:talked|discussed)|"
+    r"do you (?:remember|recall)|(?P<human>what did i (?:tell|say)(?: you)?)|"
+    r"(?P<conversation>what did we (?:discuss|talk about))|have we (?:talked|discussed)|"
     r"remind me)\b(?:\s+(?:about|of))?\s*"
 )
+
+
+def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
+    """Separate who spoke from pet ownership before FTS removes the question."""
+    if query is None:
+        return None, None
+    _validate_memory_text(query, 240, "Bounded memory question and limit required")
+    text = query.casefold().strip()
+    wrapper = _VOICE_RECALL_PREFIX.match(text)
+    if wrapper and wrapper.lastgroup:
+        # Only the bare question means recent. Even an explicit topic with
+        # no searchable terms must go through normal no-match handling.
+        if not text[wrapper.end(wrapper.lastgroup):].strip(" ?!.,"):
+            return wrapper.lastgroup, None
+        if wrapper.lastgroup == "human":
+            return "human", query
+    return None, query
 
 
 def _fts_query(text: str) -> str:
@@ -307,6 +331,9 @@ def _valid_search_row(
     )
 
 
+_NEGATION = re.compile(r"\b(?:not|no|never|cannot|không|chưa|chẳng)\b|n['’]t\b")
+
+
 def _diversify_ranked_memories(
     ranked: list[tuple[tuple[float, float, float, str], Memory]],
     limit: int,
@@ -315,15 +342,17 @@ def _diversify_ranked_memories(
     if len(ranked) <= limit:
         return [memory for _, memory in ranked]
     selected: list[Memory] = []
-    selected_norms: list[str] = []
+    by_negation_count: dict[int, list[str]] = {}
     deferred: list[Memory] = []
     for _, memory in ranked:
         norm = " ".join(unicodedata.normalize("NFC", memory.summary.casefold()).split())
-        if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in selected_norms):
+        # A short negation can reverse a report without lowering its similarity much.
+        comparable = by_negation_count.setdefault(len(_NEGATION.findall(norm)), [])
+        if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in comparable):
             deferred.append(memory)
             continue
         selected.append(memory)
-        selected_norms.append(norm)
+        comparable.append(norm)
         if len(selected) >= limit:
             return selected
     for memory in deferred:
@@ -340,10 +369,17 @@ _PREFERENCE_MODIFIERS = frozenset({
 })
 
 
+_PREFERENCE_VERB = re.compile(r"\b(?:(not|never|don['’]t)\s+)?(?:like[ds]?|loves?)\b", re.I)
+
+
+def _preference_polarities(text: str) -> set[str]:
+    return {"negative" if negation else "positive" for negation in _PREFERENCE_VERB.findall(text)}
+
+
 def _informative_tokens(text: str) -> set[str]:
     stripped = _VOICE_RECALL_PREFIX.sub("", unicodedata.normalize("NFC", text.casefold()).strip())
     return {
-        tok for tok in _WORDS.findall(stripped)
+        tok for tok in _WORDS.findall(_PREFERENCE_VERB.sub(" ", stripped))
         if tok not in _QUERY_FILLER and tok not in _PREFERENCE_MODIFIERS
     }
 
@@ -357,14 +393,31 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
     words = " " + " ".join(
         "".join(ch if ch.isalnum() else " " for ch in query.casefold()).split()
     ) + " "
+    width = 0
+    exact = None
     for fact in core:
-        if " " + fact.slot.replace("_", " ").casefold() + " " in words:
-            return fact
+        tokens = fact.slot.casefold().replace("_", " ").split()
+        if " " + " ".join(tokens) + " " not in words:
+            continue
+        if len(tokens) > width:
+            width, exact = len(tokens), fact
+        elif len(tokens) == width:
+            exact = None
+    if width:
+        # Equally specific explicit slots must not fall through to a recency tie-break.
+        return exact
     q_info = _informative_tokens(query)
-    if not q_info:
+    # Polarity constrains a preference lookup; it is not itself a topic.
+    wanted = _preference_polarities(query)
+    if not q_info or len(wanted) > 1:
         return None
     best: tuple[tuple[int, int, int], CoreFact] | None = None
     for idx, fact in enumerate(core):
+        if wanted:
+            stated = _preference_polarities(fact.value)
+            # A bare value like "chess" can answer a like, but cannot establish a dislike.
+            if stated != wanted and (stated or "negative" in wanted):
+                continue
         s_info = _informative_tokens(fact.slot.replace("_", " "))
         v_info = {t for t in _informative_tokens(fact.value) if len(t) >= 4}
         score: tuple[int, int, int] | None = None
@@ -384,6 +437,7 @@ def _rank_search_rows(
     now: float,
     limit: int,
     own_only: bool = False,
+    query: str = "",
 ) -> list[Memory]:
     ranked = [
         validated
@@ -395,6 +449,14 @@ def _rank_search_rows(
         )
         is not None
     ]
+    # The broad FTS query keeps the noun but not single digits or punctuation.
+    # Check the original pair across all retained candidates before diversity/top-k.
+    locations = set(_NUMBERED_LOCATOR.findall(query.casefold()))
+    if locations:
+        ranked = [
+            (score, memory) for score, memory in ranked
+            if not locations.isdisjoint(_NUMBERED_LOCATOR.findall(memory.summary.casefold()))
+        ]
     ranked.sort(key=lambda entry: entry[0], reverse=True)
     return _diversify_ranked_memories(ranked, limit)
 
@@ -979,6 +1041,14 @@ class MemoryStore:
             )
             return recovered or not attempted
 
+    @staticmethod
+    def _insert_receipt(token: str) -> str:
+        # Share the private receipt slot that operator corrections already clear.
+        # A peer relay accepts only bare hex and cannot retract a speech insert.
+        if type(token) is not str or not _RELAY_TOKEN.fullmatch(token):
+            raise ValueError("Invalid episode insert token")
+        return "insert:" + token
+
     def remember(
         self,
         robot_id: str,
@@ -992,6 +1062,7 @@ class MemoryStore:
         confidence: float = 1.0,
         camera_provenance: CameraProvenance | None = None,
         relay_token: str | None = None,
+        insert_token: str | None = None,
         can_commit: Callable[[], bool] | None = None,
     ) -> bool:
         """Retain one episode; duplicates cannot rewrite its evidence kind.
@@ -1016,6 +1087,10 @@ class MemoryStore:
             or _RELAY_TOKEN.fullmatch(relay_token) is None
         ):
             raise ValueError("Only a secondhand copy can carry a relay receipt")
+        if insert_token is not None:
+            if relay_token is not None:
+                raise ValueError("An episode cannot have two insert owners")
+            relay_token = self._insert_receipt(insert_token)
         _validate_memory_text(
             summary, 300, "Bounded nonempty description required",
             invalid_character_message="Invalid description",
@@ -1234,13 +1309,30 @@ class MemoryStore:
 
     def recent(
         self, robot_id: str, *, limit: int = 12, own_only: bool = False,
+        speech_scope: str | None = None,
     ) -> list[Memory]:
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("Limit must be 1..50")
         if type(own_only) is not bool:
             raise ValueError("own_only must be a bool")
+        if speech_scope not in (None, "human", "conversation"):
+            raise ValueError("Invalid speech scope")
         with self._connect(robot_id) as db:
-            if own_only:
+            if speech_scope:
+                # The native recent answer has two slots. Take the newest
+                # from each side of a conversation before a second reply.
+                rows = db.execute(
+                    """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence
+                       FROM memories
+                       WHERE (kind='heard_human'
+                              OR (? AND kind IN ('own_utterance','peer_utterance')))
+                         AND (? OR (witnessed=1 AND source_robot=? AND kind!='peer_utterance'))
+                       ORDER BY row_number() OVER (
+                           PARTITION BY kind='heard_human' ORDER BY observed_at DESC,event_id DESC
+                       ),observed_at DESC,event_id DESC LIMIT ?""",
+                    (speech_scope == "conversation", not own_only, robot_id, limit),
+                ).fetchall()
+            elif own_only:
                 rows = db.execute(
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence
                        FROM memories WHERE witnessed=1 AND source_robot=?
@@ -1260,8 +1352,31 @@ class MemoryStore:
             for event_id, source, witnessed, kind, summary, at, score in rows
         ]
 
+    def recent_own_utterances(self, robot_id: str) -> list[Memory]:
+        """Select the last 12 unchanged sends for novelty, not extra prompt text."""
+        with self._connect(robot_id) as db:
+            now = time.time()
+            # The mutation ledger includes reservations and reaffirmations.
+            # Conservatively omit them: we cannot attest the original wording.
+            rows = db.execute(
+                """SELECT m.event_id,m.summary,m.observed_at,m.confidence
+                   FROM memories AS m
+                   WHERE m.source_robot=? AND m.witnessed=1 AND m.kind='own_utterance'
+                     AND m.observed_at BETWEEN ? AND ?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM episode_mutations AS e WHERE e.event_id=m.event_id
+                     )
+                   ORDER BY m.observed_at DESC,m.event_id DESC LIMIT 12""",
+                (robot_id, now - SENT_HISTORY_WINDOW_S, now),
+            ).fetchall()
+        return [
+            Memory(robot_id, event, robot_id, True, "own_utterance", summary, at, score)
+            for event, summary, at, score in rows
+        ]
+
     def search(
         self, robot_id: str, query: str, *, limit: int = 6, own_only: bool = False,
+        speech_scope: str | None = None,
     ) -> list[Memory]:
         """Search only this pet's SQLite FTS5 index; never mix peer memories.
 
@@ -1273,6 +1388,8 @@ class MemoryStore:
             raise ValueError("Unknown robot memory identity")
         if type(own_only) is not bool:
             raise ValueError("own_only must be a bool")
+        if speech_scope not in (None, "human"):
+            raise ValueError("Invalid speech scope")
         _validate_memory_text(query, 240, "Bounded memory question and limit required")
         if type(limit) is not int or not 1 <= limit <= 12:
             raise ValueError("Bounded memory question and limit required")
@@ -1288,8 +1405,8 @@ class MemoryStore:
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ? AND m.witnessed=1 AND m.source_robot=?
                        AND m.kind NOT IN (?,?,?)
-                       LIMIT 250""",
-                    (expression, robot_id, *PEER_MEMORY_KINDS),
+                       AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
+                    (expression, robot_id, *PEER_MEMORY_KINDS, speech_scope),
                 ).fetchall()
             else:
                 rows = db.execute(
@@ -1297,11 +1414,12 @@ class MemoryStore:
                               m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5)
                        FROM memories_fts
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
-                       WHERE memories_fts MATCH ? LIMIT 250""",
-                    (expression,),
+                       WHERE memories_fts MATCH ?
+                       AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
+                    (expression, speech_scope),
                 ).fetchall()
         return _rank_search_rows(
-            robot_id, rows, now=time.time(), limit=limit, own_only=own_only,
+            robot_id, rows, now=time.time(), limit=limit, own_only=own_only, query=query,
         )
 
     def reserve_core_fact_mutation(
@@ -1559,12 +1677,19 @@ class MemoryStore:
     def forget_episode(
         self, robot_id: str, event_id: str, *,
         mutation_generation: int | None = None,
+        if_insert_token: str | None = None,
     ) -> bool:
-        """Explicit per-pet deletion; does not silently mutate peer memories."""
+        """Forget locally, conditionally for a stale speech worker's own insert."""
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid memory event ID")
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            # Check ownership before advancing the mutation ledger or replay fence.
+            if if_insert_token is not None and db.execute(
+                "SELECT 1 FROM memories WHERE event_id=? AND relay_token=?",
+                (event_id, self._insert_receipt(if_insert_token)),
+            ).fetchone() is None:
+                return False
             self._require_episode_mutation(db, event_id, mutation_generation)
             # A forget arriving before a slow writer still fences that ID.
             self._fence_episode_replay(db, event_id)

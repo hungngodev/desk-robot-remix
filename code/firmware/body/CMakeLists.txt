@@ -253,6 +253,9 @@ target_compile_options(vl53l0x_bench_tests PRIVATE -Wall -Wextra -Wpedantic -Wer
 add_executable(guarded_body_tests tests/guarded_body_tests.cpp)
 target_include_directories(guarded_body_tests PRIVATE lib/ReplyTxQueue)
 target_link_libraries(guarded_body_tests PRIVATE body_control stepper_drive)
+# These two fixtures aggregate-initialize structs with default member initializers.
+target_compile_features(pose_read_only_tests PRIVATE cxx_std_14)
+target_compile_features(guarded_body_tests PRIVATE cxx_std_14)
 target_compile_options(guarded_body_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_executable(body_reply_format_tests tests/body_reply_format_tests.cpp)
 target_include_directories(body_reply_format_tests PRIVATE lib/BodyControl)
@@ -314,6 +317,10 @@ body_add_test(body_read_only_pose_unavailable_contract pose_read_only_tests)
 body_add_test(guarded_body_integration guarded_body_tests)
 body_add_test(body_reply_format_bounds body_reply_format_tests)
 foreach(scenario
+    stored_cliff_calibration_v1 range_sample_clock_boundaries
+    optional_inputs_preserve_raw_stop_and_event_history
+    tokenizer_failure_contract tokenizer_storage_boundaries
+    serial_rejection_recovery_boundaries
     attitude_norm_root_boundaries
     disarmed_boot arm_clears_old_motion drive_limits drive_duration
     overlapping_drive_replaces_pending_pulse

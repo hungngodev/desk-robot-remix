@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 from .sensor_event_contract import (
+    SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
     TOUCH_EVENT_KINDS,
     touch_burst_representative,
@@ -648,7 +649,7 @@ class AttentionLedger:
             pieces.append(
                 "Earlier " + state.prior_operator_state
                 + " operator topic (historical, no motion authority): "
-                + state.prior_operator_topic[:55]
+                + state.prior_operator_topic
             )
         if (state.topic and
                 (state.topic_state == "active" or
@@ -666,7 +667,7 @@ class AttentionLedger:
                 if state.topic_origin == "operator"
                 else "autonomous peer topic, not an operator command"
             )
-            pieces.append(f"{label} ({qualifier}): {state.topic[:72]}")
+            pieces.append(f"{label} ({qualifier}): {state.topic}")
         elif (asr_permitted and state.asr
               and _within_window(state.asr_at, state.asr_cont_at, now, cont_now, 90.0)
               and not newer_asr):
@@ -711,6 +712,8 @@ class AttentionLedger:
                     f"WROOM {kind} burst ({summary[:48]}) "
                     f"{int(now - burst['first_at'])}..{edge_age_s}s ago"
                 )
+            elif kind in SOUND_EVENT_KINDS:
+                description = f"External sound report: {kind} {edge_age_s}s ago"
             else:
                 description = f"WROOM {kind} edge {edge_age_s}s ago"
             if kind == "safety_fault" and detail == "floor_out_of_range_upright_lift":
@@ -742,9 +745,10 @@ class AttentionLedger:
                     another[1], state.sensor_edge_cont_at.get(another),
                     now, cont_now,
                 ))
-                description += (
-                    f"; also {another[0]}{extra} {another_age_s}s ago"
-                )
+                other = another[0]
+                if other in SOUND_EVENT_KINDS:
+                    other = f"external sound report: {other}"
+                description += f"; also {other}{extra} {another_age_s}s ago"
             event_piece = description + " (historical, not current telemetry)"
             pieces.append(event_piece)
             if kind == "safety_fault":

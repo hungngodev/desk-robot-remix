@@ -7,23 +7,52 @@ is created here. Fragments are never treated as machine commands.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterable, AsyncIterator
+
+_TITLES = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|TS|ThS|GS|PGS)\.\Z", re.IGNORECASE)
+_END = re.compile(r"""[.!?。！？]+["'”’»」』）)\]}]*""")
+
+
+class _SpeechSegment(str):
+    """Speak trimmed text, but retain the original gap before it for turn history."""
+
+    def __new__(cls, raw: str):
+        segment = super().__new__(cls, raw.strip())
+        segment.separator = raw[:len(raw) - len(raw.lstrip())]
+        return segment
+
+
+def join_spoken_segments(segments: list[str]) -> str:
+    """Other streaming adapters supply whole phrases with an implicit space."""
+    parts = []
+    for segment in segments:
+        if parts:
+            parts.append(segment.separator if isinstance(segment, _SpeechSegment) else " ")
+        parts.append(segment)
+    return "".join(parts)
 
 
 def _cut(buffer: str, target: int) -> tuple[str, str] | None:
-    # Only cut after an actual sentence punctuation boundary, not at the first
-    # arbitrary token. A long run-on paragraph is split at a word boundary.
-    for pos, char in enumerate(buffer):
-        # A period at the fragment boundary might be part of a decimal.
-        # Wait for following whitespace before streaming that sentence.
-        if char in ".!?" and pos >= 2 and (
-            pos + 1 < len(buffer) and buffer[pos + 1].isspace()
-        ):
-            return buffer[:pos + 1].strip(), buffer[pos + 1:].lstrip()
-    if len(buffer) >= target:
-        end = buffer.rfind(" ", 0, target + 1)
-        if end > target // 2:
-            return buffer[:end].strip(), buffer[end + 1:].lstrip()
+    # Keep closing quotes with the sentence even across frames. A final mark
+    # needs one more character (or validated EOF); ASCII periods can be decimals.
+    for mark in _END.finditer(buffer):
+        end = mark.end()
+        if end == len(buffer):
+            break
+        if not buffer[end].isspace() and buffer[mark.start()] not in "。！？":
+            continue
+        if mark[0] == "." and _TITLES.search(buffer, 0, end):
+            continue
+        return buffer[:end], buffer[end:]
+    # A run-on can split before a title but not between the title and name.
+    # The preceding sentence's gap is neither a word nor part of the TTS budget.
+    start = len(buffer) - len(buffer.lstrip())
+    if len(buffer) >= start + target:
+        for end in range(min(len(buffer) - 1, start + target), start + target // 2, -1):
+            if (buffer[end] == " " and not buffer[end - 1].isspace()
+                    and not _TITLES.search(buffer, 0, end)):
+                return buffer[:end], buffer[end:]
     return None
 
 
@@ -98,17 +127,17 @@ async def ollama_speech_segments(
             continue
         while (piece := _cut(buffered, target)) is not None:
             sentence, buffered = piece
-            if sentence:
+            if sentence.strip():
                 emitted = True
-                yield sentence
+                yield _SpeechSegment(sentence)
     if not done:
         raise RuntimeError("Ollama streaming response ended without done marker")
     while (piece := _cut(buffered, target)) is not None:
         sentence, buffered = piece
-        if sentence:
+        if sentence.strip():
             emitted = True
-            yield sentence
+            yield _SpeechSegment(sentence)
     if buffered.strip():
-        yield buffered.strip()
+        yield _SpeechSegment(buffered)
     elif not emitted:
         raise RuntimeError("Ollama returned empty streamed speech")

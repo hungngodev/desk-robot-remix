@@ -26,6 +26,27 @@ def _link_targets(section: str) -> set[str]:
     return set(re.findall(r"\[[^\]]+\]\(([^()\s]+)\)", section))
 
 
+def test_readme_and_verification_point_to_the_reviewed_revision():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    record = (ROOT / "docs/records/verification.md").read_text(encoding="utf-8")
+    current = _section(record, "Current software checks")
+    assert {"docs/records/verification.md", WORKFLOW_URL} <= _link_targets(readme)
+    repo = WORKFLOW_URL.partition("/actions/")[0]
+    assert {
+        WORKFLOW_URL,
+        f"{repo}/pulls",
+        f"{repo}/tree/codex/initial-remix",
+        "../../.github/workflows/host-verification.yml",
+        "../../code/scripts/verify_room_station_host.py",
+        "../../code/tests/test_ci_room_station_sanitizers.py",
+        "../../code/tests/test_room_contracts.py",
+        "../../code/tests/test_verify_system.py",
+    } <= _link_targets(current)
+    assert not re.search(r"/pull/\d+|/actions/runs/\d+|\bPR #\d+", current)
+    assert "exact head commit SHA" in current
+    assert "every required job succeeds" in " ".join(current.split())
+
+
 def test_build_plan_directs_reader_to_exact_revision_ci_and_physical_gates():
     plan = (ROOT / "docs/PLAN.md").read_text(encoding="utf-8")
     checkpoint = _section(plan, "November 12 integration checkpoint")

@@ -14,11 +14,19 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Iterable, Mapping, Sequence, TypedDict
 
-from .memory import FICTIONAL_MEMORY_KINDS, PEER_MEMORY_KINDS, CoreFact, Memory
+from .memory import (
+    FICTIONAL_MEMORY_KINDS,
+    PEER_MEMORY_KINDS,
+    SENT_HISTORY_WINDOW_S,
+    CoreFact,
+    Memory,
+)
 from .range_context import visual_range_caveat
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
+    SOUND_EVENT_KINDS,
     TOUCH_EVENT_KINDS,
+    is_uint,
     touch_burst_summary,
 )
 
@@ -62,8 +70,8 @@ def _clean(value: str, *, limit: int) -> str:
     return " ".join(value.split())[:limit]
 
 
-def _tool_excerpt(value: str, *, limit: int) -> str:
-    """Bound a tool summary without presenting a clipped value as complete."""
+def evidence_excerpt(value: str, *, limit: int) -> str:
+    """Bound a single-line excerpt without presenting a clipped value as complete."""
     cleaned = " ".join(value.split())
     if len(cleaned) <= limit:
         return cleaned
@@ -92,7 +100,7 @@ def _format_tool_receipt(kind: object, content: object) -> str:
     if spec is None:
         return ""
     label, limit = spec
-    return label + _tool_excerpt(content, limit=limit)
+    return label + evidence_excerpt(content, limit=limit)
 
 
 def is_camera_derived_timeline_item(entry: object) -> bool:
@@ -154,6 +162,9 @@ def memory_provenance_label(entry: Memory) -> str:
     if entry.kind in FICTIONAL_MEMORY_KINDS:
         owner = "My" if entry.source_robot == entry.robot_id else f"{entry.source_robot}'s"
         return f"{owner} fictional dream (imagined, not a physical observation)"
+    if entry.kind in SOUND_EVENT_KINDS:
+        return ("External sound report" if entry.source_robot == entry.robot_id
+                else f"External sound report relayed by {entry.source_robot}")
     if entry.kind == "heard_human":
         return ("I may have heard (uncertain transcription)"
                 if entry.source_robot == entry.robot_id
@@ -390,7 +401,8 @@ def _core_memory_context(core: Sequence[CoreFact]) -> str:
         if item.slot in seen_slots:
             continue
         seen_slots.add(item.slot)
-        phrase = f"{_clean(item.slot, limit=40)}: {_clean(item.value, limit=120)}"
+        value = " ".join(item.value.split())
+        phrase = f"{_clean(item.slot, limit=40)}: {value}"
         cost = len(phrase) + (2 if core_parts else 0)
         if core_used + cost > 500:
             continue
@@ -470,7 +482,39 @@ def _timeline_window(
     return bounded_timeline, window
 
 
-def _sensor_cue(item: dict, kind: str) -> str:
+def _tap_receipt_order(tap: dict, window: Sequence[dict]) -> str:
+    """Compare only Mac receipts, not physical overlap or speaker identity."""
+    voice = next((row for row in reversed(window)
+                  if isinstance(row, dict) and row.get("channel") == "human_voice"), None)
+    if (voice is None or not _timeline_identifiers_valid(voice["channel"], voice.get("kind"))
+            or voice.get("kind") != "human_voice"
+            or type(voice.get("source")) is not str
+            or voice["source"] != "authenticated_xiaozhi_vad"
+            or type(tap.get("source")) is not str or tap["source"] != "wroom_event"
+            or voice.get("robot_id") != tap.get("robot_id")):
+        return ""
+    tap_age, voice_age = tap.get("age_ms"), voice.get("age_ms")
+    if not (is_uint(tap_age, 8000) and is_uint(voice_age, 8000)):
+        return ""
+    order = "before" if tap_age > voice_age else "after"
+    if "counts" in tap:
+        # A mixed burst can end on another kind of touch. Do not date the
+        # tap from that edge, or put a straddling burst on just one side.
+        first = tap.get("first_age_ms")
+        counts = tap["counts"]
+        if (not isinstance(counts, dict) or len(counts) != 1
+                or type(counts.get("touch_tap")) is not int or counts["touch_tap"] < 2
+                or type(tap.get("last_age_ms")) is not int or tap["last_age_ms"] != tap_age
+                or not is_uint(first, 8000) or first < tap_age
+                or tap_age <= voice_age <= first):
+            return ""
+        return f"Mac {order} VAD: touch_tap"
+    if tap_age == voice_age:
+        return "Mac touch_tap/VAD order unclear"
+    return f"Mac touch_tap {abs(tap_age - voice_age)}ms {order} VAD"
+
+
+def _sensor_cue(item: dict, kind: str, window: Sequence[dict]) -> str:
     if kind == "safety_fault":
         # Validate before deduplication: a newer stale or foreign cue
         # must not shadow an older fresh WROOM fault.
@@ -491,9 +535,15 @@ def _sensor_cue(item: dict, kind: str) -> str:
             f"WROOM reported latched safety fault{cause} and local disarm; "
             "do not drive, reverse, rearm, or claim a measured cliff."
         )
+    elif kind in SOUND_EVENT_KINDS:
+        phrase = f"External sound report: {kind}"
     elif kind == "stable_putdown":
         phrase = "Physical sensor edge: stable_putdown (context only, no motor rearm)"
-    elif kind in TOUCH_EVENT_KINDS and isinstance(item.get("counts"), dict):
+    else:
+        timing = _tap_receipt_order(item, window) if kind == "touch_tap" else ""
+        phrase = timing or f"Physical sensor edge: {_clean(kind, limit=40)}"
+        if kind not in TOUCH_EVENT_KINDS or not isinstance(item.get("counts"), dict):
+            return phrase
         raw_counts = {
             str(k): int(v) for k, v in item["counts"].items()
             if k in TOUCH_EVENT_KINDS and type(v) is int and v > 0
@@ -501,18 +551,11 @@ def _sensor_cue(item: dict, kind: str) -> str:
         if sum(raw_counts.values()) > 1:
             first_ms = item.get("first_age_ms")
             last_ms = item.get("last_age_ms")
-            window = (
+            span = (
                 f"; {first_ms}..{last_ms}ms ago"
                 if type(first_ms) is int and type(last_ms) is int else ""
             )
-            phrase = (
-                f"Physical sensor edge: {_clean(kind, limit=40)} burst "
-                f"({touch_burst_summary(raw_counts)}{window})"
-            )
-        else:
-            phrase = f"Physical sensor edge: {_clean(kind, limit=40)}"
-    else:
-        phrase = f"Physical sensor edge: {_clean(kind, limit=40)}"
+            phrase += f" burst ({touch_burst_summary(raw_counts)}{span})"
     return phrase
 
 
@@ -564,7 +607,7 @@ def _group_conversation_cue(item: dict) -> str:
         phrase = (
             f"Group dialogue {status}; {sent} audio segments sent "
             f"(playback unverified); {owner} as context, "
-            "not a new command: " + _clean(topic, limit=75)
+            "not a new command: " + _clean(topic, limit=100)
         )
     return phrase
 
@@ -637,10 +680,9 @@ def _camera_cue(item: dict) -> str:
     phrase = "XIAO frame received (contents not inferred)"
     if (isinstance(trigger, str)
             and re.fullmatch(r"[a-z_]{1,40}", trigger)):
-        phrase += (
-            "; scheduled after " + trigger
-            + " sensor edge, not proof of visual contents"
-        )
+        cause = (f"external sound report: {trigger}" if trigger in SOUND_EVENT_KINDS
+                 else f"{trigger} sensor edge")
+        phrase += f"; scheduled after {cause}, not proof of visual contents"
     return phrase
 
 
@@ -653,7 +695,7 @@ def _tool_cue(item: dict, kind: str | None, bounded_timeline: Sequence[dict]) ->
             and question.strip()
             and item.get("content") != "observation_unavailable"
         ):
-            phrase += f" (asked: {_tool_excerpt(question, limit=45)})"
+            phrase += f" (asked: {evidence_excerpt(question, limit=45)})"
         phrase = visual_range_caveat(item, bounded_timeline) + phrase
     return phrase
 
@@ -675,10 +717,10 @@ def _robot_speech_cue(item: dict) -> str:
 
 def _format_timeline_cue(
     item: dict, channel: str, kind: str | None, bounded_timeline: Sequence[dict],
-    heard_count: int, heard_requests: list[str],
+    heard_count: int, heard_requests: list[str], window: Sequence[dict],
 ) -> str:
     if channel == "sensor" and isinstance(kind, str):
-        return _sensor_cue(item, kind)
+        return _sensor_cue(item, kind, window)
     if channel == "mac_activity" and kind == "coordinator_job":
         return _coordinator_job_cue(item)
     if channel == "mac_activity" and kind == "host_stop_state":
@@ -768,7 +810,7 @@ def _collect_timeline_cues(
         if identity in seen_cues:
             continue
         phrase = _format_timeline_cue(
-            item, channel, kind, bounded_timeline, heard_count, heard_requests,
+            item, channel, kind, bounded_timeline, heard_count, heard_requests, window,
         )
         if not phrase:
             continue
@@ -943,5 +985,5 @@ def repeated_spontaneous_line(
         if _valid_memory_record(item, now_wall)
         and item.kind == "own_utterance" and item.witnessed is True
         and item.source_robot == item.robot_id
-        and 0 <= now_wall - item.observed_at <= 3600
+        and 0 <= now_wall - item.observed_at <= SENT_HISTORY_WINDOW_S
     )
