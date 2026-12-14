@@ -424,6 +424,61 @@ async def test_long_multilingual_recall_keeps_complete_evidence(settings, tmp_pa
         await pet.close()
 
 
+@pytest.mark.parametrize("crowded", [False, True])
+async def test_proactive_recall_keeps_report_time_independent_of_search_rank(
+    settings, tmp_path, monkeypatch, crowded,
+):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    now, offered = 1_700_000_000.25, time.monotonic()
+    monkeypatch.setattr(time, "time", lambda: now)
+    results = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            if history[-1]["role"] != "tool":
+                return {"action": "inspect", "tool": "memory_recall"}
+            data = json.loads(history[-1]["content"])["data"]
+            results.append(data["memory_recall"]["episodes"])
+            return {"action": "silence"}
+
+    for age in (7200, 172800):
+        memory = MemoryStore(tmp_path / str(age), [robot])
+        reports = [
+            ("alpha", "My blue violin is in the study.", 86400),
+            ("beta", "I moved the violin over to the garage.", age),
+        ]
+        if crowded:
+            reports += [
+                ("red", "I plan to bake sourdough, but the starter is at my brother's house.", 600),
+                ("green", "I want to borrow exercise books from the library this weekend.", 300),
+                ("white", "It is a sunny day, but the pollen count is quite high outside.", 150),
+            ]
+        for event, text, seconds in reports:
+            memory.remember(
+                robot, event, "Someone spoke (uncertain ASR): " + text,
+                kind="heard_human", source_robot=robot, witnessed=True,
+                observed_at=now - seconds, confidence=0.6,
+            )
+        conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
+        pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+        try:
+            change = SceneChange("object", "blue violin", 1.0)
+            context = (await pet._load_proactive_context(robot, change))[1]
+            assert ("garage" not in context.recent) is crowded
+            await pet._generate_proactive_line(
+                robot, change, context, offered_at=offered, model_context_permitted=lambda: True,
+            )
+        finally:
+            await pet.close()
+
+    for rows, age in zip(results, (7200, 172800), strict=True):
+        assert [row["event_id"] for row in rows] == ["alpha", "beta"]
+        assert [row["observed_at"] for row in rows] == [now - 86400, now - age]
+        assert all("uncertain transcription" in row["provenance"] for row in rows)
+
+
 async def test_targeted_recall_at_model_boundary(settings, tmp_path):
     settings.mode = "hardware"
     settings.voice_memory_tools_enabled = True

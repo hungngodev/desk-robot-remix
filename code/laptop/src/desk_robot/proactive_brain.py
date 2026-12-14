@@ -96,12 +96,16 @@ def _bounded_proactive_receipt(
 def _serialize_episode(ep: Any) -> dict[str, object]:
     kind = str(getattr(ep, "kind", ""))
     fictional = kind in FICTIONAL_MEMORY_KINDS
+    timestamp = getattr(ep, "observed_at", None)
+    if not is_nonnegative_finite_number(timestamp):
+        timestamp = None
     return {
         "event_id": str(getattr(ep, "event_id", ""))[:96],
         "kind": kind[:40],
         "provenance": memory_provenance_label(ep),
         "witnessed": bool(getattr(ep, "witnessed", False) and not fictional),
         "fictional": fictional,
+        ("recorded_at" if fictional else "observed_at"): timestamp,
         "summary": " ".join(str(getattr(ep, "summary", "")).split()),
     }
 
