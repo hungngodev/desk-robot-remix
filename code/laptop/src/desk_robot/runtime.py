@@ -1308,8 +1308,9 @@ class Runtime:
                 settled = await mem_admission.seal_and_drain(
                     extra_drain=op_drain if callable(op_drain) else None,
                 )
-                if settled:
-                    await asyncio.to_thread(mem_admission.close)
+                if not settled:
+                    raise TimeoutError("Memory admission shutdown unconfirmed")
+                await asyncio.to_thread(mem_admission.close)
             elif callable(op_drain):
                 await op_drain()
 
@@ -1324,11 +1325,15 @@ class Runtime:
                 or (callable(has_op_pending) and bool(has_op_pending()))
             )
 
-        memory_drain = getattr(self, "_unsettled_memory_drain", None)
-        if _any_memory_pending() or (
-            memory_drain is not None and not memory_drain.done()
-        ):
-            if memory_drain is None or memory_drain.done():
+        memory_label = "Optional memory writes"
+        if _any_memory_pending():
+            confirmed.discard(memory_label)
+        self.process_shutdown_confirmed = False
+        if memory_label not in confirmed:
+            # Even an idle executor can still be joining its threads when the
+            # waiter times out. Retry must consume that same drain's outcome.
+            memory_drain = getattr(self, "_unsettled_memory_drain", None)
+            if memory_drain is None:
                 memory_drain = asyncio.create_task(_drain_all_memory_writes())
                 self._unsettled_memory_drain = memory_drain
                 memory_drain.add_done_callback(
@@ -1336,14 +1341,14 @@ class Runtime:
                 )
 
             async def wait_memory_drain() -> None:
-                await asyncio.shield(memory_drain)
+                try:
+                    await asyncio.shield(memory_drain)
+                finally:
+                    if not asyncio.current_task().cancelling():
+                        self._unsettled_memory_drain = None
 
-            self.process_shutdown_confirmed = False
-            await step("Optional memory writes", wait_memory_drain, 4.0)
-            if memory_drain.done() and not _any_memory_pending():
-                self._unsettled_memory_drain = None
-                self.process_shutdown_confirmed = not errors
-            else:
+            await step(memory_label, wait_memory_drain, 4.0)
+            if not memory_drain.done():
                 for idx, err in enumerate(errors):
                     if isinstance(err, TimeoutError) and str(err) == (
                         "Optional memory writes shutdown unconfirmed"
@@ -1352,12 +1357,9 @@ class Runtime:
                             "Optional memory writes shutdown unconfirmed; "
                             "process shutdown unconfirmed while SQLite worker finishes"
                         )
-        else:
-            await step("Optional memory writes", _drain_all_memory_writes, 4.0)
-            if _any_memory_pending():
-                self.process_shutdown_confirmed = False
-            else:
-                self._unsettled_memory_drain = None
-                self.process_shutdown_confirmed = not errors
+        if not errors and _any_memory_pending():
+            confirmed.discard(memory_label)
+            errors.append(TimeoutError("Optional memory writes shutdown unconfirmed"))
+        self.process_shutdown_confirmed = not errors
         if errors:
             raise errors[0]
