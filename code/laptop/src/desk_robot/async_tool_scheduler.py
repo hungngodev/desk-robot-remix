@@ -137,6 +137,7 @@ class AsyncToolScheduler:
         *,
         max_per_robot: int = 3,
         max_fleet: int = 6,
+        active_fleet: set[AsyncToolScheduler] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if max_per_robot < 1 or max_fleet < max_per_robot:
@@ -144,6 +145,8 @@ class AsyncToolScheduler:
         self.max_per_robot = max_per_robot
         self.max_fleet = max_fleet
         self._clock = clock
+        # Share capacity on one event loop, not call IDs, results or cancellation.
+        self._active_fleet = active_fleet if active_fleet is not None else set()
         self._active: dict[str, _TrackedToolWork] = {}
         self._retired: dict[str, _TrackedToolWork] = {}
         self._sealed = False
@@ -158,6 +161,11 @@ class AsyncToolScheduler:
         if tasks:
             await asyncio.wait(tasks)
 
+    def _remove_active(self, tool_id: str) -> None:
+        del self._active[tool_id]
+        if not self._active:
+            self._active_fleet.discard(self)
+
     def _reconcile_terminal(self, item: _TrackedToolWork) -> None:
         tool_id = item.lease.tool_call_id
         task = item.task
@@ -168,7 +176,7 @@ class AsyncToolScheduler:
         elif (failure := task.exception()) is not None:
             item.state = "failed"
             item.error = type(failure).__name__
-        del self._active[tool_id]
+        self._remove_active(tool_id)
         self._retired[tool_id] = item
         if len(self._retired) > self.MAX_RETAINED_RETIRED:
             del self._retired[next(iter(self._retired))]
@@ -219,22 +227,23 @@ class AsyncToolScheduler:
 
         sig = request_signature or lease.tool_call_id
         dedup_key = (lease.robot_id, lease.turn_gen, lease.route, sig)
-        for existing in tuple(self._active.values()):
-            self._reconcile_terminal(existing)
+        for owner in tuple(self._active_fleet):
+            for existing in tuple(owner._active.values()):
+                owner._reconcile_terminal(existing)
         if self._find(lease.tool_call_id) is not None:
             return lease.tool_call_id
         for existing_id, existing in self._active.items():
             if existing.dedup_key == dedup_key:
                 return existing_id
 
-        robot_active = sum(
-            item.lease.robot_id == lease.robot_id for item in self._active.values()
-        )
-        if robot_active >= self.max_per_robot or len(self._active) >= self.max_fleet:
+        active = [item for owner in self._active_fleet for item in owner._active.values()]
+        robot_active = sum(item.lease.robot_id == lease.robot_id for item in active)
+        if robot_active >= self.max_per_robot or len(active) >= self.max_fleet:
             raise RuntimeError("Async tool scheduler capacity reached")
 
         item = _TrackedToolWork(lease=lease, state="queued", dedup_key=dedup_key)
         self._active[lease.tool_call_id] = item
+        self._active_fleet.add(self)
 
         async def _runner() -> None:
             item.state = "running"
@@ -268,7 +277,13 @@ class AsyncToolScheduler:
             else:
                 item.state = "cancelled" if item.revoked else "succeeded"
 
-        task = asyncio.create_task(_runner())
+        runner = _runner()
+        try:
+            task = asyncio.create_task(runner)
+        except BaseException:
+            runner.close()
+            self._remove_active(lease.tool_call_id)
+            raise
         item.task = task
 
         task.add_done_callback(lambda _done: self._reconcile_terminal(item))
