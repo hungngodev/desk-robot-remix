@@ -171,6 +171,7 @@ class _DockCameraQueueExpired(Exception):
 _CURRENT_HEALTH_JOB: contextvars.ContextVar[Job | None] = contextvars.ContextVar(
     "desk_robot_health_job", default=None,
 )
+_PENDING_STOP_ERROR = "STOP requested; WROOM acknowledgement pending"
 
 
 @dataclass
@@ -185,12 +186,16 @@ class Job:
     _motion_epoch: int | None = field(default=None, repr=False)
     _body_boot: int | None = field(default=None, repr=False)
     _motion_toggle_generation: int | None = field(default=None, repr=False)
+    _origin: str | None = field(default=None, repr=False)
+    _cleanup_entered: bool = field(default=False, repr=False)
 
     def data(self):
         data = asdict(self)
         data.pop("_motion_epoch")
         data.pop("_body_boot")
         data.pop("_motion_toggle_generation")
+        data.pop("_origin")
+        data.pop("_cleanup_entered")
         return data
 
 
@@ -217,6 +222,8 @@ class DeferredMotionRequest:
             "state": self.state,
             "job_id": self.job_id,
             "error": self.error,
+            "status_url": f"/v1/robots/{self.robot_id}/deferred/{self.id}",
+            "physical_action_verified": False,
         }
 
 
@@ -276,6 +283,7 @@ class Coordinator:
         self._deferred_dispatch_lock: asyncio.Lock | None = None
         self._deferred_dispatch_task: asyncio.Task | None = None
         self._last_body_status: dict[str, dict] = {}
+        self._pending_stop_acks: dict[str, int] = {}
         self.stationary_capture: Callable[[str, str, str], Awaitable[object | None]] | None = None
 
     def robot(self, robot_id):
@@ -570,13 +578,18 @@ class Coordinator:
         for jid in active_job_ids:
             if self.jobs[jid].state in {"queued", "running"}:
                 self.jobs[jid].state = "cancelled"
-                self.jobs[jid].error = "STOP requested; WROOM acknowledgement pending"
-        for task in running:
-            task.cancel()
+                self.jobs[jid].error = _PENDING_STOP_ERROR
+                pending_acks = getattr(self, "_pending_stop_acks", None)
+                if pending_acks is not None:
+                    pending_acks[jid] = pending_acks.get(jid, 0) + 1
+        for jid, task in zip(active_job_ids, running, strict=True):
+            if not task.cancelling() and not getattr(self.jobs[jid], "_cleanup_entered", False):
+                task.cancel()
         # Stop physical wheels FIRST. A canceled job can be stuck in camera,
         # network or model cleanup; waiting for it would delay the real WROOM
         # stop command despite an urgent operator or human request.
         stop_acknowledged = False
+        unsettled: set[asyncio.Task] = set()
         try:
             acknowledgement = await _bounded_body_stop(self.heads[robot_id], robot_id)
             stop_acknowledged = True
@@ -595,6 +608,7 @@ class Coordinator:
                 # catches cancellation. A wait() set timeout returns even
                 # when an uncooperative child refuses to finish.
                 done, pending = await asyncio.wait(running, timeout=2.0)
+                unsettled = pending
                 for task in done:
                     if not task.cancelled():
                         task.exception()  # observe any failure
@@ -609,11 +623,26 @@ class Coordinator:
                                 )
         for jid in active_job_ids:
             task = self.tasks[jid]
+            pending_acks = getattr(self, "_pending_stop_acks", None)
+            remaining_acks = 0
+            if pending_acks is not None and jid in pending_acks:
+                remaining_acks = max(0, pending_acks[jid] - 1)
+                if remaining_acks:
+                    pending_acks[jid] = remaining_acks
+                else:
+                    pending_acks.pop(jid, None)
             if task.cancelled() and self.jobs[jid].state != "failed":
                 # Only this STOP's jobs may change. A task cancelled before
                 # its first instruction must not erase a failed STOP receipt.
                 self.jobs[jid].state = "cancelled"
                 self.jobs[jid].error = "Operator cancelled before job started"
+            elif (
+                not unsettled
+                and remaining_acks == 0
+                and self.jobs[jid].state == "cancelled"
+                and self.jobs[jid].error == _PENDING_STOP_ERROR
+            ):
+                self.jobs[jid].error = "Operator cancelled"
         owner_id = getattr(self, "_fleet_motion_owner", None)
         if stop_acknowledged and explicit_recovery and owner_id is not None:
             owner = self.jobs.get(owner_id)
@@ -867,6 +896,16 @@ class Coordinator:
         self._deferred_requests[request.id] = request
         return request
 
+    def deferred_request(self, robot_id: str, request_id: str) -> DeferredMotionRequest:
+        """Look up one retained deferred request without mutating queue state."""
+        self.robot(robot_id)
+        if not hasattr(self, "_deferred_requests"):
+            raise KeyError("Deferred motion request not found")
+        request = self._deferred_requests.get(request_id)
+        if request is None or request.robot_id != robot_id:
+            raise KeyError("Deferred motion request not found")
+        return request
+
     def schedule_deferred_dispatch(self) -> asyncio.Task | None:
         """Schedule deferred-motion preflight off synchronous/voice listener callbacks."""
         self._ensure_voice_gate()
@@ -1005,7 +1044,11 @@ class Coordinator:
                     if hasattr(self, "_permit_continuous_deadlines"):
                         self._permit_continuous_deadlines.pop(req.robot_id, None)
                     req.state = "failed"
-                    req.error = str(exc) or type(exc).__name__
+                    req.error = (
+                        str(exc)
+                        if isinstance(exc, OperationError) and str(exc)
+                        else f"Deferred {req.kind} submission failed ({type(exc).__name__})"
+                    )
                     return None
                 req.state = "dispatched"
                 req.job_id = job.id
@@ -1036,7 +1079,7 @@ class Coordinator:
 
     def _submit(
         self, robot_id: str, kind: str, work: Callable[[Job], Awaitable[dict]],
-        *, requires_servos: bool = False,
+        *, requires_servos: bool = False, origin: str | None = None,
     ) -> Job:
         self.robot(robot_id)
         self._require_live_permit(robot_id)
@@ -1070,6 +1113,7 @@ class Coordinator:
             kind,
             _motion_epoch=epoch,
             _motion_toggle_generation=toggle_generation,
+            _origin=origin,
         )
         if self.settings.mode == "hardware" and kind == "navigate":
             job._body_boot = self.spatial.state(robot_id).body_boot
@@ -1226,6 +1270,7 @@ class Coordinator:
                 job.state = "failed"
                 job.error = str(exc) or type(exc).__name__
             finally:
+                job._cleanup_entered = True
                 # Fence children before cancellation or any awaited terminal HALT.
                 if (job._motion_epoch is not None
                         and self._permit_epoch[job.robot_id] == job._motion_epoch):
@@ -1299,6 +1344,14 @@ class Coordinator:
                     if operation_finished and job.state == "running":
                         job.result = operation_result
                         job.state = "succeeded"
+                    pending_acks = getattr(self, "_pending_stop_acks", None)
+                    if (
+                        not repeated_cancel
+                        and job.state == "cancelled"
+                        and job.error == _PENDING_STOP_ERROR
+                        and (pending_acks is None or pending_acks.get(job.id, 0) == 0)
+                    ):
+                        job.error = "Operator cancelled"
                     if getattr(self, "_fleet_motion_owner", None) == job.id:
                         self._motion_children.pop(job.id, None)
                         self._fleet_motion_owner = None
@@ -1602,7 +1655,7 @@ class Coordinator:
             if self.settings.mode == "hardware" and not self.settings.voice_vision_tools_enabled:
                 self.permits.pop(robot_id, None)
                 return None
-            return self.dock(robot_id)
+            return self.dock(robot_id, origin="autonomous_low_battery")
         except OperationError:
             self.permits.pop(robot_id, None)
             return None
@@ -1769,7 +1822,7 @@ class Coordinator:
         ):
             raise OperationError("Camera consent revoked during physical operation")
 
-    def dock(self, robot_id: str) -> Job:
+    def dock(self, robot_id: str, *, origin: str | None = None) -> Job:
         """Permit-gated camera approach ending BEFORE unqualified charge contacts."""
         robot = self.robot(robot_id)
         if self.dock_inhibited(robot_id):
@@ -1850,6 +1903,7 @@ class Coordinator:
                 job, camera, target_mm, robot.dock_turn_sign,
                 robot.dock_forward_sign, camera_grant=camera_grant,
             ),
+            origin=origin,
         )
 
     def _dock_dispatch_checks(

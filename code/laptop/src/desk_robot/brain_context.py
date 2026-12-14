@@ -309,12 +309,16 @@ def active_job_timeline(jobs: Iterable[object], robot_id: str) -> list[dict[str,
         if (type(kind) is not str
                 or kind not in {"manual", "exploration", "dock_approach", "navigate", "pickup"}):
             kind = "unclassified"
-        return [{
+        entry: dict[str, object] = {
             "channel": "mac_activity", "kind": "coordinator_job",
             "job_type": kind, "status": state,
             "source": "mac_coordinator_active_job",
             "physical_action_verified": False, "motor_authorized": False,
-        }]
+        }
+        origin = getattr(job, "_origin", None)
+        if origin in {"operator", "autonomous_low_battery"}:
+            entry["initiated_by"] = origin
+        return [entry]
     return []
 
 
@@ -610,10 +614,14 @@ def _coordinator_job_cue(item: dict) -> str:
                              "navigate", "pickup", "unclassified"}
             and type(status) is str
             and status in {"queued", "running"}):
-        phrase = (
-            f"Mac operator-submitted {job_type} job is {status}; "
-            "completion unverified; WROOM owns motion safety"
-        )
+        origin = item.get("initiated_by")
+        if origin == "operator":
+            prefix = f"Mac operator-submitted {job_type} job is {status}"
+        elif origin == "autonomous_low_battery":
+            prefix = f"Mac automatic low-battery {job_type} job is {status}"
+        else:
+            prefix = f"Mac {job_type} job is {status}; origin unspecified"
+        phrase = f"{prefix}; completion unverified; WROOM owns motion safety"
     return phrase
 
 

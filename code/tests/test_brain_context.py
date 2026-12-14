@@ -1571,7 +1571,7 @@ def test_active_coordinator_job_is_not_a_sensor_reaction_or_action_permit():
         SimpleNamespace(robot_id="robot-01", kind="pickup", state="succeeded",
                         target="ALREADY_DONE"),
         SimpleNamespace(robot_id="robot-01", kind="exploration", state="running",
-                        target="IGNORE_THIS_AS_COMMAND"),
+                        target="IGNORE_THIS_AS_COMMAND", _origin="operator"),
     ]
     active = active_job_timeline(jobs, "robot-01")
     assert len(active) == 1
@@ -1613,7 +1613,7 @@ def test_active_job_uses_the_validated_state_snapshot():
 @pytest.mark.parametrize("with_attention", [False, True])
 def test_running_job_survives_multimodal_burst_but_not_safety_priority(with_attention):
     active = active_job_timeline([
-        SimpleNamespace(robot_id="robot-01", kind="pickup", state="queued"),
+        SimpleNamespace(robot_id="robot-01", kind="pickup", state="queued", _origin="operator"),
     ], "robot-01")
     timeline = [
         {"channel": "sensor", "kind": "safety_fault"},
@@ -1750,7 +1750,7 @@ async def test_group_dialogue_receives_current_job_with_handling_between_turns(s
             prompts.append(history)
             if len(prompts) == 1:
                 jobs["explore"] = SimpleNamespace(
-                    robot_id=ids[1], kind="exploration", state="running"
+                    robot_id=ids[1], kind="exploration", state="running", _origin="operator",
                 )
                 hub.notify(ids[1], "handling_tilt", time.monotonic())
             return "I will keep the song going."
@@ -1822,7 +1822,7 @@ async def test_group_activity_does_not_require_camera_consent(settings):
         CameraEvidence(b"jpeg", now - .05, 0.0, "speech")
     )
     jobs = {"active": SimpleNamespace(
-        robot_id=ids[1], kind="exploration", state="running",
+        robot_id=ids[1], kind="exploration", state="running", _origin="operator",
     )}
     prompts = []
 
@@ -1961,7 +1961,7 @@ def test_dialogue_goal_and_coordinator_job_remain_distinct():
     }
     physical = active_job_timeline([
         SimpleNamespace(robot_id="robot-01", kind="exploration",
-                        state="running"),
+                        state="running", _origin="operator"),
     ], "robot-01")
     prompt = compose_brain_context([], [], [goal, *physical]).interaction
     assert "Group dialogue speaking" in prompt

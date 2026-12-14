@@ -818,8 +818,16 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             raise HTTPException(404, "Job not found")
         return coordinator().jobs[job_id].data()
 
+    @app.get("/v1/robots/{robot_id}/deferred/{request_id}", dependencies=[Depends(authorize)])
+    async def deferred_status(robot_id: str, request_id: str):
+        try:
+            settings.robot(robot_id)
+            return coordinator().deferred_request(robot_id, request_id).data()
+        except KeyError as exc:
+            raise HTTPException(404, "Deferred motion request not found") from exc
+
     @app.post("/v1/conversation", dependencies=[Depends(operator)])
-    async def conversation(request: ChatRequest):
+    async def conversation(request: ChatRequest, http_request: Request):
         nonlocal group_request_active
         if group_request_active:
             raise HTTPException(409, "A conversation request is already active")
@@ -866,9 +874,35 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             if ((settings.mode == "hardware" and not settings.fleet_text_sharing_enabled)
                     or settings.fleet_sharing_consent_generation != sharing_generation):
                 raise HTTPException(409, "Fleet peer text sharing consent changed during startup")
-            transcript = await owner.run(
-                request.robot_ids, request.topic, request.utterances
-            )
+            run_stop_generation = owner.stop_generation
+            try:
+                transcript = await owner.run(
+                    request.robot_ids, request.topic, request.utterances
+                )
+            except asyncio.CancelledError:
+                interrupted = owner.consume_interrupted_run(
+                    expected_stop_generation=run_stop_generation,
+                )
+                if (
+                    interrupted is None
+                    or getattr(owner, "closed", False)
+                    or owner.speaker_stop_unconfirmed
+                    or getattr(app.state.runtime, "_close_task", None) is not None
+                    or await http_request.is_disconnected()
+                ):
+                    raise
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    current.uncancel()
+                return {
+                    "mode": settings.mode,
+                    "status": "interrupted",
+                    "interrupted": True,
+                    "stop_reason": "conversation_stop",
+                    "transcript": interrupted["transcript"],
+                    "sent_segments": interrupted["sent_segments"],
+                    "physical_playback_verified": False,
+                }
         except KeyError as exc:
             raise HTTPException(404, "Robot not found") from exc
         except RuntimeError as exc:

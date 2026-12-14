@@ -160,6 +160,8 @@ class Conversation:
         # The original speaker task owns this short lived dialogue state.
         self._group_activity_epoch = 0
         self._group_activity: dict[str, dict] = {}
+        self.closed = False
+        self._interrupted_runs: dict[int, tuple[int, dict[str, object]]] = {}
         # A missing entry is NOT a valid revision lease for a configured
         # pet. Initialize per-pet owners before any authenticated read-only
         # voice tool is allowed to inspect private memory.
@@ -1369,8 +1371,42 @@ class Conversation:
                                 # delivery failure and must not mask an abort.
                                 self.attention_failures += 1
             finally:
+                if outcome == "interrupted" and self.stop_generation > stop_generation:
+                    self._record_interrupted_run(
+                        robots, transcript, stop_generation=self.stop_generation,
+                    )
                 self.active = None
                 self._active_private_memory_ids = frozenset()
+
+    def _record_interrupted_run(
+        self, robots: list[RobotConfig], transcript: list[dict], *, stop_generation: int,
+    ) -> None:
+        current = asyncio.current_task()
+        if current is None:
+            return
+        if len(self._interrupted_runs) >= 8:
+            self._interrupted_runs.clear()
+        counts = {
+            r.id: int((self._group_activity.get(r.id) or {}).get("sent_segments", 0))
+            for r in robots
+        }
+        self._interrupted_runs[id(current)] = (
+            stop_generation,
+            {"transcript": list(transcript), "sent_segments": counts},
+        )
+
+    def consume_interrupted_run(self, *, expected_stop_generation: int) -> dict[str, object] | None:
+        """Return and clear the interrupted summary for the current STOP-cancelled task."""
+        current = asyncio.current_task()
+        if current is None:
+            return None
+        entry = self._interrupted_runs.pop(id(current), None)
+        if entry is None:
+            return None
+        stop_gen, summary = entry
+        if stop_gen <= expected_stop_generation or self.speaker_stop_unconfirmed:
+            return None
+        return summary
 
     async def say_proactive(
         self, robot: RobotConfig, text: str, *,
