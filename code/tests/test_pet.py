@@ -1257,6 +1257,43 @@ async def test_delayed_operator_quiet_save_cannot_overwrite_newer_choice(fleet, 
     assert (rid in MemoryStore(fleet.memory_dir, [rid]).initial_manual_quiet) is not older
 
 
+@pytest.mark.parametrize("after_commit", [False, True])
+async def test_quiet_release_survives_cancelled_waiter(fleet, monkeypatch, after_commit):
+    from threading import Event
+
+    from desk_robot.runtime import Runtime
+
+    runtime = await Runtime.create(fleet)
+    rid = "robot-01"
+    save = runtime.memory.save_manual_quiet
+    entered, release = Event(), Event()
+
+    def gated(*args, **kwargs):
+        if after_commit:
+            save(*args, **kwargs)
+        entered.set()
+        assert release.wait(5)
+        if not after_commit:
+            save(*args, **kwargs)
+
+    try:
+        assert (await runtime.pet.set_quiet(rid, True))["manual_quiet"]
+        monkeypatch.setattr(runtime.memory, "save_manual_quiet", gated)
+        pending = asyncio.create_task(runtime.pet.set_quiet(rid, False))
+        assert await asyncio.to_thread(entered.wait, 2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert runtime.pet.status(rid)["manual_quiet"]
+        release.set()
+        await asyncio.wait_for(runtime.memory_admission.drain(), 3)
+        assert not runtime.pet.status(rid)["manual_quiet"]
+    finally:
+        release.set()
+        await runtime.close()
+    assert rid not in MemoryStore(fleet.memory_dir, [rid]).initial_manual_quiet
+
+
 async def test_touch_edge_from_real_body_status_creates_memory_and_proactive_reply(fleet, tmp_path):
     class TouchHead:
         def __init__(self):

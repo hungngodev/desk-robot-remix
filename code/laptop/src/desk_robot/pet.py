@@ -1552,10 +1552,23 @@ class PetController:
         def current() -> bool:
             return self._quiet_requests.get(robot_id) is request
 
+        loop = asyncio.get_running_loop()
+
+        def release_quiet() -> None:
+            if current() and state.quiet:
+                state.quiet_changed_at = time.monotonic()
+                state.quiet = False
+
+        def save() -> None:
+            self.memory.save_manual_quiet(robot_id, quiet, can_commit=current)
+            if not quiet:
+                # The admitted write outlives its caller. Queue the live release
+                # on the owner loop before the writer posts its commit receipt.
+                loop.call_soon_threadsafe(release_quiet)
+
         try:
             receipt = await self.conversation.memory_admission.submit_required(
-                request_id=request[0], robot_id=robot_id,
-                write=lambda: self.memory.save_manual_quiet(robot_id, quiet, can_commit=current),
+                request_id=request[0], robot_id=robot_id, write=save,
             )
         except MemoryWriteBackpressure as exc:
             raise OperationError("Could not save quiet preference") from exc
@@ -1563,9 +1576,6 @@ class PetController:
             raise OperationError("Quiet request superseded")
         if not receipt.committed:
             raise OperationError("Could not save quiet preference")
-        if not quiet and state.quiet:
-            state.quiet_changed_at = time.monotonic()
-            state.quiet = False
         return self.status(robot_id)
 
     async def _enter_quiet(self, robot_id: str) -> None:
