@@ -214,6 +214,80 @@ def test_runtime_close_drains_after_urgent_owners(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("pending_read", [False, True])
+@pytest.mark.parametrize("late_failure", [False, True])
+async def test_memory_executor_close_keeps_one_owner_across_deadlines(
+    settings, monkeypatch, pending_read, late_failure,
+):
+    from threading import get_ident
+
+    from desk_robot.runtime import Runtime
+
+    runtime = await Runtime.create(settings)
+    executor = runtime.memory_admission._optional_executor
+    shutdown = executor.shutdown
+    loop_thread = get_ident()
+    entered, release = Event(), Event()
+    calls = []
+
+    def held_shutdown(*args, **kwargs):
+        calls.append(get_ident())
+        assert runtime.coordinator.closed and calls[-1] != loop_thread
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+            if late_failure:
+                raise RuntimeError("late executor failure")
+        shutdown(*args, **kwargs)
+
+    monkeypatch.setattr(executor, "shutdown", held_shutdown)
+    if pending_read:
+        monkeypatch.setattr(runtime.conversation, "has_pending_memory_reads",
+                            lambda: not entered.is_set())
+    real_wait = asyncio.wait
+    retry_started = asyncio.Event()
+
+    async def first_memory_deadline(fs, *, timeout=None, **kwargs):
+        if timeout == 4.0 and runtime.client.is_closed:
+            if not entered.is_set():
+                assert await asyncio.to_thread(entered.wait, 2)
+                return set(), fs
+            retry_started.set()
+        return await real_wait(fs, timeout=timeout, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", first_memory_deadline)
+    try:
+        with pytest.raises(TimeoutError, match="Optional memory writes shutdown unconfirmed"):
+            await runtime.close()
+        assert not runtime.process_shutdown_confirmed
+        drain = runtime._unsettled_memory_drain
+        assert drain is not None and not drain.done()
+        if late_failure:
+            release.set()
+            await real_wait({drain}, timeout=2)
+            assert drain.done()
+            with pytest.raises(RuntimeError, match="late executor failure"):
+                await runtime.close()
+            assert not runtime.process_shutdown_confirmed and len(calls) == 1
+        else:
+            retry = asyncio.create_task(runtime.close())
+            await asyncio.wait_for(retry_started.wait(), 2)
+            retry.cancel()
+            await asyncio.sleep(0)
+            assert not retry.done() and not runtime.process_shutdown_confirmed
+            assert runtime._unsettled_memory_drain is drain
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await retry
+        await runtime.close()
+        await runtime.close()
+        assert runtime.process_shutdown_confirmed and runtime._unsettled_memory_drain is None
+        assert len(calls) == (2 if late_failure else 1)
+    finally:
+        release.set()
+        await asyncio.to_thread(shutdown)
+
+
 def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
     """A write outliving the shutdown deadline stays owned and marks shutdown unconfirmed."""
     from threading import Lock
