@@ -4994,8 +4994,9 @@ static void status_reports_full_width_acquisitions_without_truncation() {
   CHECK(status.find("\"tap_count\":4294967295") != std::string::npos);
   CHECK(status.find("\"age_ms\":[4294967294,4294967294,4294967294]") !=
         std::string::npos);
-  CHECK(status.find("\"setup\":{\"imu\":false,\"lift\":false,\"grip\":false}") !=
+  CHECK(status.find("\"setup\":{\"imu\":false,\"lift\":false,\"grip\":false,\"dir\":false}") !=
         std::string::npos);
+  CHECK(status.size() < desk_robot::kReplyCapacity);
   char small[40]{};
   body.execute("status", 6, UINT32_MAX, small, sizeof(small));
   CHECK(std::string(small) == "ERR status response_too_long");
@@ -5090,7 +5091,62 @@ static void joint_calibration_nvs_and_armlift() {
   CHECK(send(body, "caljawforce 1000 1 2000", 10, true) == "OK caljawforce");
   CHECK(send(body, "caljawcommit", 10, true) == "OK caljawcommit");
   const auto st = send(body, "status", 10);
-  CHECK(st.find("\"setup\":{\"imu\":false,\"lift\":true,\"grip\":true}") != std::string::npos);
+  CHECK(st.find("\"setup\":{\"imu\":false,\"lift\":true,\"grip\":true,\"dir\":false}") != std::string::npos);
+  CHECK(st.size() < desk_robot::kReplyCapacity);
+}
+
+static void directional_clearance_nvs_and_enforcement() {
+  const desk_robot::CliffCalibrationOwner owner{0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};
+  const desk_robot::CliffCalibrationOwner other{0x12, 0x34, 0x56, 0x78, 0x9a, 0xbd};
+  FixedCalibrationStorage<24> store;
+  const desk_robot::DirectionalClearanceLimits dir_limits{{120, 140, 160}, 100};
+  desk_robot::DirectionalClearanceLimits decoded{};
+  CHECK(!desk_robot::read_stored_directional_calibration(store, owner, decoded));
+  CHECK(desk_robot::write_stored_directional_calibration(store, owner, dir_limits));
+  CHECK(desk_robot::read_stored_directional_calibration(store, owner, decoded));
+  CHECK(decoded.side_min_mm[0] == 120 && decoded.side_min_mm[1] == 140 &&
+        decoded.side_min_mm[2] == 160 && decoded.freshness_ms == 100);
+  CHECK(!desk_robot::read_stored_directional_calibration(store, other, decoded));
+  store.bytes[12] ^= 1U;
+  CHECK(!desk_robot::read_stored_directional_calibration(store, owner, decoded));
+
+  desk_robot::CliffGuard guard;
+  CHECK(guard.configure(config()));
+  fresh(guard, 100);
+  desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
+  CHECK(send(body, "rearm", 100, true) == "OK rearm");
+  CHECK(send(body, "caldir 120 140 160 100", 100, false) ==
+        "ERR calibration local_usb_only");
+  CHECK(send(body, "caldir 120 140 160 100", 100, true) == "OK caldir");
+  CHECK(send(body, "caldircommit", 100, true) == "OK caldircommit");
+
+  // Missing side/rear readings reject reverse and turns fail-closed.
+  CHECK(send(body, "arm", 100) == "OK arm");
+  CHECK(send(body, "drive -20 -20 100", 100) == "ERR drive directional_sensor_stale");
+
+  // Provide fresh clear left(0), right(1), rear(2); allow reverse and both turns.
+  for (std::uint8_t lane = 0; lane < 3; ++lane)
+    body.sample_side_range(lane, 300, true, 120);
+  CHECK(send(body, "drive -20 -20 100", 150) == "OK drive left=-20 right=-20 ms=100");
+  CHECK(send(body, "drive -20 20 100", 160) == "OK drive left=-20 right=20 ms=100");
+  CHECK(send(body, "drive 20 -20 100", 170) == "OK drive left=20 right=-20 ms=100");
+
+  // Rear obstacle blocks reverse and turns; side obstacle blocks matching turn only.
+  body.sample_side_range(2, 150, true, 175);
+  CHECK(send(body, "drive -20 -20 100", 180) == "ERR drive directional_clearance_blocked");
+  body.sample_side_range(2, 250, true, 185);
+  body.sample_side_range(0, 100, true, 185);
+  CHECK(send(body, "drive -20 20 100", 190) == "ERR drive directional_clearance_blocked");
+  CHECK(send(body, "drive 20 -20 100", 190) == "OK drive left=20 right=-20 ms=100");
+
+  // Mid-pulse clearance intrusion stops wheels immediately without dropping servos.
+  body.sample_side_range(1, 100, true, 200);
+  body.tick(200);
+  CHECK(body.state().left == 0 && body.state().right == 0 && body.state().servos_attached);
+  const auto st = send(body, "status", 200);
+  CHECK(st.find("\"setup\":{\"imu\":false,\"lift\":false,\"grip\":false,\"dir\":true}") !=
+        std::string::npos);
+  CHECK(st.find("\"motion_certified\":false") != std::string::npos);
   CHECK(st.size() < desk_robot::kReplyCapacity);
 }
 
@@ -5227,6 +5283,8 @@ int main() {
     std::cout << "PASS haptic in-flight and monostable recovery blocks arm and drive\n";
     joint_calibration_nvs_and_armlift();
     std::cout << "PASS NVS joint calibration and independent armlift\n";
+    directional_clearance_nvs_and_enforcement();
+    std::cout << "PASS NVS directional clearance and swept turn gating\n";
   } catch (const std::exception& e) {
     std::cerr << "FAIL " << e.what() << '\n';
     return 1;

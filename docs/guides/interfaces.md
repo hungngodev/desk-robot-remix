@@ -30,7 +30,7 @@ partial JSON.
 | Command | Behavior |
 | --- | --- |
 | `ping` | Link check; does not renew motion authority |
-| `status` | JSON protocol 2: `armed`, `motor.m0/m1`, `servo.lift/grip`, `servo.position_source=commanded`, `setup.imu/lift/grip`, `watchdog_ms`, `drive_ms`, `backend`, `touch`, `extras`, `side_ranges`, `imu`, `safety`, `ranges` |
+| `status` | JSON protocol 2: `armed`, `motor.m0/m1`, `servo.lift/grip`, `servo.position_source=commanded`, `setup.imu/lift/grip/dir`, `watchdog_ms`, `drive_ms`, `backend`, `touch`, `extras`, `side_ranges`, `imu`, `safety`, `ranges` |
 | `aux` | JSON with raw accessory, 1S fuel and independent charger seat signals; never proves charging |
 | `ir` | JSON with independent direct left/right 34-symbol NEC frames, 200ms freshness, matched code and zero movement/charging authority |
 | `arm` | Operator-only wheel and joint session; requires applicable joint setup |

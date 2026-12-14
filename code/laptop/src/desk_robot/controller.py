@@ -274,6 +274,7 @@ class Coordinator:
         self._deferred_robot_generation: dict[str, int] = {}
         self._deferred_dispatch_lock: asyncio.Lock | None = None
         self._deferred_dispatch_task: asyncio.Task | None = None
+        self._last_body_status: dict[str, dict] = {}
 
     def robot(self, robot_id):
         try:
@@ -427,6 +428,7 @@ class Coordinator:
     def _record_local_fault(self, robot_id: str, body: object) -> None:
         if not isinstance(body, dict) or body.get("robot_id") != robot_id:
             return
+        self._last_body_status[robot_id] = body
         safety = body.get("safety")
         if (isinstance(safety, dict) and safety.get("required") is True
                 and safety.get("fault") != "not_required"
@@ -2345,9 +2347,9 @@ class Coordinator:
                 if not 0 <= time.monotonic() - last_live_frame_at <= 2.0:
                     raise OperationError("Pickup visual evidence expired after health check")
 
-        await self._health_for_job(job)
+        body = await self._health_for_job(job)
         self._require_camera_motion_grant(camera_grant)
-        if self._uses_guarded_body_profile(job.robot_id):
+        if not self._directional_clearance_ready(job.robot_id, body):
             precheck, _ = await observe()
             pre_point = c.ground(precheck.center)
             if not c.within(pre_point):
@@ -2422,7 +2424,7 @@ class Coordinator:
                 initial = detection
                 break
             if abs(dx) > c.alignment_tolerance_mm:
-                if self._uses_guarded_body_profile(job.robot_id):
+                if not self._directional_clearance_ready(job.robot_id, body):
                     raise OperationError(
                     (
                         "Pickup refused: guarded WROOM profile prohibits "
@@ -2433,7 +2435,7 @@ class Coordinator:
                 command = f"drive {direction * 20} {-direction * 20} 100"
             else:
                 direction = (1 if dy > 0 else -1) * c.forward_sign
-                if self._uses_guarded_body_profile(job.robot_id) and direction < 0:
+                if not self._directional_clearance_ready(job.robot_id, body) and direction < 0:
                     raise OperationError(
                     (
                         "Pickup refused: guarded WROOM profile prohibits "
@@ -2443,7 +2445,7 @@ class Coordinator:
                 command = f"drive {direction * 20} {direction * 20} 100"
             # Vision and geometry may have taken seconds. Never re-use the
             # pre-camera WROOM fault/IMU/cliff/bumper verdict for a drive.
-            await self._health_for_job(job)
+            body = await self._health_for_job(job)
             if (self.settings.mode == "hardware"
                     and time.monotonic() - visual_received_at > 2.0):
                 raise OperationError("Pickup visual evidence expired before movement")
@@ -2635,11 +2637,20 @@ class Coordinator:
     _STEP_VECTORS = MappingProxyType({(1, 0): 0, (0, 1): 1, (-1, 0): 2, (0, -1): 3})
 
     def _uses_guarded_body_profile(self, robot_id: str) -> bool:
-        """All currently supported WROOM hardware profiles prohibit turns/reverse."""
+        """All currently supported WROOM hardware profiles require qualified clearance."""
         if self.settings.mode != "hardware":
             return False
         backend = self.robot(robot_id).motor_backend
         return backend in (None, "stepper_28byj48", "dc_pwm_guarded")
+
+    def _directional_clearance_ready(
+        self, robot_id: str, body: dict | None = None,
+    ) -> bool:
+        if not self._uses_guarded_body_profile(robot_id):
+            return True
+        sample = body if isinstance(body, dict) else self._last_body_status.get(robot_id)
+        setup = sample.get("setup") if isinstance(sample, dict) else None
+        return isinstance(setup, dict) and setup.get("dir") is True
 
     @classmethod
     def _route_requires_turn(
@@ -2738,7 +2749,7 @@ class Coordinator:
         expected_epoch = route.epoch
         if spatial.state(robot_id).epoch != expected_epoch:
             raise OperationError("Navigation refused: spatial map invalidated")
-        if self._uses_guarded_body_profile(robot_id) and self._route_requires_turn(
+        if not self._directional_clearance_ready(robot_id) and self._route_requires_turn(
             route.cells, initial_heading=chosen_heading, final_heading=route.final_heading,
         ):
             raise OperationError(
@@ -2874,7 +2885,7 @@ class Coordinator:
             if route.epoch != expected_epoch:
                 raise OperationError("Navigation halted: spatial map invalidated during planning")
             cur_heading = observed_heading
-            if self._uses_guarded_body_profile(job.robot_id) and self._route_requires_turn(
+            if not self._directional_clearance_ready(job.robot_id) and self._route_requires_turn(
                 route.cells, initial_heading=cur_heading, final_heading=route.final_heading,
             ):
                 raise OperationError(
@@ -2960,7 +2971,7 @@ class Coordinator:
                 raise OperationError("Navigation halted: voice preempted motion")
 
         def _turn_once(target_heading: int) -> str:
-            if self._uses_guarded_body_profile(job.robot_id):
+            if not self._directional_clearance_ready(job.robot_id):
                 raise OperationError(
                     (
                         "Navigation halted: guarded WROOM profile prohibits "

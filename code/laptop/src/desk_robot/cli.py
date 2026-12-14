@@ -336,7 +336,7 @@ def _build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--port", required=True, help="Exact WROOM USB serial device")
     setup.add_argument(
         "--stage",
-        choices=["imu", "floor", "lift", "jaw", "all"],
+        choices=["imu", "floor", "lift", "jaw", "direction", "all"],
         default="imu",
         help="Setup stage to measure and commit over local USB (default: imu)",
     )
@@ -347,6 +347,10 @@ def _build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--jaw-sign", type=int, choices=[-1, 1], default=None)
     setup.add_argument("--jaw-max-delta", type=int, default=None)
     setup.add_argument("--jaw-baseline", type=int, default=None)
+    setup.add_argument("--dir-left-mm", type=int, default=None)
+    setup.add_argument("--dir-right-mm", type=int, default=None)
+    setup.add_argument("--dir-rear-mm", type=int, default=None)
+    setup.add_argument("--dir-fresh-ms", type=int, default=None)
     demo_help = "Simulate pickup. With two or more robots, also run a group conversation."
     sub.add_parser("demo", help=demo_help, description=demo_help)
     doctor = sub.add_parser("doctor", help="Check local and optional live read-only prerequisites")
@@ -565,7 +569,13 @@ def main() -> None:
     filesystem_diagnostic = None
     try:
         if args.action == "setup":
-            from .body_setup import JawLimits, LiftLimits, run_imu_setup, run_setup
+            from .body_setup import (
+                DirectionalClearanceLimits,
+                JawLimits,
+                LiftLimits,
+                run_imu_setup,
+                run_setup,
+            )
 
             if args.stage == "imu":
                 print(json.dumps(run_imu_setup(args.port), indent=2))
@@ -583,10 +593,30 @@ def main() -> None:
                 if None not in (args.jaw_open, args.jaw_closed, args.jaw_sign, args.jaw_max_delta)
                 else None
             )
+            has_dir_flags = any(
+                x is not None
+                for x in (
+                    args.dir_left_mm,
+                    args.dir_right_mm,
+                    args.dir_rear_mm,
+                    args.dir_fresh_ms,
+                )
+            )
+            dir_limits = (
+                DirectionalClearanceLimits(
+                    left_mm=120 if args.dir_left_mm is None else args.dir_left_mm,
+                    right_mm=120 if args.dir_right_mm is None else args.dir_right_mm,
+                    rear_mm=120 if args.dir_rear_mm is None else args.dir_rear_mm,
+                    freshness_ms=120 if args.dir_fresh_ms is None else args.dir_fresh_ms,
+                )
+                if args.stage == "direction" or has_dir_flags
+                else None
+            )
             print(json.dumps(
                 run_setup(
                     args.port, stage=args.stage,
                     lift_limits=lift_limits, jaw_limits=jaw_limits,
+                    direction_limits=dir_limits,
                 ),
                 indent=2,
             ))

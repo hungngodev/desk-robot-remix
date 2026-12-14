@@ -87,6 +87,7 @@
 #include "StoredCliffCalibration.h"
 #include "StoredImuCalibration.h"
 #include "StoredJointCalibration.h"
+#include "DirectionalClearance.h"
 #include "BerryImu.h"
 #include "StepperDrive.h"
 #include "DcDutyRamp.h"
@@ -315,6 +316,22 @@ bool save_jaw_calibration() {
       "jawsafety", control.jaw_force_limits_configured(),
       control.jaw_force_limits(),
       desk_robot::write_stored_jaw_calibration<Preferences>);
+}
+
+bool load_directional_calibration() {
+  return load_nvs_limits<desk_robot::DirectionalClearanceLimits>(
+      "dirsafety",
+      desk_robot::read_stored_directional_calibration<Preferences>,
+      [](const desk_robot::DirectionalClearanceLimits& limits) {
+        return control.configure_directional_clearance(limits);
+      });
+}
+
+bool save_directional_calibration() {
+  return save_nvs_limits(
+      "dirsafety", control.directional_clearance_configured(),
+      control.directional_clearance_limits(),
+      desk_robot::write_stored_directional_calibration<Preferences>);
 }
 
 #else
@@ -620,6 +637,16 @@ void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
         !erase_nvs_namespace("jawsafety")) {
       desk_robot::format_reply(reply, sizeof(reply), "ERR caljawreset nvs_erase_failed");
     }
+    if (completed && local_usb && strcmp(reply, "OK caldircommit") == 0 &&
+        !save_directional_calibration()) {
+      control.invalidate_directional_clearance();
+      erase_nvs_namespace("dirsafety");
+      desk_robot::format_reply(reply, sizeof(reply), "ERR caldircommit nvs_write_failed");
+    }
+    if (completed && local_usb && strcmp(reply, "OK caldirreset") == 0 &&
+        !erase_nvs_namespace("dirsafety")) {
+      desk_robot::format_reply(reply, sizeof(reply), "ERR caldirreset nvs_erase_failed");
+    }
 #else
     (void)local_usb;
 #endif
@@ -755,6 +782,11 @@ void setup() {
     Serial.println("OK jaw_force_limits_loaded");
   } else {
     Serial.println("WARN jaw_force_limits_unqualified jaw_locked");
+  }
+  if (load_directional_calibration()) {
+    Serial.println("OK directional_clearance_loaded");
+  } else {
+    Serial.println("WARN directional_clearance_unqualified forward_only");
   }
   // The same upstream Wire bus can read WHO_AM_I from the owned BerryIMU
   // before motion is ever enabled. No IMU driver, sensor fusion, second

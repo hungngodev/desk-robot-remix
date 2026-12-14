@@ -221,6 +221,33 @@ void BodyControl::invalidate_jaw_force_limits() {
   jaw_calibration_stage_mask_ = 0;
 }
 
+bool BodyControl::configure_directional_clearance(
+    const DirectionalClearanceLimits& limits) {
+  if (dir_clearance_configured_ || state_.armed || state_.servos_attached ||
+      !valid_directional_clearance_limits(limits)) {
+    return false;
+  }
+  dir_limits_ = limits;
+  dir_clearance_configured_ = true;
+  return true;
+}
+
+void BodyControl::invalidate_directional_clearance() {
+  force_disarm();
+  dir_limits_ = DirectionalClearanceLimits{};
+  dir_clearance_configured_ = false;
+  dir_calibration_stage_ = DirectionalClearanceLimits{};
+  dir_calibration_staged_ = false;
+}
+
+DirectionalVerdict BodyControl::current_directional_verdict(
+    int left, int right, std::uint32_t now_ms) const noexcept {
+  return evaluate_directional_clearance(
+      left, right, dir_clearance_configured_, dir_limits_,
+      state_.side_mm, state_.side_at_ms, state_.side_present,
+      state_.side_valid, now_ms);
+}
+
 bool BodyControl::jaw_target_within_limits(int target) const {
   if (!jaw_limits_configured_) return false;
   const int low = jaw_limits_.open_deg < jaw_limits_.closed_deg ?
@@ -1271,6 +1298,12 @@ void BodyControl::tick(std::uint32_t now_ms) {
     state_.right = 0;
     drive_duration_ms_ = 0;
   }
+  if (guarded_motion_profile() && drive_remaining(now_ms) != 0 &&
+      (state_.left != 0 || state_.right != 0) &&
+      current_directional_verdict(state_.left, state_.right, now_ms) !=
+          DirectionalVerdict::Allow) {
+    stop_motion();
+  }
   if (!state_.servos_attached) return;
   // If the jaw feedback disappears AFTER a valid command, freeze
   // the target before the next servo ramp. Leave PWM attached to retain
@@ -1454,6 +1487,61 @@ void BodyControl::handle_joint_calibration(
   format_reply(reply, capacity, "OK caljawcommit");
 }
 
+void BodyControl::handle_directional_calibration(
+    const char* command, char* const* tokens, char* reply, std::size_t capacity) {
+  if (std::strcmp(command, "caldirreset") == 0) {
+    invalidate_directional_clearance();
+    format_reply(reply, capacity, "OK caldirreset");
+    return;
+  }
+  if (std::strcmp(command, "caldirabort") == 0) {
+    dir_calibration_stage_ = DirectionalClearanceLimits{};
+    dir_calibration_staged_ = false;
+    format_reply(reply, capacity, "OK caldirabort");
+    return;
+  }
+  if (dir_clearance_configured_) {
+    format_reply(reply, capacity, "ERR %s reset_before_update", command);
+    return;
+  }
+  if (std::strcmp(command, "caldir") == 0) {
+    int vals[4]{};
+    for (unsigned i = 0; i < 4; ++i) {
+      if (!parse_integer(tokens[i + 1], vals[i])) {
+        format_reply(reply, capacity, "ERR caldir integer_required");
+        return;
+      }
+    }
+    if (vals[0] < 0 || vals[1] < 0 || vals[2] < 0 || vals[3] < 0) {
+      format_reply(reply, capacity, "ERR caldir out_of_range");
+      return;
+    }
+    DirectionalClearanceLimits candidate{};
+    for (unsigned i = 0; i < 3; ++i)
+      candidate.side_min_mm[i] = static_cast<std::uint16_t>(vals[i]);
+    candidate.freshness_ms = static_cast<std::uint16_t>(vals[3]);
+    if (!valid_directional_clearance_limits(candidate)) {
+      format_reply(reply, capacity, "ERR caldir out_of_range");
+      return;
+    }
+    dir_calibration_stage_ = candidate;
+    dir_calibration_staged_ = true;
+    format_reply(reply, capacity, "OK caldir");
+    return;
+  }
+  if (!dir_calibration_staged_) {
+    format_reply(reply, capacity, "ERR caldircommit incomplete_stage");
+    return;
+  }
+  if (!configure_directional_clearance(dir_calibration_stage_)) {
+    format_reply(reply, capacity, "ERR caldircommit invalid_limits");
+    return;
+  }
+  dir_calibration_stage_ = DirectionalClearanceLimits{};
+  dir_calibration_staged_ = false;
+  format_reply(reply, capacity, "OK caldircommit");
+}
+
 void BodyControl::execute(const char* line, std::size_t length,
                           std::uint32_t now_ms, char* reply,
                           std::size_t capacity, bool local_safety_rearm,
@@ -1508,8 +1596,15 @@ void BodyControl::execute(const char* line, std::size_t length,
   const bool joint_calibration = callift || calliftcommit || calliftabort ||
       calliftreset || caljaw || caljawforce || caljawcommit ||
       caljawabort || caljawreset;
+  const bool caldir = std::strcmp(command, "caldir") == 0;
+  const bool caldircommit = std::strcmp(command, "caldircommit") == 0;
+  const bool caldirabort = std::strcmp(command, "caldirabort") == 0;
+  const bool caldirreset = std::strcmp(command, "caldirreset") == 0;
+  const bool dir_calibration =
+      caldir || caldircommit || caldirabort || caldirreset;
   const bool calibration = calfloor || calfront || calfresh || calcommit ||
-                           calabort || imu_calibration || joint_calibration;
+                           calabort || imu_calibration || joint_calibration ||
+                           dir_calibration;
   if (!(drive || lift || grip || arm || rearm || disarm || stop || keepalive || ping || status || aux || ir || optics || pose || halt || calibration)) {
     // Do not interpolate attacker-controlled input into reply lines.
     format_reply(reply, capacity, "ERR input unknown_command");
@@ -1519,8 +1614,9 @@ void BodyControl::execute(const char* line, std::size_t length,
       ((lift || grip || calfresh) && count != 2) ||
       ((calfront || callift || caljaw) && count != 3) ||
       ((calfloor || calimu || calimubounds || caljawforce) && count != 4) ||
+      (caldir && count != 5) ||
       (!(drive || lift || grip || calfloor || calfront || calfresh ||
-         calimu || calimubounds || callift || caljaw || caljawforce) &&
+         calimu || calimubounds || callift || caljaw || caljawforce || caldir) &&
        count != 1)) {
     format_reply(reply, capacity, "ERR %s bad_arguments", command);
     return;
@@ -1618,6 +1714,10 @@ void BodyControl::execute(const char* line, std::size_t length,
     }
     if (joint_calibration) {
       handle_joint_calibration(command, tokens, reply, capacity);
+      return;
+    }
+    if (dir_calibration) {
+      handle_directional_calibration(command, tokens, reply, capacity);
       return;
     }
     if (imu_calibration) {
@@ -2098,7 +2198,7 @@ void BodyControl::execute(const char* line, std::size_t length,
         "{\"armed\":%s,\"motor\":{\"m0\":%d,\"m1\":%d},"
         "\"servo\":{\"lift\":%d,\"grip\":%d,\"lift_target\":%d,"
         "\"grip_target\":%d,\"settled\":%s,\"attached\":%s,\"position_source\":\"commanded\"},"
-        "\"setup\":{\"imu\":%s,\"lift\":%s,\"grip\":%s},"
+        "\"setup\":{\"imu\":%s,\"lift\":%s,\"grip\":%s,\"dir\":%s},"
         "\"watchdog_ms\":%lu,\"drive_ms\":%lu,\"protocol\":2,"
         "\"backend\":\"%s\",\"touch\":{\"active\":%s,\"count\":%lu,\"tap_count\":%lu,\"double_count\":%lu,\"hold_count\":%lu},\"extras\":{\"mask\":%u,\"bumper\":%s,\"bumps\":%lu,\"reed\":%s,\"reed_count\":%lu,\"pir\":%s,\"pir_count\":%lu,\"cap\":%u,\"cap_ok\":%s,\"cap_events\":%lu},\"side_ranges\":{\"mm\":[%u,%u,%u],\"age_ms\":[%lu,%lu,%lu],\"sample_ms\":[%lu,%lu,%lu],\"boot_id\":%lu,\"present_mask\":%u,\"valid_mask\":%u,\"motion_certified\":false},\"imu\":{\"family\":%u,\"gyro_id\":%u,\"aux_id\":%u,\"valid\":%s,\"acc\":[%d,%d,%d],\"gyro\":[%d,%d,%d],\"temp_raw\":%d,\"temp_valid\":%s,\"low_g_valid\":%s,\"low_g_irq\":%s,\"low_g_seq\":%lu,\"age_ms\":%lu,\"sample_ms\":%lu,\"boot_id\":%lu},\"safety\":{\"required\":%s,\"ready\":%s,"
         "\"fault\":\"%s\",\"sensor\":%u},\"ranges\":{\"mm\":[%u,%u,%u,%u,%u],"
@@ -2111,6 +2211,7 @@ void BodyControl::execute(const char* line, std::size_t length,
         imu_attitude_configured_ ? "true" : "false",
         lift_limits_configured_ ? "true" : "false",
         jaw_limits_configured_ ? "true" : "false",
+        dir_clearance_configured_ ? "true" : "false",
         static_cast<unsigned long>(watchdog_remaining(now_ms)),
         static_cast<unsigned long>(drive_remaining(now_ms)),
         profile_ == BodyProfile::StepperGuarded ? "stepper_28byj48" :
@@ -2435,12 +2536,17 @@ void BodyControl::execute(const char* line, std::size_t length,
       // physical coverage and stopping clearance are explicitly qualified.
       // Rejecting a live direction change stops both wheels immediately.
       // It does NOT renew the 500 ms control lease or release grasp PWM.
-      if (guarded_motion_profile() &&
-          (first < 0 || second < 0 || first != second)) {
-        stop_motion();
-        format_reply(reply, capacity,
-                      "ERR drive directional_clearance_unqualified");
-        return;
+      if (guarded_motion_profile()) {
+        const auto verdict = current_directional_verdict(first, second, now_ms);
+        if (verdict != DirectionalVerdict::Allow) {
+          stop_motion();
+          const char* reason =
+              verdict == DirectionalVerdict::SensorStale ? "directional_sensor_stale" :
+              verdict == DirectionalVerdict::ClearanceBlocked ? "directional_clearance_blocked" :
+                                                                "directional_clearance_unqualified";
+          format_reply(reply, capacity, "ERR drive %s", reason);
+          return;
+        }
       }
       if (guarded_motion_profile() && (first != 0 || second != 0) &&
           (lift_moving || grip_moving)) {

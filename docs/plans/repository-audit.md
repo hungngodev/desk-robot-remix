@@ -36,7 +36,7 @@ separate. Normal operation uses Motion, Camera and Mic Mute.
 | 10 | Selected stepper's actual independent rail cutoff and current acquisition | Pending; ULN2003 has no enable input; DC tests do not establish this. |
 | 11 | Production encoder/yaw/odometry setup and startup | Pending; existing classes are not configured by startup. |
 | 12 | Estimated odometry with uncertainty and external anchoring | Pending; remove unattainable manual traction attestation requirement. |
-| 13 | Direction-specific reverse/turn swept-footprint protection | Pending; replace blanket refusal through actual ranging/output owner. |
+| 13 | Direction-specific reverse/turn swept-footprint protection | `DirectionalClearance.h` (`DIR1` in `"dirsafety"` via USB `caldir*`), continuous enforcement in `BodyControl::tick()`/`execute()`, `setup.dir`, `cli.py --stage direction`, `readiness.py` (`turn_reverse`), and `controller.py` turn qualification shipped (`side_ranges.motion_certified` remains `false`). |
 | 14 | Reachable optional sensor collection, consent and useful events | NFC manual gate removed; PN532 enable and paw consent routes still missing. |
 | 15 | Real clock mapping, stationary capture, pose pairing and buffer ownership | Pending. |
 | 16 | Production map/grid/projection/range ingestion and durable setup | Pending; current binding methods lack production callers. |

@@ -3,9 +3,11 @@ import json
 
 import pytest
 from desk_robot.body_setup import (
+    DirectionalClearanceLimits,
     FloorSetupOptions,
     JawLimits,
     LiftLimits,
+    configure_directional_clearance,
     configure_floor,
     configure_imu,
     configure_jaw,
@@ -117,7 +119,7 @@ def test_setup_cli_works_without_loading_network_credentials(settings, monkeypat
     "calimureset", "calimu 0 0 16384", "calimubounds 789 12288 20480", "calimucommit",
     "calfloor 0 40 65", "calfront 150 1000", "calfresh 100", "calcommit",
     "callift 70 115", "calliftcommit", "caljaw 65 105", "caljawforce 1420 1 1200",
-    "caljawcommit",
+    "caljawcommit", "caldir 120 140 160 100", "caldircommit",
 ])
 def test_network_command_grammar_cannot_reconfigure_imu(command):
     from desk_robot.command_framing import validate_command
@@ -137,6 +139,18 @@ def test_guided_floor_lift_and_jaw_setup_with_measured_adc_baseline():
     assert jaw_res["baseline_adc"] == 1420
     assert port.writes[-4:] == [
         "caljawreset", "caljaw 65 105", "caljawforce 1420 1 1500", "caljawcommit",
+    ]
+    dir_res = configure_directional_clearance(
+        port, DirectionalClearanceLimits(110, 125, 150, 95),
+    )
+    assert dir_res == {
+        "stage": "direction",
+        "saved": True,
+        "side_min_mm": [110, 125, 150],
+        "freshness_ms": 95,
+    }
+    assert port.writes[-3:] == [
+        "caldirreset", "caldir 110 125 150 95", "caldircommit",
     ]
 
 
@@ -174,3 +188,26 @@ def test_command_framing_and_simulator_support_independent_armlift():
     asyncio.run(head.command("lift 100"))
     with pytest.raises(Exception, match="Actuator disarmed"):
         asyncio.run(head.command("grip 100"))
+
+
+def test_setup_cli_routes_direction_stage(monkeypatch, capsys):
+    from desk_robot import body_setup, cli
+    from desk_robot.body_setup import DirectionalClearanceLimits
+
+    calls = []
+    monkeypatch.setattr(cli, "load_settings", lambda _: pytest.fail("USB setup needs no TOML"))
+    monkeypatch.setattr(cli, "load_env", lambda _: pytest.fail("USB setup needs no network token"))
+    monkeypatch.setattr(
+        body_setup, "run_setup",
+        lambda port, **kw: calls.append((port, kw)) or {"stage": kw["stage"], "saved": True},
+    )
+    monkeypatch.setattr("sys.argv", [
+        "desk-robot", "setup", "--port", "/dev/cu.usbserial0",
+        "--stage", "direction", "--dir-left-mm", "110",
+        "--dir-right-mm", "130", "--dir-rear-mm", "160", "--dir-fresh-ms", "90",
+    ])
+    cli.main()
+    assert calls[0][0] == "/dev/cu.usbserial0"
+    assert calls[0][1]["stage"] == "direction"
+    assert calls[0][1]["direction_limits"] == DirectionalClearanceLimits(110, 130, 160, 90)
+    assert json.loads(capsys.readouterr().out) == {"stage": "direction", "saved": True}
