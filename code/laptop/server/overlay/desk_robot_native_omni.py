@@ -184,6 +184,21 @@ _stop_latency_recorder = (
 _overlap_arbiter = (
     OverlapDecisionArbiter() if OverlapDecisionArbiter is not None else None
 )
+# The candidate can retire before its urgent STOP finishes, even across model EOF.
+_overlap_deadlines: dict[str, tuple["NativeOmniSession", asyncio.Task]] = {}
+
+
+def _overlap_stop_pending() -> bool:
+    return any(not task.done() for _, task in _overlap_deadlines.values())
+
+
+def _may_release_decoder(session: NativeOmniSession) -> bool:
+    import desk_robot_bridge as bridge
+    # A retired session may release its own lease. Clearing uncertainty
+    # additionally requires the same authenticated connection at publication.
+    return (_sessions.get(session.device, session) is session
+            and (_output_owner_unverified != session.device
+                 or bridge.connections.get(session.device) is session.conn))
 
 
 def passive_speech_allowed(robot_id: str | None = None) -> bool:
@@ -761,10 +776,18 @@ class NativeOmniSession:
                 self._overlap_timer = None
             if self.closed or self._active_overlap_key != key:
                 return
+            previous = _overlap_deadlines.get(self.device)
+            if previous is not None and not previous[1].done():
+                self.fail("Previous overlap STOP still pending")
+                return
             task = loop.create_task(self._handle_overlap_deadline(key))
             self._overlap_deadline_task = task
+            owner = (self, task)
+            _overlap_deadlines[self.device] = owner
 
             def _cleanup(done: asyncio.Task) -> None:
+                if _overlap_deadlines.get(self.device) is owner:
+                    del _overlap_deadlines[self.device]
                 if self._overlap_deadline_task is done:
                     self._overlap_deadline_task = None
                 if not done.cancelled():
@@ -3789,12 +3812,14 @@ class NativeOmniSession:
     def _request_worker_cancellation(self) -> list[asyncio.Task]:
         self._cancel_overlap_timer()
         workers = [*self._tasks, *self._pending_cancels]
-        if self._overlap_deadline_task is not None:
-            workers.append(self._overlap_deadline_task)
         current = asyncio.current_task()
         for task in workers:
             if task is not current and not task.done() and not task.cancelling():
                 task.cancel()
+        # Drain an already committed flush; model EOF must not cancel that STOP.
+        deadline = _overlap_deadlines.get(self.device)
+        if deadline is not None and deadline[0] is self and deadline[1] is not current:
+            workers.append(deadline[1])
         return workers
 
     async def _cancel_workers(self, workers: list[asyncio.Task] | None = None) -> None:
@@ -3909,10 +3934,7 @@ class NativeOmniSession:
             _external_speaker_owner == self.device
             and _external_speaker_connection is self.conn
         )
-        stop_confirmed = (
-            not self.conn.client_is_speaking
-            and _output_owner_unverified != self.device
-        )
+        stop_confirmed: bool | None = None  # No send: recheck uncertainty under the owner lock.
         cancelled_during_stop = False
         try:
             if (self.conn.client_is_speaking
@@ -3931,9 +3953,6 @@ class NativeOmniSession:
                         if bridge.connections.get(self.device) is not self.conn:
                             raise RuntimeError("Old head cannot confirm native STOP")
                         if not self.conn.client_is_speaking:
-                            stop_confirmed = (
-                                _output_owner_unverified != self.device
-                            )
                             return
                         await asyncio.wait_for(
                             self.conn.websocket.send(json.dumps({
@@ -3971,7 +3990,9 @@ class NativeOmniSession:
             )[:140]
             _retry_after[self.device] = time.monotonic() + 15.0
         async with _output_owner_lock:
-            if external_mac_owns_decoder:
+            if stop_confirmed is None:
+                stop_confirmed = _output_owner_unverified != self.device
+            if external_mac_owns_decoder or (stop_confirmed and not _may_release_decoder(self)):
                 # A Mac lease might finish while this task is waiting.
                 # Neither completion nor failure belongs to native
                 # cleanup. Preserve the Mac STOP outcome as reported by
@@ -4148,6 +4169,8 @@ async def begin_external_speech(conn, *, passive: bool = False) -> bool:
         async def recover_uncertain_decoder() -> bool:
             global _output_owner, _output_owner_unverified
             async with _speaker_handoff_lock:
+                if _overlap_stop_pending():
+                    return False
                 if _output_owner_unverified != conn.device_id:
                     return True  # Another authenticated STOP already recovered it.
                 sent = await _send_checked_tts_stop(
@@ -4180,7 +4203,7 @@ async def begin_external_speech(conn, *, passive: bool = False) -> bool:
     session = _sessions.get(conn.device_id)
     async with _output_owner_lock:
         if (_external_speaker_owner is not None or _output_owner is not None
-                or _output_owner_unverified is not None
+                or _output_owner_unverified is not None or _overlap_stop_pending()
                 or bridge.human_speech_active()
                 or (session is not None and not session.closed
                     and (session._user_was_talking
@@ -4296,7 +4319,7 @@ async def claim_speaker(
     import desk_robot_bridge as bridge
     async with _speaker_handoff_lock:
         async with _output_owner_lock:
-            if _output_owner_unverified is not None:
+            if _output_owner_unverified is not None or _overlap_stop_pending():
                 # Reusing the same device ID is not physical STOP evidence.
                 # The reconnect path must flush the new authenticated head.
                 return False
@@ -4340,7 +4363,7 @@ async def claim_speaker(
         async with _output_owner_lock:
             # Human VAD or a Mac group speaker may have claimed the floor
             # while the old head was flushing. No stale grant survives.
-            if (_output_owner_unverified is not None
+            if (_output_owner_unverified is not None or _overlap_stop_pending()
                     or bridge.human_speech_active()
                     or _external_speaker_owner is not None
                     or bridge.lease_stopping
@@ -4399,7 +4422,7 @@ async def flush_head(
                         and _output_owner_unverified in (None, session.device)):
                     _output_owner = session.device
                     _output_owner_unverified = session.device
-            else:
+            elif _may_release_decoder(session):
                 if _output_owner == session.device:
                     _output_owner = None
                 if _output_owner_unverified == session.device:

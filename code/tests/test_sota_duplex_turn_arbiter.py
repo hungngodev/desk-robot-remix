@@ -1306,6 +1306,112 @@ async def test_native_overlap_ambiguous_silence_and_punctuation_fire_bounded_dea
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["sent", "failed", "cancelled", "replaced"])
+async def test_overlap_flush_holds_speaker_through_model_eof(monkeypatch, outcome):
+    native, bridge = _load_native(monkeypatch, bridge=_load_bridge(monkeypatch))
+    session, conn, _ = _make_overlap_test_session(native, bridge)
+    peer, other, peer_packets = _make_overlap_test_session(
+        native, bridge, device_id="mac-02", session_id="other",
+    )
+    other.client_is_speaking = False
+    entered, release, cleaning = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def held_stop(packet):
+        assert json.loads(packet)["flush"]
+        entered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await release.wait()
+            raise
+        if outcome == "failed":
+            raise OSError("lost transport")
+
+    initial_send = conn.websocket.send
+    conn.websocket.send = held_stop
+    assert session.note_voice_overlap(deadline_s=0) == "pending_overlap"
+    conn.client_is_speaking = False  # Ordinary STOP already sent, decoder flush outstanding.
+    await asyncio.wait_for(entered.wait(), 1)
+    session._socket = _model_socket(native, [])
+    await session._run_model_receiver()
+    shutdown = asyncio.create_task(session._shutdown())
+    try:
+        await asyncio.sleep(0)
+        assert not shutdown.done()
+        (deadline,) = session._request_worker_cancellation()
+        assert not deadline.cancelling()
+        if outcome == "cancelled":
+            deadline.cancel()
+            await asyncio.wait_for(cleaning.wait(), 1)
+            assert session._request_worker_cancellation() == [deadline]
+            assert deadline.cancelling() == 1
+        if outcome == "replaced":
+            replacement, conn, _ = _make_overlap_test_session(native, bridge, session_id="new")
+            assert not replacement._request_worker_cancellation()
+        assert not await native.begin_external_speech(other)
+        assert not await native.claim_speaker(peer)
+        assert not peer_packets
+    finally:
+        release.set()
+        await shutdown
+
+    assert deadline.done()
+    if outcome != "sent":
+        assert native._output_owner_unverified == session.device
+        assert not await native.begin_external_speech(other)
+        if outcome != "replaced":
+            conn.websocket.send = initial_send
+        await native.send_external_urgent_stop(conn)
+    assert await native.begin_external_speech(other)
+    await native.end_external_speech(other)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["failed", "new_session", "unregistered", "clean_reconnect"])
+async def test_overlap_completion_rechecks_decoder_owner(monkeypatch, order):
+    native, bridge = _load_native(monkeypatch, bridge=_load_bridge(monkeypatch))
+    session, conn, _ = _make_overlap_test_session(native, bridge)
+    if order == "failed":
+        async def lost_stop(packet):
+            raise OSError("lost transport")
+        conn.websocket.send = lost_stop
+
+    waiting = asyncio.Queue()
+    lock = native._output_owner_lock
+    acquire = lock.acquire
+
+    async def queued_acquire():
+        waiting.put_nowait(asyncio.current_task())
+        return await acquire()
+
+    async with lock:
+        monkeypatch.setattr(lock, "acquire", queued_acquire)
+        assert session.note_voice_overlap(deadline_s=0) == "pending_overlap"
+        conn.client_is_speaking = False
+        deadline = await asyncio.wait_for(waiting.get(), 1)
+        if order == "failed":
+            shutdown = asyncio.create_task(session._shutdown())
+            assert await asyncio.wait_for(waiting.get(), 1) is shutdown
+        else:
+            native._output_owner = session.device
+            if order == "new_session":
+                _make_overlap_test_session(native, bridge, session_id="new")
+            else:
+                bridge.unregister(conn)
+            if order == "clean_reconnect":
+                bridge.register(SimpleNamespace(device_id=session.device))
+            else:
+                native._output_owner_unverified = session.device
+    if order == "failed":
+        await shutdown
+    else:
+        await deadline
+    expected = None if order == "clean_reconnect" else session.device
+    assert native._output_owner == native._output_owner_unverified == expected
+
+
+@pytest.mark.asyncio
 async def test_native_overlap_exact_deadline_repeated_resolution_and_late_transcript(monkeypatch):
     from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
 
