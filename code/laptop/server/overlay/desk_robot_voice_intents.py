@@ -307,6 +307,9 @@ def _match_voice_context(
             r"(?:can you )?recall anything)(?: (?:from|about) yesterday)?",
             polite,
         )
+        if generic and polite.endswith(" yesterday"):
+            # Keep the calendar constraint through the existing signed question field.
+            return {"question": "Do you remember yesterday?"}
         return {} if generic else {"question": text[:240]}
     return None
 

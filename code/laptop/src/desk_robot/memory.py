@@ -96,21 +96,23 @@ _VOICE_RECALL_PREFIX = re.compile(
 )
 
 
-def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
-    """Separate who spoke from pet ownership before FTS removes the question."""
+def voice_recall_scope(query: str | None) -> tuple[str | None, str | None, bool]:
+    """Separate speaker, topic and a date-only yesterday request before FTS."""
     if query is None:
-        return None, None
+        return None, None, False
     _validate_memory_text(query, 240, "Bounded memory question and limit required")
     text = query.casefold().strip()
     wrapper = _VOICE_RECALL_PREFIX.match(text)
+    if wrapper and text[wrapper.end():].strip(" ?!.,") in ("yesterday", "from yesterday"):
+        return wrapper.lastgroup, None, True
     if wrapper and wrapper.lastgroup:
         # Only the bare question means recent. Even an explicit topic with
         # no searchable terms must go through normal no-match handling.
         if not text[wrapper.end(wrapper.lastgroup):].strip(" ?!.,"):
-            return wrapper.lastgroup, None
+            return wrapper.lastgroup, None, False
         if wrapper.lastgroup == "human":
-            return "human", query
-    return None, query
+            return "human", query, False
+    return None, query, False
 
 
 def _fts_query(text: str) -> str:
@@ -1365,6 +1367,7 @@ class MemoryStore:
     def recent(
         self, robot_id: str, *, limit: int = 12, own_only: bool = False,
         speech_scope: str | None = None,
+        observed_window: tuple[float, float] | None = None,
     ) -> list[Memory]:
         if type(limit) is not int or not 1 <= limit <= 50:
             raise ValueError("Limit must be 1..50")
@@ -1372,7 +1375,8 @@ class MemoryStore:
             raise ValueError("own_only must be a bool")
         if speech_scope not in (None, "human", "conversation"):
             raise ValueError("Invalid speech scope")
-        max_observed = time.time() + 60.0
+        start, end = observed_window if observed_window is not None else (0.0, None)
+        bounds = (max(start, 0.0), time.time() + 60.0, end, end)
         with self._connect(robot_id) as db:
             if speech_scope:
                 # The native recent answer has two slots. Take the newest
@@ -1381,34 +1385,34 @@ class MemoryStore:
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= 0 AND observed_at <= ?
+                       WHERE observed_at BETWEEN ? AND ? AND (? IS NULL OR observed_at < ?)
                          AND (kind='heard_human'
                               OR (? AND kind IN ('own_utterance','peer_utterance')))
                          AND (? OR (witnessed=1 AND source_robot=? AND kind!='peer_utterance'))
                        ORDER BY row_number() OVER (
                            PARTITION BY kind='heard_human' ORDER BY observed_at DESC,event_id DESC
                        ),observed_at DESC,event_id DESC LIMIT ?""",
-                    (max_observed, speech_scope == "conversation", not own_only, robot_id, limit),
+                    (*bounds, speech_scope == "conversation", not own_only, robot_id, limit),
                 ).fetchall()
             elif own_only:
                 rows = db.execute(
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= 0 AND observed_at <= ?
+                       WHERE observed_at BETWEEN ? AND ? AND (? IS NULL OR observed_at < ?)
                        AND witnessed=1 AND source_robot=?
                        AND kind NOT IN (?,?,?)
                        ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
-                    (max_observed, robot_id, *PEER_MEMORY_KINDS, limit),
+                    (*bounds, robot_id, *PEER_MEMORY_KINDS, limit),
                 ).fetchall()
             else:
                 rows = db.execute(
                     """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
                               COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE observed_at >= 0 AND observed_at <= ?
+                       WHERE observed_at BETWEEN ? AND ? AND (? IS NULL OR observed_at < ?)
                        ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
-                    (max_observed, limit),
+                    (*bounds, limit),
                 ).fetchall()
         return [
             Memory(robot_id, event_id, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,

@@ -392,6 +392,90 @@ def test_live_runtime_registers_per_pet_memory_revision_owners(settings, tokens)
             robot.id: 0 for robot in settings.robots
         }
 
+@pytest.mark.parametrize(("today", "hours"), [("2025-03-10", 23), ("2025-11-03", 25)])
+@pytest.mark.parametrize("sharing", [False, True])
+def test_yesterday_in_native_recall_is_a_local_day_before_limits(
+    fleet, tokens, tmp_path, monkeypatch, today, hours, sharing,
+):
+    import time
+    from datetime import datetime
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from desk_robot import api_memory_routes
+    from desk_robot.api import create_app
+    from desk_robot.memory import MemoryStore
+    from fastapi.testclient import TestClient
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "laptop/server/overlay"))
+    from desk_robot_voice_intents import native_grounded_fact, native_readonly_request
+
+    fleet.voice_memory_tools_enabled = True
+    fleet.fleet_text_sharing_enabled = sharing
+    pet = "robot-01"
+    store = MemoryStore(tmp_path / "episodes", [pet, "robot-02"])
+    runtime = SimpleNamespace(
+        memory=store, multimodal=None, start=AsyncMock(), close=AsyncMock(),
+        conversation=SimpleNamespace(_private_memory_generation={pet: 1}),
+    )
+
+    def remember(key, stamp, kind="conversation", source=pet):
+        assert store.remember(
+            pet, key, key, kind=kind, source_robot=source, witnessed=source == pet,
+            observed_at=stamp,
+        )
+
+    names = {"robot_name": "Pip", "fleet_names": ("Pip", "Dot")}
+
+    def recall(question):
+        route, fields = native_readonly_request(question, **names)
+        assert route == "voice-context"
+        reply = client.get(
+            f"/v1/pet/{pet}/voice-context",
+            params={"query": fields["question"]} if fields else {},
+            headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]},
+        )
+        assert reply.status_code == 200
+        body = reply.json()
+        fact = native_grounded_fact(route, body)
+        return body, [item["event_id"] for item in fact["recollections"]]
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("Mac local timezone required")
+    try:
+        app = create_app(fleet, runtime=runtime)
+        with monkeypatch.context() as local, TestClient(app) as client:
+            local.setenv("TZ", "America/New_York")
+            time.tzset()
+            end = datetime.fromisoformat(today).timestamp()
+            start = end - hours * 3600
+            local.setattr(api_memory_routes, "time", SimpleNamespace(
+                time=lambda: end + 300, monotonic=time.monotonic,
+            ))
+            assert store.set_core_fact(pet, "favorite_color", "blue")
+            remember("before", start - .001)
+            for i in range(6):
+                remember(f"today{i}", end + i)
+            miss, empty = recall("Do you remember yesterday?")
+            assert not empty and not miss["matched"] and miss["selected_core_fact"] is None
+            remember("orchestra", start, "heard_human")
+            remember("reply", end - .001, "own_utterance")
+            remember("peer", end - .002, "peer_report", "robot-02")
+            recent, packed = recall("What do you remember from yesterday?")
+            expected = ["reply", "peer", "orchestra"] if sharing else ["reply", "orchestra"]
+            assert [m["event_id"] for m in recent["memories"]] == expected
+            assert packed == expected[:2]
+            assert recall("What did I say yesterday?")[1] == ["orchestra"]
+            assert recall("What did we discuss yesterday?")[1] == ["reply", "orchestra"]
+            assert recall("Hey Pip, what did I say yesterday?")[1] == ["orchestra"]
+            assert recall("Hey Pip, what did we discuss yesterday?")[1] == ["reply", "orchestra"]
+            assert native_readonly_request("Hey Dot, what did I say yesterday?", **names) is None
+            assert recall("What do you remember?")[1] == ["today5", "today4"]
+            assert recall("Do you remember the orchestra?")[1] == ["orchestra"]
+    finally:
+        time.tzset()
+
+
 @pytest.mark.parametrize(
     ("query", "expected", "matched"),
     [

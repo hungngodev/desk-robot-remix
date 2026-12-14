@@ -10,6 +10,7 @@ import logging
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -425,14 +426,20 @@ def _admit_voice_context(app, settings, request, robot_id, requested_tool_contex
 async def _read_voice_records(memory, robot_id, query, sharing_at_start):
     kwargs = {"own_only": not sharing_at_start, "limit": 6}
     try:
-        scope, query = voice_recall_scope(query)
+        scope, query, yesterday = voice_recall_scope(query)
+        if yesterday:
+            # Resolve both Mac-local midnights before dispatch. A day can be 23 or 25 hours.
+            today = datetime.fromtimestamp(time.time()).replace(
+                hour=0, minute=0, second=0, microsecond=0, fold=0,
+            )
+            kwargs["observed_window"] = ((today - timedelta(days=1)).timestamp(), today.timestamp())
         if scope:
             kwargs["speech_scope"] = scope
         if query is None:
             records = await asyncio.to_thread(memory.recent, robot_id, **kwargs)
         else:
             records = await asyncio.to_thread(memory.search, robot_id, query, **kwargs)
-        return records, query, scope
+        return records, query, scope, yesterday
     except ValueError as exc:
         detail = str(exc)
         if detail != "Bounded memory question and limit required":
@@ -623,11 +630,11 @@ def register_voice_context_route(
         owner, conversation, memory_revision, grant = _admit_voice_context(
             app, settings, request, robot_id, requested_tool_context,
         )
-        records, query, scope = await _read_voice_records(
+        records, query, scope, yesterday = await _read_voice_records(
             app.state.runtime.memory, robot_id, query, grant.sharing_at_start,
         )
-        # Curated preferences are not evidence of who said something.
-        core = [] if scope else await asyncio.to_thread(
+        # An undated preference cannot establish who said something or when.
+        core = [] if scope or yesterday else await asyncio.to_thread(
             app.state.runtime.memory.core_facts, robot_id, limit=8
         )
         core_for_match = core

@@ -3460,8 +3460,15 @@ def test_native_explicit_scene_questions_use_existing_camera_authority(
     ("spoken", "expected"),
     [
         ("Do you remember anything?", {}),
-        ("Do you remember yesterday?", {}),
+        ("Do you remember yesterday?", {"question": "Do you remember yesterday?"}),
+        ("What do you remember from yesterday?", {"question": "Do you remember yesterday?"}),
+        ("Can you recall anything about yesterday?", {"question": "Do you remember yesterday?"}),
         ("What do you remember?", {}),
+        ("Hey Pip, what did I tell you yesterday?", {"question": "what did I tell you yesterday?"}),
+        ("Hey Pip, what did we discuss yesterday?", {"question": "what did we discuss yesterday?"}),
+        ("What did I say about my key yesterday?", {
+            "question": "What did I say about my key yesterday?",
+        }),
         ("Tell me what you remember", {}),
         ("What did I tell you about the green mug?", {
             "question": "What did I tell you about the green mug?",
