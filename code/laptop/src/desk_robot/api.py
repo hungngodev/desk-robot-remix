@@ -153,7 +153,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         mode=settings.mode,
     )
     consumed_tool_receipts: dict[str, float] = {}
-    group_request_active = False
+    group_request: asyncio.Task[object] | None = None
+    group_stop_generation: int | None = None
 
     async def authorize(credentials: HTTPAuthorizationCredentials | None = Depends(security)):
         if (
@@ -819,11 +820,11 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         return coordinator().jobs[job_id].data()
 
     @app.post("/v1/conversation", dependencies=[Depends(operator)])
-    async def conversation(request: ChatRequest):
-        nonlocal group_request_active
-        if group_request_active:
+    async def conversation(request: ChatRequest, http: Request):
+        nonlocal group_request, group_stop_generation
+        if group_request is not None:
             raise HTTPException(409, "A conversation request is already active")
-        group_request_active = True
+        group_request = asyncio.current_task()
         try:
             # Validate first. Human conversation preempts any robot's spontaneous
             # speech, including a robot not in the requested peer subset.
@@ -866,15 +867,43 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             if ((settings.mode == "hardware" and not settings.fleet_text_sharing_enabled)
                     or settings.fleet_sharing_consent_generation != sharing_generation):
                 raise HTTPException(409, "Fleet peer text sharing consent changed during startup")
-            transcript = await owner.run(
-                request.robot_ids, request.topic, request.utterances
-            )
+            try:
+                transcript = await owner.run(
+                    request.robot_ids, request.topic, request.utterances
+                )
+            except asyncio.CancelledError:
+                # Only the matching HTTP STOP may consume the group's cancellation.
+                # Conversation.run has finished cleanup; STOP itself awaits this task.
+                if group_stop_generation is None:
+                    raise
+                # Snapshot this session before a later owner can replace its activity.
+                unconfirmed = owner.speaker_stop_unconfirmed
+                counts = {
+                    robot_id: row["sent_segments"] for robot_id in request.robot_ids
+                    for row in owner.group_activity_timeline(robot_id)
+                    if row["source"] == "mac_operator_group_conversation"
+                    and row["status"] == "interrupted"
+                }
+                if (await http.is_disconnected() or group_request.cancelling() != 1
+                        or owner.stop_generation != group_stop_generation
+                        or not runtime_ready(app.state)
+                        or app.state.runtime.conversation is not owner):
+                    raise
+                group_request.uncancel()
+                if unconfirmed or owner.speaker_stop_unconfirmed:
+                    raise HTTPException(503, "Conversation decoder STOP unconfirmed") from None
+                if len(counts) != len(request.robot_ids):
+                    raise HTTPException(503, "Interrupted speech counts unavailable") from None
+                return {
+                    "mode": settings.mode, "status": "interrupted",
+                    "sent_segments": counts, "physical_playback_verified": False,
+                }
         except KeyError as exc:
             raise HTTPException(404, "Robot not found") from exc
         except RuntimeError as exc:
             raise HTTPException(409, str(exc)) from exc
         finally:
-            group_request_active = False
+            group_request = group_stop_generation = None
         return {
             "mode": settings.mode,
             "transcript": transcript,
@@ -883,7 +912,25 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
 
     @app.post("/v1/conversation/stop", dependencies=[Depends(authorize)])
     async def stop_conversation():
-        await app.state.runtime.conversation.stop()
+        nonlocal group_stop_generation
+        owner = app.state.runtime.conversation
+        target = owner.active
+        # Duplicate HTTP STOPs may join this cancellation, never adopt a VAD stop.
+        if target is not None and target is group_request:
+            cancelling = target.cancelling()
+            if not cancelling or (
+                cancelling == 1 and group_stop_generation == owner.stop_generation
+            ):
+                group_stop_generation = owner.stop_generation + 1
+        elif (target is None and group_request is not None
+              and group_stop_generation == owner.stop_generation):
+            # The owner released the session, but its HTTP caller is still settling.
+            group_stop_generation = owner.stop_generation + 1
+        try:
+            await owner.stop()
+        finally:
+            if target is group_request:
+                group_stop_generation = None
         return {"stopped": True}
 
     return app

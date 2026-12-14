@@ -3165,6 +3165,86 @@ async def test_sensor_memory_brain_conversation_replay_expires_live_cue(
     await pet.close()
 
 
+@pytest.mark.parametrize(
+    "pause", ["first", "second", "partial", "duplicate", "late", "internal", "caller"],
+)
+async def test_group_http_stop_reports_only_its_own_interruption(settings, tokens, monkeypatch, pause):
+    app = create_app(settings)
+    ids = ["robot-01", "robot-02"]
+    body = {"robot_ids": ids, "topic": "Say hello", "utterances": 2}
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Chat:
+        replies = 0
+
+        async def stream_reply(self, history):
+            self.replies += 1
+            if not entered.is_set() and self.replies == (2 if pause == "second" else 1):
+                if pause == "partial":
+                    yield "A first segment."
+                entered.set()
+                await release.wait()
+            yield "Hello!"
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        owner = app.state.runtime.conversation
+        owner.chat = Chat()
+        pending = asyncio.create_task(client.post("/v1/conversation", json=body))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert owner.active is pending
+            if pause in {"internal", "caller"}:
+                if pause == "internal":
+                    await owner.stop()
+                else:
+                    pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+            else:
+                generation = owner.stop_generation
+                if pause == "late":
+                    from starlette.requests import Request
+
+                    check = Request.is_disconnected
+
+                    async def stop_during_check(request):
+                        assert asyncio.current_task() is pending and owner.active is None
+                        again = await asyncio.create_task(client.post("/v1/conversation/stop"))
+                        assert again.status_code == 200 and again.json() == {"stopped": True}
+                        return await check(request)
+
+                    monkeypatch.setattr(Request, "is_disconnected", stop_during_check)
+                stops = await asyncio.gather(*(
+                    client.post("/v1/conversation/stop")
+                    for _ in range(2 if pause == "duplicate" else 1)
+                ))
+                assert all(r.status_code == 200 and r.json() == {"stopped": True} for r in stops)
+                result = await asyncio.wait_for(pending, 3)
+                assert result.status_code == 200
+                if pause in {"duplicate", "late"}:
+                    assert owner.stop_generation == generation + 2
+                sent = int(pause in {"second", "partial"})
+                assert result.json() == {
+                    "mode": "simulation", "status": "interrupted",
+                    "sent_segments": {ids[0]: sent, ids[1]: 0},
+                    "physical_playback_verified": False,
+                }
+                assert [rid for rid, _ in owner.speaker.spoken] == ids[:sent]
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), 3)
+        assert owner.active is None and not owner.session_lock.locked()
+        fresh = await client.post("/v1/conversation", json=body)
+        assert fresh.status_code == 200
+        assert [turn["robot_id"] for turn in fresh.json()["transcript"]] == ids
+
+
 @pytest.mark.parametrize("stop_path", ["api", "internal"])
 def test_group_startup_cannot_outlive_stop(settings, tokens, monkeypatch, stop_path):
     """A pending operator request must not start after an acknowledged STOP."""
