@@ -111,7 +111,7 @@ from .sensor_event_contract import (
     is_finite_number,
     touch_burst_summary,
 )
-from .side_ranging import SideRangeCalibration, SideRangeEvents
+from .side_ranging import SIDE_NAMES, SideRangeCalibration, SideRangeEvents
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .transport import Head, HeadError
 from .vision import OllamaScene, SceneChange, VisualChangeGate
@@ -2155,7 +2155,7 @@ class PetController:
 
     def _notify_sensor(
         self, robot_id: str, kind: str, *, received_at: float | None = None,
-        detail: str | None = None,
+        detail: str | None = None, side: str | None = None,
     ) -> None:
         """One physical event path into the existing adaptive camera owner.
 
@@ -2168,7 +2168,8 @@ class PetController:
         habituation = getattr(state, "session_habituation", None)
         if isinstance(habituation, HabituationWindow):
             # Context only: rejection or decay never blocks sensor delivery.
-            habituation.record(kind, received_at)
+            key = f"{kind}:{side}" if kind == "side_object" and side in SIDE_NAMES else kind
+            habituation.record(key, received_at)
         if kind in {"handling_tilt", "handling_shake", "safety_fault"}:
             spatial = getattr(self, "spatial", None)
             if spatial is not None:
@@ -3395,7 +3396,7 @@ class PetController:
             state.events += 1
             state.last_event = change.description
             state.last_aux_kind = change.kind
-            self._notify_sensor(robot_id, "side_object", received_at=received_at)
+            self._notify_sensor(robot_id, change.kind, received_at=received_at, side=direction)
             if not await PetController._persist_body_observation(self, robot_id, change):
                 continue
             self._consider_speech(
