@@ -26,6 +26,7 @@ from .object_targets import (
 from .route_planner import GridSnapshot, RouteRequest, RouteResult, SafetyEnvelope, plan_route
 from .sensor_event_contract import is_finite_number
 from .spatial_bracket import StationaryBracket, validate_stationary_bracket
+from .spatial_capture import bracket_matches_frame, bracket_matches_sighting
 from .spatial_frames import FrameError, PlanarTransform, odom_base_transform, wrap_yaw_rad
 from .spatial_grid import CELL_MM, GridEvidenceError, RangeCellBatch, SpatialGrid
 from .spatial_memory import SpatialEvidence, SpatialMemory, SpatialSighting
@@ -445,17 +446,20 @@ class SpatialRuntime:
         *,
         event_id: str | None = None,
         spatial_evidence: SpatialEvidence | None = None,
+        stationary_bracket: StationaryBracket | None = None,
     ) -> bool:
         """Record volatile object observation and optionally attach to episodic SQLite row."""
         state = self.states[robot_id]
         if evidence.robot_id != robot_id:
             raise ValueError("Object evidence robot identity mismatch")
-        # No live producer yet proves camera exposure against a stationary
-        # motion bracket. Reject both positive and negative camera claims;
-        # an unproven frame must not enter the route cache or episode store.
-        if self.settings.mode == "hardware" and (
-            evidence.source in ("camera_seen", "camera_not_seen")
-            or spatial_evidence is not None
+        if (
+            self.settings.mode == "hardware"
+            and (evidence.source in ("camera_seen", "camera_not_seen")
+                 or spatial_evidence is not None)
+            and not bracket_matches_sighting(
+                stationary_bracket, robot_id=robot_id,
+                camera_boot=state.camera_boot, evidence=evidence,
+            )
         ):
             return False
         state.observations.append(evidence)
@@ -673,36 +677,28 @@ class SpatialRuntime:
         model_qualified: bool = False,
         safety_clear,
         request_is_current,
+        stationary_bracket: StationaryBracket | None = None,
     ) -> DetectorReceipt:
-        # Match the controller's hardware capture hold at the runtime owner.
-        # A fresh JPEG receipt and current body status cannot establish that
-        # the original exposure avoided wheel motion or camera mount slew.
         if self.settings.mode == "hardware":
-            return DetectorReceipt("rejected", "camera_stationarity_unproven")
+            rejected = bracket_matches_frame(stationary_bracket, frame)
+            if rejected is not None:
+                return DetectorReceipt("rejected", rejected)
         state = self.states[frame.robot_id]
         now_us = self.now_us()
         owner = self.make_owner(frame.robot_id, session_id=session_id, turn_id=turn_id)
         query = ObjectQuery(
-            robot_id=frame.robot_id,
-            label=label,
-            session_id=session_id,
-            turn_id=turn_id,
-            origin_id=state.origin_id,
-            epoch=state.epoch,
-            anchor_id=state.anchor_id,
-            calibration_id=state.calibration_id,
-            camera_boot=state.camera_boot,
-            host_boot_id=self.host_boot_id,
-            camera_grant=self.settings.camera_consent_generation,
-            created_us=min(now_us, frame.captured_us),
-            deadline_us=now_us + 2_000_000,
+            robot_id=frame.robot_id, label=label, session_id=session_id, turn_id=turn_id,
+            origin_id=state.origin_id, epoch=state.epoch, anchor_id=state.anchor_id,
+            calibration_id=state.calibration_id, camera_boot=state.camera_boot,
+            host_boot_id=self.host_boot_id, camera_grant=self.settings.camera_consent_generation,
+            created_us=min(now_us, frame.captured_us), deadline_us=now_us + 2_000_000,
         )
         def live_owner_current() -> bool:
             # An immutable admission snapshot is not a live owner. A caller's
             # job can still be running while its camera/map/grant was replaced.
             return (
                 request_is_current() is True
-                and self.settings.mode != "hardware"
+                and (self.settings.mode != "hardware" or stationary_bracket is not None)
                 and self.states.get(frame.robot_id) is state
                 and self.make_owner(
                     frame.robot_id, session_id=session_id, turn_id=turn_id,
