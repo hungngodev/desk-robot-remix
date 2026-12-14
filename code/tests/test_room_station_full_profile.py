@@ -1172,7 +1172,7 @@ def test_partial_room_profile_is_explicit_at_receipt_and_after_expiry():
     assert set(full.sensor_ages_ms) == set(SENSORS)
     assert not full.summary.startswith("Partial room profile")
     assert fresh_room_summary(full, now=13.001) == (
-        "Partial room profile (1/5 fresh sensors): Station CO2 630 ppm"
+        "Partial room profile (1/5 fresh sensors): SCD40 CO2 630 ppm, 22.0 C, 40% RH"
     )
     assert fresh_room_summary(full, now=18.501) is None
 
@@ -1189,7 +1189,7 @@ def test_partial_room_profile_is_explicit_at_receipt_and_after_expiry():
     assert partial.readings["soil"] == {"valid": False}
     assert partial.sensor_ages_ms == {"bme688": 0}
     assert partial.summary.startswith("Partial room profile (1/5 fresh sensors): ")
-    assert "Station air 23.0 C" in partial.summary
+    assert "BME688 23.0 C, 41% RH, 100001 Pa" in partial.summary
     assert "CO2" not in partial.summary
     assert "soil" not in partial.summary
     assert fresh_room_summary(partial, now=11.0) == partial.summary

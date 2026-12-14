@@ -51,8 +51,9 @@ def test_room_station_cue_keeps_whole_labeled_measurements():
     # #1251: never truncate mid-number (e.g. "35201 ohms" -> "3").
     now = 100.0
     bme_readings = {
-        "scd40": {"valid": True, "co2_ppm": 630},
-        "bme688": {"valid": True, "temp_c": 7.2, "humidity_pct": 8.0, "gas_ohms": 35201.0},
+        "scd40": {"valid": True, "co2_ppm": 630, "temp_c": 22.4, "humidity_pct": 43},
+        "bme688": {"valid": True, "temp_c": 7.2, "humidity_pct": 8.0,
+                   "pressure_pa": 100223, "gas_ohms": 35201},
         "ld2410c": {"valid": False},
         "soil": {"valid": True, "raw_adc": 2250},
         "amg8833": {"valid": False},
@@ -75,7 +76,8 @@ def test_room_station_cue_keeps_whole_labeled_measurements():
         "age_ms": 100,
     }])
     assert "raw gas resistance 3" not in bundle.interaction
-    assert "humidity 8%" in bundle.interaction
+    assert "SCD40 CO2 630 ppm, 22.4 C, 43% RH" in bundle.interaction
+    assert "BME688 7.2 C, 8% RH, 100223 Pa" in bundle.interaction
 
     # Control: with SCD unavailable, shortened summary fits "35201 ohms" completely.
     no_scd = dict(bme_readings, scd40={"valid": False})
