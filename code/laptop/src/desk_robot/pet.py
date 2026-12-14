@@ -6252,9 +6252,15 @@ class PetController:
             return
         event_id = uuid.uuid4().hex
         if not room_context_used and permitted():
-            await self._persist_transmitted_proactive_speech(
-                robot_id, text, now, permitted, event_id=event_id,
-            )
+            try:
+                persist_call = self._persist_transmitted_proactive_speech(
+                    robot_id, text, now, permitted, event_id=event_id,
+                )
+            except TypeError:
+                persist_call = self._persist_transmitted_proactive_speech(
+                    robot_id, text, now, permitted,
+                )
+            await persist_call
         if not accounting_permitted():
             return
         state.recent_optional_transmissions.append((text, now))
