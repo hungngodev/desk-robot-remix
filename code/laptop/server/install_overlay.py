@@ -6,6 +6,7 @@ import hashlib
 import json
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 PIN = "d9c2e8c5d92627b670dec57d72a07a4226a410a3"
@@ -523,6 +524,48 @@ def _preflight_overlay_targets(
             raise ValueError(f"Preserve unmanaged overlay file before refresh: {name}")
 
 
+def _publish_overlay(output: Path, writes: dict[Path, str]) -> None:
+    """Stage the preflighted files together; replace the manifest last."""
+    stage = Path(tempfile.mkdtemp(dir=output, prefix=".desk-robot-refresh-"))
+    prepared = []
+    published = []
+    recovery_needed = False
+    try:
+        for path, source in writes.items():
+            relative = path.relative_to(output)
+            staged = stage / "new" / relative
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_text(source)
+            backup = None
+            if path.exists():
+                backup = stage / "old" / relative
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, backup)
+                shutil.copymode(path, staged)
+            prepared.append((staged, path, backup))
+        for staged, path, backup in prepared:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            staged.replace(path)
+            published.append((path, backup))
+    except OSError as error:
+        for path, backup in reversed(published):
+            try:
+                current = checked_path(output, str(path.relative_to(output)))
+                if not current.is_file() or current.read_bytes() != writes[path].encode():
+                    raise ValueError("File changed after publication")
+                if backup is None:
+                    path.unlink()
+                else:
+                    backup.replace(path)
+            except (OSError, ValueError) as failure:
+                recovery_needed = True
+                error.add_note(f"Could not restore {path}; retained {stage}: {failure}")
+        raise
+    finally:
+        if not recovery_needed:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
 def install(upstream: Path, output: Path):
     verify_upstream(upstream)
     changes = files(upstream / "main/xiaozhi-server")
@@ -578,14 +621,15 @@ def install(upstream: Path, output: Path):
         root = checked_path(output, "main/xiaozhi-server")
         destinations = {name: checked_path(root, name) for name in changes}
         _preflight_overlay_targets(upstream, output, root, marker, destinations, manifest)
-        for name, source in changes.items():
-            path = destinations[name]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(source)
-        manifest = {
+        updated = {
             name: hashlib.sha256(source.encode()).hexdigest() for name, source in changes.items()
         }
-        marker.write_text(json.dumps(manifest, indent=2) + "\n")
+        writes = {
+            destinations[name]: source for name, source in changes.items()
+            if manifest.get(name) != updated[name]
+        }
+        writes[marker] = json.dumps(updated, indent=2) + "\n"
+        _publish_overlay(output, writes)
     except Exception:
         if created_output and output.exists():
             shutil.rmtree(output, ignore_errors=True)
