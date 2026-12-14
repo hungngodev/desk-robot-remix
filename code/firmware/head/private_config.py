@@ -175,11 +175,17 @@ def main():
     args = p.parse_args()
     try:
         address = ipaddress.ip_address(args.server_ip)
+        if (
+            address.version != 4
+            or address.is_loopback
+            or address.is_multicast
+            or address.is_reserved
+            or address in ipaddress.IPv4Network("0.0.0.0/8")
+        ):
+            p.error("Use the Mac's reachable LAN IPv4 address")
         name = robot_token_env(args.config, args.robot)
     except (OSError, ValueError) as error:
         p.error(str(error))
-    if address.version != 4 or address.is_loopback or address.is_unspecified:
-        p.error("Use the Mac's reachable LAN IPv4 address")
     if not 0 <= args.aec_delay_ms <= 250:
         p.error("Sense AEC delay must be within 0..250 ms")
     if args.board != "sense" and args.aec_delay_ms != 90:
