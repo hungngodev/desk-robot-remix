@@ -810,6 +810,7 @@ class Conversation:
         self, robot_ids: list[str], topic: str, utterances: int | None = None,
         *, permission_check: Callable[[], bool] | None = None,
         origin: str = "operator",
+        invitation_started: Callable[[], None] | None = None,
         segment_sent: Callable[[str], None] | None = None,
     ) -> list[dict]:
         if type(origin) is not str or origin not in {"operator", "autonomous_social"}:
@@ -909,6 +910,8 @@ class Conversation:
         turns = min(turns, self._group_budget.remaining(len(robots)))
         if not turns:
             return []
+        if origin == "autonomous_social" and invitation_started is not None:
+            invitation_started()
 
         last_audio_robot: RobotConfig | None = None
         turn_claimed = False
