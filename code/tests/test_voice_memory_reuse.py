@@ -116,6 +116,80 @@ def test_registered_voice_memory_endpoint_enforces_live_consent_and_operator_wri
         assert client.get(path, headers=tool).status_code == 403
 
 
+def test_voice_recall_requires_a_subject_not_just_a_time_word(settings, tokens, monkeypatch):
+    import json
+    import time
+
+    from desk_robot.api import create_app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "laptop/server/overlay"))
+    from desk_robot_voice_intents import (
+        native_grounded_fact,
+        native_readonly_request,
+        pack_grounded_facts,
+    )
+
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    settings.fleet_text_sharing_enabled = False
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+    pet = "robot-01"
+    now = time.time()
+    with TestClient(create_app(settings)) as client:
+        store = client.app.state.runtime.memory
+
+        def ask(question):
+            route, fields = native_readonly_request(question)
+            assert route == "voice-context"
+            response = client.get(
+                f"/v1/pet/{pet}/voice-context", headers=headers,
+                params={"query": fields["question"]},
+            )
+            assert response.status_code == 200
+            fact = native_grounded_fact(route, response.json())
+            return json.loads(pack_grounded_facts([fact]))[0]
+
+        def heard(key, words, at, confidence=1.0):
+            assert store.remember(
+                pet, key, words, kind="heard_human", source_robot=pet,
+                witnessed=True, observed_at=at, confidence=confidence,
+            )
+
+        heard("train", "I took an earlier train to Boston.", now - 60)
+        heard("party", "The party starts at an earlier time.", now - 50)
+        assert store.set_core_fact(pet, "preferred_instrument", "violin")
+        for topic in ("the cello", "the cello earlier", "the cello last time",
+                      "my violin earlier", "earlier", "last time"):
+            miss = ask(f"What did I say about {topic}?")
+            assert miss["recollections"] == [], topic
+            assert miss["reason"] == "no_matching_retained_human_statement"
+        preference = ask("Do you remember my violin earlier?")
+        assert preference["operator_curated_preference"]["value"] == "violin"
+        assert preference["recollections"] == []
+        assert ask("Do you remember my violin last time?")["available"] is False
+
+        first = ask("What did I say about the train earlier?")["recollections"]
+        assert [item["event_id"] for item in first] == ["train"]
+        assert first[0]["source_robot"] == pet and first[0]["observed_at"] == now - 60
+        heard("latest", "The train leaves at noon.", now - 10, 0.2)
+        heard("future", "Future train to Denver.", now + 45)
+        literal = ask("What did I say about the earlier train?")["recollections"]
+        assert [item["event_id"] for item in literal] == ["train"]
+        latest = ask("What did I say about the train last time?")["recollections"]
+        assert [item["event_id"] for item in latest] == ["latest"]
+        assert latest[0]["observed_at"] == now - 10 and latest[0]["confidence"] == 0.2
+        assert ask("What did I say about Denver earlier?")["available"] is False
+        assert store.remember(
+            pet, "dream", "Fictional moonlight picnic.", kind="fictional_dream",
+            source_robot=pet, witnessed=True, observed_at=now - 5,
+        )
+        assert ask("Do you remember the picnic last time?")["available"] is False
+        assert {m.event_id for m in store.search(pet, "earlier train")} == {
+            "train", "party", "latest", "future",
+        }
+
+
 def test_voice_memory_receipt_is_independent_of_camera_opt_in(settings):
     from types import SimpleNamespace
 

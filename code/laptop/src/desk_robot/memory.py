@@ -113,6 +113,14 @@ def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
     return None, query
 
 
+def _voice_recall_subject(query: str) -> tuple[str, str | None]:
+    """A trailing time qualifier narrows a spoken lookup; it isn't evidence."""
+    suffix = re.search(r"\s+(earlier|last\s+time)[?.,!\s]*\Z", query, re.I)
+    if suffix and _VOICE_RECALL_PREFIX.match(query.lstrip().casefold()):
+        return query[:suffix.start()], " ".join(suffix[1].casefold().split())
+    return query, None
+
+
 def _fts_query(text: str) -> str:
     """Safely quote bounded Unicode query tokens for SQLite FTS5 MATCH.
 
@@ -135,6 +143,15 @@ def _fts_query(text: str) -> str:
         form for term in terms
         for form in (term, unicodedata.normalize("NFD", term))
     )
+    # In "the earlier train", earlier modifies the noun. Require both
+    # together, without changing the OR contract of raw keyword searches.
+    if "earlier" in variants:
+        question = unicodedata.normalize("NFC", text.casefold()).strip()
+        prefix = _VOICE_RECALL_PREFIX.match(question)
+        if prefix and re.fullmatch(
+            r"(?:(?:an|the)\s+)?earlier\s+[^\W_]{2,}[?.,!\s]*", question[prefix.end():],
+        ):
+            return " OR ".join(f'"earlier {term}"' for term in variants if term != "earlier")
     return " OR ".join('"' + term + '"' for term in variants)
 
 
@@ -390,6 +407,10 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
         return None
     if query is None:
         return core[0]
+    query, qualifier = _voice_recall_subject(query)
+    # A current preference can't establish the last occurrence of an event.
+    if qualifier == "last time" or (qualifier and not _fts_query(query)):
+        return None
     words = " " + " ".join(
         "".join(ch if ch.isalnum() else " " for ch in query.casefold()).split()
     ) + " "
@@ -438,6 +459,7 @@ def _rank_search_rows(
     limit: int,
     own_only: bool = False,
     query: str = "",
+    qualifier: str | None = None,
 ) -> list[Memory]:
     ranked = [
         validated
@@ -457,6 +479,16 @@ def _rank_search_rows(
             (score, memory) for score, memory in ranked
             if not locations.isdisjoint(_NUMBERED_LOCATOR.findall(memory.summary.casefold()))
         ]
+    if qualifier:
+        # A dream's record time is not an observation. Neither clock skew
+        # nor a higher confidence score can establish a later past mention.
+        ranked = [
+            (score, item) for score, item in ranked
+            if item.kind not in FICTIONAL_MEMORY_KINDS and item.observed_at < now
+        ]
+        if ranked and qualifier == "last time":
+            latest = max(item.observed_at for _, item in ranked)
+            ranked = [(score, item) for score, item in ranked if item.observed_at == latest]
     ranked.sort(key=lambda entry: entry[0], reverse=True)
     return _diversify_ranked_memories(ranked, limit)
 
@@ -1393,6 +1425,7 @@ class MemoryStore:
         _validate_memory_text(query, 240, "Bounded memory question and limit required")
         if type(limit) is not int or not 1 <= limit <= 12:
             raise ValueError("Bounded memory question and limit required")
+        query, qualifier = _voice_recall_subject(query)
         expression = _fts_query(query)
         if not expression:
             return []
@@ -1419,7 +1452,8 @@ class MemoryStore:
                     (expression, speech_scope),
                 ).fetchall()
         return _rank_search_rows(
-            robot_id, rows, now=time.time(), limit=limit, own_only=own_only, query=query,
+            robot_id, rows, now=time.time(), limit=limit, own_only=own_only,
+            query=query, qualifier=qualifier,
         )
 
     def reserve_core_fact_mutation(
