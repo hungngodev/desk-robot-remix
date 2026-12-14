@@ -120,14 +120,25 @@ def _fts_query(text: str) -> str:
     suffix rules. Quoted individual tokens also prevent FTS5 operators or
     user hyphens from becoming query syntax.
     """
-    # Streaming ASR and clients can send canonically equivalent NFD text.
-    # Combining marks otherwise split a Vietnamese word before FTS tokenization.
-    normalized = unicodedata.normalize("NFC", text.casefold())
-    normalized = _VOICE_RECALL_PREFIX.sub("", normalized.strip(), count=1)
-    terms = [
-        term for term in _WORDS.findall(normalized)[:96]
-        if term not in _QUERY_FILLER
-    ]
+    # Streaming ASR and clients can send canonically equivalent NFD text, and
+    # SQLite FTS5 unicode61 indexes simple lowercase rather than full casefold
+    # (for example German "Straße" -> "straße" vs casefold "strasse").
+    forms = (
+        unicodedata.normalize("NFC", text.casefold()),
+        unicodedata.normalize("NFC", text.lower()),
+    )
+    terms: list[str] = []
+    seen_terms: set[str] = set()
+    for raw_form in forms:
+        stripped = _VOICE_RECALL_PREFIX.sub("", raw_form.strip(), count=1)
+        for term in _WORDS.findall(stripped)[:96]:
+            if term not in _QUERY_FILLER and term not in seen_terms:
+                seen_terms.add(term)
+                terms.append(term)
+                if len(terms) >= 96:
+                    break
+        if len(terms) >= 96:
+            break
     # FTS5 unicode61 does not always index an already-stored NFD word
     # identically to its NFC spelling (for example Vietnamese "điện").
     # Query both canonical forms rather than rewriting private episodes.
@@ -148,6 +159,7 @@ class Memory:
     summary: str
     observed_at: float
     confidence: float
+    operator_edited: bool = False
 
 
 @dataclass(frozen=True)
@@ -284,9 +296,16 @@ def _valid_search_row(
     now: float,
     own_only: bool = False,
 ) -> tuple[tuple[float, float, float, str], Memory] | None:
-    if len(row) != 8:
+    if len(row) == 8:
+        event_id, source, witnessed_raw, kind, summary, at, confidence, relevance = row
+        operator_edited_raw: object = 0
+    elif len(row) == 9:
+        (
+            event_id, source, witnessed_raw, kind, summary, at,
+            confidence, relevance, operator_edited_raw,
+        ) = row
+    else:
         return None
-    event_id, source, witnessed_raw, kind, summary, at, confidence, relevance = row
     if (
         type(event_id) is not str
         or _EVENT_ID.fullmatch(event_id) is None
@@ -294,6 +313,8 @@ def _valid_search_row(
         or not is_private_robot_id(source)
         or type(witnessed_raw) is not int
         or witnessed_raw not in (0, 1)
+        or type(operator_edited_raw) is not int
+        or operator_edited_raw not in (0, 1)
         or type(kind) is not str
         or _EVENT_KIND.fullmatch(kind) is None
         or type(summary) is not str
@@ -328,6 +349,7 @@ def _valid_search_row(
     )
     return rank, Memory(
         robot_id, event_id, source, witnessed, kind, summary, at, confidence,
+        bool(operator_edited_raw),
     )
 
 
@@ -376,6 +398,23 @@ def _preference_polarities(text: str) -> set[str]:
     return {"negative" if negation else "positive" for negation in _PREFERENCE_VERB.findall(text)}
 
 
+_OWNER_ROLE_TOKENS = frozenset({"i", "me", "my", "owner", "user"})
+_ROBOT_ROLE_TOKENS = frozenset({"you", "your", "robot", "pet"})
+
+
+def _entity_roles(text: str, *, strip_prefix: bool = False) -> frozenset[str]:
+    normalized = unicodedata.normalize("NFC", text.casefold()).strip()
+    if strip_prefix:
+        normalized = _VOICE_RECALL_PREFIX.sub("", normalized)
+    tokens = set(re.findall(r"[a-z]+", normalized))
+    roles: set[str] = set()
+    if tokens & _OWNER_ROLE_TOKENS:
+        roles.add("owner")
+    if tokens & _ROBOT_ROLE_TOKENS:
+        roles.add("robot")
+    return frozenset(roles)
+
+
 def _informative_tokens(text: str) -> set[str]:
     stripped = _VOICE_RECALL_PREFIX.sub("", unicodedata.normalize("NFC", text.casefold()).strip())
     return {
@@ -407,12 +446,16 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
         # Equally specific explicit slots must not fall through to a recency tie-break.
         return exact
     q_info = _informative_tokens(query)
+    q_roles = _entity_roles(query, strip_prefix=True)
     # Polarity constrains a preference lookup; it is not itself a topic.
     wanted = _preference_polarities(query)
     if not q_info or len(wanted) > 1:
         return None
     best: tuple[tuple[int, int, int], CoreFact] | None = None
     for idx, fact in enumerate(core):
+        s_roles = _entity_roles(fact.slot.replace("_", " "))
+        if s_roles and q_roles != s_roles:
+            continue
         if wanted:
             stated = _preference_polarities(fact.value)
             # A bare value like "chess" can answer a like, but cannot establish a dislike.
@@ -553,15 +596,20 @@ class MemoryStore:
                          summary TEXT NOT NULL,
                          observed_at REAL NOT NULL,
                          confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
-                         relay_token TEXT
+                         relay_token TEXT,
+                         operator_edited INTEGER NOT NULL DEFAULT 0
+                             CHECK(operator_edited IN (0,1))
                        )"""
         )
         self._bind_database_identity(db, robot)
-        # Older private databases lack this nullable internal receipt.
-        if "relay_token" not in {
-            row[1] for row in db.execute("PRAGMA table_info(memories)")
-        }:
+        # Older private databases lack nullable relay or edit provenance columns.
+        cols = {row[1] for row in db.execute("PRAGMA table_info(memories)")}
+        if "relay_token" not in cols:
             db.execute("ALTER TABLE memories ADD COLUMN relay_token TEXT")
+        if "operator_edited" not in cols:
+            db.execute(
+                "ALTER TABLE memories ADD COLUMN operator_edited INTEGER NOT NULL DEFAULT 0"
+            )
 
     @staticmethod
     def _initialize_provenance_tables(db: sqlite3.Connection) -> None:
@@ -625,6 +673,12 @@ class MemoryStore:
                          fact_key TEXT NOT NULL,
                          event_id TEXT NOT NULL,
                          PRIMARY KEY (fact_key, event_id)
+                       )"""
+        )
+        db.execute(
+            """CREATE TABLE IF NOT EXISTS retired_semantic_facts (
+                         fact_key TEXT PRIMARY KEY,
+                         superseded_by TEXT NOT NULL
                        )"""
         )
 
@@ -1236,15 +1290,16 @@ class MemoryStore:
         with self._connect(robot_id) as db:
             row = db.execute(
                 """SELECT event_id,source_robot,witnessed,kind,summary,
-                          observed_at,confidence FROM memories
+                          observed_at,confidence,COALESCE(operator_edited,0)
+                   FROM memories
                    WHERE event_id=?""",
                 (event_id,),
             ).fetchone()
         if row is None:
             return None
-        event, source, witnessed, kind, summary, at, score = row
+        event, source, witnessed, kind, summary, at, score, op_edited = row
         return Memory(robot_id, event, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,
-                      kind, summary, at, score)
+                      kind, summary, at, score, bool(op_edited))
 
     def witnessed_episode_revision(
         self, robot_id: str, event_id: str,
@@ -1317,39 +1372,48 @@ class MemoryStore:
             raise ValueError("own_only must be a bool")
         if speech_scope not in (None, "human", "conversation"):
             raise ValueError("Invalid speech scope")
+        max_observed = time.time() + 60.0
         with self._connect(robot_id) as db:
             if speech_scope:
                 # The native recent answer has two slots. Take the newest
                 # from each side of a conversation before a second reply.
                 rows = db.execute(
-                    """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence
+                    """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
+                              COALESCE(operator_edited,0)
                        FROM memories
-                       WHERE (kind='heard_human'
+                       WHERE observed_at >= 0 AND observed_at <= ?
+                         AND (kind='heard_human'
                               OR (? AND kind IN ('own_utterance','peer_utterance')))
                          AND (? OR (witnessed=1 AND source_robot=? AND kind!='peer_utterance'))
                        ORDER BY row_number() OVER (
                            PARTITION BY kind='heard_human' ORDER BY observed_at DESC,event_id DESC
                        ),observed_at DESC,event_id DESC LIMIT ?""",
-                    (speech_scope == "conversation", not own_only, robot_id, limit),
+                    (max_observed, speech_scope == "conversation", not own_only, robot_id, limit),
                 ).fetchall()
             elif own_only:
                 rows = db.execute(
-                    """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence
-                       FROM memories WHERE witnessed=1 AND source_robot=?
+                    """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
+                              COALESCE(operator_edited,0)
+                       FROM memories
+                       WHERE observed_at >= 0 AND observed_at <= ?
+                       AND witnessed=1 AND source_robot=?
                        AND kind NOT IN (?,?,?)
                        ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
-                    (robot_id, *PEER_MEMORY_KINDS, limit),
+                    (max_observed, robot_id, *PEER_MEMORY_KINDS, limit),
                 ).fetchall()
             else:
                 rows = db.execute(
-                    """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence
-                       FROM memories ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
-                    (limit,),
+                    """SELECT event_id,source_robot,witnessed,kind,summary,observed_at,confidence,
+                              COALESCE(operator_edited,0)
+                       FROM memories
+                       WHERE observed_at >= 0 AND observed_at <= ?
+                       ORDER BY observed_at DESC,event_id DESC LIMIT ?""",
+                    (max_observed, limit),
                 ).fetchall()
         return [
             Memory(robot_id, event_id, source, bool(witnessed) and kind not in PEER_MEMORY_KINDS,
-                   kind, summary, at, score)
-            for event_id, source, witnessed, kind, summary, at, score in rows
+                   kind, summary, at, score, bool(op_edited))
+            for event_id, source, witnessed, kind, summary, at, score, op_edited in rows
         ]
 
     def recent_own_utterances(self, robot_id: str) -> list[Memory]:
@@ -1400,7 +1464,8 @@ class MemoryStore:
             if own_only:
                 rows = db.execute(
                     """SELECT m.event_id,m.source_robot,m.witnessed,m.kind,m.summary,
-                              m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5)
+                              m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5),
+                              COALESCE(m.operator_edited,0)
                        FROM memories_fts
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ? AND m.witnessed=1 AND m.source_robot=?
@@ -1411,7 +1476,8 @@ class MemoryStore:
             else:
                 rows = db.execute(
                     """SELECT m.event_id,m.source_robot,m.witnessed,m.kind,m.summary,
-                              m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5)
+                              m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5),
+                              COALESCE(m.operator_edited,0)
                        FROM memories_fts
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ?
@@ -1650,7 +1716,8 @@ class MemoryStore:
             # source, firsthand/peer attribution, kind, time and confidence stay
             # immutable, and the existing FTS UPDATE trigger refreshes search.
             return db.execute(
-                "UPDATE memories SET summary=?,relay_token=NULL WHERE event_id=?",
+                "UPDATE memories SET summary=?,relay_token=NULL,operator_edited=1 "
+                "WHERE event_id=?",
                 (clean, event_id),
             ).rowcount == 1
 
@@ -1754,10 +1821,16 @@ class MemoryStore:
         confidence: float,
         consent_epoch: int,
         verified_at: float,
+        protected_key: str | None = None,
     ) -> SemanticFact | None:
         self._validate_semantic_inputs(
             fact_key, predicate, value, confidence, consent_epoch, verified_at
         )
+        if db.execute(
+            "SELECT 1 FROM retired_semantic_facts WHERE fact_key=?",
+            (fact_key,),
+        ).fetchone() is not None:
+            return None
         unique_ids = [
             eid for eid in dict.fromkeys(source_event_ids)
             if type(eid) is str and _EVENT_ID.fullmatch(eid)
@@ -1813,10 +1886,19 @@ class MemoryStore:
             total = int(db.execute("SELECT COUNT(*) FROM semantic_facts").fetchone()[0])
             if total >= 64:
                 evict = db.execute(
-                    "SELECT fact_key FROM semantic_facts "
-                    "ORDER BY last_verified_at ASC, fact_key ASC LIMIT 1"
+                    """SELECT fact_key, status, superseded_by FROM semantic_facts
+                       WHERE (? IS NULL OR fact_key <> ?)
+                       ORDER BY (status='active') ASC, last_verified_at ASC, fact_key ASC
+                       LIMIT 1""",
+                    (protected_key, protected_key),
                 ).fetchone()
                 if evict is not None:
+                    if str(evict[1]) == "superseded":
+                        db.execute(
+                            "INSERT OR REPLACE INTO retired_semantic_facts"
+                            "(fact_key, superseded_by) VALUES (?, ?)",
+                            (evict[0], str(evict[2] or "")),
+                        )
                     db.execute(
                         "DELETE FROM semantic_fact_sources WHERE fact_key=?",
                         (evict[0],),
@@ -1933,6 +2015,11 @@ class MemoryStore:
             return None
         with self._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM semantic_facts WHERE fact_key=? AND status='active'",
+                (old_fact_key,),
+            ).fetchone() is None:
+                return None
             replacement = self._consolidate_semantic_fact_tx(
                 db,
                 robot_id,
@@ -1943,14 +2030,23 @@ class MemoryStore:
                 confidence=confidence,
                 consent_epoch=consent_epoch,
                 verified_at=verified_at,
+                protected_key=old_fact_key,
             )
             if replacement is None:
                 return None
-            db.execute(
+            updated = db.execute(
                 """UPDATE semantic_facts
                       SET status='superseded', superseded_by=?
                     WHERE fact_key=? AND fact_key<>? AND status='active'""",
                 (new_fact_key, old_fact_key, new_fact_key),
+            ).rowcount
+            if updated != 1:
+                db.rollback()
+                return None
+            db.execute(
+                "INSERT OR REPLACE INTO retired_semantic_facts"
+                "(fact_key, superseded_by) VALUES (?, ?)",
+                (old_fact_key, new_fact_key),
             )
             return replacement
 

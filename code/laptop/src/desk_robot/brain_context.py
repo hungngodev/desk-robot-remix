@@ -171,6 +171,8 @@ def memory_provenance_label(entry: Memory) -> str:
                 else f"{entry.source_robot} reported uncertain human speech")
     if (entry.kind == "own_utterance" and entry.witnessed
             and entry.source_robot == entry.robot_id):
+        if getattr(entry, "operator_edited", False):
+            return "Operator-edited summary of my earlier speech (not verbatim transmitted words)"
         # Current persistence records successful speech transmission, NOT
         # speaker DMA progress or acoustically confirmed words heard by a user.
         return "I sent for speech (playback unverified)"
@@ -986,6 +988,7 @@ def repeated_spontaneous_line(
     return any(
         matches(item.summary) for item in recent
         if _valid_memory_record(item, now_wall)
+        and not getattr(item, "operator_edited", False)
         and item.kind == "own_utterance" and item.witnessed is True
         and item.source_robot == item.robot_id
         and 0 <= now_wall - item.observed_at <= SENT_HISTORY_WINDOW_S
