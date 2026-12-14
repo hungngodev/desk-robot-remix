@@ -73,11 +73,22 @@ def _bounded_proactive_receipt(
 ) -> ProactiveContextReceipt:
     if not selected:
         raise RuntimeError("No bounded authenticated tool evidence")
-    rows = selected.get("memory_recall", {}).get("episodes")
+
+    def over_budget(data: ProactiveContextData) -> bool:
+        return len(json.dumps(data, ensure_ascii=True, allow_nan=False)) > 1400
+
+    recall = selected.get("memory_recall", {})
+    rows = recall.get("episodes")
     if rows is None:
         rows = selected.get("spatial_recall", {}).get("sightings")
-    while len(json.dumps(selected, ensure_ascii=True, allow_nan=False)) > 1400:
-        if isinstance(rows, list) and len(rows) > 1:
+    elif rows and recall.get("selected_core_fact"):
+        # Only give up the last episode for a complete preference that fits.
+        fact_only = {**recall, "episodes": [], "partial_recall": True}
+        if over_budget({"memory_recall": fact_only}):
+            recall.update(selected_core_fact=None, partial_recall=True)
+    minimum_rows = 0 if recall.get("selected_core_fact") else 1
+    while over_budget(selected):
+        if isinstance(rows, list) and len(rows) > minimum_rows:
             rows.pop()
             if "memory_recall" in selected:
                 selected["memory_recall"]["partial_recall"] = True
@@ -164,7 +175,7 @@ async def proactive_memory_recall_receipt(
     payload: dict[str, object] = {
         "matched": bool(episodes or curated is not None),
         "selected_core_fact": (
-            {"slot": str(curated.slot), "value": str(curated.value)[:120]}
+            {"slot": str(curated.slot), "value": str(curated.value)}
             if curated is not None else None
         ),
         "episodes": [_serialize_episode(ep) for ep in episodes[:3]],

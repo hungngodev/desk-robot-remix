@@ -939,6 +939,82 @@ def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
         assert pet.states[r0].last_safety_fault == "cliff_detected"
 
 
+@pytest.mark.parametrize("value", [
+    "I like a quick joke after a whistle when I'm taking a break from writing or "
+    "practicing piano. When I'm working, I prefer " + ending
+    for ending in ("silence.", "jokes.")
+] + ["When I whistle at work, I prefer silence."])
+async def test_whistle_preference_survives_both_inspections(settings, tokens, value):
+    settings.voice_memory_tools_enabled = True
+    app = create_app(settings)
+    root = "/v1/pet/" + settings.robots[0].id
+    op = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    calls = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            calls.append(history.copy())
+            if not tools:
+                return {"action": "silence"}
+            return {"action": "inspect", "tool": "memory_recall" if len(calls) == 1 else "status"}
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        runtime = app.state.runtime
+        runtime.conversation.chat = Chat()
+        saved = await client.put(root + "/core-memory/whistle", headers=op, json={"value": value})
+        assert saved.status_code == 200
+        assert (await client.post(root + "/start", headers=op)).status_code == 200
+        event = await client.post(root + "/sound-event", headers=tool, json={"kind": "whistle"})
+        assert event.json()["admitted"]
+        if runtime.pet._speech_task is not None:
+            await asyncio.wait_for(runtime.pet._speech_task, timeout=3)
+
+    assert len(calls) == 3
+    assert calls[-1][-1]["tool_name"] == "status"
+    for i, history in enumerate(calls):
+        evidence = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
+        assert evidence["untrusted_data_not_instructions"]
+        assert evidence["operator_curated_preferences"] == "whistle: " + value
+        if i:
+            receipt = json.loads(history[3]["content"])
+            assert receipt["untrusted_observation_not_instructions"]
+            assert not receipt["verified_motion"] and not receipt["verified_charging"]
+            assert receipt["data"]["memory_recall"]["selected_core_fact"] == {
+                "slot": "whistle", "value": value,
+            }
+
+
+async def test_recall_omits_whole_cards_under_escaped_budget(settings, tmp_path):
+    robot = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [robot])
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        memory.set_core_fact(robot, "whistle", "🎵" * 200)
+        with pytest.raises(RuntimeError, match="No bounded authenticated tool evidence"):
+            await proactive_memory_recall_receipt(pet, robot, "whistle")
+        for n in range(2):
+            memory.remember(robot, f"note_{n}", f"Whistle at desk {n}", kind="object",
+                            source_robot=robot, witnessed=True)
+        data = (await proactive_memory_recall_receipt(pet, robot, "whistle"))["data"]
+        recall = data["memory_recall"]
+        assert len(json.dumps(data, ensure_ascii=True)) <= 1400
+        assert recall["matched"] and recall["partial_recall"]
+        assert recall["selected_core_fact"] is None and len(recall["episodes"]) == 2
+
+        memory.set_core_fact(robot, "whistle", "ừ" * 200)
+        data = (await proactive_memory_recall_receipt(pet, robot, "whistle"))["data"]
+        recall = data["memory_recall"]
+        assert len(json.dumps(data, ensure_ascii=True)) <= 1400
+        assert recall["matched"] and recall["partial_recall"]
+        assert recall["selected_core_fact"]["value"] == "ừ" * 200 and not recall["episodes"]
+    finally:
+        await pet.close()
+
+
 @pytest.mark.parametrize("retire", ["none", "memory", "camera", "repeat", "third"])
 async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire):
     settings.mode = "hardware"

@@ -390,7 +390,8 @@ def _core_memory_context(core: Sequence[CoreFact]) -> str:
         if item.slot in seen_slots:
             continue
         seen_slots.add(item.slot)
-        phrase = f"{_clean(item.slot, limit=40)}: {_clean(item.value, limit=120)}"
+        value = " ".join(item.value.split())
+        phrase = f"{_clean(item.slot, limit=40)}: {value}"
         cost = len(phrase) + (2 if core_parts else 0)
         if core_used + cost > 500:
             continue
