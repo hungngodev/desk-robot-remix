@@ -48,6 +48,11 @@ def configuration_paths(configure, monkeypatch, tmp_path):
     )
     target = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
     target.parent.parent.mkdir(parents=True)
+    # This auth-only template inherits every selection from the installation.
+    roles = ("VAD", "ASR", "LLM", "TTS", "Memory", "Intent")
+    defaults = {role: {"installed": {}} for role in roles}
+    defaults["selected_module"] = dict.fromkeys(roles, "installed")
+    (target.parent.parent / "config.yaml").write_text(yaml.safe_dump(defaults))
     monkeypatch.setattr(configure, "ROOT", tmp_path)
     monkeypatch.setattr(sys, "argv", ["configure.py", "--server-ip", "192.168.1.20"])
     return template, target
@@ -115,16 +120,8 @@ def test_template_read_errors_hide_contents(configure, configuration_paths, caps
     assert not target.exists()
 
 
-def test_lan_address_keeps_authenticated_head_configuration(configure, monkeypatch, tmp_path):
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config/xiaozhi.local.example.yaml").write_text(
-        "read_config_from_api: false\nserver:\n  auth:\n"
-        "    enabled: true\n    allowed_devices: []\n"
-    )
-    target = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
-    target.parent.parent.mkdir(parents=True)
-    monkeypatch.setattr(configure, "ROOT", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["configure.py", "--server-ip", "192.168.1.20"])
+def test_lan_address_keeps_authenticated_head_configuration(configure, configuration_paths):
+    _, target = configuration_paths
     configure.main()
     server = yaml.safe_load(target.read_text())["server"]
     assert server["websocket"] == "ws://192.168.1.20:8000/xiaozhi/v1/"
@@ -134,16 +131,8 @@ def test_lan_address_keeps_authenticated_head_configuration(configure, monkeypat
 
 
 @pytest.fixture
-def provisioning(configure, monkeypatch, tmp_path):
-    (tmp_path / "config").mkdir()
-    (tmp_path / "config/xiaozhi.local.example.yaml").write_text(
-        "read_config_from_api: false\nserver:\n  auth:\n    enabled: true\n"
-        "    allowed_devices: []\n"
-    )
-    target = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
-    target.parent.parent.mkdir(parents=True)
-    monkeypatch.setattr(configure, "ROOT", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["configure.py", "--server-ip", "192.168.1.20"])
+def provisioning(configure, configuration_paths):
+    _, target = configuration_paths
     return configure, target
 
 
