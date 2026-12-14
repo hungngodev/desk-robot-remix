@@ -2,16 +2,25 @@
 import json
 
 import pytest
-from desk_robot.body_setup import configure_imu
+from desk_robot.body_setup import (
+    FloorSetupOptions,
+    JawLimits,
+    LiftLimits,
+    configure_floor,
+    configure_imu,
+    configure_jaw,
+    configure_lift,
+)
 
 
 class SetupPort:
-    def __init__(self, *, fault=None, fail_command=None):
+    def __init__(self, *, fault=None, fail_command=None, jaw_adc=1420):
         self.writes = []
         self.current = ""
         self.sample = 0
         self.fault = fault
         self.fail_command = fail_command
+        self.jaw_adc = jaw_adc
 
     def write(self, data):
         self.writes.append(data.decode().strip())
@@ -21,9 +30,20 @@ class SetupPort:
     def read_until(self, delimiter, size):
         if self.current == self.fail_command:
             return b"ERR calimucommit nvs_write_failed\n"
-        if self.current != "status":
+        if self.current not in {"status", "aux"}:
             return ("OK " + self.current.split()[0] + "\n").encode()
         self.sample += 1
+        if self.current == "aux":
+            packet = {
+                "force": {
+                    "adc": [512, self.jaw_adc],
+                    "jaw_seq": self.sample,
+                    "jaw_age_ms": 10,
+                    "jaw_valid": True,
+                    "boot_id": 7,
+                },
+            }
+            return (json.dumps(packet) + "\n").encode()
         packet = {
             "armed": False, "drive_ms": 0, "motor": {"m0": 0, "m1": 0},
             "servo": {"attached": False, "lift": 90, "grip": 90,
@@ -95,9 +115,62 @@ def test_setup_cli_works_without_loading_network_credentials(settings, monkeypat
 
 @pytest.mark.parametrize("command", [
     "calimureset", "calimu 0 0 16384", "calimubounds 789 12288 20480", "calimucommit",
+    "calfloor 0 40 65", "calfront 150 1000", "calfresh 100", "calcommit",
+    "callift 70 115", "calliftcommit", "caljaw 65 105", "caljawforce 1420 1 1200",
+    "caljawcommit",
 ])
 def test_network_command_grammar_cannot_reconfigure_imu(command):
     from desk_robot.command_framing import validate_command
 
     with pytest.raises(ValueError):
         validate_command(command)
+
+
+def test_guided_floor_lift_and_jaw_setup_with_measured_adc_baseline():
+    port = SetupPort(jaw_adc=1420)
+    floor_res = configure_floor(port, FloorSetupOptions(42, 62, 140, 900, 90))
+    assert floor_res["saved"] is True
+    assert floor_res["floor_mm"] == [42, 62]
+    lift_res = configure_lift(port, LiftLimits(72, 114))
+    assert lift_res == {"stage": "lift", "saved": True, "min_deg": 72, "max_deg": 114}
+    jaw_res = configure_jaw(port, JawLimits(65, 105, 1, 1500), pause=lambda _: None)
+    assert jaw_res["baseline_adc"] == 1420
+    assert port.writes[-4:] == [
+        "caljawreset", "caljaw 65 105", "caljawforce 1420 1 1500", "caljawcommit",
+    ]
+
+
+def test_setup_cli_routes_stages_without_network_credentials(monkeypatch, capsys):
+    from desk_robot import body_setup, cli
+
+    calls = []
+    monkeypatch.setattr(cli, "load_settings", lambda _: pytest.fail("USB setup needs no TOML"))
+    monkeypatch.setattr(cli, "load_env", lambda _: pytest.fail("USB setup needs no network token"))
+    monkeypatch.setattr(
+        body_setup, "run_setup",
+        lambda port, **kw: calls.append((port, kw)) or {"stage": kw["stage"], "saved": True},
+    )
+    monkeypatch.setattr("sys.argv", [
+        "desk-robot", "setup", "--port", "/dev/cu.usbserial0",
+        "--stage", "lift", "--lift-min", "72", "--lift-max", "114",
+    ])
+    cli.main()
+    assert calls[0][0] == "/dev/cu.usbserial0"
+    assert calls[0][1]["stage"] == "lift"
+    assert calls[0][1]["lift_limits"] == LiftLimits(72, 114)
+    assert json.loads(capsys.readouterr().out) == {"stage": "lift", "saved": True}
+
+
+def test_command_framing_and_simulator_support_independent_armlift():
+    import asyncio
+
+    from desk_robot.command_framing import expected_ack
+    from desk_robot.simulator import SimulatedHead
+
+    assert expected_ack("armlift") == "OK armlift"
+    head = SimulatedHead("robot-01")
+    asyncio.run(head.command("armlift"))
+    assert head.lift_attached is True and head.grip_attached is False
+    asyncio.run(head.command("lift 100"))
+    with pytest.raises(Exception, match="Actuator disarmed"):
+        asyncio.run(head.command("grip 100"))

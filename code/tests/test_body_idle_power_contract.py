@@ -60,11 +60,14 @@ def test_idle_keeps_safety_sensor_acquisition_and_servo_detach_separate():
     ):
         assert poll in loop
     # Do not conflate cutting a PWM signal with disconnecting the 5 V rail.
-    detach = main.split("!state.servos_attached && servo_attached", 1)[1]
-    detach = detach.split("if (servo_attached &&", 1)[0]
-    assert "digitalWrite(pin, LOW)" in detach
-    assert "ledcDetachPin(pin);" in detach
-    assert "pinMode(pin, OUTPUT);" in detach
+    detach = main.split(
+        "(!state.servos_attached || !state.lift_attached) && lift_pwm_attached", 1
+    )[1]
+    detach = detach.split("if (state.servos_attached) {", 1)[0]
+    for pin in ("kLiftServo", "kGripServo"):
+        assert f"digitalWrite(body_pins::{pin}, LOW)" in detach
+        assert f"ledcDetachPin(body_pins::{pin});" in detach
+        assert f"pinMode(body_pins::{pin}, OUTPUT);" in detach
 
 
 def test_idle_wake_requires_local_rearm_to_clear_missed_heartbeat():

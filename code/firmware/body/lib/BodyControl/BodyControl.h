@@ -65,6 +65,9 @@ struct JawForceLimits {
   int max_delta_adc = 0;
 };
 
+bool valid_lift_travel_limits(const LiftTravelLimits& limits);
+bool valid_jaw_force_limits(const JawForceLimits& limits);
+
 // External ground-contact / traction attestation from an independent qualifying
 // detector. Never synthesized from commanded drive steps or wheel-gyro yaw
 // agreement, and never accepted from UART or AI commands.
@@ -79,6 +82,8 @@ struct GroundTractionAttestation {
 struct State {
   bool armed = false;
   bool servos_attached = false;
+  bool lift_attached = false;
+  bool grip_attached = false;
   bool touch_active = false;       // gesture-debounced input
   bool touch_raw_active = false;   // immediate electrical interlock
   bool touch_baseline_pending = false; // startup release not yet confirmed
@@ -314,6 +319,9 @@ class BodyControl {
   // command; this is measured at assembly, never guessed from servo specs.
   void require_lift_travel_limits(bool required) { lift_limits_required_ = required; }
   bool configure_lift_travel_limits(const LiftTravelLimits& limits);
+  bool lift_limits_configured() const { return lift_limits_configured_; }
+  const LiftTravelLimits& lift_limits() const { return lift_limits_; }
+  void invalidate_lift_travel_limits();
   // Physical full build must never advance an MG90S jaw toward a command
   // target without a recent, unclipped, independently acquired ADS1115
   // channel 1 value. The historical disconnected DC fixture opts out.
@@ -322,6 +330,9 @@ class BodyControl {
   // full-profile gripper cannot move; opening relief remains possible after
   // a calibrated high-force reading while ADC evidence is still fresh.
   bool configure_jaw_force_limits(const JawForceLimits& limits);
+  bool jaw_force_limits_configured() const { return jaw_limits_configured_; }
+  const JawForceLimits& jaw_force_limits() const { return jaw_limits_; }
+  void invalidate_jaw_force_limits();
   // Boot-only, irreversible while running: the stock stepper board lacks
   // a qualified independent rail cutoff, so sensors alone cannot enable it.
   void inhibit_unqualified_motor_cutoff();
@@ -512,6 +523,12 @@ class BodyControl {
   // No network or AI path can set or persist them.
   ImuAttitudeLimits imu_calibration_stage_{};
   std::uint8_t imu_calibration_stage_mask_ = 0;
+  LiftTravelLimits lift_calibration_stage_{};
+  std::uint8_t lift_calibration_stage_mask_ = 0;
+  JawForceLimits jaw_calibration_stage_{};
+  std::uint8_t jaw_calibration_stage_mask_ = 0;
+  void handle_joint_calibration(const char* command, char* const* tokens,
+                                char* reply, std::size_t capacity);
   CliffConfig calibration_stage_{};
   std::uint8_t calibration_stage_mask_ = 0;
 };
