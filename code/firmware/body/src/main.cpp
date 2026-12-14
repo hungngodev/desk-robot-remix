@@ -820,11 +820,26 @@ void setup() {
   // Optional CAP1188 on mux 0x71 channel 0: prefer 0x29, accept 0x28
   // only after manufacturer and product ID checks on the isolated bus.
   // The dedicated AT42QT1010 GPIO34 remains the actual touch stop.
-  const bool petting_present = tof.bus_accessible() && cap1188.begin(Wire);
+  const bool petting_present = tof.clients_accessible() && cap1188.begin(Wire);
+  if (cap1188.consume_mux_fault()) {
+    tof.note_shared_mux_fault(cliff_guard);
+    invalidate_shared_bus_if_faulted();
+  }
   Serial.println(petting_present ? "INFO cap1188_read_only_available" :
                    "INFO cap1188_missing_or_wrong_id");
 #if DESK_ROBOT_ENABLE_PAW_RAW
-  const bool paw_present = tof.bus_accessible() && paw_pulse.begin(Wire);
+  const bool paw_present = tof.clients_accessible() && paw_pulse.begin(Wire);
+  if (paw_pulse.consume_mux_fault()) {
+    tof.note_shared_mux_fault(cliff_guard);
+    invalidate_shared_bus_if_faulted();
+  }
+  if (paw_present && !control.paw_raw_consent() && tof.clients_accessible()) {
+    paw_pulse.set_acquisition_enabled(false);
+    if (paw_pulse.consume_mux_fault()) {
+      tof.note_shared_mux_fault(cliff_guard);
+      invalidate_shared_bus_if_faulted();
+    }
+  }
   Serial.println(paw_present ? "INFO max30102_raw_optical_available" :
                                "INFO max30102_optional_unavailable");
 #if defined(DESK_ROBOT_MAX30102_FIFO_IR_FIRST) && DESK_ROBOT_MAX30102_FIFO_IR_FIRST
@@ -835,7 +850,7 @@ void setup() {
 #else
   Serial.println("INFO max30102_raw_collection_disabled");
 #endif
-  const bool accessory_mux = tof.bus_accessible() && accessories.begin(
+  const bool accessory_mux = tof.clients_accessible() && accessories.begin(
       Wire, [] { return tof.bus_accessible(); });
 #if defined(DESK_ROBOT_REQUIRE_FUEL_MONITOR) && DESK_ROBOT_REQUIRE_FUEL_MONITOR
   // Full battery robot cannot move when its fuel gauge is missing/stale.
@@ -1030,6 +1045,7 @@ void loop() {
 #if DESK_ROBOT_ENABLE_PAW_RAW
   else {
     if (control.paw_raw_consent()) {
+      if (paw_pulse.is_shutdown()) paw_pulse.set_acquisition_enabled(true);
       if (tof.clients_accessible()) {
         paw_pulse.poll(millis());
         if (paw_pulse.consume_mux_fault()) {
@@ -1040,6 +1056,10 @@ void loop() {
       if (!tof.clients_accessible()) paw_pulse.invalidate_bus();
       control.set_paw_pulse(paw_pulse.sample());
     } else {
+      if (tof.clients_accessible() && !paw_pulse.is_shutdown()) {
+        paw_pulse.set_acquisition_enabled(false);
+        if (paw_pulse.consume_mux_fault()) tof.note_shared_mux_fault(cliff_guard);
+      }
       paw_pulse.invalidate_bus();
       control.set_paw_pulse(desk_robot::OpticalRaw{});
     }

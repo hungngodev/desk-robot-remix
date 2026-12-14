@@ -163,7 +163,7 @@ def test_tof_wire_budget_nonwrapping_compile_contract(tmp_path):
     probe = tmp_path / "limits_probe.cpp"
     probe.write_text(
         '#include "include/TofWireLimits.h"\n'
-        "int main() { return desk_robot::kTofPollAndRecoveryBudgetWideMs == 133ULL ? 0 : 1; }\n",
+        "int main() { return desk_robot::kTofPollAndRecoveryBudgetWideMs == 153ULL ? 0 : 1; }\n",
         encoding="utf-8",
     )
     for std in ("c++11", "c++17"):
@@ -176,7 +176,7 @@ def test_tof_wire_budget_nonwrapping_compile_contract(tmp_path):
         subprocess.run([str(out)], check=True, timeout=15)
     for bad_define in ("2147483657ULL", "0ULL"):
         mutated = limits_text.replace(
-            "kTofMaxPollWireCalls = 9U;", f"kTofMaxPollWireCalls = {bad_define};"
+            "kTofMaxPollWireCalls = 11U;", f"kTofMaxPollWireCalls = {bad_define};"
         )
         inc = tmp_path / f"bad_{bad_define}"
         inc.mkdir(exist_ok=True)

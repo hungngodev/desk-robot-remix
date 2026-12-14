@@ -689,6 +689,17 @@ static void check_ina226_math_overflow_rejection() {
   CHECK(sensors.readings().gauge.monitor_valid);
   CHECK(sensors.readings().gauge.monitor_fault == Ina226Fault::None);
   CHECK(sensors.readings().gauge.monitor_sample_seq == baseline.monitor_sample_seq + 2U);
+
+  // #1061: standalone OVF (0x0004, CVRF=0) after a healthy None state must still
+  // diagnose MathOverflow without advancing monitor sequence or valid flags.
+  wire.ina226_conversion_ready = false;
+  wire.ina226_math_overflow = true;
+  for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+  const auto ovf_only = sensors.readings().gauge;
+  CHECK(ovf_only.monitor_fault == Ina226Fault::MathOverflow);
+  CHECK(!ovf_only.monitor_valid && !ovf_only.pack_current_valid);
+  CHECK(ovf_only.monitor_sample_seq == baseline.monitor_sample_seq + 2U);
+
   CHECK(wire.extras == 0 && !wire.unsafe_parallel_mux);
 }
 static void check_short_power_reads() {
@@ -1184,6 +1195,100 @@ static void check_pulse_fifo_dwell_budget() {
   CHECK(pulse.poll(580U));
   CHECK(pulse.sample().valid && pulse.sample().fifo_dwell_ms == 100U);
   CHECK(pulse.sample().sample_seq == seq1 + 1U);
+}
+
+static void check_w3a_optional_i2c_regressions() {
+  using desk_robot::Ina226Fault;
+  // 1. #1100: INA226 bus-only / shunt-only mode with CVRF=1 never renews valid
+  //    readings or pack current, and returning to 0x4127 repriming discards stale CVRF.
+  {
+    TwoWire wire;
+    desk_robot::AccessorySensors sensors;
+    CHECK(sensors.begin(wire));
+    wire.ina226_bus_raw = 0x1000U;
+    wire.ina226_shunt_raw = 0x0010U;
+    std::uint32_t ms = 0;
+    for (; ms < 84U; ms += 12U) sensors.poll(ms);
+    const auto initial = sensors.readings().gauge;
+    CHECK(initial.monitor_valid && initial.monitor_sample_seq == 1U);
+
+    for (const std::uint16_t partial_cfg : {std::uint16_t{0x4126U}, std::uint16_t{0x4125U}}) {
+      wire.ina226_config = partial_cfg;
+      wire.ina226_conversion_ready = true;
+      for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+      const auto rejected = sensors.readings().gauge;
+      CHECK(!rejected.monitor_valid && !rejected.pack_current_valid);
+      CHECK(rejected.monitor_sample_seq == 1U);
+    }
+
+    // Restoring 0x4127 discards the first residual CVRF=1 conversion; next clean passes.
+    wire.ina226_config = 0x4127U;
+    for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+    CHECK(!sensors.readings().gauge.monitor_valid);
+    CHECK(sensors.readings().gauge.monitor_sample_seq == 1U);
+    for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
+    CHECK(sensors.readings().gauge.monitor_valid);
+    CHECK(sensors.readings().gauge.monitor_sample_seq == 2U);
+  }
+  // 2. #580: Startup begin() latches consume_mux_fault() on 0x71 select/close failure.
+  {
+    TwoWire cap_wire;
+    cap_wire.extras = 1;
+    cap_wire.optional_mux_stuck = true;
+    desk_robot::ExpansionTouch cap;
+    CHECK(!cap.begin(cap_wire));
+    CHECK(cap.consume_mux_fault());
+    CHECK(!cap.consume_mux_fault());
+
+    TwoWire pulse_wire;
+    pulse_wire.extras = 1;
+    pulse_wire.optional_mux_stuck = true;
+    desk_robot::PulsePad pulse;
+    CHECK(!pulse.begin(pulse_wire));
+    CHECK(pulse.mux_present());
+    CHECK(pulse.consume_mux_fault());
+    CHECK(!pulse.consume_mux_fault());
+
+    TwoWire absent_wire;
+    absent_wire.optional_mux_installed = false;
+    desk_robot::PulsePad absent_pulse;
+    CHECK(!absent_pulse.begin(absent_wire));
+    CHECK(!absent_pulse.mux_present());
+    CHECK(!absent_pulse.consume_mux_fault());
+  }
+  // 3. #649 + #650: PulsePad ALC quarantine re-reads fresh pointers & SHDN stop/resume.
+  {
+    TwoWire wire;
+    desk_robot::PulsePad pulse;
+    CHECK(pulse.begin(wire));
+    CHECK(pulse.poll(0));
+    const auto base_seq = pulse.sample().sample_seq;
+    // Inject ALC_OVF: first poll clears quarantine only after fresh pointer reread.
+    wire.pulse_fifo_write_pointer = 6;
+    wire.pulse_fifo_read_pointer = 5;
+    wire.pulse_interrupt_status = 0x20U;
+    CHECK(!pulse.poll(60));
+    CHECK(!pulse.sample().valid && pulse.sample().sample_seq == base_seq);
+    CHECK(wire.pulse_fifo_read_pointer == 6);
+    wire.pulse_fifo_write_pointer = 7;
+    CHECK(pulse.poll(120));
+    CHECK(pulse.sample().valid && pulse.sample().sample_seq == base_seq + 1U);
+
+    // #650: SHDN disables LEDs/conversions and keeps poll inert until re-enabled.
+    CHECK(pulse.set_acquisition_enabled(false));
+    CHECK(pulse.is_shutdown());
+    CHECK((wire.pulse_config[0x09] & 0x80U) == 0x80U);
+    CHECK(!pulse.poll(180));
+    CHECK(pulse.sample().sample_seq == base_seq + 1U);
+    CHECK(pulse.set_acquisition_enabled(true));
+    for (std::uint32_t t = 240; t <= 720; t += 60) {
+      CHECK(!pulse.poll(t));
+    }
+    wire.pulse_fifo_write_pointer =
+        static_cast<std::uint8_t>((wire.pulse_fifo_read_pointer + 1U) & 31U);
+    CHECK(pulse.poll(780));
+    CHECK(pulse.sample().valid && pulse.sample().sample_seq == base_seq + 2U);
+  }
 }
 
 int main() {
@@ -3163,6 +3268,7 @@ int main() {
     check_mcp_ipol_drift_and_reset();
     check_cap_noise_and_reset_integrity();
     check_pulse_fifo_dwell_budget();
+    check_w3a_optional_i2c_regressions();
 
     std::cout << "PASS optional sensor register IO, MCP GPIOB, NFC and isolated mux slots\n";
   } catch (const std::exception& e) {

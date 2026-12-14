@@ -49,6 +49,8 @@ static void check_frame_boundaries() {
   }
   // All single-bit corruption in READY, preamble, start, LEN/LCS, TFI,
   // response code, data, DCS and postamble must be rejected independently.
+  // #764 policy: frame[0] RFU bits 7:1 are strictly rejected on corruption here
+  // rather than masked per NXP UM0701-02 §6.2.4.
   for (std::size_t i = 0; i < good.size(); ++i) {
     for (unsigned bit = 0; bit < 8; ++bit) {
       auto bad = good;
