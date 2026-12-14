@@ -907,6 +907,106 @@ async def test_probe_observes_actual_overlapping_input_and_output():
     assert stats["actual_playback_acknowledged"] is False
 
 
+@pytest.fixture
+def output_cli(tmp_path, monkeypatch):
+    import sys
+
+    smoke = smoke_module()
+    monkeypatch.chdir(tmp_path)
+    with wave.open("voice.pet02.wav", "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(3200))
+    Path("frame.jpg").write_bytes(b"\xff\xd8test frame\xff\xd9")
+    calls = []
+
+    async def probe(*args, count, quiet_input, **kwargs):
+        calls.append(count)
+        results = []
+        for i in range(count):
+            listen = quiet_input and i == 0
+            results.append((b"" if listen else bytes([i + 1]) * 4800, {
+                "model_decision": "listen" if listen else "speak",
+                "video_frames_sent": 1, "input_output_overlap_observed": False,
+            }))
+        return results
+
+    monkeypatch.setattr(smoke, "probe_fleet", probe)
+
+    def run(output, *flags):
+        monkeypatch.setattr(sys, "argv", [
+            "smoke", "--input-wav", "voice.pet02.wav", "--frame-jpeg", "frame.jpg",
+            "--output-wav", output, *flags,
+        ])
+        smoke.main()
+
+    return run, calls
+
+
+def test_occupied_output_paths_stop_before_probe(output_cli, capsys):
+    run, calls = output_cli
+    Path("folder").mkdir()
+    Path("hard.wav").hardlink_to("voice.pet02.wav")
+    Path("link.wav").symlink_to("voice.pet02.wav")
+    Path("dangling.wav").symlink_to("missing.wav")
+    Path("prior.wav").write_bytes(b"previous evidence")
+    original = {p: p.read_bytes() for p in Path.cwd().iterdir() if p.is_file()}
+    for args in [
+        ("voice.pet02.wav",), ("folder/../voice.pet02.wav",), ("missing/../voice.pet02.wav",),
+        ("frame.jpg",), ("hard.wav",),
+        ("link.wav",), ("dangling.wav",), ("prior.wav",), ("prior.wav", "--quiet-input"),
+        ("voice.wav", "--fleet-sessions", "2"),
+    ]:
+        with pytest.raises(SystemExit) as exc:
+            run(*args)
+        captured = capsys.readouterr()
+        assert exc.value.code == 2 and captured.err and not captured.out and not calls
+    assert all(path.read_bytes() == data for path, data in original.items())
+    assert not Path("missing").exists()
+    assert not Path("voice.pet01.wav").exists() and not Path("missing.wav").exists()
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize("quiet", [False, True])
+def test_fresh_output_paths_reflect_each_decision(output_cli, capsys, count, quiet):
+    run, calls = output_cli
+    run("fresh/out.wav", "--fleet-sessions", str(count), *(["--quiet-input"] if quiet else []))
+    assert calls == [count]
+    report = json.loads(capsys.readouterr().out)
+    for i, row in enumerate(report["per_session"] if count > 1 else [report], 1):
+        path = Path("fresh/out.wav" if count == 1 else f"fresh/out.pet{i:02d}.wav")
+        if quiet and i == 1:
+            assert row["output_wav"] is None and not path.exists()
+        else:
+            assert row["output_wav"] == str(path) and not path.stat().st_mode & 0o077
+            with wave.open(str(path), "rb") as wav:
+                assert wav.getframerate() == 24000 and wav.readframes(2400) == bytes([i]) * 4800
+
+
+@pytest.mark.parametrize("fault", ["late", "write"])
+def test_output_write_failure_issues_no_receipt(output_cli, monkeypatch, capsys, fault):
+    run, _ = output_cli
+    second = Path("out.pet02.wav")
+    write = wave.Wave_write.writeframes
+
+    def interrupt(wav, pcm):
+        write(wav, pcm)
+        if pcm[0] == 2:
+            if fault == "write":
+                raise OSError("output interrupted")
+            second.write_bytes(b"other run")
+
+    monkeypatch.setattr(wave.Wave_write, "writeframes", interrupt)
+    with pytest.raises(SystemExit) as exc:
+        run("out.wav", "--fleet-sessions", "2")
+    captured = capsys.readouterr()
+    assert exc.value.code == 2 and not captured.out and second.name in captured.err
+    assert Path("out.pet01.wav").is_file()
+    if fault == "late":
+        assert second.read_bytes() == b"other run"
+    else:
+        assert not second.exists()
+
+
 def test_fleet_cli_does_not_label_audio_only_turns_as_full_av(monkeypatch, tmp_path, capsys):
     import sys
 
