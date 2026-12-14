@@ -1716,6 +1716,39 @@ async def test_hardware_guarded_navigate_refuses_turn_route_pre_drive(
         await rt.close()
 
 
+@pytest.mark.parametrize("motor_backend", ["stepper_28byj48", "dc_pwm_guarded"])
+async def test_hardware_guarded_navigate_allows_turn_when_setup_dir_qualified(
+    settings, tmp_path, motor_backend,
+):
+    """Guarded hardware profiles permit bounded turns once WROOM setup.dir is true."""
+    from desk_robot.spatial_frames import PlanarTransform
+
+    head = _HardwarePoseHead("robot-01", x_mm=40, y_mm=40, yaw_mrad=0)
+    orig_status = head.status
+
+    async def status_with_dir_setup():
+        result = await orig_status()
+        result["backend"] = motor_backend
+        result["setup"] = {"imu": True, "lift": True, "grip": True, "dir": True}
+        return result
+
+    head.status = status_with_dir_setup
+    rt = await _setup_hardware_pose_runtime(
+        settings, tmp_path, head, PlanarTransform("map", "odom", 0.0, 0.0, 0.0),
+    )
+    settings.robots[0].motor_backend = motor_backend
+    try:
+        await rt.coordinator.operator_arm("robot-01")
+        job = rt.coordinator.navigate(
+            "robot-01", start=(2, 2), heading=0, goal=(2, 3), goal_heading=1,
+        )
+        await rt.coordinator.tasks[job.id]
+        assert job.state == "succeeded", job.error
+        assert "drive 20 -20 100" in head.commands
+    finally:
+        await rt.close()
+
+
 @pytest.mark.parametrize(
     "bad_tol",
     [

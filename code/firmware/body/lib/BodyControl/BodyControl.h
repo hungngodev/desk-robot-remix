@@ -14,6 +14,7 @@
 #include "WheelPoseIntegrator.h"
 #include "NecBurst.h"
 #include "UartFrameIntegrity.h"
+#include "DirectionalClearance.h"
 
 namespace desk_robot {
 
@@ -333,6 +334,14 @@ class BodyControl {
   bool jaw_force_limits_configured() const { return jaw_limits_configured_; }
   const JawForceLimits& jaw_force_limits() const { return jaw_limits_; }
   void invalidate_jaw_force_limits();
+  bool configure_directional_clearance(const DirectionalClearanceLimits& limits);
+  bool directional_clearance_configured() const {
+    return dir_clearance_configured_;
+  }
+  const DirectionalClearanceLimits& directional_clearance_limits() const {
+    return dir_limits_;
+  }
+  void invalidate_directional_clearance();
   // Boot-only, irreversible while running: the stock stepper board lacks
   // a qualified independent rail cutoff, so sensors alone cannot enable it.
   void inhibit_unqualified_motor_cutoff();
@@ -527,6 +536,14 @@ class BodyControl {
   std::uint8_t lift_calibration_stage_mask_ = 0;
   JawForceLimits jaw_calibration_stage_{};
   std::uint8_t jaw_calibration_stage_mask_ = 0;
+  bool dir_clearance_configured_ = false;
+  DirectionalClearanceLimits dir_limits_{};
+  DirectionalClearanceLimits dir_calibration_stage_{};
+  bool dir_calibration_staged_ = false;
+  DirectionalVerdict current_directional_verdict(
+      int left, int right, std::uint32_t now_ms) const noexcept;
+  void handle_directional_calibration(const char* command, char* const* tokens,
+                                      char* reply, std::size_t capacity);
   void handle_joint_calibration(const char* command, char* const* tokens,
                                 char* reply, std::size_t capacity);
   CliffConfig calibration_stage_{};

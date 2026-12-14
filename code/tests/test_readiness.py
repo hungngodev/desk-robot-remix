@@ -14,7 +14,7 @@ def _hardware_ready_body() -> dict:
     return {
         "robot_id": "robot-01",
         "armed": False,
-        "setup": {"imu": True, "lift": True, "grip": True},
+        "setup": {"imu": True, "lift": True, "grip": True, "dir": True},
         "safety": {"required": True, "ready": True, "fault": "none", "sensor": 255},
     }
 
@@ -37,14 +37,16 @@ def test_hardware_all_capabilities_ready_when_observed_healthy():
         dock_inhibited=False,
         dock_qualified=True,
     )
-    assert set(caps) == {"wheels", "lift", "grip", "camera", "spatial", "dock"}
+    assert set(caps) == {
+        "wheels", "turn_reverse", "lift", "grip", "camera", "spatial", "dock",
+    }
     for name, entry in caps.items():
         assert entry == {"ready": True, "state": "ready", "blockers": []}, name
 
 
 def test_setup_gaps_surface_per_capability_without_manual_flags():
     body = _hardware_ready_body()
-    body["setup"] = {"imu": True, "lift": True, "grip": False}
+    body["setup"] = {"imu": True, "lift": True, "grip": False, "dir": False}
     caps = derive_capability_readiness(
         body,
         mode="hardware",
@@ -53,6 +55,11 @@ def test_setup_gaps_surface_per_capability_without_manual_flags():
         dock_qualified=False,
     )
     assert caps["wheels"]["ready"] is True
+    assert caps["turn_reverse"] == {
+        "ready": False,
+        "state": "needs_setup",
+        "blockers": ["directional_clearance_unqualified"],
+    }
     assert caps["lift"]["ready"] is True
     assert caps["grip"] == {
         "ready": False, "state": "needs_setup", "blockers": ["grip_setup_required"],
@@ -65,7 +72,7 @@ def test_setup_gaps_surface_per_capability_without_manual_flags():
 
 def test_joint_unqualified_fault_does_not_block_unrelated_capabilities():
     body = _hardware_ready_body()
-    body["setup"] = {"imu": True, "lift": False, "grip": True}
+    body["setup"] = {"imu": True, "lift": False, "grip": True, "dir": True}
     body["safety"] = {"required": True, "ready": False, "fault": "lift_limits_unqualified"}
     caps = derive_capability_readiness(
         body,

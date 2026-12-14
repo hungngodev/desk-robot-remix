@@ -215,6 +215,14 @@ def derive_capability_readiness(
         setup_blocker="imu_attitude_unqualified",
         ignored_faults=frozenset({"lift_limits_unqualified", "jaw_limits_unqualified"}),
     )
+    turn_reverse = _actuator_state(
+        snap,
+        simulation=simulation,
+        host_blocked=host_blocked,
+        setup_flag=True if simulation else snap.setup_dir,
+        setup_blocker="directional_clearance_unqualified",
+        ignored_faults=frozenset({"lift_limits_unqualified", "jaw_limits_unqualified"}),
+    )
     lift = _actuator_state(
         snap,
         simulation=simulation,
@@ -247,6 +255,7 @@ def derive_capability_readiness(
     )
     return {
         "wheels": wheels.to_dict(),
+        "turn_reverse": turn_reverse.to_dict(),
         "lift": lift.to_dict(),
         "grip": grip.to_dict(),
         "camera": camera.to_dict(),

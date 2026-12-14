@@ -17,6 +17,7 @@ _ZERO_ARG_CAL_OPS = frozenset({
     "calcommit", "calabort",
     "calliftcommit", "calliftabort", "calliftreset",
     "caljawcommit", "caljawabort", "caljawreset",
+    "caldircommit", "caldirabort", "caldirreset",
 })
 
 
@@ -44,6 +45,14 @@ class JawLimits:
     baseline_adc: int | None = None
 
 
+@dataclass(frozen=True)
+class DirectionalClearanceLimits:
+    left_mm: int = 120
+    right_mm: int = 120
+    rear_mm: int = 120
+    freshness_ms: int = 120
+
+
 def _valid_cal_args(op: str, ints: list[int]) -> bool:
     if op == "calimu" and len(ints) == 3:
         return all(-32768 <= x <= 32767 for x in ints)
@@ -69,6 +78,8 @@ def _valid_cal_args(op: str, ints: list[int]) -> bool:
             and 1 <= delta <= 30000
             and -32767 <= limit <= 32766
         )
+    if op == "caldir" and len(ints) == 4:
+        return all(40 <= x <= 600 for x in ints[:3]) and 30 <= ints[3] <= 250
     return False
 
 
@@ -315,6 +326,27 @@ def configure_jaw(port, limits: JawLimits, *, pause=time.sleep) -> dict:
     }
 
 
+def configure_directional_clearance(
+    port, limits: DirectionalClearanceLimits | None = None,
+) -> dict:
+    """Commit side and rear ToF clearance minimums and freshness to WROOM NVS."""
+    cfg = DirectionalClearanceLimits() if limits is None else limits
+    transact_serial(port, "disarm")
+    _require_disarmed_detached(port)
+    for command in (
+        "caldirreset",
+        f"caldir {cfg.left_mm} {cfg.right_mm} {cfg.rear_mm} {cfg.freshness_ms}",
+        "caldircommit",
+    ):
+        transact_serial(port, command)
+    return {
+        "stage": "direction",
+        "saved": True,
+        "side_min_mm": [cfg.left_mm, cfg.right_mm, cfg.rear_mm],
+        "freshness_ms": cfg.freshness_ms,
+    }
+
+
 def _open_local_serial(port_name: str):
     require_local_serial_device(port_name)
     try:
@@ -331,8 +363,9 @@ def run_setup(
     floor_options: FloorSetupOptions | None = None,
     lift_limits: LiftLimits | None = None,
     jaw_limits: JawLimits | None = None,
+    direction_limits: DirectionalClearanceLimits | None = None,
 ) -> dict:
-    valid_stages = {"imu", "floor", "lift", "jaw", "all"}
+    valid_stages = {"imu", "floor", "lift", "jaw", "direction", "all"}
     if stage not in valid_stages:
         raise ValueError(f"Unsupported setup stage: {stage}")
     require_local_serial_device(port_name)
@@ -358,14 +391,19 @@ def run_setup(
         if stage == "jaw":
             assert jaw_limits is not None
             return configure_jaw(port, jaw_limits)
+        if stage == "direction":
+            return configure_directional_clearance(port, direction_limits)
         assert lift_limits is not None and jaw_limits is not None
-        return {
+        report = {
             "stage": "all",
             "imu": configure_imu(port),
             "floor": configure_floor(port, floor_options),
             "lift": configure_lift(port, lift_limits),
             "jaw": configure_jaw(port, jaw_limits),
         }
+        if direction_limits is not None:
+            report["direction"] = configure_directional_clearance(port, direction_limits)
+        return report
 
 
 def run_imu_setup(port_name: str) -> dict:
