@@ -218,3 +218,62 @@ def test_install_preflight_blocks_conflicting_ancestor_on_refresh_preserves_file
     assert blocking_file.read_bytes() == b"unmanaged-blocker"
     for name, before_bytes in snapshot_files.items():
         assert (server_root / name).read_bytes() == before_bytes
+
+
+@pytest.mark.parametrize("failure", ["stage", "source", "manifest"])
+def test_failed_refresh_keeps_prior_install_and_retry(installer, tmp_path, monkeypatch, failure):
+    module, upstream = _setup_overlay_repo(tmp_path, installer, monkeypatch)
+    output = tmp_path / "installed"
+    module.install(upstream, output)
+    root = output / "main/xiaozhi-server"
+    marker = output / ".desk-robot-server-overlay.json"
+    private = root / "data/.config.yaml"
+    private.parent.mkdir()
+    private.write_text("local only")
+    private.chmod(0o600)
+    first = root / "desk_robot_bridge.py"
+    first.chmod(0o750)
+    new = root / "desk_robot_new.py"
+    last = root / "desk_robot_voice_intents.py"
+    prior = module.files(upstream / "main/xiaozhi-server")
+    original = {path: path.read_bytes() for path in [marker, first, last, private]}
+    overlay = installer[1]
+    for path in (first, new, last):
+        (overlay / path.name).write_text(f"# refreshed {path.name}\n")
+
+    write, replace = Path.write_text, Path.replace
+
+    def interrupt_write(path, data, **kwargs):
+        if failure == "stage" and data == f"# refreshed {last.name}\n":
+            write(path, data[:3], **kwargs)
+            raise OSError("interrupted write")
+        return write(path, data, **kwargs)
+
+    def interrupt_publish(path, destination):
+        if (failure == "manifest" and destination == marker) or (
+            failure == "source" and destination == last
+        ):
+            assert first.read_bytes() != original[first] and new.is_file()
+            with pytest.raises(ValueError, match="stale or incomplete"):
+                module.verify_installed_overlay(upstream, output)
+            raise OSError("interrupted publication")
+        return replace(path, destination)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(Path, "write_text", interrupt_write)
+        fault.setattr(Path, "replace", interrupt_publish)
+        with pytest.raises(OSError, match="interrupted"):
+            module.install(upstream, output)
+
+    assert not new.exists()
+    for path, contents in original.items():
+        assert path.read_bytes() == contents
+    assert first.stat().st_mode & 0o777 == 0o750
+    with monkeypatch.context() as original_recipe:
+        original_recipe.setattr(module, "files", lambda _: prior)
+        module.verify_installed_overlay(upstream, output)
+    module.install(upstream, output)
+    module.verify_installed_overlay(upstream, output)
+    assert first.stat().st_mode & 0o777 == 0o750
+    assert private.read_bytes() == original[private]
+    assert private.stat().st_mode & 0o777 == 0o600
