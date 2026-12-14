@@ -20,7 +20,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
@@ -159,7 +159,7 @@ class Memory:
     summary: str
     observed_at: float
     confidence: float
-    operator_edited: bool = False
+    operator_edited: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
