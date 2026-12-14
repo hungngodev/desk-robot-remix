@@ -971,7 +971,9 @@ class Conversation:
             # Capture the send, not the next stream read or SQLite completion.
             return time.monotonic(), continuous_monotonic()
 
-        self.active = asyncio.current_task()
+        owner = asyncio.current_task()
+        prior_cancellations = owner.cancelling()
+        self.active = owner
         if origin == "autonomous_social":
             self.pending_social_owner = self.active
         self._active_private_memory_ids = (
@@ -1341,6 +1343,14 @@ class Conversation:
                         if reply_stream is not None:
                             await self._close_reply_stream(reply_stream)
                             reply_stream = None
+            # Releasing the lease can suspend or swallow cancellation. Keep the
+            # sent receipts, but only a still-owned group can publish completion.
+            if owner.cancelling() > prior_cancellations:
+                raise asyncio.CancelledError
+            effective_timeout_deadline()
+            if not consent_still_valid():
+                outcome = "interrupted"
+                raise RuntimeError("Group conversation consent revoked")
             outcome = "completed"
             # A peer can repeat a room cue even without seeing the reading itself.
             # Retain a completed social pair only under the original session grants.

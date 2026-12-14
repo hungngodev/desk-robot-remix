@@ -3222,14 +3222,9 @@ def test_group_startup_cannot_outlive_stop(settings, tokens, monkeypatch, stop_p
         assert len(run_spy.await_args_list) == 1
 
 
-@pytest.mark.parametrize("trigger", ["consent_revoked", "urgent_stop"])
-async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
-    settings, monkeypatch, trigger,
-):
-    """While /speak blocks, concurrent turns cannot hijack the lease and STOP releases it."""
+@asynccontextmanager
+async def _blocked_speaker(settings, monkeypatch, *, at_release=False):
     import json as json_mod
-
-    import httpx
 
     settings.mode = "hardware"
     settings.fleet_text_sharing_enabled = True
@@ -3242,7 +3237,6 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
     speak_release = asyncio.Event()
     calls: list[tuple[str, dict]] = []
     active_lease: str | None = None
-    permit = True
 
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal active_lease
@@ -3267,6 +3261,13 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
                     },
                 )
             assert payload["lease_id"] == active_lease
+            if at_release:
+                speak_entered.set()
+                try:
+                    await speak_release.wait()
+                except asyncio.CancelledError:
+                    # A resistant bridge can return a valid release after cancellation.
+                    pass
             active_lease = None
             return httpx.Response(
                 200,
@@ -3279,8 +3280,9 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
             )
         if path == "/speak":
             assert active_lease == payload["lease_id"]
-            speak_entered.set()
-            await speak_release.wait()
+            if not at_release:
+                speak_entered.set()
+                await speak_release.wait()
             return httpx.Response(
                 200,
                 json={
@@ -3303,6 +3305,19 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         speaker = KokoroHeadSpeaker(settings, http)
         conversation = Conversation(settings, SimulatedChat(), speaker)
+        yield conversation, calls, speak_entered, speak_release
+        assert active_lease is None
+
+
+@pytest.mark.parametrize("trigger", ["consent_revoked", "urgent_stop"])
+async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
+    settings, monkeypatch, trigger,
+):
+    """While /speak blocks, concurrent turns cannot hijack the lease and STOP releases it."""
+    permit = True
+    async with _blocked_speaker(settings, monkeypatch) as (
+        conversation, calls, speak_entered, speak_release,
+    ):
         contender_waiting = asyncio.Event()
         orig_acquire = conversation.session_lock.acquire
 
@@ -3383,7 +3398,7 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
 
         assert not conversation.session_lock.locked()
         assert not conversation.speaker_lock.locked()
-        assert active_lease is None
+        assert calls[-1][0] == "/session" and calls[-1][1]["enabled"] is False
         assert conversation.speaker_stop_unconfirmed is False
         assert any(route == "/interrupt" for route, _ in calls)
         assert not any(
@@ -3405,6 +3420,67 @@ async def test_blocked_speak_enforces_revocation_stop_and_lease_release(
             payload.get("text") == "Fresh successor remark"
             for route, payload in calls if route == "/speak"
         )
+
+
+@pytest.mark.parametrize("event", ["caller", "regrant", "stop", "cancel", "prior_cancel"])
+async def test_group_completion_after_speaker_release(settings, monkeypatch, event):
+    ids = ["robot-01", "robot-02"]
+    permitted = True
+    sent = []
+    async with _blocked_speaker(settings, monkeypatch, at_release=True) as (
+        conversation, calls, entered, release,
+    ):
+        settings.fleet_social_autonomy_enabled = True
+
+        async def run():
+            if event == "prior_cancel":
+                # An earlier, already handled cancellation does not belong to this group.
+                asyncio.current_task().cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.Event().wait()
+            return await conversation.run(
+                ids, "Compare notes", 2, origin="autonomous_social",
+                permission_check=lambda: permitted, segment_sent=sent.append,
+            )
+
+        group = asyncio.create_task(run())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            assert conversation.session_lock.locked() and sent == ids
+            if event == "stop":
+                await asyncio.wait_for(conversation.stop(), 3)
+            elif event == "cancel":
+                group.cancel()
+            elif event == "caller":
+                permitted = False
+            elif event == "regrant":
+                settings.fleet_text_sharing_enabled = False
+                settings.fleet_text_sharing_enabled = True
+            release.set()
+            if event == "prior_cancel":
+                assert len(await group) == 2
+            elif event in ("cancel", "stop"):
+                with pytest.raises(asyncio.CancelledError):
+                    await group
+            else:
+                with pytest.raises(RuntimeError, match="Group conversation consent revoked"):
+                    await group
+        finally:
+            release.set()
+            await asyncio.gather(group, return_exceptions=True)
+
+        assert conversation.active is None and not conversation.session_lock.locked()
+        assert not conversation.speaker_lock.locked()
+        assert [route for route, _ in calls] == [
+            "/session", "kokoro", "/speak", "kokoro", "/speak", "/session",
+        ]
+        for rid in ids:
+            row, = conversation.group_activity_timeline(rid)
+            assert row["status"] == ("completed" if event == "prior_cancel" else "interrupted")
+            assert row["sent_segments"] == 1 and row["playback_verified"] is False
+        permitted = True
+        assert len(await conversation.run(ids, "New topic", 2)) == 2
+        assert calls[0][1]["lease_id"] != calls[-1][1]["lease_id"]
 
 
 async def test_group_camera_revoked_during_late_timeline_read_blocks_model(settings):
