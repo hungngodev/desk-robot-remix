@@ -15,6 +15,7 @@ from .brain_context import (
     _memory_label,
     active_job_timeline,
     compose_brain_context,
+    evidence_excerpt,
     host_stop_timeline,
 )
 from .config import RobotConfig, Settings, quiet_hours_active
@@ -932,7 +933,7 @@ class Conversation:
         )
         self._group_activity_epoch += 1
         epoch = self._group_activity_epoch
-        topic_excerpt = " ".join(topic.split())[:100]
+        topic_excerpt = evidence_excerpt(topic, limit=100)
 
         def stamp_activity(record: dict) -> None:
             record["updated_at"] = time.monotonic()

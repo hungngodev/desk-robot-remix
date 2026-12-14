@@ -648,7 +648,7 @@ class AttentionLedger:
             pieces.append(
                 "Earlier " + state.prior_operator_state
                 + " operator topic (historical, no motion authority): "
-                + state.prior_operator_topic[:55]
+                + state.prior_operator_topic
             )
         if (state.topic and
                 (state.topic_state == "active" or
@@ -666,7 +666,7 @@ class AttentionLedger:
                 if state.topic_origin == "operator"
                 else "autonomous peer topic, not an operator command"
             )
-            pieces.append(f"{label} ({qualifier}): {state.topic[:72]}")
+            pieces.append(f"{label} ({qualifier}): {state.topic}")
         elif (asr_permitted and state.asr
               and _within_window(state.asr_at, state.asr_cont_at, now, cont_now, 90.0)
               and not newer_asr):

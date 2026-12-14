@@ -68,8 +68,8 @@ def _clean(value: str, *, limit: int) -> str:
     return " ".join(value.split())[:limit]
 
 
-def _tool_excerpt(value: str, *, limit: int) -> str:
-    """Bound a tool summary without presenting a clipped value as complete."""
+def evidence_excerpt(value: str, *, limit: int) -> str:
+    """Bound a single-line excerpt without presenting a clipped value as complete."""
     cleaned = " ".join(value.split())
     if len(cleaned) <= limit:
         return cleaned
@@ -98,7 +98,7 @@ def _format_tool_receipt(kind: object, content: object) -> str:
     if spec is None:
         return ""
     label, limit = spec
-    return label + _tool_excerpt(content, limit=limit)
+    return label + evidence_excerpt(content, limit=limit)
 
 
 def is_camera_derived_timeline_item(entry: object) -> bool:
@@ -571,7 +571,7 @@ def _group_conversation_cue(item: dict) -> str:
         phrase = (
             f"Group dialogue {status}; {sent} audio segments sent "
             f"(playback unverified); {owner} as context, "
-            "not a new command: " + _clean(topic, limit=75)
+            "not a new command: " + _clean(topic, limit=100)
         )
     return phrase
 
@@ -660,7 +660,7 @@ def _tool_cue(item: dict, kind: str | None, bounded_timeline: Sequence[dict]) ->
             and question.strip()
             and item.get("content") != "observation_unavailable"
         ):
-            phrase += f" (asked: {_tool_excerpt(question, limit=45)})"
+            phrase += f" (asked: {evidence_excerpt(question, limit=45)})"
         phrase = visual_range_caveat(item, bounded_timeline) + phrase
     return phrase
 
