@@ -12209,6 +12209,72 @@ async def test_sound_clap_and_whistle_habituate_without_clearing_safety_latch(
         await pet.close()
 
 
+@pytest.mark.parametrize("kind", ["sound_clap", "whistle"])
+@pytest.mark.parametrize("overlap", [False, True])
+async def test_repeated_sound_keeps_its_receipt_order_during_storage(
+    fleet, tmp_path, monkeypatch, kind, overlap,
+):
+    import threading
+    from unittest.mock import AsyncMock, Mock
+
+    robot = fleet.robots[0].id
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    remember = memory.remember
+    entered, release = threading.Event(), threading.Event()
+
+    def save(robot_id, event_id, summary, **kwargs):
+        if overlap and summary == "Report 2":
+            entered.set()
+            assert release.wait(timeout=5)
+        return remember(robot_id, event_id, summary, **kwargs)
+
+    monkeypatch.setattr(memory, "remember", save)
+    chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, chat, memory, KeyScene())
+    pet.voice_monitor_ready = True
+    state = pet.states[robot]
+    state.enabled = True
+    state.last_safety_fault = "floor_out_of_range"
+    now = time.monotonic()
+
+    async def report(number):
+        return await pet.observe_sound_event(
+            robot, kind, description=f"Report {number}", received_at=now - (3 - number) / 10,
+        )
+
+    second = None
+    try:
+        await pet.set_deep_focus(robot, True)
+        assert not await report(1)
+        assert state.last_initiative_suppression == "deep_focus_active"
+        await pet.set_deep_focus(robot, False)
+        consider = Mock(wraps=pet._consider_speech)
+        monkeypatch.setattr(pet, "_consider_speech", consider)
+        monkeypatch.setattr(pet, "_speak", AsyncMock())
+        second = asyncio.create_task(report(2))
+        if overlap:
+            assert await asyncio.to_thread(entered.wait, 2)
+        else:
+            assert not await second
+        assert not await asyncio.wait_for(report(3), timeout=2)
+        release.set()
+        assert not await asyncio.wait_for(second, timeout=2)
+        consider.assert_not_called()
+        assert state.events == state.suppressed == 3
+        assert state.last_initiative_suppression == "repetitive_sound_event"
+        assert state.last_safety_fault == "floor_out_of_range"
+        assert state.session_habituation.recent_repeats(now) == {kind: 3}
+        assert sorted(row.summary for row in memory.recent(robot)) == [
+            "Report 1", "Report 2", "Report 3",
+        ]
+    finally:
+        release.set()
+        if second is not None:
+            await asyncio.gather(second, return_exceptions=True)
+        state.enabled = False
+        await pet.close()
+
+
 async def test_proactive_speech_preserves_battery_and_memory_consent_gates(
     fleet, tmp_path,
 ):
