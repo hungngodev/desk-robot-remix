@@ -293,6 +293,46 @@ def test_same_frame_identical_projection_is_not_ambiguous():
     assert resolve([seen, duplicate], now_us=1_300_001).search_hint_mm == seen.floor_mm
 
 
+@pytest.mark.parametrize("now_us", [1_000_000, 30_700_000])
+@pytest.mark.parametrize("kind", ["same_floor", "low", "both_low", "absent", "both_absent"])
+def test_conflicting_captures_cannot_refresh_or_revive_a_location(now_us, kind):
+    query, _, seen = fixtures()
+    if now_us > query.deadline_us:
+        query = replace(query, created_us=30_650_000, deadline_us=31_500_000)
+    old = replace(seen, frame_seq=22, floor_mm=(80, 80))
+    a = replace(seen, captured_us=700_000)
+    b = replace(seen, receipt_us=960_000)
+    if kind in ("low", "both_low"):
+        a = replace(a, confidence=0.5)
+    if kind == "both_low":
+        b = replace(b, confidence=0.5)
+    if kind in ("absent", "both_absent"):
+        a = replace(a, source="camera_not_seen", floor_mm=None, projection_qualified=False)
+    if kind == "both_absent":
+        b = replace(b, source="camera_not_seen", floor_mm=None, projection_qualified=False)
+    newer = replace(seen, frame_seq=24, captured_us=970_000, receipt_us=980_000)
+    for rows in ([a, b], [b, a], [old, a, b], [b, a, old]):
+        result = resolve(rows, query=query, now_us=now_us)
+        assert (result.status, result.reason) == ("unknown", "contradictory_camera_frame")
+        assert result.source is None and result.seen_at_wall_s is None
+        assert result.confirmed_floor_mm is None and result.search_hint_mm is None
+        assert not result.arrived and not result.may_execute
+        assert resolve([*rows, newer], query=query, now_us=now_us) == resolve(
+            [newer], query=query, now_us=now_us,
+        )
+
+
+@pytest.mark.parametrize("scope", [
+    {"camera_boot": 100}, {"camera_grant": 11}, {"host_boot_id": "prior"}, {"epoch": 7},
+])
+def test_capture_conflict_cannot_hide_an_independent_camera_history(scope):
+    _, _, seen = fixtures()
+    a = replace(seen, **scope, frame_seq=24, captured_us=945_000)
+    b = replace(a, captured_us=960_000, receipt_us=970_000)
+    for now in (1_000_000, 1_300_001):
+        assert resolve([a, b, seen], now_us=now) == resolve([seen], now_us=now)
+
+
 def test_new_distinct_frame_can_confirm_after_ambiguous_view():
     _, _, seen = fixtures()
     other = replace(seen, floor_mm=(240, 320))
