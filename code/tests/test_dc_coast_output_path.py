@@ -36,7 +36,7 @@ constexpr int kServoPins[] = {10, 11};
 constexpr int kLiftServo = 10, kGripServo = 11, kDcHeartbeatPin = 23;
 }
 std::array<unsigned, 6> duties{};
-bool pwm_ready = true, servo_attached = true;
+bool pwm_ready = true, lift_pwm_attached = true, grip_pwm_attached = true;
 int applied_left = 0, applied_right = 0, applied_lift = 40, applied_grip = 60;
 void ledcWrite(int channel, unsigned duty) {
     duties.at(channel) = duty;
@@ -59,7 +59,7 @@ void sample_raw_bumper() {}
 void sample_raw_touch(unsigned) {}
 struct State {
     int left = 0, right = 0, lift = 40, grip = 60, lift_target = 40, grip_target = 60;
-    bool armed = true, servos_attached = true;
+    bool armed = true, servos_attached = true, lift_attached = true, grip_attached = true;
 };
 struct BodyControl {
     State state_;
@@ -109,7 +109,7 @@ int main() {
                 assert((duties == std::array<unsigned, 6>{0, 0, 0, 0, 123, 234}));
                 assert(!control.state_.armed && control.motor_watchdog_latched_);
                 assert(!control.pose_valid && !control.drive_duration_ms_);
-                assert(control.state_.servos_attached && servo_attached);
+                assert(control.state_.servos_attached && lift_pwm_attached && grip_pwm_attached);
             }
         }
     }

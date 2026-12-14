@@ -498,14 +498,14 @@ void apply_outputs() {
   write_motor_pair(body_pins::kMotorChannels[2], body_pins::kMotorChannels[3], applied_right);
 #endif
 #endif
-  if (!state.lift_attached && lift_pwm_attached) {
+  if ((!state.servos_attached || !state.lift_attached) && lift_pwm_attached) {
     digitalWrite(body_pins::kLiftServo, LOW);  // preload before switching away from LEDC
     ledcDetachPin(body_pins::kLiftServo);
     pinMode(body_pins::kLiftServo, OUTPUT);
     lift_pwm_attached = false;
     applied_lift = -1;
   }
-  if (!state.grip_attached && grip_pwm_attached) {
+  if ((!state.servos_attached || !state.grip_attached) && grip_pwm_attached) {
     digitalWrite(body_pins::kGripServo, LOW);  // preload before switching away from LEDC
     ledcDetachPin(body_pins::kGripServo);
     pinMode(body_pins::kGripServo, OUTPUT);
