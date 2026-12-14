@@ -46,6 +46,8 @@ class TwoWire {
   std::uint8_t bmp_chip_id = 0x58U;
   std::uint8_t bmp_ctrl_meas = 0U;
   std::uint8_t bmp_config = 0U;
+  std::uint8_t bmp_status = 0U;
+  int bmp_ignored_register = -1;
   bool fail_bmp_config_write = false;
   bool fail_bmp_read = false;
   // Valid Bosch DS001 calibration trim (t1=16384, p1=6250) + raw ADC words
@@ -461,8 +463,11 @@ class TwoWire {
       if (extras == 8 && bmp_connected && current_address == bmp_address &&
           outbound.size() == 2) {
         if (fail_bmp_config_write) return 4;
-        if (outbound[0] == 0xF5U) bmp_config = outbound[1];
-        else if (outbound[0] == 0xF4U) bmp_ctrl_meas = outbound[1];
+        // A write can ACK without taking effect, notably config outside sleep.
+        if (outbound[0] == bmp_ignored_register) return 0;
+        if (outbound[0] == 0xF5U && !(bmp_ctrl_meas & 3U))
+          bmp_config = (outbound[1] & 0xFDU) | (bmp_config & 2U);
+        if (outbound[0] == 0xF4U && !(bmp_status & 8U)) bmp_ctrl_meas = outbound[1];
       }
     }
     return 0;
@@ -653,6 +658,11 @@ class TwoWire {
         inbound.assign(bmp_trim, bmp_trim + 12U);
       } else if (register_address == 0x94U && count == 12U) {
         inbound.assign(bmp_trim + 12U, bmp_trim + 24U);
+      } else if (register_address >= 0xF3U && register_address <= 0xF5U &&
+                 count <= 0xF6U - register_address) {
+        const std::uint8_t regs[]{bmp_status, bmp_ctrl_meas, bmp_config};
+        const auto* start = regs + (register_address - 0xF3U);
+        inbound.assign(start, start + count);
       } else if (register_address == 0xF7U && count == 6U) {
         inbound.assign(bmp_raw, bmp_raw + 6U);
       }

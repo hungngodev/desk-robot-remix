@@ -232,18 +232,7 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
     // Reject BME280 0x60 and random ACKs; keep SHT41 independent.
     for (const std::uint8_t addr : {static_cast<std::uint8_t>(0x76),
                                     static_cast<std::uint8_t>(0x77)}) {
-      std::uint8_t chip = 0, coeff[24]{};
-      if (read(addr, 0xD0, &chip, 1) && chip == 0x58 &&
-          read(addr, 0x88, coeff, 12) &&
-          read(addr, 0x94, coeff + 12, 12) &&
-          bmp280_trim(coeff, sizeof(coeff), bmp_trim_) &&
-          write8(addr, 0xF5, 0xA0) && // 1-second standby, no IIR
-          write8(addr, 0xF4, 0x27)) { // pressure/temp x1, normal
-        data_.barometer.present = true;
-        data_.barometer.address = addr;
-        data_.barometer.chip_id = chip;
-        break;
-      }
+      if (configure_barometer(addr)) break;
     }
   }
   if (!close()) return false;
@@ -526,30 +515,60 @@ void AccessorySensors::climate(std::uint32_t now_ms) {
   sht41_accept_frame(c, b, sht_started_, c.valid);
   sht_pending_ = false;
 }
+bool AccessorySensors::configure_barometer(std::uint8_t address) {
+  std::uint8_t chip = 0, state[2]{}, coeff[24]{}, value = 0;
+  if (!read(address, 0xD0, &chip, 1) || chip != 0x58) return false;
+  auto& b = data_.barometer;
+  b.address = address;  // Retry only a recognized BMP280 on later lane 3 visits.
+  b.chip_id = chip;
+  // Bosch DS001 3.6.4, 4.3.3-5: sleep may be deferred while measuring;
+  // config can ACK yet be ignored in normal mode. Check once, never spin.
+  b.present = write8(address, 0xF4, 0) &&
+              read(address, 0xF3, state, 2) &&
+              !(state[0] & 0x09U) && !(state[1] & 3U) &&  // idle, NVM ready, asleep
+              read(address, 0x88, coeff, 12) &&
+              read(address, 0x94, coeff + 12, 12) &&
+              bmp280_trim(coeff, sizeof(coeff), bmp_trim_) &&
+              write8(address, 0xF5, 0xA0) &&  // 1 s standby, no IIR
+              read(address, 0xF5, &value, 1) && (value & 0xFDU) == 0xA0U &&
+              write8(address, 0xF4, 0x27) &&  // pressure/temp x1, normal
+              read(address, 0xF4, &value, 1) && value == 0x27U;
+  return b.present;
+}
+
 void AccessorySensors::barometer(std::uint32_t now_ms) {
   auto& b = data_.barometer;
-  if (!b.present) return;
+  if (!b.address) return;
   // BMP280 is configured for ~1s normal-mode standby. Reading the bus
   // more often can return the SAME internal conversion with a new HTTP
   // timestamp. Keep accepted acquisition identity at least 1250ms apart.
   if (b.sample_seq != 0U && now_ms - b.at_ms < 1250U) return;
-  // Two raw 20-bit ADC words from a single bounded burst. No reusing an
-  // old pressure conversion if I2C fails or the NVM trim is implausible.
-  std::uint8_t frame[6]{};
-  if (!read(b.address, 0xF7, frame, 6)) {
-    b.valid = false;
-    b.full_accuracy = false;
+  b.valid = b.full_accuracy = false;
+  if (!b.present) {
+    configure_barometer(b.address);
+    return;  // Allow a new conversion before sampling on the next visit.
+  }
+  std::uint8_t state[3]{};
+  if (!read(b.address, 0xF3, state, 3)) return;
+  if (state[1] != 0x27U || (state[2] & 0xFDU) != 0xA0U) {
+    b.present = false;  // Local reset or configuration drift.
     return;
   }
+  if (state[0] & 0x09U) return;
+  // Two raw 20-bit ADC words from a single bounded burst.
+  std::uint8_t frame[6]{};
+  if (!read(b.address, 0xF7, frame, 6)) return;
   const auto press_adc = bmp280_raw20(frame, sizeof(frame));
   const auto temp_adc = bmp280_raw20(frame + 3, sizeof(frame) - 3U);
   b.valid = bmp280_compensate(bmp_trim_, temp_adc, press_adc,
                               b.temp_centi, b.pressure_pa);
-  b.full_accuracy = b.valid && bmp280_full_accuracy(b.temp_centi, b.pressure_pa);
-  if (b.valid) {
-    b.at_ms = now_ms;
-    b.sample_seq = next_nonzero_sensor_sequence(b.sample_seq);
+  if (!b.valid) {
+    b.present = false;
+    return;
   }
+  b.full_accuracy = bmp280_full_accuracy(b.temp_centi, b.pressure_pa);
+  b.at_ms = now_ms;
+  b.sample_seq = next_nonzero_sensor_sequence(b.sample_seq);
 }
 
 void AccessorySensors::power(std::uint32_t now_ms) {
