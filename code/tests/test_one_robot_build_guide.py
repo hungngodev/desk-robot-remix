@@ -45,6 +45,8 @@ def _assert_guide_links(caller, required):
                   "force-feedback-gripper.md", "sense-aec-port.md"}),
     ("build.md", {_GATE, _CAMERA, "firmware-foundation.md", "imu-handling.md",
                   "first-gripper-test.md", "jaw-calibration-helper.md"}),
+    ("firmware-foundation.md", {"build.md#selected-xiao-esp32s3-sense-head"}),
+    ("five-robots.md", {"build.md#private-sense-build-and-isolated-usb-commissioning"}),
     ("first-gripper-test.md", {
         _CENTERING, "force-feedback-gripper.md", "../records/physical-trials.csv",
         "../cad/originals/gripper/README.md", "../cad/remixes/gripper/README.md",
@@ -196,6 +198,45 @@ def test_commissioning_and_paper_screen_fail_closed():
     assert "floor_mount_records[4]" in measurements
     assert "8/10 successful unassisted physical grasp-and-place trials" in GUIDE.read_text()
     assert "check_trials.py --robot robot-01 --require-pass" in gripper
+
+
+@pytest.mark.parametrize("guide, boards", [
+    ("build.md", ["sense", "modular", "cores3"]),
+    ("five-robots.md", ["sense"]),
+])
+def test_head_preparation_must_succeed_before_build(tmp_path, guide, boards):
+    text = GUIDE.with_name(guide).read_text(encoding="utf-8")
+    blocks = re.findall(r"^\x60{3}sh\n(.*?)^\x60{3}\s*$", text, re.M | re.S)
+    recipes = [block for block in blocks if "bash scripts/build_head.sh " in block]
+    for name in ("uv", "python3", "bash"):
+        stub = tmp_path / name
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*"\nif [ "$1" = "$FAIL" ]; then exit 17; fi\n')
+        stub.chmod(0o700)
+
+    def run(block, **env):
+        result = subprocess.run(
+            ["/bin/bash", "-c", block], cwd=tmp_path, env={"PATH": str(tmp_path), **env},
+            capture_output=True, text=True, timeout=5,
+        )
+        return result.returncode, result.stdout.splitlines()
+
+    modes = (False, True) if guide == "build.md" else (True,)
+    expected = [(board, private) for board in boards for private in modes]
+    for block, (board, private) in zip(recipes, expected, strict=True):
+        if board == "sense" and private:
+            status, calls = run(block)
+            assert status != 0 and not calls
+        status, calls = run(block, MAC_LAN_IP="192.0.2.10")
+        assert status == 0
+        suffix = " --private" if private else ""
+        assert calls[-1] == f"scripts/build_head.sh --board {board}{suffix}"
+        if private:
+            steps = ([] if board == "sense" else ["run"]) + ["firmware/head/private_config.py"]
+        else:
+            steps = ["scripts/restore_upstreams.py", "firmware/head/install_overlay.py"]
+        assert [call.split()[0] for call in calls[:-1]] == steps
+        for i, step in enumerate([*steps, "scripts/build_head.sh"]):
+            assert run(block, MAC_LAN_IP="192.0.2.10", FAIL=step) == (17, calls[:i + 1])
 
 
 def test_builder_usb_shell_blocks_fail_closed(tmp_path, monkeypatch):

@@ -340,13 +340,20 @@ separate so that overlay changes and binaries retain their actual board identity
 
 ## Selected XIAO ESP32S3 Sense head
 
-These existing commands configure and compile only the selected XIAO Sense
-overlay. From `code/`, after pinning and restoring its supported ESP-IDF 6.1
-SDK and project local toolchain described above:
+Use the pinned ESP-IDF 6.1 SDK and project-local toolchain described above.
+Run each head build block as one command list from `code/`. Keep the `&&`
+joins: if any step fails, stop and fix it before continuing. A previous
+configuration or binary can remain on disk after an error.
+
+For an already installed Sense overlay, replace the second line’s
+`--upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense`
+with `--target firmware/head/build/xiaozhi-sense` to check that copy.
+If it reports drift, preserve local edits and private settings before
+following the [overlay recovery steps](../../code/firmware/head/sense/README.md#build-only).
 
 ```sh
-python3 scripts/restore_upstreams.py
-python3 firmware/head/install_overlay.py --board sense --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense
+python3 scripts/restore_upstreams.py &&
+python3 firmware/head/install_overlay.py --board sense --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense &&
 bash scripts/build_head.sh --board sense
 ```
 
@@ -363,15 +370,16 @@ optional GPIO9 RGB). Leave the SD slot empty.
 ### Private Sense build and isolated USB commissioning
 
 Complete [Local AI setup](local-ai.md) for private `config/local.toml` and
-`config/local.env`. Use the actual robot ID and the reachable Mac LAN IPv4
-of the running server. From `code/`:
+`config/local.env`. In this shell, set `MAC_LAN_IP` to the running server’s
+reachable Mac LAN IPv4 address. Use your actual robot ID in place of
+`robot-01`. From `code/`:
 
 ```sh
-python3 firmware/head/private_config.py --board sense --config config/local.toml --robot robot-01 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP to the Mac LAN IPv4}"
+python3 firmware/head/private_config.py --board sense --config config/local.toml --robot robot-01 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP to the Mac LAN IPv4}" &&
 bash scripts/build_head.sh --board sense --private
 ```
 
-Add `--continuous-audio` only with explicit operator consent; camera streaming
+Add `--continuous-audio` before `&&` only with explicit operator consent; camera streaming
 requires separate Mac operator consent. Keep private settings, firmware and
 serial logs private. Do not reuse a generic image or another robot's token.
 The Sense camera starts with acquisition disabled. The Mac's
@@ -383,7 +391,8 @@ mixed-firmware behavior and the exact acquisition boundary.
 The camera bench and private checkerboard capture use the same device grant
 and revoke it on exit. A failed bench revoke remains a failed camera report.
 
-After a successful private Sense build, identify the actual Sense USB device.
+Proceed only if this private Sense build succeeded for the intended robot.
+Identify the actual Sense USB device.
 Keep the WROOM UART and all actuator and charging power disconnected. From
 `code/`, use the same project-local SDK as the build helper:
 
@@ -411,8 +420,8 @@ motion, charging and final assembly remain separate gates.
 Prepare its own build copy, leaving `upstream/` and the CoreS3 reference untouched:
 
 ```sh
-python3 scripts/restore_upstreams.py
-python3 firmware/head/install_overlay.py --board modular --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-modular
+python3 scripts/restore_upstreams.py &&
+python3 firmware/head/install_overlay.py --board modular --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-modular &&
 bash scripts/build_head.sh --board modular
 ```
 
@@ -439,8 +448,8 @@ repository-owned build assets remain anchored to the source tree.
 For private local-server settings, after generating `config/local.env`:
 
 ```sh
-uv run desk-robot --config config/fleet.example.toml secrets --add-missing
-python3 firmware/head/private_config.py --board modular --robot robot-01 --server-ip MAC_LAN_IP
+uv run desk-robot --config config/fleet.example.toml secrets --add-missing &&
+python3 firmware/head/private_config.py --board modular --robot robot-01 --server-ip MAC_LAN_IP &&
 bash scripts/build_head.sh --board modular --private
 ```
 
@@ -463,8 +472,8 @@ These commands are retained for the earlier board and do not build modular-head
 firmware:
 
 ```sh
-python3 scripts/restore_upstreams.py
-python3 firmware/head/install_overlay.py --board cores3 --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi
+python3 scripts/restore_upstreams.py &&
+python3 firmware/head/install_overlay.py --board cores3 --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi &&
 bash scripts/build_head.sh --board cores3
 ```
 
@@ -478,8 +487,8 @@ disabled. It is a compile check, not ready-to-use personalized firmware.
 For a real head, prepare private settings after generating `config/local.env`:
 
 ```sh
-uv run desk-robot --config config/fleet.example.toml secrets --add-missing
-python3 firmware/head/private_config.py --board cores3 --robot robot-01 --server-ip MAC_LAN_IP
+uv run desk-robot --config config/fleet.example.toml secrets --add-missing &&
+python3 firmware/head/private_config.py --board cores3 --robot robot-01 --server-ip MAC_LAN_IP &&
 bash scripts/build_head.sh --board cores3 --private
 ```
 
