@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import math
 import os
 import threading
@@ -16,6 +15,7 @@ from typing import Callable, Protocol, TypeGuard
 
 from PIL import Image
 
+from .json_strict import loads_strict, make_finite_float_parser
 from .scene_motion import consistent_change_mask, registered_scene_change_mask, scene_change_mask
 
 _MAX_RECURRING_REGIONS = 64
@@ -72,7 +72,7 @@ def _visual_model_reply(response) -> dict | None:
         content = message.get("content") if type(message) is dict else None
         if type(content) is not str or len(content) > 8192:
             return None
-        value = json.loads(content)
+        value = loads_strict(content, parse_float=make_finite_float_parser())
     except (ValueError, RecursionError):
         return None
     return value if type(value) is dict else None

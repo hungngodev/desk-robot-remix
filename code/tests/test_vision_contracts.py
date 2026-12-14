@@ -325,6 +325,35 @@ async def test_supported_detail_retains_existing_confidence_gate(confidence, sup
     assert "visually_supported=false" in prompt
 
 
+@pytest.mark.parametrize("ambiguous_field", [
+    '"visually_supported":false',
+    '"notable":false',
+    '"confidence":0.1',
+    r'"\u0063onfidence":0.1',
+    '"detail":{"color":"red","color":"blue"}',
+    '"detail":NaN',
+    '"detail":1e500',
+])
+async def test_ambiguous_visual_reply_cannot_ground_an_answer_or_scene_change(ambiguous_field):
+    frame = jpeg_2(20, detail=True)
+    # Keep the raw model string: a dictionary would collapse duplicate fields.
+    content = (
+        '{' + ambiguous_field + ','
+        '"visually_supported":true,"answer":"A red key is visible.",'
+        '"notable":true,"kind":"key","description":"A red key appeared.",'
+        '"confidence":0.95}'
+    )
+    response = Mock()
+    response.json.return_value = {"message": {"content": content}}
+    client = Mock(post=AsyncMock(return_value=response))
+    scene = OllamaScene(client, url="http://local:11434", model="local-vlm")
+
+    with pytest.raises(ValueError, match="Invalid visual model answer"):
+        await scene.answer("What is on my desk?", [frame])
+    assert await scene.compare(frame, frame) is None
+    assert client.post.await_count == 2
+
+
 async def test_obscured_answer_still_rechecks_consent():
     client = Mock(post=model_reply(0.99))
     scene = OllamaScene(client, url="http://local:11434", model="local-vlm")
