@@ -1891,7 +1891,8 @@ class NativeOmniSession:
         """
         if (not facts or not self._tool_head_current() or self.closed or not self.connected or
                 self._tool_speech_turn != (epoch, request_turn)
-                or self._tool_answer_started_turn == (epoch, request_turn)):
+                or (self._tool_answer_started_turn == (epoch, request_turn)
+                    and self._readonly_inflight is not asyncio.current_task())):
             if self._tool_speech_turn != (epoch, request_turn):
                 self._turn_sample_times.pop((epoch, request_turn), None)
             return
@@ -2046,12 +2047,9 @@ class NativeOmniSession:
         """One explicit actual ASR request, never guessed physical authority."""
         if not (self._live_transcript_enabled or self._memory_tools_enabled):
             return False
-        # The first grounded reply was already sent. A late completed ASR
-        # chunk from that very same human utterance must not enqueue a
-        # second camera or battery read and make the robot answer twice.
+        # Once facts are frozen, even a still-reserved reply cannot use more reads.
         if (self._tool_answer_started_turn is not None
-                and self._tool_answer_started_turn[1] == self._readonly_turn
-                and self._tool_speech_turn is None):
+                and self._tool_answer_started_turn[1] == self._readonly_turn):
             return False
         item = event.get("item_id")
         if (not isinstance(item, str) or not 1 <= len(item) <= 128
@@ -2503,6 +2501,7 @@ class NativeOmniSession:
             carry = None
             epoch, request_turn = first[2:]
             if (epoch != self._generation
+                    or self._tool_answer_started_turn == (epoch, request_turn)
                     or request_turn != self._readonly_turn
                     or not self.connected):
                 continue
@@ -2567,7 +2566,10 @@ class NativeOmniSession:
                     }]
                     self._readonly_capacity_exceeded = None
                 if (collected and self.connected and not self.closed
-                        and self._tool_speech_turn == (epoch, request_turn)):
+                        and self._tool_speech_turn == (epoch, request_turn)
+                        and self._tool_answer_started_turn != (epoch, request_turn)):
+                    # Close collection before yielding to the sole synthesis task.
+                    self._tool_answer_started_turn = (epoch, request_turn)
                     async with aiohttp.ClientSession() as chat_http:
                         # A human can barge while the SAME MiniCPM model is
                         # producing 24s of optional tool speech. The VAD owner
