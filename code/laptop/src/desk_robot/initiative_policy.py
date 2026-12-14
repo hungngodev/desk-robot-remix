@@ -98,20 +98,25 @@ def quiet_voice_reason(
     )
 
 
-def cooldown_pending(*, now: float, last: float, interval: float) -> bool:
+def cooldown_pending(
+    *, now: float, last: float, interval: float, prior_elapsed: float = 0.0,
+) -> bool:
     """Invalid clocks block optional budget; older epochs do not consume it."""
-    if not _valid_clock_value(now) or not _valid_clock_value(interval):
+    if (not _valid_clock_value(now) or not _valid_clock_value(interval)
+            or not _valid_clock_value(prior_elapsed)):
         return True
     if _unset_stamp(last):
-        return False
+        return False if prior_elapsed == 0.0 else prior_elapsed < interval
     if not _valid_clock_value(last):
         return True
-    return 0 <= now - last < interval
+    elapsed = now - last
+    return elapsed >= 0 and 0 <= elapsed + prior_elapsed < interval
 
 
 def event_budget_reason(
     *, now: float, previous_event_at: float, fleet_spoken_at: float,
     event_window: float, speech_interval: float,
+    fleet_prior_elapsed: float = 0.0,
 ) -> str | None:
     """Distinguish same-event deduplication from the shared speech floor."""
     return first_initiative_veto(
@@ -120,6 +125,7 @@ def event_budget_reason(
         )),
         ("fleet_speech_cooldown", lambda: cooldown_pending(
             now=now, last=fleet_spoken_at, interval=speech_interval,
+            prior_elapsed=fleet_prior_elapsed,
         )),
     )
 
@@ -226,6 +232,7 @@ class ActivityLocalVetoInput:
     scheduled_quiet: bool
     dock_charging_inhibited: bool | Callable[[], bool]
     last_battery_low: bool | None
+    group_last_spoken_prior_elapsed: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -240,16 +247,28 @@ def evaluate_activity_local_veto(
     inputs: ActivityLocalVetoInput,
 ) -> ActivityLocalVetoResult:
     """Pure ordered local activity veto matching PetController lazy evaluation."""
-    elapsed = fleet_speech_elapsed(inputs.now, inputs.group_last_spoken)
+    elapsed = fleet_speech_elapsed(
+        inputs.now,
+        inputs.group_last_spoken,
+        prior_elapsed=inputs.group_last_spoken_prior_elapsed,
+    )
     anchor = inputs.personality_wait_anchor
     if (
-        anchor is not None
+        inputs.group_last_spoken_prior_elapsed == 0.0
+        and anchor is not None
         and math.isfinite(inputs.group_last_spoken)
         and inputs.group_last_spoken < anchor
     ):
         anchor = inputs.group_last_spoken
     wait_elapsed = (
-        fleet_speech_elapsed(inputs.now, anchor)
+        fleet_speech_elapsed(
+            inputs.now,
+            anchor,
+            prior_elapsed=(
+                inputs.group_last_spoken_prior_elapsed
+                if anchor == inputs.group_last_spoken else 0.0
+            ),
+        )
         if anchor is not None else None
     )
 

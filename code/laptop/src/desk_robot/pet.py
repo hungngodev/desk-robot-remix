@@ -80,7 +80,7 @@ from .initiative_policy import (
     receipt_veto,
     visual_episode_identity,
 )
-from .memory import CameraProvenance, MemoryStore
+from .memory import CameraProvenance, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryWriteBackpressure
 from .motion_authority import HostStopState
 from .observation_policy import camera_receipt_is_current, prepare_camera_receipt
@@ -163,8 +163,8 @@ _PHYSICAL_INITIATIVE_KINDS = PHYSICAL_INITIATIVE_KINDS
 _OPTIONAL_SPEECH_DEDUP_WINDOW_S = 600.0
 _BODY_STATUS_TIMEOUT_SECONDS = 2.5
 _PROACTIVE_BID_DECLINE_RE = re.compile(
-    r"\b(?:not\s+now|no\s+thanks|no\s+thank\s+you|leave\s+me\s+alone|"
-    r"be\s+quiet|quiet\s+please|shut\s+up|stop\s+talking|don't\s+bother|"
+    r"\b(?:not\s+now|no\s*,?\s*thanks|no\s*,?\s*thank\s+you|leave\s+me\s+alone|"
+    r"be\s+quiet|quiet\s+please|shut\s+up|stop\s+talking|don'?t\s+bother|"
     r"dont\s+bother|later|maybe\s+later|busy\s+right\s+now)\b",
     re.IGNORECASE,
 )
@@ -425,6 +425,9 @@ class PetState:
     deferred_speech_candidate: tuple[
         SceneChange, int, bool, float, int, int | None, str
     ] | None = field(default=None, repr=False)
+    deferred_speech_social_grant: tuple[bool, int, int] | None = field(
+        default=None, repr=False,
+    )
     deferred_speech_task: asyncio.Task[None] | None = field(default=None, repr=False)
     last_gesture_events: int | None = None
     last_aux_boot_id: int | None = None
@@ -622,7 +625,9 @@ class PetController:
         self._bid_seq = 0
         self._bid_fences: dict[str, tuple[bool, int, int]] = {}
         self._group_last_spoken = -math.inf
+        self._group_last_spoken_prior_elapsed = 0.0
         self._social_last_started = -math.inf
+        self._social_last_started_prior_elapsed = 0.0
         self._social_round = 0
         self._activity_task: asyncio.Task[None] | None = None
         self._activity_round = 0
@@ -684,9 +689,17 @@ class PetController:
         mono_now = time.monotonic()
         payload: dict[str, Any] = {}
         if math.isfinite(self._group_last_spoken) and mono_now >= self._group_last_spoken:
-            payload["group_last_spoken_wall"] = wall_now - (mono_now - self._group_last_spoken)
+            elapsed = (
+                (mono_now - self._group_last_spoken)
+                + self._group_last_spoken_prior_elapsed
+            )
+            payload["group_last_spoken_wall"] = wall_now - elapsed
         if math.isfinite(self._social_last_started) and mono_now >= self._social_last_started:
-            payload["social_last_started_wall"] = wall_now - (mono_now - self._social_last_started)
+            elapsed = (
+                (mono_now - self._social_last_started)
+                + self._social_last_started_prior_elapsed
+            )
+            payload["social_last_started_wall"] = wall_now - elapsed
         if self.proactive_bids.has_persisted_state():
             meta = self.proactive_bids.export_metadata(wall_now=wall_now, mono_now=mono_now)
             if meta:
@@ -872,9 +885,11 @@ class PetController:
             return
         wall_now = time.time()
         mono_now = time.monotonic()
-        for key, attr, cap in (
-            ("group_last_spoken_wall", "_group_last_spoken", 3600.0),
-            ("social_last_started_wall", "_social_last_started", 3600.0),
+        for key, attr, prior_attr, cap in (
+            ("group_last_spoken_wall", "_group_last_spoken",
+             "_group_last_spoken_prior_elapsed", 3600.0),
+            ("social_last_started_wall", "_social_last_started",
+             "_social_last_started_prior_elapsed", 3600.0),
         ):
             stamp = data.get(key)
             if (
@@ -882,7 +897,13 @@ class PetController:
                 and math.isfinite(stamp)
                 and 0 <= wall_now - stamp <= cap
             ):
-                setattr(self, attr, mono_now - (wall_now - float(stamp)))
+                elapsed_since = wall_now - float(stamp)
+                if mono_now >= elapsed_since:
+                    setattr(self, attr, mono_now - elapsed_since)
+                    setattr(self, prior_attr, 0.0)
+                else:
+                    setattr(self, attr, mono_now)
+                    setattr(self, prior_attr, elapsed_since)
         bid_meta = data.get("proactive_bids")
         if bid_meta is not None:
             self.proactive_bids.import_metadata(
@@ -1119,7 +1140,8 @@ class PetController:
 
     def _bid_fence_valid(self, robot_id: str, bid_id: str) -> bool:
         state = self.states[robot_id]
-        if self._closed or not state.enabled or state.quiet or state.deep_focus:
+        if (self._closed or not state.enabled or state.quiet or state.deep_focus
+                or self._quiet_hours_active()):
             return False
         if not self.voice_monitor_ready:
             return False
@@ -1202,7 +1224,8 @@ class PetController:
             self.proactive_bids.cancel_neutral(target.bid_id, reason="fence_revoked")
             self._bid_fences.pop(target.bid_id, None)
             return None
-        if _PROACTIVE_BID_DECLINE_RE.search(cleaned):
+        decline_text = cleaned.replace("\u2019", "'").replace("\u2018", "'")
+        if _PROACTIVE_BID_DECLINE_RE.search(decline_text):
             wait = self.proactive_bids.record_decline(
                 robot_id,
                 target.category,
@@ -1623,6 +1646,7 @@ class PetController:
         self._clear_deferred_speech(state)
         self._cancel_face_cue(state)
         self._group_last_spoken = time.monotonic()
+        self._group_last_spoken_prior_elapsed = 0.0
         # Priority inversion would let an old 45-second background VLM call
         # block a human's direct look request. Abort the candidate analysis.
         self.preempt_background_vision()
@@ -2127,6 +2151,7 @@ class PetController:
         state.deferred_speech_candidate = None
         state.deferred_speech_continuous_at = None
         state.deferred_speech_turn_gen = None
+        state.deferred_speech_social_grant = None
         waiter = state.deferred_speech_task
         if waiter is not None and waiter is not asyncio.current_task():
             if not waiter.done() and not waiter.cancelling():
@@ -4209,22 +4234,42 @@ class PetController:
         No second TTS broker, planner, camera owner or physical actuator.
         Pair rotation prevents one peer monopolizing the conversation.
         """
+        social_elapsed = fleet_speech_elapsed(
+            now, self._social_last_started,
+            prior_elapsed=getattr(self, "_social_last_started_prior_elapsed", 0.0),
+        )
+        group_elapsed = fleet_speech_elapsed(
+            now, self._group_last_spoken,
+            prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
+        )
         if (self._quiet_hours_active()
+                or self.is_quiet(robot_id)
+                or getattr(self.states[robot_id], "deep_focus", False)
                 or not self._social_safety_clear(robot_id)
                 or not self.settings.fleet_social_autonomy_enabled
                 or not self.settings.fleet_text_sharing_enabled
                 or kind not in _SOCIAL_EVENT_KINDS
-                or now - self._social_last_started
-                   < self.settings.fleet_social_min_interval_seconds
+                or social_elapsed is None
+                or social_elapsed < self.settings.fleet_social_min_interval_seconds
                 # Keep the invitation margin after the most recent actual send,
                 # even if a long exchange exhausted the start-based cooldown.
-                or now - self._group_last_spoken < self.speech_cooldown + 20):
+                or group_elapsed is None
+                or group_elapsed < self.speech_cooldown + 20):
             return None
+        proactive_bids = getattr(self, "proactive_bids", None)
+        if proactive_bids is not None:
+            self.sweep_proactive_bids(now)
+            if proactive_bids.blocked_reason(robot_id, kind, now) is not None:
+                return None
         candidates = [
             robot.id for robot in self.settings.robots
             if robot.id != robot_id and self.states[robot.id].enabled
-            and not self.states[robot.id].quiet
+            and not self.is_quiet(robot.id)
             and not getattr(self.states[robot.id], "deep_focus", False)
+            and (
+                proactive_bids is None
+                or proactive_bids.blocked_reason(robot.id, kind, now) is None
+            )
             and self._social_safety_clear(robot.id)
         ]
         if not candidates:
@@ -4276,6 +4321,9 @@ class PetController:
                 scheduled_quiet=self._quiet_hours_active(),
                 dock_charging_inhibited=lambda: self.is_dock_charging_inhibited(robot_id),
                 last_battery_low=state.last_battery_low,
+                group_last_spoken_prior_elapsed=getattr(
+                    self, "_group_last_spoken_prior_elapsed", 0.0,
+                ),
             )
         )
         state.personality_wait_anchor = result.personality_wait_anchor
@@ -4309,6 +4357,7 @@ class PetController:
             ("human_floor_busy", lambda: self._human_active_in_fleet(now)),
             ("fleet_speech_cooldown", lambda: cooldown_pending(
                 now=now, last=self._group_last_spoken, interval=self.speech_cooldown,
+                prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
             )),
             ("proactive_bid_backoff", lambda: (
                 self.proactive_bids.blocked_reason(
@@ -4373,6 +4422,7 @@ class PetController:
         camera_generation: int | None = None,
         camera_region_key: str = "",
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
+        admitted_social_grant: tuple[bool, int, int] | None = None,
     ) -> bool:
         if camera_derived and camera_generation is None:
             hub = getattr(self.multimodal, "hub", None)
@@ -4380,6 +4430,14 @@ class PetController:
         admitted_camera_grant = (
             self.settings.camera_consent_generation
             if camera_consent_generation is None else camera_consent_generation
+        )
+        social_grant_snapshot = (
+            (
+                bool(self.settings.fleet_social_autonomy_enabled),
+                getattr(self.settings, "fleet_social_autonomy_generation", 0),
+                getattr(self.settings, "fleet_sharing_consent_generation", 0),
+            )
+            if admitted_social_grant is None else admitted_social_grant
         )
         state = self.states[robot_id]
         state.last_initiative_gate_reason = None
@@ -4423,7 +4481,14 @@ class PetController:
         if veto is not None:
             state.suppress_initiative(veto)
             return False
-        if fleet_speech_elapsed(now, self._group_last_spoken) is None:
+        if (
+            fleet_speech_elapsed(
+                now,
+                self._group_last_spoken,
+                prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
+            )
+            is None
+        ):
             state.suppress_initiative("invalid_fleet_speech_clock")
             return False
         if not _initiative_evidence(change):
@@ -4509,6 +4574,7 @@ class PetController:
         budget_reason = quiet_reason or battery_reason or event_budget_reason(
             now=now, previous_event_at=previous, fleet_spoken_at=self._group_last_spoken,
             event_window=self.group_window, speech_interval=relevant_cooldown,
+            fleet_prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
         )
         if budget_reason is not None:
             if quiet_reason is not None:
@@ -4534,6 +4600,7 @@ class PetController:
                 )
                 state.deferred_speech_continuous_at = offered_continuous_at
                 state.deferred_speech_turn_gen = baseline_turn_gen
+                state.deferred_speech_social_grant = social_grant_snapshot
             if state.deferred_speech_task is None or state.deferred_speech_task.done():
                 waiter = asyncio.create_task(
                     self._await_deferred_speech_floor(robot_id, generation)
@@ -4558,7 +4625,18 @@ class PetController:
         if habituation_key is not None:
             state.camera_habituation.record(habituation_key, now)
         state.last_initiative_suppression = None
-        peer_id = self._social_peer(robot_id, change.kind, now)
+        social_grant_current = (
+            social_grant_snapshot[0]
+            and bool(self.settings.fleet_social_autonomy_enabled)
+            and getattr(self.settings, "fleet_social_autonomy_generation", 0)
+            == social_grant_snapshot[1]
+            and getattr(self.settings, "fleet_sharing_consent_generation", 0)
+            == social_grant_snapshot[2]
+        )
+        peer_id = (
+            self._social_peer(robot_id, change.kind, now)
+            if social_grant_current else None
+        )
         peer_generation = (
             self.states[peer_id].generation if peer_id is not None else None
         )
@@ -4583,6 +4661,8 @@ class PetController:
                         receptivity_epoch=state.receptivity_epoch,
                         social_peer_id=peer_id,
                         social_peer_generation=peer_generation,
+                        sharing_grant=social_grant_snapshot[2],
+                        social_grant=social_grant_snapshot[1],
                         camera_derived=camera_derived,
                         camera_consent_generation=admitted_camera_grant,
                         camera_generation=camera_generation,
@@ -4631,9 +4711,11 @@ class PetController:
         candidate = state.deferred_speech_candidate
         offered_cont = state.deferred_speech_continuous_at
         offered_turn_gen = state.deferred_speech_turn_gen
+        offered_social_grant = state.deferred_speech_social_grant
         state.deferred_speech_candidate = None
         state.deferred_speech_continuous_at = None
         state.deferred_speech_turn_gen = None
+        state.deferred_speech_social_grant = None
         if candidate is None or self._closed or not state.enabled or state.generation != generation:
             return
         change, cand_gen, camera_derived, offered_at, cam_grant, cam_gen, region_key = candidate
@@ -4644,6 +4726,7 @@ class PetController:
             offered_turn_gen=offered_turn_gen,
             camera_consent_generation=cam_grant, camera_generation=cam_gen,
             camera_region_key=region_key,
+            admitted_social_grant=offered_social_grant,
         )
 
     async def _proactive_tool_receipt(
@@ -4911,7 +4994,8 @@ class PetController:
         else:
             async with asyncio.timeout(2.0):
                 read = self.conversation._run_tracked_memory_read
-                recent = read(self.memory.recent, robot_id, limit=12)
+                own_only = not sharing_at_start
+                recent = read(self.memory.recent, robot_id, limit=12, own_only=own_only)
                 core = read(self.memory.core_facts, robot_id, limit=6)
                 sent = read(self.memory.recent_own_utterances, robot_id)
                 if scheduled_activity:
@@ -4921,7 +5005,13 @@ class PetController:
                     )
                     relevant_memory = []
                 else:
-                    topical = read(self.memory.search, robot_id, change.description, limit=3)
+                    topical = read(
+                        self.memory.search,
+                        robot_id,
+                        change.description,
+                        limit=3,
+                        own_only=own_only,
+                    )
                     recent_memory, relevant_memory, core_memory, sent_history = (
                         await asyncio.gather(recent, topical, core, sent)
                     )
@@ -5033,9 +5123,17 @@ class PetController:
                     # receipts even after camera/ASR opt-out. Filter BEFORE
                     # taking the conversational budget; do not let retained
                     # old camera/ASR traffic evict a new WROOM safety fault.
-                    raw = ordered(
-                        robot_id, now, limit=remaining if live_media_allowed else 16
-                    )
+                    limit_arg = remaining if live_media_allowed else 16
+                    if "eligible" in inspect.signature(ordered).parameters:
+                        raw = ordered(
+                            robot_id, now, limit=limit_arg,
+                            eligible=lambda item: not (
+                                item.get("channel") == "tool"
+                                and item.get("kind") == "memory_recall"
+                            ),
+                        )
+                    else:
+                        raw = ordered(robot_id, now, limit=limit_arg)
                     # Runtime only admits new station samples with opt-in,
                     # but an older buffered one must also disappear on revoke.
                     if not self.settings.room_station_context_enabled:
@@ -5046,11 +5144,8 @@ class PetController:
                     if live_media_allowed:
                         timeline = [
                             item for item in raw
-                            if ((self.settings.voice_memory_tools_enabled
-                                 and sharing_at_start
-                                 and self.settings.fleet_text_sharing_enabled)
-                                or not (item.get("channel") == "tool"
-                                        and item.get("kind") == "memory_recall"))
+                            if not (item.get("channel") == "tool"
+                                    and item.get("kind") == "memory_recall")
                             and (self.settings.mode != "hardware"
                                  or live_asr_in_current_grant(
                                      item, now=now, enabled=True,
@@ -5147,6 +5242,7 @@ class PetController:
         """Reuse one fleet speech owner for a consent-fenced social event."""
         state = self.states[robot_id]
         peer = self.states[social_peer_id]
+        enforced_admission_grant = social_grant is not None
         if sharing_grant is None:
             sharing_grant = getattr(self.settings, "fleet_sharing_consent_generation", None)
         if social_grant is None:
@@ -5159,13 +5255,29 @@ class PetController:
                 and offered_at >= max(state.last_social_fault_at, peer.last_social_fault_at)
             )
 
+        social_now = time.monotonic()
+        proactive_bids = getattr(self, "proactive_bids", None)
         if (not state.enabled or self.is_quiet(robot_id)
                 or getattr(state, "deep_focus", False)
+                or (enforced_admission_grant and (
+                    not self.settings.fleet_social_autonomy_enabled
+                    or not self.settings.fleet_text_sharing_enabled
+                ))
+                or getattr(self.settings, "fleet_sharing_consent_generation", None)
+                    != sharing_grant
+                or getattr(self.settings, "fleet_social_autonomy_generation", None)
+                    != social_grant
                 or not safety_current()
                 or state.generation != generation or self._closed
                 or not peer.enabled or self.is_quiet(social_peer_id)
                 or getattr(peer, "deep_focus", False)
                 or peer.generation != social_peer_generation
+                or (proactive_bids is not None and (
+                    proactive_bids.blocked_reason(robot_id, change.kind, social_now) is not None
+                    or proactive_bids.blocked_reason(
+                        social_peer_id, change.kind, social_now,
+                    ) is not None
+                ))
                 or offered_at < max(state.quiet_changed_at, peer.quiet_changed_at)
                 or offered_at < max(
                     getattr(state, "deep_focus_changed_at", -math.inf),
@@ -5179,7 +5291,7 @@ class PetController:
                              and self.settings.camera_consent_generation
                                  != camera_consent_generation)))
                 or not self.voice_monitor_ready
-                or self._human_active_in_fleet(time.monotonic())
+                or self._human_active_in_fleet(social_now)
                 or newer_human_turn()
                 or (age_s := PetController._observation_age_s(
                     offered_at, offered_continuous_at,
@@ -5216,6 +5328,7 @@ class PetController:
             # A sensor-triggered social turn needs the SAME current
             # speech, peer and operator consent fences as camera
             # conversation. Recheck throughout both robot replies.
+            seg_now = time.monotonic()
             return (
                 not self._closed and self.voice_monitor_ready
                 and self.settings.fleet_social_autonomy_enabled
@@ -5231,6 +5344,14 @@ class PetController:
                 and peer.enabled and not self.is_quiet(social_peer_id)
                 and not getattr(peer, "deep_focus", False)
                 and peer.generation == social_peer_generation
+                and (proactive_bids is None or (
+                    proactive_bids.blocked_reason(
+                        robot_id, change.kind, seg_now,
+                    ) is None
+                    and proactive_bids.blocked_reason(
+                        social_peer_id, change.kind, seg_now,
+                    ) is None
+                ))
                 and offered_at >= max(state.quiet_changed_at, peer.quiet_changed_at)
                 and offered_at >= max(
                     getattr(state, "deep_focus_changed_at", -math.inf),
@@ -5244,7 +5365,7 @@ class PetController:
                          and (camera_consent_generation is None
                               or self.settings.camera_consent_generation
                                   == camera_consent_generation)))
-                and not self._human_active_in_fleet(time.monotonic())
+                and not self._human_active_in_fleet(seg_now)
                 and not newer_human_turn()
                 # Both the first robot and any later peer reply must still
                 # describe a live event after queued model/TTS work.
@@ -5257,6 +5378,7 @@ class PetController:
         def count_invitation() -> None:
             self._social_round += 1
             self._social_last_started = time.monotonic()
+            self._social_last_started_prior_elapsed = 0.0
             self._schedule_persist_fleet_cooldowns()
 
         # Count each speaker on its first successful transmission, but
@@ -5269,6 +5391,7 @@ class PetController:
                 return
             now_sent = time.monotonic()
             self._group_last_spoken = now_sent
+            self._group_last_spoken_prior_elapsed = 0.0
             self.states[sent_robot_id].personality_wait_anchor = now_sent
             self._persist_fleet_cooldowns()
             if sent_robot_id not in sent_speakers:
@@ -5755,7 +5878,12 @@ class PetController:
         return choice["text"]
 
     def _capture_proactive_grants(
-        self, robot_id: str, *, camera_consent_generation: int | None,
+        self,
+        robot_id: str,
+        *,
+        camera_consent_generation: int | None,
+        sharing_grant: int | None = None,
+        social_grant: int | None = None,
     ) -> _ProactiveGrants:
         """Bind memory, sharing, camera, and room consent epochs before async I/O."""
         memory_revisions = getattr(self.conversation, "_private_memory_generation", {})
@@ -5766,8 +5894,14 @@ class PetController:
         return _ProactiveGrants(
             memory_grant=self.settings.voice_memory_consent_generation,
             sharing_at_start=self.settings.fleet_text_sharing_enabled,
-            sharing_grant=self.settings.fleet_sharing_consent_generation,
-            social_grant=getattr(self.settings, "fleet_social_autonomy_generation", 0),
+            sharing_grant=(
+                self.settings.fleet_sharing_consent_generation
+                if sharing_grant is None else sharing_grant
+            ),
+            social_grant=(
+                getattr(self.settings, "fleet_social_autonomy_generation", 0)
+                if social_grant is None else social_grant
+            ),
             camera_grant=(
                 self.settings.camera_consent_generation
                 if camera_consent_generation is None else camera_consent_generation
@@ -6072,6 +6206,7 @@ class PetController:
             return
         now = time.monotonic()
         self._group_last_spoken = now
+        self._group_last_spoken_prior_elapsed = 0.0
         state.personality_wait_anchor = now
         self._schedule_persist_fleet_cooldowns()
         state.spoken += 1
@@ -6141,6 +6276,12 @@ class PetController:
                 write=write, coalescable=False,
             )
         except MemoryWriteBackpressure:
+            return
+        except (sqlite3.Error, OSError, MemoryWriteSealed) as error:
+            if not self._closed and robot_id in self._states:
+                self.states[robot_id].last_error = (
+                    f"Optional speech memory unavailable: {type(error).__name__}"
+                )
             return
         except asyncio.CancelledError:
             cancelled.set()
@@ -6287,12 +6428,37 @@ class PetController:
         grants: _ProactiveGrants | None = None,
         sharing_grant: int | None = None,
         social_grant: int | None = None,
+        require_current_social_grant: bool = False,
     ) -> None:
         """Gate optional peer conversation through proactive_decision before inviting a peer."""
         if grants is not None:
             camera_grant = grants.camera_grant
             sharing_grant = grants.sharing_grant
             social_grant = grants.social_grant
+        social_now = time.monotonic()
+        proactive_bids = getattr(self, "proactive_bids", None)
+        if (
+            (require_current_social_grant and (
+                not self.settings.fleet_social_autonomy_enabled
+                or not self.settings.fleet_text_sharing_enabled
+                or getattr(self.settings, "fleet_sharing_consent_generation", None)
+                    != sharing_grant
+                or getattr(self.settings, "fleet_social_autonomy_generation", None)
+                    != social_grant
+            ))
+            or (proactive_bids is not None and (
+                proactive_bids.blocked_reason(
+                    robot_id, change.kind, social_now,
+                ) is not None
+                or proactive_bids.blocked_reason(
+                    social_peer_id, change.kind, social_now,
+                ) is not None
+            ))
+        ):
+            state = self.states[robot_id]
+            state.suppressed += 1
+            state.last_initiative_suppression = "social_peer_or_event_unavailable"
+            return
         if callable(getattr(self.conversation.chat, "proactive_decision", None)):
             if await self._generate_proactive_line(
                 robot_id, change, context, offered_at=offered_at,
@@ -6464,6 +6630,7 @@ class PetController:
         self, robot_id: str, change: SceneChange, generation: int, *, offered_at: float,
         social_peer_id: str | None = None, offered_continuous_at: float | None = None,
         offered_turn_gen: int | None = None, social_peer_generation: int | None = None,
+        sharing_grant: int | None = None, social_grant: int | None = None,
         receptivity_epoch: int | None = None,
         camera_derived: bool = False, camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
@@ -6476,6 +6643,7 @@ class PetController:
         )
         grants = PetController._capture_proactive_grants(
             self, robot_id, camera_consent_generation=camera_consent_generation,
+            sharing_grant=sharing_grant, social_grant=social_grant,
         )
         newer_human_turn = PetController._newer_human_turn_checker(
             self, offered_at, baseline_turn_gen=offered_turn_gen,
@@ -6529,6 +6697,7 @@ class PetController:
                     camera_generation=camera_generation, permitted=permitted,
                     newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
                     grants=grants,
+                    require_current_social_grant=(social_grant is not None),
                 )
                 return
             await PetController._dispatch_single_proactive_turn(

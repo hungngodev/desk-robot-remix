@@ -421,7 +421,7 @@ class ProactiveBidTracker:
             or bid.generation != current_generation
         ):
             return False
-        self._apply_penalty((bid.robot_id, bid.category), now)
+        self._apply_penalty((bid.robot_id, bid.category), bid.response_window_end)
         return True
 
     def sweep_expired(self, now: float, *, generation_for: Mapping[str, int]) -> int:

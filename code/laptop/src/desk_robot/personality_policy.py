@@ -97,18 +97,20 @@ def passive_interval(profile: PersonalityProfile, base: float) -> float:
     return base * {"balanced": 1.0, "calm": 1.5, "curious": 1.0, "dramatic": 1.25}[profile]
 
 
-def fleet_speech_elapsed(now: float, last: float) -> float | None:
+def fleet_speech_elapsed(
+    now: float, last: float, *, prior_elapsed: float = 0.0,
+) -> float | None:
     """Return elapsed seconds, +inf for no prior speech, or None for invalid time."""
-    if not is_finite_number(now):
+    if not is_finite_number(now) or not is_finite_number(prior_elapsed) or prior_elapsed < 0:
         return None
     if type(last) is float and last == -math.inf:
-        return math.inf
+        return math.inf if prior_elapsed == 0.0 else float(prior_elapsed)
     if not is_finite_number(last):
         return None
     elapsed = now - last
     if not is_finite_number(elapsed) or elapsed < 0:
         return None
-    return elapsed
+    return elapsed + float(prior_elapsed)
 
 
 def profile_waits_beyond_fleet_floor(
