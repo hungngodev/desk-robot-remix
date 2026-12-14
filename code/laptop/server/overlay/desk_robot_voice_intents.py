@@ -21,6 +21,26 @@ except ModuleNotFoundError:
     from desk_robot_omni_wire import MAX_PET_NAME_INPUT, pet_name_key
 
 
+# Catch an address before the comma after its name can detach a request.
+_READ_ADDRESS = re.compile(r"\bhey\s", re.I)
+_CLAUSE_END = re.compile(r"(?:[.!?,;] *|\b(?:and(?: then)?|then|also) )$", re.I)
+
+
+def _leading_address(text: str, keys: set[str | None]) -> tuple[str | None, str]:
+    if text[:4].casefold() != "hey ":
+        return "", text
+    tail = text[4:]
+    # Prefer the longest whole name. A normalized key can have a different
+    # length from the actual address; slice only at the original boundary.
+    for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
+        if end < len(tail) and tail[end] not in " ,!":
+            continue
+        key = pet_name_key(tail[:end])
+        if key == "robot" or (key is not None and key in keys):
+            return key, tail[end + 1:].strip()
+    return None, ""
+
+
 def strip_own_address_prefix(
     text: str, *, robot_name: str | None = None,
     fleet_names: tuple[str, ...] = (),
@@ -30,21 +50,10 @@ def strip_own_address_prefix(
     if collapsed[:4].casefold() != "hey ":
         return collapsed
     names = ("pip", "dot") if robot_name is None else (robot_name, *fleet_names)
-    keys = {pet_name_key(name) for name in names}
-    own = pet_name_key(robot_name)
-    tail = collapsed[4:]
-    # Prefer the longest whole name. A normalized key can have a different
-    # length from the actual address; slice only at the original boundary.
-    for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
-        if end < len(tail) and tail[end] not in " ,!":
-            continue
-        key = pet_name_key(tail[:end])
-        if key == "robot" or (key is not None and key in keys):
-            if robot_name is not None and key not in ("robot", own):
-                return None
-            return tail[end + 1:].strip()
-    # Do not turn an unknown address into a broadcast after comma splitting.
-    return None
+    key, rest = _leading_address(collapsed, {pet_name_key(name) for name in names})
+    if not key or (robot_name is not None and key not in ("robot", pet_name_key(robot_name))):
+        return None
+    return rest
 
 
 def _addressed_request_text(
@@ -62,16 +71,55 @@ def _addressed_request_text(
     return stripped.casefold() if stripped is not None else None
 
 
+def _local_read_text(
+    transcript: str, *, robot_name: str | None, fleet_names: tuple[str, ...] | None,
+) -> str | None:
+    """Keep only an explicitly owned first span, never forward a peer's request."""
+    text = " ".join(transcript.split())
+    if not _READ_ADDRESS.search(text):
+        return transcript
+    # A missing native roster is not the legacy parser's default Pip/Dot pair.
+    names = ("pip", "dot") if robot_name is None else (robot_name, *(fleet_names or ()))
+    keys = {pet_name_key(name) for name in names}
+    own = pet_name_key(robot_name)
+    first, rest = _leading_address(text, keys)
+    if first is None or (first and fleet_names is None):
+        return None
+    if own and first not in ("", "robot", own):
+        return None
+    while match := _READ_ADDRESS.search(rest):
+        key, following = _leading_address(rest[match.start():], keys)
+        boundary = _CLAUSE_END.search(rest[:match.start()])
+        if not key:
+            # A bare word in “remember me saying hey there?” is not an
+            # address; a name or a detached following clause is ambiguous.
+            if boundary or not match.start() or re.search("[,;!]", rest[match.end():]):
+                return None
+            rest = rest[match.end():]
+            continue
+        if fleet_names is None:
+            return None
+        if key not in ("robot", own):
+            if not own or first != own or not boundary or len(transcript) > 280:
+                return None
+            prefix = text[:len(text) - len(rest) + boundary.start()].rstrip(" ,;")
+            if (re.search(r"""["“”‘]|(?<!\w)'|\bwhat did\b""", prefix, re.I)
+                    or withdraws_readonly_request(
+                        prefix, robot_name=robot_name, fleet_names=fleet_names,
+                    )):
+                return None
+            return prefix
+        rest = following
+    return transcript
+
+
 def addressed_to_other_pet(
     transcript: str, *, robot_name: str | None,
-    fleet_names: tuple[str, ...] = (),
+    fleet_names: tuple[str, ...] | None = (),
 ) -> bool:
-    return isinstance(transcript, str) and any(
-        strip_own_address_prefix(
-            sentence, robot_name=robot_name, fleet_names=fleet_names,
-        ) is None
-        for sentence in re.split(r"(?<=[.!?])\s+", transcript.strip())
-    )
+    return isinstance(transcript, str) and _local_read_text(
+        transcript, robot_name=robot_name, fleet_names=fleet_names,
+    ) != transcript
 
 
 def withdraws_readonly_request(
@@ -472,6 +520,11 @@ def routed_question_text(
     """Return the routed short question when a >280-char utterance selects its tail."""
     if not isinstance(transcript, str):
         return ""
+    transcript = _local_read_text(
+        transcript, robot_name=robot_name, fleet_names=fleet_names,
+    )
+    if not transcript:
+        return ""
     cleaned = " ".join(transcript.split())
     if len(cleaned) <= 280:
         return cleaned
@@ -482,9 +535,6 @@ def routed_question_text(
             len(clauses_by_sentence) >= 2
             and tail.endswith("?")
             and 3 <= len(tail) <= 280
-            and not addressed_to_other_pet(
-                transcript, robot_name=robot_name, fleet_names=fleet_names,
-            )
             and not withdraws_readonly_request(
                 transcript, robot_name=robot_name, fleet_names=fleet_names,
             )
@@ -507,13 +557,14 @@ def native_readonly_requests_with_capacity(
     """
     if (not isinstance(transcript, str)
             or not 3 <= len(transcript) <= 2400 or "\x00" in transcript
-            or addressed_to_other_pet(
+            or withdraws_readonly_request(
                 transcript, robot_name=robot_name, fleet_names=fleet_names,
             )):
         return (), False
-    if withdraws_readonly_request(
+    transcript = _local_read_text(
         transcript, robot_name=robot_name, fleet_names=fleet_names,
-    ):
+    )
+    if not transcript:
         return (), False
     truncated_requested_read = False
     if len(transcript) > 280:
