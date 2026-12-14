@@ -107,10 +107,8 @@ before requesting body arm. No host test certifies real stop distance.
 
 ## Sense head
 
-```sh
-python3 firmware/head/install_overlay.py --board sense --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense
-bash scripts/build_head.sh --board sense
-```
+Follow the [Sense build and existing-overlay check](build.md#selected-xiao-esp32s3-sense-head).
+Stop if preparation fails. Do not reuse an older binary.
 
 The isolated Sense build uses 8 MB flash and 8 MB PSRAM, existing PDM input, camera,
 SSD1306 and I²S output drivers, and the authenticated bridge. Actual camera

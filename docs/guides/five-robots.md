@@ -234,10 +234,13 @@ Values stay in ignored `config/local.env`, permissions 0600, hidden from output.
 **The Sense source build target exists. Check the exact commit's CI result;
 physical peripheral and fit tests remain open regardless of CI status.** After
 it is qualified, prepare each head using its own configured identity,
-rebuilding one private binary at a time; see [firmware builds](build.md):
+rebuilding one private binary at a time. Follow the
+[private Sense prerequisites](build.md#private-sense-build-and-isolated-usb-commissioning).
+From `code/`, set `MAC_LAN_IP` in this shell to the Mac’s reachable LAN IPv4
+address. This example is for `robot-05`. Stop on any failure.
 
 ```sh
-python3 firmware/head/private_config.py --config config/local.toml --board sense --robot robot-05 --server-ip MAC_LAN_IP
+python3 firmware/head/private_config.py --config config/local.toml --board sense --robot robot-05 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP to the Mac LAN IPv4}" &&
 bash scripts/build_head.sh --board sense --private
 ```
 
