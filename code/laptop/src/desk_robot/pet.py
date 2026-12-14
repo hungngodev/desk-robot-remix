@@ -3717,6 +3717,12 @@ class PetController:
         decides whether two genuinely new frames merit expensive inference.
         """
         state = self.states[robot_id]
+
+        def frame_watermark() -> float:
+            # A cached frame retired by quiet cannot wake the observer again.
+            last = state.last_scene_frame_at
+            return state.quiet_changed_at if last is None else max(last, state.quiet_changed_at)
+
         while state.enabled and state.generation == generation and not self._closed:
             try:
                 hub_generation = self._sync_visual_generation(robot_id)
@@ -3755,6 +3761,7 @@ class PetController:
                     hub = self.multimodal.hub
                     # Camera captures have exactly one per-robot source owner,
                     # already identity checked and chronologically ordered.
+                    after = frame_watermark()
                     candidates = [
                         (frame.jpeg, frame.received_at,
                          getattr(frame, "source_identity", None),
@@ -3762,9 +3769,7 @@ class PetController:
                          getattr(frame, "received_continuous_at", None))
                         for frame in tuple(hub.frames[robot_id])
                         if frame.source in ("sensor", "proactive")
-                        and frame.received_at > state.quiet_changed_at
-                        and (state.last_scene_frame_at is None
-                             or frame.received_at > state.last_scene_frame_at)
+                        and frame.received_at > after
                     ]
                     if not candidates:
                         # Continuous head video populates the shared ring.
@@ -3781,7 +3786,7 @@ class PetController:
                             )
                             if callable(wake):
                                 await wake(
-                                    robot_id, state.last_scene_frame_at,
+                                    robot_id, after,
                                     timeout_s=self.interval,
                                 )
                             else:
@@ -4084,7 +4089,7 @@ class PetController:
                 if (callable(wake) and callable(owns_stream)
                         and owns_stream(robot_id)):
                     await wake(
-                        robot_id, state.last_scene_frame_at,
+                        robot_id, frame_watermark(),
                         timeout_s=self.interval,
                     )
                 else:

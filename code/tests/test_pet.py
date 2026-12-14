@@ -10910,6 +10910,59 @@ async def test_activity_silence_requires_current_context(fleet, tmp_path, monkey
         await pet.close()
 
 
+async def test_stream_wait_ignores_pre_quiet_frame_until_new_receipt(fleet, tmp_path):
+    from desk_robot.multimodal import MultimodalOrchestrator
+
+    publish = asyncio.Event()
+
+    class StalledHead(StaticCamera):
+        async def stream_frames(self):
+            await publish.wait()
+            yield RED, time.monotonic()
+            await asyncio.Event().wait()
+
+    fleet.voice_vision_tools_enabled = True
+    robot = "robot-01"
+    head = StalledHead()
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {robot: head}, conversation, memory, KeyScene(), interval=.05)
+    visual = MultimodalOrchestrator(fleet, pet.heads, pet.scene, pet._vision_lock)
+    pet.multimodal = visual
+    state = pet.states[robot]
+    state.enabled, state.generation = True, 1
+    first = asyncio.get_running_loop().create_future()
+    wait = visual.wait_for_proactive_frame
+
+    async def wake(rid, after, *, timeout_s):
+        result = await wait(rid, after, timeout_s=timeout_s)
+        if not first.done():
+            first.set_result(result)
+        return result
+
+    visual.wait_for_proactive_frame = wake
+    visual.start_streams()
+    cached = visual.hub.offer(robot, WHITE, time.monotonic(), source="proactive")
+    await pet.set_quiet(robot, True)
+    await pet.set_quiet(robot, False)
+    observer = asyncio.create_task(pet._observe(robot, 1))
+    try:
+        assert not await asyncio.wait_for(first, 2)
+        assert visual.hub.frames[robot][-1] is cached
+        assert state.last_scene_frame_at is None
+        publish.set()
+        await wait_for(lambda: state.last_scene_frame_at is not None)
+        assert state.last_scene_frame_at == visual.hub.frames[robot][-1].received_at
+        assert state.last_scene_frame_at > state.quiet_changed_at
+        assert state.last_error is None and head.calls == 0
+    finally:
+        state.enabled = False
+        observer.cancel()
+        await asyncio.gather(observer, return_exceptions=True)
+        await visual.close()
+        await pet.close()
+
+
 @pytest.mark.parametrize("head_failure", [False, True])
 async def test_stream_wait_failure_reports_error_and_preserves_typed_policy(
     fleet, tmp_path, head_failure, caplog, capsys,
