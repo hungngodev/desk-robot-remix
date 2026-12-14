@@ -460,7 +460,7 @@ class PetState:
     touch_task: asyncio.Task[None] | None = field(default=None, repr=False)
     gate: VisualChangeGate = field(default_factory=VisualChangeGate, repr=False)
     receptivity_snapshot: ReceptivitySnapshot | None = field(default=None, repr=False)
-
+    receptivity_epoch: int = 0
 
     def suppress_initiative(self, reason: str, *, legacy_reason: str | None = None) -> None:
         """Record one rejected candidate; preserve the established status contract."""
@@ -915,7 +915,37 @@ class PetController:
         """Store bounded task-receptivity evidence for optional P3 speech arbitration."""
         if snapshot is not None and not isinstance(snapshot, ReceptivitySnapshot):
             raise ValueError("Invalid receptivity snapshot")
-        self._states[robot_id].receptivity_snapshot = snapshot
+        state = self._states[robot_id]
+        if snapshot is state.receptivity_snapshot:
+            return
+        now = time.monotonic()
+        interrupted = self._receptivity_veto(state, now) is not None
+        state.receptivity_snapshot = snapshot
+        # A continuous receptive refresh is not a new turn. A gap or veto
+        # retires the original offer even if another sample clears it.
+        if snapshot is None or interrupted or self._receptivity_veto(state, now) is not None:
+            state.receptivity_epoch += 1
+            pending = state.deferred_speech_candidate
+            if pending is not None:
+                change, _, camera_derived, *_ = pending
+                if change.kind != "battery_low" and (
+                    camera_derived or change.kind not in _DIRECT_INTERACTION_KINDS
+                ):
+                    self._clear_deferred_speech(state)
+
+    def _receptivity_veto(self, state: PetState, now: float) -> str | None:
+        if state.receptivity_snapshot is None:
+            return None  # Event-driven mode without a supplied estimator.
+        ok, reason = evaluate_receptivity(
+            state.receptivity_snapshot,
+            now=now,
+            current_consent_epoch=self.settings.camera_consent_generation,
+            current_connection_epoch=state.generation,
+            manual_quiet=state.quiet,
+            scheduled_quiet=self._quiet_hours_active(),
+            human_vad_active=self._human_active_in_fleet(now),
+        )
+        return None if ok else reason
 
     def brain_region_snapshot(
         self, robot_id: str, *, now: float | None = None,
@@ -4319,7 +4349,7 @@ class PetController:
         self._speech_task = asyncio.create_task(
             self._speak(
                 robot_id, change, state.generation,
-                offered_at=now, camera_derived=False,
+                offered_at=now, camera_derived=False, receptivity_epoch=state.receptivity_epoch,
             )
         )
 
@@ -4443,22 +4473,10 @@ class PetController:
             state.suppress_initiative("deep_focus_active")
             return False
         if not (direct_interaction and not camera_derived) and change.kind != "battery_low":
-            if state.receptivity_snapshot is not None:
-                rec_ok, rec_reason = evaluate_receptivity(
-                    state.receptivity_snapshot,
-                    now=now,
-                    current_consent_epoch=int(
-                        getattr(self.settings, "camera_consent_generation", 0)
-                    ),
-                    current_connection_epoch=state.generation,
-                    manual_quiet=getattr(state, "quiet", False),
-                    scheduled_quiet=scheduled_quiet,
-                    human_vad_active=self._human_active_in_fleet(now),
-                )
-                if not rec_ok:
-                    self._clear_deferred_speech(state)
-                    state.suppress_initiative(rec_reason)
-                    return False
+            if (reason := self._receptivity_veto(state, now)) is not None:
+                self._clear_deferred_speech(state)
+                state.suppress_initiative(reason)
+                return False
             self.sweep_proactive_bids(now)
             bid_backoff = self.proactive_bids.blocked_reason(robot_id, change.kind, now)
             if bid_backoff is not None:
@@ -4564,6 +4582,7 @@ class PetController:
                         offered_at=offered_at,
                         offered_continuous_at=offered_continuous_at,
                         offered_turn_gen=baseline_turn_gen,
+                        receptivity_epoch=state.receptivity_epoch,
                         social_peer_id=peer_id,
                         social_peer_generation=peer_generation,
                         camera_derived=camera_derived,
@@ -6139,21 +6158,8 @@ class PetController:
             return "quiet_transition_superseded_event"
         if non_focus_exempt and (state.deep_focus or offered_at < state.deep_focus_changed_at):
             return "deep_focus_active"
-        if non_focus_exempt and state.receptivity_snapshot is not None:
-            now = time.monotonic()
-            rec_ok, rec_reason = evaluate_receptivity(
-                state.receptivity_snapshot,
-                now=now,
-                current_consent_epoch=int(
-                    getattr(self.settings, "camera_consent_generation", 0)
-                ),
-                current_connection_epoch=state.generation,
-                manual_quiet=getattr(state, "quiet", False),
-                scheduled_quiet=self._quiet_hours_active(),
-                human_vad_active=self._human_active_in_fleet(now),
-            )
-            if not rec_ok:
-                return rec_reason
+        if non_focus_exempt and (reason := self._receptivity_veto(state, time.monotonic())):
+            return reason
         if camera_derived and not self._camera_generation_current(robot_id, camera_generation):
             return "camera_source_replaced"
         return None
@@ -6177,6 +6183,7 @@ class PetController:
         camera_context_generation: int | None,
         newer_human_turn: Callable[[], bool],
         change_kind: str = "",
+        receptivity_epoch: int = 0,
     ) -> Callable[[], bool]:
         """Build the shared authorization predicate checked across model inference and TTS."""
         def _consent_rev() -> int:
@@ -6192,9 +6199,6 @@ class PetController:
             )
             return (cam << 16) ^ room
 
-        def _focus_epoch() -> int:
-            return 1 if (non_focus_exempt and state.deep_focus) else 0
-
         turn_lease = ScopedTurnLease(
             robot_id=robot_id,
             session_id=f"pet:{robot_id}:{generation}",
@@ -6202,7 +6206,7 @@ class PetController:
             source_turn_gen=generation,
             logical_turn_id=f"{robot_id}:{generation}:{change_kind}",
             consent_revision=_consent_rev(),
-            focus_epoch=_focus_epoch(),
+            focus_epoch=receptivity_epoch if non_focus_exempt else 0,
             issued_at=offered_at,
             deadline_at=offered_at + self.max_observation_age,
             priority="P3",
@@ -6226,11 +6230,12 @@ class PetController:
                     current_session_id=f"pet:{robot_id}:{state.generation}",
                     current_turn_gen=state.generation,
                     current_consent_revision=_consent_rev(),
-                    current_focus_epoch=_focus_epoch(),
+                    current_focus_epoch=state.receptivity_epoch if non_focus_exempt else 0,
                     current_robot_id=robot_id,
                 )
                 and not (non_focus_exempt and (
                     state.deep_focus or offered_at < state.deep_focus_changed_at
+                    or self._receptivity_veto(state, now) is not None
                     or self.proactive_bids.blocked_reason(robot_id, change_kind, now) is not None
                 ))
                 and (not scheduled_activity or (
@@ -6437,6 +6442,7 @@ class PetController:
         self, robot_id: str, change: SceneChange, generation: int, *, offered_at: float,
         social_peer_id: str | None = None, offered_continuous_at: float | None = None,
         offered_turn_gen: int | None = None, social_peer_generation: int | None = None,
+        receptivity_epoch: int | None = None,
         camera_derived: bool = False, camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
@@ -6452,7 +6458,12 @@ class PetController:
         newer_human_turn = PetController._newer_human_turn_checker(
             self, offered_at, baseline_turn_gen=offered_turn_gen,
         )
+        if receptivity_epoch is None:
+            receptivity_epoch = state.receptivity_epoch
         try:
+            if non_focus_exempt and receptivity_epoch != state.receptivity_epoch:
+                state.suppress_initiative("receptivity_superseded")
+                return
             precheck = PetController._proactive_precheck_reason(
                 self, robot_id, state, offered_at=offered_at, camera_derived=camera_derived,
                 camera_generation=camera_generation, non_focus_exempt=non_focus_exempt,
@@ -6481,6 +6492,7 @@ class PetController:
                 room_context_used=room_ctx, camera_derived=camera_derived,
                 camera_generation=camera_generation, newer_human_turn=newer_human_turn,
                 camera_context_generation=cam_ctx_gen, change_kind=change.kind,
+                receptivity_epoch=receptivity_epoch,
             )
             if not permitted():
                 state.suppressed += 1
