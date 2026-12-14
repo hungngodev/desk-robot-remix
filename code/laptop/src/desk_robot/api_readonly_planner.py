@@ -358,13 +358,31 @@ async def _model_choices(reply, transcript: str, context: str) -> object:
     return parsed.get("tools") if isinstance(parsed, dict) else None
 
 
+def _bounded_recall_question(transcript: str, limit: int = 240) -> str:
+    """Keep planner-emitted voice-context queries within the 240-char memory bound."""
+    cleaned = " ".join(transcript.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    raw_clauses = [
+        piece.strip()
+        for piece in re.split(r",|\b(?:and|then|also)\b", cleaned)
+        if piece.strip()
+    ]
+    if len(raw_clauses) > 1:
+        for piece in raw_clauses:
+            if _memory_requested(piece.casefold()) and len(piece) <= limit:
+                return piece
+    return cleaned[:limit].rstrip()
+
+
 def _plan_response(robot_id: str, transcript: str, picked: list[str]) -> dict:
     return {
         "robot_id": robot_id,
         "tools": [
             {"route": route, "payload": (
-                {"question": transcript}
-                if route in {"look", "voice-context"} else {}
+                {"question": transcript} if route == "look"
+                else {"question": _bounded_recall_question(transcript)}
+                if route == "voice-context" else {}
             )} for route in picked
         ],
         "source": "existing_mac_ollama_readonly_route_selection",

@@ -1623,8 +1623,19 @@ class MultimodalOrchestrator:
             ), None)
             if (not self._camera_grant_valid(robot_id, camera_grant)):
                 return
-            if (frame is not None and frame.received_at > last_delivered
-                    and _frame_is_fresh(frame.received_at, time.monotonic(), 1.0)):
+            if (
+                frame is not None
+                and frame.received_at > last_delivered
+                and _frame_is_fresh(
+                    frame.received_at,
+                    time.monotonic(),
+                    1.0,
+                    received_continuous_at=getattr(
+                        frame, "received_continuous_at", None,
+                    ),
+                    now_continuous=continuous_monotonic(),
+                )
+            ):
                 last_delivered = frame.received_at
                 yield frame
 

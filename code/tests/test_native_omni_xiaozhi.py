@@ -193,18 +193,20 @@ def test_native_audiovisual_readiness_requires_live_mic_and_fresh_selected_video
         session._last_video_selected_at = module.time.monotonic()
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
         session.queue_mic(b"\0" * 3200, False)  # actual quiet-room PCM
-        # Queue receipt alone must NEVER claim the native socket was healthy.
+        # Queue receipt and selection alone must NEVER claim live video forwarding.
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
         session._last_mic_forwarded_at = module.time.monotonic()
+        assert module.status("mac-01")["continuous_av_input_receiving"] is False
+        session._last_video_forwarded_at = module.time.monotonic()
         ready = module.status("mac-01")
         assert ready["continuous_av_input_receiving"] is True
         assert 0 <= ready["microphone_last_forwarded_age_ms"] <= 200
         session._last_mic_forwarded_at -= 3
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
         session._last_mic_forwarded_at = module.time.monotonic()
-        session._last_video_selected_at -= 5
+        session._last_video_forwarded_at -= 5
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
-        session._last_video_selected_at = module.time.monotonic()
+        session._last_video_forwarded_at = module.time.monotonic()
         session._camera_stream_connected = False
         assert module.status("mac-01")["continuous_av_input_receiving"] is False
     finally:
