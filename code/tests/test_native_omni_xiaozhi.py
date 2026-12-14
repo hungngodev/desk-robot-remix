@@ -4935,6 +4935,203 @@ async def test_native_tool_speech_rechecks_live_consent_after_model_completion(
     assert session.native_tool_audio_queued == 0
 
 
+@pytest.mark.parametrize("case", [
+    "off", "current", "miss", "mixed", "denied", "unknown", "malformed",
+    "missing_stamp", "bad_stamp", "revoked", "regrant", "mute", "unmute",
+    "changed", "interrupted", "stale", "unverified", "before", "before_regrant",
+    "offline", "other_head", "stale_mic", "muted_at_start",
+])
+async def test_native_recall_off_is_not_a_memory_miss(native, monkeypatch, settings, tokens, case):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock, Mock
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import MultimodalOrchestrator
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = case in {"miss", "denied"}
+    robot = settings.robots[0].id
+    token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+    memory = SimpleNamespace(
+        search=Mock(return_value=[]), recent=Mock(return_value=[]), core_facts=Mock(return_value=[]),
+    )
+    runtime = SimpleNamespace(
+        start=AsyncMock(), close=AsyncMock(), coordinator=SimpleNamespace(robot=settings.robot),
+        memory=memory, conversation=SimpleNamespace(_private_memory_generation={robot: 7}),
+        pet=SimpleNamespace(voice_monitor_ready=True, states={
+            robot: SimpleNamespace(enabled=True, quiet=False),
+        }),
+        multimodal=MultimodalOrchestrator(
+            settings, {r.id: SimpleNamespace() for r in settings.robots},
+            SimpleNamespace(), asyncio.Lock(),
+        ),
+    )
+    app = create_app(settings, runtime=runtime)
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token=token,
+    )
+    session.connected = True
+    session._mac_context_verified = False
+    session._schedule_remote_cancel = lambda events: None
+    session._tool_dialogue.append((time.monotonic(), "private question", "private answer"))
+    routes, prompts = [], []
+
+    async def read(_conn, route, payload):
+        routes.append(route)
+        if case == "denied":
+            return {"error": "HTTP 403: not a memory setting"}
+        response = await client.get(
+            f"/v1/pet/{robot}/{route}", headers={"Authorization": "Bearer " + token},
+            params={"query": payload["question"]} if payload else {},
+        )
+        response.raise_for_status()
+        return response.json()
+
+    @asynccontextmanager
+    async def get(url, *, headers, timeout):
+        response = await client.get(url, headers=headers)
+        data = response.json()
+        if url.endswith("omni-context"):
+            if case == "unknown":
+                data.pop("memory_enabled")
+            if case == "malformed":
+                data["memory_enabled"] = 0
+            if case == "missing_stamp":
+                data.pop("live_transcript_generation", None)
+        else:
+            data["model_context"] = "unrelated live scene"
+            if case == "offline":
+                session.connected = False
+            if case == "other_head":
+                conn.session_id = "another-head"
+            if case == "bad_stamp":
+                data["live_transcript_generation"] = False  # A boolean is not epoch zero.
+        yield SimpleNamespace(status=response.status_code, json=AsyncMock(return_value=data))
+
+    def post(url, *, json, timeout):
+        prompts.append(json["messages"])
+        if case in {"revoked", "regrant"}:
+            settings.voice_vision_tools_enabled = False
+            if case == "regrant":
+                settings.voice_vision_tools_enabled = True
+        elif case == "changed":
+            settings.voice_memory_tools_enabled = True
+        elif case in {"mute", "unmute"}:
+            conn.microphone_privacy_muted = case == "mute"
+            conn.microphone_privacy_epoch = 1
+        elif case == "interrupted":
+            session._advance_human_turn()
+        response = MagicMock(status=200, content_type="application/json")
+        response.__aenter__.return_value = response
+        return response
+
+    @asynccontextmanager
+    async def http():
+        yield SimpleNamespace(get=get, post=post)
+
+    monkeypatch.setattr(module.aiohttp, "ClientSession", http)
+    monkeypatch.setattr(module, "read_tool_completion", AsyncMock(return_value=(b"pcm", "")))
+    await _patch_plugins_tools(monkeypatch, read)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        await session._load_private_persona(SimpleNamespace(get=get))
+        if case == "stale":
+            session._last_authenticated_mac_at -= 10
+        if case == "unverified":
+            session._mac_context_verified = False
+        if case in {"before", "before_regrant"}:
+            settings.voice_vision_tools_enabled = False
+            if case == "before_regrant":
+                settings.voice_vision_tools_enabled = True
+        question = "Do you remember my violin?"
+        if case == "current":
+            question = "What just happened?"
+        elif case == "mixed":
+            question = "Do you remember my violin and what just happened?"
+        if case == "muted_at_start":
+            conn.microphone_privacy_muted = True
+
+        commits = iter(range(3))  # Backend commit IDs advance even within one human turn.
+
+        async def ask(item, text):
+            session._pending_audio_commits.append((session._input_generation, session._readonly_turn))
+            session._socket = MagicMock()
+            session._socket.__aiter__.return_value = [
+                SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+                for event in (
+                    {"type": "input_audio_buffer.committed", "item_id": item,
+                     "event": {"turn_id": next(commits)}},
+                    {"type": "conversation.item.input_audio_transcription.completed",
+                     "item_id": item, "transcript": text},
+                )
+            ]
+            await session._receive_model()
+            assert session._tool_speech_turn is not None
+
+        await ask("first", question)
+        if case == "stale_mic":
+            conn.microphone_privacy_epoch = 1
+        if case == "muted_at_start":
+            conn.microphone_privacy_muted = False
+        idle = _observe_playback_drain(session._readonly_queue, monkeypatch)
+        worker = asyncio.create_task(session._readonly_tool_worker())
+        try:
+            await asyncio.wait_for(idle.wait(), 2)  # Entry into the existing clause grace.
+            idle.clear()
+            if case == "changed":
+                await asyncio.wait_for(worker, 2)
+                assert session.closed  # A changed memory setting retires the session.
+            else:
+                await asyncio.wait_for(idle.wait(), 2)  # The answer owner has retired.
+            if case == "stale_mic":
+                for item in ("same-turn", "fresh"):
+                    assert session._tool_speech_turn is None
+                    assert not prompts and not session.native_tool_audio_queued
+                    if item == "fresh":
+                        session._advance_human_turn()
+                    idle.clear()
+                    await ask(item, "Do you remember my cello?")
+                    await asyncio.wait_for(idle.wait(), 2)
+                    idle.clear()
+                    await asyncio.wait_for(idle.wait(), 2)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    if case not in {"miss", "denied"}:
+        assert "voice-context" not in routes
+        assert not any(f.called for f in (memory.search, memory.recent, memory.core_facts))
+    assert session.native_tool_audio_queued == int(case in {
+        "off", "current", "mixed", "miss", "stale_mic",
+    })
+    if case in {"unknown", "malformed", "missing_stamp", "bad_stamp", "stale",
+                "unverified", "denied", "before", "before_regrant",
+                "muted_at_start", "offline", "other_head"}:
+        assert not prompts
+        return
+    [messages] = prompts
+    content = messages[1]["content"]
+    if case in {"current", "miss"}:
+        assert "unrelated live scene" in content and "private answer" in content
+        assert "voice_memory_disabled" not in str(messages)
+    if case == "miss":
+        memory.search.assert_called_once()
+        assert "no_matching_retained_memory" in content and "voice_memory_disabled" not in content
+    elif case != "current":
+        assert "voice memory is off" in messages[0]["content"]
+        assert "voice_memory_disabled" in content and "no_matching_retained_memory" not in content
+        assert '"search_performed":false' in content
+        for cue in ("private question", "private answer", "unrelated live scene"):
+            assert cue not in str(messages)
+    assert ("transient_mac_events" in content) == (case in {"current", "mixed"})
+
+
 async def test_native_private_speech_rechecks_consent_after_slow_model_completion(
     native,
 ):

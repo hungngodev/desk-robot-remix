@@ -258,6 +258,9 @@ def register_readonly_context_routes(
             # Live revocation of model-private memory access must also
             # invalidate an older native startup persona containing facts.
             "memory_tools_enabled": settings.voice_memory_tools_enabled,
+            "live_transcript_generation": (
+                settings.camera_consent_generation if settings.voice_vision_tools_enabled else None
+            ),
             "private_memory_generation": private_memory_generation,
             "transcript_memory_enabled": settings.voice_transcript_memory_enabled,
             "persistent_memory_included": False,

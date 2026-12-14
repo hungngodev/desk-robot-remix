@@ -199,6 +199,7 @@ def passive_speech_allowed(robot_id: str | None = None) -> bool:
 
 
 _NATIVE_WORKER_CANCEL_TIMEOUT_S = 0.8
+_MAC_CONTEXT_MAX_AGE_S = 9.0
 
 
 def opted_in(conn) -> bool:
@@ -585,7 +586,8 @@ class NativeOmniSession:
         self._transcript_memory_enabled = False
         self._mac_context_verified = False
         self._last_authenticated_mac_at = float("-inf")
-        self._memory_tools_enabled = False
+        self._memory_tools_enabled: bool | None = None
+        self._live_transcript_generation: int | None = None
         # Revoking a fact also invalidates the native model session history.
         self._private_memory_generation: int | None = None
         self._live_transcript_enabled = False
@@ -643,6 +645,7 @@ class NativeOmniSession:
         self.native_readonly_tools_completed = 0
         self.native_readonly_tools_dropped = 0
         self._tool_speech_turn: tuple[int, int] | None = None
+        self._tool_mic_epoch: int | None = None
         self._tool_answer_started_turn: tuple[int, int] | None = None
         self._tool_question = ""
         self._tool_audio_response_id: str | None = None
@@ -1145,8 +1148,11 @@ class NativeOmniSession:
                     self._transcript_memory_enabled = (
                         data.get("transcript_memory_enabled") is True
                     )
-                    self._memory_tools_enabled = (
-                        data.get("memory_enabled") is True
+                    enabled = data.get("memory_enabled")
+                    self._memory_tools_enabled = enabled if type(enabled) is bool else None
+                    grant = data.get("live_transcript_generation")
+                    self._live_transcript_generation = (
+                        grant if type(grant) is int and 0 <= grant < 2**63 else None
                     )
                     self._live_transcript_enabled = (
                         data.get("live_transcript_context_enabled") is True
@@ -1473,7 +1479,7 @@ class NativeOmniSession:
             if not self.connected or not self._live_transcript_enabled:
                 continue
             if (time.monotonic() -
-                    self._last_authenticated_mac_at > 9.0):
+                    self._last_authenticated_mac_at > _MAC_CONTEXT_MAX_AGE_S):
                 # A dead Mac cannot continue granting unlimited camera/mic
                 # access from an earlier successful consent check.
                 self.fail("Mac live voice and vision authorization expired")
@@ -1569,7 +1575,7 @@ class NativeOmniSession:
                                 self._last_human_speech_at > 12)):
                     events = await self._invalidate_head_first()
                     self._schedule_remote_cancel(events)
-                if (data["memory_tools_enabled"] != self._memory_tools_enabled
+                if (data["memory_tools_enabled"] != (self._memory_tools_enabled is True)
                         or data["transcript_memory_enabled"]
                             != self._transcript_memory_enabled):
                     # Existing model context can still hold startup private
@@ -1653,6 +1659,7 @@ class NativeOmniSession:
         self._discard_queued_readonly()
         self._readonly_capacity_exceeded = None
         self._tool_speech_turn = None
+        self._tool_mic_epoch = None
         self._tool_answer_started_turn = None
         self._tool_audio_response_id = None
         self._tool_reply_pending.clear()
@@ -1690,6 +1697,13 @@ class NativeOmniSession:
                 self._generation, self._readonly_turn,
             )
         self._tool_speech_turn = (self._generation, self._readonly_turn)
+        # A later clause can reserve again, but cannot renew a muted turn.
+        if self._tool_mic_epoch is None:
+            mic_epoch = getattr(self.conn, "microphone_privacy_epoch", 0)
+            self._tool_mic_epoch = (
+                mic_epoch if type(mic_epoch) is int
+                and not getattr(self.conn, "microphone_privacy_muted", False) else -1
+            )
         self._tool_answer_started_turn = None
         self._tool_audio_response_id = None
         pending = self._readonly_inflight
@@ -1708,10 +1722,22 @@ class NativeOmniSession:
         events = await self._interrupt_wire_and_flush()
         self._schedule_remote_cancel(events)
 
+    def _recall_notice_current(self) -> bool:
+        """A disabled setting is evidence only in the live turn that asked."""
+        mic_epoch = getattr(self.conn, "microphone_privacy_epoch", 0)
+        return (
+            self._memory_tools_enabled is False and self._mac_context_verified
+            and self._live_transcript_enabled and self._live_transcript_generation is not None
+            and not self._monitor_lost
+            and 0 <= time.monotonic() - self._last_authenticated_mac_at <= _MAC_CONTEXT_MAX_AGE_S
+            and not getattr(self.conn, "microphone_privacy_muted", False)
+            and type(mic_epoch) is int and mic_epoch >= 0 and mic_epoch == self._tool_mic_epoch
+        )
+
     async def _current_tool_scene(
         self, http: aiohttp.ClientSession, epoch: int, request_turn: int,
         *, require_private_consent: bool = False,
-        require_live_consent: bool = False,
+        require_live_consent: bool = False, recall_notice: bool = False,
         expected_private_memory_generation: int | None = None,
     ) -> str:
         """Read real transient sensor, speech and vision context from Mac.
@@ -1767,7 +1793,7 @@ class NativeOmniSession:
             # native session instead, including its queued decoder output.
             if (type(info.get("memory_tools_enabled")) is not bool
                     or type(info.get("transcript_memory_enabled")) is not bool
-                    or info["memory_tools_enabled"] != self._memory_tools_enabled
+                    or info["memory_tools_enabled"] != (self._memory_tools_enabled is True)
                     or info["transcript_memory_enabled"]
                         != self._transcript_memory_enabled):
                 self.fail(
@@ -1789,6 +1815,12 @@ class NativeOmniSession:
             if (self.closed or not self.connected
                     or self._tool_speech_turn != (epoch, request_turn)):
                 return ""
+            if recall_notice:
+                grant = info.get("live_transcript_generation")
+                if (type(grant) is not int or grant != self._live_transcript_generation
+                        or not self._recall_notice_current()):
+                    self._tool_speech_turn = None
+                    return ""
             if not isinstance(context, str) or len(context) > 400:
                 return unverified()
             return " ".join(context.split())
@@ -1910,11 +1942,17 @@ class NativeOmniSession:
             self.fail("Cannot validate private memory revision for tool speech")
             return
         expected_revision = private_revisions[0] if private_facts else None
+        recall_notice = any(
+            fact.get("source") == "native_memory_policy"
+            and fact.get("reason") == "voice_memory_disabled" for fact in facts
+        )
         live_scene = await self._current_tool_scene(
             http, epoch, request_turn, require_private_consent=private_facts,
+            require_live_consent=recall_notice, recall_notice=recall_notice,
             expected_private_memory_generation=expected_revision,
         )
         if (not self._tool_head_current() or self.closed
+                or (recall_notice and not self.connected)
                 or self._tool_speech_turn != (epoch, request_turn)):
             return
         # The scene check can outlive a reading. Use the original receipts, not a new clock.
@@ -1941,8 +1979,10 @@ class NativeOmniSession:
         payload = build_tool_completion_payload(
             model=self.wire.model, robot=self.robot, voice_persona=self._voice_persona,
             question_json=prompt_data_json(transcript[:280]), packed_facts=packed_facts,
-            scene_json=prompt_data_json(live_scene[:400]),
-            dialogue_json=prompt_data_json(previous_dialogue),
+            # Keep requested sibling facts, not unrelated cues in place of a search.
+            scene_json=prompt_data_json("" if recall_notice else live_scene[:400]),
+            dialogue_json=prompt_data_json("" if recall_notice else previous_dialogue),
+            recall_notice=recall_notice,
         )
         model_started = time.monotonic()
         try:
@@ -1970,7 +2010,7 @@ class NativeOmniSession:
             await self._current_tool_scene(
                 http, epoch, request_turn,
                 require_private_consent=private_facts,
-                require_live_consent=True,
+                require_live_consent=True, recall_notice=recall_notice,
                 expected_private_memory_generation=expected_revision,
             )
             if (not self._tool_head_current() or self.closed or not self.connected
@@ -2322,13 +2362,20 @@ class NativeOmniSession:
             accepted.append(entry)
         if not accepted:
             return []
-        entries = accepted
-        tasks = [
-            asyncio.create_task(invoke(index, route, payload))
-            for index, (route, payload, _, _) in enumerate(entries)
-        ]
+        tasks = []
         facts: dict[int, dict] = {}
         rejected_routes: dict[int, str] = {}
+        for index, (route, payload, _, _) in enumerate(accepted):
+            if route == "voice-context" and self._memory_tools_enabled is not True:
+                if self._recall_notice_current():
+                    facts[index] = {
+                        "source": "native_memory_policy", "available": False,
+                        "reason": "voice_memory_disabled", "search_performed": False,
+                    }
+                else:
+                    rejected_routes[index] = route
+                continue
+            tasks.append(asyncio.create_task(invoke(index, route, payload)))
         try:
             for completed in asyncio.as_completed(tasks):
                 try:

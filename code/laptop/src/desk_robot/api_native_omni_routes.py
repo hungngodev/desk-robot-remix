@@ -219,6 +219,7 @@ def register_native_omni_routes(
                 and settings.voice_memory_tools_enabled
             ),
             "live_transcript_context_enabled": settings.voice_vision_tools_enabled,
+            "live_transcript_generation": camera_grant,
             # The same Mac pet state must govern the native model speaker:
             # a camera/voice consent flag alone never authorizes initiative.
             **native_pet_speech_policy(robot_id),
