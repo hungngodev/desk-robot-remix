@@ -945,7 +945,8 @@ class Conversation:
         if not consent_still_valid():
             raise RuntimeError("Group conversation consent revoked")
         turns = min(turns, self._group_budget.remaining(len(robots)))
-        if not turns:
+        minimum_turns = 2 if origin == "autonomous_social" else 1
+        if turns < minimum_turns:
             return []
         if origin == "autonomous_social" and invitation_started is not None:
             invitation_started()
