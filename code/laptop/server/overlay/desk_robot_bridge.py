@@ -156,6 +156,7 @@ idle_voice_last_at: dict[str, float] = {}
 idle_voice_emitted: set[str] = set()
 idle_voice_silence_ms: dict[str, float] = {}
 _IDLE_SPEECH_END_SILENCE_MS = 800.0
+_SPEECH_END_HOLDOFF_S = 0.15
 _DEFAULT_PCM_SAMPLE_RATE_HZ = 16000
 # Source-authenticated VAD leases. Audio is never stored here. Only current
 # registered heads can keep the floor reserved; absent speech automatically
@@ -183,6 +184,26 @@ def human_speech_active() -> bool:
         device in connections and until > now
         for device, until in human_vad_until.items()
     )
+
+
+def native_reply_holdoff(conn) -> float:
+    """Only a completed turn on this head can explain a short busy floor."""
+    device = conn.device_id
+    if (connections.get(device) is not conn or len(voice_event_history) < 2
+            or lease_stopping or _lease_active() or idle_voice_emitted):
+        return 0.0
+    start, end = voice_event_history[-2], voice_event_history[-1]
+    turn = voice_turn_generation.get(device)
+    if not (start["kind"] == "speech_start" and end["kind"] == "speech_end"
+            and start["robot_id"] == end["robot_id"] == robot_for_device(device)
+            and start["voice_turn_generation"] == end["voice_turn_generation"] == turn):
+        return 0.0
+    now = time.monotonic()
+    if any(other != device and other in connections and until > now
+           for other, until in human_vad_until.items()):
+        return 0.0
+    until = human_vad_until.get(device, 0.0)
+    return until - now if now < until <= now + _SPEECH_END_HOLDOFF_S else 0.0
 
 
 def coordinated_speech_preempted() -> bool:
@@ -231,7 +252,7 @@ def record_human_voice(conn, kind: str) -> bool:
     if kind == "speech_end":
         # A short hangover prevents a queued peer from beginning on the
         # first VAD-negative window; it is not evidence of new speech.
-        human_vad_until[device] = time.monotonic() + 0.15
+        human_vad_until[device] = time.monotonic() + _SPEECH_END_HOLDOFF_S
     else:
         human_vad_until[device] = time.monotonic() + 1.0
     if kind in ("speech_start", "normal", "group"):
