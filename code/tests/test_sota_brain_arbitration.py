@@ -563,6 +563,84 @@ def test_b02_engagement_only_settles_the_matching_open_bid(case):
     assert tracker.active_bid_for_robot(peer) is other
 
 
+@pytest.mark.parametrize("poll", [None, "robot-01", "robot-02"])
+@pytest.mark.parametrize("outcome", ["decline", "unanswered", "unverified"])
+def test_bid_recovery_is_independent_of_who_was_polled(poll, outcome):
+    tracker = ProactiveBidTracker()
+    owner, peer = "robot-01", "robot-02"
+    for stamp in (100, 300):
+        tracker.record_decline(owner, "person", stamp)
+    tracker.record_bid(
+        bid_id="question", robot_id=owner, category="person", generation=1,
+        response_seeking=True, delivery_confirmed=outcome != "unverified",
+        voice_monitored=True, user_present=True, issued_at=3890,
+    )
+    if poll:
+        assert tracker.blocked_reason(poll, "person", 3901) is None
+    if outcome == "decline":
+        at = 3910
+        assert tracker.record_decline(owner, "person", at, bid_id="question") == 240
+    else:
+        at = 3950
+        assert tracker.finalize_unanswered(
+            "question", at, current_generation=1,
+        ) is (outcome == "unanswered")
+    if outcome != "unverified":
+        assert tracker.blocked_reason(owner, "person", at + 239) == "proactive_bid_backoff"
+        assert tracker.blocked_reason(peer, "scene", at + 239) == "proactive_fleet_backoff"
+    for robot in (owner, peer):
+        assert tracker.blocked_reason(robot, "person", at + 240) is None
+    assert tracker.streak(owner, "person") == (1 if outcome == "unverified" else 2)
+
+
+@pytest.mark.parametrize("start, interval, steps", [(0.01, 3600, 5), (1000, 0.1, 3)])
+def test_fractional_boundaries_match_with_or_without_polls(start, interval, steps):
+    sparse = ProactiveBidTracker(idle_decay_interval_s=interval)
+    polled = ProactiveBidTracker(idle_decay_interval_s=interval)
+    for tracker in (sparse, polled):
+        for _ in range(5):
+            tracker.record_decline("robot-01", "person", start)
+    for i in range(1, steps):
+        polled.blocked_reason("robot-01", "person", start + i * interval)
+    stamp = start + steps * interval
+    assert sparse.record_decline("robot-01", "person", stamp) == polled.record_decline(
+        "robot-01", "person", stamp,
+    )
+
+
+def test_irregular_polls_keep_unused_idle_time_across_restart():
+    tracker = ProactiveBidTracker()
+    for stamp in (100, 300, 600):
+        tracker.record_decline("robot-01", "person", stamp)
+    assert tracker.blocked_reason("robot-01", "person", 6000) is None
+    saved = tracker.export_metadata(wall_now=10_000, mono_now=6000)
+    assert saved["pets"][0]["idle_elapsed_s"] == saved["fleet_idle_elapsed_s"] == 1800
+    restarted = ProactiveBidTracker()
+    assert restarted.import_metadata(saved, wall_now=10_000, mono_now=6000)
+    for current in (tracker, restarted):
+        for stamp, streak in ((7799, 2), (7800, 1), (7800, 1), (7801, 1)):
+            assert current.blocked_reason("robot-01", "person", stamp) is None
+            assert current.streak("robot-01", "person") == streak
+            state = current.export_metadata(wall_now=12_000, mono_now=stamp)
+            assert state["fleet_streak"] == streak
+        assert current.record_decline("robot-01", "person", 7801) == 240
+
+
+@pytest.mark.parametrize("interval", [0, -1, False, True, math.inf, math.nan])
+def test_idle_decay_requires_a_positive_finite_interval(interval):
+    with pytest.raises(ValueError):
+        ProactiveBidTracker(idle_decay_interval_s=interval)
+
+
+def test_streak_recovery_does_not_shorten_an_active_cooldown():
+    tracker = ProactiveBidTracker(idle_decay_interval_s=0.1)
+    tracker.record_decline("robot-01", "person", 0)
+    assert tracker.blocked_reason("robot-01", "person", 0.1) == "proactive_bid_backoff"
+    assert tracker.streak("robot-01", "person") == 0
+    assert tracker.blocked_reason("robot-02", "person", 119) == "proactive_fleet_backoff"
+    assert tracker.blocked_reason("robot-01", "person", 120) is None
+
+
 def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
     """DRX-2392 / #340: enforce bid identity/generation scope and restart idle decay."""
     tracker = ProactiveBidTracker(idle_decay_interval_s=3600.0)
