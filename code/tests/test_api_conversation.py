@@ -6,6 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import create_autospec
 
+import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.brain_context import compose_brain_context
@@ -1799,6 +1800,7 @@ async def test_proactive_consent_revoked_during_alternate_speaker_send(settings)
     [["robot-01"], "robot-02"],
     [{"id": "robot-01"}, "robot-02"],
     ["robot-01", None],
+    ["robot-01", ""],
     ["robot-01", 1],
     ["robot-01", "robot-01"],
     [],
@@ -1809,9 +1811,90 @@ def test_conversation_turns_rejects_unhashable_or_invalid_robot_ids(robot_ids):
         conversation_turns(robot_ids)
 
 
-def test_conversation_turns_valid_fleet_bounds_unchanged():
-    assert conversation_turns(["robot-01", "robot-02"]) == 6
-    assert conversation_turns(["robot-01", "robot-02", "robot-03", "robot-04"]) == 8
+@pytest.mark.parametrize("count,limit", [(2, 6), (3, 6), (4, 8), (5, 10)])
+def test_conversation_turns_fleet_bounds(count, limit):
+    ids = [f"robot-{i:02}" for i in range(1, count + 1)]
+    for requested, expected in [(None, limit), (1, 1), (limit, limit)]:
+        turns = conversation_turns(ids, requested)
+        assert type(turns) is int and turns == expected
+    for invalid in (0, -1, limit + 1, True, False, 1.0, "1"):
+        with pytest.raises(ValueError, match="utterances"):
+            conversation_turns(ids, invalid)
+
+
+@pytest.mark.parametrize("second,turns", [("", 1), ("robot-01", 1), ("robot-02", True), ("robot-02", 7)])
+async def test_invalid_group_run_never_starts_session(settings, second, turns):
+    chat = create_autospec(SimulatedChat, instance=True)
+    speaker = create_autospec(SimulatedSpeaker, instance=True)
+    owner = Conversation(settings, chat, speaker)
+    with pytest.raises(ValueError):
+        await owner.run(["robot-01", second], "Hello", turns)
+    assert owner.active is None
+    speaker.session.assert_not_called()
+    chat.reply.assert_not_called()
+
+
+@pytest.mark.parametrize("changes,status,whistle_first", [
+    ({"topic": ""}, 422, False),
+    ({"topic": "   "}, 422, False),
+    ({"topic": ""}, 422, True),
+    ({"topic": "   "}, 422, True),
+    ({"topic": "\t\u2003\n"}, 422, True),
+    ({"topic": "x".ljust(501)}, 422, True),
+    ({"robot_ids": ["robot-01", ""]}, 422, True),
+    ({"robot_ids": ["robot-01", "robot-01"]}, 422, True),
+    ({"robot_ids": ["robot-01", "missing"]}, 404, True),
+    ({"utterances": True}, 422, True),
+    ({"utterances": 7}, 422, True),
+    ({"topic": "Say hello".ljust(500)}, 200, True),
+])
+async def test_group_admission_and_unrelated_pet_reply(fleet, tokens, changes, status, whistle_first):
+    """Only a valid operator request may cancel robot-03 or start a fleet cooldown."""
+    app = create_app(fleet)
+    entered, release = asyncio.Event(), asyncio.Event()
+    body = {"robot_ids": ["robot-01", "robot-02"], "topic": "Hello", "utterances": 2} | changes
+
+    async def reply(history):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return "Hello!"
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        runtime = app.state.runtime
+        owner = runtime.conversation
+        owner.chat.reply = reply
+        owner.run = create_autospec(owner.run, side_effect=owner.run)
+        runtime.pet.interrupt = create_autospec(runtime.pet.interrupt, side_effect=runtime.pet.interrupt)
+        assert (await client.post("/v1/pet/robot-03/start")).status_code == 200
+        if not whistle_first:
+            result = await client.post("/v1/conversation", json=body)
+        whistle = await client.post("/v1/pet/robot-03/sound-event", json={"kind": "whistle"})
+        assert whistle.json()["admitted"] is True
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        pending = runtime.pet._speech_task
+        try:
+            if whistle_first:
+                result = await client.post("/v1/conversation", json=body)
+        finally:
+            release.set()
+        assert result.status_code == status
+        assert owner.active is None
+        if status == 200:
+            owner.run.assert_awaited_once_with(body["robot_ids"], body["topic"], 2)
+            assert pending.cancelled()
+            assert [robot for robot, _ in owner.speaker.spoken] == body["robot_ids"]
+        else:
+            runtime.pet.interrupt.assert_not_called()
+            owner.run.assert_not_called()
+            await asyncio.wait_for(pending, timeout=2)
+            assert owner.speaker.spoken == [("robot-03", "Hello!")]
 
 
 async def test_group_consent_revoked_during_memory_persist_never_publishes_turn(
