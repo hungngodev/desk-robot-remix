@@ -3383,7 +3383,12 @@ def test_native_fleet_launcher_requires_real_token_auth_not_device_whitelist(tmp
         "auth_key: " + ("x" * 40),
     )
     verify(valid)
+    for local in ("{}", "{url: ''}", "{url: null}"):
+        verify(valid + f"\nmanager-api: {local}\n")
     for insecure, reason in (
+        (valid + "\nmanager-api: {url: 'https://manager.invalid/'}\n", "local server"),
+        (valid + "\nmanager-api: {url: 0}\n", "local server"),
+        (valid + "\nmanager-api: []\n", "local server"),
         (valid.replace("enabled: true", "enabled: false", 1), "token authentication"),
         (valid.replace("enabled: true", "enabled: 'true'", 1), "token authentication"),
         (valid.replace("allowed_devices: []", "allowed_devices: [mac-01]", 1), "whitelist"),

@@ -69,6 +69,20 @@ def test_invalid_template_is_not_published(configure, configuration_paths, capsy
     assert not target.exists()
 
 
+@pytest.mark.parametrize("manager", [
+    None, [], "private-test-marker", {"url": "https://private-test-marker.invalid/"},
+    {"url": "http://127.0.0.1:3000"}, {"url": " "}, {"url": False},
+])
+def test_manager_settings_are_not_published(configure, configuration_paths, capsys, manager):
+    template, target = configuration_paths
+    template.write_text(template.read_text() + yaml.safe_dump({"manager-api": manager}))
+    with pytest.raises(SystemExit) as error:
+        configure.main()
+    assert error.value.code == 2
+    assert "private-test-marker" not in capsys.readouterr().err
+    assert not target.exists()
+
+
 @pytest.mark.parametrize("value", [None, 0, False, [], " \t"])
 def test_streaming_credentials_reject_invalid_values(configure, value):
     env = {

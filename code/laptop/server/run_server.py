@@ -100,6 +100,9 @@ def verified_xiaozhi_auth_config(path: Path) -> None:
         raise ValueError("Cannot verify private Xiaozhi authentication config") from None
     if not isinstance(config, dict) or config.get("read_config_from_api") is not False:
         raise ValueError("Fleet Xiaozhi must use verified local server config")
+    manager = config.get("manager-api", {})
+    if not isinstance(manager, dict) or manager.get("url") not in (None, ""):
+        raise ValueError("Fleet Xiaozhi local server cannot use manager-api")
     server = config.get("server")
     if not isinstance(server, dict):
         raise ValueError("Private Xiaozhi server settings missing")
