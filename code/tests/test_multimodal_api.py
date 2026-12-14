@@ -3204,7 +3204,7 @@ def test_live_interaction_includes_operator_job_without_peer_leak(
     assert len(ids) >= 2
     active = SimpleNamespace(
         robot_id=ids[0], kind="exploration", state="running",
-        target="PRIVATE_UNTRUSTED_TEXT_NOT_A_COMMAND",
+        target="PRIVATE_UNTRUSTED_TEXT_NOT_A_COMMAND", _origin="operator",
     )
     jobs = {"current": active}
     hub = CameraFrameHub(ids)

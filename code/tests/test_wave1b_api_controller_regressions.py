@@ -1,0 +1,271 @@
+"""Wave 1B regressions for deferred status links, STOP settlement, dock origin, and chat STOP."""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from desk_robot.api import create_app
+from desk_robot.brain_context import _coordinator_job_cue, active_job_timeline
+from desk_robot.controller import Job
+
+
+@pytest.mark.asyncio
+async def test_1259_deferred_motion_receipt_tracks_dispatch_discard_and_failure(
+    fleet, tokens,
+):
+    fleet.mode = "simulation"
+    fleet.robots[0].motion_enabled = True
+    fleet.robots[0].object_detector_qualified = True
+    app = create_app(fleet)
+    op = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    tool = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client,
+    ):
+        rt = app.state.runtime
+        coord = rt.coordinator
+        rt.vision = SimpleNamespace(locate=lambda img, target: {"found": True})
+        coord.vision = rt.vision
+        assert (
+            await client.post("/v1/robots/robot-01/enable", headers=op)
+        ).status_code == 200
+        coord.set_voice_state(active_robots={"robot-02"})
+
+        receipt = await client.post(
+            "/v1/robots/robot-01/pickup?defer_on_voice=true",
+            headers=tool,
+            json={"target": "key"},
+        )
+        assert receipt.status_code == 202
+        body = receipt.json()
+        assert body["state"] == "queued" and body["job_id"] is None
+        status_url = body["status_url"]
+        assert status_url == f"/v1/robots/robot-01/deferred/{body['id']}"
+
+        # Unauthorized & cross-robot queries fail closed; read-only polling never resubmits.
+        assert (await client.get(status_url)).status_code == 401
+        assert (
+            await client.get(
+                f"/v1/robots/robot-02/deferred/{body['id']}", headers=tool,
+            )
+        ).status_code == 404
+        assert (
+            await client.get("/v1/robots/robot-01/deferred/missing-id", headers=tool)
+        ).status_code == 404
+        q = (await client.get(status_url, headers=tool)).json()
+        assert q["state"] == "queued" and q["job_id"] is None
+        assert q["physical_action_verified"] is False
+
+        # Speech ends -> dispatches real job ID tracked by the same status URL.
+        coord.set_voice_state(active_robots=set())
+        task = coord.schedule_deferred_dispatch()
+        assert task is not None
+        job = await task
+        assert job is not None
+        d = (await client.get(status_url, headers=tool)).json()
+        assert d["state"] == "dispatched" and d["job_id"] == job.id
+        assert (await client.get(f"/v1/jobs/{d['job_id']}", headers=tool)).status_code == 200
+        await coord.tasks[job.id]
+
+        # Second pickup deferred then cancelled by STOP transitions to discarded.
+        assert (
+            await client.post("/v1/robots/robot-01/enable", headers=op)
+        ).status_code == 200
+        coord.set_voice_state(active_robots={"robot-02"})
+        receipt2 = await client.post(
+            "/v1/robots/robot-01/pickup?defer_on_voice=true",
+            headers=tool,
+            json={"target": "key"},
+        )
+        url2 = receipt2.json()["status_url"]
+        assert (await client.post("/v1/robots/robot-01/stop", headers=op)).status_code == 200
+        s2 = (await client.get(url2, headers=tool)).json()
+        assert s2["state"] == "discarded" and s2["job_id"] is None
+        assert s2["physical_action_verified"] is False
+
+        # Submission exception produces a bounded safe reason, never raw exception text.
+        coord.set_voice_state(active_robots=set())
+        assert (
+            await client.post("/v1/robots/robot-01/enable", headers=op)
+        ).status_code == 200
+        req = coord.defer_motion(
+            "robot-01",
+            "manual",
+            submit_fn=lambda: (_ for _ in ()).throw(RuntimeError("secret/path/leak")),
+        )
+        coord.set_voice_state(active_robots=set())
+        await coord.dispatch_next_deferred()
+        failed = (
+            await client.get(f"/v1/robots/robot-01/deferred/{req.id}", headers=tool)
+        ).json()
+        assert failed["state"] == "failed"
+        assert "secret/path/leak" not in (failed["error"] or "")
+
+
+@pytest.mark.asyncio
+async def test_1260_stop_clears_pending_message_after_settlement_and_overlapping_stop(
+    fleet, tokens, monkeypatch,
+):
+    fleet.mode = "simulation"
+    fleet.robots[0].motion_enabled = True
+    app = create_app(fleet)
+    op = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    tool = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+
+    entered = asyncio.Event()
+    release_op = asyncio.Event()
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client,
+    ):
+        coord = app.state.runtime.coordinator
+
+        async def slow_manual(job):
+            entered.set()
+            await release_op.wait()
+            return {"ok": True}
+
+        assert (
+            await client.post("/v1/robots/robot-01/enable", headers=op)
+        ).status_code == 200
+        job = coord._submit("robot-01", "manual", slow_manual)
+        await entered.wait()
+
+        assert (await client.post("/v1/robots/robot-01/stop", headers=op)).status_code == 200
+        single = (await client.get(f"/v1/jobs/{job.id}", headers=tool)).json()
+        assert single["state"] == "cancelled"
+        assert single["error"] == "Operator cancelled"
+        assert any("stop acknowledged" in ev for ev in single["events"])
+
+        # Overlapping STOPs keep pending status until the final halt settles cleanly.
+        entered2 = asyncio.Event()
+        second_halt = asyncio.Event()
+        first_stop_can_finish = asyncio.Event()
+        real_command = coord.heads["robot-01"].command
+        halt_calls = 0
+
+        async def staged_command(cmd: str):
+            nonlocal halt_calls
+            if cmd == "halt":
+                halt_calls += 1
+                call_num = halt_calls
+                if call_num == 1:
+                    await first_stop_can_finish.wait()
+                res = await real_command(cmd)
+                if call_num >= 2:
+                    second_halt.set()
+                return res
+            return await real_command(cmd)
+
+        monkeypatch.setattr(coord.heads["robot-01"], "command", staged_command)
+        assert (
+            await client.post("/v1/robots/robot-01/enable", headers=op)
+        ).status_code == 200
+
+        async def slow_manual_2(j):
+            entered2.set()
+            await asyncio.sleep(10)
+            return {"ok": True}
+
+        job2 = coord._submit("robot-01", "manual", slow_manual_2)
+        await entered2.wait()
+        t_stop1 = asyncio.create_task(coord.stop("robot-01"))
+        await asyncio.sleep(0)
+        t_stop2 = asyncio.create_task(coord.stop("robot-01"))
+        await second_halt.wait()
+        first_stop_can_finish.set()
+        await asyncio.gather(t_stop1, t_stop2)
+        settled = (await client.get(f"/v1/jobs/{job2.id}", headers=tool)).json()
+        assert settled["state"] == "cancelled"
+        assert settled["error"] == "Operator cancelled"
+
+
+def test_1301_active_job_cue_distinguishes_operator_auto_and_unknown_origins():
+    op_job = Job("j1", "robot-01", "dock_approach", state="running", _origin="operator")
+    auto_job = Job(
+        "j2", "robot-01", "dock_approach", state="running", _origin="autonomous_low_battery",
+    )
+    unknown_job = Job("j3", "robot-01", "dock_approach", state="running")
+
+    op_cue = _coordinator_job_cue(active_job_timeline([op_job], "robot-01")[0])
+    auto_cue = _coordinator_job_cue(active_job_timeline([auto_job], "robot-01")[0])
+    unk_cue = _coordinator_job_cue(active_job_timeline([unknown_job], "robot-01")[0])
+
+    assert op_cue.startswith("Mac operator-submitted dock_approach job is running")
+    assert "automatic low-battery" in auto_cue and "operator" not in auto_cue
+    assert "origin unspecified" in unk_cue and "operator" not in unk_cue
+
+
+@pytest.mark.asyncio
+async def test_1305_deliberate_conversation_stop_returns_interrupted_json(fleet, tokens):
+    fleet.mode = "simulation"
+    app = create_app(fleet)
+    op = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    body = {"robot_ids": ["robot-01", "robot-02"], "topic": "Say hello", "utterances": 2}
+
+    turn_calls = 0
+    awaiting_first = asyncio.Event()
+    awaiting_second = asyncio.Event()
+
+    async def gated_stream(history):
+        nonlocal turn_calls
+        turn_calls += 1
+        if turn_calls == 1:
+            awaiting_first.set()
+            await asyncio.sleep(5)
+            yield "First"
+        elif turn_calls == 2:
+            yield "Hello there."
+        elif turn_calls == 3:
+            awaiting_second.set()
+            await asyncio.sleep(5)
+            yield "Second"
+        else:
+            yield "Done."
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client,
+    ):
+        conv = app.state.runtime.conversation
+        conv.chat.stream_reply = gated_stream
+
+        # Pause awaiting first reply -> deliberate STOP returns 200 interrupted with 0 segments.
+        req1 = asyncio.create_task(client.post("/v1/conversation", json=body, headers=op))
+        await awaiting_first.wait()
+        assert (await client.post("/v1/conversation/stop", headers=op)).status_code == 200
+        resp1 = await req1
+        assert resp1.status_code == 200
+        data1 = resp1.json()
+        assert data1["status"] == "interrupted" and data1["interrupted"] is True
+        assert data1["sent_segments"] == {"robot-01": 0, "robot-02": 0}
+        assert data1["physical_playback_verified"] is False
+
+        # Pause awaiting second reply -> preserves turn 1 segment count.
+        req2 = asyncio.create_task(client.post("/v1/conversation", json=body, headers=op))
+        await awaiting_second.wait()
+        assert (await client.post("/v1/conversation/stop", headers=op)).status_code == 200
+        resp2 = await req2
+        assert resp2.status_code == 200
+        data2 = resp2.json()
+        assert data2["status"] == "interrupted" and data2["interrupted"] is True
+        assert data2["sent_segments"] == {"robot-01": 1, "robot-02": 0}
+        assert len(data2["transcript"]) == 1
+        assert data2["physical_playback_verified"] is False
+
+        # Fresh uninterrupted conversation still completes cleanly with original shape.
+        ok = await client.post("/v1/conversation", json=body, headers=op)
+        assert ok.status_code == 200
+        assert len(ok.json()["transcript"]) == 2
+        assert ok.json()["physical_playback_verified"] is False

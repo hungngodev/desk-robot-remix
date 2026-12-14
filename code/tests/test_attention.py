@@ -170,6 +170,7 @@ def test_composer_handles_current_attention_with_old_sensor_and_active_job(monke
         "channel": "mac_activity", "kind": "coordinator_job",
         "job_type": "exploration", "status": "running",
         "source": "mac_coordinator_active_job",
+        "initiated_by": "operator",
         "physical_action_verified": False, "motor_authorized": False,
     }
     composed = compose_brain_context([], [], [job, *attention])

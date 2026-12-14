@@ -241,5 +241,7 @@ def register_spatial_pose_route(
                 "robot_id": robot_id,
                 "kind": "navigate",
                 "state": "deferred_for_voice",
+                "status_url": f"/v1/robots/{robot_id}/deferred/{deferred.id}",
+                "physical_action_verified": False,
             }
         return submit().data()
