@@ -122,6 +122,10 @@ def test_room_context_outage_resets_after_recovery(settings, caplog):
     rt.settings.room_station_context_enabled = True
     grant = rt.settings.room_station_consent_generation
     assert grant is not None
+    rt.settings.mode = "hardware"
+    hub = CameraFrameHub(["robot-01"], room_settings=rt.settings)
+    rt.multimodal = SimpleNamespace(hub=hub)
+    remember = hub.remember_room
     calls = 0
 
     def flaky_consumer(_obs, *, epoch=None, grant_generation=None):
@@ -129,12 +133,13 @@ def test_room_context_outage_resets_after_recovery(settings, caplog):
         calls += 1
         if calls in (1, 2, 4):
             raise RuntimeError("transient consumer fault")
+        remember(_obs, epoch=epoch, grant_generation=grant_generation)
 
-    rt._on_room_observation = flaky_consumer
+    hub.remember_room = flaky_consumer
     obs = RoomObservation(
         seq=1,
         at_ms=100,
-        received_at=1.0,
+        received_at=time.monotonic(),
         readings={},
         summary="Room station idle",
     )
