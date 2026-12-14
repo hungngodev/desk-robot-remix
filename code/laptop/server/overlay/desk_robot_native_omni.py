@@ -1805,13 +1805,19 @@ class NativeOmniSession:
             for timestamp, question, said in self._tool_dialogue
             if 0 <= now - timestamp <= 45
         ]
-        return " ".join(
-            f"Earlier user question (model ASR): {question[:100]}. "
-            + (f"My earlier audio was sent (playback unverified): {said[:135]}."
-               if said else
-               "Audio was sent, but no matching spoken transcript was returned.")
-            for question, said in items[-2:]
-        )[:490]
+        dialogue = ""
+        for question, said in reversed(items[-2:]):
+            reply = (
+                f"My earlier audio was sent (playback unverified): {said}"
+                if said else "Audio was sent, but no matching spoken transcript was returned."
+            )
+            pair = f"Earlier user question (model ASR): {question}\n{reply}" if question else reply
+            candidate = f"{pair}\n{dialogue}" if dialogue else pair
+            if len(candidate) > 490:
+                # Replies are bounded to 280. Never turn drawer 12 into drawer 1.
+                return dialogue or reply
+            dialogue = candidate
+        return dialogue
 
     def _native_audio_sent(self, response_id: str, generation: int) -> None:
         data = self._native_output_words.pop(response_id, None)
@@ -1819,11 +1825,12 @@ class NativeOmniSession:
             return
         spoken = data.get("spoken") or data.get("text", "")
         if isinstance(spoken, str) and spoken.strip():
-            text = " ".join(spoken.split())[:200]
+            text = " ".join(spoken[:280].split())
             self._tool_dialogue.append((
-                time.monotonic(), self._last_human_transcript[:180], text,
+                time.monotonic(), self._last_human_transcript[:180],
+                text if len(spoken) <= 280 else "",
             ))
-            self._queue_sent_text(response_id, text)
+            self._queue_sent_text(response_id, text[:200])
 
     def _tool_audio_sent(self, response_id: str, generation: int) -> None:
         """Track conversational continuity, NEVER an acoustic playback ACK."""
@@ -1833,9 +1840,9 @@ class NativeOmniSession:
         expected_gen, question, spoken_text = entry
         if expected_gen == generation:
             self._tool_dialogue.append(
-                (time.monotonic(), question[:180], spoken_text[:200])
+                (time.monotonic(), question[:180], spoken_text)
             )
-            self._queue_sent_text(response_id, spoken_text)
+            self._queue_sent_text(response_id, spoken_text[:200])
 
     def _fuel_deadlines_expired(
         self, deadlines: list[tuple[float, float, float]],
@@ -1994,7 +2001,7 @@ class NativeOmniSession:
             # a spoken transcript from a WAV payload.
             self._tool_reply_pending[response_id] = (
                 epoch, transcript[:180],
-                " ".join(generated_text.split())[:200]
+                " ".join(generated_text.split())
                 if 1 <= len(generated_text) <= 280 else "",
             )
             for offset in range(0, len(pcm), 9600):
@@ -3012,9 +3019,10 @@ class NativeOmniSession:
                     key = ("spoken" if kind ==
                            "response.output_audio_transcript.delta" else "text")
                     prior = self._native_output_words[response_id].get(key, "")
+                    # Keep one extra character to distinguish an incomplete quote.
                     self._native_output_words[response_id][key] = (
                         prior + delta
-                    )[:280]
+                    )[:281]
             if kind == "input_audio_buffer.committed":
                 self._bind_native_audio_commit(event)
             elif kind == "conversation.item.input_audio_transcription.completed":

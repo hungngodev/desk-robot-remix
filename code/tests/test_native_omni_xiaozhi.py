@@ -5935,8 +5935,88 @@ async def test_native_tool_dialogue_only_remembers_sent_uninterrupted_audio(
     assert len(session._tool_dialogue) == 1
 
 
+@pytest.mark.parametrize(("length", "sent", "barge"), [
+    (133, True, False), (137, True, False), (137, True, True), (137, False, False),
+    (200, True, False), (201, True, False), (280, True, False), (281, True, False),
+])
+async def test_previous_answer_is_whole_in_next_tool_request(
+    native_sensor_speech, monkeypatch, length, sent, barge,
+):
+    from unittest.mock import AsyncMock, Mock
+
+    make_session, make_http, clock, _ = native_sensor_speech
+    session = make_session()
+    answer = (
+        "The red key ring looks like it's sitting on the far left side of the oak desk "
+        "beside the blue notebook, just above the drawer labeled 12."
+    )
+    answer = answer.replace("far ", "") if length == 133 else answer.rjust(length, "X")
+    question = "Look at my desk and read the drawer number under the red key ring."
+    facts = [{"source": "local_camera_model_guess", "interpretation_not_proof": answer}]
+    await session._speak_tool_results(make_http(answer), question, facts, 0, 0)
+    assert not session.outgoing.empty() and not session._tool_dialogue
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: SimpleNamespace(encode=lambda *_: b"opus"), APPLICATION_AUDIO="audio",
+    ))
+    session._send_device_state = AsyncMock(return_value=True)
+    session._send_device_opus = AsyncMock(return_value=sent)
+    drained = _observe_playback_drain(session.outgoing, monkeypatch)
+    player = asyncio.create_task(session._play())
+    try:
+        await asyncio.wait_for(drained.wait(), timeout=1)
+    finally:
+        player.cancel()
+        await asyncio.gather(player, return_exceptions=True)
+    session._send_device_opus.assert_awaited()
+    assert session.native_tool_audio_sent == int(sent)
+    if barge:
+        await session._invalidate_head_first()
+    else:
+        session._advance_human_turn()
+    session._tool_speech_turn = (session._generation, session._readonly_turn)
+    http = make_http("It looks the same.")
+    http.post = Mock(wraps=http.post)
+    await session._speak_tool_results(
+        http, "Look again. Is it the same?", facts, *session._tool_speech_turn,
+    )
+    message = http.post.call_args.kwargs["json"]["messages"][1]["content"]
+    current, prior = message.split("not playback verified): ")
+    assert answer in current
+    prior = json.loads(prior)
+    if not sent:
+        assert not prior and not session._tool_dialogue
+    elif length > 280:
+        assert "no matching spoken transcript" in prior and "drawer labeled" not in prior
+    else:
+        assert "playback unverified" in prior and prior.endswith(answer)
+        assert session._tool_dialogue_context(clock[0] + 45) == prior
+        assert not session._tool_dialogue_context(clock[0] + 45.01)
+
+
+def test_previous_exchanges_fit_as_complete_fields(native_sensor_speech):
+    make_session, _, clock, _ = native_sensor_speech
+    session = make_session()
+    now = clock[0]
+    history = session._tool_dialogue
+    question = "Look again. What does the drawer label say?"
+    history.append((now, "Earlier?", "First"))
+    history.append((now, question, "Drawer 12"))
+    extra = 490 - len(session._tool_dialogue_context(now))
+    history[0] = (now, "Earlier?", "First" + "X" * extra)
+    both = session._tool_dialogue_context(now)
+    assert len(both) == 490 and both.index("First") < both.index("Drawer 12")
+    history[-1] = (now, question, "Drawer 123")
+    current = session._tool_dialogue_context(now)
+    assert "Earlier?" not in current and question in current and current.endswith("Drawer 123")
+    history[-1] = (now, "Q" * 180, "A" * 278 + "12")
+    answer_only = session._tool_dialogue_context(now)
+    assert "Earlier?" not in answer_only and "Q" not in answer_only
+    assert "playback unverified" in answer_only and answer_only.endswith(history[-1][2])
+
+
+@pytest.mark.parametrize("spoken", ["Hello from the robot.", "A" * 278 + "12", "A" * 279 + "12"])
 async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
-    native, monkeypatch,
+    native, monkeypatch, spoken,
 ):
     """Real upstream text events + audio delivery give next turn continuity."""
     module, bridge = native
@@ -5974,7 +6054,9 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
         {"type": "response.output_text.delta", "response_id": "native_1",
          "delta": "Model text guess"},
         {"type": "response.output_audio_transcript.delta",
-         "response_id": "native_1", "delta": "Hello from the robot."},
+         "response_id": "native_1", "delta": spoken[:-1]},
+        {"type": "response.output_audio_transcript.delta",
+         "response_id": "native_1", "delta": spoken[-1]},
         {"type": "response.output_audio.delta", "response_id": "native_1",
          "format": "pcm16", "sample_rate_hz": 24000,
          "delta": pcm, "metadata": {"epoch": 0}},
@@ -6001,7 +6083,10 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
         assert packets
         message = session._tool_dialogue_context(module.time.monotonic())
         assert "Tell me something interesting" in message
-        assert "Hello from the robot." in message
+        if len(spoken) <= 280:
+            assert message.endswith(spoken)
+        else:
+            assert "no matching spoken transcript" in message and "AAA" not in message
         assert "Model text guess" not in message
     finally:
         session.closed = True
