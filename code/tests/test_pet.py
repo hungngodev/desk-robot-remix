@@ -443,6 +443,63 @@ async def test_activity_cooldown_does_not_consume_fleet_rotation(
         await pet.close()
 
 
+@pytest.mark.parametrize("count", [2, 5])
+async def test_activity_skips_local_bid_backoff_without_lifting_the_shared_floor(
+    fleet, tmp_path, monkeypatch, count,
+):
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(),
+    )
+    ids = [r.id for r in fleet.robots[:count]]
+    now = 1000.0
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now))
+    kind = "activity_reconsideration"
+    offers = []
+
+    async def record_offer(robot_id, change, generation, **kwargs):
+        offers.append(robot_id)
+
+    pet._speak = record_offer
+    bids = pet.proactive_bids
+    try:
+        for robot_id in ids:
+            pet.states[robot_id].enabled = True
+        for robot_id in ids[:-1]:
+            bids.record_decline(robot_id, kind, now)
+        pet._reconsider_activity()
+        assert pet._speech_task is None and pet._activity_round == 0
+        assert pet.states[ids[-1]].last_initiative_gate_reason == "proactive_fleet_backoff"
+
+        delay = bids.record_decline(ids[-1], kind, now)
+        bids.record_engagement(ids[-1], "person")  # Fleet clear, all local declines still apply.
+        pet._reconsider_activity()
+        assert pet._speech_task is None and pet._activity_round == 0
+        assert all(
+            pet.states[r].last_initiative_gate_reason == "proactive_bid_backoff" for r in ids
+        )
+
+        bids.record_engagement(ids[-1], kind)
+        pet._human_active_in_fleet = lambda now: True
+        pet._reconsider_activity()
+        assert pet._speech_task is None and pet._activity_round == 0
+        pet._human_active_in_fleet = lambda now: False
+        pet._reconsider_activity()
+        assert pet._speech_task is not None
+        await pet._speech_task
+        assert offers == [ids[-1]]
+        assert bids.blocked_reason(ids[0], kind, now) == "proactive_bid_backoff"
+
+        now += delay
+        pet._reconsider_activity()
+        assert pet._speech_task is not None
+        await pet._speech_task
+        assert offers == [ids[-1], ids[0]]
+    finally:
+        await pet.close()
+
+
 async def test_activity_skips_quiet_docked_peers_without_consuming_human_priority(
     fleet, tmp_path,
 ):

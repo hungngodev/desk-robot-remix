@@ -4351,6 +4351,7 @@ class PetController:
             return
         robots = self.settings.robots
         now = time.monotonic()
+        self.sweep_proactive_bids(now)
         # Use a stable fleet index and skip locally unavailable pets. A quiet
         # or docked peer must not consume the only fleet reconsideration tick.
         for offset in range(len(robots)):
@@ -4364,21 +4365,22 @@ class PetController:
             if state.last_initiative_gate_reason is not None:
                 state.last_activity_decision = "defer"
                 continue
-            break
+            state.last_initiative_gate_reason = self.proactive_bids.blocked_reason(
+                robot_id, _ACTIVITY_RECONSIDERATION_KIND, now,
+            )
+            if state.last_initiative_gate_reason is None:
+                break
+            state.last_activity_decision = "defer"
+            if state.last_initiative_gate_reason != "proactive_bid_backoff":
+                return
         else:
             return
-        self.sweep_proactive_bids(now)
         state.last_initiative_gate_reason = first_initiative_veto(
             ("voice_monitor_unavailable", lambda: not self.voice_monitor_ready),
             ("human_floor_busy", lambda: self._human_active_in_fleet(now)),
             ("fleet_speech_cooldown", lambda: cooldown_pending(
                 now=now, last=self._group_last_spoken, interval=self.speech_cooldown,
                 prior_elapsed=getattr(self, "_group_last_spoken_prior_elapsed", 0.0),
-            )),
-            ("proactive_bid_backoff", lambda: (
-                self.proactive_bids.blocked_reason(
-                    robot_id, _ACTIVITY_RECONSIDERATION_KIND, now,
-                ) is not None
             )),
             ("conversation_active", lambda: self.conversation.active is not None),
             ("proactive_speech_active", lambda: (
