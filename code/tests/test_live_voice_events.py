@@ -935,6 +935,17 @@ async def test_failed_ready_transition_reasserts_unhealthy_after_partial_deliver
         assert listener._monitor_delivered is False
 
 
+async def _finish_after_first_cancel(release):
+    import asyncio
+
+    try:
+        await release.wait()
+    except asyncio.CancelledError:
+        # A callback may clear the request to finish teardown. A retry must not interrupt it.
+        asyncio.current_task().uncancel()
+        await release.wait()
+
+
 async def test_cancellation_resistant_shared_abort_is_single_flight():
     """Repeated outage polls cannot overlap two shared audio owner callbacks."""
     import asyncio
@@ -947,11 +958,7 @@ async def test_cancellation_resistant_shared_abort_is_single_flight():
         attempts.append(reason)
         entered.set()
         # A real transport may ignore cancellation during socket teardown.
-        while not release.is_set():
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                continue
+        await _finish_after_first_cancel(release)
 
     async def per_robot_abort(robot_id, reason):
         raise AssertionError("Shared owner is the only audio abort path")
@@ -1146,11 +1153,7 @@ async def test_one_stalled_xiaozhi_event_never_duplicates_its_interrupt():
     async def stubborn_interrupt(robot_id, kind):
         dispatched.append((robot_id, kind))
         entered.set()
-        while not release.is_set():
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                continue
+        await _finish_after_first_cancel(release)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(mock)) as client:
         watcher = VoiceEventListener(
@@ -1223,11 +1226,7 @@ async def test_repeated_fleet_fallback_does_not_duplicate_unresponsive_head():
         if robot_id != "robot-01":
             return
         started.set()
-        while not release.is_set():
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                continue
+        await _finish_after_first_cancel(release)
 
     async with httpx.AsyncClient() as client:
         watcher = VoiceEventListener(
@@ -1306,11 +1305,7 @@ async def test_reset_or_gap_cannot_reuse_old_vad_callback_ack(rebase_kind):
         deliveries.append((robot, kind))
         if len(deliveries) == 1:
             entered.set()
-            while not release.is_set():
-                try:
-                    await release.wait()
-                except asyncio.CancelledError:
-                    continue
+            await _finish_after_first_cancel(release)
 
     async def on_global(reason):
         aborted.append(reason)

@@ -157,7 +157,7 @@ def test_shutdown_repeated_cancel_preserves_callback_ownership():
         release = asyncio.Event()
         second_cancel = asyncio.Event()
 
-        async def callback():
+        async def callback(_robot, _kind):
             entered.set()
             try:
                 await asyncio.Event().wait()
@@ -173,20 +173,18 @@ def test_shutdown_repeated_cancel_preserves_callback_ownership():
         async def health(_ready):
             pass
 
-        child = asyncio.create_task(callback())
-        owner = SimpleNamespace(
-            monitor_ready=True,
-            _event_task=child,
-            _event_sequence=1,
-            _event_task_generation=0,
-            _global_abort_task=None,
-            _fallback_abort_tasks={},
-            _publish_generations=lambda _: None,
-            _set_monitor_ready=health,
-            last_error=None,
+        client = httpx.AsyncClient(trust_env=False)
+        owner = VoiceEventListener(
+            client, url="http://localhost", token="s" * 32, robot_ids={"robot-01"},
+            on_interrupt=callback, on_monitor_ready=health,
         )
+        child = asyncio.create_task(owner.on_interrupt("robot-01", "normal"))
+        owner.monitor_ready = True
+        owner._event_task = child
+        owner._event_sequence = 1
+        owner._event_task_generation = 0
         await asyncio.wait_for(entered.wait(), timeout=1)
-        shutdown = asyncio.create_task(VoiceEventListener._shutdown_callbacks(owner))
+        shutdown = asyncio.create_task(owner._shutdown_callbacks())
         try:
             await asyncio.wait_for(cleaning.wait(), timeout=1)
             shutdown.cancel()
@@ -203,5 +201,6 @@ def test_shutdown_repeated_cancel_preserves_callback_ownership():
         finally:
             release.set()
             await asyncio.gather(shutdown, child, return_exceptions=True)
+            await client.aclose()
 
     asyncio.run(scenario())
