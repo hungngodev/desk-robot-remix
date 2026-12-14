@@ -6360,6 +6360,21 @@ class PetController:
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
     ) -> None:
         """Generate, validate, speak, and record a single-robot proactive remark."""
+
+        def idle_plan_current() -> bool:
+            # Leave the direct receipt to its existing waiter, with its original lifetime.
+            pending = state.deferred_speech_candidate
+            if not scheduled_activity or pending is None:
+                return True
+            event, owner, camera, received_at = pending[:4]
+            if (owner != generation or camera or event.kind not in _DIRECT_INTERACTION_KINDS
+                    or received_at <= offered_at):
+                return True
+            age = PetController._observation_age_s(received_at, state.deferred_speech_continuous_at)
+            return age is None or age > self.max_observation_age
+
+        if not idle_plan_current():
+            return
         bid_id: str | None = None
         if non_focus_exempt:
             bid_id = self._next_bid_id(robot_id, generation, change.kind)
@@ -6385,7 +6400,8 @@ class PetController:
             text = await self._generate_proactive_line(
                 robot_id, change, context, offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at, evidence=evidence,
-                model_context_permitted=permitted, person_cue_fallback=person_cue_fallback,
+                model_context_permitted=lambda: permitted() and idle_plan_current(),
+                person_cue_fallback=person_cue_fallback,
             )
             if text is None:
                 return
@@ -6415,6 +6431,7 @@ class PetController:
             claim_deadline = evidence.speech_claim_deadline(turn_id=generation)
             if clean is not None and await self.conversation.say_proactive(
                 robot, clean, permission_check=still_current,
+                admission_check=idle_plan_current if scheduled_activity else None,
                 deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
                 **(
                     {"claim_deadline": claim_deadline}

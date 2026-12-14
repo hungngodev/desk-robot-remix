@@ -284,6 +284,78 @@ async def test_activity_scheduler_reevaluates_idle_scene_without_fake_perception
     assert pet.status("robot-01")["activity_scheduler_running"] is False
 
 
+@pytest.mark.parametrize("phase", ["inspect", "decision", "session", "sending", "quiet", "no_tap"])
+async def test_idle_plan_yields_to_waiting_tap_only_before_send(fleet, tmp_path, phase):
+    from desk_robot.simulator import SimulatedHead
+
+    robot_id = "robot-01"
+    entered, release = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def pause(stage):
+        if stage == phase or (stage == "inspect" and phase in {"quiet", "no_tap"}):
+            entered.set()
+            await release.wait()
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            event = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])["event"]
+            events.append(event and event["kind"])
+            if event:
+                return {"action": "silence", "text": "", "tool": "none"}
+            if len(events) == 1:
+                await pause("inspect")
+                return {"action": "inspect", "text": "", "tool": "status"}
+            await pause("decision")
+            return {"action": "speak", "text": "Finish our violin duet?", "tool": "none"}
+
+    class Speaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            await pause("session")
+            yield
+
+        async def say(self, robot, text, *, permission_check=None):
+            await pause("sending")
+            await super().say(robot, text, permission_check=permission_check)
+
+    speaker = Speaker()
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {robot_id: SimulatedHead(robot_id)},
+        Conversation(fleet, Chat(), speaker, memory=memory), memory, KeyScene(),
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states[robot_id]
+    state.enabled, state.generation = True, 1
+    try:
+        pet._reconsider_activity()
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        if phase != "no_tap":
+            await pet._remember_touch(robot_id, 1, "touch_tap", "Someone tapped me")
+            assert state.deferred_speech_candidate[0].kind == "touch_tap"
+        if phase == "quiet":
+            await pet.set_quiet(robot_id, True)
+        release.set()
+        await wait_for(lambda: pet._speech_task is None and state.deferred_speech_task is None)
+        assert state.last_error is None
+        if phase in {"no_tap", "sending"}:
+            assert events == [None, None]
+            assert speaker.spoken == [(robot_id, "Finish our violin duet?")]
+            assert state.last_activity_decision == "speak"
+        else:
+            assert speaker.spoken == []
+            assert state.last_activity_decision == "defer"
+            if phase == "quiet":
+                assert events == [None]
+            else:
+                assert events == ([None] if phase == "inspect" else [None, None]) + ["touch_tap"]
+                assert state.last_initiative_suppression == "model_chose_silence"
+    finally:
+        release.set()
+        await pet.close()
+
+
 async def test_activity_reconsideration_round_robins_enabled_pets_with_one_speaker(
     fleet, tmp_path,
 ):

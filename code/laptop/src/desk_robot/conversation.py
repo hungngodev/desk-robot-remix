@@ -1372,6 +1372,7 @@ class Conversation:
     async def say_proactive(
         self, robot: RobotConfig, text: str, *,
         permission_check: Callable[[], bool] | None = None,
+        admission_check: Callable[[], bool] | None = None,
         deliberate: bool = False,
         claim_deadline: dict[str, object] | None = None,
     ) -> bool:
@@ -1432,6 +1433,9 @@ class Conversation:
                     if (self.active is not None and not self.active.done()) or (
                         permission_check is not None and not permission_check()
                     ):
+                        return False
+                    # A newer interaction can displace an unsent plan, not revoke audio in flight.
+                    if admission_check is not None and not admission_check():
                         return False
                     transmission_attempted = False
 
