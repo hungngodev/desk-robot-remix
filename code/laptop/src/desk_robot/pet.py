@@ -5537,25 +5537,13 @@ class PetController:
                 sent_speakers.add(sent_robot_id)
                 self.states[sent_robot_id].spoken += 1
 
-        turns = await asyncio.wait_for(
+        await asyncio.wait_for(
             self.conversation.run(
                 [robot_id, social_peer_id], topic, utterances=2,
                 permission_check=social_permission, origin="autonomous_social",
                 invitation_started=count_invitation, segment_sent=count_sent_segment,
             ), timeout=75.0
         )
-        if len(turns) == 2 and not getattr(self.conversation, "_last_run_used_room_context", False):
-            now = time.monotonic()
-            if self.multimodal is not None:
-                remember_spoken = getattr(
-                    self.multimodal.hub, "remember_spoken", None
-                )
-                if callable(remember_spoken):
-                    for turn in turns:
-                        remember_spoken(
-                            turn["robot_id"], turn["text"], now
-                        )
-        return
 
     def _build_proactive_history(
         self,
