@@ -1634,6 +1634,131 @@ async def test_camera_scene_habituation_outlasts_fleet_cooldown(
         await pet.close()
 
 
+@pytest.mark.parametrize("later", [
+    "unchanged", "unrelated", "nuisance", "repeat", "replace", "reconnect", "quiet",
+])
+async def test_deferred_camera_scene_keeps_its_confirmed_region(fleet, tmp_path, later):
+    def frame(*boxes):
+        image = Image.new("RGB", (128, 96), "white")
+        for box in boxes:
+            ImageDraw.Draw(image).rectangle(box, fill="black")
+        out = BytesIO()
+        image.save(out, "JPEG", quality=94)
+        return out.getvalue()
+
+    # The two squares lie in separate change-gate tiles: A=0:0 and B=3:2.
+    left, right = (6, 6, 25, 25), (102, 70, 121, 89)
+    blank, a, b, both = frame(), frame(left), frame(right), frame(left, right)
+    robot, peer = "robot-01", "robot-02"
+    ids = [r.id for r in fleet.robots]
+    hub = CameraFrameHub(ids)
+    ready, resume = asyncio.Event(), asyncio.Event()
+    holding, release = asyncio.Event(), asyncio.Event()
+    decisions = []
+
+    async def wake(rid, after, *, timeout_s):
+        if rid == peer:
+            await asyncio.Event().wait()
+        ready.set()
+        await resume.wait()
+        resume.clear()
+
+    async def batch(*frames):
+        ready.clear()
+        for jpeg in frames:
+            hub.offer(robot, jpeg, time.monotonic(), source="proactive")
+        resume.set()
+        await asyncio.wait_for(ready.wait(), 3)
+        assert state.last_error is None
+
+    async def decide(history, *, tools=None):
+        if pet._speech_robot == peer:
+            holding.set()
+            await release.wait()
+        else:
+            decisions.append(json.dumps(history))
+        return {"action": "silence", "text": "", "tool": "none"}
+
+    async def compare(before, after):
+        if state.gate.last_region_key == "3:2":
+            if not state.events:
+                return SceneChange("scene", "A curtain fluttered", .99)
+            if later == "replace":
+                return SceneChange("scene", "A mug appeared", .99)
+            return None
+        if holding.is_set():
+            return SceneChange("scene", "A curtain waved", .99)
+        # A peer must take the floor *inside* the already copied frame batch.
+        assert await pet.observe_sound_event(peer, "sound_clap", description="A clap.")
+        await holding.wait()
+        return SceneChange("scene", "A curtain swayed", .99)
+
+    memory = MemoryStore(tmp_path, ids)
+    chat = SimpleNamespace(proactive_decision=decide)
+    conversation = Conversation(fleet, chat, SimulatedSpeaker(), memory=memory)
+    pet = PetController(
+        fleet, {robot: StaticCamera(), peer: StaticCamera()}, conversation,
+        memory, SimpleNamespace(compare=compare),
+    )
+    pet.multimodal = SimpleNamespace(
+        hub=hub, stream_owns_camera=lambda rid: True, wait_for_proactive_frame=wake,
+    )
+    state = pet.states[robot]
+    try:
+        pet.start(robot)
+        pet.start(peer)
+        await asyncio.wait_for(ready.wait(), 3)
+        if later in {"unchanged", "unrelated", "nuisance"}:
+            await batch(blank, b, b)
+            await wait_for(lambda: pet._speech_task is None)
+            assert len(decisions) == 1 and "A curtain fluttered" in decisions.pop()
+            if later == "nuisance":
+                await batch(blank, blank)  # Second B change; the third is filtered.
+                await batch(a)
+                await batch(a, both, both)
+                assert state.gate.last_is_recurring_nuisance
+            else:
+                await batch(both)
+                tail = both if later == "unchanged" else a
+                await batch(both, tail, tail)
+        else:
+            await batch(blank, a)
+            await batch(a, both, both)
+
+        assert state.gate.last_region_key == ("0:0" if later == "unchanged" else "3:2")
+        pending, waiter = state.deferred_speech_candidate, state.deferred_speech_task
+        expected = "A mug appeared" if later == "replace" else "A curtain swayed"
+        assert pending[0].description == expected and waiter is not None
+        assert pending[3] == hub.frames[robot][-1 if later == "replace" else -3].received_at
+        if later == "replace":
+            # An older observation that finishes late cannot replace the newer B offer.
+            assert not await pet.observe_sound_event(
+                robot, "whistle", received_at=hub.frames[robot][-3].received_at,
+            )
+            assert state.deferred_speech_candidate is pending
+        elif later == "reconnect":
+            hub.discard_video(robot)
+        elif later == "quiet":
+            await pet.set_quiet(robot, True)
+        release.set()
+        await wait_for(lambda: waiter.done() and pet._speech_task is None)
+        if later in {"quiet", "reconnect"}:
+            assert not decisions
+        else:
+            assert len(decisions) == 1 and expected in decisions[0]
+        if later in {"repeat", "replace"}:
+            # Confirm another change in the admitted tile, not the previous live gate.
+            tile = b if later == "repeat" else a
+            await batch(tile, tile)
+            await wait_for(lambda: pet._speech_task is None)
+            assert state.last_initiative_suppression == "repeated_camera_scene"
+            assert len(decisions) == 1
+        assert not conversation.speaker.spoken
+    finally:
+        release.set()
+        await pet.close()
+
+
 def test_stationary_camera_fingerprint_does_not_trigger_again_over_660_frames():
     gate = VisualChangeGate()
     assert gate.observe(WHITE) is None
@@ -11376,7 +11501,7 @@ async def test_deferred_speech_waits_on_owner_transition_without_polling(
     state.enabled, state.generation = True, 1
     state.deferred_speech_candidate = (
         SceneChange("touch_tap", "Fresh touch", 1.0), 1, False,
-        time.monotonic(), None, None,
+        time.monotonic(), None, None, "",
     )
     considered = []
     monkeypatch.setattr(

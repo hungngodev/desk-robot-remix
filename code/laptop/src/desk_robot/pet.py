@@ -422,9 +422,9 @@ class PetState:
     recent_optional_transmissions: deque[tuple[str, float]] = field(
         default_factory=lambda: deque(maxlen=12), repr=False,
     )
-    deferred_speech_candidate: tuple[SceneChange, int, bool, float, int, int | None] | None = field(
-        default=None, repr=False,
-    )
+    deferred_speech_candidate: tuple[
+        SceneChange, int, bool, float, int, int | None, str
+    ] | None = field(default=None, repr=False)
     deferred_speech_task: asyncio.Task[None] | None = field(default=None, repr=False)
     last_gesture_events: int | None = None
     last_aux_boot_id: int | None = None
@@ -3856,6 +3856,8 @@ class PetController:
                     previous = state.gate.observe_reduced(jpeg, gray)
                     if previous is None:
                         continue
+                    # A later frame in this batch can move the gate while speech waits.
+                    camera_region_key = state.gate.last_region_key
                     if state.gate.last_is_recurring_nuisance:
                         state.suppress_initiative("recurring_visual_nuisance")
                         continue
@@ -4025,6 +4027,7 @@ class PetController:
                                 offered_turn_gen=frame_turn_gen,
                                 camera_consent_generation=camera_consent_generation,
                                 camera_generation=hub_generation,
+                                camera_region_key=camera_region_key,
                                 person_cue_fallback=person_cue,
                             )
                             if person_cue is not None and not started_proactive:
@@ -4368,6 +4371,7 @@ class PetController:
         offered_turn_gen: int | None = None,
         camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
+        camera_region_key: str = "",
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> bool:
         if camera_derived and camera_generation is None:
@@ -4450,12 +4454,11 @@ class PetController:
         if camera_derived and change.kind in {"key", "candy", "object", "scene"}:
             epoch = (admitted_camera_grant, camera_generation)
             state.camera_habituation.begin_epoch(epoch)
-            region_key = getattr(state.gate, "last_region_key", "")
             episode_key = (
                 visual_episode_identity(
                     change.kind, change.description,
                     source_epoch=f"{admitted_camera_grant}:{camera_generation}",
-                    region_key=region_key,
+                    region_key=camera_region_key,
                 )
                 if change.kind == "scene" else description_key
             )
@@ -4527,7 +4530,7 @@ class PetController:
             if pending is None or offered_at >= pending[3]:
                 state.deferred_speech_candidate = (
                     change, generation, camera_derived, offered_at,
-                    admitted_camera_grant, camera_generation,
+                    admitted_camera_grant, camera_generation, camera_region_key,
                 )
                 state.deferred_speech_continuous_at = offered_continuous_at
                 state.deferred_speech_turn_gen = baseline_turn_gen
@@ -4633,13 +4636,14 @@ class PetController:
         state.deferred_speech_turn_gen = None
         if candidate is None or self._closed or not state.enabled or state.generation != generation:
             return
-        change, cand_gen, camera_derived, offered_at, cam_grant, cam_gen = candidate
+        change, cand_gen, camera_derived, offered_at, cam_grant, cam_gen, region_key = candidate
         self._consider_speech(
             robot_id, change, cand_gen,
             camera_derived=camera_derived, received_at=offered_at,
             received_continuous_at=offered_cont,
             offered_turn_gen=offered_turn_gen,
             camera_consent_generation=cam_grant, camera_generation=cam_gen,
+            camera_region_key=region_key,
         )
 
     async def _proactive_tool_receipt(
