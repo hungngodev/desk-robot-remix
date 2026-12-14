@@ -573,7 +573,7 @@ def _coordinator_job_cue(item: dict) -> str:
             and type(status) is str
             and status in {"queued", "running"}):
         phrase = (
-            f"Mac operator-submitted {job_type} job is {status}; "
+            f"Mac coordinator {job_type} job is {status}; "
             "completion unverified; WROOM owns motion safety"
         )
     return phrase

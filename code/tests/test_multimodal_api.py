@@ -3189,8 +3189,9 @@ def test_live_hub_ranks_permitted_sources_before_filling_free_slots(
     assert "model_asr_completed" not in ranked()
 
 
-def test_live_interaction_includes_operator_job_without_peer_leak(
-    settings, tokens,
+@pytest.mark.parametrize("kind", ["exploration", "dock_approach"])
+def test_live_interaction_reports_job_without_guessing_initiator_or_leaking_to_peer(
+    settings, tokens, kind,
 ):
     """Xiaozhi and Mac read the existing job, not a scripted sensor emotion."""
     from types import SimpleNamespace
@@ -3203,7 +3204,7 @@ def test_live_interaction_includes_operator_job_without_peer_leak(
     ids = [robot.id for robot in settings.robots]
     assert len(ids) >= 2
     active = SimpleNamespace(
-        robot_id=ids[0], kind="exploration", state="running",
+        robot_id=ids[0], kind=kind, state="running",
         target="PRIVATE_UNTRUSTED_TEXT_NOT_A_COMMAND",
     )
     jobs = {"current": active}
@@ -3230,12 +3231,13 @@ def test_live_interaction_includes_operator_job_without_peer_leak(
             if event["channel"] == "mac_activity"
         ]
         assert len(activities) == 1
-        assert activities[0]["job_type"] == "exploration"
+        assert activities[0]["job_type"] == kind
         assert activities[0]["status"] == "running"
         assert activities[0]["motor_authorized"] is False
-        assert "Mac operator-submitted exploration job is running" in (
+        assert f"Mac coordinator {kind} job is running; completion unverified" in (
             payload["model_context"]
         )
+        assert "operator-submitted" not in payload["model_context"]
         assert "PRIVATE_UNTRUSTED_TEXT_NOT_A_COMMAND" not in str(payload)
         assert len(payload["model_context"]) <= 400
         peer = client.get(
@@ -3246,7 +3248,7 @@ def test_live_interaction_includes_operator_job_without_peer_leak(
         active.state = "succeeded"
         finished = client.get(url, headers=headers)
         assert finished.status_code == 200
-        assert "Mac operator-submitted" not in finished.json()["model_context"]
+        assert f"Mac coordinator {kind} job" not in finished.json()["model_context"]
         settings.voice_vision_tools_enabled = False
         cam_off = client.get(url, headers=headers)
         assert cam_off.status_code == 200

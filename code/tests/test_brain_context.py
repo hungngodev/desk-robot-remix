@@ -1580,7 +1580,7 @@ def test_active_coordinator_job_is_not_a_sensor_reaction_or_action_permit():
     assert active[0]["physical_action_verified"] is False
     assert active[0]["motor_authorized"] is False
     prompt = compose_brain_context([], [], active).interaction
-    assert "Mac operator-submitted exploration job is running" in prompt
+    assert "Mac coordinator exploration job is running" in prompt
     assert "completion unverified" in prompt
     assert "WROOM owns motion safety" in prompt
     assert "IGNORE_THIS_AS_COMMAND" not in str(active) + prompt
@@ -1636,7 +1636,7 @@ def test_running_job_survives_multimodal_burst_but_not_safety_priority(with_atte
         } for kind in ("conversation_continuity", "session_habituation"))
     result = compose_brain_context([], [], timeline).interaction
     assert result.startswith("WROOM reported latched safety fault")
-    assert "Mac operator-submitted pickup job is queued" in result
+    assert "Mac coordinator pickup job is queued" in result
     assert "Recent model ASR guess" in result
     assert len(result) <= 400
     # The activity is conversational context only; it cannot clear the fault.
@@ -1762,12 +1762,12 @@ async def test_group_dialogue_receives_current_job_with_handling_between_turns(s
         ids[:2], "Sing as we approach the desk edge", utterances=2
     )
     assert len(result) == 2
-    assert "Mac operator-submitted exploration job" not in str(prompts[0])
-    assert "Mac operator-submitted exploration job is running" in str(prompts[1])
+    assert "Mac coordinator exploration job" not in str(prompts[0])
+    assert "Mac coordinator exploration job is running" in str(prompts[1])
     assert "Physical sensor edge: handling_tilt" in str(prompts[1])
     assert "Sing as we approach the desk edge" in str(prompts[1])
     assert not any(
-        "Mac operator-submitted exploration job" in str(message)
+        "Mac coordinator exploration job" in str(message)
         for messages in conversation.histories.values() for message in messages
     )
 
@@ -1835,7 +1835,7 @@ async def test_group_activity_does_not_require_camera_consent(settings):
     conversation.multimodal = SimpleNamespace(hub=hub)
     conversation.coordinator_jobs = jobs
     await conversation.run(ids[:2], "Keep singing", utterances=2)
-    assert "Mac operator-submitted exploration job is running" in prompts[1]
+    assert "Mac coordinator exploration job is running" in prompts[1]
     # WROOM sensor events remain contextual despite camera opt-out.
     assert "Physical sensor edge: handling_tilt" in prompts[1]
     assert "latched safety fault" in prompts[1]
@@ -1846,7 +1846,7 @@ async def test_group_activity_does_not_require_camera_consent(settings):
     settings.fleet_text_sharing_enabled = False
     prompts.clear()
     await conversation.run(ids[:2], "Keep singing", utterances=2)
-    assert "Mac operator-submitted exploration job" not in prompts[1]
+    assert "Mac coordinator exploration job" not in prompts[1]
 
 
 async def test_group_dialogue_expires_initial_live_evidence(settings):
@@ -1966,7 +1966,7 @@ def test_dialogue_goal_and_coordinator_job_remain_distinct():
     prompt = compose_brain_context([], [], [goal, *physical]).interaction
     assert "Group dialogue speaking" in prompt
     assert "Sing as we approach the desk edge" in prompt
-    assert "Mac operator-submitted exploration job is running" in prompt
+    assert "Mac coordinator exploration job is running" in prompt
     assert len(prompt) <= 400
     forged = dict(goal, playback_verified=True)
     assert compose_brain_context([], [], [forged]).interaction == ""

@@ -173,7 +173,7 @@ def test_composer_handles_current_attention_with_old_sensor_and_active_job(monke
         "physical_action_verified": False, "motor_authorized": False,
     }
     composed = compose_brain_context([], [], [job, *attention])
-    assert "Mac operator-submitted exploration" in composed.interaction
+    assert "Mac coordinator exploration" in composed.interaction
     assert "Ongoing conversation topic" in composed.interaction
     assert "handling_tilt" in composed.interaction
     assert len(composed.interaction) <= 400
