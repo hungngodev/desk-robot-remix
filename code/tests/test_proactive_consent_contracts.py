@@ -414,7 +414,7 @@ async def test_pickup_context_never_substitutes_a_stock_line(kind, backend):
         assert mood == "none"
         assert permission()
 
-    state = SimpleNamespace(suppressed=0, activity_silences=0)
+    state = SimpleNamespace(suppressed=0, activity_silences=0, deep_focus=False)
     robot = SimpleNamespace(persona="A thoughtful companion.", personality_profile="balanced")
     owner = SimpleNamespace(
         states={"robot-01": state},
