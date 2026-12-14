@@ -29,6 +29,8 @@ from .memory import (
     Memory,
     match_curated_fact,
     voice_recall_scope,
+    voice_recall_time_scope,
+    yesterday_local_window,
 )
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
@@ -195,6 +197,9 @@ def _retract_live_asr(app: FastAPI, robot_id: str, event_id: str) -> None:
     discard = getattr(owner, "discard_heard", None)
     if callable(discard):
         discard(robot_id, event_id)
+    discard_spoken = getattr(owner, "discard_spoken", None)
+    if callable(discard_spoken):
+        discard_spoken(robot_id, event_id)
     attention = getattr(runtime, "attention", None)
     discard_attention = getattr(attention, "discard_heard", None)
     if callable(discard_attention):
@@ -426,13 +431,18 @@ async def _read_voice_records(memory, robot_id, query, sharing_at_start):
     kwargs = {"own_only": not sharing_at_start, "limit": 6}
     try:
         scope, query = voice_recall_scope(query)
+        time_scope, query = voice_recall_time_scope(query)
         if scope:
             kwargs["speech_scope"] = scope
+        if time_scope == "yesterday":
+            since, until = yesterday_local_window(time.time())
+            kwargs["since"] = since
+            kwargs["until"] = until
         if query is None:
             records = await asyncio.to_thread(memory.recent, robot_id, **kwargs)
         else:
             records = await asyncio.to_thread(memory.search, robot_id, query, **kwargs)
-        return records, query, scope
+        return records, query, scope, time_scope
     except ValueError as exc:
         detail = str(exc)
         if detail != "Bounded memory question and limit required":
@@ -548,11 +558,13 @@ def _validate_voice_revision(
         )
 
 
-def _publish_voice_recall(owner, robot_id, core, records, query, remember_tool_context, scope):
+def _publish_voice_recall(
+    owner, robot_id, core, records, query, remember_tool_context, scope, time_scope=None,
+):
     # Topical curated facts take precedence; general recall remains episode-first.
     curated = (
         _matching_curated_fact(core, query)
-        if query is not None or not records else None
+        if query is not None or (not records and not time_scope) else None
     )
     if owner is not None:
         if curated is not None:
@@ -623,7 +635,7 @@ def register_voice_context_route(
         owner, conversation, memory_revision, grant = _admit_voice_context(
             app, settings, request, robot_id, requested_tool_context,
         )
-        records, query, scope = await _read_voice_records(
+        records, query, scope, time_scope = await _read_voice_records(
             app.state.runtime.memory, robot_id, query, grant.sharing_at_start,
         )
         # Curated preferences are not evidence of who said something.
@@ -650,6 +662,7 @@ def register_voice_context_route(
         )
         curated = _publish_voice_recall(
             owner, robot_id, core_for_match, records, query, remember_tool_context, scope,
+            time_scope=time_scope,
         )
         payload = _voice_context_payload(
             robot_id, memory_revision, core[:8], curated, records, query, cues,
