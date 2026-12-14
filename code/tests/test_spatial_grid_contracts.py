@@ -599,11 +599,63 @@ def test_unproven_camera_observation_never_reaches_memory(
 @pytest.mark.parametrize("mode,source", [
     ("simulation", "camera_seen"), ("hardware", "user_reported"),
 ])
-def test_synthetic_replay_and_user_report_are_not_camera_attestations(runtime, mode, source):
+def test_synthetic_replay_and_user_report_are_not_camera_attestations(
+    runtime, mode, source, monkeypatch,
+):
+    monkeypatch.setattr(runtime, "now_us", lambda: 0)
     runtime.settings.mode = mode
     evidence = ObjectEvidence("robot-01", "key", source, 1_800_000_000)
     assert runtime.record_object_sighting("robot-01", evidence) is True
+    if source == "user_reported":
+        evidence = replace(evidence, host_boot_id=runtime.host_boot_id, reported_us=0)
     assert runtime.state("robot-01").observations == [evidence]
+    assert not runtime.record_object_sighting("robot-01", replace(evidence, reported_us=1))
+    if source == "user_reported":
+        assert not runtime.record_object_sighting("robot-01", replace(evidence, reported_us=None))
+    assert runtime.state("robot-01").observations == [evidence]
+
+
+@pytest.mark.parametrize("capture,report_wall,expected", [
+    (940_000, 1_700_000_000, "user_reported"),  # Mac wall clock moved back.
+    (940_000, 1_800_000_000, "user_reported"),
+    (960_000, 1_900_000_000, "last_seen"),  # New capture after an inflated report.
+    (950_000, 1_900_000_000, "historical_order_uncertain"),
+])
+def test_report_order_tracks_admission_not_wall_or_detector_completion(
+    runtime, monkeypatch, capture, report_wall, expected,
+):
+    runtime.settings.mode = "simulation"
+    grid = runtime.bind_qualified_grid(
+        "robot-01", body_boot=7, origin_id="11", anchor_id="tag-1", calibration_id="cal-1",
+        camera_boot=21, width=12, height=12, envelope=SafetyEnvelope(3, 2, 2, 15, True),
+        anchored=True,
+    )
+    report = ObjectEvidence("robot-01", "key", "user_reported", report_wall)
+    monkeypatch.setattr(runtime, "now_us", lambda: 950_000)
+    assert runtime.record_object_sighting("robot-01", report)
+    camera = ObjectEvidence(
+        "robot-01", "key", "camera_seen", 1_800_000_000,
+        captured_us=capture, receipt_us=990_000, host_boot_id=runtime.host_boot_id,
+        camera_boot=21, camera_grant=1, frame_seq=3, confidence=0.9,
+        origin_id="11", epoch=grid.epoch, anchor_id="tag-1", calibration_id="cal-1",
+        floor_mm=(120, 220), projection_qualified=True,
+    )
+    monkeypatch.setattr(runtime, "now_us", lambda: 1_300_000)
+    assert runtime.record_object_sighting("robot-01", camera)
+    rows = runtime.state("robot-01").observations
+    for _ in range(2):
+        route, target, search = runtime.plan_navigation("robot-01", label="key")
+        assert route.status == "rejected" and search is None
+        if expected == "historical_order_uncertain":
+            assert target.reason == expected and target.seen_at_wall_s is None
+        else:
+            assert target.status == expected
+            assert target.seen_at_wall_s == (
+                report_wall if expected == "user_reported" else camera.seen_at_wall_s
+            )
+        assert target.search_hint_mm == (camera.floor_mm if expected == "last_seen" else None)
+        assert not target.may_execute and not target.arrived and target.confirmed_floor_mm is None
+        rows.reverse()
 
 
 async def test_pending_synthetic_inference_loses_authority_on_hardware_mode(runtime, monkeypatch):
