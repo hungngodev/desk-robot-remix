@@ -4238,8 +4238,10 @@ def test_native_aux_sensor_facts_are_only_bounded_typed_physical_values(native):
         },
         "bmp280": {
             "valid": True, "pressure_pa": 101325, "temp_centi": 2140,
+            "present": True, "chip_id": 0x58, "seq": 71, "age_ms": 200,
         },
-        "proximity": {"valid": True, "raw": 12, "gesture": 3},
+        "force": {"boot_id": 123},
+        "proximity": {"boot_id": 123, "valid": True, "raw": 12, "gesture": 3},
         "dock": {
             "present": True, "valid": True, "charging_verified": False,
             "seq": 19, "age_ms": 85,
@@ -4302,7 +4304,9 @@ def test_native_ambient_tool_rejects_invalid_sample_age(native, sensor, age):
         "bmp280": {
             "valid": True, "pressure_pa": 101325,
             "temp_centi": 2200, "age_ms": 25,
+            "present": True, "chip_id": 0x58, "seq": 71,
         },
+        "force": {"boot_id": 123}, "proximity": {"boot_id": 123},
     }
     response[sensor]["age_ms"] = age
     result = module.native_grounded_fact("aux-status", response)
@@ -12386,6 +12390,100 @@ async def test_native_battery_at_final_scene_check(
         resume.set()
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.parametrize("age, missing, scene_ms, fresh", [
+    (1989, None, 0, True), (1990, None, 0, False),  # 10 ms transit.
+    (1900, None, 89, True), (1900, None, 90, False),
+    (200, "age_ms", 0, False), (200, "seq", 0, False),
+])
+async def test_native_pressure_at_prompt(
+    native_sensor_speech, settings, tokens, monkeypatch, age, missing, scene_ms, fresh,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
+
+    from desk_robot import api_robot_status
+    from desk_robot.api import create_app
+    from desk_robot.aux import validate_aux
+    from desk_robot.multimodal import CameraFrameHub
+    from fastapi.testclient import TestClient
+    from test_aux_context_freshness import _bmp, _climate
+    from test_aux_telemetry import sample
+    from test_multimodal_api import _signed_tool_headers
+
+    make_session, make_http, clock, prompts = native_sensor_speech
+    robot = "robot-01"
+    settings.mode = "hardware"
+    settings.robots[0].device_id = "mac-01"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = settings.voice_transcript_memory_enabled = False
+    path = f"/v1/robots/{robot}/aux"
+    signed = _signed_tool_headers(settings, tokens, robot, path, 7, monkeypatch)
+    data = sample()
+    data["force"]["boot_id"] = data["proximity"]["boot_id"] = 123
+    data.update(bmp280=_bmp(seq=0xffffffff, age_ms=age), climate=_climate(seq=0xffffffff))
+    if missing:
+        del data["bmp280"][missing]
+    read = AsyncMock(return_value=validate_aux(data, robot))
+    hub = CameraFrameHub([robot])
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            robot=settings.robot, heads={robot: SimpleNamespace(aux_status=read)}, jobs={},
+        ),
+        multimodal=SimpleNamespace(hub=hub, _turn_epoch={robot: 3}),
+        _voice_turn_generations={robot: 7},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=11),
+        pet=SimpleNamespace(
+            voice_monitor_ready=True, states={robot: SimpleNamespace(enabled=True, quiet=False)},
+        ),
+        start=AsyncMock(), close=AsyncMock(),
+    )
+    ticks = iter((0, 10_000_000))
+    monkeypatch.setattr(api_robot_status, "monotonic_ns", lambda: next(ticks))
+    session = make_session()
+    session.token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+    session._tool_question = "What is the current pressure?"
+    session._live_transcript_enabled = True
+    http = make_http("I checked.")
+    http.post = Mock(wraps=http.post)
+
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        async def call_aux(_conn, route, _payload):
+            assert route == "aux-status"
+            response = client.get(path, headers=signed)
+            assert response.json()["bmp280"] == data["bmp280"]
+            clock[:] = [64.010, 64.010]
+            return response.json()
+
+        @asynccontextmanager
+        async def scene(_url, *, headers, timeout):
+            response = client.get(f"/v1/pet/{robot}/interaction-context", headers=headers)
+            clock[1] = 64 + (10 + scene_ms) / 1000  # Suspend during the scene fetch.
+            yield SimpleNamespace(
+                status=response.status_code, json=AsyncMock(return_value=response.json()),
+            )
+
+        http.get = scene
+        await _patch_plugins_tools(monkeypatch, call_aux)
+        assert session._queue_readonly_tool({"item_id": "P", "transcript": session._tool_question})
+        facts = await session._run_readonly_batch([session._readonly_queue.get_nowait()])
+        await session._speak_tool_results(http, session._tool_question, facts, 0, 0)
+        regular = client.get(f"/v1/pet/{robot}/interaction-context", headers={
+            "Authorization": f"Bearer {session.token}",
+        }).json()
+
+    read.assert_awaited_once()
+    assert ("101325" in regular["model_context"]) is (missing is None and age + 10 < 2000)
+    [[fact]] = prompts
+    assert fact["sht41"]["humidity_centi"] == 4420 and "available" not in fact
+    if fresh:
+        assert fact["bmp280"]["pressure_pa"] == 101325
+    else:
+        assert fact["bmp280"] == {"available": False}
+    content = http.post.call_args.kwargs["json"]["messages"][1]["content"]
+    assert content.count("101325") == int(fresh)
+    assert "humidity_centi=4420" in content
 
 
 async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
