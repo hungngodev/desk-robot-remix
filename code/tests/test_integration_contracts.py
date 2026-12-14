@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -1008,3 +1010,52 @@ def test_decision_log_stays_consistent_with_frozen_eight_tof_source_selection():
         _validate_decision_log_eight_tof_consistency(
             text.replace("8 generic VL53L0X (GY-530)", "Sensor selection **open**; evaluate VL53L4CD")
         )
+
+
+def test_body_pins_requires_explicit_drivetrain_selector(tmp_path):
+    """Omitting DESK_ROBOT_STEPPER must fail instead of falling back to DC pins."""
+    compiler = shutil.which("g++")
+    if compiler is None:
+        pytest.skip("g++ required to verify BodyPins.h compile contract")
+    probe = tmp_path / "pins_probe.cpp"
+    probe.write_text(
+        '#include "BodyPins.h"\n'
+        "int main() { return static_cast<int>(sizeof(body_pins::kMotorPins) / sizeof(int)); }\n",
+        encoding="utf-8",
+    )
+    inc = str(ROOT / "code/firmware/body/include")
+    for std in ("c++11", "c++17"):
+        omitted = subprocess.run(
+            [compiler, f"-std={std}", "-Wall", "-Wextra", "-Werror", "-I", inc,
+             str(probe), "-o", str(tmp_path / f"omit_{std}")],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert omitted.returncode != 0
+        invalid = subprocess.run(
+            [compiler, f"-std={std}", "-DDESK_ROBOT_STEPPER=2", "-I", inc,
+             str(probe), "-o", str(tmp_path / f"bad_{std}")],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert invalid.returncode != 0
+        for sel, expected_pins in ((0, 4), (1, 8)):
+            out = tmp_path / f"ok_{sel}_{std}"
+            subprocess.run(
+                [compiler, f"-std={std}", f"-DDESK_ROBOT_STEPPER={sel}",
+                 "-Wall", "-Wextra", "-Werror", "-I", inc, str(probe), "-o", str(out)],
+                check=True, capture_output=True, text=True, timeout=30,
+            )
+            run = subprocess.run([str(out)], check=False, timeout=15)
+            assert run.returncode == expected_pins
+
+
+def test_wiring_guide_matches_battery_safety_header():
+    """Keep wiring guide battery stop/recovery thresholds aligned with BatterySafety.h."""
+    safety = (ROOT / "code/firmware/body/lib/BodyControl/BatterySafety.h").read_text(encoding="utf-8")
+    wiring = (ROOT / "docs/hardware/wiring.md").read_text(encoding="utf-8")
+    power_gate = (ROOT / "docs/hardware/one-robot-power-gate.md").read_text(encoding="utf-8")
+    assert "cell_mv < 3300U" in safety and "soc_centi < 300U" in safety
+    assert "cell_mv >= 3350U" in safety and "soc_centi >= 500U" in safety
+    assert "below 3,200 mV" not in wiring and "under 3,200 mV" not in wiring
+    assert "3,300 mV" in wiring and "3% SoC" in wiring
+    assert "3,350 mV" in wiring and "5% SoC" in wiring
+    assert "3300 mV" in power_gate and "3350 mV" in power_gate

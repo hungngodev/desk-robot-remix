@@ -181,7 +181,6 @@ PROFILES = {
         "DESK_ROBOT_STEPPER=0", "DESK_ROBOT_FULL_SENSORS=1",
         "DESK_ROBOT_ENABLE_DC_WATCHDOG=1",
     ),
-    "bench_default": (),
 }
 
 
@@ -193,13 +192,14 @@ def compiler():
     return executable
 
 
-def compile_header(compiler, tmp_path, source, profile, standard="c++11", extra_flags=()):
+def compile_header(compiler, tmp_path, source, profile=None, standard="c++11", extra_flags=()):
     (tmp_path / "BodyPins.h").write_text(source, encoding="utf-8")
     unit = tmp_path / "probe.cpp"
     unit.write_text('#include "BodyPins.h"\nint main() {}\n', encoding="utf-8")
+    flags = PROFILES[profile] if profile is not None else ()
     return subprocess.run(
         [compiler, f"-std={standard}", "-Wall", "-Wextra", "-Werror", "-pedantic-errors",
-         "-fsyntax-only", *(f"-D{flag}" for flag in PROFILES[profile]), *extra_flags, str(unit)],
+         "-fsyntax-only", *(f"-D{flag}" for flag in flags), *extra_flags, str(unit)],
         capture_output=True, text=True, timeout=30, check=False,
     )
 
@@ -231,10 +231,19 @@ def test_runtime_array_drift_fails_compilation(compiler, tmp_path, profile, befo
 
 
 @pytest.mark.parametrize("standard", ["c++11", "c++17"])
+def test_omitted_stepper_profile_fails_compilation(compiler, tmp_path, standard):
+    result = compile_header(
+        compiler, tmp_path, HEADER.read_text(encoding="utf-8"), standard=standard,
+    )
+    assert result.returncode != 0
+    assert "DESK_ROBOT_STEPPER must be defined explicitly" in result.stderr
+
+
+@pytest.mark.parametrize("standard", ["c++11", "c++17"])
 @pytest.mark.parametrize("value", ["0", "1", "-1", "2"])
 def test_stepper_profile_flag_is_binary(compiler, tmp_path, standard, value):
     result = compile_header(
-        compiler, tmp_path, HEADER.read_text(encoding="utf-8"), "bench_default",
+        compiler, tmp_path, HEADER.read_text(encoding="utf-8"),
         standard=standard, extra_flags=(f"-DDESK_ROBOT_STEPPER={value}",),
     )
     if value in ("0", "1"):

@@ -149,3 +149,45 @@ def test_wroom_optical_wire_boundaries(tmp_path):
             else:
                 with pytest.raises(ValueError):
                     validate_optics(data, "robot-01")
+
+
+def test_tof_wire_budget_nonwrapping_compile_contract(tmp_path):
+    """TofWireLimits.h computes budgets in uint64_t and rejects zero counts."""
+    compiler = shutil.which("g++")
+    if compiler is None:
+        pytest.skip("g++ required for ToF budget compile contract")
+    limits_path = BODY / "include/TofWireLimits.h"
+    limits_text = limits_path.read_text(encoding="utf-8")
+    assert "static_cast<std::uint64_t>(kTofMaxPollWireCalls)" in limits_text
+    assert "static_assert(kTofMaxPollWireCalls > 0U && kTofMaxRecoveryWireCalls > 0U" in limits_text
+    probe = tmp_path / "limits_probe.cpp"
+    probe.write_text(
+        '#include "include/TofWireLimits.h"\n'
+        "int main() { return desk_robot::kTofPollAndRecoveryBudgetWideMs == 133ULL ? 0 : 1; }\n",
+        encoding="utf-8",
+    )
+    for std in ("c++11", "c++17"):
+        out = tmp_path / f"limits_{std}"
+        subprocess.run(
+            [compiler, f"-std={std}", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+             "-I", str(BODY), str(probe), "-o", str(out)],
+            check=True, capture_output=True, text=True, timeout=30,
+        )
+        subprocess.run([str(out)], check=True, timeout=15)
+    for bad_define in ("2147483657ULL", "0ULL"):
+        mutated = limits_text.replace(
+            "kTofMaxPollWireCalls = 9U;", f"kTofMaxPollWireCalls = {bad_define};"
+        )
+        inc = tmp_path / f"bad_{bad_define}"
+        inc.mkdir(exist_ok=True)
+        (inc / "TofWireLimits.h").write_text(mutated, encoding="utf-8")
+        bad_probe = inc / "probe.cpp"
+        bad_probe.write_text(
+            '#include "TofWireLimits.h"\nint main() { return 0; }\n',
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [compiler, "-std=c++17", "-I", str(inc), str(bad_probe), "-o", str(inc / "out")],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert res.returncode != 0

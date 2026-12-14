@@ -14,6 +14,12 @@ static_assert(desk_robot::kTofPollAndRecoveryBudgetMs < desk_robot::kMaxDriveMs,
               "ToF budget must fit the actual drive permit");
 static_assert(desk_robot::kTofPollAndRecoveryBudgetMs < desk_robot::kWatchdogMs,
               "ToF budget must fit the actual command watchdog");
+static_assert(desk_robot::kTofPollWireBudgetWideMs == desk_robot::kTofPollWireBudgetMs &&
+              desk_robot::kTofRecoveryWireBudgetWideMs == desk_robot::kTofRecoveryWireBudgetMs &&
+              desk_robot::kTofPollAndRecoveryBudgetWideMs ==
+                  desk_robot::kTofPollAndRecoveryBudgetMs &&
+              desk_robot::kTofPollAndRecoveryBudgetWideMs < 250ULL,
+              "Widened ToF wire budget must agree with narrowed constants");
 
 constexpr desk_robot::TofResult cold_range;
 static_assert(cold_range.signal_97 == 0 && cold_range.ambient_97 == 0 &&

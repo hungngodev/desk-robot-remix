@@ -82,8 +82,22 @@ target_include_directories(optional_i2c_reversed_fifo_tests PRIVATE
   tests/fakes lib/AccessorySensors lib/PulsePad lib/ExpansionTouch)
 target_compile_definitions(optional_i2c_reversed_fifo_tests PRIVATE
   DESK_ROBOT_STEPPER=1 DESK_ROBOT_MAX30102_FIFO_IR_FIRST=1)
-target_compile_features(optional_i2c_reversed_fifo_tests PRIVATE cxx_std_11)
+set_target_properties(optional_i2c_reversed_fifo_tests PROPERTIES
+  CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 target_compile_options(optional_i2c_reversed_fifo_tests PRIVATE
+  -Wall -Wextra -Wpedantic -Werror)
+add_executable(optional_i2c_reversed_fifo_cpp17_tests
+  tests/optional_i2c_io_tests.cpp
+  lib/AccessorySensors/AccessorySensors.cpp
+  lib/PulsePad/PulsePad.cpp
+  lib/ExpansionTouch/ExpansionTouch.cpp)
+target_include_directories(optional_i2c_reversed_fifo_cpp17_tests PRIVATE
+  tests/fakes lib/AccessorySensors lib/PulsePad lib/ExpansionTouch)
+target_compile_definitions(optional_i2c_reversed_fifo_cpp17_tests PRIVATE
+  DESK_ROBOT_STEPPER=1 DESK_ROBOT_MAX30102_FIFO_IR_FIRST=1)
+set_target_properties(optional_i2c_reversed_fifo_cpp17_tests PROPERTIES
+  CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+target_compile_options(optional_i2c_reversed_fifo_cpp17_tests PRIVATE
   -Wall -Wextra -Wpedantic -Werror)
 
 add_executable(mcp_contact_evidence_tests tests/mcp_contact_evidence_tests.cpp)
@@ -152,9 +166,14 @@ target_compile_features(pn532_frames_tests PRIVATE cxx_std_11)
 target_compile_options(pn532_frames_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 add_executable(accessory_math_tests tests/accessory_math_tests.cpp)
-target_include_directories(accessory_math_tests PRIVATE lib/AccessorySensors)
-target_compile_features(accessory_math_tests PRIVATE cxx_std_11)
-target_compile_options(accessory_math_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_executable(accessory_math_cpp17_tests tests/accessory_math_tests.cpp)
+set_target_properties(accessory_math_tests PROPERTIES CXX_STANDARD 11)
+set_target_properties(accessory_math_cpp17_tests PROPERTIES CXX_STANDARD 17)
+foreach(target IN ITEMS accessory_math_tests accessory_math_cpp17_tests)
+  set_target_properties(${target} PROPERTIES CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+  target_include_directories(${target} PRIVATE lib/AccessorySensors)
+  target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endforeach()
 add_executable(pulse_raw_tests tests/pulse_raw_tests.cpp)
 target_include_directories(pulse_raw_tests PRIVATE lib/PulsePad)
 target_compile_features(pulse_raw_tests PRIVATE cxx_std_11)
@@ -286,6 +305,7 @@ body_add_test(mcp_gpio_b_independent_contact_acquisitions mcp_contact_evidence_t
 body_add_test(optional_sensor_bus_protocol optional_i2c_io_tests)
 body_add_test(optional_sensor_bus_protocol_cpp17 optional_i2c_io_cpp17_tests)
 body_add_test(optical_fifo_swapped_carrier_behavior optional_i2c_reversed_fifo_tests)
+body_add_test(optical_fifo_swapped_carrier_behavior_cpp17 optional_i2c_reversed_fifo_cpp17_tests)
 body_add_test(bounded_uart_response_queue reply_tx_queue_tests)
 body_add_test(dc_cpu_watchdog_heartbeat_gating motor_heartbeat_tests)
 body_add_test(dc_cpu_watchdog_heartbeat_ndebug motor_heartbeat_ndebug_tests)
@@ -300,6 +320,7 @@ body_add_test(pn532_bounded_read_only_protocol pn532_frames_tests)
 body_add_test(independent_nec_terminal_beacon_evidence terminal_ir_tests)
 body_add_test(legacy_rmt_terminal_ir_poll_quarantine terminal_ir_poll_tests)
 body_add_test(optional_sensor_register_math accessory_math_tests)
+body_add_test(optional_sensor_register_math_cpp17 accessory_math_cpp17_tests)
 body_add_test(paw_pulse_fifo_parser pulse_raw_tests)
 body_add_test(safety_priority_ranging_schedule range_scan_tests)
 body_add_test(verified_tca_selected_channel_cliff_safety tof_mux_tests)

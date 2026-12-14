@@ -1013,6 +1013,112 @@ static void check_uniform_sensor_faults() {
   }
 }
 
+static void check_ina226_shared_fault_cvrf_reprime() {
+  TwoWire wire;
+  wire.dock_gpioA = 0x0C;
+  desk_robot::AccessorySensors sensors;
+  CHECK(sensors.begin(wire));
+  std::uint32_t ms = 0;
+  for (; ms < 120U; ms += 12U) sensors.poll(ms);
+  const auto& g = sensors.readings().gauge;
+  CHECK(g.monitor_valid && g.monitor_sample_seq == 1U);
+  const auto pre_fault_seq = g.monitor_sample_seq;
+  const auto pre_fault_at = g.monitor_at_ms;
+  // Shared-bus/mux fault invalidates cached state while CVRF stays latched HIGH.
+  wire.optional_mux_read_nack = true;
+  sensors.poll(ms);
+  ms += 12U;
+  CHECK(!g.monitor_valid && !g.pack_current_valid);
+  // First recovery read with NACK keeps reprime fence armed.
+  wire.optional_mux_read_nack = false;
+  wire.fail_ina_read_register = 0x06;
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(!g.monitor_valid && g.monitor_sample_seq == pre_fault_seq);
+  CHECK(g.monitor_at_ms == pre_fault_at);
+  // First successful Mask/Enable read drains stale pre-fault CVRF without publishing.
+  wire.fail_ina_read_register = -1;
+  const unsigned status_before = wire.ina226_status_reads;
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(wire.ina226_status_reads > status_before);
+  CHECK(!g.monitor_valid && g.monitor_sample_seq == pre_fault_seq);
+  CHECK(g.monitor_at_ms == pre_fault_at);
+  // Subsequent conversion renews INA226 validity and sequence.
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(g.monitor_valid && g.monitor_sample_seq > pre_fault_seq);
+  CHECK(g.monitor_at_ms > pre_fault_at);
+  // External shared-bus invalidation (`invalidate_bus()`) also reprimes CVRF.
+  const auto pre_ext_seq = g.monitor_sample_seq;
+  sensors.invalidate_bus();
+  CHECK(!g.monitor_valid && !g.pack_current_valid);
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(!g.monitor_valid && g.monitor_sample_seq == pre_ext_seq);
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(g.monitor_valid && g.monitor_sample_seq > pre_ext_seq);
+}
+
+static void check_max17048_rejected_payload_atomicity() {
+  // First sample rejected leaves fuel_valid false and payload untouched.
+  {
+    TwoWire wire;
+    wire.fuel_vcell_raw = 0xFFFFU;
+    desk_robot::AccessorySensors sensors;
+    CHECK(sensors.begin(wire));
+    for (std::uint32_t ms = 0; ms < 120U; ms += 12U) sensors.poll(ms);
+    const auto& g = sensors.readings().gauge;
+    CHECK(!g.fuel_valid && g.fuel_sample_seq == 0U);
+    CHECK(g.cell_mv == 0 && g.soc_centi == 0 && g.monitor_valid);
+  }
+  // Accepted sample preserved atomically across out-of-range VCELL/SOC and NACKs.
+  TwoWire wire;
+  desk_robot::AccessorySensors sensors;
+  CHECK(sensors.begin(wire));
+  std::uint32_t ms = 0;
+  for (; ms < 120U; ms += 12U) sensors.poll(ms);
+  const auto& g = sensors.readings().gauge;
+  CHECK(g.fuel_valid && g.cell_mv == 3600 && g.soc_centi == 5000);
+  const auto seq0 = g.fuel_sample_seq;
+  const auto at0 = g.fuel_at_ms;
+  const struct {
+    std::uint16_t vcell, soc;
+  } bad_cases[] = {{0xFFFFU, 0x3200U}, {0xB400U, 0xFFFFU}, {0xFFFFU, 0xFFFFU}};
+  for (const auto& bad : bad_cases) {
+    wire.fuel_vcell_raw = bad.vcell;
+    wire.fuel_soc_raw = bad.soc;
+    for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+    CHECK(!g.fuel_valid && g.cell_mv == 3600 && g.soc_centi == 5000);
+    CHECK(g.fuel_sample_seq == seq0 && g.fuel_at_ms == at0 && g.monitor_valid);
+  }
+  wire.fuel_vcell_raw = 0xB800U;
+  wire.fuel_soc_raw = 0x3400U;
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(g.fuel_valid && g.fuel_sample_seq > seq0 && g.cell_mv == 3680);
+}
+
+static void check_mcp_ipol_drift_and_reset() {
+  TwoWire wire;
+  wire.mcp_ipola = 0x04;
+  wire.mcp_ipolb = 0x02;
+  desk_robot::AccessorySensors sensors;
+  CHECK(sensors.begin(wire));
+  CHECK(wire.mcp_ipola == 0 && wire.mcp_ipolb == 0);
+  std::uint32_t ms = 0;
+  for (; ms < 120U; ms += 12U) sensors.poll(ms);
+  CHECK(sensors.readings().dock.valid && sensors.readings().optional_inputs.valid);
+  wire.fail_mcp_ipol_readback = true;
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(!sensors.readings().dock.valid && !sensors.readings().optional_inputs.valid);
+  wire.fail_mcp_ipol_readback = false;
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(sensors.readings().dock.valid);
+  const auto seq = sensors.readings().dock.sample_seq;
+  wire.mcp_ipola = 0x01; // live polarity inversion fault
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(!sensors.readings().dock.valid && sensors.readings().dock.sample_seq == seq);
+  wire.mcp_ipola = 0x00; // restored register must not auto-rearm
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(!sensors.readings().dock.valid && sensors.readings().dock.sample_seq == seq);
+}
+
 int main() {
   try {
     check_address_scoped_wire_faults();
@@ -2911,6 +3017,10 @@ int main() {
       CHECK(bme_sensors.begin(bme_wire));
       CHECK(!bme_sensors.readings().barometer.present);
     }
+
+    check_ina226_shared_fault_cvrf_reprime();
+    check_max17048_rejected_payload_atomicity();
+    check_mcp_ipol_drift_and_reset();
 
     std::cout << "PASS optional sensor register IO, MCP GPIOB, NFC and isolated mux slots\n";
   } catch (const std::exception& e) {

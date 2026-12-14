@@ -1,7 +1,7 @@
 #pragma once
 
 #ifndef DESK_ROBOT_STEPPER
-#define DESK_ROBOT_STEPPER 0
+#error "DESK_ROBOT_STEPPER must be defined explicitly as 0 or 1"
 #endif
 
 namespace body_pins {
