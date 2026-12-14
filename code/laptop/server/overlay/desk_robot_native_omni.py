@@ -22,7 +22,7 @@ import time
 import uuid
 from collections import deque
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import aiohttp
 from desk_robot_omni_audio import (
@@ -465,6 +465,50 @@ def status(device: str) -> dict:
         ),
         "last_error": s.last_error,
     }
+
+
+@dataclass
+class _TurnReads:
+    """Speech order for one worker turn, independent of HTTP completion order."""
+
+    next_clause: int = 0
+    planned: dict[str, tuple[tuple, tuple[int, int]]] = field(default_factory=dict)
+    outcomes: dict[tuple[int, int], dict | str] = field(default_factory=dict)
+
+    def position(self, entry: tuple) -> tuple[int, int]:
+        child = self.planned.get(entry[0])
+        if child is not None and child[0] is entry:
+            del self.planned[entry[0]]
+            return child[1]
+        self.next_clause += 1
+        return self.next_clause, 0
+
+    def join_looks(self, first: tuple, second: tuple) -> tuple | None:
+        # A planned look came from an earlier batch, even when the later
+        # direct look entered the FIFO before its plan finished.
+        child = self.planned.get("look")
+        if child is not None and child[0] is second:
+            first, second = second, first
+        question = join_look_questions(first[1], second[1])
+        if question is None:
+            return None
+        joined = ("look", question, *first[2:])
+        if child is not None and child[0] is first:
+            self.planned["look"] = joined, child[1]
+        return joined
+
+    def facts(self) -> list[dict]:
+        # Only the requested route survives a rejected receipt. Never voice
+        # a wholly rejected turn, even when its clauses arrived separately.
+        if not any(isinstance(value, dict) for value in self.outcomes.values()):
+            return []
+        return [
+            value if isinstance(value, dict) else {
+                "source": "mac_tool_execution_unavailable", "route": value,
+                "available": False, "physical_action_verified": False,
+            }
+            for _, value in sorted(self.outcomes.items())
+        ]
 
 
 @dataclass(frozen=True)
@@ -2262,7 +2306,7 @@ class NativeOmniSession:
         )
 
     async def _run_readonly_batch(
-        self, entries: list[tuple[str, dict, int, int]],
+        self, entries: list[tuple[str, dict, int, int]], *, reads: _TurnReads | None = None,
     ) -> list[dict]:
         """Bounded concurrent reads; a slow VLM cannot block battery status.
 
@@ -2378,6 +2422,9 @@ class NativeOmniSession:
             return index, route, result, False, started_mono, started_cont
         # Defense in depth at the last boundary before the shared tool bridge.
         # A rejected queue item must not become a model-visible observation.
+        if reads is None:
+            reads = _TurnReads()
+        positions = []
         accepted = []
         facts: dict[int, dict] = {}
         for entry in entries:
@@ -2386,6 +2433,7 @@ class NativeOmniSession:
                     or not isinstance(route, str) or route not in batch_routes):
                 self.native_readonly_tools_dropped += 1
                 continue
+            positions.append(reads.position(entry))
             if (route == "voice-context" and self._mac_context_verified
                     and not self._memory_tools_enabled):
                 # Verified session has private voice memory disabled: emit a
@@ -2412,7 +2460,9 @@ class NativeOmniSession:
             if (not self._tool_head_current() or self.closed or not self.connected
                     or self._generation != epoch or self._readonly_turn != request_turn):
                 return []
-            return [facts[index] for index in sorted(facts)]
+            for index, fact in facts.items():
+                reads.outcomes[positions[index]] = fact
+            return reads.facts()
         rejected_routes: dict[int, str] = {}
         try:
             for completed in asyncio.as_completed(tasks):
@@ -2485,15 +2535,15 @@ class NativeOmniSession:
                         # even if another layer already validates it.
                         self.native_readonly_tools_dropped += 1
                         continue
-                    for planned in intents:
+                    for subindex, planned in enumerate(intents):
                         route, payload = planned["route"], planned["payload"]
                         key = (route, "__semantic_planner__")
                         if key in self._readonly_requests:
                             continue
                         try:
-                            self._readonly_queue.put_nowait(
-                                (route, payload, epoch, request_turn)
-                            )
+                            child = (route, payload, epoch, request_turn)
+                            self._readonly_queue.put_nowait(child)
+                            reads.planned[route] = child, (positions[index][0], subindex)
                             self._readonly_requests.add(key)
                         except asyncio.QueueFull:
                             self.native_readonly_tools_dropped += 1
@@ -2545,25 +2595,14 @@ class NativeOmniSession:
                     # Do not voice the unqualified payload. A valid sibling
                     # fact may only accompany an explicit unavailable clause.
                     rejected_routes[index] = route
-            # A foreign or malformed HTTP 200 is NEVER a tool fact. When
-            # another clause has a usable fact, state only that the rejected
-            # requested route could not be verified. Never pass any untrusted
-            # response text, foreign robot identity or authority fields to
-            # the model, and preserve silence for entirely forged batches.
-            if facts:
-                for index, route in rejected_routes.items():
-                    facts[index] = {
-                        "source": "mac_tool_execution_unavailable",
-                        "route": route,
-                        "available": False,
-                        "physical_action_verified": False,
-                    }
-            # Reads finish concurrently, but the spoken model should receive
-            # facts in the human's requested clause order, not network order.
             if (not self._tool_head_current() or self.closed or not self.connected
                     or self._generation != epoch or self._readonly_turn != request_turn):
                 return []
-            return [facts[index] for index in sorted(facts)]
+            for index, route in rejected_routes.items():
+                reads.outcomes[positions[index]] = route
+            for index, fact in facts.items():
+                reads.outcomes[positions[index]] = fact
+            return reads.facts()
         finally:
             for task in tasks:
                 if not task.done():
@@ -2587,6 +2626,7 @@ class NativeOmniSession:
                     or request_turn != self._readonly_turn
                     or not self.connected):
                 continue
+            reads = _TurnReads()
             collected: list[dict] = []
             try:
                 while not self.closed:
@@ -2603,19 +2643,19 @@ class NativeOmniSession:
                         # Concurrent looks for one head supersede each other on the Mac.
                         # Join only pending clauses, never a request already in flight.
                         if item[0] == "look" and look_index is not None:
-                            joined = join_look_questions(batch[look_index][1], item[1])
+                            joined = reads.join_looks(batch[look_index], item)
                             if joined is None:
                                 self._readonly_capacity_exceeded = (epoch, request_turn)
                             else:
-                                batch[look_index] = ("look", joined, epoch, request_turn)
+                                batch[look_index] = joined
                             continue
                         if item[0] == "look":
                             look_index = len(batch)
                         batch.append(item)
-                    pending = asyncio.create_task(self._run_readonly_batch(batch))
+                    pending = asyncio.create_task(self._run_readonly_batch(batch, reads=reads))
                     self._readonly_inflight = pending
                     try:
-                        collected.extend(await pending)
+                        collected = await pending or collected
                     except asyncio.CancelledError:
                         if asyncio.current_task().cancelling():
                             raise
@@ -2674,6 +2714,7 @@ class NativeOmniSession:
                             if self._readonly_inflight is pending:
                                 self._readonly_inflight = None
             finally:
+                del reads, collected
                 self._turn_sample_times.pop((epoch, request_turn), None)
             # A read-only Mac lookup can return no trustworthy facts, and the
             # optional MiniCPM audio endpoint may fail. In either case there
