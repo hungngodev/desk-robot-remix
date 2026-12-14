@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import math
+import os
 import sys
 import threading
 import time
@@ -572,11 +574,66 @@ async def test_pet_interrupt_cancels_speech_before_blocked_cooldown_persist(tmp_
         persist_release.set()
         await pet.close()
 
-    # Missing directory fails closed without raising.
-    PetController._write_fleet_cooldowns_sync(
-        tmp_path / "missing_subdir" / "cooldowns.json",
-        {"group_last_spoken_wall": 100.0},
-    )
+
+def test_cooldown_writer_skips_empty_payload_and_invalid_parents(tmp_path, caplog):
+    path = tmp_path / "cooldowns.json"
+    prior = b'{"group_last_spoken_wall":42}'
+    path.write_bytes(prior)
+    linked = tmp_path / "linked"
+    linked.symlink_to(tmp_path, target_is_directory=True)
+    missing = tmp_path / "missing"
+    PetController._write_fleet_cooldowns_sync(path, {})
+    for parent in (missing, path, linked):
+        PetController._write_fleet_cooldowns_sync(
+            parent / path.name, {"group_last_spoken_wall": 100.0},
+        )
+    assert not missing.exists()
+    assert path.read_bytes() == prior
+    assert "cooldown" not in caplog.text
+
+
+@pytest.mark.parametrize("fault", [None, "zero", "write", "replace"])
+def test_cooldown_writer_only_publishes_complete_snapshots(tmp_path, monkeypatch, caplog, fault):
+    path = tmp_path / "cooldowns.json"
+    prior = b'{"group_last_spoken_wall":100}'
+    path.write_bytes(prior)
+    neighbor = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    neighbor.write_bytes(b"unrelated")
+    payload = {"group_last_spoken_wall": 200.0}
+    calls = 0
+
+    def fail(*args):
+        raise OSError(f"synthetic failure at {path}")
+
+    def write(fd, data):
+        nonlocal calls
+        calls += 1
+        if calls > 1 and fault == "zero":
+            assert calls == 2  # Stop on zero progress, not an unbounded retry.
+            return 0
+        if calls > 1 and fault == "write":
+            fail()
+        return os.write(fd, data[:5])
+
+    with monkeypatch.context() as m:
+        disk = SimpleNamespace(**vars(os))
+        disk.write = write
+        if fault == "replace":
+            disk.replace = fail
+        m.setattr(pet_mod, "os", disk)
+        PetController._write_fleet_cooldowns_sync(path, payload)
+
+    if fault:
+        assert path.read_bytes() == prior
+        assert "cooldown" in caplog.text and str(path) not in caplog.text
+    else:
+        assert json.loads(path.read_bytes()) == payload
+    assert calls > 1
+    assert set(tmp_path.iterdir()) == {path, neighbor}
+    assert neighbor.read_bytes() == b"unrelated"
+    PetController._write_fleet_cooldowns_sync(path, payload)
+    assert json.loads(path.read_bytes()) == payload
+    assert path.stat().st_mode & 0o077 == 0
 
 
 @pytest.mark.asyncio

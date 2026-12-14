@@ -12,11 +12,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import math
 import os
 import random
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
 from collections import OrderedDict, deque
@@ -24,7 +26,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from threading import Event, Lock, get_ident
+from threading import Event, Lock
 from types import MappingProxyType
 from typing import (
     Any,
@@ -670,23 +672,32 @@ class PetController:
 
     @staticmethod
     def _write_fleet_cooldowns_sync(path: Any, payload: dict[str, Any]) -> None:
-        if not payload or not path.parent.is_dir() or path.parent.is_symlink():
+        """Publish complete snapshots atomically, without a power-loss guarantee."""
+        if not payload:
             return
         with _FLEET_COOLDOWN_WRITE_LOCK:
-            tmp = path.with_name(f"{path.name}.{os.getpid()}.{get_ident()}.tmp")
+            tmp = None
             try:
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                if not path.parent.is_dir() or path.parent.is_symlink():
+                    return
+                remaining = memoryview(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+                fd, tmp = tempfile.mkstemp(dir=path.parent)
                 try:
-                    os.write(fd, json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+                    while remaining:
+                        written = os.write(fd, remaining)
+                        if written <= 0:
+                            raise OSError("No progress writing fleet cooldowns")
+                        remaining = remaining[written:]
                 finally:
                     os.close(fd)
                 os.replace(tmp, path)
             except OSError:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                return
+                if tmp is not None:
+                    try:
+                        Path(tmp).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                logging.getLogger(__name__).warning("Could not save fleet cooldowns")
 
     def _build_fleet_cooldown_payload(self) -> tuple[Any, dict[str, Any]] | None:
         path = self._cooldown_state_path()
