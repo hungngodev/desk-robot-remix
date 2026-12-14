@@ -126,17 +126,28 @@ def test_xiao_resolved_toolchain(tmp_path, fault):
             verify_xiao_toolchain(tmp_path, target)
 
 
-@pytest.mark.parametrize('fault', ['none', 'missing', 'extra', 'duplicate', 'version', 'uri', 'sha'])
+@pytest.mark.parametrize(
+    'fault',
+    [
+        'none', 'missing', 'extra', 'duplicate', 'version',
+        'uri', 'sha', 'owner', 'missing_owner_spec', 'lock_owner_missing',
+    ],
+)
 def test_room_station_resolved_inventory(tmp_path, fault):
+    lock = copy.deepcopy(LOCK)
+    owners = lock['transitive_registry_owners']
+    assert owners.keys() == lock['transitive_libraries'].keys()
     packages = []
-    for name, item in LOCK['direct_libraries'].items():
+    for name, item in lock['direct_libraries'].items():
         packages.append({
             'name': name,
             'version': f"{item['version']}+sha.{item['commit'][:7]}",
             'spec': {'uri': f"git+{item['url']}#{item['commit']}"},
         })
-    packages.extend({'name': name, 'version': version}
-                    for name, version in LOCK['transitive_libraries'].items())
+    packages.extend(
+        {'name': name, 'version': version, 'spec': {'owner': owners[name]}}
+        for name, version in lock['transitive_libraries'].items()
+    )
     if fault == 'missing':
         packages.pop()
     elif fault == 'extra':
@@ -149,15 +160,24 @@ def test_room_station_resolved_inventory(tmp_path, fault):
         packages[0]['spec']['uri'] = 'git+https://example.com/wrong.git#main'
     elif fault == 'sha':
         packages[0]['version'] = '1.1.0+sha.0000000'
+    elif fault == 'owner':
+        packages[-1]['spec']['owner'] = 'wrong-owner'
+    elif fault == 'missing_owner_spec':
+        packages[-1].pop('spec', None)
+    elif fault == 'lock_owner_missing':
+        lock['transitive_registry_owners'].pop(next(iter(lock['transitive_registry_owners'])))
     for index, item in enumerate(packages):
         package = tmp_path / str(index)
         package.mkdir()
         (package / '.piopm').write_text(json.dumps(item))
     if fault == 'none':
-        verify_inventory(tmp_path, LOCK)
+        verify_inventory(tmp_path, lock)
     else:
         with pytest.raises(ValueError):
-            verify_inventory(tmp_path, LOCK)
+            verify_inventory(tmp_path, lock)
+    if fault == 'lock_owner_missing':
+        with pytest.raises(ValueError, match='Registry owners'):
+            install_transitives(['xiao_nrf52840_room_full'], lock)
 
 
 def test_room_station_notice_inventory():

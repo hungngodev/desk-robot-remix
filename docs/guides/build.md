@@ -193,8 +193,12 @@ movement release. Keep actuator power physically isolated during JTAG
 attachment, debug, and programming (`GPIO13`/`MTCK` and `GPIO14`/`MTMS` dual
 ownership; never burn eFuses or reassign pins to bypass). First verify board
 identity, logic supply, common ground, USB backfeed isolation and unpowered
-harness continuity. Physically disconnect
-motor, servo, battery and dock/charger power. If any prerequisite is unknown,
+harness continuity. With power absent, disconnect
+motor, servo, battery and dock/charger power, and disconnect the crossed
+WROOM–Sense UART signal harness (`TX17`/`RX16` ↔ `RX1`/`TX2`) unless the
+installed interface already has qualified partial-power-down isolation or a
+hardware interlock
+([wiring signal-isolation rule](../hardware/wiring.md#xiao-external-power-and-sense-sd-j3-acceptance)). If any prerequisite is unknown,
 stop before upload. Identify the exact board/port; port listing is read-only:
 
 ```sh
@@ -393,7 +397,11 @@ and revoke it on exit. A failed bench revoke remains a failed camera report.
 
 Proceed only if this private Sense build succeeded for the intended robot.
 Identify the actual Sense USB device.
-Keep the WROOM UART and all actuator and charging power disconnected. From
+With power absent, disconnect the crossed WROOM–Sense UART signal harness
+(`TX17`/`RX16` ↔ `RX1`/`TX2`) unless the installed interface already has
+qualified partial-power-down isolation or a hardware interlock
+([wiring signal-isolation rule](../hardware/wiring.md#xiao-external-power-and-sense-sd-j3-acceptance)),
+and keep the WROOM UART and all actuator and charging power disconnected. From
 `code/`, use the same project-local SDK as the build helper:
 
 ```sh
