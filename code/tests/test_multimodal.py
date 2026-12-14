@@ -2355,14 +2355,11 @@ async def test_cancelled_preprocess_retains_native_worker_slot_until_it_exits(mo
             await pending
         with pytest.raises(RuntimeError, match="JPEG preprocessing busy"):
             await visual._prepare_bounded(image())
+        worker, = visual._preprocess_futures
+        settled = asyncio.wrap_future(worker)
         release.set()
-        for _ in range(100):
-            if visual._preprocess_slots.acquire(blocking=False):
-                visual._preprocess_slots.release()
-                break
-            await asyncio.sleep(.01)
-        else:
-            pytest.fail("native decoder exit did not release preprocess budget")
+        await asyncio.wait_for(settled, 2)
+        assert not visual._preprocess_futures
         result = await visual._prepare_bounded(image())
         assert result[0].startswith(b"\xff\xd8")
     finally:
@@ -2373,7 +2370,8 @@ async def test_cancelled_preprocess_retains_native_worker_slot_until_it_exits(mo
         await visual.close()
 
 
-async def test_close_reports_native_jpeg_worker_after_awaiter_cancelled(monkeypatch):
+@pytest.mark.parametrize("worker_error", [False, True])
+async def test_close_reports_native_jpeg_worker_after_awaiter_cancelled(monkeypatch, worker_error):
     import threading
 
     import desk_robot.multimodal as media
@@ -2385,6 +2383,8 @@ async def test_close_reports_native_jpeg_worker_after_awaiter_cancelled(monkeypa
         started.set()
         if not release.wait(5):
             raise RuntimeError("native decoder fixture timed out")
+        if worker_error:
+            raise ValueError("late decode failure")
         return jpeg, b"", 0.0
 
     monkeypatch.setattr(media, "_prepare", stalled_decode)
@@ -2399,7 +2399,15 @@ async def test_close_reports_native_jpeg_worker_after_awaiter_cancelled(monkeypa
             await asyncio.wait_for(visual.close(), 2)
         with pytest.raises(RuntimeError, match="Camera orchestration is closed"):
             await visual._prepare_bounded(image())
+        worker, = visual._preprocess_futures
+        settled = asyncio.wrap_future(worker)
         release.set()
+        if worker_error:
+            with pytest.raises(ValueError, match="late decode failure"):
+                await asyncio.wait_for(settled, 2)
+        else:
+            await asyncio.wait_for(settled, 2)
+        assert not visual._preprocess_futures
         await asyncio.wait_for(visual.close(), 2)
     finally:
         release.set()
