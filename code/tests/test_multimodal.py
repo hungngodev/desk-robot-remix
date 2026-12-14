@@ -588,6 +588,55 @@ async def test_native_subscriber_gets_quiet_room_frames_from_live_stream_not_vad
         await visual.close()
 
 
+@pytest.mark.parametrize("read_error", [False, True])
+async def test_native_subscriber_ends_on_loss_before_new_boot(read_error):
+    """EOF retires an already delivered JPEG without waiting for another frame."""
+    disconnect = asyncio.Event()
+    next_packet = asyncio.Event()
+
+    class ReconnectingHead(Head):
+        boot = 18
+
+        async def stream_frames(self):
+            self.boot += 1
+            self._last_camera = (self.boot, 1, 250000)
+            yield image(square=self.boot == 20), time.monotonic()
+            if self.boot == 19:
+                await disconnect.wait()
+                # Queue the next PCM boundary immediately after this source ends.
+                asyncio.get_running_loop().call_soon(next_packet.set)
+                if read_error:
+                    raise httpx.ReadError("camera disconnected")
+                return
+            await asyncio.Event().wait()
+
+    head = ReconnectingHead()
+    visual = MultimodalOrchestrator(
+        config(), {"robot-01": head, "robot-02": Head()}, Vision(), asyncio.Lock(),
+    )
+    visual.start_streams()
+    frames = visual.native_live_frames("robot-01")
+    try:
+        async with asyncio.timeout(4):
+            first = await anext(frames)
+            assert first.source_identity == (19, 1, 250000)
+            async with asyncio.TaskGroup() as group:
+                pending = group.create_task(anext(frames, None))
+                disconnect.set()
+                await next_packet.wait()
+                assert pending.done() and pending.result() is None
+            assert not visual.hub.frames["robot-01"]
+
+            frames = visual.native_live_frames("robot-01")
+            fresh = await anext(frames)
+            assert fresh.source_identity == (20, 1, 250000)
+            assert fresh.jpeg != first.jpeg
+            assert head.captures == 0
+    finally:
+        await frames.aclose()
+        await visual.close()
+
+
 async def test_proactive_pet_can_wake_on_pushed_frame_without_camera_poll():
     """A native selected stream frame wakes perception without waiting 1.2s."""
     allow_next = asyncio.Event()

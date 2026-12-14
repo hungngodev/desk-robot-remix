@@ -1620,24 +1620,33 @@ class MultimodalOrchestrator:
         condition = self._model_frame_conditions[robot_id]
         version = self._model_frame_versions[robot_id]
         last_delivered = float("-inf")
+        delivered_generation = None
         camera_grant = getattr(self.settings, "camera_consent_generation", None)
+
+        def source_lost() -> bool:
+            # EOF retires the native cache. A new reader has no image to
+            # retire and can accept the first frame after a head reboot.
+            return (delivered_generation is not None
+                    and delivered_generation != self.hub._generation[robot_id])
+
         while not self._closed and self._camera_grant_valid(robot_id, camera_grant):
             async with condition:
                 try:
-                    await asyncio.wait_for(condition.wait_for(
-                        lambda version=version: (self._model_frame_versions[robot_id] > version
-                                 or self._closed
-                                 or not self.settings.voice_vision_tools_enabled
-                                 or getattr(self.settings, "camera_consent_generation", None)
-                                    != camera_grant)
-                    # Settings is operator-controlled but does not emit an
-                    # asyncio.Condition notification on mutation. Recheck
-                    # consent at most 100ms later even in a completely
-                    # static room with no selected camera frames.
-                    ), timeout=0.1)
+                    # Stay in the subscriber task on source loss. Consent
+                    # changes don't notify, so still recheck every 100 ms.
+                    async with asyncio.timeout(0.1):
+                        await condition.wait_for(lambda version=version: (
+                            self._model_frame_versions[robot_id] > version
+                            or source_lost()
+                            or self._closed
+                            or not self.settings.voice_vision_tools_enabled
+                            or getattr(self.settings, "camera_consent_generation", None)
+                               != camera_grant
+                        ))
                 except TimeoutError:
                     continue
-                if self._closed or not self._camera_grant_valid(robot_id, camera_grant):
+                if (self._closed or source_lost()
+                        or not self._camera_grant_valid(robot_id, camera_grant)):
                     return
                 version = self._model_frame_versions[robot_id]
             # Sensor confirmation can enter the same three-frame ring
@@ -1664,6 +1673,7 @@ class MultimodalOrchestrator:
                 )
             ):
                 last_delivered = frame.received_at
+                delivered_generation = self.hub._generation[robot_id]
                 yield frame
 
     async def wait_for_proactive_frame(
@@ -1977,6 +1987,8 @@ class MultimodalOrchestrator:
                 # Camera loss is not permission to touch the WROOM motor or
                 # release an authenticated voice floor. Old frames expire.
                 self.hub.discard_video(robot_id)
+                async with self._model_frame_conditions[robot_id]:
+                    self._model_frame_conditions[robot_id].notify_all()
                 await asyncio.sleep(min(8, 2 ** min(failures - 1, 3)))
             else:
                 failures = 0
