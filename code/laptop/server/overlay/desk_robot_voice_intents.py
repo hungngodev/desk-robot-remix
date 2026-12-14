@@ -828,7 +828,8 @@ def _ground_voice_context(result: dict) -> dict | None:
             "private_memory_generation": revision,
             "recollections": [],
             "available": False,
-            "reason": "no_matching_retained_memory",
+            "reason": ("no_matching_retained_human_statement"
+                       if result.get("speech_scope") == "human" else "no_matching_retained_memory"),
         }
     recollections = []
     limit = 3 if result.get("retrieval") == "topic" else 2

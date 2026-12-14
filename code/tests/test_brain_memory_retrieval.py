@@ -92,22 +92,27 @@ def test_voice_recall_distinguishes_numbered_locker_from_generic_recall(settings
             kind="peer_report", source_robot="robot-02", witnessed=False,
         )
 
-        def recall(topic):
+        def recall(question):
             response = client.get(
-                "/v1/pet/robot-01/voice-context", headers=headers,
-                params={"query": f"What did I tell you about {topic}?"},
+                "/v1/pet/robot-01/voice-context", headers=headers, params={"query": question},
             )
             assert response.status_code == 200
             return response.json()
 
-        assert [row["event_id"] for row in recall("locker 1")["memories"]] == ["red"]
-        missing = recall("locker 9")
+        first = recall("What did I tell you about locker 1?")
+        assert [row["event_id"] for row in first["memories"]] == ["red"]
+        personal = "What did I tell you about locker 9?"
+        generic = "Do you remember locker 9?"
+        missing = recall(personal)
         assert missing["matched"] is False and missing["memories"] == []
-        assert {row["event_id"] for row in recall("locker")["memories"]} == {
+        assert recall(generic)["matched"] is False
+        all_lockers = recall("What did I tell you about locker?")
+        assert {row["event_id"] for row in all_lockers["memories"]} == {
             "red", "tan", "sky", "oak",
         }
         settings.fleet_text_sharing_enabled = True
-        shared, = recall("locker 9")["memories"]
+        assert recall(personal)["matched"] is False
+        shared, = recall(generic)["memories"]
         assert shared["source_robot"] == "robot-02" and shared["witnessed"] is False
 
 
