@@ -11095,6 +11095,70 @@ async def test_rejected_whistle_preserves_deferred_tap(fleet, tokens, monkeypatc
         assert runtime.conversation.speaker.spoken == [("robot-02", "My turn.")]
 
 
+@pytest.mark.parametrize("case", [
+    "newer_scene", "tie", "late_tap", "spoof", "expired", "new_turn", "at_deadline", "late_at_deadline",
+])
+async def test_busy_floor_prefers_only_a_current_physical_tap(fleet, tmp_path, monkeypatch, case):
+    now = time.monotonic()
+    continuous = now
+    turn = 1
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
+    monkeypatch.setattr(PetController, "_fleet_human_turn_generation", lambda self: turn)
+    decisions = []
+
+    async def decide(history, *, tools):
+        evidence = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
+        decisions.append(evidence["event"]["description"])
+        return {"action": "silence", "text": "", "tool": "none"}
+
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = SimpleNamespace(proactive_decision=decide)
+    conversation = Conversation(fleet, chat, SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene(), max_observation_age=0.5)
+    pet.set_voice_monitor_ready(True)
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    floor = conversation.active = asyncio.create_task(asyncio.Event().wait())
+    tap = SceneChange("touch_double" if case == "tie" else "touch_tap", "A deliberate tap", 1.0)
+    camera = SceneChange("touch_tap" if case == "spoof" else "scene", "A notebook moved", 1.0)
+
+    def offer(change):
+        age = {"tie": 0.0, "at_deadline": 0.0, "late_at_deadline": 0.5}.get(case, 0.01)
+        stamp = now - age if change is tap else now
+        pet._consider_speech(
+            "robot-01", change, 1, camera_derived=change is camera,
+            received_at=stamp, received_continuous_at=continuous - (now - stamp),
+        )
+        assert state.last_initiative_suppression == "deferred_floor_busy"
+
+    try:
+        first, second = (camera, tap) if case.startswith("late_") else (tap, camera)
+        offer(first)
+        waiter = state.deferred_speech_task
+        if case == "expired":
+            continuous += 0.51
+        if case == "at_deadline":
+            continuous += 0.5
+        if case == "new_turn":
+            turn += 1
+        offer(second)
+        expected = tap if case in {"newer_scene", "tie", "late_tap", "spoof"} else camera
+        assert state.deferred_speech_candidate[0] is expected
+        assert state.deferred_speech_task is waiter
+        conversation.active = None
+        floor.cancel()
+        await asyncio.wait_for(waiter, 2)
+        await wait_for(lambda: pet._speech_task is None)
+        assert decisions == [expected.description]
+        assert conversation.speaker.spoken == []
+    finally:
+        floor.cancel()
+        await asyncio.gather(floor, return_exceptions=True)
+        state.enabled = False
+        await pet.close()
+
+
 async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
     fleet, tmp_path, monkeypatch,
 ):

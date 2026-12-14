@@ -4482,17 +4482,15 @@ class PetController:
             self._fleet_human_turn_generation()
             if offered_turn_gen is None else offered_turn_gen
         )
-        veto = receipt_veto(
-            now=now, offered_at=offered_at, max_age=self.max_observation_age,
+        check_receipt = partial(
+            receipt_veto, now=now, now_continuous=cont_now, max_age=self.max_observation_age,
             quiet_changed_at=state.quiet_changed_at,
             latest_human_turn=getattr(self.multimodal, "latest_fleet_human_turn_at", None),
-            received_continuous_at=offered_continuous_at,
-            now_continuous=cont_now,
+            current_turn_epoch=self._fleet_human_turn_generation,
+        )
+        veto = check_receipt(
+            offered_at=offered_at, received_continuous_at=offered_continuous_at,
             offered_turn_epoch=offered_turn_gen,
-            current_turn_epoch=(
-                self._fleet_human_turn_generation
-                if offered_turn_gen is not None else None
-            ),
         )
         if veto is not None:
             state.suppress_initiative(veto)
@@ -4606,10 +4604,30 @@ class PetController:
             or (self._speech_task is not None and not self._speech_task.done())
         ):
             state.suppress_initiative("deferred_floor_busy")
-            # Independent observation producers can finish persistence out
-            # of order. Coalesce by receipt time, not coroutine completion.
+            # Keep receipt order except for a live tap competing with a routine camera cue.
             pending = state.deferred_speech_candidate
-            if pending is None or offered_at >= pending[3]:
+            replace_pending = pending is None or offered_at >= pending[3]
+            if pending is not None and pending[2] != camera_derived:
+                previous, owner, _, stamp = pending[:4]
+                physical, visual = (previous, change) if camera_derived else (change, previous)
+                taps = ("touch_tap", "touch_double")
+                if physical.kind in taps and (visual.kind == "scene" or visual.kind in taps):
+                    prior_continuous = state.deferred_speech_continuous_at
+                    age = self._observation_age_s(
+                        stamp if camera_derived else offered_at,
+                        prior_continuous if camera_derived else offered_continuous_at,
+                        now_monotonic=now, now_continuous=cont_now,
+                    )
+                    live = age is not None and age < self.max_observation_age
+                    if camera_derived:
+                        replace_pending = not live or owner != generation or check_receipt(
+                            offered_at=stamp,
+                            received_continuous_at=prior_continuous,
+                            offered_turn_epoch=state.deferred_speech_turn_gen,
+                        ) is not None
+                    else:
+                        replace_pending = live
+            if replace_pending:
                 state.deferred_speech_candidate = (
                     change, generation, camera_derived, offered_at,
                     admitted_camera_grant, camera_generation, camera_region_key,
