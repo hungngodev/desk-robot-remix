@@ -98,6 +98,10 @@ def configure_target(monkeypatch, tmp_path):
     template.write_text((ROOT / "config/xiaozhi.local.example.yaml").read_text())
     target = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
     target.parent.parent.mkdir(parents=True)
+    (target.parent.parent / "config.yaml").write_text(
+        "selected_module: {Memory: nomem}\nMemory: {nomem: {type: nomem}}\n"
+        "TTS: {CustomTTS: {type: custom}}\n"
+    )
     monkeypatch.setattr(sys, "argv", ["configure.py", "--server-ip", "192.168.1.10"])
     return module, target
 
@@ -123,6 +127,45 @@ def test_configure_missing_provider_credentials(configure_target, monkeypatch, c
     assert exc.value.code == 2
     assert "DASHSCOPE_API_KEY" in capsys.readouterr().err
     assert not target.exists()
+
+
+@pytest.mark.parametrize(("role", "value"), [
+    ("ASR", "private-marker"), ("LLM", None), ("Intent", []),
+    ("Memory", {"type": None}), ("VAD", {"type": " "}),
+])
+def test_invalid_selection_fails_before_publication(configure_target, capsys, role, value):
+    module, target = configure_target
+    template = module.ROOT / "config/xiaozhi.local.example.yaml"
+    data = yaml.safe_load(template.read_text())
+    if role == "ASR":
+        data["selected_module"][role] = value
+    else:
+        data[role] = {data["selected_module"][role]: value}
+    template.write_text(yaml.safe_dump(data))
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert role in error and "private-marker" not in error
+    assert not target.parent.exists()
+
+
+def test_effective_provider_uses_inheritance_and_profile_overrides(configure_target, monkeypatch):
+    module, target = configure_target
+    template = module.ROOT / "config/xiaozhi.local.example.yaml"
+    data = yaml.safe_load(template.read_text())
+    del data["TTS"]["CustomTTS"]["type"]
+    template.write_text(yaml.safe_dump(data))
+    module.main()
+    assert "type" not in yaml.safe_load(target.read_text())["TTS"]["CustomTTS"]
+    target.unlink()
+    data["selected_module"]["ASR"] = "ReplacedByProfile"
+    template.write_text(yaml.safe_dump(data))
+    for key, value in profile_env().items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--streaming-profile", "aliyun-volcengine"])
+    module.main()
+    assert yaml.safe_load(target.read_text())["selected_module"]["ASR"] == "AliyunBLStreamASR"
 
 
 def test_configure_streaming_cli_round_trip(configure_target, monkeypatch, capsys):

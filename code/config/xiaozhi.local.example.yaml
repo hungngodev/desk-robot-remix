@@ -1,5 +1,5 @@
-# Copy into laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml.
-# Replace MAC_LAN_IP and LOCAL_RANDOM_SECRET there, and keep that file private.
+# After installing the overlay, run laptop/server/configure.py --server-ip MAC_LAN_IP.
+# It checks provider selections against installed defaults before writing the private file.
 server:
   ip: 0.0.0.0
   port: 8000

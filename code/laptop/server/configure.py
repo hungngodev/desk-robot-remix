@@ -92,6 +92,34 @@ def enable_streaming_voice(config: dict, env: dict[str, str]) -> dict:
     return config
 
 
+def validate_selected_providers(data: dict, defaults_path: Path) -> None:
+    """Resolve only the selected entries, without importing or launching providers."""
+    try:
+        defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise ValueError("Cannot read installed Xiaozhi provider defaults") from None
+    inherited = defaults.get("selected_module") if isinstance(defaults, dict) else None
+    selected = data.get("selected_module", {})
+    if not isinstance(inherited, dict) or not isinstance(selected, dict):
+        raise ValueError("Xiaozhi selected_module must be a mapping")
+    for role in ("VAD", "ASR", "LLM", "TTS", "Memory", "Intent"):
+        name = selected.get(role, inherited.get(role))
+        local, base = data.get(role, {}), defaults.get(role, {})
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Invalid selected_module.{role}")
+        if not isinstance(local, dict) or not isinstance(base, dict):
+            raise ValueError(f"{role} providers must be a mapping")
+        original = base.get(name)
+        entry = local.get(name, original)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Selected {role} provider must resolve to a mapping")
+        # Xiaozhi inherits omitted fields, then uses the selected name if type is absent.
+        fallback = original.get("type", name) if isinstance(original, dict) else name
+        kind = entry.get("type", fallback)
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError(f"Invalid selected {role} provider type")
+
+
 def write_private_config(target: Path, data: dict) -> None:
     """Publish complete YAML without replacing an existing configuration."""
     fd, temporary = tempfile.mkstemp(prefix=".configure-", dir=target.parent)
@@ -146,6 +174,10 @@ def main():
     target = ROOT / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
     if not target.parent.parent.is_dir():
         p.error("Install the server overlay first")
+    try:
+        validate_selected_providers(data, target.parent.parent / "config.yaml")
+    except ValueError as exc:
+        p.error(str(exc))
     target.parent.mkdir(exist_ok=True)
     try:
         write_private_config(target, data)
