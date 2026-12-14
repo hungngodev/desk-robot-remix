@@ -75,7 +75,10 @@ def _bounded_proactive_receipt(
         raise RuntimeError("No bounded authenticated tool evidence")
 
     def over_budget(data: ProactiveContextData) -> bool:
-        return len(json.dumps(data, ensure_ascii=True, allow_nan=False)) > 1400
+        return (
+            len(json.dumps(data, ensure_ascii=True, allow_nan=False, separators=(",", ":")))
+            > 1400
+        )
 
     recall = selected.get("memory_recall", {})
     rows = recall.get("episodes")
@@ -122,7 +125,7 @@ def _serialize_episode(ep: Any) -> dict[str, object]:
 
 
 async def proactive_memory_recall_receipt(
-    owner: Any, robot_id: str, query_hint: str = "",
+    owner: Any, robot_id: str, query_hint: str = "", *, exclude_event_id: str = "",
 ) -> ProactiveContextReceipt:
     """Read curated facts and topical/recent episodes under live consent fences."""
     memory = getattr(owner, "memory", None)
@@ -138,6 +141,8 @@ async def proactive_memory_recall_receipt(
     conversation = owner.conversation
     rev_start = conversation._private_memory_generation.get(robot_id)
     clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
+    clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
+    row_fetch_limit = 4 if clean_exclude else 3
     own_only = hw and not share_start
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
@@ -161,9 +166,13 @@ async def proactive_memory_recall_receipt(
         core = await read(memory.core_facts, robot_id, limit=24 if clean_query else 6)
         require_current()
         if clean_query:
-            episodes = await read(memory.search, robot_id, clean_query, own_only=own_only, limit=3)
+            episodes = await read(
+                memory.search, robot_id, clean_query, own_only=own_only, limit=row_fetch_limit,
+            )
         else:
-            episodes = await read(memory.recent, robot_id, own_only=own_only, limit=3)
+            episodes = await read(
+                memory.recent, robot_id, own_only=own_only, limit=row_fetch_limit,
+            )
         require_current()
     if hw and not (share_start and getattr(settings, "fleet_text_sharing_enabled", False)):
         episodes = [
@@ -171,6 +180,11 @@ async def proactive_memory_recall_receipt(
             if getattr(ep, "witnessed", False) is True
             and getattr(ep, "source_robot", None) == robot_id
         ]
+    if clean_exclude:
+        episodes = [
+            ep for ep in episodes if getattr(ep, "event_id", None) != clean_exclude
+        ]
+    episodes = episodes[:3]
     curated = match_curated_fact(core, clean_query or None)
     payload: dict[str, object] = {
         "matched": bool(episodes or curated is not None),
@@ -178,7 +192,7 @@ async def proactive_memory_recall_receipt(
             {"slot": str(curated.slot), "value": str(curated.value)}
             if curated is not None else None
         ),
-        "episodes": [_serialize_episode(ep) for ep in episodes[:3]],
+        "episodes": [_serialize_episode(ep) for ep in episodes],
     }
     return _bounded_proactive_receipt(
         robot_id, "authenticated_mac_read_only_memory_recall", {"memory_recall": payload},
@@ -294,10 +308,14 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
 
 
 async def execute_extended_proactive_tool(
-    owner: Any, robot_id: str, tool: str, *, query_hint: str = "",
+    owner: Any, robot_id: str, tool: str, *, query_hint: str = "", exclude_event_id: str = "",
 ) -> ProactiveContextReceipt:
     """Execute one non-head proactive read-only context lookup safely."""
     if tool == "memory_recall":
+        if exclude_event_id:
+            return await proactive_memory_recall_receipt(
+                owner, robot_id, query_hint, exclude_event_id=exclude_event_id,
+            )
         return await proactive_memory_recall_receipt(owner, robot_id, query_hint)
     if tool == "pickup_status":
         return proactive_pickup_status_receipt(owner, robot_id)
