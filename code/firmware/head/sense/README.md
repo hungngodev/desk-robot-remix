@@ -262,7 +262,10 @@ invalidate a trial. Raw frame progress proves
 neither AEC alignment nor that the speaker was audible. This endpoint exposes no
 microphone PCM, grants no motor authority and **never** claims physical speaker
 playback, AEC quality, or natural barge in. Do not reset the head in the middle
-of a trial to erase failure evidence. Save the actual bench report and the
+of a trial to erase failure evidence. Exit codes from `bench_head_audio.py`:
+`0` = integrity observed (report saved); `1` = integrity not observed (report
+saved); `2` = setup/config/preflight rejected before measurement; `3` = measured,
+but report save failed. Save the actual bench report and the
 independent acoustic waveform/stop timing trials before A2 approval.
 
 ## Bounded I2S write under urgent speech interruption

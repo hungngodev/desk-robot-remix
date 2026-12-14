@@ -20,6 +20,9 @@ class RollingGroupBudget:
     Owned by the single Mac Conversation instance on its event loop. A new
     topic, participant list or cancellation never resets the allowance.
     Calls are synchronous and must stay on the owning event loop.
+
+    Uses ``time.monotonic`` intentionally so the five-minute rolling quota
+    measures conservative awake host time rather than resetting across sleep.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):

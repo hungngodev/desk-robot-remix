@@ -151,7 +151,12 @@ def test_invalid_spoken_memory_cannot_abort_or_suppress_initiative(field, bad):
     )
 
 @pytest.mark.parametrize("bad", [1, 0, "false", "true", [], {}, None, float("nan"), float("inf")])
-def test_invalid_witness_flag_cannot_displace_valid_memory(bad):
+def test_invalid_witness_flag_cannot_displace_valid_memory(bad, monkeypatch):
+    from types import SimpleNamespace
+
+    from desk_robot import brain_context
+
+    monkeypatch.setattr(brain_context, "time", SimpleNamespace(time=lambda: 1000.5))
     valid = Memory("pet_a", "evt", "pet_a", True, "scene", "valid memory", 100.0, 1.0)
     malformed = replace(valid, witnessed=bad, summary="invalid memory", observed_at=101.0)
     result = compose_brain_context([valid, malformed], [], []).recent

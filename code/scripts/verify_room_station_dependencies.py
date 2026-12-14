@@ -85,6 +85,9 @@ def install_transitives(environments, lock):
 def verify_inventory(directory, lock):
     """Fail on missing, duplicate, unexpected or differently resolved libraries."""
     expected = lock['direct_libraries'] | lock['transitive_libraries']
+    owners = lock.get('transitive_registry_owners') or {}
+    if owners.keys() != lock['transitive_libraries'].keys():
+        raise ValueError('Registry owners must cover every locked transitive library')
     seen = set()
     for package in sorted(directory.iterdir()):
         if not package.is_dir():
@@ -106,8 +109,14 @@ def verify_inventory(directory, lock):
                 and pinned['commit'].startswith(revision)
             ):
                 raise ValueError(f'Incorrect Git source or revision for {name}: {item}')
-        elif item['version'] != pinned:
-            raise ValueError(f"Incorrect version for {name}: {item['version']} != {pinned}")
+        else:
+            actual_owner = (item.get('spec') or {}).get('owner')
+            expected_owner = owners[name]
+            if item['version'] != pinned or actual_owner != expected_owner:
+                raise ValueError(
+                    f"Incorrect registry metadata for {name}: "
+                    f"{actual_owner}/{item['version']} != {expected_owner}/{pinned}"
+                )
     if seen != expected.keys():
         raise ValueError(f'Missing libraries: {sorted(expected.keys() - seen)}')
 
