@@ -172,7 +172,6 @@ class Conversation:
         self._active_private_memory_ids: frozenset[str] = frozenset()
         self._unsettled_speaker_aborts: set[asyncio.Task] = set()
         self._in_flight_memory_reads: set[asyncio.Future] = set()
-        self._last_run_used_room_context: bool = False
 
     def _track_memory_read(self, future: asyncio.Future) -> asyncio.Future:
         reads = self.__dict__.setdefault("_in_flight_memory_reads", set())
@@ -850,7 +849,6 @@ class Conversation:
         loop = asyncio.get_running_loop()
         started_loop = loop.time()
         started_mono = time.monotonic()
-        self._last_run_used_room_context = False
         started_cont = continuous_monotonic()
         if not (is_valid_clock_sample(started_mono) and is_valid_clock_sample(started_cont)):
             raise TimeoutError("Group activity deadline exceeded")
@@ -1329,6 +1327,17 @@ class Conversation:
                             await self._close_reply_stream(reply_stream)
                             reply_stream = None
             outcome = "completed"
+            # A peer can repeat a room cue even without seeing the reading itself.
+            # Retain a completed social pair only under the original session grants.
+            if (origin == "autonomous_social" and len(transcript) == 2
+                    and consent.room_generation is None
+                    and not consent.revoked(private_memory_current=private_memory_current())):
+                hub = getattr(self.multimodal, "hub", None)
+                remember = getattr(hub, "remember_spoken", None)
+                if callable(remember):
+                    now = time.monotonic()
+                    for turn in transcript:
+                        remember(turn["robot_id"], turn["text"], now)
             return transcript
         except asyncio.CancelledError:
             outcome = "interrupted"
@@ -1346,7 +1355,6 @@ class Conversation:
                         if consent.room_generation is not None:
                             # Session-local generated speech can repeat shared
                             # station facts even after the raw sample expires.
-                            self._last_run_used_room_context = True
                             self.histories.pop(robot.id, None)
                         if revoked:
                             record["topic"] = ""

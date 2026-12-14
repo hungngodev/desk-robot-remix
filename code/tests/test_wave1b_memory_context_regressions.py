@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import math
 import time
 import unicodedata
 
+import pytest
 from desk_robot.brain_context import compose_brain_context
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.conversation import Conversation
@@ -98,30 +98,53 @@ def test_room_station_cue_keeps_whole_labeled_measurements():
     assert "raw gas resistance 35201 ohms" in bundle_no_scd.interaction
 
 
-async def test_social_turn_using_room_context_is_not_cached_as_spoken_history():
-    # #1255: room-derived social turns must not be re-injected after room context ends.
-    settings = _make_settings(room=True, social=True)
+@pytest.mark.parametrize("case", [
+    "accepted", "denied", "revoked", "regranted", "expired",
+    "no_reading", "disabled", "cache_error",
+])
+async def test_social_turn_using_room_context_is_not_cached_as_spoken_history(case, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    settings = _make_settings(room=case != "disabled", social=True)
     mm = MultimodalOrchestrator(settings, {}, None, asyncio.Lock())
-    captured: list[dict] = []
+    ids = [robot.id for robot in settings.robots]
+    lines = ("The station says CO2 is 630 ppm.", "That sounds fine.")
+    captured = []
+    requests = []
+
+    async def next_request(released):
+        # A new group can start after the session ends but before the pet caller resumes.
+        await released.wait()
+        settings.room_station_context_enabled = False
+        if case == "denied":
+            with pytest.raises(RuntimeError, match="Group conversation consent revoked"):
+                await conv.run(ids, "New topic", 2, permission_check=lambda: False)
+        else:
+            assert len(await conv.run(ids, "New topic", 2)) == 2
 
     class _RecordingChat(SimulatedChat):
         async def reply(self, messages, **_kwargs):
-            captured.append({"messages": list(messages)})
-            return "The station says CO2 is 630 ppm."
+            if not captured and case in {"accepted", "denied"}:
+                requests.append(asyncio.create_task(next_request(conv.active_changed)))
+            captured.append(str(messages))
+            return lines[len(captured) - 1] if len(captured) <= 2 else "Maybe blue."
 
     conv = Conversation(settings, _RecordingChat(), SimulatedSpeaker())
     conv.multimodal = mm
     pet = PetController(settings, {}, conv, None, SimulatedScene())
     pet.multimodal = mm
     pet.voice_monitor_ready = True
-    for rid in ("robot-01", "robot-02"):
+    for rid in ids:
+        mm.hub.remember_spoken(rid, "Earlier greeting.", time.monotonic())
         pet.states[rid].enabled = True
         pet.states[rid].generation = 1
         pet.states[rid].last_safety_fault = "none"
         pet.states[rid].last_safety_ready = True
         pet.states[rid].last_safety_received_at = time.monotonic()
     try:
-        mm.hub.remember_room(RoomObservation(
+        uses_room = case not in {"no_reading", "disabled", "cache_error"}
+        reading = RoomObservation(
             seq=1,
             at_ms=100,
             received_at=time.monotonic(),
@@ -133,9 +156,11 @@ async def test_social_turn_using_room_context_is_not_cached_as_spoken_history():
                 "amg8833": {"valid": False},
             },
             summary="Station CO2 630 ppm",
-        ))
+        )
+        if uses_room:
+            mm.hub.remember_room(reading)
         now = time.monotonic()
-        await pet._speak_social(
+        exchange = pet._speak_social(
             "robot-01",
             SceneChange("nfc_tag", "Saw a tag", 1.0),
             1,
@@ -149,35 +174,41 @@ async def test_social_turn_using_room_context_is_not_cached_as_spoken_history():
             sharing_grant=settings.fleet_sharing_consent_generation,
             social_grant=settings.fleet_social_autonomy_generation,
         )
-        assert len(captured) == 2
-        assert any("630 ppm" in m["content"] for m in captured[0]["messages"])
-        assert not mm.hub.spoken_history["robot-01"]
-        assert not mm.hub.spoken_history["robot-02"]
-
-        # Without room context, ordinary social dialogue IS retained in spoken_history.
-        settings.room_station_context_enabled = False
-        pet._group_last_spoken = -math.inf
-        pet._social_last_started = -math.inf
-        await pet._speak_social(
-            "robot-01",
-            SceneChange("nfc_tag", "Nice tag", 1.0),
-            1,
-            offered_at=time.monotonic(),
-            social_peer_id="robot-02",
-            social_peer_generation=1,
-            camera_derived=False,
-            camera_consent_generation=settings.camera_consent_generation,
-            camera_generation=None,
-            newer_human_turn=lambda: False,
-            sharing_grant=settings.fleet_sharing_consent_generation,
-            social_grant=settings.fleet_social_autonomy_generation,
-        )
-        assert len(captured) == 4
-        assert mm.hub.spoken_history["robot-01"]
+        if case == "cache_error":
+            monkeypatch.setattr(
+                mm.hub, "remember_spoken", Mock(side_effect=ValueError("cache error")),
+            )
+            with pytest.raises(ValueError, match="cache error"):
+                await exchange
+        else:
+            await exchange
+        await asyncio.gather(*requests)
+        assert ("630 ppm" in captured[0]) is uses_room
+        assert pet._group_last_spoken >= now and pet._social_round == 1
+        assert all(pet.states[rid].spoken == 1 for rid in ids)
+        assert conv.active is None
+        if case == "cache_error":
+            assert len(conv.speaker.spoken) == 2
+            assert all(conv.group_activity_timeline(rid)[0]["status"] == "completed" for rid in ids)
+            return
+        if case in {"revoked", "regranted"}:
+            settings.room_station_context_enabled = False
+            if case == "regranted":
+                settings.room_station_context_enabled = True
+        elif case == "expired":
+            clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 13)
+            monkeypatch.setattr("desk_robot.conversation.time", clock)
+        await conv.run(ids, "Pick a favorite color", 2)
+        assert len(captured) == (6 if case == "accepted" else 4)
+        for rid, line, prompt in zip(ids, lines, captured[-2:], strict=True):
+            history = [text for text, *_ in mm.hub.spoken_history[rid]]
+            assert history == (["Earlier greeting."] if uses_room else ["Earlier greeting.", line])
+            assert (line in prompt) is not uses_room
+        if uses_room:
+            assert all("630 ppm" not in text and lines[1] not in text for text in captured[2:])
     finally:
         await pet.close()
-        mm._closed = True
-        mm.hub.close()
+        await mm.close()
 
 
 async def test_scheduled_activity_inspection_drops_scheduler_label_from_query(tmp_path):
