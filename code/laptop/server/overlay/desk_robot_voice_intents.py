@@ -652,6 +652,37 @@ def _with_aux_availability(fact: dict) -> dict:
     return fact
 
 
+def requested_nose_reading(question: str, result: dict) -> dict | None:
+    """Only lane zero is the nose. Never promote wheel angles or infer travel."""
+    if not (re.search(r"\bnose\b", question, re.I)
+            and re.search(r"\b(?:as5600|magnetic angle)\b", question, re.I)):
+        return None
+    unavailable = {"available": False}
+    angles = result.get("angles")
+    if result.get("available") is False or not isinstance(angles, dict):
+        return unavailable
+    boot = angles.get("boot_id")
+    if not _measured(boot, 1, 0xffffffff):
+        return unavailable
+    for name in ("force", "proximity"):
+        group = result.get(name)
+        if (not isinstance(group, dict) or type(group.get("boot_id")) is not int
+                or group["boot_id"] != boot):
+            return unavailable
+    present, valid = angles.get("present_mask"), angles.get("valid_mask")
+    lanes = [angles.get(k) for k in ("raw", "magnet", "seq", "age_ms")]
+    if (not _measured(present, 1, 7) or not _measured(valid, 1, 7)
+            or valid & ~present or not valid & 1
+            or angles.get("wheel_travel_qualified", False) is not False
+            or not all(isinstance(row, list) and len(row) == 3 for row in lanes)):
+        return unavailable
+    raw, magnet, seq, age = (row[0] for row in lanes)
+    if (not _measured(raw, 0, 4095) or not _measured(magnet, 0x20, 0x20)
+            or not _measured(seq, 1, 0xffffffff) or not _measured(age, 0, 349)):
+        return unavailable
+    return {"lane": 0, "raw": raw, "boot_id": boot, "seq": seq, "source_age_ms": age}
+
+
 def _ground_aux_status(result: dict) -> dict | None:
     if result.get("available") is False:
         return {"source": "wroom_aux", "available": False}
@@ -1013,6 +1044,15 @@ def fuel_sample_fresh(
     return now_mono < started_mono + remaining and (
         started_cont is None or now_cont < started_cont + remaining
     )
+
+
+def recheck_nose_reading(fact: dict, timing: tuple[float, float, float] | None) -> None:
+    """Keep the raw count only if its original receipt survived the scene wait."""
+    if timing is not None and fuel_sample_fresh(*timing, max_age_s=0.350):
+        fact.pop("available", None)
+    else:
+        fact["as5600_nose"] = {"available": False}
+        _with_aux_availability(fact)
 
 
 def strip_expired_fuel_from_fact(fact: dict) -> dict:

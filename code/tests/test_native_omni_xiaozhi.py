@@ -11784,6 +11784,119 @@ async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
     assert mixed["nfc"] == {"events": 0}
 
 
+@pytest.fixture
+def native_nose_read(native_sensor_speech, monkeypatch):
+    make_session, make_http, clock, prompts = native_sensor_speech
+
+    async def read(*, raw=1729, patch=None, siblings=None, question=None, count=1):
+        session = make_session()
+        session._tool_question = question or "What is the raw AS5600 magnetic angle for your nose?"
+        angles = {"boot_id": 123, "present_mask": 1, "valid_mask": 1, "magnet": [32, 0, 0],
+                  "raw": [raw, 1111, 2222], "seq": [13, 0, 0], "age_ms": [4, 0, 0]}
+
+        async def call_aux(_conn, route, _payload):
+            assert route == "aux-status"
+            clock[:] = [64.025, 64.025]  # Include transport before the worker's grace.
+            return {"robot_id": "robot-01", "force": {"boot_id": 123},
+                    "proximity": {"boot_id": 123}, "angles": {**angles, **(patch or {})},
+                    "climate": {}, "power": {}, **(siblings or {})}
+
+        await _patch_plugins_tools(monkeypatch, call_aux)
+        clock[:] = [64.0, 64.0]
+        facts = await session._run_readonly_batch([("aux-status", {}, 0, 0)] * count)
+        clock[:] = [64.275, 64.275]  # Another 250 ms in the native queue.
+        return session, facts
+
+    return read, make_http, clock, prompts
+
+
+async def test_native_raw_nose_read_rechecks_after_scene(native_nose_read):
+    read, make_http, clock, prompts = native_nose_read
+
+    async def answer(*, scene_ms=70, **kwargs):
+        session, facts = await read(**kwargs)
+        scene = session._current_tool_scene
+
+        async def delayed_scene(*args, **kw):
+            result = await scene(*args, **kw)
+            clock[1] = 64 + (275 + scene_ms) / 1000  # Sleep advances only the continuous clock.
+            return result
+
+        session._current_tool_scene = delayed_scene
+        await session._speak_tool_results(
+            make_http("Only a raw reading."), session._tool_question, facts, 0, 0,
+        )
+        [fact] = prompts.pop()
+        return fact
+
+    for raw in (0, 1729, 2881, 4095):
+        fact = await answer(raw=raw)
+        assert fact["as5600_nose"] == {"lane": 0, "raw": raw, "boot_id": 123,
+                                      "seq": 13, "source_age_ms": 4}
+        assert "available" not in fact and fact["physical_acceptance_verified"] is False
+    assert "as5600_nose" not in await answer(question="What is the humidity?")
+    assert "as5600_nose" not in await answer(question="What is the wheel AS5600 angle?")
+    for patch in ({"present_mask": 0}, {"valid_mask": 0}, {"boot_id": 124},
+                  {"seq": [0, 0, 0]}, {"age_ms": None}, {"magnet": [16, 0, 0]},
+                  {"wheel_travel_qualified": True}, {"raw": [1]}, {"age_ms": [350, 0, 0]},
+                  {"raw": [True, 0, 0]}, {"raw": [4096, 0, 0]}):
+        fact = await answer(patch=patch)
+        assert fact["as5600_nose"] == {"available": False}
+        assert fact["available"] is False
+
+    missing = await answer(siblings={"angles": None, "nfc": {"v": True, "e": 3}})
+    assert missing["as5600_nose"] == {"available": False}
+    assert missing["nfc"] == {"events": 3} and "available" not in missing
+
+    power = {"fuel_valid": True, "fuel_seq": 7, "soc_centi": 7850, "cell_mv": 3980}
+    fresh = await answer(siblings={"power": {**power, "fuel_age_ms": 250}})
+    assert fresh["as5600_nose"]["raw"] == 1729 and "fuel_gauge" not in fresh
+    expired = await answer(scene_ms=71, siblings={"power": {**power, "fuel_age_ms": 5}})
+    assert expired["as5600_nose"] == {"available": False}
+    assert "fuel_gauge" in expired and "available" not in expired
+
+
+async def test_native_nose_duplicates_require_their_own_receipt(native_nose_read):
+    read, make_http, _, prompts = native_nose_read
+    session, facts = await read(count=2)
+    facts[0]["as5600_nose"] = dict(facts[0]["as5600_nose"])
+    await session._speak_tool_results(
+        make_http("Only a raw reading."), session._tool_question, facts, 0, 0,
+    )
+    copied, original = prompts.pop()
+    assert copied["as5600_nose"] == {"available": False}
+    assert original["as5600_nose"]["raw"] == 1729
+
+
+@pytest.mark.parametrize("replace", [False, True])
+async def test_native_nose_scene_loses_turn(native_nose_read, replace):
+    read, make_http, _, prompts = native_nose_read
+    session, facts = await read()
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def blocked_scene(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return ""
+
+    session._current_tool_scene = blocked_scene
+    task = asyncio.create_task(session._speak_tool_results(
+        make_http("Only a raw reading."), session._tool_question, facts, 0, 0,
+    ))
+    await asyncio.wait_for(entered.wait(), 1)
+    if replace:
+        session.conn.session_id = "replacement"
+        resume.set()
+        await task
+    else:
+        session._readonly_inflight = task
+        session._advance_human_turn()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not prompts and session.outgoing.empty()
+    assert not session._turn_sample_times
+
+
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
 async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeypatch, count):
     from unittest.mock import AsyncMock
