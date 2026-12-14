@@ -6815,7 +6815,7 @@ async def test_social_peer_rejects_faulted_participants(fleet, tmp_path, faulted
         await pet.close()
 
 
-@pytest.mark.parametrize("decline", ["silence", "no_turns"])
+@pytest.mark.parametrize("decline", ["silence", "no_turns", "one_turn"])
 async def test_unstarted_peer_invitation_keeps_next_peer_available_across_restart(fleet, decline):
     fleet.mode = "hardware"  # Use the real cooldown file in the isolated memory directory.
     fleet.voice_vision_tools_enabled = True
@@ -6850,9 +6850,10 @@ async def test_unstarted_peer_invitation_keeps_next_peer_available_across_restar
 
     pet = await ready_fleet()
     try:
-        if decline == "no_turns":
+        if decline != "silence":
             budget = pet.conversation._group_budget
-            for _ in range(budget.remaining(2)):
+            remaining = 1 if decline == "one_turn" else 0
+            for _ in range(budget.remaining(2) - remaining):
                 budget.claim(2)
         key = await KeyScene().compare(WHITE, RED)
         assert pet._consider_speech("robot-03", key, 1, camera_derived=True)
@@ -6868,6 +6869,10 @@ async def test_unstarted_peer_invitation_keeps_next_peer_available_across_restar
         assert not pet._consider_speech("robot-03", key, 1, camera_derived=True)
         assert pet._social_round == 0
         assert pet._social_peer("robot-04", "nfc_tag", time.monotonic()) == "robot-01"
+        if decline == "one_turn":
+            assert len(await pet.conversation.run(ids[:2], "Choose a song", 1)) == 1
+            assert [rid for rid, _ in speaker.spoken] == ["robot-01"]
+            speaker.spoken.clear()
     finally:
         release.set()
         await pet.close()
