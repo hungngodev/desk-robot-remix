@@ -39,6 +39,7 @@ ASR:
 TTS:
   CustomTTS:
     type: custom
+    language: English
     method: POST
     url: http://127.0.0.1:8880/v1/audio/speech
     format: wav
@@ -48,6 +49,7 @@ TTS:
       input: "{prompt_text}"
       response_format: wav
       voice: af_heart
+      lang_code: a
       speed: 1
       stream: false
 Intent:

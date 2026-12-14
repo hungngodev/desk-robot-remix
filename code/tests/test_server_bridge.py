@@ -3362,6 +3362,64 @@ async def test_actual_pinned_xiaozhi_tts_initializer_selects_each_registered_voi
     assert initialize(other) is fallback
 
 
+@pytest.mark.parametrize(("language", "code", "voices"), [
+    ("English", "a", ("af_heart", "am_adam")),
+    ("Spanish", "e", ("ef_dora", "em_alex")),
+])
+async def test_generated_language_survives_pinned_merge_and_voice_selection(
+    bridge, monkeypatch, tmp_path, language, code, voices,
+):
+    from collections.abc import Mapping
+
+    import yaml
+
+    monkeypatch.syspath_prepend(str(ROOT / "laptop/server"))
+    import configure
+
+    template = Path("config/xiaozhi.local.example.yaml")
+    (tmp_path / "config").mkdir()
+    (tmp_path / template).write_bytes((ROOT / template).read_bytes())
+    private = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
+    private.parent.parent.mkdir(parents=True)
+    monkeypatch.setattr(configure, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["configure.py", "--server-ip", "192.168.1.20"])
+    configure.main()
+    if language == "Spanish":
+        saved = yaml.safe_load(private.read_text())
+        provider = saved["TTS"]["CustomTTS"]
+        provider["language"] = language
+        provider["params"]["lang_code"] = code
+        private.write_text(yaml.safe_dump(saved))
+        before = private.read_bytes()
+        with pytest.raises(SystemExit):
+            configure.main()
+        assert private.read_bytes() == before
+
+    upstream = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
+    merge = _load_pinned_tts_definition(
+        upstream / "config/config_loader.py", "merge_configs", {"Mapping": Mapping},
+    )
+    config = merge(yaml.safe_load((upstream / "config.yaml").read_text()),
+                   yaml.safe_load(private.read_text()))
+    assert config["TTS"][config["selected_module"]["TTS"]].get("language") == language
+    monkeypatch.setenv("DESK_ROBOT_NATIVE_VOICE_MAP", json.dumps({
+        "robot-01": voices[0], "robot-02": voices[1],
+    }))
+    sent = []
+
+    def post(url, *, json, **kwargs):
+        sent.append((json["voice"], json["lang_code"], json["input"]))
+        return SimpleNamespace(status_code=200, content=b"audio")
+
+    initialize = _pinned_tts_factory(upstream, monkeypatch, post)
+    for device, voice in zip(("mac-01", "mac-02"), voices, strict=True):
+        head = SimpleNamespace(device_id=device, config=config)
+        bridge.register(head)
+        tts = initialize(bridge.native_tts_config(head))
+        await tts.text_to_speak("Hi", None)
+        assert sent[-1] == (voice, code, "Hi")
+
+
 def test_native_fleet_launcher_requires_real_token_auth_not_device_whitelist(tmp_path):
     """Upstream token bypass settings must never register a private fleet head."""
     spec = importlib.util.spec_from_file_location(

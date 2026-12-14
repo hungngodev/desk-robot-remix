@@ -57,6 +57,13 @@ the guide and `main/xiaozhi-server/requirements.txt` at the new revision.
    values must match each head's private firmware build. The operator and model
    tool tokens are distinct. Do not paste credentials into committed config.
 
+**Existing English setups:** The generator won't overwrite your private
+`data/.config.yaml`. Under `TTS.CustomTTS`, set `language: English` for
+Ollama's replies and add `lang_code: a` inside the existing `params` for
+the [American English Kokoro voices](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/VOICES.md).
+Keep your credentials and other settings. If you chose a different language,
+keep its matching code and voices. Restart the speech server after editing.
+
 Start the speech server with its own Python:
 
 ```sh
