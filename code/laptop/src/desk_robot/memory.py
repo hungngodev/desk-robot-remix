@@ -478,6 +478,7 @@ class MemoryStore:
         if not valid_unique_robot_ids(robot_ids):
             raise ValueError("Duplicate robot memory identities are not allowed")
         self._protect_memory_root()
+        self.initial_manual_quiet: set[str] = set()
         for robot in sorted(self.robot_ids):
             self._initialize_database(robot)
 
@@ -510,6 +511,15 @@ class MemoryStore:
             self._migrate_mutation_replay_fences(db)
             self._seal_episode_mutation_budget(db)
             self._initialize_search_index(db)
+            # Operator settings are neither recallable memories nor motion permissions.
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS pet_settings (
+                       singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                       manual_quiet INTEGER NOT NULL CHECK(manual_quiet IN (0,1))
+                   )"""
+            )
+            if db.execute("SELECT 1 FROM pet_settings WHERE manual_quiet=1").fetchone():
+                self.initial_manual_quiet.add(robot)
 
     @staticmethod
     def _migrate_mutation_replay_fences(db: sqlite3.Connection) -> None:
@@ -987,6 +997,19 @@ class MemoryStore:
             if db is not None:
                 db.close()
             os.close(dir_fd)
+
+    def save_manual_quiet(
+        self, robot_id: str, quiet: bool, *, can_commit: Callable[[], bool],
+    ) -> None:
+        with self._connect(robot_id) as db:
+            # An older worker can acquire the SQLite writer after a newer toggle.
+            db.execute("BEGIN IMMEDIATE")
+            if not can_commit():
+                raise RuntimeError("Quiet request superseded")
+            db.execute(
+                "INSERT OR REPLACE INTO pet_settings(singleton,manual_quiet) VALUES (1,?)",
+                (quiet,),
+            )
 
     def dock_retry_transition(
         self, robot_id: str, boot_id: int, fuel_seq: int, *, recovered: bool,

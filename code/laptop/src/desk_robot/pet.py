@@ -84,6 +84,7 @@ from .memory import CameraProvenance, MemoryStore
 from .memory_worker import MemoryWriteBackpressure
 from .motion_authority import HostStopState
 from .observation_policy import camera_receipt_is_current, prepare_camera_receipt
+from .operations import OperationError
 from .operations import bounded_head_reply as _bounded_head_reply
 from .personality_policy import (
     expression_guidance,
@@ -595,8 +596,10 @@ class PetController:
         self.on_local_fault = on_local_fault  # existing Coordinator.stop, not motion authority
         self.on_low_battery_dock = on_low_battery_dock
         self.on_dock_inhibit_changed = on_dock_inhibit_changed
+        self._quiet_requests: dict[str, tuple[str, bool]] = {}
+        initial_quiet = getattr(memory, "initial_manual_quiet", ())
         self._states: Mapping[str, PetState] = MappingProxyType({
-            robot.id: PetState() for robot in settings.robots
+            robot.id: PetState(quiet=robot.id in initial_quiet) for robot in settings.robots
         })
         self._scheduled_quiet = quiet_hours_active(getattr(settings, "pet_quiet_hours", None))
         self._vision_lock = asyncio.Lock()
@@ -1541,15 +1544,43 @@ class PetController:
         if type(quiet) is not bool:
             raise ValueError("quiet must be a boolean")
         state = self.states[robot_id]
-        if state.quiet != quiet:
-            state.quiet_changed_at = time.monotonic()
-        state.quiet = quiet
+        request = (uuid.uuid4().hex, quiet)
+        self._quiet_requests[robot_id] = request
         if quiet:
-            self._cancel_pending_bids(robot_id, reason="manual_quiet")
-            self._clear_deferred_speech(state)
-            self._cancel_face_cue(state)
-            await self._cancel_speech(robot_id)
+            await self._enter_quiet(robot_id)
+
+        def current() -> bool:
+            return self._quiet_requests.get(robot_id) is request
+
+        try:
+            receipt = await self.conversation.memory_admission.submit_required(
+                request_id=request[0], robot_id=robot_id,
+                write=lambda: self.memory.save_manual_quiet(robot_id, quiet, can_commit=current),
+            )
+        except MemoryWriteBackpressure as exc:
+            raise OperationError("Could not save quiet preference") from exc
+        if not current():
+            raise OperationError("Quiet request superseded")
+        if not receipt.committed:
+            raise OperationError("Could not save quiet preference")
+        if not quiet and state.quiet:
+            state.quiet_changed_at = time.monotonic()
+            state.quiet = False
         return self.status(robot_id)
+
+    async def _enter_quiet(self, robot_id: str) -> None:
+        # A local hold is immediate and transient; it retires any pending release.
+        pending = self._quiet_requests.get(robot_id)
+        if pending and not pending[1]:
+            del self._quiet_requests[robot_id]
+        state = self.states[robot_id]
+        if not state.quiet:
+            state.quiet_changed_at = time.monotonic()
+            state.quiet = True
+        self._cancel_pending_bids(robot_id, reason="manual_quiet")
+        self._clear_deferred_speech(state)
+        self._cancel_face_cue(state)
+        await self._cancel_speech(robot_id)
 
     async def set_deep_focus(self, robot_id: str, active: bool) -> PetStatus:
         """Record an externally observed focus state; detector stays unqualified."""
@@ -2263,7 +2294,7 @@ class PetController:
             # Local long-touch quiet preempts speech before disk I/O; never
             # authorizes motors or clears the body safety latch.
             try:
-                await self.set_quiet(robot_id, True)
+                await self._enter_quiet(robot_id)
             except (TimeoutError, RuntimeError) as exc:
                 if batch is None:
                     raise

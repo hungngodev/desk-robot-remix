@@ -1171,6 +1171,92 @@ def test_pet_api_requires_operator_enable_but_allows_authenticated_stop(fleet, t
         assert client.post("/v1/pet/missing/start", headers=operator).status_code == 409
 
 
+def test_operator_quiet_survives_restart_without_restoring_activity(fleet, tokens, monkeypatch):
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    path = "/v1/pet/robot-01"
+    sound = {"kind": "sound_clap", "description": "A clap at my desk"}
+    with TestClient(create_app(fleet), headers=headers) as client:
+        client.post(f"{path}/start").raise_for_status()
+        client.post(f"{path}/quiet", json={"quiet": True}).raise_for_status()
+        client.post(f"{path}/pause").raise_for_status()
+        assert client.post(f"{path}/start").json()["manual_quiet"]
+        assert not client.post(f"{path}/sound-event", json=sound).json()["admitted"]
+
+    app = create_app(fleet)
+    with TestClient(app, headers=headers) as client:
+        rt = app.state.runtime
+        status = client.get(path).json()
+        assert status["manual_quiet"] and status["quiet"] and not status["enabled"]
+        assert not rt.coordinator.has_motion_authority("robot-01")
+        assert not client.get("/v1/pet/robot-02").json()["quiet"]
+        assert not client.get(f"{path}/core-memory").json()["core_facts"]
+        client.post(f"{path}/start").raise_for_status()
+        assert not client.post(f"{path}/sound-event", json=sound).json()["admitted"]
+        assert rt.conversation.speaker.spoken == []
+        request = {"robot_ids": ["robot-01", "robot-02"], "topic": "Hello", "utterances": 2}
+        response = client.post("/v1/conversation", json=request).raise_for_status()
+        assert [turn["robot_id"] for turn in response.json()["transcript"]] == request["robot_ids"]
+        # Only the explicit bit, never scheduled silence, survives the next restart.
+        monkeypatch.setattr("desk_robot.pet.quiet_hours_active", lambda _: True)
+        off = client.post(f"{path}/quiet", json={"quiet": False}).json()
+        assert not off["manual_quiet"] and off["quiet"]
+
+    monkeypatch.setattr("desk_robot.pet.quiet_hours_active", lambda _: False)
+    with TestClient(create_app(fleet), headers=headers) as client:
+        assert not client.get(path).json()["quiet"]
+        assert not client.post(f"{path}/start").json()["manual_quiet"]
+        assert client.post(f"{path}/sound-event", json=sound).json()["admitted"]
+
+
+def test_failed_operator_quiet_save_cannot_unsilence_or_acknowledge(fleet, tokens, monkeypatch):
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("private storage detail")
+
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    path = "/v1/pet/robot-01"
+    app = create_app(fleet)
+    with TestClient(app, headers=headers) as client:
+        monkeypatch.setattr(app.state.runtime.memory, "save_manual_quiet", fail)
+        for quiet in (True, False):
+            response = client.post(f"{path}/quiet", json={"quiet": quiet})
+            assert response.status_code == 409 and "private storage" not in response.text
+            assert client.get(path).json()["manual_quiet"]
+
+
+@pytest.mark.parametrize("older", [False, True])
+async def test_delayed_operator_quiet_save_cannot_overwrite_newer_choice(fleet, monkeypatch, older):
+    from threading import Event
+
+    from desk_robot.operations import OperationError
+    from desk_robot.runtime import Runtime
+
+    runtime = await Runtime.create(fleet)
+    rid = "robot-01"
+    save = runtime.memory.save_manual_quiet
+    entered, release = Event(), Event()
+
+    def gated(robot_id, quiet, *, can_commit):
+        if quiet is older:
+            entered.set()
+            assert release.wait(5)
+        save(robot_id, quiet, can_commit=can_commit)
+
+    monkeypatch.setattr(runtime.memory, "save_manual_quiet", gated)
+    pending = asyncio.create_task(runtime.pet.set_quiet(rid, older))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        assert (await runtime.pet.set_quiet(rid, not older))["manual_quiet"] is not older
+        release.set()
+        with pytest.raises(OperationError, match="superseded"):
+            await pending
+        assert runtime.pet.status(rid)["manual_quiet"] is not older
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        await runtime.close()
+    assert (rid in MemoryStore(fleet.memory_dir, [rid]).initial_manual_quiet) is not older
+
+
 async def test_touch_edge_from_real_body_status_creates_memory_and_proactive_reply(fleet, tmp_path):
     class TouchHead:
         def __init__(self):
