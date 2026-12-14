@@ -7,10 +7,10 @@ LiveTurns supplies the current turn/camera owner; Coordinator owns any motion ad
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable
 
-from .object_targets import ObjectOwner, ObjectQuery, ObjectTarget
+from .object_targets import MAX_SEARCH_HINT_AGE_US, ObjectOwner, ObjectQuery, ObjectTarget
 from .route_planner import (
     GridSnapshot,
     RouteRequest,
@@ -122,6 +122,15 @@ def propose_object_search(
         return _refuse(invalid)
     if not _has_search_hint(target):
         return _absent("no_same_map_last_seen_hint")
+    captured = target.hint_captured_us
+    if type(captured) is not int or not 0 <= captured <= now_us:
+        return _refuse("invalid_hint_capture")
+    expires = captured + MAX_SEARCH_HINT_AGE_US
+    if clock.last_clock_us >= expires:
+        return _refuse("search_hint_expired")
+    # Carry the hint limit through nested planning and route-step revalidation.
+    if expires < route_request.deadline_us:
+        route_request = replace(route_request, deadline_us=expires)
     invalid = _validate_viewpoints(viewpoints, object_query)
     if invalid is not None:
         return _refuse(invalid)

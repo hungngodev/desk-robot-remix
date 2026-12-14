@@ -24,7 +24,7 @@ def fixtures():
     target = ObjectTarget(
         "last_seen", "not_currently_confirmed", "robot-01", "key",
         "camera_seen", 1800000000.1, search_hint_mm=(120, 220),
-        request_fence=query,
+        request_fence=query, hint_captured_us=0,
     )
     grid = GridSnapshot(
         "robot-01", "origin-3", 8, "tag-4", "cal-5", 15, 15, 20,
@@ -181,6 +181,14 @@ def test_monotonic_rollback_and_deadline_expiry_are_finite_refusals():
     assert search(clock_us=lambda: 1_500_000).reason == "deadline_expired"
     assert search(clock_us=lambda: 1_400_000).reason == "map_expired"
     assert search(now_us=1_500_000).reason == "deadline_or_clock_invalid"
+
+
+@pytest.mark.parametrize("capture", [None, True, -1, 0.0, 1_000_001])
+def test_search_rejects_missing_or_invalid_hint_capture(capture):
+    target = replace(fixtures()[5], hint_captured_us=capture)
+    result = search(target=target, clock_us=lambda: 1_000_002)
+    assert result.reason == "invalid_hint_capture"
+    assert result.considered == 0 and result.route is None
 
 
 def test_no_clock_or_owner_callback_never_proposes_motion():

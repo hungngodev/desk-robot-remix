@@ -106,6 +106,60 @@ def test_occluded_target_proposal_requires_supported_route(navigation_replay, ba
         assert search.route is None
 
 
+@pytest.mark.parametrize("crossing", ["none", "before", "during", "after"])
+def test_search_cannot_outlive_the_original_capture(navigation_replay, monkeypatch, crossing):
+    from desk_robot import object_search
+
+    query, owner, seen, grid, request, envelope, view = navigation_replay
+    expiry = 31_000_000
+    now = expiry - 1
+    seen = replace(seen, captured_us=1_000_000, receipt_us=30_850_000)
+    query = replace(query, created_us=30_900_000, deadline_us=32_000_000)
+    request = replace(request, deadline_us=query.deadline_us)
+    grid = replace(grid, observed_at_us=30_800_000, expires_at_us=31_500_000)
+    target = resolve_object_target(query, owner, [seen], now_us=now)
+    assert target.search_hint_mm == seen.floor_mm
+    assert resolve_object_target(query, owner, [seen], now_us=expiry).search_hint_mm is None
+
+    def plan(*args, **kwargs):
+        nonlocal now
+        if crossing == "during":
+            now = expiry
+        route = plan_route(*args, **kwargs)
+        if crossing == "after":
+            now = expiry
+        return route
+
+    monkeypatch.setattr(object_search, "plan_route", plan)
+    if crossing == "before":
+        now = expiry
+    search = propose_object_search(
+        grid, request, envelope, query, owner, target, (view,),
+        now_us=now, clock_us=lambda: now, request_is_current=lambda: True,
+    )
+    assert not search.may_execute and not search.arrived
+    if crossing != "none":
+        assert search.route is None and search.status == "rejected"
+        assert search.considered == (0 if crossing == "before" else 1)
+        return
+
+    route = search.route
+    assert route is not None and not route.may_execute
+    assert route.valid_until_us == expiry
+    for at in (expiry - 1, expiry):
+        assert revalidate_route_step(
+            grid, route, envelope, start=route.cells[0], heading=request.heading,
+            goal=route.cells[1], now_us=at,
+        ) is (at < expiry)
+    later = replace(seen, captured_us=2_000_000, frame_seq=24)
+    new_target = resolve_object_target(query, owner, [seen, later], now_us=expiry)
+    recovered = propose_object_search(
+        grid, request, envelope, query, owner, new_target, (view,),
+        now_us=expiry, clock_us=lambda: expiry, request_is_current=lambda: True,
+    )
+    assert recovered.route is not None and recovered.route.valid_until_us == grid.expires_at_us
+
+
 @pytest.mark.parametrize("negative", ["contradiction", "foreign", "low_confidence"])
 def test_unqualified_observations_never_propose_a_viewpoint(navigation_replay, negative):
     _, _, seen, _, _, _, _ = navigation_replay

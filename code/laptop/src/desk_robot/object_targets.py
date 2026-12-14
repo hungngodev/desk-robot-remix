@@ -93,6 +93,8 @@ class ObjectTarget:
     # Bind a resolved target to the exact request. A historical floor hint
     # alone does not authorize reuse after another turn, map or camera grant.
     request_fence: ObjectQuery | None = None
+    # Same-host monotonic capture time, only for a qualified historical hint.
+    hint_captured_us: int | None = None
 
 
 def _identity(value: object) -> bool:
@@ -175,7 +177,10 @@ def _result(
                         selected.source if selected else None,
                         selected.seen_at_wall_s if selected else None,
                         confirmed, hint,
-                        request_fence=query if status != "rejected" else None)
+                        request_fence=query if status != "rejected" else None,
+                        hint_captured_us=(
+                            selected.captured_us if hint is not None and selected else None
+                        ))
 
 
 def _request_rejection(
