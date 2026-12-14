@@ -9,8 +9,6 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
-import desk_robot_native_omni as native_mod
-import desk_robot_voice_intents as intents_mod
 import pytest
 from desk_robot.api_native_omni_routes import _native_frame_metadata
 from desk_robot.api_readonly_planner import _plan_response
@@ -20,6 +18,7 @@ from desk_robot.multimodal import CameraEvidence, MultimodalOrchestrator
 
 @pytest.fixture(autouse=True)
 def _stub_bridge(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "laptop/server/overlay"))
     fake_bridge = SimpleNamespace(
         connections={},
         robot_for_device=lambda dev: "robot-01" if dev == "mac-01" else None,
@@ -110,6 +109,8 @@ async def test_native_live_frames_and_metadata_expire_across_mac_sleep():
 
 
 async def test_native_session_rejects_suspended_video_append_and_tracks_forwarded_only():
+    import desk_robot_native_omni as native_mod
+
     conn = _make_conn()
     session = native_mod.NativeOmniSession(
         conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
@@ -154,6 +155,8 @@ async def test_native_session_rejects_suspended_video_append_and_tracks_forwarde
     ("How do I charge you? Hey Pip, check your battery.", ("power-status",)),
 ])
 def test_intent_precedence_and_coordinated_howto_filtering(utterance, expected_routes):
+    import desk_robot_voice_intents as intents_mod
+
     # #1208 & #1220
     routed = intents_mod.native_readonly_requests(
         utterance, robot_name="Pip", fleet_names=("Pip", "Dot"),
@@ -162,6 +165,9 @@ def test_intent_precedence_and_coordinated_howto_filtering(utterance, expected_r
 
 
 def test_addressed_prefix_stripping_recall_and_visual_followups():
+    import desk_robot_native_omni as native_mod
+    import desk_robot_voice_intents as intents_mod
+
     # #1211: strip only own leading vocative cleanly without casefold slicing corruption.
     res = intents_mod.native_readonly_request(
         "Hey Pip, Do you remember the Đàn Tranh?",
@@ -222,6 +228,8 @@ def test_planner_and_bridge_share_240_char_recall_bound(length, monkeypatch):
 
 
 def test_long_asr_intro_forwards_routed_final_question_and_clears_sample_times():
+    import desk_robot_native_omni as native_mod
+
     # #1231 & #1218
     intro = "I was working on my robot and noticed some keys. " * 12
     tail = "Can you look around and check your battery status?"
