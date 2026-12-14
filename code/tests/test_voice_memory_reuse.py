@@ -680,14 +680,13 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
             start=noop, close=noop,
         )
 
-    first = runtime()
-    with TestClient(create_app(settings, runtime=first)) as client:
+    def retain(client, digit, text):
         stamp = time.monotonic_ns() // 1000
         heard = client.post(
             f"/v1/pet/{robot.id}/omni-heard", headers=headers,
             json={
-                "event_id": "omni_" + "a" * 12 + "_" + "b" * 20,
-                "transcript": "Do you remember the red mug?",
+                "event_id": "omni_" + "a" * 12 + "_" + digit * 20,
+                "transcript": text,
                 "accepted_at_us": stamp,
                 "audio_committed_at_us": stamp,
             },
@@ -695,6 +694,26 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         assert heard.status_code == 200
         assert heard.json()["episode_persisted"] is True
         assert heard.json()["speaker_identity_verified"] is False
+
+    def recall(client, topic):
+        response = client.get(f"/v1/pet/{robot.id}/voice-context", headers=headers, params={
+            "query": f"What did I tell you about my {topic}?",
+        })
+        assert response.status_code == 200
+        return response.json()
+
+    first = runtime()
+    with TestClient(create_app(settings, runtime=first)) as client:
+        retain(client, "b", "Do you remember the red mug?")
+        retain(client, "c", "I left my umbrella on the porch.")
+
+    with TestClient(create_app(settings, runtime=runtime())) as client:
+        for topic in (
+            "human resources interview", "engineering interview", "ASR project", "TTS project",
+        ):
+            assert recall(client, topic)["matched"] is False
+        retain(client, "d", "My human resources interview is on Friday.")
+        retain(client, "e", "My ASR project starts Saturday.")
 
     second = runtime()
     assert second.memory is not first.memory
@@ -712,6 +731,13 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         assert same.json()["matched"] is True
         assert same.json()["memories"][0]["source_robot"] == robot.id
         assert same.json()["memories"][0]["kind"] == "heard_human"
+        for topic, spoken in (
+            ("umbrella", "I left my umbrella on the porch."),
+            ("human resources interview", "My human resources interview is on Friday."),
+            ("ASR project", "My ASR project starts Saturday."),
+        ):
+            memory, = recall(client, topic)["memories"]
+            assert memory["summary"] == "Someone spoke (uncertain ASR): " + spoken
         unrelated = client.get(path, headers=headers, params={
             "query": "What do you remember about my violin?",
         })
@@ -731,6 +757,31 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
         assert disabled.json()["untrusted_historical_evidence"] == {
             "core": "", "recent": "",
         }
+
+
+def test_transcript_search_preserves_categories_and_authored_labels(tmp_path):
+    from desk_robot.memory import MemoryStore
+
+    local, peer = "robot-01", "robot-02"
+    store = MemoryStore(tmp_path, [local, peer])
+    label = "Someone spoke (uncertain ASR): "
+    for event, text, source, token in (
+        ("native", "Umbrella", local, "a" * 32),
+        ("quoted", label + "Actual quote", local, "b" * 32),
+        ("corrected", "Original", local, "c" * 32),
+        ("literal", "Example", local, None),
+        ("relayed", "Peer example", peer, None),
+    ):
+        assert store.remember(local, event, label + text, kind="heard_human",
+                              source_robot=source, witnessed=source == local, insert_token=token)
+    assert store.correct_episode(local, "corrected", label + "Handwritten example")
+    assert {m.event_id for m in store.search(local, "ASR")} == {
+        "quoted", "corrected", "literal", "relayed",
+    }
+    assert {m.event_id for m in store.search(local, "heard_human", own_only=True)} == {
+        "native", "quoted", "corrected", "literal",
+    }
+
 
 def test_trimmed_memory_is_unavailable_in_mac_and_native_facts(
     settings, tokens, tmp_path, monkeypatch,

@@ -21,6 +21,7 @@ from .api_ingress import require_configured_robot
 from .brain_context import compose_brain_context
 from .config import Settings
 from .controller import OperationError
+from .memory import HEARD_TRANSCRIPT_PREFIX
 from .sensor_event_contract import is_finite_number
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 
@@ -386,7 +387,7 @@ def register_native_omni_routes(
                     if audio_wall is not None:
                         added = memory.remember(
                             robot_id, request.event_id,
-                            "Someone spoke (uncertain ASR): " + spoken[:240],
+                            HEARD_TRANSCRIPT_PREFIX + spoken[:240],
                             observed_at=audio_wall,
                             kind="heard_human", source_robot=robot_id,
                             witnessed=True, confidence=0.6, insert_token=insert_token,
@@ -468,9 +469,7 @@ def register_native_omni_routes(
                 and episode.kind == "heard_human"
                 and episode.source_robot == robot_id
                 and episode.witnessed is True
-                and episode.summary == (
-                    "Someone spoke (uncertain ASR): " + spoken[:240]
-                )
+                and episode.summary == HEARD_TRANSCRIPT_PREFIX + spoken[:240]
             )
         return {
             "robot_id": robot_id, "stored": inserted,

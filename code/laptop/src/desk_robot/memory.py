@@ -41,6 +41,7 @@ _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 FICTIONAL_MEMORY_KINDS = ("dream", "fictional_dream")
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
 
+HEARD_TRANSCRIPT_PREFIX = "Someone spoke (uncertain ASR): "
 SENT_HISTORY_WINDOW_S = 3600
 
 # Every retained operator edit ID is an exact cross-restart replay prohibition.
@@ -222,6 +223,21 @@ def _validate_memory_text(
 
 
 _SearchRow = tuple[object, ...]
+
+
+def _transcript_hit(robot_id: str, row: _SearchRow) -> bool:
+    """Require a summary hit outside any known generated transcript label."""
+    _, source, witnessed, kind, summary, _, _, _, edited, receipt, marked = row
+    if kind != "heard_human":
+        return True
+    if not isinstance(summary, str) or not isinstance(marked, str):
+        return False
+    if (source == robot_id and witnessed and not edited and isinstance(receipt, str)
+            and receipt.startswith("insert:") and _RELAY_TOKEN.fullmatch(receipt[7:])):
+        summary = summary.removeprefix(HEARD_TRANSCRIPT_PREFIX)
+    # FTS5 appends a forbidden control character after each match. A hit
+    # only in the kind or generated label leaves the entire utterance intact.
+    return not marked.endswith(summary)
 
 
 def _require_patched_wal_runtime() -> None:
@@ -1465,7 +1481,10 @@ class MemoryStore:
                 rows = db.execute(
                     """SELECT m.event_id,m.source_robot,m.witnessed,m.kind,m.summary,
                               m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5),
-                              COALESCE(m.operator_edited,0)
+                              COALESCE(m.operator_edited,0),
+                              CASE WHEN m.kind='heard_human' THEN m.relay_token END,
+                              CASE WHEN m.kind='heard_human'
+                                   THEN highlight(memories_fts,0,'',char(31)) END
                        FROM memories_fts
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ? AND m.witnessed=1 AND m.source_robot=?
@@ -1477,13 +1496,18 @@ class MemoryStore:
                 rows = db.execute(
                     """SELECT m.event_id,m.source_robot,m.witnessed,m.kind,m.summary,
                               m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5),
-                              COALESCE(m.operator_edited,0)
+                              COALESCE(m.operator_edited,0),
+                              CASE WHEN m.kind='heard_human' THEN m.relay_token END,
+                              CASE WHEN m.kind='heard_human'
+                                   THEN highlight(memories_fts,0,'',char(31)) END
                        FROM memories_fts
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ?
                        AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
                     (expression, speech_scope),
                 ).fetchall()
+        category = query.strip().casefold() == "heard_human"
+        rows = [row[:-2] for row in rows if category or _transcript_hit(robot_id, row)]
         return _rank_search_rows(
             robot_id, rows, now=time.time(), limit=limit, own_only=own_only, query=query,
         )
