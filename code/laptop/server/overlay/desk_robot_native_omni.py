@@ -1092,14 +1092,16 @@ class NativeOmniSession:
     async def _load_private_persona(self, http: aiohttp.ClientSession) -> None:
         """Ask the existing Mac authority for THIS robot's voice style.
 
-        Old memories are only included when the operator separately enabled
-        voice memory tools in local.toml. An unreachable or rejecting Mac
+        Startup uses no historical text. An unreachable or rejecting Mac
         authority is NOT a valid grant to stream private audio to a model.
         """
         url = _pet_coordinator_url(self.robot, "omni-context")
         try:
             async with http.get(
-                url, headers={"Authorization": f"Bearer {self.token}"},
+                url, headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "X-Desk-Robot-Omni-Context": "policy-only",
+                },
                 timeout=aiohttp.ClientTimeout(total=1.5),
             ) as reply:
                 if reply.status != 200:
