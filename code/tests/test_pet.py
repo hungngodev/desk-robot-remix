@@ -4746,6 +4746,124 @@ async def test_touch_persistence_cannot_renew_initiative_receipt(
         await pet.close()
 
 
+@pytest.mark.parametrize(("raw", "taps", "holds", "start"), [
+    (19, 18, 1, 0), (20, 19, 1, 0), (21, 20, 1, 0), (0, 0, 21, 0),
+    (21, 21, 0, 0), (21, 20, 1, 0xffffffff),
+])
+async def test_touch_backlog_retires_only_preexisting_speech(
+    fleet, tmp_path, raw, taps, holds, start,
+):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            entered.set()
+            await release.wait()
+            return {"action": "speak", "text": "Want a tiny desk break?", "tool": "none"}
+
+    robot = "robot-01"
+    touch = dict(count=start, tap_count=start, double_count=0, hold_count=start)
+    stops = []
+
+    async def status():
+        return {"robot_id": robot, "imu": {"boot_id": 7}, "touch": touch}
+
+    async def stop(robot_id):
+        stops.append(robot_id)
+
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    speaker = SimulatedSpeaker()
+    pet = PetController(
+        fleet, {robot: SimpleNamespace(status=status)},
+        Conversation(fleet, Chat(), speaker, memory=memory), memory, KeyScene(),
+        speech_cooldown=0, interaction_cooldown=0, on_local_fault=stop,
+    )
+    pet.coordinator_jobs = {"active": SimpleNamespace(robot_id=robot, state="running")}
+    state = pet.states[robot]
+    state.enabled, state.generation = True, 9
+    try:
+        await pet._touch_from_body(robot, 9)
+        pet._reconsider_activity()
+        pending = pet._speech_task
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        touch.update(count=(start + raw) & 0xffffffff, tap_count=(start + taps) & 0xffffffff,
+                     hold_count=(start + holds) & 0xffffffff)
+        await pet._touch_from_body(robot, 9)
+        await pet._touch_from_body(robot, 9)  # exact replay
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+        assert stops == [robot]
+        assert len(speaker.spoken) == (0 if holds else 1)
+        assert pending.cancelled() is bool(holds)
+        overflow = max(raw, taps, holds) > 20
+        assert state.quiet is (bool(holds) and not overflow)
+        if overflow:
+            assert not any(m.kind.startswith("touch_") for m in memory.recent(robot))
+        if overflow and holds:
+            assert state.last_initiative_suppression == "touch_hold_freshness_unknown"
+            assert state.suppressed == 1
+            touch["count"] += 1
+            touch["tap_count"] += 1
+            await pet._touch_from_body(robot, 9)
+            await asyncio.wait_for(pet._speech_task, timeout=2)
+            assert len(speaker.spoken) == 1 and stops == [robot, robot]
+    finally:
+        release.set()
+        await pet.close()
+
+
+@pytest.mark.parametrize("quiet", [None, "manual", "scheduled"])
+async def test_undated_hold_fences_same_tick_without_changing_quiet_or_later_speech(
+    fleet, tmp_path, monkeypatch, quiet,
+):
+    robot = "robot-01"
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stop(robot_id):
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr("desk_robot.pet.quiet_hours_active", lambda _: quiet == "scheduled")
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), on_local_fault=stop,
+    )
+    state = pet.states[robot]
+    state.enabled, state.generation = True, 9
+    await pet.set_quiet(robot, quiet == "manual")
+    pet.coordinator_jobs = {"active": SimpleNamespace(robot_id=robot, state="running")}
+    touch = dict(count=0, tap_count=0, double_count=0, hold_count=0)
+    body = {"imu": {"boot_id": 7}, "touch": touch}
+    tick = time.monotonic()
+    await pet._observe_touch(robot, 9, body, received_at=tick)
+    touch.update(count=21, tap_count=20, hold_count=1)
+    first = asyncio.create_task(entered.wait())
+    pet._speech_task, pet._speech_participants = first, {robot}
+    fresh = asyncio.Event()
+    try:
+        with monkeypatch.context() as frozen:
+            frozen.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: tick))
+            task = asyncio.create_task(pet._observe_touch(robot, 9, body, received_at=tick))
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            assert state.quiet_changed_at > tick
+        await first
+        # A new owner can replace the old task while the stop callback is suspended.
+        later = asyncio.create_task(fresh.wait())
+        pet._speech_task = later
+        release.set()
+        await asyncio.wait_for(task, timeout=2)
+        assert not later.done()
+        status = pet.status(robot)
+        assert status["manual_quiet"] is (quiet == "manual")
+        assert status["quiet_hours_active"] is (quiet == "scheduled")
+    finally:
+        release.set()
+        fresh.set()
+        await asyncio.gather(task, first, pet._speech_task, return_exceptions=True)
+        await pet.close()
+
+
 @pytest.mark.parametrize("store_error", [None, OSError, sqlite3.OperationalError])
 @pytest.mark.parametrize(("edge", "blocked_kind", "armed"), [
     ("touch", "petting_zone", True),

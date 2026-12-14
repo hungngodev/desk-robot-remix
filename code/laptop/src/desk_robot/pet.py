@@ -3555,11 +3555,31 @@ class PetController:
                     return  # an older same-count report must not rewind gestures
             state.last_touch_count = count
             state.last_touch_events = counters
+            overflow = raw_delta > 20 or any(delta > 20 for delta in deltas.values())
+            pending = None
+            if overflow and deltas["hold_count"]:
+                # An undated hold cannot set manual quiet. Fence optional work
+                # through this tick, including this batch, before STOP can yield.
+                state.quiet_changed_at = math.nextafter(time.monotonic(), math.inf)
+                if robot_id in self._speech_participants:
+                    pending = self._speech_task
+                reason = "touch_hold_freshness_unknown"
+                if pending is not None or state.deferred_speech_candidate is not None:
+                    state.suppress_initiative(reason)
+                else:
+                    state.last_initiative_gate_reason = reason
+                self._clear_deferred_speech(state)
             if raw_delta > 0 or any(deltas[key] > 0 for key in keys):
                 await self._notify_touch_safety_stop(robot_id, generation)
-            if raw_delta > 20 or any(
-                delta > 20 for delta in deltas.values()
-            ):
+            if overflow:
+                if (pending is not None and pending is self._speech_task
+                        and state.enabled and state.generation == generation and not self._closed):
+                    try:
+                        await self._cancel_speech(robot_id)
+                    except (TimeoutError, RuntimeError) as exc:
+                        if batch is None:
+                            raise
+                        batch.cleanup_errors.append(exc)
                 return  # skip an excessive forward backlog without replay
             for key, kind, phrase in (
                 ("hold_count", "touch_hold", "Someone has held my touch pad"),
