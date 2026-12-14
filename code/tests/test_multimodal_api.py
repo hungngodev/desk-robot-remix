@@ -1580,6 +1580,77 @@ def test_native_asr_memory_requires_independent_consent_and_deduplicates(
         assert client.post(url, headers=tool, json=request).status_code == 403
 
 
+@pytest.mark.parametrize("audio_age,accepted_age", [(5, 3), (5, 1), (0, 0), (90, 3)])
+def test_delayed_asr_keeps_audio_commit_order_after_reopening_memory(
+    settings, tokens, tmp_path, monkeypatch, audio_age, accepted_age,
+):
+    from types import SimpleNamespace
+
+    from desk_robot import api_native_omni_routes, config, memory
+    from desk_robot.memory import MemoryStore
+
+    # Both grants predate the audio. The route and SQLite share the clock,
+    # but the writer runs seven seconds after HTTP receipt.
+    now, wall = 10, 1_750_000_000
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: wall + now - 110)
+    for module in (config, api_native_omni_routes, memory):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(api_native_omni_routes, "_wall_time", clock.time, raising=False)
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    now = 110
+    ids = [r.id for r in settings.robots]
+    robot = ids[0]
+    store = MemoryStore(tmp_path / "private", ids)
+    assert store.remember(
+        robot, "shelf", "A book is on the shelf.", kind="object", source_robot=robot,
+        witnessed=True, observed_at=wall - 2,
+    )
+    original = store.remember
+
+    def delayed_write(*args, **kwargs):
+        nonlocal now
+        now += 7
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "remember", delayed_write)
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        memory=store, coordinator=SimpleNamespace(robot=settings.robot),
+        conversation=SimpleNamespace(_private_memory_generation={robot: 0}),
+        _voice_turn_generations={robot: 3}, start=noop, close=noop,
+    )
+    event_id = "omni_" + "a" * 12 + "_" + "b" * 20
+    request = {
+        "event_id": event_id, "transcript": "Put the book on the desk.",
+        "accepted_at_us": (now - accepted_age) * 1_000_000,
+        "audio_committed_at_us": (now - audio_age) * 1_000_000,
+        "voice_turn_generation": 3,
+    }
+    path = f"/v1/pet/{robot}"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime), headers=headers) as client:
+        posted = client.post(path + "/omni-heard", json=request)
+        assert posted.status_code == 200 and posted.json()["episode_persisted"] is True
+        runtime.memory = MemoryStore(store.root, ids)
+        replay = client.post(path + "/omni-heard", json={
+            **request, "audio_committed_at_us": now * 1_000_000, "accepted_at_us": now * 1_000_000,
+        })
+        assert replay.status_code == 200 and replay.json()["stored"] is False
+        expected = [("shelf", wall - 2), (event_id, wall - audio_age)]
+        if audio_age < 2:
+            expected.reverse()
+        assert [(m.event_id, m.observed_at) for m in runtime.memory.recent(robot)] == expected
+        recall = client.get(path + "/voice-context")
+        assert recall.status_code == 200
+        rows = recall.json()["memories"]
+        assert [(r["event_id"], r["observed_at"]) for r in rows] == expected
+
+
 def test_native_asr_tombstone_and_immediate_eviction_do_not_claim_persistence(
     settings, tokens, tmp_path,
 ):

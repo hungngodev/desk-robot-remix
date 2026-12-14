@@ -23,6 +23,7 @@ from .config import Settings
 from .controller import OperationError
 from .sensor_event_contract import is_finite_number
 
+_wall_time = time.time
 _UNTRACKED_GENERATIONS = object()
 
 
@@ -325,6 +326,12 @@ def register_native_omni_routes(
                 int(settings.transcript_consent_started_at * 1_000_000),
             )
         )
+        # Estimate the Mac audio commit's wall time before queuing SQLite.
+        # Neither transcript acceptance nor a delayed write dates the speech.
+        audio_wall = (
+            _wall_time() - (time.monotonic() - audio_at)
+            if memory_opt_in and source_within_storage_grants and audio_at is not None else None
+        )
         memory_grant = settings.transcript_consent_generation if memory_opt_in else None
         parent_memory_grant = (
             settings.voice_memory_consent_generation if memory_opt_in else None
@@ -353,10 +360,11 @@ def register_native_omni_routes(
                 added = False
                 retained_episode = None
                 try:
-                    if source_within_storage_grants:
+                    if audio_wall is not None:
                         added = memory.remember(
                             robot_id, request.event_id,
                             "Someone spoke (uncertain ASR): " + spoken[:240],
+                            observed_at=audio_wall,
                             kind="heard_human", source_robot=robot_id,
                             witnessed=True, confidence=0.6, insert_token=insert_token,
                         )
