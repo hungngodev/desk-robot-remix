@@ -187,7 +187,8 @@ def test_consent_revocation_blocks_live_and_private_recall():
 
 def test_newer_user_report_does_not_become_camera_fact_or_metric_goal():
     _, _, seen = fixtures()
-    report = ObjectEvidence("robot-01", "key", "user_reported", 1800000001.0)
+    report = ObjectEvidence("robot-01", "key", "user_reported", 1800000001.0,
+                            host_boot_id=seen.host_boot_id, reported_us=101)
     result = resolve([replace(seen, receipt_us=100, captured_us=100), report])
     assert result.status == "user_reported"
     assert result.source == "user_reported"
@@ -200,7 +201,8 @@ def test_newer_witnessed_candy_beats_old_user_report():
     candy_q = replace(q, label="wrapped candy")
     candy = replace(seen, label="wrapped candy", receipt_us=200_000,
                     captured_us=200_000)
-    report = ObjectEvidence("robot-01", "wrapped candy", "user_reported", 1700000000.0)
+    report = ObjectEvidence("robot-01", "wrapped candy", "user_reported", 1700000000.0,
+                            host_boot_id=seen.host_boot_id, reported_us=100_000)
     result = resolve([candy, report], query=candy_q)
     assert result.status == "last_seen"
     assert result.source == "camera_seen"
@@ -506,23 +508,43 @@ def test_historical_stream_selection_uses_unique_capture_time(capture):
         assert not result.arrived and not result.may_execute
 
 
-@pytest.mark.parametrize("wall_time", [1800000000.1, 1800000001.0])
-def test_user_report_must_strictly_postdate_all_unordered_history(wall_time):
+def test_report_cannot_be_ordered_by_wall_against_incomparable_history():
     query, _, seen = fixtures()
-    first = replace(seen, host_boot_id="prior-one")
-    second = replace(seen, host_boot_id="prior-two")
-    report = ObjectEvidence(query.robot_id, query.label, "user_reported", wall_time)
-    for rows in ([first, report, second], [second, first, report]):
+    legacy = ObjectEvidence(query.robot_id, query.label, "user_reported", 1800000001.0)
+    assert resolve([legacy]).status == "user_reported"
+    report = replace(legacy, host_boot_id=query.host_boot_id, reported_us=970_000)
+    prior = replace(seen, host_boot_id="prior-one")
+    for rows in (
+        [seen, legacy],
+        [prior, report, replace(seen, host_boot_id="prior-two")],
+        [prior, seen, report],
+        [seen, replace(report, host_boot_id="prior-one")],
+        [seen, replace(report, reported_us=1_300_002)],
+        [replace(seen, captured_us=None), report],
+    ):
+        for order in (rows, rows[::-1]):
+            result = resolve(order, now_us=1_300_001)
+            assert (result.status, result.reason) == ("last_seen", "historical_order_uncertain")
+            assert result.request_fence == query
+            assert result.source is None and result.seen_at_wall_s is None
+            assert result.confirmed_floor_mm is None and result.search_hint_mm is None
+            assert not result.arrived and not result.may_execute
+
+
+def test_unique_latest_report_keeps_its_description_but_not_camera_authority():
+    query, _, seen = fixtures()
+    older = ObjectEvidence(query.robot_id, query.label, "user_reported", 1800000001.0,
+                           host_boot_id=query.host_boot_id, reported_us=960_000)
+    newer = replace(older, reported_us=970_000, seen_at_wall_s=1799999990.0)
+    for rows in ([older, newer], [newer, older]):
         result = resolve(rows)
-        expected = (
-            ("user_reported", "unverified_user_location")
-            if wall_time > seen.seen_at_wall_s
-            else ("last_seen", "historical_order_uncertain")
-        )
-        assert (result.status, result.reason) == expected
-        assert result.request_fence == query
+        assert (result.status, result.seen_at_wall_s) == ("user_reported", newer.seen_at_wall_s)
         assert result.confirmed_floor_mm is None and result.search_hint_mm is None
         assert not result.arrived and not result.may_execute
+        assert resolve([seen, *rows]).status == "current_sighting"
+    tied = resolve([newer, replace(older, reported_us=newer.reported_us)])
+    assert (tied.status, tied.reason) == ("unknown", "historical_order_uncertain")
+    assert tied.seen_at_wall_s is None and tied.search_hint_mm is None
 
 
 @pytest.mark.parametrize("value", [object(), "bad\x00id", "x" * 97])

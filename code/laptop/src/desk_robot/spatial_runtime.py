@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .config import Settings
 from .memory import MemoryStore
@@ -462,6 +462,12 @@ class SpatialRuntime:
             )
         ):
             return False
+        if evidence.reported_us is not None:
+            return False  # Only this owner may stamp a correction.
+        if evidence.source == "user_reported":
+            if evidence.host_boot_id is not None:
+                return False
+            evidence = replace(evidence, host_boot_id=self.host_boot_id, reported_us=self.now_us())
         state.observations.append(evidence)
         if len(state.observations) > 64:
             state.observations = state.observations[-64:]

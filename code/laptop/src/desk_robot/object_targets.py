@@ -76,6 +76,8 @@ class ObjectEvidence:
     # Original capture mapped to the same Mac monotonic host boot. Legacy
     # receipt-only evidence may be historical but never a current sighting.
     captured_us: int | None = None
+    # Mac admission time for a human correction, never a camera receipt.
+    reported_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -140,11 +142,13 @@ def valid_object_evidence(e: object) -> bool:
         return False
     if e.source == "user_reported":
         # A human report never silently acquires a camera, pose or metric proof.
-        return (e.receipt_us is None and e.captured_us is None and e.camera_boot is None
-                and e.host_boot_id is None and e.camera_grant is None
+        ordered = (_identity(e.host_boot_id) and type(e.reported_us) is int and e.reported_us >= 0)
+        legacy = e.host_boot_id is None and e.reported_us is None
+        return ((ordered or legacy) and e.receipt_us is None and e.captured_us is None
+                and e.camera_boot is None and e.camera_grant is None
                 and e.frame_seq is None and e.floor_mm is None
                 and e.projection_qualified is False)
-    return (type(e.receipt_us) is int and e.receipt_us >= 0
+    return (e.reported_us is None and type(e.receipt_us) is int and e.receipt_us >= 0
             and (e.captured_us is None or
                  (type(e.captured_us) is int and 0 <= e.captured_us <= e.receipt_us))
             and type(e.camera_boot) is int and 0 <= e.camera_boot <= 0xFFFFFFFF
@@ -292,9 +296,7 @@ def _resolve_current(
     return _result(query, "current_sighting", "fresh_view_no_metric_projection", latest_seen)
 
 
-def _historical_candidates(
-    seen: list[ObjectEvidence], query: ObjectQuery,
-) -> list[ObjectEvidence]:
+def _historical_candidates(seen: list[ObjectEvidence]) -> list[ObjectEvidence]:
     # Historical observations cannot prove where a moved/hidden target is now.
     # A later user correction takes precedence but stays explicitly reported.
     # Wall time is descriptive and may jump backwards. Select the latest
@@ -310,25 +312,21 @@ def _historical_candidates(
                                        previous.seen_at_wall_s):
             streams[stream] = observation
 
-    candidates = list(streams.values())
-    # Evidence from the running host postdates prior host boots. Never compare
-    # monotonic timestamps across distinct host boots.
-    current_host = [e for e in candidates if e.host_boot_id == query.host_boot_id]
-    if current_host:
-        candidates = current_host
-    return candidates
+    return list(streams.values())
 
 
 def _select_past(candidates: list[ObjectEvidence]) -> ObjectEvidence | None:
-    past = candidates[0] if len(candidates) == 1 else None
-    if (len(candidates) > 1
-            and len({e.host_boot_id for e in candidates}) == 1
-            and all(e.captured_us is not None for e in candidates)):
-        latest_capture = max(e.captured_us for e in candidates)
-        latest = [e for e in candidates if e.captured_us == latest_capture]
-        if len(latest) == 1:
-            past = latest[0]
-    return past
+    if len(candidates) == 1:
+        return candidates[0]
+    if len({e.host_boot_id for e in candidates}) != 1:
+        return None
+    # A late inference result must not overtake a correction made after capture.
+    times = [e.reported_us if e.source == "user_reported" else e.captured_us
+             for e in candidates]
+    if None in times:
+        return None
+    latest = max(times)
+    return candidates[times.index(latest)] if times.count(latest) == 1 else None
 
 
 def _resolve_past(
@@ -355,21 +353,24 @@ def _resolve_history(
     query: ObjectQuery, seen: list[ObjectEvidence], reports: list[ObjectEvidence],
     absent_frames: set[tuple], latest_absent: ObjectEvidence | None, now_us: int,
 ) -> ObjectTarget:
-    candidates = _historical_candidates(seen, query)
+    candidates = _historical_candidates(seen)
+    if reports:
+        candidates.extend(reports)
+    else:
+        # Camera-only history prefers the running host to prior boots.
+        current_host = [e for e in candidates if e.host_boot_id == query.host_boot_id]
+        if current_host:
+            candidates = current_host
+    if not candidates:
+        return _result(query, "unknown", "no_qualified_observation")
     past = _select_past(candidates)
-    report = max(reports, key=lambda e: e.seen_at_wall_s, default=None)
-    if candidates and past is None:
-        if report is not None and all(
-                report.seen_at_wall_s > e.seen_at_wall_s for e in seen):
-            return _result(query, "user_reported", "unverified_user_location", report)
-        # No uniquely ordered historical view: do not invent its timestamp or
-        # pass an arbitrary metric search hint to the route planner.
-        return _result(query, "last_seen", "historical_order_uncertain")
-    if report is not None and (past is None or report.seen_at_wall_s > past.seen_at_wall_s):
-        return _result(query, "user_reported", "unverified_user_location", report)
-    if past is not None:
-        return _resolve_past(query, past, seen, absent_frames, latest_absent, now_us)
-    return _result(query, "unknown", "no_qualified_observation")
+    if past is None or (past.host_boot_id == query.host_boot_id
+                        and past.reported_us is not None and past.reported_us > now_us):
+        # Never fall back to a metric hint when a correction cannot be ordered.
+        return _result(query, "last_seen" if seen else "unknown", "historical_order_uncertain")
+    if past.source == "user_reported":
+        return _result(query, "user_reported", "unverified_user_location", past)
+    return _resolve_past(query, past, seen, absent_frames, latest_absent, now_us)
 
 
 def resolve_object_target(
