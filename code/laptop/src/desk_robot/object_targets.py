@@ -241,9 +241,28 @@ def _fresh(
             and now_us - e.captured_us <= fresh_us)
 
 
-def _frame_identity(e: ObjectEvidence) -> tuple:
-    return (e.host_boot_id, e.camera_boot, e.camera_grant, e.frame_seq,
+def _frame_scope(e: ObjectEvidence) -> tuple:
+    return (e.host_boot_id, e.camera_boot, e.camera_grant,
             e.origin_id, e.epoch, e.anchor_id, e.calibration_id)
+
+
+def _frame_identity(e: ObjectEvidence) -> tuple:
+    return _frame_scope(e), e.frame_seq
+
+
+def _capture_conflicts(records: list[ObjectEvidence]) -> dict[tuple, int]:
+    # One acquisition time per frame, even across late, negative or uncertain
+    # detections. A missing legacy time gives no basis for comparison.
+    captures: dict[tuple, int] = {}
+    conflicts: dict[tuple, int] = {}
+    for e in records:
+        if e.captured_us is None:
+            continue
+        frame = _frame_identity(e)
+        if captures.setdefault(frame, e.captured_us) != e.captured_us:
+            scope, seq = frame
+            conflicts[scope] = max(conflicts.get(scope, 0), seq)
+    return conflicts
 
 
 def _projected_locations(selected: ObjectEvidence, candidates: list[ObjectEvidence]) -> set:
@@ -396,9 +415,15 @@ def resolve_object_target(
         return _result(query, "rejected", rejection)
 
     records = _matching_records(query, evidence, now_us)
+    conflicts = _capture_conflicts(records)
     seen = [e for e in records if e.source == "camera_seen"
             and e.confidence >= min_confidence]
     reports = [e for e in records if e.source == "user_reported"]
+    if conflicts:
+        # Dropping only the disputed frame would revive an older location.
+        seen = [e for e in seen if e.frame_seq > conflicts.get(_frame_scope(e), 0)]
+        if not seen and not reports:
+            return _result(query, "unknown", "contradictory_camera_frame")
     # Contradictions attach to the frame identity, not receipt freshness.
     absent_frames = {_frame_identity(e) for e in records
                      if e.source == "camera_not_seen"}
