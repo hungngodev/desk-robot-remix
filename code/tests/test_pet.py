@@ -1831,6 +1831,24 @@ async def test_deferred_camera_scene_keeps_its_confirmed_region(fleet, tmp_path,
         await pet.close()
 
 
+async def _edit_camera_episode(client, memory, source, edit, peer, correction):
+    owner = peer if edit == "peer" else source.robot_id
+    event = "book" if edit == "book" else source.event_id
+    if edit in {"book", "peer"}:
+        assert memory.remember(owner, event, "A book", kind="scene",
+                               source_robot=owner, witnessed=True)
+    path = f"/v1/pet/{owner}/memories/{event}"
+    if edit == "delete":
+        result = await client.delete(path)
+        assert result.status_code == 200 and result.json()["removed"]
+    elif edit != "none":
+        result = await client.patch(path, json={"summary": correction})
+        assert result.status_code == 200 and result.json()["corrected"]
+        if edit == "restore":
+            result = await client.patch(path, json={"summary": source.summary})
+            assert result.status_code == 200 and result.json()["corrected"]
+
+
 @pytest.mark.parametrize("edit", ["none", "book", "peer", "patch", "delete", "restore"])
 @pytest.mark.parametrize("stage", ["commit", "queued", "decision"])
 async def test_camera_greeting_retires_only_its_edited_episode(
@@ -1896,21 +1914,7 @@ async def test_camera_greeting_retires_only_its_edited_episode(
             if stage != "queued":
                 await asyncio.wait_for(reached.wait(), 3)
             source = next(row for row in memory.recent(robot) if row.kind == "person")
-            owner = peer if edit == "peer" else robot
-            event = "book" if edit == "book" else source.event_id
-            if edit in {"book", "peer"}:
-                assert memory.remember(owner, event, "A book", kind="scene",
-                                       source_robot=owner, witnessed=True)
-            path = f"/v1/pet/{owner}/memories/{event}"
-            if edit == "delete":
-                result = await client.delete(path)
-                assert result.status_code == 200 and result.json()["removed"]
-            elif edit != "none":
-                result = await client.patch(path, json={"summary": correction})
-                assert result.status_code == 200 and result.json()["corrected"]
-                if edit == "restore":
-                    result = await client.patch(path, json={"summary": visitor})
-                    assert result.status_code == 200 and result.json()["corrected"]
+            await _edit_camera_episode(client, memory, source, edit, peer, correction)
         finally:
             resume.set()
             release.set()
@@ -1923,6 +1927,57 @@ async def test_camera_greeting_retires_only_its_edited_episode(
         assert len(decisions) == int(valid or stage == "decision")
         assert all(visitor in prompt for prompt in decisions)
         assert runtime.conversation.speaker.spoken == ([(robot, "Hello there!")] if valid else [])
+
+
+@pytest.mark.parametrize("edit", ["patch", "delete", "restore", "book", "peer", "none"])
+async def test_social_camera_invitation_rechecks_source_after_handoff(
+    fleet, tokens, monkeypatch, edit,
+):
+    robot, peer = "robot-01", "robot-02"
+    fleet.voice_vision_tools_enabled = fleet.voice_memory_tools_enabled = True
+    fleet.fleet_text_sharing_enabled = fleet.fleet_social_autonomy_enabled = True
+    fleet.fleet_text_auto_fanout_enabled = False
+    app = create_app(fleet)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        runtime = app.state.runtime
+        pet, memory = runtime.pet, runtime.memory
+        pet.interval = .01
+        pet.heads = {robot: ChangingCamera(), peer: StaticCamera()}
+        pet.scene = KeyScene()
+
+        class Chat(GroundedChat):
+            async def proactive_decision(self, history, *, tools):
+                return {"action": "speak", "text": "Did you spot that?"}
+
+        chat = Chat()
+        runtime.conversation.chat = chat
+        run = runtime.conversation.run
+        reached, resume = asyncio.Event(), asyncio.Event()
+
+        async def pause_before_group(*args, **kwargs):
+            reached.set()
+            await resume.wait()
+            return await run(*args, **kwargs)
+
+        monkeypatch.setattr(runtime.conversation, "run", pause_before_group)
+        pet.start(robot)
+        pet.start(peer)
+        try:
+            await asyncio.wait_for(reached.wait(), 3)
+            source = next(row for row in memory.recent(robot) if row.kind == "key")
+            await _edit_camera_episode(client, memory, source, edit, peer, "A paperclip.")
+        finally:
+            resume.set()
+        await wait_for(lambda: pet._speech_task is None)
+        valid = edit in {"book", "peer", "none"}
+        assert pet._social_round == int(valid)
+        assert len(chat.prompts) == len(runtime.conversation.speaker.spoken) == 2 * int(valid)
 
 
 def test_stationary_camera_fingerprint_does_not_trigger_again_over_660_frames():

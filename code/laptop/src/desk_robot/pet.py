@@ -5271,6 +5271,7 @@ class PetController:
         newer_human_turn: Callable[[], bool],
         offered_continuous_at: float | None = None,
         camera_consent_generation: int | None = None,
+        camera_episode_id: str | None = None,
         camera_generation: int | None = None,
         sharing_grant: int | None = None,
         social_grant: int | None = None,
@@ -5376,6 +5377,7 @@ class PetController:
                 and safety_current()
                 and state.enabled and not self.is_quiet(robot_id)
                 and not getattr(state, "deep_focus", False)
+                and (camera_episode_id is None or state.active_camera_id == camera_episode_id)
                 and state.generation == generation
                 and peer.enabled and not self.is_quiet(social_peer_id)
                 and not getattr(peer, "deep_focus", False)
@@ -6462,6 +6464,7 @@ class PetController:
         permitted: Callable[[], bool],
         newer_human_turn: Callable[[], bool],
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+        camera_episode_id: str | None = None,
         camera_grant: int = 0,
         grants: _ProactiveGrants | None = None,
         sharing_grant: int | None = None,
@@ -6512,6 +6515,7 @@ class PetController:
             social_peer_generation=social_peer_generation,
             camera_derived=camera_derived,
             camera_consent_generation=camera_grant,
+            camera_episode_id=camera_episode_id,
             camera_generation=camera_generation,
             newer_human_turn=newer_human_turn,
             sharing_grant=sharing_grant,
@@ -6734,6 +6738,7 @@ class PetController:
                     offered_at=offered_at,
                     offered_continuous_at=offered_continuous_at, social_peer_id=social_peer_id,
                     social_peer_generation=social_peer_generation, camera_derived=camera_derived,
+                    camera_episode_id=camera_episode_id,
                     camera_generation=camera_generation, permitted=permitted,
                     newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
                     grants=grants,
