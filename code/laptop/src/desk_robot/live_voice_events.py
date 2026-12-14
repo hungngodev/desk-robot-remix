@@ -116,6 +116,15 @@ class VoiceEventListener:
         self._event_generation = 0
         self._event_task_generation: int | None = None
         self._fallback_abort_tasks: dict[str, asyncio.Task[None]] = {}
+        self._cancel_requested: set[asyncio.Task[None]] = set()
+
+    def _cancel_once(self, task: asyncio.Task[None]) -> None:
+        # A callback can uncancel() to finish cleanup. Retrying a wait must not cancel it again.
+        if task.done() or task.cancelling() or task in self._cancel_requested:
+            return
+        task.cancel()
+        self._cancel_requested.add(task)
+        task.add_done_callback(self._cancel_requested.discard)
 
     async def _set_monitor_ready(self, ready: bool) -> None:
         if self.monitor_ready == ready and self._monitor_delivered == ready:
@@ -162,8 +171,7 @@ class VoiceEventListener:
                     raise TimeoutError("Shared fleet interruption cancelled without ACK")
                 task.result()
             finally:
-                if not task.done():
-                    task.cancel()  # request cancellation, not physical ACK
+                self._cancel_once(task)
             return
         # Existing independent consumers preserve their per-device callback.
         # Launch every independent fallback at once. Serial awaits would
@@ -186,8 +194,7 @@ class VoiceEventListener:
             done, pending = await asyncio.wait(tasks, timeout=0.5)
         finally:
             for task in tasks:
-                if not task.done():
-                    task.cancel()
+                self._cancel_once(task)
         errors = [task.exception() for task in tasks
                   if task in done and not task.cancelled()
                   and task.exception() is not None]
@@ -307,7 +314,7 @@ class VoiceEventListener:
         if self._event_task_generation != self._event_generation:
             if not task.done():
                 self.monitor_ready = False
-                task.cancel()
+                self._cancel_once(task)
                 raise TimeoutError("Old VAD generation interruption still in flight")
             self._event_task = None
             self._event_sequence = None
@@ -501,7 +508,7 @@ class VoiceEventListener:
                     self._event_sequence = None
                     self._event_task_generation = None
                 else:
-                    task.cancel()  # best effort; an uncooperative task stays owned
+                    self._cancel_once(task)
             current = seq
             # Commit only after successful cancellation; failed callbacks replay.
             self.cursor = current
@@ -526,8 +533,7 @@ class VoiceEventListener:
             ) if task is not None
         }
         for task in tasks:
-            if not task.done() and not task.cancelling():
-                task.cancel()
+            self._cancel_once(task)
         try:
             try:
                 self._publish_generations(None)
