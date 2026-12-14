@@ -72,6 +72,7 @@ try:
         OmniDuplexWire,
         coordinator_base_url,
         is_bounded_jpeg,
+        pet_name_key,
         verify_native_server,
     )
 except ModuleNotFoundError:
@@ -80,6 +81,7 @@ except ModuleNotFoundError:
         OmniDuplexWire,
         coordinator_base_url,
         is_bounded_jpeg,
+        pet_name_key,
         verify_native_server,
     )
 
@@ -1193,21 +1195,13 @@ class NativeOmniSession:
                         self._voice_persona = " ".join(persona.split())[:900]
                     pet_name = data.get("pet_name")
                     fleet_names = data.get("fleet_pet_names")
-                    if (isinstance(pet_name, str)
-                            and re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,31}", pet_name)
-                            and isinstance(fleet_names, list)
-                            and 1 <= len(fleet_names) <= 16
-                            and all(isinstance(name, str)
-                                    and re.fullmatch(
-                                        r"[A-Za-z][A-Za-z0-9 _-]{0,31}", name,
-                                    ) for name in fleet_names)
-                            and len({name.casefold() for name in fleet_names})
-                                == len(fleet_names)
-                            and pet_name.casefold() in {
-                                name.casefold() for name in fleet_names
-                            }):
-                        self._robot_name = pet_name
-                        self._fleet_pet_names = tuple(fleet_names)
+                    if isinstance(fleet_names, list) and 1 <= len(fleet_names) <= 16:
+                        keys = {pet_name_key(name) for name in fleet_names}
+                        if (None not in keys and "robot" not in keys
+                                and len(keys) == len(fleet_names)
+                                and pet_name_key(pet_name) in keys):
+                            self._robot_name = pet_name
+                            self._fleet_pet_names = tuple(fleet_names)
                     self._context_instructions = instructions
                     if data.get("memory_enabled") is True:
                         revision = data.get("private_memory_generation")
@@ -2157,7 +2151,7 @@ class NativeOmniSession:
         # Never fall back to semantic planning for another pet's name.
         if (isinstance(transcript, str)
                 and ((self._robot_name is None
-                      and transcript.casefold().lstrip().startswith("hey "))
+                      and re.search(r"(?:^\s*|[.!?]\s+)hey\s", transcript, re.I))
                      or addressed_to_other_pet(
                          transcript, robot_name=self._robot_name,
                          fleet_names=self._fleet_pet_names,

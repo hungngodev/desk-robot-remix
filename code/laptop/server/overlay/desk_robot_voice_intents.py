@@ -15,6 +15,11 @@ from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import NamedTuple
 
+try:
+    from desk_robot.realtime_omni_protocol import MAX_PET_NAME_INPUT, pet_name_key
+except ModuleNotFoundError:
+    from desk_robot_omni_wire import MAX_PET_NAME_INPUT, pet_name_key
+
 
 def strip_own_address_prefix(
     text: str, *, robot_name: str | None = None,
@@ -22,27 +27,24 @@ def strip_own_address_prefix(
 ) -> str | None:
     """Strip a single leading own vocative while preserving case and Unicode spelling."""
     collapsed = " ".join(text.split())
-    names = (
-        ("robot", "pip", "dot") if robot_name is None
-        else ("robot", robot_name, *fleet_names)
-    )
-    own_cf = robot_name.casefold() if isinstance(robot_name, str) else None
-    for candidate in sorted({
-        name.strip() for name in names
-        if isinstance(name, str) and 1 <= len(name.strip()) <= 32
-    }, key=lambda item: len(item.casefold()), reverse=True):
-        match = re.match(
-            r"^hey\s+" + re.escape(candidate) + r"(?:[,!]\s*|\s+)",
-            collapsed,
-            flags=re.IGNORECASE,
-        )
-        if match is None:
+    if collapsed[:4].casefold() != "hey ":
+        return collapsed
+    names = ("pip", "dot") if robot_name is None else (robot_name, *fleet_names)
+    keys = {pet_name_key(name) for name in names}
+    own = pet_name_key(robot_name)
+    tail = collapsed[4:]
+    # Prefer the longest whole name. A normalized key can have a different
+    # length from the actual address; slice only at the original boundary.
+    for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
+        if end < len(tail) and tail[end] not in " ,!":
             continue
-        cand_cf = candidate.casefold()
-        if own_cf is not None and cand_cf != "robot" and cand_cf != own_cf:
-            return None
-        return collapsed[match.end():].strip()
-    return collapsed
+        key = pet_name_key(tail[:end])
+        if key == "robot" or (key is not None and key in keys):
+            if robot_name is not None and key not in ("robot", own):
+                return None
+            return tail[end + 1:].strip()
+    # Do not turn an unknown address into a broadcast after comma splitting.
+    return None
 
 
 def _addressed_request_text(
@@ -64,11 +66,11 @@ def addressed_to_other_pet(
     transcript: str, *, robot_name: str | None,
     fleet_names: tuple[str, ...] = (),
 ) -> bool:
-    return (
-        isinstance(transcript, str)
-        and _addressed_request_text(
-            transcript, robot_name=robot_name, fleet_names=fleet_names,
+    return isinstance(transcript, str) and any(
+        strip_own_address_prefix(
+            sentence, robot_name=robot_name, fleet_names=fleet_names,
         ) is None
+        for sentence in re.split(r"(?<=[.!?])\s+", transcript.strip())
     )
 
 

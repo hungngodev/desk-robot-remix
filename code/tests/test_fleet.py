@@ -81,7 +81,7 @@ def test_fleet_rejects_missing_robot_identity(fleet):
 def test_fleet_display_labels_do_not_select_private_memory(fleet, tmp_path):
     config = fleet.model_dump()
     config["robots"][0]["name"] = IDS[1]
-    config["robots"][1]["name"] = IDS[1]
+    config["robots"][1]["name"] = IDS[0]
     accepted = type(fleet).model_validate(config)
     assert [robot.id for robot in accepted.robots] == IDS
     memory = MemoryStore(tmp_path, IDS)
