@@ -609,6 +609,9 @@ class NativeOmniSession:
         # Never infer a transcript's owner from receive time alone.
         self._pending_audio_commits: deque[tuple[int, int] | tuple[int, int, int]] = deque()
         self._asr_item_turns: dict[str, tuple[int, int] | tuple[int, int, int]] = {}
+        # The single mic sender can have just one final append/commit in flight.
+        self._submitting_audio: tuple[int, int] | tuple[int, int, int] | None = None
+        self._early_asr: dict | None = None
         self._accepted_audio_committed_at_us = 0
         self._server_input_turn_id: int | None = None
         self._readonly_queue: asyncio.Queue[tuple[str, dict, int, int]] = (
@@ -2853,13 +2856,24 @@ class NativeOmniSession:
             # A wedged model WebSocket cannot accumulate several seconds
             # of stale voice input. An unsent PCM append is not a forwarded
             # microphone frame; the session supervisor handles the timeout.
-            await asyncio.wait_for(self._send(event), timeout=1.5)
+            owner = self._input_generation, self._readonly_turn
+            silence = self._silent_pcm_ms + len(packet.pcm16k) // _PCM16K_BYTES_PER_MS
+            final = was_talking and not packet.speech and silence >= _END_OF_TURN_SILENCE_MS
+            if final:
+                self._submitting_audio = owner
+                voice = self._voice_turn_generation()
+            try:
+                await asyncio.wait_for(self._send(event), timeout=1.5)
+            finally:
+                self._submitting_audio = None
             self._last_mic_forwarded_at = time.monotonic()
             self.audio_frames += 1
             if not packet.speech:
                 # Count only PCM successfully submitted to the model, not
                 # background noise guessed from VAD or queued mic packets.
                 self.quiet_pcm_frames += 1
+            if self.closed or owner != (self._input_generation, self._readonly_turn):
+                continue
             # The pinned duplex wire selects at most one JPEG on each
             # one-second audio unit; do not offer the same receipt again.
             if event.get("video_frames"):
@@ -2870,28 +2884,46 @@ class NativeOmniSession:
             if packet.speech:
                 self._silent_pcm_ms = 0
             elif was_talking:
-                self._silent_pcm_ms += len(packet.pcm16k) // _PCM16K_BYTES_PER_MS
-                if self._silent_pcm_ms >= _END_OF_TURN_SILENCE_MS:
-                    if len(self._pending_audio_commits) >= 16:
-                        self.fail("Native model input commit acknowledgements stalled")
-                        return
-                    self._pending_audio_commits.append((
-                        self._input_generation, self._readonly_turn,
-                        # This audio was sent before native model ASR and
-                        # cannot be retimed by HTTP queue backpressure.
-                        time.monotonic_ns() // 1000,
-                    ))
+                self._silent_pcm_ms = silence
+                if not final:
+                    continue
+                if len(self._pending_audio_commits) >= 16:
+                    self.fail("Native model input commit acknowledgements stalled")
+                    return
+                # Queue the immutable source time before the socket can yield an ACK.
+                stamp = (*owner, time.monotonic_ns() // 1000)
+                self._pending_audio_commits.append(stamp)
+                self._submitting_audio = stamp
+                try:
                     await asyncio.wait_for(
                         self._send(self.wire.commit(final=True)), timeout=1.5,
                     )
+                except (Exception, asyncio.CancelledError):
+                    # The backend may already have committed. Never retry or
+                    # shift its ACK to the next utterance on this connection.
+                    self.fail("Native final audio submission interrupted")
+                    self._pending_audio_commits.clear()
+                    self._asr_item_turns.clear()
+                    raise
+                finally:
+                    early, self._early_asr = self._early_asr, None
+                    self._submitting_audio = None
+                if self.closed:
+                    return
+                if owner == (self._input_generation, self._readonly_turn):
                     self._silent_pcm_ms = 0
                     self._user_was_talking = False
-                    if self._active_overlap_key is None:
+                    if voice != self._voice_turn_generation():
+                        # Authenticated speech can precede its queued PCM.
+                        self._input_generation += 1
+                    elif self._active_overlap_key is None:
                         self._video_turn += 1
                         if self._live_transcript_enabled:
                             self._context_wakeup.set()
                         self.latest_jpeg = None
                         self._latest_frame_receipt_us = None
+                if early is not None:
+                    await self._receive_asr(early)
 
     async def _receive_model(self) -> None:
         terminal_response: tuple[int, str] | None = None
@@ -2973,70 +3005,7 @@ class NativeOmniSession:
             if kind == "input_audio_buffer.committed":
                 self._bind_native_audio_commit(event)
             elif kind == "conversation.item.input_audio_transcription.completed":
-                if self._accept_current_audio_item(event):
-                    raw_heard = event.get("transcript")
-                    heard = (
-                        " ".join(raw_heard.split())[:180]
-                        if isinstance(raw_heard, str) and "\x00" not in raw_heard
-                        else ""
-                    )
-                    overlap_key = getattr(self, "_active_overlap_key", None)
-                    if overlap_key is not None and _overlap_arbiter is not None:
-                        import desk_robot_bridge as bridge
-                        if self._overlap_consent_revoked():
-                            self._clear_overlap_state(revoke_consent=True)
-                            clear_preroll_for_device(self.device, "privacy_revoked")
-                            continue
-                        decision, committed = _overlap_arbiter.resolve(
-                            overlap_key,
-                            now=time.monotonic(),
-                            transcript=heard,
-                            robot_speaking=bool(
-                                getattr(self.conn, "client_is_speaking", False)
-                            ),
-                            connection_current=(
-                                bridge.connections.get(self.device) is self.conn
-                            ),
-                        )
-                        if decision == "backchannel":
-                            # Timely backchannel preserves active speech/tools.
-                            # Cancel deadline timer; keep key so a later
-                            # correction on this same turn can still interrupt once.
-                            self._cancel_overlap_timer()
-                            continue
-                        if decision == "pending_overlap":
-                            continue
-                        if decision == "unknown":
-                            self._clear_overlap_state()
-                            continue
-                        if committed:
-                            await self._commit_overlap_interruption(
-                                overlap_key, transcript=heard,
-                            )
-                            if self.closed or not self.connected:
-                                break
-                        else:
-                            self._clear_overlap_state()
-                            continue
-                    if heard:
-                        self._last_human_transcript = heard
-                    self._accept_heard_transcript(event)
-                    if self._queue_readonly_tool(event):
-                        self._voice_timing.intent(
-                            self._accepted_audio_committed_at_us, time.monotonic(),
-                        )
-                        clause = " ".join(str(event.get("transcript", "")).split())
-                        if self._tool_question and clause and (
-                                clause.casefold() not in self._tool_question.casefold()):
-                            self._tool_question = (
-                                self._tool_question + " " + clause
-                            )[:280]
-                        elif not self._tool_question:
-                            self._tool_question = clause[:280]
-                        # Real tool results cannot enter this native duplex's
-                        # established KV. Cancel its competing audio and speak
-                        # the Mac grounded response through the SAME speaker.
-                        await self._reserve_tool_speech()
+                await self._receive_asr(event)
             elif kind == "response.done" and self._live_transcript_enabled:
                 # Refresh the next model turn from the same Mac evidence
                 # owner. Never await tool/context HTTP in audio reception.
@@ -3068,6 +3037,87 @@ class NativeOmniSession:
                     raise RuntimeError(
                         "Native model output queue full before terminal STOP"
                     ) from exc
+
+    async def _receive_asr(self, event: dict) -> None:
+        item = event.get("item_id")
+        if (self._submitting_audio is not None and isinstance(item, str)
+                and self._asr_item_turns.get(item) is self._submitting_audio):
+            # A matching ACK and completion can both beat send_json's return.
+            # Keep only the first; do not block the receiver (including EOF).
+            if self._early_asr is None:
+                self._early_asr = event
+            return
+        if not self._accept_current_audio_item(event):
+            return
+        raw_heard = event.get("transcript")
+        heard = (
+            " ".join(raw_heard.split())[:180]
+            if isinstance(raw_heard, str) and "\x00" not in raw_heard
+            else ""
+        )
+        overlap_key = getattr(self, "_active_overlap_key", None)
+        if overlap_key is not None and _overlap_arbiter is not None:
+            import desk_robot_bridge as bridge
+            if self._overlap_consent_revoked():
+                self._clear_overlap_state(revoke_consent=True)
+                clear_preroll_for_device(self.device, "privacy_revoked")
+                return
+            decision, committed = _overlap_arbiter.resolve(
+                overlap_key,
+                now=time.monotonic(),
+                transcript=heard,
+                robot_speaking=bool(
+                    getattr(self.conn, "client_is_speaking", False)
+                ),
+                connection_current=(
+                    bridge.connections.get(self.device) is self.conn
+                ),
+            )
+            if decision == "backchannel":
+                # Timely backchannel preserves active speech/tools.
+                # Cancel deadline timer; keep key so a later
+                # correction on this same turn can still interrupt once.
+                self._cancel_overlap_timer()
+                return
+            if decision == "pending_overlap":
+                return
+            if decision == "unknown":
+                self._clear_overlap_state()
+                return
+            if committed:
+                source_us = self._accepted_audio_committed_at_us
+                next_turn = self._input_generation + 1, self._readonly_turn + 1
+                voice = self._voice_turn_generation()
+                await self._commit_overlap_interruption(
+                    overlap_key, transcript=heard,
+                )
+                if (self.closed or not self.connected
+                        or next_turn != (self._input_generation, self._readonly_turn)
+                        or voice != self._voice_turn_generation()):
+                    return
+                self._accepted_audio_committed_at_us = source_us
+            else:
+                self._clear_overlap_state()
+                return
+        if heard:
+            self._last_human_transcript = heard
+        self._accept_heard_transcript(event)
+        if self._queue_readonly_tool(event):
+            self._voice_timing.intent(
+                self._accepted_audio_committed_at_us, time.monotonic(),
+            )
+            clause = " ".join(str(event.get("transcript", "")).split())
+            if self._tool_question and clause and (
+                    clause.casefold() not in self._tool_question.casefold()):
+                self._tool_question = (
+                    self._tool_question + " " + clause
+                )[:280]
+            elif not self._tool_question:
+                self._tool_question = clause[:280]
+            # Real tool results cannot enter this native duplex's
+            # established KV. Cancel its competing audio and speak
+            # the Mac grounded response through the SAME speaker.
+            await self._reserve_tool_speech()
 
     def _drain_outgoing(self) -> None:
         while not self.outgoing.empty():
@@ -3568,6 +3618,11 @@ class NativeOmniSession:
         self._generation += 1
         self._policy_revision += 1
         self._clear_head_playback()
+        if self._submitting_audio is not None:
+            # Only a terminal VAD packet is retired here. A mid-utterance
+            # barge must not cut off the human who is still speaking.
+            self._user_was_talking = False
+            self._silent_pcm_ms = 0
         self._direct_reply_available = False
         self._direct_reply_active = False
         self._readonly_turn += 1
