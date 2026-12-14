@@ -462,6 +462,7 @@ class KokoroHeadSpeaker:
         *,
         permission_check: Callable[[], bool] | None = None,
         claim_deadline: dict[str, object] | None = None,
+        admission_check: Callable[[], bool] | None = None,
     ):
         lease_id = self._lease_context.get()
         if lease_id is None:
@@ -505,6 +506,9 @@ class KokoroHeadSpeaker:
         }
         if claim_payload is not None:
             speak_body["claim_grant"] = claim_payload
+        # A superseded plan can yield before submission, not after it.
+        if admission_check is not None and not admission_check():
+            return False
         result = await self._bridge("/speak", speak_body)
         # Permission can change while the bridge is sending queued Opus.
         # The conversation owner catches this failure and requests physical

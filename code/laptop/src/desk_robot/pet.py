@@ -413,6 +413,7 @@ class PetState:
     aux_read_task: asyncio.Task[dict[str, Any]] | None = field(default=None, repr=False)
     aux_reads: int = 0
     last_battery_low: bool | None = None
+    last_battery_recovery_at: float = -math.inf
     # Optional speech budget survives observer restarts and fuel recovery.
     last_battery_warning_at: float = -math.inf
     last_fuel_seq: int | None = None
@@ -2841,6 +2842,8 @@ class PetController:
                     state.low_fuel_streak = 0
                     state.recovered_fuel_streak += 1
                     if state.recovered_fuel_streak >= 2:
+                        if state.last_battery_low:
+                            state.last_battery_recovery_at = received_at
                         state.last_battery_low = False
                         state.recovered_fuel_streak = 0
                         state.low_battery_dock_episode_attempted = False
@@ -4599,6 +4602,14 @@ class PetController:
             self._admitted_event_kinds, event_key, now=now, window=self.group_window,
         )
         previous = self._admitted_event_kinds.get(event_key, -math.inf)
+        if change.kind == "battery_low":
+            if offered_at <= state.last_battery_recovery_at:
+                state.suppress_initiative("battery_recovered")
+                return False
+            # The same words can describe a new episode. Actual sends still
+            # consume the warning and fleet budgets below.
+            if previous <= state.last_battery_recovery_at:
+                previous = -math.inf
         if event_window_has_capacity(
             self._event_kinds, event_key, now=now, window=self.group_window,
         ):
@@ -6689,7 +6700,9 @@ class PetController:
     ) -> None:
         """Generate, validate, speak, and record a single-robot proactive remark."""
 
-        def idle_plan_current() -> bool:
+        def plan_current() -> bool:
+            if change.kind == "battery_low":
+                return offered_at > state.last_battery_recovery_at
             # Leave the direct receipt to its existing waiter, with its original lifetime.
             pending = state.deferred_speech_candidate
             if not scheduled_activity or pending is None:
@@ -6701,7 +6714,7 @@ class PetController:
             age = PetController._observation_age_s(received_at, state.deferred_speech_continuous_at)
             return age is None or age > self.max_observation_age
 
-        if not idle_plan_current():
+        if not plan_current():
             return
         bid_id: str | None = None
         if non_focus_exempt:
@@ -6728,7 +6741,7 @@ class PetController:
             text = await self._generate_proactive_line(
                 robot_id, change, context, offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at, evidence=evidence,
-                model_context_permitted=lambda: permitted() and idle_plan_current(),
+                model_context_permitted=lambda: permitted() and plan_current(),
                 person_cue_fallback=person_cue_fallback,
                 camera_derived=camera_derived,
             )
@@ -6760,7 +6773,9 @@ class PetController:
             claim_deadline = evidence.speech_claim_deadline(turn_id=generation)
             if clean is not None and await self.conversation.say_proactive(
                 robot, clean, permission_check=still_current,
-                admission_check=idle_plan_current if scheduled_activity else None,
+                admission_check=(
+                    plan_current if scheduled_activity or change.kind == "battery_low" else None
+                ),
                 deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
                 **(
                     {"claim_deadline": claim_deadline}

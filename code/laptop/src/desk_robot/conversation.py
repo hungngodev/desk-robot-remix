@@ -514,7 +514,8 @@ class Conversation:
         permission_check: Callable[[], bool] | None,
         *, transmission_started: Callable[[], None] | None = None,
         claim_deadline: dict[str, object] | None = None,
-    ) -> None:
+        admission_check: Callable[[], bool] | None = None,
+    ) -> bool:
         """One consent-aware entry for every hardware speaker implementation.
 
         Simulation may use legacy mocks. Physical speech refuses a speaker
@@ -535,11 +536,21 @@ class Conversation:
         if drain_gen is None:
             drain_gen = {}
             self._speaker_drain_generation = drain_gen
-        drain_gen[robot.id] = drain_gen.get(robot.id, 0) + 1
+        reservation = drain_gen.get(robot.id, 0) + 1
+        drain_gen[robot.id] = reservation
         if transmission_started is not None:
             transmission_started()
         if aware:
-            if claim_deadline is not None and deadline_aware:
+            if admission_check is not None and isinstance(self.speaker, KokoroHeadSpeaker):
+                sent = await self.speaker.say(
+                    robot, text, permission_check=permission_check,
+                    claim_deadline=claim_deadline, admission_check=admission_check,
+                )
+                if sent is False:  # Definitive pre-bridge decline, not a failed send.
+                    if drain_gen.get(robot.id) == reservation:
+                        drain_gen[robot.id] = reservation - 1
+                    return False
+            elif claim_deadline is not None and deadline_aware:
                 await self.speaker.say(
                     robot, text, permission_check=permission_check,
                     claim_deadline=claim_deadline,
@@ -552,6 +563,7 @@ class Conversation:
             await self.speaker.say(robot, text)
         if permission_check is not None and not permission_check():
             raise RuntimeError("Speech permission revoked during transmission")
+        return True
 
     def _group_memory_label(self, entry: Memory) -> str:
         """Quote the current peer name, never a name inferred from an old report."""
@@ -1483,11 +1495,12 @@ class Conversation:
                         transmission_attempted = True
 
                     try:
-                        await self._say_with_permission(
+                        if not await self._say_with_permission(
                             robot, text, permission_check,
                             transmission_started=mark_transmission,
-                            claim_deadline=claim_deadline,
-                        )
+                            claim_deadline=claim_deadline, admission_check=admission_check,
+                        ):
+                            return False
                         # Simulated and alternate speakers may yield during say.
                         # Never report a completed proactive remark after opt-out.
                         if permission_check is not None and not permission_check():
