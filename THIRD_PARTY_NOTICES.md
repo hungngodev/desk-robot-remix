@@ -32,20 +32,13 @@ fonts, or other assets.
   Its [exact upstream notice](https://github.com/pololu/vl53l0x-arduino/blob/9f3773cb48d4e4e844d689cfc529a06f96d1d264/LICENSE.txt)
   contains both Pololu MIT and STMicroelectronics BSD-3-Clause terms.
   The complete text is retained in the body firmware notices above.
-- Room station mmWave presence library (`ncmreynolds/ld2410` `v0.2.2`,
-  pinned in `code/firmware/room_station/platformio.ini`): licensed under
-  [GNU LGPL-2.1](docs/licenses/ld2410-LGPL-2.1.txt)
-  ([exact upstream license](https://github.com/ncmreynolds/ld2410/blob/9e202ad6f2340bc79ee0dd802e1ef58b0ae2cfa2/LICENSE)).
-  For statically linked room-station firmware, Section 6(a) is one compliance
-  route: distribute the applicable notices and license, complete corresponding
-  library source including modifications, and application object code and/or
-  source plus the materials needed to relink against a modified library.
-  Distribution terms must permit modification for the recipient's own use
-  and reverse engineering to debug such modifications. Other Section 6 routes
-  require their own verification; a notice or upstream link alone is insufficient.
-  Binary distribution remains on HOLD until the linked dependency inventory,
-  source and relinking package are verified for the chosen distribution method
-  (or a compatible replacement driver is qualified), with legal review as needed.
+- Room station mmWave protocol attribution (`ncmreynolds/ld2410` `v0.2.2`,
+  formerly pinned in `code/firmware/room_station/platformio.ini` under
+  [GNU LGPL-2.1](docs/licenses/ld2410-LGPL-2.1.txt),
+  [exact upstream license](https://github.com/ncmreynolds/ld2410/blob/9e202ad6f2340bc79ee0dd802e1ef58b0ae2cfa2/LICENSE)):
+  retained only as protocol format reference alongside Hi-Link's datasheet;
+  the shipped room-station firmware no longer compiles or links `ncmreynolds/ld2410`
+  and parses validated frames solely through `RadarDataFrameGate`.
 - SMARS: [original chassis](docs/cad/originals/smars/source.json),
   [stepper remix](docs/cad/originals/smars-stepper/source.json) and
   [forklift](docs/cad/originals/forklift/source.json) retain recorded
@@ -54,9 +47,9 @@ fonts, or other assets.
   Commercial release remains on hold until rights are resolved or
   independently licensed replacement geometry is qualified.
 
-Room station: the [toolchain lock](code/toolchain-lock.json) records the four
+Room station: the [toolchain lock](code/toolchain-lock.json) records the three
 commit-pinned direct drivers, the twelve historically resolved transitive
-library versions, and revision-specific upstream notice sources for all sixteen,
+library versions, and revision-specific upstream notice sources for all fifteen,
 including the Bosch BME68x notice. CI installs the exact locked registry versions
 before compilation and rejects resolved library inventory drift. Registry
 archive bytes and the full binary redistribution bundle are not yet verified;

@@ -963,7 +963,8 @@ def test_room_station_summary_preserves_thermal_with_all_sensors_valid():
 
 
 @pytest.mark.parametrize(("field", "value"), [
-    ("pressure_pa", 29999), ("pressure_pa", 125001),
+    ("temp_c", -40.01), ("temp_c", 85.01),
+    ("pressure_pa", 29999), ("pressure_pa", 110001),
     ("gas_ohms", 0), ("gas_ohms", 1000000001),
 ])
 def test_bme688_out_of_range_values_reject_frame(field, value):
@@ -973,6 +974,16 @@ def test_bme688_out_of_range_values_reject_frame(field, value):
     payload["readings"]["bme688"][field] = value
     with pytest.raises(ValueError, match="Room sensor reading out of range"):
         accept(payload)
+
+
+def test_bme688_operating_range_endpoints_are_accepted():
+    for temp_c, pressure_pa in ((-40.0, 30000), (85.0, 110000)):
+        payload = frame()
+        payload["readings"]["bme688"]["temp_c"] = temp_c
+        payload["readings"]["bme688"]["pressure_pa"] = pressure_pa
+        evidence = accept(payload, now=12.0)
+        assert evidence.readings["bme688"]["temp_c"] == temp_c
+        assert evidence.readings["bme688"]["pressure_pa"] == pressure_pa
 
 
 

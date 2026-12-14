@@ -48,7 +48,7 @@ struct ImuIdentity {
 class TofBus {
  public:
   // These are board pins, not alternate addresses; every device is 0x29.
-  bool begin(int sda, int scl, int mux_reset_pin);
+  bool begin(int sda, int scl);
   // Poll at most one channel per call. Never block waiting for ready.
   // A stuck line first faults the guard; a later poll may clear the bus.
   // Any bus fault or invalid data immediately feeds the local CliffGuard.
@@ -129,7 +129,6 @@ class TofBus {
   bool wire_started_ = false;
   int sda_pin_ = -1;
   int scl_pin_ = -1;
-  int mux_reset_pin_ = -1;
   bool pins_restored_ = true;
   bool recovery_attempted_ = false;
   bool recovery_quarantine_ = false;

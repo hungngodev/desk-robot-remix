@@ -274,6 +274,21 @@ bool BodyControl::jaw_force_allows_closing() const {
   return delta < jaw_limits_.max_delta_adc && delta >= -tolerance;
 }
 
+bool BodyControl::jaw_attach_permitted(std::uint32_t now_ms) const {
+  return jaw_limits_configured_ && grip_feedback_fresh(now_ms) &&
+         jaw_force_allows_closing();
+}
+
+bool BodyControl::verify_jaw_attach(std::uint32_t now_ms) {
+  if (!state_.grip_attached || !guarded_motion_profile() ||
+      !grip_feedback_required_) {
+    return true;
+  }
+  if (jaw_attach_permitted(now_ms)) return true;
+  force_disarm();
+  return false;
+}
+
 bool valid_imu_attitude_limits(const ImuAttitudeLimits& limits) {
   if (limits.min_projection_permille < 500U ||
       limits.min_projection_permille > 990U ||
@@ -2401,9 +2416,22 @@ void BodyControl::execute(const char* line, std::size_t length,
       return;
     }
     if (!armdrive && !armlift && guarded_motion_profile() &&
-        grip_feedback_required_ && !jaw_limits_configured_) {
-      format_reply(reply, capacity, "ERR %s jaw_limits_unqualified", command);
-      return;
+        grip_feedback_required_) {
+      if (!jaw_limits_configured_) {
+        format_reply(reply, capacity, "ERR %s jaw_limits_unqualified", command);
+        return;
+      }
+      if (!state_.grip_attached) {
+        if (!grip_feedback_fresh(now_ms)) {
+          format_reply(reply, capacity, "ERR %s force_missing_or_stale", command);
+          return;
+        }
+        if (!jaw_force_allows_closing()) {
+          format_reply(reply, capacity, "ERR %s local_force_limit_or_reversal",
+                       command);
+          return;
+        }
+      }
     }
     if (fuel_monitor_fault_latched_) {
       format_reply(reply, capacity, "ERR %s fuel_monitor_latched", command);

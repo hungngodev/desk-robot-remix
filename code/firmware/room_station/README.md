@@ -54,11 +54,12 @@ The nRF52 UART core computes a custom register divisor for 256000 baud, but
 that is **not** proof of correct live LD2410 packets on the physical board.
 
 **No direct 5 V logic is permitted on the Feather signal pins.**
-The pinned [ncmreynolds LD2410 v0.2.2](https://github.com/ncmreynolds/ld2410/tree/v0.2.2)
-documents the module supply and 3.3 V UART I/O. Hi-Link's
+The protocol notes from [ncmreynolds LD2410 v0.2.2](https://github.com/ncmreynolds/ld2410/tree/v0.2.2)
+and Hi-Link's
 [LD2410C product reference](https://www.hlktech.net/index.php?id=65)
-specifies 5 V supply and 3.3 V serial output; do not infer a higher allowed
-supply voltage for the exact fitted carrier.
+specify 5 V supply and 3.3 V UART serial output (the station parses validated
+data frames directly via `RadarDataFrameGate` without linking `ncmreynolds/ld2410`);
+do not infer a higher allowed supply voltage for the exact fitted carrier.
 The legacy Feather's official pinout documents its USB power pin as only
 nominally 4.5 to 5.2 V, so that pin is a **candidate source, not a qualified
 5 V rail**. Do not connect LD2410C VCC to Feather 3V and do not assume the

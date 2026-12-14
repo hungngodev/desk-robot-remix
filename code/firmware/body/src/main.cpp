@@ -76,6 +76,13 @@
     (!defined(DESK_ROBOT_REQUIRE_DC_NFAULT) || DESK_ROBOT_REQUIRE_DC_NFAULT != 1)
 #error Full-sensor DC motion requires the driver nFAULT monitor
 #endif
+// Guarded full DC builds share the same dock, fuel and bumper interlocks
+// as guarded stepper builds; a custom build must not strip them silently.
+#if !DESK_ROBOT_STEPPER && DESK_ROBOT_FULL_SENSORS && \
+    (DESK_ROBOT_REQUIRE_DOCK_MONITOR != 1 || DESK_ROBOT_REQUIRE_FUEL_MONITOR != 1 || \
+     DESK_ROBOT_ENABLE_BUMPER != 1)
+#error Full-sensor DC motion requires dock, fuel and bumper interlocks
+#endif
 #if defined(DESK_ROBOT_ENABLE_DC_WATCHDOG) && DESK_ROBOT_ENABLE_DC_WATCHDOG
 #if DESK_ROBOT_STEPPER || !DESK_ROBOT_FULL_SENSORS
 #error Motor watchdog lab requires full sensors with DC drive pins
@@ -540,7 +547,8 @@ void apply_outputs() {
       ledcWrite(body_pins::kServoChannels[0], servo_duty(state.lift));
       applied_lift = state.lift;
     }
-    if (state.grip_attached && !grip_pwm_attached && servo_duty(state.grip) > 0U) {
+    if (state.grip_attached && !grip_pwm_attached &&
+        control.verify_jaw_attach(millis()) && servo_duty(state.grip) > 0U) {
       ledcWrite(body_pins::kServoChannels[1], servo_duty(state.grip));
       ledcAttachPin(body_pins::kGripServo, body_pins::kServoChannels[1]);
       grip_pwm_attached = true;
@@ -752,8 +760,7 @@ void setup() {
   // A startup NACK is not proof of isolation on this required topology.
   tof.note_optional_mux_present();
 #endif
-  if (!tof.begin(body_pins::kSensorSda, body_pins::kSensorScl,
-                 body_pins::kMuxReset)) {
+  if (!tof.begin(body_pins::kSensorSda, body_pins::kSensorScl)) {
     cliff_guard.bus_fault();
     Serial.println("ERR sensor_init check_mux_0x70_and_five_critical_vl53l0x_channels");
   } else {

@@ -11,6 +11,9 @@
 
 namespace desk_robot {
 
+static_assert(body_pins::kMuxReset == -1,
+              "TCA9548A RESET must remain hardware-tied high");
+
 bool TofBus::quiesce_optional_mux() {
   if (!physical_bus_accessible()) return false;
   if (!optional_mux_present_) return true;
@@ -124,14 +127,6 @@ bool TofBus::recover_bus() {
   }
   digitalWrite(sda_pin_, HIGH);
   digitalWrite(scl_pin_, HIGH);
-  if ((!clear || !bus_idle()) && mux_reset_pin_ >= 0) {
-    // TI TCA9548A RESET disconnects downstream lanes. This is only
-    // available with an actual reset GPIO; production ties RESET high.
-    digitalWrite(mux_reset_pin_, LOW);
-    delayMicroseconds(10);
-    digitalWrite(mux_reset_pin_, HIGH);
-    delay(2);
-  }
   // Restore on every path, including an unresponsive slave. Do not
   // modify Wire's buffers, mutex, configured frequency or timeout.
   // Arduino ESP32 2.0.17 defines global Wire as TwoWire(0).
@@ -140,18 +135,17 @@ bool TofBus::recover_bus() {
   return pins_restored_ && bus_idle();
 }
 
-bool TofBus::begin(int sda, int scl, int mux_reset_pin) {
+bool TofBus::begin(int sda, int scl) {
   initialized_ = false;
   wire_started_ = false;
   // Only the canonical bus allocation is permitted. In particular an
   // arbitrary output-capable pin may be a motor input or CPU heartbeat.
   // Reject before even reading GPIO or opening Wire.
-  if (sda != body_pins::kSensorSda || scl != body_pins::kSensorScl ||
-      mux_reset_pin != body_pins::kMuxReset) return false;
+  if (sda != body_pins::kSensorSda || scl != body_pins::kSensorScl)
+    return false;
   boot_health_mask_ = 0;
   sda_pin_ = sda;
   scl_pin_ = scl;
-  mux_reset_pin_ = mux_reset_pin;
   pins_restored_ = true;
   recovery_attempted_ = false;
   recovery_quarantine_ = false;
@@ -179,15 +173,8 @@ bool TofBus::begin(int sda, int scl, int mux_reset_pin) {
   // cannot be quiesced must keep every floor range unqualified.
   optional_mux_present_ = optional_mux_present_ || detected_optional_mux;
   if (optional_mux_present_ && !quiesce_optional_mux()) return false;
-  // The final WROOM allocation does not have a spare boot-safe output.
-  // With mux_reset_pin = -1, physically tie TCA9548A RESET high to 3.3V.
-  if (mux_reset_pin >= 0) {
-    pinMode(mux_reset_pin, OUTPUT);
-    digitalWrite(mux_reset_pin, LOW);
-    delayMicroseconds(10);
-    digitalWrite(mux_reset_pin, HIGH);
-    delay(2);
-  }
+  // The final WROOM allocation has no mux-reset GPIO; both TCA9548A RESET
+  // lines are hardware-tied high to 3.3 V.
   for (std::uint8_t channel = 0; channel < kRangeCount; ++channel) {
     // Separate object preserves each device's calibration/stop variable.
     VL53L0X& sensor = devices_[channel];

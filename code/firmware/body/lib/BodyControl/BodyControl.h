@@ -170,6 +170,8 @@ class BodyControl {
   void tick(std::uint32_t now_ms);
   // Called after output application, before publishing an accepted reply.
   void veto_unapplied_motion_ack(char* reply, std::size_t capacity) const;
+  // Recheck live jaw feedback right before transitioning GPIO19 from unpowered to PWM.
+  bool verify_jaw_attach(std::uint32_t now_ms);
   // Only the local USB receiver grants recovery authority. Network/head jobs
   // may arm an already-clear guard, but cannot clear a latched safety fault.
   void execute(const char* line, std::size_t length, std::uint32_t now_ms,
@@ -454,6 +456,7 @@ class BodyControl {
   bool jaw_target_within_limits(int target) const;
   bool jaw_target_closes(int target) const;
   bool jaw_force_allows_closing() const;
+  bool jaw_attach_permitted(std::uint32_t now_ms) const;
   // Maximum four commanded degrees of jaw travel per distinct ADS1115
   // channel-1 conversion. Belly conversions never renew this movement grant.
   std::uint32_t jaw_servo_sample_seq_ = 0;

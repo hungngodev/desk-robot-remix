@@ -110,7 +110,7 @@ def test_amg8833_scan_is_bounded_incremental_and_never_fakes_frame_time():
         "void report(", 1
     )[0]
     assert "thermal_step(now);" in firmware
-    assert firmware.index("radar.read();") < firmware.index("thermal_step(now);")
+    assert firmware.index("radar_uart.poll(now)") < firmware.index("thermal_step(now);")
     assert stage.count("read_thermal_chunk(") == 1
     assert "thermal_staging + 8U * thermal_next_chunk" in stage
     assert "thermal_valid = false;" in stage
@@ -150,16 +150,14 @@ def test_bme_unstable_gas_sentinel_is_not_sent_as_valid():
 
 
 def test_optional_radar_absence_never_blocks_shared_station_boot():
-    # Pinned ncmreynolds/ld2410 v0.2.2 begin(Stream, true) waits up to
-    # one second for firmware identification if the optional radar is absent.
-    # Explicit nonblocking boot must preserve fresh UART packet gating.
+    # Single-owner bounded UART reader must boot non-blockingly and never
+    # compile or call the retired second ld2410 decoder.
     src = (ROOT / "code/firmware/room_station/src/main.cpp").read_text()
-    assert "RadarObservedUart radar_uart(Serial1);" in src
-    assert "radar.begin(radar_uart, false);" in src
-    assert "radar.begin(Serial1);" not in src
-    assert "radar.begin(radar_uart);" not in src
-    assert "radar.read();" in src
-    assert "radar_uart.take_completed_data_frame()" in src
+    assert "<ld2410.h>" not in src
+    assert "RadarObservedUart" not in src
+    assert "RadarUartReader radar_uart(Serial1);" in src
+    assert "radar_uart.poll(now)" in src
+    assert "radar_uart.completed_sample()" in src
     assert "radar_sample_clock.fresh(now, kRadarStaleMs)" in src
 
 
@@ -174,14 +172,10 @@ def test_stale_radar_isolated_without_dropping_fresh_room_sensors():
     )[0]
     assert "constexpr uint32_t kRadarStaleMs = 3000;" in src
     assert '"ld2410c": 3000' in mac
-    assert "radar.isConnected()" not in report.split("\n  const bool", 1)[1]
-    assert "radar_completed = radar_uart.completed_sample();" in src
+    assert "radar_uart.poll(now)" in src
     assert "radar_sample_clock.observe(true, true, now);" in src
     for field in ("presence", "stationary", "moving", "stationary_cm", "moving_cm"):
         assert f"radar_completed.{field}" in report
-    for getter in ("presenceDetected", "stationaryTargetDetected",
-                   "movingTargetDetected", "stationaryTargetDistance", "movingTargetDistance"):
-        assert f"radar.{getter}()" not in report
     assert "radar_sample_clock.fresh(now, kRadarStaleMs)" in report
     assert "if (has_sample_ && now_ms - sample_ms_ > max_age_ms) has_sample_ = false;" in clock
     assert "return has_sample_;" in clock
@@ -199,7 +193,7 @@ def test_bme688_gas_conversion_never_blocks_radar_uart_or_fakes_sample_age():
     assert "if (remaining > Adafruit_BME680::reading_complete) return;" in code
     assert "remaining != Adafruit_BME680::reading_complete || !bme.endReading()" in code
     assert "bme_step(now);" in code
-    assert code.index("radar.read();") < code.index("bme_step(now);")
+    assert code.index("radar_uart.poll(now)") < code.index("bme_step(now);")
     report = code.split("void bme_observation(", 1)[1].split("void radar_observation", 1)[0]
     assert "bme.beginReading()" not in report
     assert "bme.endReading()" not in report
@@ -305,11 +299,13 @@ def test_bme688_producer_ranges_match_room_decoder():
     decoder = mac.split('elif sensor == "bme688":', 1)[1].split(
         'elif sensor == "ld2410c":', 1
     )[0]
+    assert "bme_temperature_valid(bme.temperature)" in sample
     assert "bme.pressure >= 30000U" in sample
-    assert "bme.pressure <= 125000U" in sample
+    assert "bme.pressure <= 110000U" in sample
     assert "bme.gas_resistance >= 1" in sample
     assert "bme.gas_resistance <= 1000000000U" in sample
-    assert '_value(data, "pressure_pa", 30000, 125000)' in decoder
+    assert '_value(data, "temp_c", -40, 85)' in decoder
+    assert '_value(data, "pressure_pa", 30000, 110000)' in decoder
     assert '_value(data, "gas_ohms", 1, 1e9)' in decoder
 
 def test_bme_pending_conversion_reports_only_last_completed_tuple():
@@ -619,30 +615,21 @@ int main() {
 
 def test_room_radar_continuous_uart_has_bounded_poll_budget(tmp_path):
     src = (ROOT / "code/firmware/room_station/src/main.cpp").read_text()
-    wrapper = "class RadarObservedUart" + src.split(
-        "class RadarObservedUart", 1
-    )[1].split("RadarObservedUart radar_uart", 1)[0]
-    assert "radar_uart.begin_poll();\n  radar.read();" in src
+    wrapper = "class RadarUartReader" + src.split(
+        "class RadarUartReader", 1
+    )[1].split("RadarUartReader radar_uart", 1)[0]
+    assert "if (radar_uart.poll(now))" in src
     harness = r"""
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 constexpr uint32_t kRadarStaleMs = 3000;
-uint32_t clock_ms = 0;
-uint32_t millis() { return clock_ms; }
 #include "radar_data_frame_gate.h"
-class Print {
- public:
-  virtual size_t write(uint8_t) = 0;
-  virtual ~Print() = default;
-};
-class Stream : public Print {
- public:
+struct Stream {
   virtual int available() = 0;
-  virtual int peek() = 0;
   virtual int read() = 0;
-  virtual void flush() = 0;
+  virtual ~Stream() = default;
 };
 """ + wrapper + r"""
 struct FakeStream : Stream {
@@ -652,45 +639,37 @@ struct FakeStream : Stream {
   int available() override {
     return continuous ? 1 : static_cast<int>(bytes.size() - pos);
   }
-  int peek() override { return available() ? 0xff : -1; }
   int read() override {
     ++reads;
     if (failed_read) return -1;
     return continuous ? 0xff : (pos < bytes.size() ? bytes[pos++] : -1);
   }
-  void flush() override {}
-  size_t write(uint8_t) override { return 1; }
 };
-void drain(RadarObservedUart& uart) {
-  uart.begin_poll();
-  unsigned steps = 0;
-  while (uart.available()) {
-    uart.read();
-    assert(++steps <= 128);
-  }
-}
 int main() {
   FakeStream source;
-  RadarObservedUart uart(source);
+  RadarUartReader uart(source);
   source.continuous = true;
-  drain(uart);
-  assert(source.reads == 128 && uart.read() == -1 && uart.peek() == -1);
-  drain(uart);
-  assert(source.reads == 256 && !uart.take_completed_data_frame());
+  assert(!uart.poll(10));
+  assert(source.reads == 128);
+  assert(!uart.poll(20));
+  assert(source.reads == 256);
   source.failed_read = true;
-  drain(uart);
-  assert(source.reads == 257 && !uart.take_completed_data_frame());
+  assert(!uart.poll(30));
+  assert(source.reads == 257);
   source.failed_read = source.continuous = false;
   source.bytes.assign(120, 0xff);
   const uint8_t packet[] = {0xf4, 0xf3, 0xf2, 0xf1, 13, 0, 2, 0xaa,
       1, 50, 0, 20, 0, 0, 0, 50, 0, 0x55, 0, 0xf8, 0xf7, 0xf6, 0xf5};
   source.bytes.insert(source.bytes.end(), packet, packet + sizeof(packet));
-  drain(uart);
-  assert(source.pos == 128 && !uart.take_completed_data_frame());
-  drain(uart);
-  assert(source.pos == source.bytes.size() && uart.take_completed_data_frame());
-  assert(!uart.take_completed_data_frame());
+  assert(!uart.poll(40) && source.pos == 128);
+  assert(uart.poll(50) && source.pos == source.bytes.size());
   assert(uart.completed_sample().moving && uart.completed_sample().moving_cm == 50);
+  const uint8_t packet2[] = {0xf4, 0xf3, 0xf2, 0xf1, 13, 0, 2, 0xaa,
+      2, 0, 0, 0, 75, 0, 30, 0, 0, 0x55, 0, 0xf8, 0xf7, 0xf6, 0xf5};
+  source.bytes.insert(source.bytes.end(), packet, packet + sizeof(packet));
+  source.bytes.insert(source.bytes.end(), packet2, packet2 + sizeof(packet2));
+  assert(uart.poll(60) && source.pos == source.bytes.size());
+  assert(uart.completed_sample().stationary && uart.completed_sample().stationary_cm == 75);
 }
 """
     compiler = shutil.which("c++")
