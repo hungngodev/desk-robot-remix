@@ -1880,6 +1880,83 @@ async def test_group_dialogue_activity_reports_real_transmissions(settings):
     ) == []
 
 
+@pytest.mark.parametrize("outcome", ["completed", "interrupted", "failed"])
+async def test_group_history_expires_from_last_transition_across_sleep(
+    fleet, tokens, monkeypatch, outcome,
+):
+    import asyncio
+
+    import httpx
+    from desk_robot import attention, conversation
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.simulator import SimulatedScene
+
+    awake, elapsed = time.monotonic(), 0.0
+    monkeypatch.setattr(conversation, "time", SimpleNamespace(monotonic=lambda: awake))
+    monkeypatch.setattr(conversation, "continuous_monotonic", lambda: elapsed)
+    monkeypatch.setattr(attention, "continuous_monotonic", lambda: elapsed)
+    fleet.fleet_text_sharing_enabled = True
+    app = create_app(fleet)
+    first, peer, outsider = [r.id for r in fleet.robots[:3]]
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+    ) as client:
+        runtime = app.state.runtime
+        runtime.multimodal = MultimodalOrchestrator(
+            fleet, runtime.pet.heads, SimulatedScene(), runtime.pet._vision_lock,
+        )
+        owner = runtime.conversation
+
+        async def reply(history):
+            nonlocal elapsed
+            elapsed += 50
+            # The task still owns its speaking and waiting goals beyond 45 s.
+            assert owner.active_dialogue_timeline(first)
+            assert owner.active_dialogue_timeline(peer)
+            if outcome == "interrupted":
+                raise asyncio.CancelledError
+            if outcome == "failed":
+                raise RuntimeError("offline")
+            return "Sounds good."
+
+        monkeypatch.setattr(owner.chat, "reply", reply)
+        turn = owner.run([first, peer], "Rehearsal is Friday", 1)
+        if outcome == "completed":
+            await turn
+        else:
+            error = asyncio.CancelledError if outcome == "interrupted" else RuntimeError
+            with pytest.raises(error):
+                await turn
+
+        assert owner.active_dialogue_timeline(first) == []
+        assert owner.group_activity_timeline(outsider) == []
+        assert owner.group_activity_timeline(peer)[0]["age_ms"] == 0
+        assert owner.group_activity_timeline(peer, now=awake - 1) == []
+        awake += 0.01
+        finished = elapsed
+        for age, expected_ms in (
+            (0.01, [10]), (45.0, [45000]), (45.001, []), (180.0, []),
+            (-1.0, []), (float("nan"), []),
+        ):
+            elapsed = finished + age
+            response = await client.get(f"/v1/pet/{first}/interaction-context")
+            assert response.status_code == 200
+            body = response.json()
+            loaded = await runtime.pet._load_proactive_context(
+                peer, SceneChange("touch_tap", "Tap", 1.0),
+            )
+            for text in (body["model_context"], loaded[1].interaction):
+                assert (f"Group dialogue {outcome}" in text) is bool(expected_ms)
+            timeline = body["current_interaction_timeline"]
+            assert [item["age_ms"] for item in timeline
+                    if item["kind"] == "group_conversation"] == expected_ms
+            if age == 45.001:
+                # The independent 120 s attention record is still useful.
+                assert any(item["kind"] == "conversation_continuity" for item in timeline)
+
+
 async def test_group_dialogue_cancellation_preserves_unplayed_status(settings):
     import asyncio
 
