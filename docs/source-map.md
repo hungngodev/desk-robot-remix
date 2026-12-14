@@ -42,7 +42,7 @@ delivered cap, physical HOLD, or license requirements.
 
 ### Mac package
 
-All 82 direct Python modules, including the package initializer.
+All 83 direct Python modules, including the package initializer.
 API and policy helpers are part of the same runtime, not additional services.
 
 | File | Responsibility |
@@ -117,6 +117,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [simulator.py](../code/laptop/src/desk_robot/simulator.py) | Synthetic mock head and images, never physical evidence |
 | [soil_calibration.py](../code/laptop/src/desk_robot/soil_calibration.py) | Relative soil moisture from measured ADC references |
 | [spatial_bracket.py](../code/laptop/src/desk_robot/spatial_bracket.py) | Stationary JPEG and odometry receipt validation |
+| [spatial_capture.py](../code/laptop/src/desk_robot/spatial_capture.py) | Stationary camera capture pairing, Sense clock mapping and live range ingestion |
 | [sleep_clock.py](../code/laptop/src/desk_robot/sleep_clock.py) | Monotonic+wall sleep-aware cadence clock |
 | [spatial_frames.py](../code/laptop/src/desk_robot/spatial_frames.py) | Planar rigid frame transforms |
 | [spatial_grid.py](../code/laptop/src/desk_robot/spatial_grid.py) | Read-only projected range occupancy evidence |

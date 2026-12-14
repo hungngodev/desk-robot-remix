@@ -38,8 +38,8 @@ separate. Normal operation uses Motion, Camera and Mic Mute.
 | 12 | Estimated odometry with uncertainty and external anchoring | Pending; remove unattainable manual traction attestation requirement. |
 | 13 | Direction-specific reverse/turn swept-footprint protection | `DirectionalClearance.h` (`DIR1` in `"dirsafety"` via USB `caldir*`), continuous enforcement in `BodyControl::tick()`/`execute()`, `setup.dir`, `cli.py --stage direction`, `readiness.py` (`turn_reverse`), and `controller.py` turn qualification shipped (`side_ranges.motion_certified` remains `false`). |
 | 14 | Reachable optional sensor collection, consent and useful events | NFC manual gate removed; PN532 enable and paw consent routes still missing. |
-| 15 | Real clock mapping, stationary capture, pose pairing and buffer ownership | Pending. |
-| 16 | Production map/grid/projection/range ingestion and durable setup | Pending; current binding methods lack production callers. |
+| 15 | Real clock mapping, stationary capture, pose pairing and buffer ownership | `spatial_capture.py` implements `map_sense_timestamp_us`, `capture_stationary_frame`, and `bracket_matches_frame` pairing Sense frames with disarmed `StationaryBracket` receipts while rejecting unproven hardware captures. |
+| 16 | Production map/grid/projection/range ingestion and durable setup | `spatial_capture.py` (`ingest_live_range_frame`), `spatial_runtime.py` (`confirm_target_frame`/`record_object_sighting` bracket verification), and `controller.py` (`Coordinator.stationary_capture` hook in `_navigate`) wire stationary capture and live range ingestion end to end. |
 | 17 | Remember/find/return through anchored bounded navigation | Pending; demonstrate positive arrival and moved-target handling. |
 | 18 | Requested pickup/verification/hold/place for key and wrapped candy | Pending; use force-limited existing controller. |
 | 19 | Terminal dock/seat/charge/isolate/depart state machine | Pending; current optical approach stops before contacts. |

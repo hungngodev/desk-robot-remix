@@ -51,6 +51,7 @@ from .sleep_clock import (
     elapsed_with_sleep,
     validate_elapsed_with_sleep,
 )
+from .spatial_bracket import BracketError
 from .transport import Head, HeadError
 from .vision import Detection, Vision, validated_camera_sizes
 
@@ -275,6 +276,7 @@ class Coordinator:
         self._deferred_dispatch_lock: asyncio.Lock | None = None
         self._deferred_dispatch_task: asyncio.Task | None = None
         self._last_body_status: dict[str, dict] = {}
+        self.stationary_capture: Callable[[str, str, str], Awaitable[object | None]] | None = None
 
     def robot(self, robot_id):
         try:
@@ -3081,54 +3083,59 @@ class Coordinator:
             if not robot.object_detector_qualified:
                 return target_result("rejected", "detector_not_qualified")
 
-            # The detector contract requires a mapped Mac capture time, not
-            # merely an MJPEG receipt timestamp or an ESP32 completion clock.
-            # Until the qualified stationary capture producer is integrated,
-            # never manufacture physical frame identity or a current sighting.
+            bracket = None
             if self.settings.mode == "hardware":
-                return target_result("rejected", "camera_capture_clock_unmapped")
-
-            # Explicit synthetic replay only. Preserve monotonic simulated
-            # frame sequence even when the bounded observation list evicts rows.
-            try:
-                jpeg = await _bounded_head_reply(
-                    head.snapshot(), seconds=2.0,
-                    timeout_message="Navigation verification snapshot timeout",
-                )
-            except (HeadError, OSError, TimeoutError):
+                provider = getattr(self, "stationary_capture", None)
+                if provider is None:
+                    return target_result("rejected", "camera_capture_clock_unmapped")
+                try:
+                    capture = await provider(job.robot_id, route.session_id, route.turn_id)
+                except BracketError:
+                    return target_result("rejected", "camera_stationarity_unproven")
                 _check_step_authority(route.cells[-1], route.cells[-1])
-                return target_result("rejected", "camera_unavailable")
-            _check_step_authority(route.cells[-1], route.cells[-1])
-            if not isinstance(jpeg, bytes):
-                return target_result("rejected", "invalid_camera_jpeg")
-            st = spatial.state(job.robot_id)
-            now_us = spatial.now_us()
-            frame_seq = 1 + max((
-                item.frame_seq for item in st.observations
-                if item.camera_boot == st.camera_boot
-                and item.host_boot_id == spatial.host_boot_id
-                and item.camera_grant == self.settings.camera_consent_generation
-                and type(item.frame_seq) is int
-            ), default=0)
-            if not 1 <= frame_seq <= 0xFFFFFFFF:
-                return target_result("rejected", "simulation_frame_sequence_exhausted")
-            frame = DetectorFrame(
-                robot_id=job.robot_id,
-                session_id=route.session_id,
-                turn_id=route.turn_id,
-                origin_id=st.origin_id,
-                epoch=st.epoch,
-                anchor_id=st.anchor_id,
-                calibration_id=st.calibration_id,
-                camera_boot=st.camera_boot,
-                host_boot_id=spatial.host_boot_id,
-                camera_grant=self.settings.camera_consent_generation,
-                frame_seq=frame_seq,
-                captured_us=now_us,
-                received_us=now_us,
-                seen_at_wall_s=time.time(),
-                jpeg=jpeg,
-            )
+                if capture is None:
+                    return target_result("rejected", "camera_stationarity_unproven")
+                frame, bracket = capture.frame, capture.bracket
+            else:
+                try:
+                    jpeg = await _bounded_head_reply(
+                        head.snapshot(), seconds=2.0,
+                        timeout_message="Navigation verification snapshot timeout",
+                    )
+                except (HeadError, OSError, TimeoutError):
+                    _check_step_authority(route.cells[-1], route.cells[-1])
+                    return target_result("rejected", "camera_unavailable")
+                _check_step_authority(route.cells[-1], route.cells[-1])
+                if not isinstance(jpeg, bytes):
+                    return target_result("rejected", "invalid_camera_jpeg")
+                st = spatial.state(job.robot_id)
+                now_us = spatial.now_us()
+                frame_seq = 1 + max((
+                    item.frame_seq for item in st.observations
+                    if item.camera_boot == st.camera_boot
+                    and item.host_boot_id == spatial.host_boot_id
+                    and item.camera_grant == self.settings.camera_consent_generation
+                    and type(item.frame_seq) is int
+                ), default=0)
+                if not 1 <= frame_seq <= 0xFFFFFFFF:
+                    return target_result("rejected", "simulation_frame_sequence_exhausted")
+                frame = DetectorFrame(
+                    robot_id=job.robot_id,
+                    session_id=route.session_id,
+                    turn_id=route.turn_id,
+                    origin_id=st.origin_id,
+                    epoch=st.epoch,
+                    anchor_id=st.anchor_id,
+                    calibration_id=st.calibration_id,
+                    camera_boot=st.camera_boot,
+                    host_boot_id=spatial.host_boot_id,
+                    camera_grant=self.settings.camera_consent_generation,
+                    frame_seq=frame_seq,
+                    captured_us=now_us,
+                    received_us=now_us,
+                    seen_at_wall_s=time.time(),
+                    jpeg=jpeg,
+                )
             receipt = await spatial.confirm_target_frame(
                 self.vision,
                 frame,
@@ -3136,6 +3143,7 @@ class Coordinator:
                 session_id=route.session_id,
                 turn_id=route.turn_id,
                 model_qualified=True,
+                stationary_bracket=bracket,
                 safety_clear=lambda: (
                     spatial.state(job.robot_id).epoch == expected_epoch
                     and not self.dock_inhibited(job.robot_id)
@@ -3154,7 +3162,9 @@ class Coordinator:
                     or not 0 <= current_us - frame.captured_us <= DEFAULT_FRAME_FRESH_US):
                 return target_result("rejected", "frame_expired")
             if receipt.evidence is not None:
-                spatial.record_object_sighting(job.robot_id, receipt.evidence)
+                spatial.record_object_sighting(
+                    job.robot_id, receipt.evidence, stationary_bracket=bracket,
+                )
             return target_result(receipt.status, receipt.reason)
         except asyncio.CancelledError:
             # A retired route must not invalidate a newer spatial anchor.
