@@ -11,6 +11,7 @@ import base64
 import json
 import sqlite3
 import time
+import uuid
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
@@ -340,6 +341,8 @@ def register_native_omni_routes(
         inserted = False
         episode = None
         if memory_opt_in:
+            insert_token = uuid.uuid4().hex
+
             def persist_transcript_with_cleanup():
                 # Cancelling an asyncio.to_thread await never stops its SQLite
                 # worker. Keep writes, retention reads, and consent cleanup
@@ -355,7 +358,7 @@ def register_native_omni_routes(
                             robot_id, request.event_id,
                             "Someone spoke (uncertain ASR): " + spoken[:240],
                             kind="heard_human", source_robot=robot_id,
-                            witnessed=True, confidence=0.6,
+                            witnessed=True, confidence=0.6, insert_token=insert_token,
                         )
                     if transcript_grant_valid():
                         retained_episode = memory.get_episode(
@@ -432,7 +435,7 @@ def register_native_omni_routes(
             if inserted:
                 await asyncio.to_thread(
                     app.state.runtime.memory.forget_episode,
-                    robot_id, request.event_id,
+                    robot_id, request.event_id, if_insert_token=insert_token,
                 )
             raise HTTPException(
                 409, "Native microphone session generation ended during read",
