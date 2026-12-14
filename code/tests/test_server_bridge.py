@@ -4823,6 +4823,154 @@ def _load_real_native_omni_for_bridge(monkeypatch):
     return omni
 
 
+@pytest.mark.parametrize("case", [
+    "guard", "released", "speech", "peer", "occupied", "stop", "cancel",
+    "reconnect", "replaced", "expired", "monitor", "policy",
+])
+async def test_native_direct_reply_waits_only_for_its_own_speech_end(bridge, monkeypatch, case):
+    """The first model chunk can beat the post-speech VAD guard to the floor."""
+    omni = _load_real_native_omni_for_bridge(monkeypatch)
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01")
+    current = conn("mac-01")
+    current.client_listen_mode = "realtime"
+    current.session_id = "session"
+    current.conn_from_mqtt_gateway = False
+    sent = []
+    now = 100.0
+    clock = SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9))
+    monkeypatch.setattr(bridge, "time", clock)
+    monkeypatch.setattr(omni, "time", clock)
+
+    async def send(data):
+        assert not bridge.human_speech_active()
+        sent.append(data if isinstance(data, bytes) else json.loads(data)["state"])
+
+    current.websocket = SimpleNamespace(send=send)
+    bridge.register(current)
+    session = omni.NativeOmniSession(
+        current, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    omni._sessions[current.device_id] = session
+    pcm = b"\x06\x01" * 1440 + b"\x03\x02" * 960
+
+    class Model:
+        async def send_json(self, event):
+            pass
+
+        async def __aiter__(self):
+            for event in (
+                {"type": "input_audio_buffer.committed", "item_id": "q", "event": {"turn_id": 1}},
+                {"type": "conversation.item.input_audio_transcription.completed",
+                 "item_id": "q", "transcript": "Tell me a joke."},
+                {"type": "response.created", "response_id": "r",
+                 "response": {"id": "r", "metadata": {"duplex_event": {"epoch": 0}}}},
+                {"type": "response.output_audio.delta", "response_id": "r",
+                 "format": "pcm16", "sample_rate_hz": 24000, "metadata": {"epoch": 0},
+                 "delta": base64.b64encode(pcm).decode()},
+                {"type": "response.done", "response_id": "r"},
+            ):
+                yield SimpleNamespace(type=omni.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+
+    session._socket = Model()
+    encoder = SimpleNamespace(encode=lambda data, samples: data[:2])
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: encoder, APPLICATION_AUDIO="audio",
+    ))
+
+    async def feed(voiced, count):
+        nonlocal now
+        total = session.audio_frames + count
+        for _ in range(count):
+            frame = (b"\x01\x00" if voiced else b"\0\0") * 960
+            await bridge.interrupt_for_user_voice(current, voiced)
+            await bridge.interrupt_for_normal_voice(current, voiced)
+            bridge.observe_idle_human_voice(current, voiced, frame)
+            assert omni.route_audio(current, frame, voiced)
+            now += 0.06
+        while session.audio_frames < total or session._user_was_talking != voiced:
+            await asyncio.sleep(0)
+
+    held, release, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def pace(delay):
+        nonlocal now
+        if not sent:
+            assert delay == pytest.approx(0.09)
+            held.set()
+            await release.wait()
+        now += delay
+
+    monkeypatch.setattr(omni, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": pace}))
+    get = session.outgoing.get
+
+    async def next_chunk():
+        if session.outgoing.empty():
+            drained.set()
+        return await get()
+
+    monkeypatch.setattr(session.outgoing, "get", next_chunk)
+    workers = [asyncio.create_task(session._send_mic())]
+    try:
+        async with asyncio.timeout(2):
+            await feed(True, 14)
+            await feed(False, 18 if case == "released" else 14)
+            assert bridge.voice_event_history[-1]["kind"] == "speech_end"
+            await session._receive_model()
+            assert session.model_chunks == 1
+            workers.append(asyncio.create_task(session._play()))
+            if case != "released":
+                await held.wait()
+                assert not sent and omni._output_owner is None
+                assert not omni._speaker_handoff_lock.locked()
+                assert not session._device_send_lock.locked()
+                if case == "speech":
+                    await feed(True, 4)
+                elif case == "peer":
+                    peer = conn("mac-02")
+                    bridge.register(peer)
+                    assert bridge.record_human_voice(peer, "speech_start")
+                elif case == "occupied":
+                    omni._output_owner = "mac-02"
+                    omni._sessions["mac-02"] = SimpleNamespace(closed=False)
+                elif case == "cancel":
+                    workers[-1].cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await workers[-1]
+                    assert not sent and omni._output_owner is None
+                    return
+                elif case == "stop":
+                    await session._invalidate_head_first()
+                elif case == "reconnect":
+                    bridge.connections[current.device_id] = conn(current.device_id)
+                elif case == "replaced":
+                    session.wire.handle_event({
+                        "type": "response.created", "response_id": "next",
+                        "response": {"id": "next", "metadata": {"duplex_event": {"epoch": 0}}},
+                    })
+                elif case == "expired":
+                    now += 12
+                elif case == "monitor":
+                    session._monitor_lost = True
+                elif case == "policy":
+                    session._policy_revision += 1
+                release.set()
+            await drained.wait()
+            if case in ("guard", "released"):
+                assert sent == ["start", b"\x06\x01", b"\x03\x02", "stop"]
+                assert session._readonly_turn == 1
+            else:
+                assert not sent
+                if case == "occupied":
+                    assert omni._output_owner == "mac-02"
+    finally:
+        session.closed = True
+        for task in workers:
+            task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
 def _make_claim_grant(
     bridge, *, device_id: str, lease_id: str, started_mono: float,
     started_cont: float | None, source_age_s: float = 0.1, max_age_s: float = 0.5,

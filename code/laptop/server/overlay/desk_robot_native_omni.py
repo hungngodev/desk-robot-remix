@@ -3504,6 +3504,29 @@ class NativeOmniSession:
             passive_start = not direct_reply
             if self._external_speech_active:
                 return False  # The Mac proactive owner already holds this decoder.
+            # _play still owns the first PCM chunk. Wait at most once for
+            # our own speech_end tail, before claiming any speaker or lock.
+            if (direct_reply and response_id is not None
+                    and self._tool_speech_turn is None and not self._user_was_talking
+                    and self._head_playback_current(generation)
+                    and _output_owner is None and _output_owner_unverified is None
+                    and _external_speaker_owner is None and bridge.human_speech_active()):
+                delay = bridge.native_reply_holdoff(self.conn)
+                if delay:
+                    playback = self._head_playback
+                    cursor, revision = bridge.voice_event_cursor, self._policy_revision
+                    await asyncio.sleep(delay)
+                    if (not self.connected or _sessions.get(self.device) is not self
+                            or self._head_playback is not playback
+                            or not self._head_playback_current(generation)
+                            or self._policy_revision != revision or self._monitor_lost
+                            or _output_owner is not None
+                            or self._external_speech_active or self._user_was_talking
+                            or self._tool_speech_turn is not None
+                            or bridge.voice_event_cursor != cursor or bridge.human_speech_active()
+                            or not self._direct_reply_available
+                            or not 0 <= time.monotonic() - self._last_human_speech_at <= 12.0):
+                        return False
             # Source-authenticated human VAD has priority even if this model
             # response was already queued. Never speak over another pet's user.
             if not await claim_speaker(self, passive=passive_start):
