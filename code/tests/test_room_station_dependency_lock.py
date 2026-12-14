@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -169,6 +169,53 @@ def test_room_station_notice_inventory():
     assert notices.keys() == LOCK['transitive_libraries'].keys()
     assert all(re.fullmatch(r'https://github\.com/[^/]+/[^/]+/blob/[0-9a-f]{40}/.+', url)
                for url in notices.values())
+
+
+def test_room_station_cli_keeps_preinstall_separate_from_verification(tmp_path, monkeypatch, capsys):
+    import verify_room_station_dependencies as station
+
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.read(CODE / 'firmware/room_station/platformio.ini')
+    envs = [s.removeprefix('env:') for s in ini.sections() if s.startswith('env:')]
+    install, verify = '--install-transitives', '--verify-adapted-drivers'
+    calls = Mock()
+    calls.core.return_value = tmp_path / 'xiao'
+    monkeypatch.setattr(station, 'install_transitives', calls.install)
+    monkeypatch.setattr(station, 'verify_inventory', calls.inventory)
+    monkeypatch.setattr(station, 'verify_xiao_toolchain', calls.core)
+    monkeypatch.setattr(subprocess, 'run', calls.driver)
+
+    def run(*flags):
+        calls.reset_mock()
+        monkeypatch.setattr(sys, 'argv', ['verify', '--core-dir', str(tmp_path), *flags, *envs])
+        station.main()
+
+    for flags in ((install, verify), (verify, install)):
+        with pytest.raises(SystemExit) as exc:
+            run(*flags)
+        assert exc.value.code == 2 and not calls.mock_calls
+    with pytest.raises(SystemExit) as exc:
+        run('--help')
+    assert exc.value.code == 0 and not calls.mock_calls
+    help_text = capsys.readouterr().out.lower()
+    assert 'before' in help_text and 'after' in help_text
+
+    run(install)
+    assert calls.mock_calls == [call.install(envs, LOCK)]
+    run()
+    inventory = CODE / 'firmware/room_station/.pio/libdeps'
+    expected = [call.inventory(inventory / env, LOCK) for env in envs]
+    expected.append(call.core(tmp_path, LOCK['xiao_nrf52840']))
+    assert calls.mock_calls == expected
+    run(verify)
+    for env in envs:
+        core = (tmp_path / 'xiao' if env.startswith('xiao_') else
+                tmp_path / 'packages/framework-arduinoadafruitnrf52')
+        expected.append(call.driver([
+            sys.executable, str(CODE / 'firmware/room_station/verify_adapted_drivers.py'),
+            '--framework', str(core), '--environment', env,
+        ], check=True))
+    assert calls.mock_calls == expected
 
 
 def test_room_station_preinstalls_exact_transitives(monkeypatch):
