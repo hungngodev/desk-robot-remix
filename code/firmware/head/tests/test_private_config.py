@@ -17,14 +17,14 @@ BOARD = Path("firmware/head/build/xiaozhi-sense/main/boards/desk-robot/desk-robo
 SYNTHETIC_TOKEN = "x" * 40
 
 
-def configure(root, monkeypatch):
+def configure(root, monkeypatch, address="192.168.1.15"):
     fleet = root / "fleet.toml"
     fleet.write_text('[[robots]]\nid="robot-01"\ntoken_env="EXP037_TEST_TOKEN"\n')
     monkeypatch.setattr(private, "ROOT", root)
     monkeypatch.setenv("EXP037_TEST_TOKEN", SYNTHETIC_TOKEN)
     monkeypatch.setattr(sys, "argv", [
         "private_config.py", "--board", "sense", "--robot", "robot-01",
-        "--server-ip", "192.168.1.15", "--config", str(fleet),
+        "--server-ip", address, "--config", str(fleet),
         "--secrets", str(root / "missing.env"),
     ])
 
@@ -56,8 +56,38 @@ def test_private_config_rejects_redirected_build_directory(tmp_path, monkeypatch
     assert not list(tracked.rglob(".config.private.*.tmp"))
 
 
-def test_private_config_normal_build_keeps_token_private(tmp_path, monkeypatch, capsys):
-    configure(tmp_path, monkeypatch)
+@pytest.mark.parametrize("address", [
+    "224.0.0.1", "239.255.255.250", "255.255.255.255", "240.0.0.1", "0.1.2.3",
+    "127.0.0.1", "0.0.0.0", "::1",
+])
+@pytest.mark.parametrize("existing", [False, True])
+def test_non_host_address_rejected_before_provisioning(
+    tmp_path, monkeypatch, capsys, address, existing,
+):
+    configure(tmp_path, monkeypatch, address)
+    board = tmp_path / BOARD
+    template(board)
+    target = board / "config.private.json"
+    if existing:
+        target.write_bytes(b"keep previous settings")
+        target.chmod(0o600)
+    monkeypatch.setattr(private, "read_private_env", lambda _: pytest.fail("read private settings"))
+    with pytest.raises(SystemExit) as error:
+        private.main()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert "reachable LAN IPv4 address" in output.err
+    assert SYNTHETIC_TOKEN not in output.out + output.err
+    if existing:
+        assert target.read_bytes() == b"keep previous settings"
+        assert target.stat().st_mode & 0o777 == 0o600
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("address", ["192.168.1.15", "198.51.100.17", "10.0.1.255"])
+def test_private_config_normal_build_keeps_token_private(tmp_path, monkeypatch, capsys, address):
+    configure(tmp_path, monkeypatch, address)
     board = tmp_path / BOARD
     source = template(board)
     original = source.read_bytes()
@@ -68,6 +98,8 @@ def test_private_config_normal_build_keeps_token_private(tmp_path, monkeypatch, 
     target = board / "config.private.json"
     assert target.stat().st_mode & 0o777 == 0o600
     settings = json.loads(target.read_text())["builds"][0]["sdkconfig_append"]
+    assert f'CONFIG_OTA_URL="http://{address}:8003/xiaozhi/ota/"' in settings
+    assert 'CONFIG_DESK_ROBOT_CONTINUOUS_AUDIO_ENABLED=n' in settings
     assert f'CONFIG_DESK_ROBOT_TOKEN="{SYNTHETIC_TOKEN}"' in settings
     assert not list(board.glob(".config.private.*.tmp"))
 
