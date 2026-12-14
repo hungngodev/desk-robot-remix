@@ -158,6 +158,8 @@ _OPUS_SEND_TIMEOUT_S = 0.06
 _URGENT_FLUSH_TIMEOUT_S = 0.12
 
 _sessions: dict[str, "NativeOmniSession"] = {}
+# Retiring reads outlive a disconnected session until their tasks actually exit.
+_active_read_schedulers: set[AsyncToolScheduler] = set()
 _output_owner: str | None = None
 # A failed final head STOP cannot be erased by reconnecting the same device ID.
 _output_owner_unverified: str | None = None
@@ -627,7 +629,7 @@ class NativeOmniSession:
         self._readonly_capacity_exceeded: tuple[int, int] | None = None
         self._readonly_inflight: asyncio.Task | None = None
         self._tool_scheduler = (
-            AsyncToolScheduler(max_per_robot=3, max_fleet=6)
+            AsyncToolScheduler(max_per_robot=3, max_fleet=6, active_fleet=_active_read_schedulers)
             if AsyncToolScheduler is not None else None
         )
         self._tool_ack_policy = (

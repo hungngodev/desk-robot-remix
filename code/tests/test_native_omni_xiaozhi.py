@@ -12063,6 +12063,140 @@ async def _patch_plugins_tools(monkeypatch, call_fn):
         monkeypatch.setitem(sys.modules, key, val)
 
 
+def _fleet_read_session(native, identity, device="mac-01"):
+    module, bridge = native
+    conn, _ = connection()
+    conn.session_id, conn.device_id = identity, device
+    bridge.connections[device] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = session._live_transcript_enabled = True
+    return session
+
+
+@pytest.mark.parametrize("count", [3, 5])
+async def test_native_fleet_read_capacity(native, monkeypatch, count):
+    _, bridge = native
+    bridge.robot_for_device = lambda device: device.replace("mac-", "robot-")
+    entered = []
+    release = asyncio.Event()
+
+    async def call(conn, route, _payload):
+        entered.append((conn.device_id, route))
+        await release.wait()
+        result = {"robot_id": bridge.robot_for_device(conn.device_id)}
+        if route == "look":
+            return {**result, "source": "authenticated_xiao_camera_and_local_vlm",
+                    "answer": "Two mugs."}
+        return {**result, "source": "wroom_aux_fuel_gauge_raw_unqualified",
+                "gauge_available": True, "raw_fuel_acquisition_seq": 1,
+                "raw_fuel_age_ms": 10, "reported_soc_centi": 7200, "reported_cell_mv": 3800}
+
+    await _patch_plugins_tools(monkeypatch, call)
+    sessions, batches = [], []
+    for n in range(1, count + 1):
+        session = _fleet_read_session(native, f"session-{n}", f"mac-{n:02}")
+        assert session._queue_readonly_tool({
+            "item_id": "1", "transcript": "Look at my desk, and check your battery",
+        })
+        sessions.append(session)
+        batch = [session._readonly_queue.get_nowait() for _ in range(2)]
+        batches.append(asyncio.create_task(session._run_readonly_batch(batch)))
+    try:
+        async with asyncio.timeout(2):
+            while len(entered) + sum(s.native_readonly_tools_dropped for s in sessions) < count * 2:
+                await asyncio.sleep(0)
+        assert len(entered) == len(set(entered)) == 6
+    finally:
+        release.set()
+        results = await asyncio.gather(*batches)
+    assert sum(s.native_readonly_tools_dropped for s in sessions) == count * 2 - 6
+    for session, facts in zip(sessions, results, strict=True):
+        assert len(facts) == 2
+        for fact, route in zip(facts, ("look", "power-status"), strict=True):
+            if (session.device, route) in entered:
+                assert fact["source"] in {"local_camera_model_guess", "unqualified_wroom_gauge"}
+            else:
+                assert fact["route"] == route and fact["available"] is False
+
+
+async def test_native_fleet_read_reconnect(native, monkeypatch):
+    old = _fleet_read_session(native, "old")
+    retiring, entered = [], []
+    release, finish = asyncio.Event(), asyncio.Event()
+
+    async def call(conn, route, _payload):
+        entered.append(conn.session_id)
+        if conn is old.conn:
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                retiring.append(route)
+                await release.wait()
+        else:
+            await finish.wait()
+        return {"robot_id": "robot-01", "armed": False, "safety": {"fault": "none"}}
+
+    await _patch_plugins_tools(monkeypatch, call)
+    # A new connection restarts both the turn and the local sequence at zero.
+    batch = [("status", {}, 0, 0), ("power-status", {}, 0, 0)]
+    tasks = [asyncio.create_task(old._run_readonly_batch(batch))]
+    try:
+        async with asyncio.timeout(2):
+            while len(entered) < 2:
+                await asyncio.sleep(0)
+            old._advance_human_turn()
+            while len(retiring) < 2:
+                await asyncio.sleep(0)
+            fresh = _fleet_read_session(native, "new")
+            tasks.append(asyncio.create_task(fresh._run_readonly_batch(batch)))
+            while len(entered) + fresh.native_readonly_tools_dropped < 4:
+                await asyncio.sleep(0)
+            assert entered == ["old", "old", "new"]
+            old.fail("Old connection retired")
+            release.set()
+            assert await tasks[0] == []
+            finish.set()
+            current, denied = await tasks[1]
+            assert current["source"] == "wroom_status" and current["available"] is True
+            assert denied["route"] == "power-status" and denied["available"] is False
+            await fresh._run_readonly_batch([*batch, ("look", {"question": "Check desk"}, 0, 0)])
+            assert entered.count("new") == 4
+    finally:
+        release.set()
+        finish.set()
+        await asyncio.gather(*tasks)
+
+
+async def test_native_fleet_read_runner_creation_failure(native, monkeypatch):
+    module, _ = native
+    session = _fleet_read_session(native, "first")
+    scheduler = session._tool_scheduler
+    now = time.monotonic()
+    lease = module.AsyncToolLease(
+        "first", "status", session.robot, session.conn.session_id, 0, 0, "WHEN_IDLE", now, now + 10,
+    )
+    error = RuntimeError("Cannot create task")
+    unsubmitted = []
+
+    def reject(coro):
+        unsubmitted.append(coro)
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_task", reject)
+        with pytest.raises(RuntimeError) as exc:
+            scheduler.admit(lease, lambda: asyncio.sleep(0))
+    assert exc.value is error and unsubmitted[0].cr_frame is None
+    assert not scheduler._active and not module._active_read_schedulers
+    scheduler.admit(lease, lambda: asyncio.sleep(0))
+    assert await scheduler.await_retired("first")
+    assert scheduler.state("first") == "succeeded"
+    assert not module._active_read_schedulers
+
+
 async def test_native_readonly_batch_cancels_unretired_scheduler_call_on_timeout(
     native, monkeypatch,
 ):
