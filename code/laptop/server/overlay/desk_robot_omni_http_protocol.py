@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import struct
 import wave
 from collections.abc import AsyncIterable
 from io import BytesIO
@@ -106,9 +107,14 @@ def _validate_wav_extent(encoded: bytes) -> None:
                 raise ValueError("Duplicate model WAV audio chunk")
             audio_chunks.add(chunk_id)
         size = int.from_bytes(encoded[offset + 4:offset + 8], "little")
-        offset += 8 + size + (size & 1)
+        payload = offset + 8
+        offset = payload + size + (size & 1)
         if offset > len(encoded):
             raise ValueError("Incomplete model WAV container chunk payload or padding")
+        if chunk_id == b"fmt ":
+            # wave ignores byte rate and block alignment, and rounds bit depth up to bytes.
+            if size < 16 or struct.unpack_from("<8xIHH", encoded, payload) != (48_000, 2, 16):
+                raise ValueError("Expected 24 kHz mono PCM16 model WAV")
 
 
 def decode_tool_completion(result: object) -> tuple[bytes, str]:

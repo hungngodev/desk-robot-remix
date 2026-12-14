@@ -95,6 +95,18 @@ def test_decode_rejects_invalid_or_incomplete_pcm(protocol, raw):
         protocol.decode_tool_completion({"choices": [_audio(raw)]})
 
 
+@pytest.mark.parametrize(("offset", "width", "value"), [
+    (28, 4, 1),   # byte rate
+    (32, 2, 4),   # block alignment
+    (34, 2, 12),  # bits per sample
+])
+def test_decode_rejects_contradictory_pcm_fields(protocol, offset, width, value):
+    raw = bytearray(_wav(b"\x01\x00" * 240))
+    raw[offset:offset + width] = value.to_bytes(width, "little")
+    with pytest.raises(ValueError, match="PCM16"):
+        protocol.decode_tool_completion({"choices": [_audio(raw)]})
+
+
 def test_decode_accepts_exact_twenty_second_pcm_limit(protocol):
     pcm = b"\x01\x00" * (24000 * 20)
     assert protocol.decode_tool_completion({"choices": [_audio(_wav(pcm))]}) == (pcm, "")
