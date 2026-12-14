@@ -1655,7 +1655,10 @@ class Coordinator:
             if self.settings.mode == "hardware" and not self.settings.voice_vision_tools_enabled:
                 self.permits.pop(robot_id, None)
                 return None
-            return self.dock(robot_id, origin="autonomous_low_battery")
+            job = self.dock(robot_id)
+            if isinstance(job, Job):
+                job._origin = "autonomous_low_battery"
+            return job
         except OperationError:
             self.permits.pop(robot_id, None)
             return None

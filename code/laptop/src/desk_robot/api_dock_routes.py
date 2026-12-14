@@ -18,7 +18,7 @@ def register_dock_routes(
     @app.post("/v1/robots/{robot_id}/dock/approach",
               dependencies=[Depends(operator), Depends(require_runtime_ready)], status_code=202)
     async def dock_approach(robot_id: str):
-        return coordinator().dock(robot_id, origin="operator").data()
+        return coordinator().dock(robot_id).data()
 
     @app.get("/v1/robots/{robot_id}/dock/observe", dependencies=[Depends(authorize)])
     async def dock_observe(robot_id: str):
