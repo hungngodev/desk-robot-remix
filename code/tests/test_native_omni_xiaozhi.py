@@ -1453,6 +1453,138 @@ async def test_native_speaker_refuses_orphan_or_closed_prior_owner(
         module._sessions.clear()
 
 
+@pytest.mark.parametrize("count", [2, 5])
+@pytest.mark.parametrize("order", [
+    "drained", "same_tick", "remote_pending", "old_input", "sending_speech", "sending_silence",
+])
+async def test_earlier_fleet_vad_preserves_newer_peer_reply(native, monkeypatch, count, order):
+    """A speaks first. Paused B may answer its subsequent human turn exactly once."""
+    module, _ = native
+    spec = importlib.util.spec_from_file_location(
+        "desk_robot_bridge", ROOT / "laptop/server/overlay/desk_robot_bridge.py"
+    )
+    bridge = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, bridge)
+    spec.loader.exec_module(bridge)
+    mapping = {f"robot-{i:02}": f"mac-{i:02}" for i in range(1, count + 1)}
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(mapping))
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", ",".join(list(mapping)[1:]))
+    for device in mapping.values():
+        head, sent = connection()
+        head.device_id = device
+        bridge.register(head)
+        if device != "mac-01":
+            module._sessions[device] = module.NativeOmniSession(
+                head, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+                model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+            )
+        if device == "mac-02":
+            packets = sent
+    peer = module._sessions["mac-02"]
+    peer._pet_autonomy_enabled = False
+    peer.connected = True
+    cancel, release, sending = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    blocked_at = {"sending_speech": 2, "sending_silence": 5}.get(order, 0)
+    earlier_input = order == "old_input" or bool(blocked_at)
+    drained = _observe_playback_drain(peer.incoming, monkeypatch)
+    events = []
+
+    async def send_json(event):
+        kind = event["type"]
+        events.append(kind)
+        if kind == "response.cancel":
+            cancel.set()
+            await release.wait()
+        if len(events) == blocked_at:
+            sending.set()
+            await release.wait()
+
+    async def frames(device, speech, n):
+        head = bridge.connections[device]
+        pcm = bytes(3200)
+        for _ in range(n):
+            await bridge.interrupt_for_user_voice(head, speech)
+            await bridge.interrupt_for_normal_voice(head, speech)
+            bridge.observe_idle_human_voice(head, speech, pcm)
+            module.route_audio(head, pcm, speech)
+
+    peer._socket = SimpleNamespace(send_json=send_json)
+    worker = asyncio.create_task(peer._send_mic())
+    try:
+        async with asyncio.timeout(2):
+            if earlier_input:
+                # Neither queued nor in-flight old PCM can commit under the newer turn.
+                await frames("mac-02", True, 2)
+                await frames("mac-02", False, 8)
+                if blocked_at:
+                    await sending.wait()
+            await frames("mac-01", True, 2)
+            if order == "drained":
+                release.set()
+                await cancel.wait()
+                await asyncio.gather(*peer._pending_cancels)
+            if order == "remote_pending":
+                await cancel.wait()
+            if earlier_input:
+                release.set()
+                await drained.wait()
+                assert not peer._direct_reply_available and not peer._pending_audio_commits
+            await frames("mac-02", True, 2)
+            release.set()
+            await frames("mac-02", True, 3)
+            await frames("mac-02", False, 8)
+            await frames("mac-01", False, 8)
+            drained.clear()
+            await drained.wait()
+            assert events.count("input_audio_buffer.commit") == 1
+            until = max(bridge.human_vad_until.values())
+            monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: until))
+            assert not bridge.human_speech_active()
+            peer.wire.handle_event({
+                "type": "response.created", "response_id": "new",
+                "response": {"id": "new", "metadata": {"duplex_event": {"epoch": 2}}},
+            })
+            assert peer.wire.handle_event({
+                "type": "response.output_audio.delta", "response_id": "new",
+                "format": "pcm16", "sample_rate_hz": 24000,
+                "delta": base64.b64encode(bytes(4800)).decode(),
+                "metadata": {"epoch": 2},
+            }) is not None
+            assert peer._begin_head_playback("new", peer._generation)
+            started = await peer._send_device_state("start", peer._generation, response_id="new")
+            assert started
+            assert [json.loads(frame)["state"] for frame in packets] == ["start"]
+            assert not peer._direct_reply_available
+            assert events[blocked_at:blocked_at + 2] == [
+                "response.cancel", "output_audio_buffer.clear",
+            ]
+            assert events.count("input_audio_buffer.append") == (23 if earlier_input else 13)
+    finally:
+        release.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_peer_stop_cannot_retire_replacement_session(native):
+    module, bridge = native
+    old, _ = connection()
+    bridge.connections[old.device_id] = old
+    options = {"url": "ws://127.0.0.1:8099/v1/realtime?duplex=1",
+               "model": "openbmb/MiniCPM-o-4_5", "token": "p" * 32}
+    module._sessions[old.device_id] = module.NativeOmniSession(old, **options)
+    stop = module.preempt_others_for_human("mac-02")
+    fresh, sent = connection()
+    bridge.connections[fresh.device_id] = fresh
+    session = module.NativeOmniSession(fresh, **options)
+    module._sessions[fresh.device_id] = session
+    session._advance_human_turn()
+    module._output_owner = fresh.device_id
+    fresh.client_is_speaking = True
+    await stop
+    assert session._direct_reply_available and not sent
+    assert module._output_owner == fresh.device_id
+
+
 async def test_fleet_native_speaker_claim_flushes_old_pet_before_second_pet_talks(native):
     module, bridge = native
     first, sent = connection()
@@ -7742,6 +7874,7 @@ async def test_human_on_one_robot_interrupts_other_mac_proactive_sender(
     if has_native_session:
         class Session:
             closed = False
+            _peer_stops = set()
             async def _invalidate_head_first(self):
                 await head_b.websocket.send(json.dumps({
                     "type": "tts", "state": "stop", "flush": True,
@@ -7808,6 +7941,7 @@ async def test_human_fleet_preemption_cancels_idle_queued_audio_while_peer_head_
             self.closed = False
             self.conn = SimpleNamespace(client_is_speaking=speaking)
             self.slow = slow
+            self._peer_stops = set()
 
         async def _invalidate_head_first(self):
             stopped.append(self.device)
@@ -7849,6 +7983,7 @@ async def test_human_fleet_failed_head_flush_keeps_audio_owner_blocked(native):
 
     class Broken:
         closed = False
+        _peer_stops = set()
         conn = SimpleNamespace(client_is_speaking=True)
 
         async def _invalidate_head_first(self):
@@ -7857,8 +7992,12 @@ async def test_human_fleet_failed_head_flush_keeps_audio_owner_blocked(native):
         def _schedule_remote_cancel(self, events):
             raise AssertionError("Failed head cannot report physical flush")
 
+        def fail(self, reason):
+            self.closed = True
+
     class Healthy:
         closed = False
+        _peer_stops = set()
         conn = SimpleNamespace(client_is_speaking=False)
 
         async def _invalidate_head_first(self):
@@ -7874,6 +8013,7 @@ async def test_human_fleet_failed_head_flush_keeps_audio_owner_blocked(native):
     module._output_owner = "mac-02"
     await module.preempt_others_for_human("mac-01")
     assert invalidated == ["queued model cancelled"]
+    assert module._sessions["mac-02"].closed
     assert module._output_owner == "mac-02"
 
 
@@ -8259,6 +8399,7 @@ async def test_human_preemption_bounds_wedged_peer_without_faking_stop_ack(nativ
 
     class WedgedHead:
         closed = False
+        _peer_stops = set()
         conn = SimpleNamespace(client_is_speaking=True)
 
         async def _invalidate_head_first(self):
@@ -8270,8 +8411,12 @@ async def test_human_preemption_bounds_wedged_peer_without_faking_stop_ack(nativ
         def _schedule_remote_cancel(self, events):
             raise AssertionError("Unacknowledged STOP may not cancel model")
 
+        def fail(self, reason):
+            self.closed = True
+
     class HealthyHead:
         closed = False
+        _peer_stops = set()
         conn = SimpleNamespace(client_is_speaking=True)
 
         async def _invalidate_head_first(self):
