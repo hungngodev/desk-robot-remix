@@ -1940,9 +1940,15 @@ void BodyControl::execute(const char* line, std::size_t length,
     if (!complete)
       format_reply(reply, capacity, "ERR optics response_too_long");
   } else if (aux) {
-    const auto& raw = state_.paw_pulse;
+    const OpticalRaw redacted_paw{};
+    const auto& raw = paw_raw_consent_ ? state_.paw_pulse : redacted_paw;
     const auto& a = state_.accessories;
-    const std::uint32_t age = raw.valid ? now_ms - raw.at_ms : 0U;
+    const std::uint32_t read_age = raw.valid ? now_ms - raw.at_ms : 0U;
+    const std::uint32_t age = raw.valid
+        ? (read_age > 0xffffffffU - raw.fifo_dwell_ms
+               ? 0xffffffffU
+               : read_age + raw.fifo_dwell_ms)
+        : 0U;
     unsigned angle_present = 0, angle_valid = 0;
     for (unsigned i = 0; i < 3; ++i) {
       if (a.angle[i].present) angle_present |= 1U << i;
@@ -2675,8 +2681,15 @@ bool LineReceiver::feed(char byte, std::uint32_t now_ms, BodyControl& control,
         format_reply(reply, capacity, "ERR input unframed");
       } else {
         last_tx_id_ = tx_id;
+        const std::size_t inner_capacity =
+            capacity > kUartIntegrityMaxOverhead
+                ? capacity - kUartIntegrityMaxOverhead
+                : 0U;
+        if (inner_capacity == 0U && reply != nullptr && capacity > 0U) {
+          reply[0] = '\0';
+        }
         control.execute(line_ + payload_offset, payload_length, now_ms,
-                        reply, capacity, local_safety_rearm_, sample_us);
+                        reply, inner_capacity, local_safety_rearm_, sample_us);
       }
     } else {
       control.execute(line_, length_, now_ms, reply, capacity, local_safety_rearm_,
@@ -2706,6 +2719,18 @@ bool LineReceiver::feed(char byte, std::uint32_t now_ms, BodyControl& control,
   } else {
     line_[length_++] = byte;
   }
+  return false;
+}
+
+bool LineReceiver::finalize_reply(char* reply, std::size_t capacity) const {
+  if (reply == nullptr || capacity == 0U || reply[0] == '\0') return false;
+  if (!require_frame_integrity_ || last_tx_id_ == 0U) return true;
+  if (wrap_uart_integrity_reply(reply, capacity, last_tx_id_)) return true;
+  if (format_reply(reply, capacity, "ERR reply wrap_failed") &&
+      wrap_uart_integrity_reply(reply, capacity, last_tx_id_)) {
+    return true;
+  }
+  reply[0] = '\0';
   return false;
 }
 

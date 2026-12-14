@@ -28,6 +28,9 @@ bool CliffGuard::configure(const CliffConfig& config) noexcept {
   configured_ = valid_config(config);
   config_ = configured_ ? config : CliffConfig{};
   initial_sweep_pending_rearm_ = true;
+  mono_ms_ = 0;
+  last_clock_ms_ = 0;
+  clock_started_ = false;
   for (auto& sample : samples_) sample = Sample{};
   // Replacing calibration cannot retain a clear/armed state or old readings.
   fault_ = configured_ ? CliffFault::MissingSample : CliffFault::Unconfigured;
@@ -71,17 +74,44 @@ CliffFault CliffGuard::sample_fault(std::size_t channel) const noexcept {
   return CliffFault::None;
 }
 
+bool CliffGuard::resolve_clock(std::uint32_t now_ms,
+                               std::uint64_t& resolved_mono) noexcept {
+  if (!clock_started_) {
+    clock_started_ = true;
+    last_clock_ms_ = now_ms;
+    mono_ms_ = now_ms;
+    resolved_mono = mono_ms_;
+    return true;
+  }
+  const std::uint32_t step = now_ms - last_clock_ms_;
+  if (step < 0x80000000U) {
+    mono_ms_ += step;
+    last_clock_ms_ = now_ms;
+    resolved_mono = mono_ms_;
+    return true;
+  }
+  const std::uint32_t back = last_clock_ms_ - now_ms;
+  if (back == 0x80000000U || back > mono_ms_) return false;
+  resolved_mono = mono_ms_ - back;
+  return true;
+}
+
 bool CliffGuard::current_health(std::uint32_t now_ms, CliffFault& reason,
                                 std::uint8_t& sensor) noexcept {
   reason = CliffFault::Unconfigured;
   sensor = kNoFaultSensor;
   if (!configured_) return false;
+  std::uint64_t eval_mono = 0;
+  const bool clock_ok = resolve_clock(now_ms, eval_mono);
   // Mark every expired conversion even when another lane already faults.
   // A 32-bit millisecond clock repeats after about 49.7 days; without this
   // sticky per-sample bit an old cached conversion can appear fresh again.
   for (auto& sample : samples_) {
-    if (sample.present && now_ms - sample.at_ms >= config_.freshness_ms)
+    if (sample.present &&
+        (!clock_ok || eval_mono < sample.at_mono_ms ||
+         eval_mono - sample.at_mono_ms >= config_.freshness_ms)) {
       sample.expired = true;
+    }
   }
   for (std::uint8_t i = 0; i < kCliffSensorCount; ++i) {
     sensor = i;
@@ -101,14 +131,14 @@ bool CliffGuard::current_health(std::uint32_t now_ms, CliffFault& reason,
 
 void CliffGuard::sample(std::size_t channel, std::uint16_t distance_mm,
                         bool valid, std::uint32_t now_ms) noexcept {
+  std::uint64_t sample_mono = 0;
+  const bool clock_ok = resolve_clock(now_ms, sample_mono);
   // Reject out-of-order completion BEFORE checking freshness at its older
   // timestamp. Otherwise unsigned subtraction misattributes a backward
   // clock to StaleSample, hiding the true InvalidSample diagnostic. Preserve
   // the existing newer observation and the sticky local STOP policy.
   if (channel < kCliffSensorCount && samples_[channel].present &&
-      (now_ms == samples_[channel].at_ms ||
-       static_cast<std::uint32_t>(
-           now_ms - samples_[channel].at_ms) >= 0x80000000U)) {
+      (!clock_ok || sample_mono <= samples_[channel].at_mono_ms)) {
     // Reject duplicate or backward per-channel timestamps. Preserve the last
     // raw millimeters/timestamp for diagnostics, but
     // invalidate their clearance authority. Otherwise an explicit try_rearm
@@ -145,6 +175,7 @@ void CliffGuard::sample(std::size_t channel, std::uint16_t distance_mm,
   sample.expired = false;
   sample.mm = distance_mm;
   sample.at_ms = now_ms;
+  sample.at_mono_ms = sample_mono;
   if (configured_) latch(sample_fault(channel), static_cast<std::uint8_t>(channel));
 }
 

@@ -87,6 +87,7 @@ void PulsePad::recover_configuration() {
   else if (++recovery_step_ > kSettingCount) recovering_ = false;
   // The next normal poll must flush the FIFO before publishing new data.
   fifo_unsynced_ = true;
+  fifo_synced_ = false;
   sample_.valid = false;
 }
 
@@ -99,6 +100,8 @@ bool PulsePad::begin(TwoWire& wire) {
   // Bound the first FIFO observation too: setup can spend hundreds of ms
   // initializing other I2C devices before the main loop starts.
   last_ms_ = millis();
+  fifo_sync_ms_ = last_ms_;
+  fifo_synced_ = false;
   fifo_unsynced_ = false;
   recovering_ = false;
   recovery_step_ = 0;
@@ -118,6 +121,7 @@ bool PulsePad::begin(TwoWire& wire) {
   if (!close()) configured = false;
   sample_.present = recognized && configured;
   sample_.part_id = sample_.present ? part_id : 0;
+  fifo_synced_ = sample_.present;
   return sample_.present;
 }
 bool PulsePad::poll(std::uint32_t now_ms) {
@@ -132,6 +136,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
     mux_fault_ = true;
     (void)close();
     fifo_unsynced_ = true;
+    fifo_synced_ = false;
     if (recovering_) recovery_step_ = 0;
     sample_.valid = false;
     return false;
@@ -154,6 +159,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   if (!ok || ((write_pointer | read_pointer | overflow) & 0xe0U) != 0U) {
     // A failed pointer read cannot establish which FIFO records remain.
     fifo_unsynced_ = true;
+    fifo_synced_ = false;
     if (!close()) mux_fault_ = true;
     sample_.valid = false;
     return false;
@@ -163,6 +169,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   std::uint8_t interrupt_status = 0;
   if (!read_reg(0x00, interrupt_status)) {
     fifo_unsynced_ = true;
+    fifo_synced_ = false;
     if (!close()) mux_fault_ = true;
     sample_.valid = false;
     return false;
@@ -181,6 +188,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
     recovering_ = true;
     recovery_step_ = 0;
     fifo_unsynced_ = true;
+    fifo_synced_ = false;
     sample_.valid = false;
     if (!close()) mux_fault_ = true;
     return false;
@@ -205,9 +213,13 @@ bool PulsePad::poll(std::uint32_t now_ms) {
     if (!closed) mux_fault_ = true;
     // On a failed flush or mux close, keep quarantine for the next poll.
     fifo_unsynced_ = !(discarded && cleared && closed);
+    fifo_synced_ = !fifo_unsynced_;
+    if (fifo_synced_) fifo_sync_ms_ = now_ms;
     sample_.valid = false;
     return false;
   }
+  const std::uint32_t dwell_ms =
+      fifo_synced_ ? (now_ms - fifo_sync_ms_) : 251U;
   // At most four recent samples / 24 bytes in one safety-first iteration.
   const std::uint8_t n = available;
   std::uint8_t data[24]{};
@@ -218,6 +230,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
     // A partial FIFO transfer can consume samples before reporting failure.
     // Never timestamp the remainder as a new physical paw interaction.
     fifo_unsynced_ = true;
+    fifo_synced_ = false;
     sample_.valid = false;
     return false;
   }
@@ -225,6 +238,14 @@ bool PulsePad::poll(std::uint32_t now_ms) {
     // Do not keep reporting the last accepted sample as presently valid
     // when the hardware FIFO has no new conversion. Preserve provenance
     // (at_ms and sample_seq) for a read-only historical diagnostic.
+    fifo_synced_ = true;
+    fifo_sync_ms_ = now_ms;
+    sample_.valid = false;
+    return false;
+  }
+  if (dwell_ms > 250U) {
+    fifo_unsynced_ = true;
+    fifo_synced_ = false;
     sample_.valid = false;
     return false;
   }
@@ -233,6 +254,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   for (std::uint8_t i = 0; i < n; ++i) {
     if (optical_fifo_uniform_fault(data, i * 6U)) {
       fifo_unsynced_ = true;
+      fifo_synced_ = false;
       sample_.valid = false;
       return false;
     }
@@ -242,10 +264,12 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   OpticalChannels channels;
   if (!decode_optical_channels(data, (n - 1U) * 6U, kOpticalFifoIrFirst, channels)) {
     fifo_unsynced_ = true;
+    fifo_synced_ = false;
     sample_.valid = false;
     return false;
   }
   // Full-scale ADC data cannot distinguish reflection from clipping.
+  fifo_sync_ms_ = now_ms;
   if (optical_channels_saturated(channels)) {
     sample_.valid = false;
     return false;
@@ -254,6 +278,7 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   sample_.ir = channels.ir;
   sample_.valid = true;
   sample_.at_ms = now_ms;
+  sample_.fifo_dwell_ms = dwell_ms;
   ++sample_.sample_seq;
   if (sample_.sample_seq == 0U) ++sample_.sample_seq;
   return true;

@@ -876,6 +876,44 @@ void fault_names() {
   CHECK(std::strcmp(CliffGuard::fault_name(CliffFault::InvalidChannel), "invalid_channel") == 0);
   CHECK(std::strcmp(CliffGuard::fault_name(static_cast<CliffFault>(255)), "unknown") == 0);
 }
+
+void silent_critical_lane_recovers_after_half_range_outage() {
+  CliffGuard guard;
+  ready(guard, 100U);
+  CHECK(guard.evaluate(100U));
+  const std::uint32_t t = 100U + 0x80000000U;
+  for (std::uint8_t lane = 0; lane < desk_robot::kCliffSensorCount; ++lane) {
+    if (lane != 2U) guard.sample(lane, lane == 4U ? 300U : 45U, true, 100U + 0x40000000U);
+  }
+  CHECK(!guard.evaluate(100U + 0x40000000U));
+  for (std::uint8_t lane = 0; lane < desk_robot::kCliffSensorCount; ++lane) {
+    if (lane != 2U) guard.sample(lane, lane == 4U ? 300U : 45U, true, t - 1U);
+  }
+  CHECK(!guard.evaluate(t - 1U));
+  CHECK(!guard.diagnostic(2U, t).valid);
+  // Resumed conversions on the silent lane at exact 0x80000000 and +1 recover
+  // cleanly once peer lanes kept advancing the monotonic guard clock.
+  for (std::uint32_t offset = 0U; offset < 3U; ++offset) {
+    for (std::uint8_t lane = 0; lane < desk_robot::kCliffSensorCount; ++lane) {
+      guard.sample(lane, lane == 4U ? 300U : 45U, true, t + offset);
+    }
+    CHECK(!guard.evaluate(t + offset));
+    for (std::uint8_t lane = 0; lane < desk_robot::kCliffSensorCount; ++lane) {
+      CHECK(guard.diagnostic(lane, t + offset).valid);
+    }
+  }
+  CHECK(guard.try_rearm(t + 2U));
+  CHECK(guard.evaluate(t + 2U));
+
+  // Un-stepped single half-range jump still fails closed as InvalidSample.
+  CliffGuard jump;
+  ready(jump, 100U);
+  jump.sample(2U, 45U, true, 100U + 0x80000000U);
+  CHECK(!jump.evaluate(100U + 0x80000000U));
+  CHECK(jump.fault() == CliffFault::InvalidSample);
+  CHECK(jump.fault_sensor() == 2U);
+  CHECK(!jump.try_rearm(100U + 0x80000000U));
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -930,7 +968,9 @@ int main(int argc, char** argv) {
       {"diagnostics_expire_validity_without_clearing_raw_or_latched_fault",
        diagnostics_expire_validity_without_clearing_raw_or_latched_fault},
       {"diagnostics_reject_fresh_unsafe_distances_without_erasing_raw",
-       diagnostics_reject_fresh_unsafe_distances_without_erasing_raw}};
+       diagnostics_reject_fresh_unsafe_distances_without_erasing_raw},
+      {"silent_critical_lane_recovers_after_half_range_outage",
+       silent_critical_lane_recovers_after_half_range_outage}};
   int ran = 0;
   for (const auto& test : tests) {
     if (argc > 1 && std::strcmp(argv[1], test.first) != 0) continue;

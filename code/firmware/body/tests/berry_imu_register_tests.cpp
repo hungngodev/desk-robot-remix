@@ -114,7 +114,7 @@ static void check_mpu_ghost_reads() {
     wire.registers[0x3a] = 0x80;
     imu.poll(300);
     CHECK(imu.fresh(300) && imu.reading().low_g_status_valid);
-    CHECK(imu.reading().low_g_irq && imu.reading().low_g_event_seq == 1);
+    CHECK(imu.reading().low_g_irq && imu.reading().low_g_event_seq == 2);
     imu.poll(350);
     CHECK(imu.fresh(350) && !imu.reading().low_g_irq);
     CHECK(imu.reading().gyro[0] == 0 && imu.reading().accel[2] == 16384);
@@ -387,12 +387,12 @@ int main() {
       wire.registers[0x3a] = 0x80;
       imu.poll(2U); // 50 ms across rollover
       CHECK(imu.fresh(2U) && imu.reading().low_g_irq);
-      CHECK(imu.reading().low_g_event_seq == 1U);
+      CHECK(imu.reading().low_g_event_seq == 2U);
       imu.poll(52U);
       CHECK(!imu.reading().low_g_irq);
       wire.registers[0x3a] = 0x80;
       imu.poll(102U);
-      CHECK(imu.reading().low_g_event_seq == 2U);
+      CHECK(imu.reading().low_g_event_seq == 3U);
     }
 
     // An ACK without verified scale, rate or power configuration must
@@ -508,44 +508,50 @@ int main() {
     CHECK(mpu.reading().low_g_irq && mpu.reading().low_g_event_seq == 1U);
     mpu_wire.registers[0x3a] = 0x80;
     mpu.poll(200);
-    CHECK(mpu.reading().low_g_event_seq == 1U); // no repeated edge
+    CHECK(mpu.reading().low_g_event_seq == 2U); // consecutive read-to-clear assertion
     mpu.poll(250); // INT_STATUS was cleared on read
     CHECK(!mpu.reading().low_g_irq);
+    CHECK(mpu.reading().low_g_event_seq == 2U);
     mpu_wire.registers[0x3a] = 0x80;
     mpu.poll(300);
-    CHECK(mpu.reading().low_g_event_seq == 2U);
+    CHECK(mpu.reading().low_g_event_seq == 3U);
     mpu_wire.reject_read_reg = 0x3a;
     mpu.poll(350);
     CHECK(mpu.reading().valid && !mpu.reading().low_g_status_valid);
     CHECK(!mpu.reading().low_g_irq);
-    CHECK(mpu.reading().low_g_event_seq == 2U);
+    CHECK(mpu.reading().low_g_event_seq == 3U);
     mpu_wire.reject_read_reg = -1;
     mpu.poll(400);
     CHECK(mpu.reading().low_g_status_valid && !mpu.reading().low_g_irq);
     mpu_wire.registers[0x3a] = 0x80;
     mpu.poll(450);
-    CHECK(mpu.reading().low_g_event_seq == 3U);
+    CHECK(mpu.reading().low_g_event_seq == 4U);
 
     // An unreadable 14-byte conversion must invalidate the current low-g
-    // status as well as the sample. A recovery with the same latched IRQ
-    // must not replay it as a newly observed event.
+    // status as well as the sample. A recovery with a newly read latched IRQ
+    // increments the saturating read-to-clear sequence without replaying on clear.
     mpu_wire.reject_read_reg = 0x3b;
     mpu.poll(500);
     CHECK(!mpu.reading().valid);
     CHECK(!mpu.reading().low_g_status_valid);
     CHECK(!mpu.reading().low_g_irq);
-    CHECK(mpu.reading().low_g_event_seq == 3U);
+    CHECK(mpu.reading().low_g_event_seq == 4U);
     mpu_wire.reject_read_reg = -1;
     mpu_wire.registers[0x3a] = 0x80;
     mpu.poll(550);
     CHECK(mpu.reading().valid && mpu.reading().low_g_status_valid);
     CHECK(mpu.reading().low_g_irq);
-    CHECK(mpu.reading().low_g_event_seq == 3U);
+    CHECK(mpu.reading().low_g_event_seq == 5U);
     mpu.poll(600); // successful clear of the retained IRQ
     CHECK(mpu.reading().valid && !mpu.reading().low_g_irq);
+    CHECK(mpu.reading().low_g_event_seq == 5U);
     mpu_wire.registers[0x3a] = 0x80;
+    mpu.poll(649); // 49ms cadence guard still skips poll
+    CHECK(mpu.reading().low_g_event_seq == 5U);
     mpu.poll(650);
-    CHECK(mpu.reading().low_g_event_seq == 4U);
+    CHECK(mpu.reading().low_g_event_seq == 6U);
+    CHECK(desk_robot::saturating_increment_u32(0xfffffffeU) == 0xffffffffU);
+    CHECK(desk_robot::saturating_increment_u32(0xffffffffU) == 0xffffffffU);
 
     // This driver polls direct output registers, not a FIFO. MPU6050
     // INT_STATUS bit 4 (FIFO_OFLOW_INT) must not be mistaken for bit 7

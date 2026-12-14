@@ -70,7 +70,6 @@ bool BerryImu::begin(TwoWire& wire, BerryModel model,
   configured_ = false;
   reading_ = BerryReading{};
   ever_polled_ = false;
-  last_low_g_irq_ = false;
   if (model == BerryModel::Unknown || model == BerryModel::Unsupported320G) return false;
   if (model == BerryModel::Mpu6050) {
     if ((gyro_address != 0x68 && gyro_address != 0x69) || extra_address != 0x00) return false;
@@ -199,11 +198,11 @@ void BerryImu::poll(std::uint32_t now_ms) {
         read_bytes(gyro_address_, 0x3a, &status, 1) && status != 0xff;
     reading_.low_g_irq = reading_.low_g_status_valid &&
                           (status & 0x80U) != 0U;
-    if (reading_.low_g_status_valid) {
-      if (reading_.low_g_irq && !last_low_g_irq_ &&
-          reading_.low_g_event_seq != 0xffffffffU)
-        ++reading_.low_g_event_seq;
-      last_low_g_irq_ = reading_.low_g_irq;
+    // INT_STATUS is read-to-clear: a second asserted poll after a prior
+    // successful clear represents a newly latched observation.
+    if (reading_.low_g_status_valid && reading_.low_g_irq) {
+      reading_.low_g_event_seq =
+          saturating_increment_u32(reading_.low_g_event_seq);
     }
     reading_.at_ms = now_ms;
     reading_.valid = true;

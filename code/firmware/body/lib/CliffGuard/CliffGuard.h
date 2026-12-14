@@ -86,10 +86,14 @@ class CliffGuard {
     bool expired = false;
     std::uint16_t mm = 0;
     std::uint32_t at_ms = 0;
+    std::uint64_t at_mono_ms = 0;
   };
   CliffConfig config_{};
   Sample samples_[kCliffSensorCount]{};
   bool configured_ = false;
+  std::uint64_t mono_ms_ = 0;
+  std::uint32_t last_clock_ms_ = 0;
+  bool clock_started_ = false;
   // Before the first successful USB rearm, a complete unsafe boot sweep
   // may replace the placeholder MissingSample with its true fault. Runtime
   // faults retain the original immutable latch semantics.
@@ -97,6 +101,8 @@ class CliffGuard {
   CliffFault fault_ = CliffFault::Unconfigured;
   std::uint8_t fault_sensor_ = kNoFaultSensor;
 
+  bool resolve_clock(std::uint32_t now_ms,
+                     std::uint64_t& resolved_mono) noexcept;
   CliffFault sample_fault(std::size_t channel) const noexcept;
   bool current_health(std::uint32_t now_ms, CliffFault& reason,
                       std::uint8_t& sensor) noexcept;

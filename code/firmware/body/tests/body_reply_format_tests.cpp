@@ -1,4 +1,5 @@
 #include "BodyReplyFormat.h"
+#include "UartFrameIntegrity.h"
 
 #include <climits>
 #include <clocale>
@@ -128,6 +129,37 @@ void full_buffer_boundary() {
   CHECK(std::strlen(payload) == sizeof(payload) - 1);
   check_boundaries(payload, "%s", payload);
 }
+
+void uart_wrap_exact_fit_and_overflow() {
+  struct Case {
+    std::uint32_t tx_id;
+    std::size_t max_inner;
+  };
+  const Case cases[] = {
+      {1U, 1897U},
+      {std::numeric_limits<std::uint32_t>::max(), 1888U},
+  };
+  for (const auto& entry : cases) {
+    char fit[1904]{};
+    std::memset(fit, 'a', entry.max_inner);
+    fit[entry.max_inner] = '\0';
+    CHECK(desk_robot::wrap_uart_integrity_reply(fit, sizeof(fit), entry.tx_id));
+    std::uint32_t parsed_id = 0U;
+    std::size_t off = 0U, len = 0U;
+    CHECK(desk_robot::parse_uart_integrity_frame(
+              fit, std::strlen(fit), parsed_id, off, len) ==
+          desk_robot::UartFrameStatus::Ok);
+    CHECK(parsed_id == entry.tx_id && len == entry.max_inner);
+
+    char overflow[1904]{};
+    std::memset(overflow, 'b', entry.max_inner + 1U);
+    overflow[entry.max_inner + 1U] = '\0';
+    CHECK(!desk_robot::wrap_uart_integrity_reply(overflow, sizeof(overflow), entry.tx_id));
+    CHECK(desk_robot::parse_uart_integrity_frame(
+              overflow, std::strlen(overflow), parsed_id, off, len) ==
+          desk_robot::UartFrameStatus::Unframed);
+  }
+}
 }  // namespace
 
 int main() {
@@ -140,4 +172,5 @@ int main() {
   invalid_arguments();
   malformed_frames();
   exact_object_bounds();
+  uart_wrap_exact_fit_and_overflow();
 }

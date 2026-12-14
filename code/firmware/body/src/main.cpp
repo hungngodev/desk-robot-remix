@@ -680,11 +680,12 @@ void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
       // it into any JSON line that has begun transmitting.
       const bool urgent_stop =
           strcmp(reply, "OK halt") == 0 || strcmp(reply, "OK stop") == 0;
-      receiver.wrap_reply(reply, sizeof(reply));
-      if (urgent_stop)
-        replies.enqueue_priority_line(reply);
-      else
-        replies.enqueue_line(reply);
+      if (receiver.finalize_reply(reply, sizeof(reply))) {
+        if (urgent_stop)
+          replies.enqueue_priority_line(reply);
+        else
+          replies.enqueue_line(reply);
+      }
     }
   }
 }

@@ -192,7 +192,13 @@ class BodyControl {
   // Optional multi-zone petting. No movement authority and no fabricated reads.
   void set_cap(bool valid, std::uint8_t zones);
   // Raw optical paw telemetry; never infer BPM or heartbeat from one FIFO read.
-  void set_paw_pulse(const OpticalRaw& sample) { state_.paw_pulse = sample; }
+  void set_paw_pulse(const OpticalRaw& sample) {
+    if (!paw_raw_consent_) {
+      state_.paw_pulse = OpticalRaw{};
+      return;
+    }
+    state_.paw_pulse = sample;
+  }
   // Fresh physical dock switch + charger PGOOD is an independent local
   // DISARM interlock. It never enables charging, nor grants movement.
   void set_accessories(const AccessoryReadings& readings, std::uint32_t now_ms);
@@ -569,6 +575,7 @@ class LineReceiver {
     if (!require_frame_integrity_ || last_tx_id_ == 0U) return false;
     return wrap_uart_integrity_reply(reply, capacity, last_tx_id_);
   }
+  bool finalize_reply(char* reply, std::size_t capacity) const;
 
  private:
   const bool local_safety_rearm_;

@@ -1119,6 +1119,73 @@ static void check_mcp_ipol_drift_and_reset() {
   CHECK(!sensors.readings().dock.valid && sensors.readings().dock.sample_seq == seq);
 }
 
+static void check_cap_noise_and_reset_integrity() {
+  for (const std::uint8_t mask : {std::uint8_t(0x00U), std::uint8_t(0x25U)}) {
+    TwoWire wire;
+    desk_robot::ExpansionTouch touch;
+    CHECK(touch.begin(wire));
+    std::uint8_t zones = 0x11U;
+    wire.cap_touch_bits = mask;
+    wire.cap_noise_status = 0x04U;
+    const auto clears = wire.cap_interrupt_clears;
+    CHECK(!touch.poll(100U, zones));
+    CHECK(!touch.verified() && zones == 0x11U);
+    CHECK(wire.cap_interrupt_clears == clears);
+    CHECK(wire.ranges == 0U && wire.extras == 0U && !wire.unsafe_parallel_mux);
+    wire.cap_noise_status = 0x00U;
+    std::uint32_t ms = 350U;
+    for (unsigned step = 0U; step < 7U; ++step, ms += 250U)
+      CHECK(!touch.poll(ms, zones));
+    CHECK(touch.verified());
+    CHECK(touch.poll(ms, zones) && zones == mask);
+  }
+  // Silent reset to default 0x2A=0x80 or 0x20=0x20 must invalidate and re-configure.
+  for (const bool bad_multitouch : {true, false}) {
+    TwoWire wire;
+    desk_robot::ExpansionTouch touch;
+    CHECK(touch.begin(wire));
+    std::uint8_t zones = 0U;
+    wire.cap_touch_bits = 0x03U;
+    if (bad_multitouch) wire.cap_multi_touch_block = 0x80U;
+    else wire.cap_config = 0x20U;
+    CHECK(!touch.poll(100U, zones));
+    CHECK(!touch.verified() && zones == 0U);
+    std::uint32_t ms = 350U;
+    for (unsigned step = 0U; step < 7U; ++step, ms += 250U)
+      CHECK(!touch.poll(ms, zones));
+    CHECK(touch.verified());
+    CHECK((wire.cap_multi_touch_block & 0x80U) == 0U);
+    CHECK((wire.cap_config & 0x38U) == 0U);
+    CHECK(touch.poll(ms, zones) && zones == 0x03U);
+  }
+}
+
+static void check_pulse_fifo_dwell_budget() {
+  TwoWire wire;
+  desk_robot::PulsePad pulse;
+  fake_arduino_millis() = 0U;
+  wire.pulse_fifo_write_pointer = 0U;
+  wire.pulse_fifo_read_pointer = 0U;
+  CHECK(pulse.begin(wire));
+  // Empty poll at t=100 establishes known-empty FIFO sync point.
+  CHECK(!pulse.poll(100U));
+  wire.pulse_fifo_write_pointer = 3U;
+  CHECK(pulse.poll(220U));
+  CHECK(pulse.sample().valid && pulse.sample().at_ms == 220U);
+  CHECK(pulse.sample().fifo_dwell_ms == 120U);
+  const auto seq1 = pulse.sample().sample_seq;
+  // Normal 20ms later poll sees <=200ms dwell? Actually min cadence is 60ms.
+  // Test dwell > 250ms quarantines even when n == 2 (missed poll window).
+  wire.pulse_fifo_write_pointer = 5U;
+  CHECK(!pulse.poll(480U));
+  CHECK(!pulse.sample().valid && pulse.sample().sample_seq == seq1);
+  // Poll within 250ms of flush recovers with bounded dwell.
+  wire.pulse_fifo_write_pointer = 6U;
+  CHECK(pulse.poll(580U));
+  CHECK(pulse.sample().valid && pulse.sample().fifo_dwell_ms == 100U);
+  CHECK(pulse.sample().sample_seq == seq1 + 1U);
+}
+
 int main() {
   try {
     check_address_scoped_wire_faults();
@@ -3094,6 +3161,8 @@ int main() {
     check_ina226_shared_fault_cvrf_reprime();
     check_max17048_rejected_payload_atomicity();
     check_mcp_ipol_drift_and_reset();
+    check_cap_noise_and_reset_integrity();
+    check_pulse_fifo_dwell_budget();
 
     std::cout << "PASS optional sensor register IO, MCP GPIOB, NFC and isolated mux slots\n";
   } catch (const std::exception& e) {

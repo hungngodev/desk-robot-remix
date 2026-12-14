@@ -23,6 +23,7 @@ class PulsePad {
   void invalidate_bus() {
     sample_.valid = false;
     fifo_unsynced_ = true;
+    fifo_synced_ = false;
     if (recovering_) recovery_step_ = 0;
   }
   // Acknowledged 0x71 even if selection/readback or optical init failed.
@@ -31,8 +32,10 @@ class PulsePad {
   TwoWire* wire_ = nullptr;
   OpticalRaw sample_{};
   std::uint32_t last_ms_ = 0;
+  std::uint32_t fifo_sync_ms_ = 0;
   bool polled_ = false;
   bool mux_present_ = false;
+  bool fifo_synced_ = false;
   // After ambiguous I2C FIFO consumption, discard old records before reuse.
   bool fifo_unsynced_ = false;
   bool recovering_ = false;
