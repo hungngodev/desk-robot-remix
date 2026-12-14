@@ -4469,7 +4469,6 @@ class PetController:
             and not (direct_interaction and not camera_derived)
             and change.kind != "battery_low"
         ):
-            self._clear_deferred_speech(state)
             state.suppress_initiative("deep_focus_active")
             return False
         if not (direct_interaction and not camera_derived) and change.kind != "battery_low":

@@ -10613,6 +10613,85 @@ def test_pet_timing_parameters_preserve_valid_numeric_boundaries(fleet, tmp_path
     assert pet.activity_max_interval == 3600
 
 
+@pytest.mark.parametrize("whistle,after", [
+    (False, "focus"), (True, "focus"), (False, "clear"), (True, "clear"),
+    (True, "quiet"), (True, "stop"), (True, "new_turn"),
+])
+async def test_rejected_whistle_preserves_deferred_tap(fleet, tokens, monkeypatch, whistle, after):
+    entered, release = asyncio.Event(), asyncio.Event()
+    decisions = []
+    turn = 7
+    monkeypatch.setattr(PetController, "_fleet_human_turn_generation", lambda self: turn)
+
+    async def reply(history):
+        entered.set()
+        await release.wait()
+        return "My turn."
+
+    async def decide(history, *, tools=None):
+        decisions.append(history)
+        return {"action": "silence", "text": "", "tool": "none"}
+
+    app = create_app(fleet)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        runtime = app.state.runtime
+        runtime.conversation.chat = SimpleNamespace(reply=reply, proactive_decision=decide)
+        pet = runtime.pet
+        head, state = pet.heads["robot-01"], pet.states["robot-01"]
+        path = "/v1/pet/robot-01"
+        status = await head.status()
+        status["touch"] = {"count": 0, "tap_count": 0, "double_count": 0, "hold_count": 0}
+        head.replay_body_status(status)
+        assert (await client.post(path + "/start")).status_code == 200
+        await wait_for(lambda: state.last_touch_count == 0)
+        assert (await client.post(path + "/deep-focus", json={"active": True})).status_code == 200
+        group = asyncio.create_task(client.post("/v1/conversation", json={
+            "robot_ids": ["robot-02", "robot-03"], "topic": "One thought", "utterances": 1,
+        }))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            # Age only the prior group interrupt, never the tap or its deadline.
+            pet._group_last_spoken -= pet.interaction_cooldown + 0.3
+            status["touch"].update(count=1, tap_count=1)
+            head.replay_body_status(status)
+            await wait_for(lambda: state.deferred_speech_candidate is not None)
+            pending, waiter = state.deferred_speech_candidate, state.deferred_speech_task
+            assert pending[0].kind == "touch_tap" and waiter is not None
+            if whistle:
+                response = await client.post(path + "/sound-event", json={"kind": "whistle"})
+                assert response.status_code == 200 and not response.json()["admitted"]
+                assert state.last_initiative_suppression == "deep_focus_active"
+            assert state.deferred_speech_candidate is pending
+            assert state.deferred_speech_task is waiter and state.deferred_speech_turn_gen == turn
+            if after == "clear":
+                cleared = await client.post(path + "/deep-focus", json={"active": False})
+                assert cleared.status_code == 200
+            elif after == "quiet":
+                assert (await client.post(path + "/quiet", json={"quiet": True})).status_code == 200
+            elif after == "stop":
+                assert (await client.post("/v1/robots/robot-01/stop")).status_code == 200
+            elif after == "new_turn":
+                turn += 1
+        finally:
+            release.set()
+            result = await asyncio.wait_for(group, 3)
+        assert result.status_code == 200
+        await wait_for(lambda: waiter.done() and pet._speech_task is None)
+        assert state.deferred_speech_candidate is None
+        if after in {"focus", "clear"}:
+            assert len(decisions) == 1 and "touch_tap" in json.dumps(decisions[0])
+            assert state.last_initiative_suppression == "model_chose_silence"
+        else:
+            assert not decisions
+        assert runtime.conversation.speaker.spoken == [("robot-02", "My turn.")]
+
+
 async def test_deferred_touch_coalesces_busy_floor_and_enforces_expiry_vetoes(
     fleet, tmp_path, monkeypatch,
 ):
