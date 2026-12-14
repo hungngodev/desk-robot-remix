@@ -79,6 +79,7 @@ def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_pa
     root = upstream / "main/xiaozhi-server"
     for name in (
         "core/connection.py",
+        "core/api/vision_handler.py",
         "core/websocket_server.py",
         "core/handle/receiveAudioHandle.py",
         "app.py",
@@ -136,6 +137,7 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
     root = upstream / "main/xiaozhi-server"
     for name in (
         "core/connection.py",
+        "core/api/vision_handler.py",
         "core/websocket_server.py",
         "core/handle/receiveAudioHandle.py",
         "app.py",

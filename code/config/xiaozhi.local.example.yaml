@@ -14,6 +14,7 @@ selected_module:
   VAD: SileroVAD
   ASR: FunASR
   LLM: OllamaLLM
+  VLLM: null
   TTS: CustomTTS
   Memory: nomem
   Intent: function_call
@@ -39,12 +40,14 @@ ASR:
 TTS:
   CustomTTS:
     type: custom
+    language: English
     method: POST
     url: http://127.0.0.1:8880/v1/audio/speech
     format: wav
     output_dir: tmp/
     params:
       model: kokoro
+      lang_code: a
       input: "{prompt_text}"
       response_format: wav
       voice: af_heart

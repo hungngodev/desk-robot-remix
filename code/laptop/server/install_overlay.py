@@ -309,6 +309,27 @@ def files(root):
         '                raise RuntimeError("Fleet native TTS cannot fall back to DefaultTTS")\n'
         "            tts = DefaultTTS(self.config, delete_audio_file=True)",
     )
+    source = once(
+        source,
+        '        enhanced_prompt = self.prompt_manager.build_enhanced_prompt(\n'
+        '            self.config["prompt"],',
+        '        import desk_robot_bridge\n'
+        '        enhanced_prompt = self.prompt_manager.build_enhanced_prompt(\n'
+        '            desk_robot_bridge.native_prompt_text(self),',
+    )
+    changes[path] = source
+    path = "core/api/vision_handler.py"
+    source = (root / path).read_text()
+    source = once(
+        source,
+        '            select_vllm_module = current_config["selected_module"].get("VLLM")\n'
+        '            if not select_vllm_module:\n'
+        '                raise ValueError("您还未设置默认的视觉分析模块")',
+        '            import desk_robot_bridge\n'
+        '            select_vllm_module = desk_robot_bridge.select_vllm_module(current_config)\n'
+        '            if not select_vllm_module:\n'
+        '                raise ValueError("您还未设置默认的视觉分析模块")',
+    )
     changes[path] = source
     path = "core/websocket_server.py"
     source = (root / path).read_text()
