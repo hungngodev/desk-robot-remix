@@ -29,6 +29,10 @@ def load_local_template(path: Path) -> dict:
         raise ValueError(
             "Invalid local configuration template: require local device authentication"
         )
+    # The pinned loader checks this URL before it merges local configuration.
+    manager = data.get("manager-api", {})
+    if not isinstance(manager, dict) or manager.get("url") not in (None, ""):
+        raise ValueError("Local configuration template cannot use manager-api")
     return data
 
 
