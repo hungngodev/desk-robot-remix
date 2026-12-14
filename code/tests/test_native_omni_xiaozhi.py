@@ -6473,6 +6473,109 @@ async def test_two_completed_asr_clauses_keep_whole_question_and_one_reply(
     assert session._readonly_queue.empty()
 
 
+@pytest.mark.parametrize("case", [
+    "queued", "reverse", "aux", "late", "barge", "limit", "overflow", "abstain",
+])
+async def test_split_camera_targets_share_one_grounded_reply(native, monkeypatch, case):
+    import re
+    from unittest.mock import AsyncMock, MagicMock
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token="p" * 32,
+    )
+    session.connected = session._live_transcript_enabled = True
+    session._schedule_remote_cancel = lambda events: None
+    session._current_tool_scene = AsyncMock(return_value="")
+    session._socket = MagicMock()
+    post = MagicMock(side_effect=OSError("stop before inference"))
+    monkeypatch.setattr(module.aiohttp.ClientSession, "post", post)
+
+    async def feed(index, clause):
+        session._pending_audio_commits.append((session._input_generation, session._readonly_turn))
+        session._socket.__aiter__.return_value = [
+            SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+            for event in (
+                {"type": "input_audio_buffer.committed", "item_id": str(index),
+                 "event": {"turn_id": index}},
+                {"type": "conversation.item.input_audio_transcription.completed",
+                 "item_id": str(index), "transcript": clause},
+            )
+        ]
+        await session._receive_model()
+
+    looks = []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def read(_conn, route, payload):
+        if route == "aux-status":
+            await started.wait()
+            release.set()
+            return {"robot_id": "robot-01", "climate": {
+                "valid": True, "temp_centi": 2000, "rh_centi": 4400}, "power": {}}
+        question = payload["question"]
+        looks.append(question)
+        started.set()
+        if case in {"late", "barge", "aux"}:
+            await release.wait()
+        answer = " ".join(re.findall(r"\b(mug|key)\b", question)) + " seen"
+        if case == "abstain":
+            answer = "I can't tell from my camera right now."
+        return {"robot_id": "robot-01", "source": "authenticated_xiao_camera_and_local_vlm",
+                "answer": answer}
+
+    await _patch_plugins_tools(monkeypatch, read)
+    first, second = ("key", "mug") if case == "reverse" else ("mug", "key")
+    later = f"look at the {second}."
+    earlier = f"Look at the {first},"
+    if case in {"limit", "overflow"}:
+        length = (280 if case == "limit" else 281) - 1 - len(later)
+        earlier = "Look at the " + "x" * (length - len(earlier) - 1) + f" {first},"
+    await feed(0, earlier)
+    if case == "aux":
+        await feed(1, "Check the humidity")
+    delayed = case in {"late", "barge"}
+    if not delayed:
+        await feed(2 if case == "aux" else 1, later)
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        if delayed:
+            await asyncio.wait_for(started.wait(), 2)
+            if case == "barge":
+                session._advance_human_turn()
+            await feed(1, later)
+            assert len(looks) == 1
+            release.set()
+        with pytest.raises(OSError, match="stop before inference"):
+            await asyncio.wait_for(worker, 2)
+    finally:
+        release.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+    post.assert_called_once()
+    prompt = post.call_args.kwargs["json"]["messages"][1]["content"]
+    facts = json.loads(prompt.split("Completed Mac tool facts: ")[1].splitlines()[0])
+    assert len(looks) == (2 if delayed else 1)
+    if case == "overflow":
+        assert facts[0]["complete_answer_available"] is False
+        assert "seen" not in prompt
+    elif case == "abstain":
+        assert facts == [{"source": "local_camera_model_guess", "route": "look", "available": False}]
+    elif case == "barge":
+        assert first not in prompt and "key seen" in prompt
+    elif case == "late":
+        assert [f["interpretation_not_proof"] for f in facts] == ["mug seen", "key seen"]
+    else:
+        assert looks == [earlier + " " + later]
+        assert earlier in prompt and later in prompt
+        assert facts[0]["interpretation_not_proof"] == f"{first} {second} seen"
+        if case == "aux":
+            assert facts[1]["sht41"]["humidity_centi"] == 4400
+
+
 async def test_native_tool_reservation_fences_model_pcm_without_dropping_tools(
     native,
 ):

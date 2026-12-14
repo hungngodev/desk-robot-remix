@@ -44,6 +44,7 @@ from desk_robot_voice_intents import (
     aux_check_excluding_power,
     continuous_monotonic,
     fuel_sample_fresh,
+    join_look_questions,
     native_grounded_fact,
     native_readonly_request,
     native_readonly_requests_with_capacity,
@@ -2493,15 +2494,27 @@ class NativeOmniSession:
             collected: list[dict] = []
             while not self.closed:
                 batch = [first]
+                look_index = 0 if first[0] == "look" else None
                 for _ in range(2):
                     try:
                         item = self._readonly_queue.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    if item[2:] == (epoch, request_turn):
-                        batch.append(item)
-                    else:
+                    if item[2:] != (epoch, request_turn):
                         self.native_readonly_tools_dropped += 1
+                        continue
+                    # Concurrent looks for one head supersede each other on the Mac.
+                    # Join only pending clauses, never a request already in flight.
+                    if item[0] == "look" and look_index is not None:
+                        joined = join_look_questions(batch[look_index][1], item[1])
+                        if joined is None:
+                            self._readonly_capacity_exceeded = (epoch, request_turn)
+                        else:
+                            batch[look_index] = ("look", joined, epoch, request_turn)
+                        continue
+                    if item[0] == "look":
+                        look_index = len(batch)
+                    batch.append(item)
                 pending = asyncio.create_task(self._run_readonly_batch(batch))
                 self._readonly_inflight = pending
                 try:

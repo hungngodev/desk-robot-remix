@@ -465,20 +465,10 @@ def native_readonly_requests_with_capacity(
             prior = found[index][1]
             if prior == payload:
                 continue
-            # A single camera observation can answer multiple explicit
-            # visual questions. Preserve all distinct targets in one
-            # bounded request rather than silently dropping the later one.
-            if (route == "look" and type(prior.get("question")) is str
-                    and type(payload.get("question")) is str):
-                earlier = prior["question"].strip()
-                later = payload["question"].strip()
-                if " ".join(earlier.casefold().split()) == (
-                    " ".join(later.casefold().split())
-                ):
-                    continue
-                combined = earlier + "; " + later
-                if len(combined) <= 280:
-                    found[index] = (route, {"question": combined})
+            if route == "look":
+                joined = join_look_questions(prior, payload)
+                if joined is not None:
+                    found[index] = (route, joined)
                     continue
             # Other routes may not support combining distinct questions.
             # Disclose an unexecuted read rather than imply a full answer.
@@ -515,6 +505,19 @@ def native_readonly_requests(
     )[0]
 
 
+def join_look_questions(first: dict, second: dict) -> dict[str, str] | None:
+    """One camera read may cover two targets, but never clip either question."""
+    rule = _INTENT_RULES["look"]
+    if not all(_valid_intent_payload(rule, payload) for payload in (first, second)):
+        return None
+    earlier, later = first["question"].strip(), second["question"].strip()
+    if min(len(earlier), len(later)) < 3:
+        return None
+    if " ".join(earlier.casefold().split()) == " ".join(later.casefold().split()):
+        return first
+    separator = " " if earlier.endswith((",", ";", ".", "?", "!")) else "; "
+    combined = earlier + separator + later
+    return {"question": combined} if len(combined) <= rule.question_limit else None
 
 
 def prompt_data_json(value: object) -> str:
