@@ -8201,6 +8201,76 @@ async def test_native_persona_negotiates_live_asr_without_disk_permission(native
     assert session._fleet_pet_names == ("Pip", "Dot", "Chip", "Byte", "Bob")
 
 
+async def test_native_startup_requests_policy_without_waiting_for_memory(
+    native, settings, tokens, tmp_path,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.memory import MemoryStore
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections[conn.device_id] = conn
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0]
+    memory = MemoryStore(tmp_path / "history", [robot.id])
+    assert memory.remember(
+        robot.id, "violin", "Blue violin", kind="object", source_robot=robot.id, witnessed=True,
+    )
+    revisions = {robot.id: 7}
+    runtime = SimpleNamespace(
+        start=AsyncMock(), close=AsyncMock(), coordinator=SimpleNamespace(robot=settings.robot),
+        memory=Mock(wraps=memory), conversation=SimpleNamespace(_private_memory_generation=revisions),
+    )
+    app = create_app(settings, runtime=runtime)
+    token = tokens["DESK_ROBOT_TOOL_TOKEN"]
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1", model="fake", token=token,
+    )
+    session._mac_context_verified = False
+    path = f"/v1/pet/{robot.id}/omni-context"
+    auth = {"Authorization": f"Bearer {token}"}
+    policy = {"X-Desk-Robot-Omni-Context": "policy-only"}
+    responses = []
+
+    @asynccontextmanager
+    async def get(url, *, headers, timeout):
+        response = await client.get(url, headers=headers)
+        responses.append(response.json())
+        yield SimpleNamespace(status=response.status_code, json=AsyncMock(return_value=response.json()))
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        await session._load_private_persona(SimpleNamespace(get=get))
+        [startup] = responses
+        assert session._mac_context_verified and session._memory_tools_enabled
+        assert session._private_memory_generation == 7
+        assert session._voice_persona == " ".join(robot.persona.split())
+        assert startup["untrusted_historical_evidence"] == {"core": "", "recent": ""}
+        runtime.memory.core_facts.assert_not_called()
+        runtime.memory.recent.assert_not_called()
+
+        full = (await client.get(path, headers=auth)).json()
+        other = {**auth, "X-Desk-Robot-Omni-Context": "other"}
+        unknown = (await client.get(path, headers=other)).json()
+        for response in (full, unknown):
+            assert "Blue violin" in response["untrusted_historical_evidence"]["recent"]
+        assert startup == {**full, "untrusted_historical_evidence": {"core": "", "recent": ""}}
+
+        assert (await client.get(path, headers=policy)).status_code == 401
+        headers = {**auth, **policy}
+        assert (await client.get("/v1/pet/robot-99/omni-context", headers=headers)).status_code == 404
+        revisions[robot.id] = True
+        assert (await client.get(path, headers=headers)).status_code == 409
+        settings.voice_vision_tools_enabled = False
+        assert (await client.get(path, headers=headers)).status_code == 403
+
+
 async def test_native_asr_live_only_context_does_not_count_as_saved_memory(native):
     module, bridge = native
     conn, _ = connection()

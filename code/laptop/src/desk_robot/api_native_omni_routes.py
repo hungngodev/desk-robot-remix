@@ -12,8 +12,9 @@ import json
 import sqlite3
 import time
 import uuid
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -112,7 +113,10 @@ def register_native_omni_routes(
     native_pet_speech_policy,
 ) -> None:
     @app.get("/v1/pet/{robot_id}/omni-context", dependencies=[Depends(authorize)])
-    async def omni_context(robot_id: str):
+    async def omni_context(
+        robot_id: str,
+        projection: Annotated[str | None, Header(alias="X-Desk-Robot-Omni-Context")] = None,
+    ):
         """Native audio model's personal style, with opt-in text memory only.
 
         Images, microphones, position, charging or actuator permissions are
@@ -143,9 +147,6 @@ def register_native_omni_routes(
         # The existing voice-context tool still supports opt-in recall.
         historical_evidence = {"core": "", "recent": ""}
         if settings.voice_memory_tools_enabled:
-            memory_grant = settings.voice_memory_consent_generation
-            sharing_at_start = settings.fleet_text_sharing_enabled
-            sharing_grant = settings.fleet_sharing_consent_generation
             # A SQLite snapshot is valid only for the current memory
             # correction/deletion generation of this particular pet.
             owner = getattr(app.state.runtime, "conversation", None)
@@ -155,6 +156,11 @@ def register_native_omni_routes(
             generation = revisions.get(robot_id)
             if type(generation) is not int or not 0 <= generation < 2**63:
                 raise HTTPException(409, "Native private memory revision unavailable")
+        # Native startup needs the current policy and revision, not SQLite text.
+        if settings.voice_memory_tools_enabled and projection != "policy-only":
+            memory_grant = settings.voice_memory_consent_generation
+            sharing_at_start = settings.fleet_text_sharing_enabled
+            sharing_grant = settings.fleet_sharing_consent_generation
             core, records = await asyncio.wait_for(
                 asyncio.gather(
                     asyncio.to_thread(
