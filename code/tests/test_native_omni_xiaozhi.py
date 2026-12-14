@@ -6613,6 +6613,63 @@ async def test_two_completed_asr_clauses_keep_whole_question_and_one_reply(
     assert session._readonly_queue.empty()
 
 
+async def test_native_worker_freezes_reads_before_preparing_the_only_reply(
+    native, native_sensor_speech, monkeypatch,
+):
+    from contextlib import asynccontextmanager
+
+    module, _ = native
+    make_session, make_http, _, prompts = native_sensor_speech
+    session = make_session()
+    session._live_transcript_enabled = True
+    session._tool_question = "Look at my desk"
+    assert session._queue_readonly_tool({"item_id": "desk", "transcript": session._tool_question})
+    drained = _observe_playback_drain(session._readonly_queue, monkeypatch)
+    finished = asyncio.Event()
+    calls, admitted = [], []
+
+    async def read(conn, route, payload):
+        calls.append(route)
+        return {"robot_id": "robot-01", "source": "authenticated_xiao_camera_and_local_vlm",
+                "answer": "Possibly a blue cup"}
+
+    await _patch_plugins_tools(monkeypatch, read)
+
+    def late(item, text):
+        return session._queue_readonly_tool({"item_id": item, "transcript": text})
+
+    async def scene(info):
+        if not prompts:
+            admitted.append(late("scene", "Check your battery"))
+
+    @asynccontextmanager
+    async def client():
+        admitted.append(late("handoff", "Look at the mug"))
+        # A request left in the queue at the collection deadline is also obsolete.
+        session._readonly_queue.put_nowait(("power-status", {}, 0, 0))
+        yield make_http("Possibly a blue cup", scene=scene)
+        admitted.append(late("output", "Check the humidity"))
+        drained.clear()
+        finished.set()
+
+    monkeypatch.setattr(module.aiohttp, "ClientSession", client)
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        await asyncio.wait_for(finished.wait(), 2)
+        await asyncio.wait_for(drained.wait(), 2)  # Back to waiting for a new turn.
+        assert admitted == [False, False, False]
+        assert calls == ["look"] and len(prompts) == 1
+        assert session.native_tool_audio_queued == 1 and session.native_tool_speech_errors == 0
+        assert list(session._tool_reply_pending.values()) == [
+            (0, "Look at my desk", "Possibly a blue cup"),
+        ]
+        session._advance_human_turn()
+        assert late("next", "Check your battery")
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 @pytest.mark.parametrize("case", [
     "queued", "reverse", "aux", "late", "barge", "limit", "overflow", "abstain",
 ])
