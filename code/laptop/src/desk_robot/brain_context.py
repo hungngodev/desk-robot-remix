@@ -70,6 +70,44 @@ def _clean(value: str, *, limit: int) -> str:
     return " ".join(value.split())[:limit]
 
 
+def _append_whole_subclauses(
+    out: str, section: str, *, limit: int,
+) -> tuple[str, bool]:
+    """Append comma-separated clauses (plus optional `prefix: `) without clipping values."""
+    prefix, body = (
+        section.split(": ", 1) if ": " in section and not out else ("", section)
+    )
+    parts = [part.strip() for part in body.split(",") if part.strip()]
+    if len(parts) <= 1 and not prefix:
+        return out, False
+    sep = "; " if out else f"{prefix}: " if prefix else ""
+    acc = out
+    added = False
+    for part in parts:
+        candidate = f"{acc}{sep if not added else ', '}{part}"
+        if len(candidate) > limit:
+            break
+        acc = candidate
+        added = True
+    return acc, added
+
+
+def _bounded_clauses(value: str, *, limit: int) -> str:
+    """Truncate text only at whole semicolon/comma measurement boundaries."""
+    cleaned = " ".join(value.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    out = ""
+    for section in (part.strip() for part in cleaned.split(";") if part.strip()):
+        candidate = f"{out}; {section}" if out else section
+        if len(candidate) <= limit:
+            out = candidate
+            continue
+        out, _ = _append_whole_subclauses(out, section, limit=limit)
+        break
+    return out
+
+
 def evidence_excerpt(value: str, *, limit: int) -> str:
     """Bound a single-line excerpt without presenting a clipped value as complete."""
     cleaned = " ".join(value.split())
@@ -651,11 +689,13 @@ def _room_station_cue(item: dict) -> str:
     if (item.get("shared_not_robot_eyewitness") is True
             and item.get("identity_verified") is False
             and isinstance(reading, str)):
-        phrase = (
-            "One shared room USB station, not my own sight or person "
-            "identity; raw environmental reading: "
-            + _clean(reading, limit=115)
-        )
+        bounded = _bounded_clauses(reading, limit=115)
+        if bounded:
+            phrase = (
+                "One shared room USB station, not my own sight or person "
+                "identity; raw environmental reading: "
+                + bounded
+            )
     return phrase
 
 
@@ -778,7 +818,7 @@ def _cue_priority(channel: str, kind: str | None, heard_count: int) -> float:
     if channel == "mac_activity" and kind == "group_conversation":
         return 0.75
     if channel == "sensor" and isinstance(kind, str) and kind in DIRECT_INTERACTION_KINDS:
-        return 1.75
+        return 1.25
     if channel == "human_transcript":
         return 0 if heard_count == 0 else 5
     return _CUE_PRIORITIES[channel]

@@ -19,7 +19,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -658,6 +658,7 @@ class PetController:
         self._cooldown_write_lock = Lock()
         self._cooldown_latest_seq: int = 0
         self._cooldown_written_seq: int = 0
+        self._stored_change_event_ids: OrderedDict[tuple[str, int], str] = OrderedDict()
         self._closed = False
         self._restore_fleet_cooldowns()
 
@@ -1867,7 +1868,22 @@ class PetController:
                     self.memory.forget_episode, robot_id, event_id,
                 )
             return False
+        self._record_stored_change_event_id(robot_id, change, event_id)
         return True
+
+    def _record_stored_change_event_id(
+        self, robot_id: str, change: SceneChange, event_id: str,
+    ) -> None:
+        if change.kind in SOUND_EVENT_KINDS:
+            return
+        ids = getattr(self, "_stored_change_event_ids", None)
+        if not isinstance(ids, OrderedDict):
+            return
+        key = (robot_id, id(change))
+        ids[key] = event_id
+        ids.move_to_end(key)
+        while len(ids) > 64:
+            ids.popitem(last=False)
 
     async def _fanout_observation(
         self, robot_id: str, change: SceneChange,
@@ -4992,6 +5008,9 @@ class PetController:
             # unsolicited TTS. Keep the same contract as Conversation.
             recent_memory, relevant_memory, core_memory, sent_history = [], [], [], []
         else:
+            exclude_id = getattr(self, "_stored_change_event_ids", {}).get(
+                (robot_id, id(change)), "",
+            )
             async with asyncio.timeout(2.0):
                 read = self.conversation._run_tracked_memory_read
                 own_only = not sharing_at_start
@@ -5009,12 +5028,17 @@ class PetController:
                         self.memory.search,
                         robot_id,
                         change.description,
-                        limit=3,
+                        limit=4 if exclude_id else 3,
                         own_only=own_only,
                     )
                     recent_memory, relevant_memory, core_memory, sent_history = (
                         await asyncio.gather(recent, topical, core, sent)
                     )
+            if exclude_id:
+                recent_memory = [item for item in recent_memory if item.event_id != exclude_id]
+                relevant_memory = [
+                    item for item in relevant_memory if item.event_id != exclude_id
+                ][:3]
         if (private_memory_allowed
                 and (not self.settings.voice_memory_tools_enabled
                      or self.settings.voice_memory_consent_generation
@@ -5405,7 +5429,7 @@ class PetController:
                 invitation_started=count_invitation, segment_sent=count_sent_segment,
             ), timeout=75.0
         )
-        if len(turns) == 2:
+        if len(turns) == 2 and not getattr(self.conversation, "_last_run_used_room_context", False):
             now = time.monotonic()
             if self.multimodal is not None:
                 remember_spoken = getattr(
@@ -5606,6 +5630,7 @@ class PetController:
         *,
         model_context_permitted: Callable[[], bool],
         query_hint: str = "",
+        exclude_event_id: str = "",
         evidence: ProactiveEvidence | None = None,
     ) -> ProactiveToolReceipt | ProactiveContextReceipt | None:
         """Run one bounded read-only tool inspection and append its receipt to history."""
@@ -5616,11 +5641,15 @@ class PetController:
         tool_permission = PetController._extended_tool_permission(self, robot_id, tool)
         try:
             if tool in {"memory_recall", "pickup_status", "spatial_recall"}:
-                receipt: ProactiveToolReceipt | ProactiveContextReceipt = (
-                    await execute_extended_proactive_tool(
+                if tool == "memory_recall" and exclude_event_id:
+                    receipt = await execute_extended_proactive_tool(
+                        self, robot_id, tool, query_hint=query_hint,
+                        exclude_event_id=exclude_event_id,
+                    )
+                else:
+                    receipt = await execute_extended_proactive_tool(
                         self, robot_id, tool, query_hint=query_hint,
                     )
-                )
             else:
                 receipt = await self._proactive_tool_receipt(robot_id, tool)
         except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error):
@@ -5681,7 +5710,7 @@ class PetController:
         })
         history.append({
             "role": "tool", "tool_name": tool,
-            "content": json.dumps(receipt, ensure_ascii=True, default=str),
+            "content": json.dumps(receipt, ensure_ascii=True, separators=(",", ":"), default=str),
         })
         return receipt
 
@@ -5832,10 +5861,15 @@ class PetController:
             if choice["action"] != "inspect" or choice.get("tool") not in tools:
                 break
             tool = choice["tool"]
+            exclude_id = getattr(self, "_stored_change_event_ids", {}).get(
+                (robot_id, id(change)), "",
+            )
             inspected_receipt = await PetController._execute_proactive_inspect(
                 self, robot_id, state, tool, history,
                 model_context_permitted=model_context_permitted,
-                query_hint=change.description, evidence=evidence,
+                query_hint="" if scheduled_activity else change.description,
+                exclude_event_id=exclude_id,
+                evidence=evidence,
             )
             if inspected_receipt is None:
                 return None
