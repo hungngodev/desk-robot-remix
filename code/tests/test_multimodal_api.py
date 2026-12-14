@@ -3122,6 +3122,7 @@ def test_empty_recall_cannot_displace_live_battery_cue(crowded_live_context):
     _publish_voice_recall(
         object(), robot, [], [], "violin",
         lambda _, rid, kind, text: hub.remember_tool(rid, kind, text, now),
+        "all",
     )
     assert hub.tool_history[robot][-1][0] == "memory_recall"
     during = read()
