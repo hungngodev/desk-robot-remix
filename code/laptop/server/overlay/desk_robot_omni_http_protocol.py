@@ -4,6 +4,7 @@ No session state, credentials, connection ownership, or playback authority lives
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import ipaddress
 import json
@@ -163,6 +164,8 @@ async def read_tool_completion(chunks: AsyncIterable[bytes]) -> tuple[bytes, str
         if len(chunk) > MAX_MODEL_RESPONSE_BYTES - len(body):
             raise ValueError("Model chat completion exceeds response limit")
         body.extend(chunk)
+        # Buffered reads can reach decode without giving queued barge-in a turn.
+        await asyncio.sleep(0)
     try:
         result = json.loads(body.decode("utf-8"))
     except (ValueError, RecursionError) as exc:

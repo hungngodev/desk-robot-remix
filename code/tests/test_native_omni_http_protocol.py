@@ -158,6 +158,22 @@ async def test_read_model_completion_accepts_exact_body_limit(protocol):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [64 * 1024, 2_000_000])
+async def test_read_model_completion_yields_to_queued_cancel_when_buffered(protocol, chunk_size):
+    body = _completion_at_body_limit(b"\x01\x00" * 240)
+    loop = asyncio.get_running_loop()
+    reader = aiohttp.StreamReader(aiohttp.base_protocol.BaseProtocol(loop), limit=len(body))
+    reader.feed_data(body)
+    reader.feed_eof()
+
+    task = asyncio.create_task(protocol.read_tool_completion(reader.iter_chunked(chunk_size)))
+    loop.call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert reader.read_nowait() == body[chunk_size:]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("single_chunk", [False, True])
 async def test_read_model_completion_stops_at_body_limit(protocol, single_chunk):
     body = _completion_at_body_limit(b"\x01\x00" * 240)
