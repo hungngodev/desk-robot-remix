@@ -368,6 +368,53 @@ async def test_emergency_stop_reaches_body_before_blocking_job_cleanup(settings)
     assert job.state == "cancelled"
 
 
+@pytest.mark.parametrize("hold_terminal", [False, True])
+async def test_overlapping_stop_preserves_pending_or_interrupted_pickup(
+    settings, monkeypatch, hold_terminal,
+):
+    from desk_robot import controller
+
+    c, _ = make(settings)
+    entered, release = asyncio.Event(), asyncio.Event()
+    stop = controller._bounded_body_stop
+
+    async def gated_stop(head, robot_id):
+        if asyncio.current_task() is held:
+            entered.set()
+            await release.wait()
+        return await stop(head, robot_id)
+
+    await c.operator_arm("robot-01")
+    job = c.pickup("robot-01", "key")
+    worker = c.tasks[job.id]
+    await asyncio.sleep(0)
+    assert job.state == "running"
+    monkeypatch.setattr(controller, "_bounded_body_stop", gated_stop)
+    first = asyncio.create_task(c.stop("robot-01"))
+    held = worker if hold_terminal else first
+    pending = "STOP requested; WROOM acknowledgement pending"
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if not hold_terminal:
+            await asyncio.wait_for(worker, timeout=1)
+        assert job.state == "cancelled" and job.error == pending
+        assert (await c.stop("robot-01"))["reply"] == "OK halt"
+        if hold_terminal:
+            assert job.state == "failed" and "repeated cancellation" in job.error
+        else:
+            assert job.error == pending
+        release.set()
+        assert (await first)["reply"] == "OK halt"
+        if hold_terminal:
+            assert job.state == "failed" and "repeated cancellation" in job.error
+        else:
+            assert job.state == "cancelled" and job.error is None
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        await c.close()
+
+
 async def test_stop_keeps_peer_and_completed_jobs_untouched(settings):
     c, _ = make(settings)
 

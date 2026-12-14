@@ -567,10 +567,15 @@ class Coordinator:
             if self.jobs[jid].robot_id == robot_id and not task.done()
         ]
         running = [self.tasks[jid] for jid in active_job_ids]
+        provisional = "STOP requested; WROOM acknowledgement pending"
+        cancelled_owner = None
         for jid in active_job_ids:
-            if self.jobs[jid].state in {"queued", "running"}:
-                self.jobs[jid].state = "cancelled"
-                self.jobs[jid].error = "STOP requested; WROOM acknowledgement pending"
+            job = self.jobs[jid]
+            if job.state in {"queued", "running"}:
+                if job.state == "running" and jid == self._fleet_motion_owner:
+                    cancelled_owner = job
+                job.state = "cancelled"
+                job.error = provisional
         for task in running:
             task.cancel()
         # Stop physical wheels FIRST. A canceled job can be stuck in camera,
@@ -607,14 +612,21 @@ class Coordinator:
                                 self.jobs[jid].error = (
                                     "Cancelled job ignored timeout; WROOM stop dispatched"
                                 )
+        owner_id = getattr(self, "_fleet_motion_owner", None)
         for jid in active_job_ids:
             task = self.tasks[jid]
-            if task.cancelled() and self.jobs[jid].state != "failed":
+            job = self.jobs[jid]
+            if task.cancelled() and job.state != "failed":
                 # Only this STOP's jobs may change. A task cancelled before
                 # its first instruction must not erase a failed STOP receipt.
-                self.jobs[jid].state = "cancelled"
-                self.jobs[jid].error = "Operator cancelled before job started"
-        owner_id = getattr(self, "_fleet_motion_owner", None)
+                job.state = "cancelled"
+                job.error = "Operator cancelled before job started"
+            elif (job is cancelled_owner and owner_id is None
+                    and job.state == "cancelled" and job.error == provisional
+                    and task.done() and task.exception() is None):
+                # _run handles cancellation and releases its owner only after
+                # the terminal HALT and child cleanup. This STOP also succeeded.
+                job.error = None
         if stop_acknowledged and explicit_recovery and owner_id is not None:
             owner = self.jobs.get(owner_id)
             owner_task = self.tasks.get(owner_id)

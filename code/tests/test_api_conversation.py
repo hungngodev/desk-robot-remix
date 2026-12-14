@@ -1950,6 +1950,48 @@ async def test_group_consent_revoked_during_memory_persist_never_publishes_turn(
 
 
 
+@pytest.mark.parametrize("failed", [False, True])
+async def test_pickup_status_after_stop(settings, tokens, failed):
+    app = create_app(settings)
+    prefix = "/v1/robots/robot-01"
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=tool,
+    ) as client:
+        coordinator = app.state.runtime.coordinator
+        head = coordinator.heads["robot-01"]
+        assert (await client.post(prefix + "/enable", headers=operator)).status_code == 200
+        response = await client.post(prefix + "/pickup", json={"target": "key"})
+        assert response.status_code == 202
+        job_id = response.json()["id"]
+        async with asyncio.timeout(1):
+            while coordinator.jobs[job_id].state == "queued":
+                await asyncio.sleep(0)
+        assert coordinator.jobs[job_id].state == "running"
+        if failed:
+            head.fail_command = "halt"
+        try:
+            response = await client.post(prefix + "/stop")
+        finally:
+            head.fail_command = None
+        job = (await client.get(f"/v1/jobs/{job_id}")).json()
+        latest = (await client.get(prefix + "/jobs/latest-pickup")).json()
+        assert latest == {"available": True, **job}
+        assert head.commands.count("halt") == 2
+        if failed:
+            assert response.status_code == 503
+            assert job["state"] == "failed"
+            assert "unconfirmed" in job["error"]
+            assert coordinator.host_stop_state("robot-01")["stop_unconfirmed"]
+        else:
+            assert response.status_code == 200
+            assert response.json()["reply"] == "OK halt"
+            assert job["state"] == "cancelled"
+            assert job["error"] is None
+            assert "stop acknowledged; servo positions are commanded, not measured" in job["events"]
+
+
 def test_stop_endpoint_reports_unconfirmed_body_timeout_as_unavailable(settings, tokens):
     """A motor STOP timeout is not a success or an unhelpful HTTP 500."""
     operator = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
