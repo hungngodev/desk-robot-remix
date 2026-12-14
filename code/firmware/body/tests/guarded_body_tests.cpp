@@ -1009,6 +1009,7 @@ static void optional_max30102_raw_never_authorizes_motion_or_diagnosis() {
   sample.ir = 55000;
   sample.at_ms = 100;
   sample.sample_seq = 18; // device FIFO sequence, never HTTP request number
+  body.set_paw_raw_consent(true);
   body.set_paw_pulse(sample);
   body.execute("aux", 3, 150, response, sizeof(response));
   CHECK(std::string(response).find("\"part_id\":21") != std::string::npos);
@@ -2905,6 +2906,7 @@ static void optional_nfc_and_fresh_ambient_fit_existing_bounded_aux_contract() {
   paw.ir = 33000;
   paw.at_ms = 100;
   paw.sample_seq = 8;
+  body.set_paw_raw_consent(true);
   body.set_paw_pulse(paw);
   const auto aux = send(body, "aux", 120);
   CHECK(!aux.empty() && aux.front() == '{' && aux.back() == '}');
@@ -4817,14 +4819,44 @@ static void uart_integrity_quiet_and_paw_consent_regressions() {
 
   CHECK(!body.paw_raw_consent());
   desk_robot::OpticalRaw paw{};
-  paw.present = paw.valid = true;
-  paw.red = 1234;
+  paw.present = true;
+  paw.valid = true;
+  paw.part_id = 0x15U;
+  paw.red = 1234U;
+  paw.ir = 4321U;
+  paw.at_ms = 170U;
+  paw.fifo_dwell_ms = 140U;
+  paw.sample_seq = 9U;
   body.set_paw_pulse(paw);
+  CHECK(!body.state().paw_pulse.present && !body.state().paw_pulse.valid);
+  CHECK(body.state().paw_pulse.red == 0U && body.state().paw_pulse.ir == 0U);
+  CHECK(body.state().paw_pulse.sample_seq == 0U);
+  CHECK(send(body, "aux", 180U).find("\"pulse\":{\"present\":false,\"valid\":false,\"part_id\":0,\"red\":0,\"ir\":0,\"age_ms\":0,\"seq\":0") != std::string::npos);
+
   body.set_paw_raw_consent(true);
   CHECK(body.paw_raw_consent());
+  body.set_paw_pulse(paw);
+  const auto granted_aux = send(body, "aux", 280U); // read 110 + dwell 140 = 250ms (valid)
+  CHECK(granted_aux.find("\"pulse\":{\"present\":true,\"valid\":true,\"part_id\":21,\"red\":1234,\"ir\":4321,\"age_ms\":250,\"seq\":9") != std::string::npos);
+  const auto expired_dwell_aux = send(body, "aux", 281U); // 111 + 140 = 251ms (invalid)
+  CHECK(expired_dwell_aux.find("\"pulse\":{\"present\":true,\"valid\":false,\"part_id\":21,\"red\":1234,\"ir\":4321,\"age_ms\":251,\"seq\":9") != std::string::npos);
+
   body.set_paw_raw_consent(false);
   CHECK(!body.paw_raw_consent());
   CHECK(!body.state().paw_pulse.valid && body.state().paw_pulse.red == 0U);
+  // Subsequent invalidated-bus update while consent is denied must stay redacted.
+  paw.valid = false;
+  body.set_paw_pulse(paw);
+  CHECK(!body.state().paw_pulse.present && body.state().paw_pulse.red == 0U);
+  CHECK(body.state().paw_pulse.sample_seq == 0U);
+  CHECK(send(body, "aux", 290U).find("\"pulse\":{\"present\":false,\"valid\":false,\"part_id\":0,\"red\":0,\"ir\":0,\"age_ms\":0,\"seq\":0") != std::string::npos);
+
+  body.set_paw_raw_consent(true);
+  paw.valid = true;
+  paw.fifo_dwell_ms = 20U;
+  paw.sample_seq = 10U;
+  body.set_paw_pulse(paw);
+  CHECK(send(body, "aux", 295U).find("\"pulse\":{\"present\":true,\"valid\":true,\"part_id\":21,\"red\":1234,\"ir\":4321,\"age_ms\":145,\"seq\":10") != std::string::npos);
 }
 
 static void guarded_actuator_arbitration_serializes_drive_lift_and_jaw() {

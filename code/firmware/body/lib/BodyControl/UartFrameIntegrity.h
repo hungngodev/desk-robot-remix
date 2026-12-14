@@ -20,8 +20,8 @@ inline std::uint8_t uart_crc8(const char* data, std::size_t length) {
     crc ^= static_cast<std::uint8_t>(data[i]);
     for (int bit = 0; bit < 8; ++bit) {
       crc = (crc & 0x80U) != 0U
-          ? static_cast<std::uint8_t>((crc << 1) ^ 0x07U)
-          : static_cast<std::uint8_t>(crc << 1);
+          ? static_cast<std::uint8_t>((static_cast<unsigned>(crc) << 1) ^ 0x07U)
+          : static_cast<std::uint8_t>(static_cast<unsigned>(crc) << 1);
     }
   }
   return crc;
@@ -33,6 +33,8 @@ inline int parse_hex_nibble(char c) {
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
   return -1;
 }
+
+constexpr std::size_t kUartIntegrityMaxOverhead = 15U;
 
 inline UartFrameStatus parse_uart_integrity_frame(
     const char* line, std::size_t length, std::uint32_t& tx_id,
@@ -96,8 +98,8 @@ inline bool wrap_uart_integrity_reply(char* reply, std::size_t capacity,
     crc ^= static_cast<std::uint8_t>(reply[i]);
     for (int bit = 0; bit < 8; ++bit) {
       crc = (crc & 0x80U) != 0U
-          ? static_cast<std::uint8_t>((crc << 1) ^ 0x07U)
-          : static_cast<std::uint8_t>(crc << 1);
+          ? static_cast<std::uint8_t>((static_cast<unsigned>(crc) << 1) ^ 0x07U)
+          : static_cast<std::uint8_t>(static_cast<unsigned>(crc) << 1);
     }
   }
   std::memmove(reply + header_len, reply, inner_len);

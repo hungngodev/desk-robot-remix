@@ -138,11 +138,16 @@ bool ExpansionTouch::poll(std::uint32_t now_ms, std::uint8_t& zones) {
   std::uint8_t bits = 0;
   // Both extreme masks are legitimate, but a floating bus can return
   // the same byte for every register while still reporting a successful read.
-  // Recheck the fixed product ID before accepting either ambiguous mask.
-  std::uint8_t product = 0;
+  // Recheck product ID, noise status (0x0A == 0), and retained config bits
+  // (0x2A bit 7 == 0 multi-touch enabled; 0x20 bits 5:3 == 0 filters enabled)
+  // before admitting touch evidence.
+  std::uint8_t product = 0, noise = 0, multi_touch = 0, config = 0;
   const bool sample_ok = read(0x03, bits) &&
       ((bits != 0U && bits != 0xffU) ||
-       (read(0xFD, product) && product == 0x50U));
+       (read(0xFD, product) && product == 0x50U)) &&
+      read(0x0A, noise) && noise == 0U &&
+      read(0x2A, multi_touch) && (multi_touch & 0x80U) == 0U &&
+      read(0x20, config) && (config & 0x38U) == 0U;
   // CAP1188 can assert MAIN.INT on RELEASE when the contact mask is zero.
   // Follow the upstream touched() path and acknowledge every completed
   // status read, while preserving unrelated MAIN bits. A failed clear

@@ -1355,6 +1355,47 @@ void uart_frame_integrity_mutation_check() {
   auto unframed = frame(body, head, "drive 20 20 250\n", 110);
   CHECK(unframed.size() == 1U && unframed[0] == "ERR input unframed");
   CHECK(body.state().left == 40 && body.drive_remaining(110) == 160U);
+
+  // Reserve kUartIntegrityMaxOverhead on framed commands and never leak an
+  // unwrapped reply for a known transaction if wrapping still cannot fit.
+  auto sign_str = [](std::uint32_t tx_id, const std::string& payload) {
+    const std::string body_str = "@" + std::to_string(tx_id) + ":" + payload;
+    const std::uint8_t crc_val =
+        desk_robot::uart_crc8(body_str.data(), body_str.size());
+    char tail[8]{};
+    std::snprintf(tail, sizeof(tail), "*%02X\n", static_cast<unsigned>(crc_val));
+    return body_str + tail;
+  };
+  for (const char* query : {"status", "aux"}) {
+    const std::string framed_q =
+        sign_str(std::numeric_limits<std::uint32_t>::max(), query);
+    char reply[desk_robot::kReplyCapacity]{};
+    bool done = false;
+    for (std::size_t idx = 0; idx < framed_q.size(); ++idx) {
+      done = head.feed(framed_q[idx], 120U, body, reply, sizeof(reply));
+    }
+    CHECK(done);
+    CHECK(head.finalize_reply(reply, sizeof(reply)));
+    std::uint32_t rx_id2 = 0U;
+    std::size_t off2 = 0U, len2 = 0U;
+    CHECK(desk_robot::parse_uart_integrity_frame(
+              reply, std::strlen(reply), rx_id2, off2, len2) ==
+          desk_robot::UartFrameStatus::Ok);
+    CHECK(rx_id2 == std::numeric_limits<std::uint32_t>::max());
+  }
+  // If direct wrap fails, finalize_reply emits framed ERR reply wrap_failed or drops cleanly.
+  CHECK(send_framed(std::numeric_limits<std::uint32_t>::max(), "arm", 130) == "OK arm");
+  char oversized[128]{};
+  std::memset(oversized, 'z', sizeof(oversized) - 1U);
+  CHECK(head.finalize_reply(oversized, sizeof(oversized)));
+  CHECK(desk_robot::parse_uart_integrity_frame(
+            oversized, std::strlen(oversized), rx_id, off, len) ==
+        desk_robot::UartFrameStatus::Ok);
+  CHECK(std::string(oversized + off, len) == "ERR reply wrap_failed");
+  char tiny[16] = "OK arm";
+  CHECK(!head.finalize_reply(tiny, sizeof(tiny)));
+  CHECK(tiny[0] == '\0');
+  CHECK(send_framed(4U, "stop", 140) == "OK stop");
 }
 
 void body_control_heartbeat_lease_boundary() {

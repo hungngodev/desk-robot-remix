@@ -139,6 +139,7 @@ class TwoWire {
   std::uint8_t cap_config2 = 0x40;
   bool ignore_cap_multi_touch_write = false;
   std::uint8_t cap_config = 0x20;
+  std::uint8_t cap_noise_status = 0x00;
   std::uint8_t cap_recal_config = 0x8A;
   std::uint8_t cap_noise_threshold = 0x01;
   bool ignore_cap_config_write = false;
@@ -538,6 +539,7 @@ class TwoWire {
       else if (register_address == 0xFE) inbound = {cap_manufacturer_id};
       else if (register_address == 0x03)
         inbound = {static_cast<std::uint8_t>(cap_touch_bits & cap_input_enable)};
+      else if (register_address == 0x0A) inbound = {cap_noise_status};
       else if (register_address == 0x21) inbound = {cap_input_enable};
       else if (register_address == 0x00) inbound = {cap_main_control};
       else if (register_address == 0x20) inbound = {cap_config};
@@ -660,6 +662,7 @@ class TwoWire {
     else if (addr == 0x28 && register_address == 0xFE) inbound = {cap_manufacturer_id};
     else if (addr == 0x28 && register_address == 0x03)
       inbound = {static_cast<std::uint8_t>(cap_touch_bits & cap_input_enable)};
+    else if (addr == 0x28 && register_address == 0x0A) inbound = {cap_noise_status};
     else if (addr == 0x28 && register_address == 0x21) inbound = {cap_input_enable};
     else if (addr == 0x28 && register_address == 0x00) inbound = {cap_main_control};
     else if (addr == 0x28 && register_address == 0x20) inbound = {cap_config};
