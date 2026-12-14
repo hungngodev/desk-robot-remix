@@ -2338,6 +2338,10 @@ class MultimodalOrchestrator:
         }
         self._preprocess_futures.add(future)
 
+        def retire(done) -> None:
+            self._preprocess_futures.discard(done)
+            self._frame_admission.notify()
+
         def finished(done) -> None:
             try:
                 if not done.cancelled():
@@ -2349,7 +2353,7 @@ class MultimodalOrchestrator:
                 # The native worker may finish after its asyncio waiter or
                 # event loop has exited; only the live loop may wake tickets.
                 try:
-                    loop.call_soon_threadsafe(self._frame_admission.notify)
+                    loop.call_soon_threadsafe(retire, done)
                 except RuntimeError:
                     if not loop.is_closed():
                         raise
