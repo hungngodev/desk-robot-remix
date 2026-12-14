@@ -102,16 +102,22 @@ def configure_target(monkeypatch, tmp_path):
     return module, target
 
 
-def test_configure_rerun_preserves_file(configure_target, capsys):
+@pytest.mark.parametrize("address", ["192.168.1.10", "192.168.1.21"])
+def test_configure_rerun_preserves_file(configure_target, capsys, monkeypatch, address):
     module, target = configure_target
     module.main()
     original = target.read_bytes()
     assert target.stat().st_mode & 0o777 == 0o600
+    monkeypatch.setattr(sys, "argv", ["configure.py", "--server-ip", address])
     with pytest.raises(SystemExit) as exc:
         module.main()
     assert exc.value.code == 2
-    assert "already exists" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "already exists" in captured.err
+    assert "docs/guides/local-ai.md" in captured.err
+    assert yaml.safe_load(original)["server"]["auth_key"] not in captured.err + captured.out
     assert target.read_bytes() == original
+    assert target.stat().st_mode & 0o777 == 0o600
 
 
 def test_configure_missing_provider_credentials(configure_target, monkeypatch, capsys):

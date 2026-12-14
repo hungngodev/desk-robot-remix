@@ -150,7 +150,10 @@ def main():
     try:
         write_private_config(target, data)
     except FileExistsError:
-        p.error(f"Private configuration already exists at {target}; preserve or move it first")
+        p.error(
+            f"Private configuration already exists at {target}. Keep it in place. "
+            "If the Mac's LAN address changed, see ../docs/guides/local-ai.md."
+        )
     print(f"Private local provider settings created at {target}; credential hidden")
 
 

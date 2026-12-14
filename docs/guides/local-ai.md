@@ -68,6 +68,33 @@ IDs. The adapter binds its private speech control to 127.0.0.1:8766. Xiaozhi's
 device WebSocket/OTA services need to be reachable on the trusted LAN. Keep these
 services off the public Internet.
 
+### If the Mac’s LAN address changes
+
+Prefer a DHCP reservation for the Mac. A new LAN IPv4 address does not
+require new credentials.
+
+1. Stop the speech server. Keep the existing private
+   `laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml` in
+   place and back it up privately outside the checkout. Keep both files
+   owner-only (`0600`). Do not recreate the file with `configure.py`; that
+   generates a different key and resets provider choices.
+2. In a local editor, change **only the host** in `server.websocket` to
+   the Mac’s new reachable LAN IPv4 (default `ws://MAC_LAN_IP:8000/xiaozhi/v1/`).
+   Keep the port, path, listener `server.ip`, `auth_key`, authentication
+   settings and providers unchanged. Never paste secrets into commands or logs.
+3. Restart the server with the same command above. For each head still
+   targeting the old Mac at `http://MAC_LAN_IP:8003/xiaozhi/ota/`, follow
+   the [private Sense build and flash procedure](build.md#private-sense-build-and-isolated-usb-commissioning)
+   with the new `--server-ip`. Reuse the same board, robot ID, device ID,
+   fleet configuration and head token. The helper rebuilds from a template:
+   carry over the measured `--aec-delay-ms` (default 90). Repeat
+   `--continuous-audio` only if previously enabled and still explicitly
+   authorized. Otherwise leave it off (the default).
+4. Check each head using the [authenticated voice readiness check](audio-barge-in.md#live-xiaozhi-voice-mode-check-added-to-the-bridge).
+   Verify the expected `device_id` from `config/local.toml` and `connected: true`,
+   not just HTTP 200. If either is wrong, stop and recheck both destinations
+   and the existing identity mapping before proceeding.
+
 ### Verify the native voice bound to each head
 
 The same private `config/local.toml` selects **both** the pet's Xiaozhi
