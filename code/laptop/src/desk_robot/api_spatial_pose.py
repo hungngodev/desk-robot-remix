@@ -15,6 +15,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .operations import OperationError
 from .spatial_pose import PoseFence, PoseReceipt
 from .transport import HeadError, PoseUnsupported
 
@@ -217,11 +218,20 @@ def register_spatial_pose_route(
         if defer_on_voice and coord.voice_blocks_motion() is not None:
             if settings is not None and settings.mode == "hardware" and request.label is not None:
                 expected_grant = settings.camera_consent_generation
+                memory_grant = settings.voice_memory_consent_generation
+                if (not settings.voice_vision_tools_enabled
+                        or settings.camera_consent_generation != expected_grant):
+                    raise OperationError("Hardware motion requires camera consent")
+                if (not settings.voice_memory_tools_enabled
+                        or settings.voice_memory_consent_generation != memory_grant):
+                    raise OperationError("Object navigation requires private memory consent")
 
                 def consent_check() -> bool:
                     return (
                         settings.voice_vision_tools_enabled
                         and settings.camera_consent_generation == expected_grant
+                        and settings.voice_memory_tools_enabled
+                        and settings.voice_memory_consent_generation == memory_grant
                         and robot.motion_enabled
                         and robot.spatial_navigation_qualified
                     )

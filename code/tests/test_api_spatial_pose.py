@@ -10,6 +10,7 @@ import httpx
 import pytest
 from desk_robot.api import create_app
 from desk_robot.api_spatial_pose import NavigateRequest, register_spatial_pose_route
+from desk_robot.controller import Coordinator
 from desk_robot.conversation import Conversation
 from desk_robot.transport import HttpHead
 from fastapi import FastAPI
@@ -362,6 +363,83 @@ def test_navigation_request_is_an_immutable_snapshot():
     assert request.goal == (0, 63)
     assert request.heading == 0
     assert request.label is None
+
+
+@pytest.mark.parametrize("change", [
+    "memory_off", "camera_off", "revoked", "regranted", "camera_regranted",
+    "during_preflight", "unchanged", "coordinate",
+])
+async def test_deferred_navigation_keeps_original_object_grants(settings, tokens, change):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = change != "memory_off"
+    settings.voice_vision_tools_enabled = change != "camera_off"
+    robot = settings.robots[0]
+    robot.spatial_navigation_qualified = True
+    coord = Coordinator(settings, {}, None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    release.set()
+    submitted = []
+
+    async def preflight(robot_id):
+        entered.set()
+        await release.wait()
+
+    def submit(robot_id, **request):
+        submitted.append((robot_id, request["label"]))
+        return SimpleNamespace(id="mock-submit")
+
+    async def close():
+        pass
+
+    coord._hardware_preflight = preflight
+    coord.navigate = submit
+    app = create_app(settings, runtime=SimpleNamespace(coordinator=coord, close=close))
+    prefix = f"/v1/robots/{robot.id}"
+    payload = {"goal": [3, 2]} if change == "coordinate" else {"label": "key"}
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+    ) as client:
+        assert (await client.post(prefix + "/enable")).status_code == 200
+        permit = coord.permits[robot.id]
+        entered.clear()
+        coord.set_voice_state(active_robots={robot.id})
+        response = await client.post(prefix + "/navigate?defer_on_voice=true", json=payload)
+        if change in {"memory_off", "camera_off"}:
+            assert response.status_code == 409
+            assert coord.permits[robot.id] == permit and not coord._deferred_requests
+            assert not entered.is_set() and not submitted
+            return
+
+        assert response.status_code == 202 and not coord.permits
+        queued = coord._deferred_requests[response.json()["id"]]
+        if change in {"revoked", "regranted", "coordinate"}:
+            settings.voice_memory_tools_enabled = False
+            if change != "revoked":
+                settings.voice_memory_tools_enabled = True
+        if change == "camera_regranted":
+            settings.voice_vision_tools_enabled = False
+            settings.voice_vision_tools_enabled = True
+        if change == "during_preflight":
+            release.clear()
+        coord.set_voice_state(active_robots=set())
+        task = asyncio.create_task(coord.dispatch_next_deferred())
+        try:
+            if change == "during_preflight":
+                await asyncio.wait_for(entered.wait(), 1)
+                settings.voice_memory_tools_enabled = False
+                settings.voice_memory_tools_enabled = True
+        finally:
+            release.set()
+            await asyncio.wait_for(task, 1)
+
+        if change in {"unchanged", "coordinate"}:
+            assert entered.is_set() and submitted == [(robot.id, payload.get("label"))]
+            assert queued.job_id == "mock-submit" and queued.state == "dispatched"
+        else:
+            assert entered.is_set() == (change == "during_preflight")
+            assert queued.state == "discarded" and queued.job_id is None
+            assert not submitted and not coord.permits and not coord.jobs
 
 
 @pytest.mark.asyncio
