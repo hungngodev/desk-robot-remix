@@ -234,6 +234,8 @@ class ProactiveBidTracker:
     MAX_RECORDS = 128
 
     def __init__(self, *, idle_decay_interval_s: float = 3600.0) -> None:
+        if not is_finite_number(idle_decay_interval_s) or idle_decay_interval_s <= 0:
+            raise ValueError("Idle decay interval must be finite and positive")
         self._idle_decay_interval_s = float(idle_decay_interval_s)
         self._bids: dict[str, ProactiveBidRecord] = {}
         self._bid_order: deque[str] = deque()
@@ -383,6 +385,7 @@ class ProactiveBidTracker:
         return self._apply_penalty((robot_id, category), now)
 
     def _apply_penalty(self, key: tuple[str, str], now: float) -> float:
+        self._decay_idle(key, now)
         if key not in self._streaks and len(self._streaks) >= self.MAX_RECORDS:
             oldest_key = min(
                 self._streaks,
@@ -395,12 +398,12 @@ class ProactiveBidTracker:
         wait = backoff_seconds(streak)
         self._streaks[key] = min(streak + 1, 5)
         self._blocked_until[key] = max(self._blocked_until.get(key, -math.inf), now + wait)
-        self._last_penalty_at[key] = now
+        self._last_penalty_at[key] = max(now, self._last_penalty_at.get(key, -math.inf))
 
         fleet_wait = backoff_seconds(self._fleet_streak)
         self._fleet_streak = min(self._fleet_streak + 1, 5)
         self._fleet_blocked_until = max(self._fleet_blocked_until, now + min(fleet_wait, wait))
-        self._fleet_last_penalty_at = now
+        self._fleet_last_penalty_at = max(now, self._fleet_last_penalty_at)
         return wait
 
     def finalize_unanswered(self, bid_id: str, now: float, *, current_generation: int) -> bool:
@@ -439,23 +442,26 @@ class ProactiveBidTracker:
     def _decay_idle(self, key: tuple[str, str], now: float) -> None:
         if not _valid_stamp(now):
             return
-        last = self._last_penalty_at.get(key)
-        if last is not None and now - last >= self._idle_decay_interval_s:
-            steps = int((now - last) // self._idle_decay_interval_s)
-            current = self._streaks.get(key, 0)
-            self._streaks[key] = max(0, current - steps)
-            self._last_penalty_at[key] = now
-            if self._streaks[key] == 0:
-                self._blocked_until[key] = -math.inf
-        if (
-            math.isfinite(self._fleet_last_penalty_at)
-            and now - self._fleet_last_penalty_at >= self._idle_decay_interval_s
-        ):
-            steps = int((now - self._fleet_last_penalty_at) // self._idle_decay_interval_s)
-            self._fleet_streak = max(0, self._fleet_streak - steps)
-            self._fleet_last_penalty_at = now
-            if self._fleet_streak == 0:
-                self._fleet_blocked_until = -math.inf
+
+        def recover(streak: int, anchor: float) -> tuple[int, float]:
+            # One boundary at a time keeps floating-point additions identical
+            # for sparse and frequent polls. A streak has at most five steps.
+            if math.isfinite(anchor) and now > anchor:
+                while streak:
+                    boundary = anchor + self._idle_decay_interval_s
+                    if boundary > now:
+                        break
+                    streak -= 1
+                    anchor = boundary
+            return streak, anchor
+
+        if key in self._streaks:
+            self._streaks[key], self._last_penalty_at[key] = recover(
+                self._streaks[key], self._last_penalty_at[key],
+            )
+        self._fleet_streak, self._fleet_last_penalty_at = recover(
+            self._fleet_streak, self._fleet_last_penalty_at,
+        )
 
     def blocked_reason(self, robot_id: str, category: str, now: float) -> str | None:
         """Return P3 backoff veto reason for (robot_id, category) or fleet optional floor."""
