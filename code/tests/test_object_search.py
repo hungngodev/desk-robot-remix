@@ -82,6 +82,58 @@ def test_unreachable_first_viewpoint_skipped_in_favor_of_next_safe_candidate():
     assert result.route is not None and result.route.cells[-1] == (8, 7)
 
 
+@pytest.mark.parametrize(("cap", "next_cell"), [(1, (3, 7)), (2, (4, 7))])
+def test_per_view_limit_leaves_a_cheaper_observation_pose_eligible(cap, next_cell):
+    _, request, _, _, _, _, far = fixtures()
+    near = replace(far, viewpoint_id="near", cell=next_cell, priority=1)
+    result = search(candidates=(near, far), max_expansions_per_view=cap)
+    assert result.status == "viewpoint_proposal" and result.viewpoint_id == "near"
+    assert result.considered == 2 and result.remaining_viewpoints == 1
+    assert result.route is not None and result.route.cells[-1] == next_cell
+    assert result.route.final_heading == request.heading
+    assert not result.route.may_execute and not result.arrived and not result.may_execute
+
+
+def test_budget_limited_views_are_not_unreachable_or_observed():
+    _, request, _, _, _, _, far = fixtures()
+    other = replace(far, viewpoint_id="other", cell=(10, 7), priority=1)
+    here = replace(far, viewpoint_id="here", cell=request.start, priority=2)
+    for views in ((far, other), (far, other, here)):
+        result = search(candidates=views, max_viewpoints=2, max_expansions_per_view=1)
+        assert result.status == "no_current_sighting" and result.reason == "search_budget_exhausted"
+        assert result.considered == 2 and result.route is None
+        assert not result.arrived and not result.may_execute
+
+
+@pytest.mark.parametrize(("late_us", "reason"), [
+    (None, "request_invalidated"), (1_400_000, "map_expired"), (1_500_000, "deadline_expired"),
+])
+def test_live_refusal_overrides_a_spent_view_budget(monkeypatch, late_us, reason):
+    from desk_robot import object_search
+
+    _, request, _, _, _, _, far = fixtures()
+    here = replace(far, viewpoint_id="here", cell=request.start, priority=1)
+    plan = object_search.plan_route
+    finished = False
+
+    def finish_first_view(*args, **kwargs):
+        nonlocal finished
+        assert not finished
+        result = plan(*args, **kwargs)
+        assert result.reason == "search_budget_exhausted"
+        finished = True
+        return result
+
+    monkeypatch.setattr(object_search, "plan_route", finish_first_view)
+    result = search(
+        candidates=(far, here), max_expansions_per_view=1,
+        clock_us=lambda: late_us if finished else 1_000_000,
+        is_current=lambda: not finished or late_us is not None,
+    )
+    assert result.status == "rejected" and result.reason == reason
+    assert result.considered == 1 and result.route is None
+
+
 def test_unknown_support_blocks_all_search_viewpoints():
     grid, _, _, _, _, _, _ = fixtures()
     support = list(grid.support)

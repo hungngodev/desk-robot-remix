@@ -353,6 +353,7 @@ def _search_candidates(
     max_viewpoints: int, max_expansions_per_view: int,
 ) -> ObjectSearchResult:
     considered = 0
+    budget_exhausted = len(candidates) > max_viewpoints
     for view in candidates[:max_viewpoints]:
         invalid = clock.live(grid, route_request, object_query)
         if invalid is not None:
@@ -373,8 +374,10 @@ def _search_candidates(
                 "viewpoint_proposal", "must_reobserve_target", view.viewpoint_id,
                 proposal, considered, remaining_viewpoints=len(candidates) - 1,
             )
-        if proposal.reason not in {"no_safe_route", "unsafe_goal"}:
+        if proposal.status == "rejected" and proposal.reason == "search_budget_exhausted":
+            budget_exhausted = True
+        elif proposal.reason not in {"no_safe_route", "unsafe_goal"}:
             return _refuse(proposal.reason, considered)
-    if len(candidates) > max_viewpoints:
+    if budget_exhausted:
         return _absent("search_budget_exhausted", considered)
     return _absent("no_reachable_uninspected_viewpoint", considered)
