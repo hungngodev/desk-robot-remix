@@ -1092,7 +1092,8 @@ async def transmit(
         leased = await begin(conn, passive=True) if passive else await begin(conn)
         if not leased:
             raise RuntimeError("Live human/native tool speech owns the Xiaozhi speaker")
-    if (generation != interrupt_generation.get(conn.device_id, 0)
+    if (connections.get(conn.device_id) is not conn or not muted(conn.device_id)
+            or generation != interrupt_generation.get(conn.device_id, 0)
             or coordinated_speech_preempted()
             or not claim_allows_send()):
         # The lease succeeded, but a real human started speaking or the
@@ -1133,9 +1134,16 @@ async def transmit(
                 raise RuntimeError("Speech claim deadline expired before TTS control send")
             await deliver()
 
-    try:
-        if not claim_allows_send():
-            raise RuntimeError("Speech claim deadline expired before START")
+    def current() -> bool:
+        return (
+            connections.get(conn.device_id) is conn and not conn.client_abort
+            and generation == interrupt_generation.get(conn.device_id, 0)
+            and muted(conn.device_id) and not coordinated_speech_preempted()
+            and claim_allows_send()
+        )
+
+    async def stream():
+        # Even a failed START send may have reached the decoder.
         await send_control("start")
         if passive:
             record_passive = getattr(native, "record_external_passive_start", None)
@@ -1146,17 +1154,11 @@ async def transmit(
             await record_passive(conn)
         # The real microphone may have interrupted during the async START.
         # Never publish even the old caption or subsequent Opus in that case.
-        if (conn.client_abort
-                or generation != interrupt_generation.get(conn.device_id, 0)
-                or not muted(conn.device_id) or coordinated_speech_preempted()
-                or not claim_allows_send()):
+        if not current():
             raise RuntimeError("Speech interrupted or claim expired before the first sentence")
         await send_control("sentence_start", text)
         for packet in frames:
-            if (conn.client_abort
-                    or generation != interrupt_generation.get(conn.device_id, 0)
-                    or not muted(conn.device_id) or coordinated_speech_preempted()
-                    or not claim_allows_send()):
+            if not current():
                 raise RuntimeError("Speech interrupted, expired or session closed")
             # Reuse the firmware's existing 16 kHz mono, 60 ms Opus
             # framing. The native adapter already owns the device send lock:
@@ -1176,53 +1178,44 @@ async def transmit(
                 )
             else:
                 async with _fallback_device_send_lock(conn.device_id):
-                    if not claim_allows_send():
-                        raise RuntimeError("Speech claim deadline expired before Opus packet")
+                    if not current():
+                        raise RuntimeError("Speech interrupted or expired before Opus packet")
                     await conn.websocket.send(packet)
             conn.last_activity_time = time.time() * 1000
             # Transport time already consumed part of this 60 ms frame.
             # Never add a second full frame of delay after the socket send.
             await asyncio.sleep(max(0.0, 0.06 - (time.monotonic() - packet_started)))
         await asyncio.sleep(0.24)  # estimated buffer tail; no physical playback acknowledgement
-        if (conn.client_abort
-                or generation != interrupt_generation.get(conn.device_id, 0)
-                or coordinated_speech_preempted()):
-            raise RuntimeError("Speech interrupted during playback tail")
-    finally:
+        if not current():
+            raise RuntimeError("Speech interrupted or expired during playback tail")
+
+    async def retire():
+        global active_device_id
         stop_confirmed = False
         try:
             async def send_stop():
-                if (conn.client_abort
-                        or generation != interrupt_generation.get(conn.device_id, 0)
-                        or coordinated_speech_preempted()):
-                    # Bypass upstream normal stop's wait-for-all-audio behavior.
-                    if hasattr(conn, "websocket") and conn.websocket is not None:
-                        await conn.websocket.send(json.dumps({
-                            "type": "tts", "state": "stop",
-                            "session_id": getattr(conn, "session_id", None), "flush": True,
-                        }))
-                    else:
-                        await send_tts_message(conn, "stop")
-                elif leased and callable(control):
-                    # Pinned Xiaozhi's normal stop waits for its own TTS
-                    # audio-rate queue, not Mac's separately sent Opus.
-                    # The Mac sender has already paced its packets and tail.
-                    # Send the SAME upstream control envelope directly while
-                    # owning the device lock; no acoustic ACK is fabricated.
-                    if hasattr(conn, "websocket") and conn.websocket is not None:
-                        await conn.websocket.send(json.dumps({
-                            "type": "tts", "state": "stop",
-                            "session_id": getattr(conn, "session_id", None),
-                        }))
-                    else:
-                        await send_tts_message(conn, "stop")
+                # Mac Opus is already paced. An incomplete stream must discard
+                # queued decoder audio, not wait on Xiaozhi's unrelated TTS queue.
+                flush = not completed or not current()
+                if flush or (leased and callable(control)):
+                    if getattr(conn, "websocket", None) is None:
+                        raise ConnectionError("No head socket for Mac STOP")
+                    await conn.websocket.send(json.dumps({
+                        "type": "tts", "state": "stop",
+                        "session_id": getattr(conn, "session_id", None),
+                        **({"flush": True} if flush else {}),
+                    }))
                 else:
                     await send_tts_message(conn, "stop")
             if leased and callable(control):
                 await control(conn, generation, send_stop, terminal=True)
             else:
-                async with _fallback_device_send_lock(conn.device_id):
+                async with asyncio.timeout(0.8), _fallback_device_send_lock(conn.device_id):
+                    if connections.get(conn.device_id) is not conn:
+                        raise RuntimeError("Head replaced before Mac STOP")
                     await send_stop()
+                    if connections.get(conn.device_id) is not conn:
+                        raise RuntimeError("Head replaced during Mac STOP")
             # A sent transport command is not an acoustic playback ACK,
             # but a failed send must never release the five-pet speaker.
             stop_confirmed = True
@@ -1239,6 +1232,28 @@ async def transmit(
                         await native.end_external_speech(
                             conn, stop_confirmed=False,
                         )
+
+    completed = False
+    cancelled = None
+    try:
+        await stream()
+        completed = True
+    except asyncio.CancelledError as exc:
+        cancelled = exc
+    finally:
+        # Join the bounded STOP and lease release under speaker_lock. Cancelling
+        # an asyncio.wait waiter does not cancel the task it owns.
+        retirement = asyncio.create_task(retire())
+        while not retirement.done():
+            try:
+                await asyncio.wait({retirement})
+            except asyncio.CancelledError as exc:
+                cancelled = cancelled or exc
+        if cancelled is not None:
+            raise cancelled from (None if retirement.cancelled() else retirement.exception())
+        retirement.result()
+    if not current():
+        raise RuntimeError("Speech interrupted or expired during STOP")
 
 
 def _build_auth_middleware(expected_digest: bytes):
