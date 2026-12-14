@@ -545,6 +545,7 @@ class NativeOmniSession:
         self._tasks: list[asyncio.Task] = []
         self._pending_cancels: set[asyncio.Task] = set()
         self._peer_stops: set[asyncio.Task] = set()
+        self._peer_flush: tuple[asyncio.Task, tuple] | None = None
         self._peer_turn: object | None = None
         self._socket = None
         self._socket_lock = asyncio.Lock()
@@ -697,6 +698,7 @@ class NativeOmniSession:
             received_at = time.monotonic()
             self.incoming.put_nowait(MicFrame(pcm, speech, received_at, self._peer_turn))
             self._last_mic_received_at = received_at
+            self._peer_flush = None  # Even equal-clock PCM is a new input boundary.
         except asyncio.QueueFull:
             # Never quietly drop a block of live speech and then hallucinate
             # that the model heard the complete utterance.
@@ -3558,8 +3560,20 @@ class NativeOmniSession:
         await asyncio.sleep(remaining_packet_delay(packet_started, time.monotonic()))
         return True
 
-    async def _invalidate_head_first(self, *, force_flush: bool = False) -> tuple[dict, ...]:
-        """Local audio generation, queued PCM and actual head flush first."""
+    def _peer_flush_key(self) -> tuple:
+        return (
+            self._generation, self._readonly_turn, self._voice_turn_generation(),
+            self._policy_revision, self._direct_reply_available, self._direct_reply_active,
+            self._head_playback_counter, self.head_packets, self.audio_frames,
+            self.wire.epoch, self.wire.response_id,
+        )
+
+    def _release_peer_flush(self, task: asyncio.Task) -> None:
+        if self._peer_flush is not None and self._peer_flush[0] is task:
+            self._peer_flush = None
+
+    def _invalidate_local_head(self) -> None:
+        """Retire local output, tool and camera work on every onset."""
         self._clear_overlap_state(retire_active=True)
         self._generation += 1
         self._policy_revision += 1
@@ -3590,6 +3604,9 @@ class NativeOmniSession:
         self._last_video_selected_at = float("-inf")
         if self._user_was_talking:
             self._camera_wakeup.set()
+
+    async def _invalidate_head_first(self, *, force_flush: bool = False) -> tuple[dict, ...]:
+        self._invalidate_local_head()
         return await self._interrupt_wire_and_flush(force_flush=force_flush)
 
     async def _interrupt_wire_and_flush(self, *, force_flush: bool = False) -> tuple[dict, ...]:
@@ -3599,8 +3616,13 @@ class NativeOmniSession:
         except (Exception, asyncio.CancelledError):
             # Keep the failed local owner fenced even if the socket send
             # succeeds: bookkeeping did not establish safe retirement.
+            self._peer_flush = None
             await flush_head(self, force=True, retain_uncertain=True)
             raise
+        # Match both a same-loop burst and a later edge during this exact
+        # worker's STOP. Its local invalidation and wire epochs just advanced.
+        if self._peer_flush is not None and self._peer_flush[0] is asyncio.current_task():
+            self._peer_flush = (self._peer_flush[0], self._peer_flush_key())
         await flush_head(self, force=force_flush)
         return events
 
@@ -4338,21 +4360,48 @@ def preempt_others_for_human(source_device: str):
         external = None
         external_device = None
 
-    peers = [
-        (device, session) for device, session in list(_sessions.items())
-        if device != source_device and not session.closed
-    ]
-
     # Reserve each exact session synchronously in the bridge's VAD callback.
     # A second head can supply its entire onset before a scheduled fanout runs.
+    peers = []
     attempts = []
-    for device, session in peers:
+    for device, session in list(_sessions.items()):
+        if device == source_device or session.closed:
+            continue
         session._peer_turn = object()
         session._user_was_talking = False
         session._silent_pcm_ms = 0
-        task = asyncio.create_task(_preempt_peer(device, session, bridge.connections.get(device)))
+        connection = bridge.connections.get(device)
+        native_playback = (
+            _output_owner == device and _output_owner_unverified is None
+            and _external_speaker_owner is None and _external_speaker_connection is None
+            and connection is not None and getattr(connection, "client_is_speaking", False)
+            and not bridge.lease_stopping and not bridge.lease_ids
+            and session.conn is connection and session._tool_head_current()
+            and not session._external_speech_active
+            and session._voice_turn_generation() is not None
+        )
+        if native_playback and session._peer_flush is not None:
+            pending, key = session._peer_flush
+            if (pending in session._peer_stops and not pending.done()
+                    and not pending.cancelling() and key == session._peer_flush_key()):
+                # Only the existing owner sends STOP and the matched remote
+                # cancel/clear pair. Never share a result or skip local fences.
+                try:
+                    session._invalidate_local_head()
+                except (Exception, asyncio.CancelledError):
+                    # Fall back to independent cleanup rather than aborting fanout.
+                    session._release_peer_flush(pending)
+                else:
+                    session._peer_flush = (pending, session._peer_flush_key())
+                    continue
+        session._peer_flush = None
+        task = asyncio.create_task(_preempt_peer(device, session, connection))
         session._peer_stops.add(task)
         task.add_done_callback(session._peer_stops.discard)
+        if native_playback:
+            session._peer_flush = (task, session._peer_flush_key())
+            task.add_done_callback(session._release_peer_flush)
+        peers.append((device, session))
         attempts.append(task)
     return _finish_peer_stops(peers, attempts, external, external_device)
 
