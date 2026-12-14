@@ -398,10 +398,52 @@ async def test_audio_bench_rejects_unbounded_intervals(seconds, period):
         await bench.measure(None, "robot-01", seconds=seconds, poll_period_s=period)
 
 
-@pytest.mark.asyncio
-async def test_cli_ignores_ambient_proxy_for_authenticated_audio_bench(
-    tmp_path, monkeypatch,
-):
+@pytest.mark.parametrize("fault", [
+    "missing", "malformed", "unknown", "occupied", "public", "unwritable",
+    "duration", "period", "simulation", "device",
+])
+async def test_cli_rejects_audio_setup_before_client(tmp_path, monkeypatch, capsys, fault):
+    config = tmp_path / "private-value.toml"
+    report = tmp_path / "reports" / "private-value.json"
+    report.parent.mkdir(mode=0o700)
+    robot = "private-value" if fault == "unknown" else "robot-01"
+    mode = "simulation" if fault == "simulation" else "hardware"
+    device = "" if fault == "device" else "synthetic"
+    if fault == "malformed":
+        config.write_text('key = "private-value')
+    elif fault != "missing":
+        config.write_text(
+            f'mode = "{mode}"\n[[robots]]\nid = "robot-01"\nname = "Test"\n'
+            f'token_env = "TEST_TOKEN"\ndevice_id = "{device}"\n'
+        )
+    if fault == "occupied":
+        report.write_text("earlier")
+    elif fault == "public":
+        report.parent.chmod(0o755)
+    elif fault == "unwritable":
+        def denied(_path):
+            raise PermissionError("private-value")
+        monkeypatch.setattr(bench, "preflight_private_report", denied)
+
+    monkeypatch.setattr("sys.argv", [
+        "bench", "--config", str(config), "--robot", robot, "--report", str(report),
+        "--seconds", "4" if fault == "duration" else "5",
+        "--poll-period", "3" if fault == "period" else "0.2",
+    ])
+    monkeypatch.setattr(bench.httpx, "AsyncClient", lambda **kw: pytest.fail("unexpected client"))
+    with pytest.raises(SystemExit) as exc:
+        await bench.main()
+    captured = capsys.readouterr()
+    assert exc.value.code == 2 and not captured.out and "error:" in captured.err
+    assert "private-value" not in captured.err
+    if fault == "occupied":
+        assert report.read_text() == "earlier"
+    else:
+        assert not report.exists()
+
+
+@pytest.fixture
+def audio_cli(tmp_path, monkeypatch):
     """The operator's bearer and AEC diagnostics stay on the selected device."""
     import sys
 
@@ -450,16 +492,51 @@ async def test_cli_ignores_ambient_proxy_for_authenticated_audio_bench(
         assert robot_id == "robot-01"
         assert seconds == 5
         assert poll_period_s == 0.2
-        return {
-            "reference_software_integrity_observed": False,
-            "actual_speaker_playback_verified": False,
-        }
+        return report
 
+    report = {
+        "reference_software_integrity_observed": False,
+        "actual_speaker_playback_verified": False,
+    }
     monkeypatch.setattr(bench, "measure", fake_measure)
-    assert await bench.main() == 1
+    return client_options, report
+
+
+@pytest.mark.parametrize("integrity", [False, True])
+async def test_cli_ignores_ambient_proxy_for_authenticated_audio_bench(
+    tmp_path, capsys, audio_cli, integrity,
+):
+    client_options, receipt = audio_cli
+    receipt["reference_software_integrity_observed"] = integrity
+    assert await bench.main() == (0 if integrity else 1)
     assert client_options == [{"trust_env": False}]
     report = json.loads((tmp_path / "audio.json").read_text())
+    assert report == receipt == json.loads(capsys.readouterr().out)
     assert report["actual_speaker_playback_verified"] is False
+
+
+@pytest.mark.parametrize("failure", [PermissionError, ValueError])
+async def test_cli_failed_audio_save_has_no_receipt(audio_cli, monkeypatch, capsys, failure):
+    def denied(*args):
+        raise failure("private-value")
+
+    monkeypatch.setattr(bench, "save_private_report", denied)
+    with pytest.raises(SystemExit) as exc:
+        await bench.main()
+    captured = capsys.readouterr()
+    assert exc.value.code == 3 and not captured.out and "report" in captured.err
+    assert "private-value" not in captured.err
+
+
+@pytest.mark.parametrize("failure", [OSError, RuntimeError, asyncio.CancelledError])
+async def test_cli_propagates_audio_measurement_errors(audio_cli, monkeypatch, capsys, failure):
+    async def failed(*args, **kwargs):
+        raise failure()
+
+    monkeypatch.setattr(bench, "measure", failed)
+    with pytest.raises(failure):
+        await bench.main()
+    assert not capsys.readouterr().out
 
 
 @pytest.mark.parametrize("missing", ["microphone_frames_read", "speaker_frames_accepted"])

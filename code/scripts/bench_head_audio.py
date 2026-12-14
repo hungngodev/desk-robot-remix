@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 import httpx
-from desk_robot.config import load_settings
+from desk_robot.config import ConfigurationError, load_settings
 from desk_robot.transport import HeadError, HttpHead
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -269,7 +269,11 @@ async def measure(head, robot_id: str, *, seconds: float,
 
 
 async def main() -> int:
-    cli = argparse.ArgumentParser(description=__doc__)
+    cli = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Exit: 0 integrity observed, 1 integrity not observed (both saved), "
+               "2 setup rejected before measurement, 3 measured but report save failed.",
+    )
     cli.add_argument("--config", type=Path, default=ROOT / "config/local.toml")
     cli.add_argument("--robot", required=True)
     cli.add_argument("--seconds", type=float, default=60)
@@ -278,20 +282,32 @@ async def main() -> int:
     args = cli.parse_args()
     if not 5 <= args.seconds <= 600 or not 0.05 <= args.poll_period <= 2:
         cli.error("Real audio bench requires 5..600 seconds, 0.05..2s polls")
-    settings = load_settings(args.config)
+    try:
+        settings = load_settings(args.config)
+    except ConfigurationError as exc:
+        cli.error(str(exc))
     if settings.mode != "hardware":
         cli.error("Use real hardware settings, not simulation")
-    robot = settings.robot(args.robot)
+    try:
+        robot = settings.robot(args.robot)
+    except KeyError:
+        cli.error("Choose a --robot ID from the selected configuration")
     if not robot.device_id:
         cli.error("Configure the unique Xiaozhi device identity")
-    preflight_private_report(args.report)
+    try:
+        preflight_private_report(args.report)
+    except (ValueError, OSError):
+        cli.error("Use a new --report file in a writable private directory (0700)")
     async with httpx.AsyncClient(trust_env=False) as client:
         head = HttpHead(robot, client)
         report = await measure(
             head, robot.id, seconds=args.seconds,
             poll_period_s=args.poll_period,
         )
-    save_private_report(args.report, report)
+    try:
+        save_private_report(args.report, report)
+    except (ValueError, OSError):
+        cli.exit(3, "Measurement complete but report save failed. Check permissions and space.\n")
     print(json.dumps(report, indent=2))
     return 0 if report["reference_software_integrity_observed"] else 1
 
