@@ -1084,8 +1084,10 @@ class CameraFrameHub:
         )
         self.heard_generations[robot_id].pop(event_id, None)
 
-    def interaction_timeline(self, robot_id: str, now: float,
-                             *, limit: int = 10) -> list[dict]:
+    def interaction_timeline(
+        self, robot_id: str, now: float, *, limit: int = 10,
+        eligible: Callable[[dict], bool] | None = None,
+    ) -> list[dict]:
         """One ordered, bounded Mac view of authenticated multimodal cues.
 
         The camera is sampled continuously by its existing owner, but raw
@@ -1105,6 +1107,8 @@ class CameraFrameHub:
         self._timeline_camera(robot_id, now, items)
         self._timeline_tools(robot_id, now, items)
         self._timeline_speech(robot_id, now, items)
+        if eligible is not None:
+            items = [item for item in items if eligible(item[1])]
         return rank_cues(
             items, limit=limit, current_voice_at=self.voice_started_at[robot_id],
             direct_kinds=DIRECT_INTERACTION_KINDS,

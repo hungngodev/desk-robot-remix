@@ -3060,6 +3060,135 @@ def test_native_model_speech_text_enters_shared_mac_context_without_disk_storage
 
 
 
+@pytest.fixture
+def crowded_live_context(settings, tokens, monkeypatch):
+    from types import SimpleNamespace
+
+    from desk_robot.attention import AttentionLedger
+    from desk_robot.multimodal import CameraFrameHub
+
+    async def noop():
+        pass
+
+    robot = settings.robots[0].id
+    now = time.monotonic()
+    monkeypatch.setattr("desk_robot.config.time", SimpleNamespace(monotonic=lambda: now - 1))
+    monkeypatch.setattr(
+        "desk_robot.api_readonly_context.time", SimpleNamespace(monotonic=lambda: now),
+    )
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = True
+    hub = CameraFrameHub([robot])
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(jobs={}), attention=AttentionLedger([robot]),
+        multimodal=SimpleNamespace(hub=hub), _voice_turn_generations={robot: 1},
+        start=noop, close=noop,
+    )
+    hub.notify(robot, "human_voice", now - 0.9)
+    hub.speech_ended(robot, now - 0.8)
+    hub.remember_heard(robot, "asr1", "What did I tell you?", now - 0.7, voice_turn_generation=1)
+    hub.notify(robot, "battery_low", now - 0.6)
+    for i, kind in enumerate(("ambient_shift", "nearby_object") * 3):
+        hub.notify(robot, kind, now - 0.5 + i * 0.05)
+    runtime.attention.heard(
+        robot, "omni_000000000001_00000000000000000001", "What did I tell you?", now - 0.7,
+        consent_generation=settings.camera_consent_generation,
+    )
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        def read():
+            response = client.get(f"/v1/pet/{robot}/interaction-context", headers=headers)
+            assert response.status_code == 200
+            data = response.json()
+            assert len(data["model_context"]) <= 400
+            for key in ("raw_media_included", "persistent_memory_included",
+                        "motor_authorized", "charging_authorized"):
+                assert data[key] is False
+            return data["current_interaction_timeline"], data["model_context"]
+
+        yield robot, now, runtime, read
+
+
+def test_empty_recall_cannot_displace_live_battery_cue(crowded_live_context):
+    from desk_robot.api_memory_routes import _publish_voice_recall
+
+    robot, now, runtime, read = crowded_live_context
+    hub = runtime.multimodal.hub
+    before = read()
+    rows, scene = before
+    assert len(rows) == 10
+    assert any(row["kind"] == "battery_low" for row in rows)
+    assert "battery_low" in scene
+    _publish_voice_recall(
+        object(), robot, [], [], "violin",
+        lambda _, rid, kind, text: hub.remember_tool(rid, kind, text, now),
+        "all",
+    )
+    assert hub.tool_history[robot][-1][0] == "memory_recall"
+    during = read()
+    hub.discard_memory_tools(robot)
+    assert before == during == read()
+
+
+def test_live_hub_ranks_permitted_sources_before_filling_free_slots(
+    settings, crowded_live_context, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from desk_robot.multimodal import CameraEvidence
+    from desk_robot.room_station import RoomObservation
+
+    robot, now, runtime, read = crowded_live_context
+    hub = runtime.multimodal.hub
+    runtime.coordinator.jobs["active"] = SimpleNamespace(
+        robot_id=robot, kind="exploration", state="running",
+    )
+    runtime.coordinator.host_stop_state = lambda _: {
+        "blocked": True, "state": "pending", "source": "mac_coordinator_stop_tracker",
+    }
+    hub.notify(robot, "safety_fault", now - 0.85)
+    hub.notify(robot, "touch_tap", now - 0.75)
+    runtime.attention.sensor(robot, "nearby_object", now - 0.25)
+    settings.room_station_context_enabled = True
+    hub.remember_room(RoomObservation(
+        seq=1, at_ms=100, received_at=now - 0.2, readings={}, summary="room_sample",
+    ))
+    hub.remember_tool(robot, "visual_look", "blue mug", now - 0.1, question="Which cup?")
+
+    def ranked():
+        rows, _ = read()
+        assert len(rows) == 10
+        assert [row["kind"] for row in rows[-3:]] == [
+            "coordinator_job", "host_stop_state", "conversation_continuity",
+        ]
+        ages = [row["age_ms"] for row in rows[:-3]]
+        assert ages == sorted(ages, reverse=True)
+        cues = {row["kind"]: row for row in rows[:-3]}
+        assert {"human_voice", "safety_fault", "touch_tap"} <= cues.keys()
+        assert cues["touch_tap"]["age_ms"] == 750
+        return cues
+
+    live = ranked()
+    assert live["visual_look"]["question"] == "Which cup?"
+    assert live["visual_look"]["source_at"] == now - 0.1
+    assert {"shared_room_raw_measurement", "model_asr_completed"} <= live.keys()
+    settings.room_station_context_enabled = False
+    hub.frames[robot].append(CameraEvidence(b"image", now - 0.05, 0.1, "speech"))
+    without_room = ranked()
+    assert "shared_room_raw_measurement" not in without_room
+    assert without_room["speech"]["channel"] == "camera"
+    settings.voice_vision_tools_enabled = False
+    assert {"speech", "visual_look", "model_asr_completed"}.isdisjoint(ranked())
+    hub.discard_video(robot)
+    monkeypatch.setattr("desk_robot.config.time", SimpleNamespace(monotonic=lambda: now - 0.1))
+    settings.voice_vision_tools_enabled = True
+    assert "model_asr_completed" not in ranked()
+    hub.remember_heard(robot, "asr2", "New words", now, voice_turn_generation=1)
+    assert ranked()["model_asr_completed"]["content"] == "New words"
+    runtime._voice_turn_generations[robot] = 2
+    assert "model_asr_completed" not in ranked()
+
+
 def test_live_interaction_includes_operator_job_without_peer_leak(
     settings, tokens,
 ):
