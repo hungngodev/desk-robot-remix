@@ -310,14 +310,14 @@ def files(root):
         '                raise RuntimeError("Fleet native TTS cannot fall back to DefaultTTS")\n'
         "            tts = DefaultTTS(self.config, delete_audio_file=True)",
     )
-    source = once(
-        source,
-        '        enhanced_prompt = self.prompt_manager.build_enhanced_prompt(\n'
-        '            self.config["prompt"],',
-        '        import desk_robot_bridge\n'
-        '        enhanced_prompt = self.prompt_manager.build_enhanced_prompt(\n'
-        '            desk_robot_bridge.native_prompt_text(self),',
-    )
+    for method in ("response", "response_with_functions"):
+        call = f"                llm_responses = self.llm.{method}(\n                    self.session_id,\n"
+        source = once(
+            source,
+            call + "                    self.dialogue.get_llm_dialogue_with_memory(",
+            "                import desk_robot_bridge\n" + call
+            + "                    desk_robot_bridge.legacy_model_messages(self,",
+        )
     changes[path] = source
     path = "core/api/vision_handler.py"
     source = (root / path).read_text()
@@ -378,7 +378,9 @@ def files(root):
     source = once(
         source,
         "    ws_server = WebSocketServer(config)",
-        "    import desk_robot_bridge\n    robot_speech_runner = await desk_robot_bridge.start()\n    ws_server = WebSocketServer(config)",
+        "    import desk_robot_bridge\n    robot_speech_runner = await desk_robot_bridge.start()\n"
+        "    ws_server = WebSocketServer(config)\n"
+        "    ws_server._desk_voice_characters = globals().pop('_desk_voice_characters', {})",
     )
     source = once(
         source,

@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import hashlib
 import importlib.util
 import json
 import sys
-import tomllib
 import types
 from collections.abc import Mapping
 from pathlib import Path
@@ -203,97 +201,95 @@ async def test_1250_local_vllm_blocks_cloud_fallback_and_runs_loopback(monkeypat
     assert calls == [("openai", "http://127.0.0.1:11434/v1")]
 
 
-def test_1253_per_pet_name_and_persona_reach_legacy_prompt_enhancement(monkeypatch):
+def test_1253_only_current_local_model_requests_receive_their_pet_character(monkeypatch, tmp_path):
     bridge = _load_bridge(monkeypatch)
     runner = _load_module(monkeypatch, "run_server_1253", ROOT / "laptop/server/run_server.py")
-    overlay = _load_module(monkeypatch, "overlay_1253", ROOT / "laptop/server/install_overlay.py")
-    robots = tomllib.loads((ROOT / "config/robots.example.toml").read_text(encoding="utf-8"))[
-        "robots"
-    ]
-    robots[0]["device_id"] = "mac-01"
-    robots[1]["device_id"] = "mac-02"
-
-    devices, voices = runner.fleet_device_and_voice_maps(robots)
-    chars = runner.fleet_character_map(robots)
-    assert set(chars) == {"robot-01", "robot-02"}
-    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(devices))
-    monkeypatch.setenv("DESK_ROBOT_NATIVE_VOICE_MAP", json.dumps(voices))
-    monkeypatch.setenv("DESK_ROBOT_NATIVE_CHARACTER_MAP", json.dumps(chars))
-
-    template = yaml.safe_load(
-        (ROOT / "config/xiaozhi.local.example.yaml").read_text(encoding="utf-8")
+    overlay = _load_module(
+        monkeypatch, "install_overlay", ROOT / "laptop/server/install_overlay.py",
     )
-    conn_src = overlay.files(UPSTREAM)["core/connection.py"]
-    init_node = next(
-        node
-        for node in ast.walk(ast.parse(conn_src))
-        if isinstance(node, ast.FunctionDef) and node.name == "_init_prompt_enhancement"
-    )
-    ns = {"TAG": "connection"}
-    exec(compile(ast.Module(body=[init_node], type_ignores=[]), "init_prompt.py", "exec"), ns)
-    init_prompt_fn = ns["_init_prompt_enhancement"]
+    files = overlay.files(UPSTREAM)
+    common = yaml.safe_load((ROOT / "config/xiaozhi.local.example.yaml").read_text())
+    common["server"]["auth_key"] = "x" * 40
+    local = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
+    local.parent.mkdir(parents=True)
+    local.write_text(yaml.safe_dump(common))
+    local.chmod(0o600)
+    fleet = tmp_path / "local.toml"
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "read_private_env", lambda _: {})
+    monkeypatch.setattr(overlay, "verify_installed_overlay", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["run_server.py", "--config", str(fleet)])
+    monkeypatch.setattr(runner.os, "environ", {})
+    monkeypatch.chdir(tmp_path)
 
-    cache: dict[str, str] = {}
+    # Exercise the installed server binding and both dispatches without opening sockets.
+    server = SimpleNamespace()
+    startup = next(n for n in ast.parse(files["app.py"]).body if getattr(n, "name", "") == "main")
+    bind = [n for n in startup.body if isinstance(n, ast.Assign)
+            and ast.unparse(n.targets[0]).startswith("ws_server")]
 
-    class FakePromptManager:
-        def update_context_info(self, conn, ip):
-            return None
+    def launch(path, *, run_name, init_globals=None):
+        scope = dict(init_globals or {}, WebSocketServer=lambda _: server, config=common)
+        exec(compile(ast.Module(bind, []), str(path), "exec"), scope)
 
-        def build_enhanced_prompt(self, user_prompt, device_id, client_ip, **kw):
-            h = hashlib.md5(user_prompt.encode("utf-8")).hexdigest()[:8]
-            key = f"enhanced_prompt:{device_id}:True:{h}"
-            if key not in cache:
-                cache[key] = f"<identity>{user_prompt}</identity>"
-            return cache[key]
+    monkeypatch.setattr(runner, "runpy", SimpleNamespace(run_path=launch))
+    dispatch = next(n for n in ast.walk(ast.parse(files["core/connection.py"]))
+                    if isinstance(n, ast.If) and any(isinstance(stmt, ast.Assign)
+                    and ast.unparse(stmt.targets[0]) == "llm_responses" for stmt in n.body))
+    request = compile(ast.Module([dispatch], []), "chat", "exec")
 
-    def make_conn(device_id: str):
-        c = SimpleNamespace(
-            device_id=device_id,
-            client_ip="127.0.0.1",
-            features={"emoji": True},
-            config=template,
-            prompt_manager=FakePromptManager(),
-            logger=SimpleNamespace(bind=lambda **k: SimpleNamespace(debug=lambda *a: None)),
-            system_prompts=[],
+    def render(head, tools):
+        scope = dict(self=head, memory_str=None, speaker_for_system=None, functions=tools)
+        exec(request, scope)
+        return scope["llm_responses"][0]["content"]
+
+    def capture(_, messages, **kwargs):
+        return messages
+
+    def head(device):
+        llm = SimpleNamespace(response=capture, response_with_functions=capture,
+                              base_url="http://127.0.0.1:11434/v1")
+        history = [{"role": "system", "content": common["prompt"]}]
+        dialogue = SimpleNamespace(get_llm_dialogue_with_memory=lambda *_: history)
+        current = SimpleNamespace(device_id=device, config=common, server=server, llm=llm,
+                                  intent_type="function_call", session_id="test", dialogue=dialogue)
+        bridge.register(current)
+        return current
+
+    for name, style in (("Pip", "Be curious."), ("Hazel", "Speak with dry humor.")):
+        fleet.write_text(
+            '[[robots]]\nid="robot-01"\ndevice_id="mac-01"\nvoice="af_heart"\n'
+            f'name="{name}"\npersona="{style}"\n'
+            '[[robots]]\nid="robot-02"\ndevice_id="mac-02"\nvoice="am_adam"\n'
+            'name="Dot"\npersona="Stay calm."\n'
         )
-        c.change_system_prompt = lambda prompt: c.system_prompts.append(prompt)
-        return c
-
-    pip = make_conn("mac-01")
-    dot = make_conn("mac-02")
-    guest = make_conn("unmapped-client")
-    bridge.register(pip)
-    bridge.register(dot)
-    init_prompt_fn(pip)
-    init_prompt_fn(dot)
-    init_prompt_fn(guest)
-
-    assert "Robot name: Pip" in pip.system_prompts[-1]
-    assert "You are Pip, a curious desk robot" in pip.system_prompts[-1]
-    assert "Robot name: Dot" in dot.system_prompts[-1]
-    assert "Pip" not in dot.system_prompts[-1]
-    assert "Robot name:" not in guest.system_prompts[-1]
-    assert "Robot name:" not in template["prompt"]
-
-    # Renaming robot-01 -> Hazel with a new connection updates only robot-01.
-    robots[0]["name"] = "Hazel"
-    robots[0]["persona"] = "I am Hazel. Speak briefly in English with dry humor."
-    monkeypatch.setenv(
-        "DESK_ROBOT_NATIVE_CHARACTER_MAP",
-        json.dumps(runner.fleet_character_map(robots)),
-    )
-    pip_reconnected = make_conn("mac-01")
-    dot_reconnected = make_conn("mac-02")
-    bridge.unregister(pip)
-    bridge.unregister(dot)
-    bridge.register(pip_reconnected)
-    bridge.register(dot_reconnected)
-    init_prompt_fn(pip_reconnected)
-    init_prompt_fn(dot_reconnected)
-    assert "Robot name: Hazel" in pip_reconnected.system_prompts[-1]
-    assert "dry humor" in pip_reconnected.system_prompts[-1]
-    assert "Robot name: Dot" in dot_reconnected.system_prompts[-1]
-    assert "Hazel" not in dot_reconnected.system_prompts[-1]
+        runner.main()
+        first, second = head("mac-01"), head("mac-02")
+        for tools in ([], None):
+            text = render(first, tools)
+            assert common["prompt"] in text and name in text and text.count(style) == 1
+            assert "Stay calm." not in text
+            other = render(second, tools)
+            assert "Dot" in other and "Stay calm." in other and style not in other
+            assert render(head("unmapped"), tools) == common["prompt"]
+        assert style not in str(runner.os.environ)
+        assert first.dialogue.get_llm_dialogue_with_memory()[0]["content"] == common["prompt"]
+        with monkeypatch.context() as mismatch:
+            mismatch.setenv("DESK_ROBOT_DEVICE_MAP", '{"robot-02":"mac-01","robot-01":"mac-02"}')
+            assert render(first, []) == render(second, []) == common["prompt"]
+        with monkeypatch.context() as alternate:
+            alternate.setitem(common["selected_module"], "LLM", "OtherLLM")
+            assert render(first, []) == common["prompt"]
+        del first.llm.base_url
+        assert render(first, []) == common["prompt"]
+        first.llm.base_url = "https://remote.invalid/v1"
+        assert render(first, []) == common["prompt"]
+        bridge.unregister(first)
+        bridge.unregister(second)
+        replacement = head("mac-02")
+        assert render(second, []) == common["prompt"]
+        assert "Stay calm." in render(replacement, [])
+        bridge.unregister(replacement)
 
 
 def test_1254_english_tts_defaults_override_chinese_after_upstream_merge(monkeypatch):

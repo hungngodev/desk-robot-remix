@@ -397,35 +397,22 @@ def select_vllm_module(config: dict) -> str | None:
     )
 
 
-def native_prompt_text(conn) -> str:
-    """Return connection-scoped base prompt with trusted pet identity, if mapped."""
-    base_prompt = str((getattr(conn, "config", None) or {}).get("prompt") or "")
-    device = getattr(conn, "device_id", None)
-    robot = robot_for_device(device)
-    if robot is None or connections.get(device) is not conn:
-        return base_prompt
-    raw_map = os.environ.get("DESK_ROBOT_NATIVE_CHARACTER_MAP", "")
-    if not raw_map.strip():
-        return base_prompt
-    try:
-        characters = _strict_trusted_json_object(
-            "DESK_ROBOT_NATIVE_CHARACTER_MAP",
-            "Invalid trusted native character map",
-        )
-    except ValueError as exc:
-        raise RuntimeError("Invalid trusted native character map") from exc
-    if robot not in characters or not isinstance(characters[robot], dict):
-        return base_prompt
-    entry = characters[robot]
-    lines = []
-    for label, key in (("Robot name", "name"), ("Character persona", "persona")):
-        val = entry.get(key)
-        if isinstance(val, str) and val.strip():
-            lines.append(f"{label}: {val.strip()}")
-    if not lines:
-        return base_prompt
-    identity = "\n".join(lines)
-    return f"{identity}\n\n{base_prompt}" if base_prompt else identity
+def legacy_model_messages(conn, *args):
+    """Personalize only this current head's local request, never the cached dialogue."""
+    messages = conn.dialogue.get_llm_dialogue_with_memory(*args)
+    device = conn.device_id
+    url = getattr(conn.llm, "base_url", None)
+    if (connections.get(device) is not conn or not messages or messages[0]["role"] != "system"
+            or conn.config.get("selected_module", {}).get("LLM") != "OllamaLLM"
+            or conn.config.get("LLM", {}).get("OllamaLLM", {}).get("type") != "ollama"
+            or not isinstance(url, str)
+            or not re.fullmatch(r"https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/v1", url)):
+        return messages
+    characters = getattr(conn.server, "_desk_voice_characters", {})
+    identity = characters.get((robot_for_device(device), device))
+    if not identity:
+        return messages
+    return [{**messages[0], "content": identity + "\n\n" + messages[0]["content"]}, *messages[1:]]
 
 
 def _log_optional_failure(operation: str, exc: Exception) -> None:
