@@ -1831,6 +1831,100 @@ async def test_deferred_camera_scene_keeps_its_confirmed_region(fleet, tmp_path,
         await pet.close()
 
 
+@pytest.mark.parametrize("edit", ["none", "book", "peer", "patch", "delete", "restore"])
+@pytest.mark.parametrize("stage", ["commit", "queued", "decision"])
+async def test_camera_greeting_retires_only_its_edited_episode(
+    fleet, tokens, monkeypatch, stage, edit,
+):
+    robot, peer = "robot-01", "robot-02"
+    visitor = "A visitor walked up to the desk."
+    correction = "It was a coat, not a visitor."
+    holding, release = asyncio.Event(), asyncio.Event()
+    reached, resume = asyncio.Event(), asyncio.Event()
+    decisions = []
+
+    async def compare(before, after):
+        assert await pet.observe_sound_event(peer, "sound_clap", description="A clap.")
+        await holding.wait()
+        return SceneChange("person", visitor, .96)
+
+    async def decide(history, *, tools=None):
+        if pet._speech_robot == peer:
+            holding.set()
+            await release.wait()
+            return {"action": "silence", "text": "", "tool": "none"}
+        decisions.append(json.dumps(history))
+        if stage == "decision":
+            reached.set()
+            await resume.wait()
+        return {"action": "speak", "text": "Hello there!", "tool": "none"}
+
+    async def pause_after_commit(rid, *args):
+        saved = await persist(rid, *args)
+        if rid == robot:
+            reached.set()
+            await resume.wait()
+        return saved
+
+    fleet.voice_vision_tools_enabled = fleet.voice_memory_tools_enabled = True
+    app = create_app(fleet)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        runtime = app.state.runtime
+        pet, memory = runtime.pet, runtime.memory
+        pet.interval = .01
+        pet.heads = {robot: ChangingCamera(), peer: StaticCamera()}
+        pet.scene = SimpleNamespace(compare=compare)
+        runtime.conversation.chat = SimpleNamespace(proactive_decision=decide)
+        state = pet.states[robot]
+        if stage == "commit":
+            persist = pet._persist_observation_eyewitness
+            monkeypatch.setattr(pet, "_persist_observation_eyewitness", pause_after_commit)
+        pet.start(robot)
+        pet.start(peer)
+        try:
+            if stage != "commit":
+                await wait_for(lambda: state.deferred_speech_candidate is not None)
+                assert state.last_initiative_suppression == "deferred_floor_busy"
+                if stage == "decision":
+                    release.set()
+            if stage != "queued":
+                await asyncio.wait_for(reached.wait(), 3)
+            source = next(row for row in memory.recent(robot) if row.kind == "person")
+            owner = peer if edit == "peer" else robot
+            event = "book" if edit == "book" else source.event_id
+            if edit in {"book", "peer"}:
+                assert memory.remember(owner, event, "A book", kind="scene",
+                                       source_robot=owner, witnessed=True)
+            path = f"/v1/pet/{owner}/memories/{event}"
+            if edit == "delete":
+                result = await client.delete(path)
+                assert result.status_code == 200 and result.json()["removed"]
+            elif edit != "none":
+                result = await client.patch(path, json={"summary": correction})
+                assert result.status_code == 200 and result.json()["corrected"]
+                if edit == "restore":
+                    result = await client.patch(path, json={"summary": visitor})
+                    assert result.status_code == 200 and result.json()["corrected"]
+        finally:
+            resume.set()
+            release.set()
+        await wait_for(lambda: (
+            (state.events or state.stale_camera_events)
+            and state.deferred_speech_task is None and pet._speech_task is None
+        ))
+        assert not state.last_error
+        valid = edit in {"none", "book", "peer"}
+        assert len(decisions) == int(valid or stage == "decision")
+        assert all(visitor in prompt for prompt in decisions)
+        assert runtime.conversation.speaker.spoken == ([(robot, "Hello there!")] if valid else [])
+
+
 def test_stationary_camera_fingerprint_does_not_trigger_again_over_660_frames():
     gate = VisualChangeGate()
     assert gate.observe(WHITE) is None
@@ -9167,7 +9261,7 @@ async def test_visual_memory_write_is_retracted_after_camera_generation_changes(
         else:
             del hub._generation["robot-01"]
         release.set()
-        assert await asyncio.wait_for(work, timeout=2) is False
+        assert await asyncio.wait_for(work, timeout=2) is None
         assert all(memory.recent(robot.id) == [] for robot in fleet.robots)
     finally:
         release.set()
@@ -11709,7 +11803,7 @@ async def test_deferred_speech_waits_on_owner_transition_without_polling(
     state.enabled, state.generation = True, 1
     state.deferred_speech_candidate = (
         SceneChange("touch_tap", "Fresh touch", 1.0), 1, False,
-        time.monotonic(), None, None, "",
+        time.monotonic(), None, None, "", None,
     )
     considered = []
     monkeypatch.setattr(
