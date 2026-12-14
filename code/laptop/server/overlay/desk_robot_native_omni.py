@@ -2443,7 +2443,7 @@ class NativeOmniSession:
                 if fact is not None:
                     facts[index] = fact
                     fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
-                    if fuel_age_ms is not None:
+                    if fuel_age_ms is not None and (route != "aux-status" or "fuel_gauge" in fact):
                         deadlines_map = self.__dict__.setdefault(
                             "_turn_fuel_deadlines", {},
                         )

@@ -11559,10 +11559,8 @@ async def test_native_readonly_batch_cancels_unretired_scheduler_call_on_timeout
     assert len(scheduler._active) == 0
 
 
-async def test_native_tool_speech_fuel_freshness_and_claim_contract(
-    native, monkeypatch,
-):
-    """Native tool-to-PCM speech rejects expired or contradicting fuel claims (#282)."""
+@pytest.fixture
+def native_sensor_speech(native, monkeypatch):
     import io
     import wave
 
@@ -11578,10 +11576,15 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
         wav.writeframes(b"\x00" * 4800)
     encoded_wav = base64.b64encode(audio.getvalue()).decode()
 
-    clock = [time.monotonic(), module.continuous_monotonic()]
-    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
     import desk_robot_voice_intents as vi
-    monkeypatch.setattr(vi.time, "monotonic", lambda: clock[0])
+
+    prompts = []
+    clock = [64.0, 64.0]
+    # Do not move asyncio's clock when advancing the two sample clocks.
+    timer = SimpleNamespace(**vars(time))
+    timer.monotonic = lambda: clock[0]
+    monkeypatch.setattr(module, "time", timer)
+    monkeypatch.setattr(vi, "time", timer)
     monkeypatch.setattr(vi, "continuous_monotonic", lambda: clock[1])
     monkeypatch.setattr(module, "continuous_monotonic", lambda: clock[1])
 
@@ -11634,10 +11637,21 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
             def get(self, *_a, **_kw):
                 return Context()
             def post(self, *_a, **_kw):
+                content = _kw["json"]["messages"][1]["content"]
+                packed = content.split("Completed Mac tool facts: ")[1].splitlines()[0]
+                prompts.append(json.loads(packed))
                 return Response()
 
         return Http()
 
+    return make_session, make_http, clock, prompts
+
+
+async def test_native_tool_speech_fuel_freshness_and_claim_contract(
+    native_sensor_speech, monkeypatch,
+):
+    """Native tool-to-PCM speech rejects expired or contradicting fuel claims (#282)."""
+    make_session, make_http, clock, _ = native_sensor_speech
     fresh_power = {
         "robot_id": "robot-01",
         "source": "wroom_aux_fuel_gauge_raw_unqualified",
@@ -11710,6 +11724,64 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
         "Check desk and battery", facts4, 0, 0,
     )
     assert s4.native_tool_audio_queued == 1
+
+
+async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
+    make_session, make_http, clock, prompts = native_sensor_speech
+    climate = {"valid": True, "temp_centi": 2100, "rh_centi": 4600, "age_ms": 50}
+    gauge = {"fuel_valid": True, "fuel_seq": 7, "fuel_age_ms": 125,
+             "soc_centi": 7850, "cell_mv": 3980}
+    humidity = "It is 46% humidity."
+    estimate = "About 78.5 percent at 3.98 volts."
+    unknown = "I cannot verify a reading."
+
+    async def speak(reply, *, queued=1, delay=0, sleep=0, **readings):
+        async def call_aux(_conn, route, _payload):
+            assert route == "aux-status"
+            return {"robot_id": "robot-01", "climate": {}, "power": {}, **readings}
+
+        await _patch_plugins_tools(monkeypatch, call_aux)
+        clock[:] = [64.0, 64.0]
+        session = make_session()
+        facts = await session._run_readonly_batch([("aux-status", {}, 0, 0)])
+        clock[0] += delay
+        clock[1] += delay
+        await session._speak_tool_results(
+            make_http(reply, sleep_during_model_s=sleep), "Show sensor readings", facts, 0, 0,
+        )
+        [fact] = prompts.pop()
+        assert fact["source"] == "validated_wroom_raw_aux_not_calibrated"
+        assert fact["physical_acceptance_verified"] is False
+        assert session.native_tool_audio_queued == queued
+        assert session.native_tool_speech_errors == 1 - queued
+        return fact
+
+    assert (await speak(humidity, climate=climate))["sht41"]["humidity_centi"] == 4600
+    await speak("It is 62% humidity.", climate=climate, queued=0)
+    fresh = await speak(estimate, power=gauge, delay=0.374)
+    assert fresh["fuel_gauge"] == {
+        "reported_soc_centi": 7850, "reported_cell_mv": 3980, "qualified": False,
+    }
+    await speak("About 60 percent at 3.98 volts.", power=gauge, queued=0)
+    await speak("About 78.5 percent at 4.2 volts.", power=gauge, queued=0)
+    await speak("Charging verified.", power=gauge, queued=0)
+    await speak(estimate, power=gauge, sleep=0.375, queued=0)
+    await speak(humidity, climate=climate, power={**gauge, "fuel_seq": 0}, sleep=0.4)
+
+    empty = await speak(unknown)
+    assert empty["available"] is False
+    assert await speak(unknown, power=gauge, delay=0.375) == empty
+    await speak(estimate, power=gauge, delay=0.375, queued=0)
+    assert await speak(unknown, power={**gauge, "fuel_age_ms": 275}, delay=0.225) == empty
+    dock = {"present": True, "valid": True, "charging_verified": False, "seq": 19,
+            "age_ms": 20, "left_seated": True, "right_seated": True,
+            "input_good": True, "charge_indicated": True}
+    mixed = await speak(humidity, climate=climate, power=gauge, dock=dock,
+                        nfc={"v": True, "e": 0}, delay=0.375)
+    assert "fuel_gauge" not in mixed and "available" not in mixed
+    assert mixed["sht41"]["humidity_centi"] == 4600
+    assert mixed["dock_pins"]["charging_verified"] is False
+    assert mixed["nfc"] == {"events": 0}
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
