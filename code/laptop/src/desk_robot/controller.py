@@ -428,7 +428,11 @@ class Coordinator:
     def _record_local_fault(self, robot_id: str, body: object) -> None:
         if not isinstance(body, dict) or body.get("robot_id") != robot_id:
             return
-        self._last_body_status[robot_id] = body
+        cache = getattr(self, "_last_body_status", None)
+        if cache is None:
+            cache = {}
+            self._last_body_status = cache
+        cache[robot_id] = body
         safety = body.get("safety")
         if (isinstance(safety, dict) and safety.get("required") is True
                 and safety.get("fault") != "not_required"
@@ -2648,7 +2652,11 @@ class Coordinator:
     ) -> bool:
         if not self._uses_guarded_body_profile(robot_id):
             return True
-        sample = body if isinstance(body, dict) else self._last_body_status.get(robot_id)
+        sample = (
+            body
+            if isinstance(body, dict)
+            else getattr(self, "_last_body_status", {}).get(robot_id)
+        )
         setup = sample.get("setup") if isinstance(sample, dict) else None
         return isinstance(setup, dict) and setup.get("dir") is True
 
