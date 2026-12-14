@@ -3,6 +3,7 @@ import asyncio
 import math
 from pathlib import Path
 
+import httpx
 import pytest
 from desk_robot.aux import validate_aux
 from desk_robot.config import load_settings
@@ -13,8 +14,9 @@ from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
 from desk_robot.vision import SceneChange
 
 
-def battery_observer(tmp_path, monkeypatch):
+def battery_observer(tmp_path, monkeypatch=None):
     fleet = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.example.toml")
+    fleet.memory_dir = tmp_path
     robot = fleet.robot("robot-01")
     robot.battery_low_percent = 20
     robot.autonomous_low_battery_dock_enabled = True
@@ -27,7 +29,8 @@ def battery_observer(tmp_path, monkeypatch):
     pet.on_low_battery_dock = lambda robot_id, initial: calls.append((robot_id, initial))
     # This matrix owns acquisition/recovery, memory and dock episode admission;
     # speech grounding and physical motor dispatch have separate regressions.
-    monkeypatch.setattr(pet, "_consider_speech", lambda *_args, **_kwargs: None)
+    if monkeypatch is not None:
+        monkeypatch.setattr(pet, "_consider_speech", lambda *_args, **_kwargs: None)
 
     async def observe(soc, seq, *, valid=True, age_ms=10, elapsed_ms=0):
         data = validate_aux({
@@ -116,6 +119,113 @@ async def test_aux_recovery_requires_two_fresh_samples_before_resetting_dock_epi
         events = sum(row.kind == "battery_low" for row in memory.recent("robot-01"))
         assert events == expected_events
     finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("stage", [
+    "memory", "floor", "model", "synthesis", "submitted", "new_low", "still_low", "one_sample",
+])
+async def test_low_warning_belongs_to_its_confirmed_episode(tmp_path, monkeypatch, stage):
+    from desk_robot.speech_adapters import KokoroHeadSpeaker
+
+    pet, state, memory, _, observe = battery_observer(tmp_path)
+    robot = pet.settings.robot("robot-01")
+    robot.device_id = "test-head"
+    robot.autonomous_low_battery_dock_enabled = False
+    pet.on_low_battery_dock = None
+    pet.set_voice_monitor_ready(True)
+    conversation = pet.conversation
+    decisions, sent = [], []
+
+    async def next_low():
+        for seq in (7, 8, 9):
+            await observe(1990, seq)
+
+    async def advance():
+        await observe(1990 if stage == "still_low" else 2220, 5)
+        if stage != "one_sample":
+            await observe(1990 if stage == "still_low" else 2220, 6)
+        assert state.last_battery_low is (stage in {"still_low", "one_sample"})
+        if stage == "new_low":
+            await next_low()  # Same wording, new evidence before the old decision returns.
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            decisions.append(state.last_fuel_seq)
+            if len(decisions) == 1 and stage in {"model", "new_low", "still_low", "one_sample"}:
+                await advance()
+            return {"action": "speak", "text": "My battery is low."}
+
+    class Client:
+        async def post(self, url, **kwargs):
+            assert url.endswith("/v1/audio/speech")
+            if state.last_fuel_seq == 4 and stage == "synthesis":
+                await advance()
+            return httpx.Response(200, request=httpx.Request("POST", url), content=b"RIFFtest")
+
+    async def bridge(route, payload):
+        if route == "/session":
+            return {**payload, "expires_in_seconds": 60 if payload["enabled"] else 0}
+        assert route == "/speak"
+        sent.append(state.last_fuel_seq)
+        if stage == "submitted":
+            await advance()
+        return {
+            "device_id": robot.device_id, "transmitted": True, "physical_playback_verified": False,
+        }
+
+    async def settle():
+        async with asyncio.timeout(3):
+            while task := state.deferred_speech_task or pet._speech_task:
+                await task
+
+    conversation.chat = Chat()
+    conversation.speaker = KokoroHeadSpeaker(pet.settings, Client())
+    monkeypatch.setattr(conversation.speaker, "_bridge", bridge)
+    if stage == "memory":
+        store = pet._store_observation
+
+        async def delayed_store(*args):
+            if state.last_fuel_seq == 4:
+                await advance()
+            await store(*args)
+
+        monkeypatch.setattr(pet, "_store_observation", delayed_store)
+    try:
+        if stage == "floor":
+            conversation.active = asyncio.current_task()
+        await observe(5000, 1)
+        for seq in (2, 3, 4):
+            await observe(1990, seq)
+        if stage == "floor":
+            assert state.deferred_speech_candidate is not None
+            await advance()
+            conversation.active = None
+        await settle()
+        assert state.last_error is None
+        if stage in {"still_low", "one_sample"}:
+            assert sent == [state.last_fuel_seq] and state.spoken == 1
+            return
+        if stage == "new_low":
+            assert decisions == [4, 9]
+        else:
+            if stage == "submitted":
+                assert sent == [4]
+            else:
+                assert sent == [] and state.spoken == 0
+                assert conversation._speaker_drain_generation[robot.id] == 0
+                assert state.last_battery_warning_at == pet._group_last_spoken == -math.inf
+                if stage in {"memory", "floor"}:
+                    assert not decisions
+            await next_low()
+            await settle()
+        assert sent == ([4] if stage == "submitted" else [9])
+        assert conversation._speaker_drain_generation[robot.id] == 1
+        assert state.spoken == 1 and math.isfinite(state.last_battery_warning_at)
+        assert math.isfinite(pet._group_last_spoken)
+        assert sum(row.kind == "battery_low" for row in memory.recent(robot.id)) == 2
+    finally:
+        conversation.active = None
         await pet.close()
 
 
