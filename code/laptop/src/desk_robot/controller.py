@@ -209,14 +209,27 @@ class DeferredMotionRequest:
     job_id: str | None = None
     error: str | None = None
 
+    @property
+    def status_url(self) -> str:
+        return f"/v1/robots/{self.robot_id}/deferred-motion/{self.id}"
+
     def data(self) -> dict:
+        state = self.state
+        # Mirror the dispatch deadline without changing the queue while speech continues.
+        if state == "queued" and time.monotonic() > self.expires_at:
+            state = "expired"
         return {
             "id": self.id,
             "robot_id": self.robot_id,
             "kind": self.kind,
-            "state": self.state,
+            "state": state,
             "job_id": self.job_id,
-            "error": self.error,
+            "status_url": self.status_url,
+            "error": {
+                "discarded": "Request discarded before dispatch",
+                "expired": "Deferred motion wait window expired",
+                "failed": "Deferred motion dispatch failed",
+            }.get(state),
         }
 
 
@@ -866,6 +879,18 @@ class Coordinator:
         self._deferred_voice_queue.append(request)
         self._deferred_requests[request.id] = request
         return request
+
+    def deferred_motion_status(
+        self, robot_id: str, request_id: str, *, operator: bool,
+    ) -> dict | None:
+        request = self._deferred_requests.get(request_id)
+        if request is None or request.id != request_id or request.robot_id != robot_id:
+            return None
+        if request.kind != "pickup" and (
+            not operator or request.kind not in {"manual", "exploration", "navigate"}
+        ):
+            return None
+        return request.data()
 
     def schedule_deferred_dispatch(self) -> asyncio.Task | None:
         """Schedule deferred-motion preflight off synchronous/voice listener callbacks."""

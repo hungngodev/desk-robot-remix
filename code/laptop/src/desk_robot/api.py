@@ -772,6 +772,19 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         coordinator().robot(robot_id)
         return await app.state.runtime.pet.interrupt(robot_id)
 
+    @app.get("/v1/robots/{robot_id}/deferred-motion/{request_id}",
+             dependencies=[Depends(authorize)])
+    async def deferred_motion_status(
+        robot_id: str, request_id: str,
+        credentials: HTTPAuthorizationCredentials | None = Depends(security),
+    ):
+        status = coordinator().deferred_motion_status(
+            robot_id, request_id, operator=_caller_is_operator(credentials),
+        )
+        if status is None:
+            raise HTTPException(404, "Deferred motion request not found")
+        return status
+
     @app.get("/v1/robots/{robot_id}/jobs/latest-pickup",
              dependencies=[Depends(authorize)])
     async def latest_pickup(robot_id: str, request: Request):

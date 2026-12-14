@@ -225,6 +225,7 @@ status, not a guarantee that a request passes consent or runtime checks.
 | `POST /v1/pet/{robot_id}/share` | operator | 200 | JSON `to_robot`, `event_id`; text only |
 | `POST /v1/pet/{robot_id}/interrupt` | tool or operator | 200 | Interrupt pet speech |
 | `GET /v1/robots/{robot_id}/jobs/latest-pickup` | tool or operator | 200 | `available`; absent job is not success |
+| `GET /v1/robots/{robot_id}/deferred-motion/{request_id}` | tool or operator | 200 | Retained request status; tool bearer may read pickup only, operator may read all four kinds. |
 | `GET /v1/jobs/{job_id}` | tool or operator | 200 | Job data; unknown job returns 404 |
 | `POST /v1/conversation` | operator | 200 | JSON `robot_ids`, `topic`, optional `utterances`; response `mode`, `transcript`, `physical_playback_verified` (false) |
 | `POST /v1/conversation/stop` | tool or operator | 200 | `stopped` |
@@ -455,4 +456,8 @@ require physical measurement and remain unqualified.
 - `GET /v1/robots/{robot_id}/spatial/memory?object_key=<key>` (tool/operator bearer): read-only `SpatialMemory` recall respecting `voice_memory_tools_enabled` consent in `hardware` mode; distinguishes `pending_localization`, `historical`, `stale`, `invalid_origin`, and `unknown`.
 - `POST /v1/robots/{robot_id}/navigate` (operator bearer, `202`): bounded route or object-search execution via `Coordinator.navigate()`. Requires `motion_enabled=true`, `spatial_navigation_qualified=true` (both `false` by default), anchored/current `SpatialGrid`, valid preflight, and live `PoseFence` + WROOM status revalidation before every drive pulse. Halts on pickup (`handling_tilt`), WROOM fault, voice barge-in, replayed/mismatched pose, or unanchored cells.
 - `?defer_on_voice=true` on `/move`, `/explore`, `/pickup`, and `/navigate`: enqueues one bounded deferred motion request while human speech is active, consuming and retiring any pre-speech permit and re-running fresh hardware preflight after `speech_end`. Any `STOP`, voice monitor outage, fault, dock seating contact, or revoked consent discards the queued entry without driving.
+- A deferred 202 includes a relative `status_url`. GET it with the same bearer role; polling does not grant a permit or retry the action. The receipt ID identifies a request, not a job. A direct job response still uses `GET /v1/jobs/{job_id}`.
+  - `queued` includes preflight. Navigation keeps `deferred_for_voice` on the initial response. An overdue waiting request reports `expired` without changing the queue.
+  - `dispatched` supplies the exact `job_id` for `GET /v1/jobs/{job_id}`, even if a newer pickup exists. Dispatch is not completion or proof of physical success.
+  - `discarded`, `expired` and `failed` include a short public reason in `error`. Unknown, evicted, wrong-robot or role-inaccessible requests return 404. Receipts are bounded and do not survive a Mac service restart.
 - Fail-closed `RobotConfig` flags defaulting to `false`: `autonomous_low_battery_dock_enabled`, `spatial_navigation_qualified`, and `object_detector_qualified`.
