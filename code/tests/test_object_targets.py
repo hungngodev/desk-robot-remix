@@ -644,3 +644,49 @@ def test_evidence_snapshot_is_stable_after_budget_check(monkeypatch):
     assert result.status == "current_sighting"
     assert result.confirmed_floor_mm == seen.floor_mm
     assert not result.arrived and not result.may_execute
+
+
+def test_742_stationary_interval_uses_conservative_lower_bound_and_overlap():
+    query, owner, seen = fixtures()
+    # Midpoint is 175_000 > query.created_us (160_000), but earliest is 150_000 <= 160_000?
+    # Keep bracket=[150_000, 200_000] against query created at 160_000: must not be current_sighting.
+    bracket_seen = replace(
+        seen,
+        captured_us=175_000,
+        captured_earliest_us=150_000,
+        captured_latest_us=200_000,
+        receipt_us=200_000,
+    )
+    q_mid = replace(query, created_us=160_000, deadline_us=1_000_000)
+    res_created = resolve_object_target(q_mid, owner, [bracket_seen], now_us=300_000, fresh_us=250_000)
+    assert res_created.status != "current_sighting"
+
+    # Freshness budget 150_000 at now=310_000: now - midpoint = 135_000 <= 150_000,
+    # but now - earliest = 160_000 > 150_000 -> must NOT be current_sighting.
+    q_early = replace(query, created_us=100_000, deadline_us=1_000_000)
+    res_fresh = resolve_object_target(q_early, owner, [bracket_seen], now_us=310_000, fresh_us=150_000)
+    assert res_fresh.status != "current_sighting"
+
+    # Metric hint 30s cutoff checked against earliest_us rather than midpoint.
+    res_hint = resolve_object_target(
+        replace(q_early, deadline_us=50_000_000),
+        owner, [bracket_seen], now_us=150_000 + object_targets.MAX_SEARCH_HINT_AGE_US,
+        fresh_us=250_000,
+    )
+    assert (res_hint.status, res_hint.reason) == ("last_seen", "search_hint_expired")
+    assert res_hint.search_hint_mm is None
+
+    # Overlapping intervals across distinct camera streams yield historical_order_uncertain.
+    stream_b = replace(
+        bracket_seen,
+        camera_boot=99,
+        captured_us=180_000,
+        captured_earliest_us=170_000,
+        captured_latest_us=210_000,
+        receipt_us=210_000,
+    )
+    res_overlap = resolve_object_target(
+        replace(query, created_us=100_000, deadline_us=50_000_000),
+        owner, [bracket_seen, stream_b], now_us=1_000_000, fresh_us=250_000,
+    )
+    assert (res_overlap.status, res_overlap.reason) == ("last_seen", "historical_order_uncertain")
