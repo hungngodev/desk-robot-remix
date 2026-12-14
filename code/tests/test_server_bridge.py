@@ -3238,6 +3238,102 @@ def test_pinned_upstream_connection_initializes_per_device_native_tts():
     compile(patched, "native_xiaozhi_connection.py", "exec")
 
 
+def test_local_voice_character_follows_only_the_current_configured_head(
+    bridge, monkeypatch, tmp_path,
+):
+    import ast
+
+    import yaml
+
+    monkeypatch.syspath_prepend(str(ROOT / "laptop/server"))
+    import install_overlay
+    import run_server
+
+    upstream = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
+    files = install_overlay.files(upstream)
+    common = yaml.safe_load((ROOT / "config/xiaozhi.local.example.yaml").read_text())
+    common["server"]["auth_key"] = "x" * 40
+    local = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server/data/.config.yaml"
+    local.parent.mkdir(parents=True)
+    local.write_text(yaml.safe_dump(common))
+    local.chmod(0o600)
+    fleet = tmp_path / "local.toml"
+    monkeypatch.setattr(run_server, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["run_server.py", "--config", str(fleet)])
+    monkeypatch.setattr(install_overlay, "verify_installed_overlay", lambda *_: None)
+    monkeypatch.setattr(run_server, "read_private_env", lambda _: {})
+    monkeypatch.setenv("DESK_ROBOT_NATIVE_VOICE_MAP", "{}")
+    monkeypatch.setenv("DESK_ROBOT_COORDINATOR_URL", "http://127.0.0.1:8765")
+    monkeypatch.chdir(tmp_path)
+
+    # Run the installed server binding and both model dispatches without opening sockets.
+    server = SimpleNamespace()
+    startup = next(n for n in ast.parse(files["app.py"]).body if getattr(n, "name", "") == "main")
+    bind = [n for n in startup.body if isinstance(n, ast.Assign)
+            and ast.unparse(n.targets[0]).startswith("ws_server")]
+
+    def launch(path, *, run_name, init_globals=None):
+        scope = dict(init_globals or {}, WebSocketServer=lambda _: server, config=common)
+        exec(compile(ast.Module(bind, []), str(path), "exec"), scope)
+
+    monkeypatch.setattr(run_server, "runpy", SimpleNamespace(run_path=launch))
+    dispatch = next(n for n in ast.walk(ast.parse(files["core/connection.py"]))
+                    if isinstance(n, ast.If) and any(isinstance(stmt, ast.Assign)
+                    and ast.unparse(stmt.targets[0]) == "llm_responses" for stmt in n.body))
+    request = compile(ast.Module([dispatch], []), "chat", "exec")
+
+    def render(head, tools):
+        scope = dict(self=head, memory_str=None, speaker_for_system=None, functions=tools)
+        exec(request, scope)
+        return scope["llm_responses"][0]["content"]
+
+    def capture(_, messages, **kwargs):
+        return messages
+
+    def head(device):
+        llm = SimpleNamespace(response=capture, response_with_functions=capture,
+                              base_url="http://127.0.0.1:11434/v1")
+        current = SimpleNamespace(device_id=device, config=common, server=server, llm=llm,
+                                  intent_type="function_call", session_id="test",
+                                  dialogue=model_dialogue(
+                                      SimpleNamespace(role="system", content=common["prompt"])))
+        bridge.register(current)
+        return current
+
+    for name, style in (("Pip", "Be curious."), ("Hazel", "Speak with dry humor.")):
+        fleet.write_text(
+            '[[robots]]\nid="robot-01"\ndevice_id="mac-01"\nvoice="af_heart"\n'
+            f'name="{name}"\npersona="{style}"\n'
+            '[[robots]]\nid="robot-02"\ndevice_id="mac-02"\nvoice="am_adam"\n'
+            'name="Dot"\npersona="Stay calm."\n'
+        )
+        run_server.main()
+        first, second = head("mac-01"), head("mac-02")
+        for tools in ([], None):
+            text = render(first, tools)
+            assert common["prompt"] in text and name in text and text.count(style) == 1
+            assert "Stay calm." not in text
+            other = render(second, tools)
+            assert "Dot" in other and "Stay calm." in other and style not in other
+            assert render(head("unmapped"), tools) == common["prompt"]
+        assert first.dialogue.get_llm_dialogue_with_memory()[0]["content"] == common["prompt"]
+        with monkeypatch.context() as mismatch:
+            mismatch.setenv("DESK_ROBOT_DEVICE_MAP", '{"robot-02":"mac-01","robot-01":"mac-02"}')
+            assert render(first, []) == render(second, []) == common["prompt"]
+        with monkeypatch.context() as other_provider:
+            other_provider.setitem(common["selected_module"], "LLM", "OtherLLM")
+            assert render(first, []) == common["prompt"]
+            other_provider.delitem(common["selected_module"], "LLM")
+            assert render(first, []) == common["prompt"]
+        del first.llm.base_url
+        assert render(first, []) == common["prompt"]
+        first.llm.base_url = "https://remote.invalid/v1"
+        assert render(first, []) == common["prompt"]
+        bridge.unregister(first)
+        bridge.unregister(second)
+        assert render(second, []) == common["prompt"]
+
+
 def _load_pinned_tts_definition(path, name, namespace):
     """Execute upstream definitions without booting unrelated server services."""
     import ast

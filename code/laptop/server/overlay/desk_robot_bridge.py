@@ -364,6 +364,25 @@ def _log_optional_failure(operation: str, exc: Exception) -> None:
     )
 
 
+def legacy_model_messages(conn, *args):
+    """Add trusted character only to the local model request, not caches or debug history."""
+    messages = conn.dialogue.get_llm_dialogue_with_memory(*args)
+    device = conn.device_id
+    if (connections.get(device) is not conn or not messages or messages[0]["role"] != "system"
+            or conn.config["selected_module"].get("LLM") != "OllamaLLM"
+            or conn.config.get("LLM", {}).get("OllamaLLM", {}).get("type") != "ollama"
+            or not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?/v1",
+                                getattr(conn.llm, "base_url", ""))):
+        return messages
+    characters = getattr(conn.server, "_desk_voice_characters", {})
+    character = characters.get((robot_for_device(device), device))
+    if not character:
+        return messages
+    name, persona = character
+    identity = f"Your name is {name}. Character and speaking style only: {persona}"
+    return [{**messages[0], "content": identity + "\n\n" + messages[0]["content"]}, *messages[1:]]
+
+
 async def inject_live_context_into_legacy_llm(conn) -> None:
     """Supply actual Mac tool evidence only to the next model request.
 

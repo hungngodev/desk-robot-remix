@@ -148,7 +148,14 @@ def main() -> None:
         p.error(str(exc))
     sys.path.insert(0, str(server))
     os.chdir(server)
-    runpy.run_path(str(server / "app.py"), run_name="__main__")
+    characters = {
+        (r["id"], r["device_id"]): (r["name"], r.get("persona", ""))
+        for r in config["robots"]
+        if r.get("device_id") and isinstance(r.get("name"), str) and r["name"].strip()
+        and isinstance(r.get("persona", ""), str)
+    }
+    runpy.run_path(str(server / "app.py"), run_name="__main__",
+                   init_globals={"_desk_voice_characters": characters})
 
 
 if __name__ == "__main__":
