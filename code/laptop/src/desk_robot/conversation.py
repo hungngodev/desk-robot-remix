@@ -1327,6 +1327,17 @@ class Conversation:
                             await self._close_reply_stream(reply_stream)
                             reply_stream = None
             outcome = "completed"
+            # A peer can repeat a room cue even without seeing the reading itself.
+            # Retain a completed social pair only under the original session grants.
+            if (origin == "autonomous_social" and len(transcript) == 2
+                    and consent.room_generation is None
+                    and not consent.revoked(private_memory_current=private_memory_current())):
+                hub = getattr(self.multimodal, "hub", None)
+                remember = getattr(hub, "remember_spoken", None)
+                if callable(remember):
+                    now = time.monotonic()
+                    for turn in transcript:
+                        remember(turn["robot_id"], turn["text"], now)
             return transcript
         except asyncio.CancelledError:
             outcome = "interrupted"

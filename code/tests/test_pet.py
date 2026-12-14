@@ -6815,6 +6815,80 @@ async def test_social_peer_rejects_faulted_participants(fleet, tmp_path, faulted
         await pet.close()
 
 
+@pytest.mark.parametrize("room", ["revoked", "expired", "no_reading", "cache_error"])
+async def test_completed_social_pair_keeps_room_speech_session_local(fleet, monkeypatch, room):
+    from unittest.mock import Mock
+
+    from desk_robot.room_station import RoomObservation
+
+    fleet.mode = "hardware"
+    fleet.fleet_text_sharing_enabled = fleet.fleet_social_autonomy_enabled = True
+    fleet.voice_vision_tools_enabled = fleet.room_station_context_enabled = True
+    ids = [robot.id for robot in fleet.robots]
+    hub = CameraFrameHub(ids, room_settings=fleet)
+    prompts = []
+
+    class Chat:
+        async def reply(self, history):
+            prompts.append(str(history))
+            if len(prompts) > 2:
+                return "Maybe blue."
+            if "630 ppm" in prompts[-1]:
+                return "The station says 630 ppm." if len(prompts) == 1 else "That sounds fine."
+            return "Nice to see your tag."
+
+    memory = MemoryStore(fleet.memory_dir, ids)
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    conversation.multimodal = pet.multimodal = SimpleNamespace(hub=hub)
+    pet.set_voice_monitor_ready(True)
+    try:
+        for rid in ids[:2]:
+            pet.states[rid].enabled, pet.states[rid].generation = True, 1
+            await pet._observe_body_safety(rid, 1, {
+                "safety": {"required": True, "ready": True, "fault": "none"},
+            })
+            hub.remember_spoken(rid, "An earlier greeting.", time.monotonic())
+        if room in {"revoked", "expired"}:
+            hub.remember_room(RoomObservation(1, 100, time.monotonic(), {}, "Station CO2 630 ppm"))
+        offered = time.monotonic()
+        exchange = pet._speak_social(
+            ids[0], SceneChange("nfc_tag", "My local tag", 1.0), 1, offered_at=offered,
+            social_peer_id=ids[1], social_peer_generation=1, camera_derived=False,
+            newer_human_turn=lambda: False,
+        )
+        if room == "cache_error":
+            monkeypatch.setattr(hub, "remember_spoken", Mock(side_effect=ValueError("cache error")))
+            with pytest.raises(ValueError, match="cache error"):
+                await exchange
+        else:
+            await exchange
+        assert [rid for rid, _ in speaker.spoken] == ids[:2]
+        assert pet._group_last_spoken >= offered and pet._social_round == 1
+        assert all(pet.states[rid].spoken == 1 for rid in ids[:2])
+        for rid in ids[:2]:
+            assert conversation.group_activity_timeline(rid)[0]["status"] == "completed"
+        if room == "cache_error":
+            return
+        if room != "no_reading":
+            assert [line for _, line in speaker.spoken] == [
+                "The station says 630 ppm.", "That sounds fine.",
+            ]
+        if room == "revoked":
+            fleet.room_station_context_enabled = False
+        elif room == "expired":
+            clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 13)
+            monkeypatch.setattr("desk_robot.conversation.time", clock)
+        await conversation.run(ids[:2], "Pick a favorite color", 2)
+        assert len(prompts) == len(speaker.spoken) == 4
+        for (rid, line), prompt in zip(speaker.spoken[:2], prompts[2:], strict=True):
+            assert (line in prompt) is (room == "no_reading")
+            assert hub.spoken_history[rid][0][0] == "An earlier greeting."
+    finally:
+        await pet.close()
+
+
 @pytest.mark.parametrize("decline", ["silence", "no_turns"])
 async def test_unstarted_peer_invitation_keeps_next_peer_available_across_restart(fleet, decline):
     fleet.mode = "hardware"  # Use the real cooldown file in the isolated memory directory.
