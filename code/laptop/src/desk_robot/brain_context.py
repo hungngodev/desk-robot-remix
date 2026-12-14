@@ -661,7 +661,7 @@ def _transcript_cue(item: dict, heard_count: int, heard_requests: list[str]) -> 
     phrase = ""
     value = item.get("content")
     if isinstance(value, str) and value.strip():
-        heard_requests.append(_clean(value, limit=180).casefold())
+        heard_requests.append(value)
         if heard_count == 0:
             phrase = (
                 "Recent model ASR guess, not a verified command: "
@@ -915,14 +915,14 @@ def _requested_compound_tools(latest: str, requested_tools: set[str]) -> None:
         requested_tools.add("pickup_status")
 
 
-def _requested_tool_kinds(heard_requests: list[str]) -> set[str]:
+def requested_tool_kinds(heard_requests: list[str]) -> set[str]:
     # ASR remains uncertain language evidence, never a command or actuator permit.
     requested_tools: set[str] = set()
-    for heard in heard_requests:
+    for value in heard_requests:
+        heard = _clean(value, limit=180).casefold()
         _requested_visual_memory_tools(heard, requested_tools)
         _requested_status_tools(heard, requested_tools)
-    for latest in heard_requests:
-        _requested_compound_tools(latest, requested_tools)
+        _requested_compound_tools(heard, requested_tools)
     return requested_tools
 
 
@@ -932,6 +932,7 @@ def compose_brain_context(
     timeline: Sequence[Mapping[str, object] | TimelineEntry],
     *,
     topical_event_id: str | None = None,
+    requested_tools: set[str] | None = None,
 ) -> ContextBundle:
     """Format evidence by authority under independent, tight text budgets.
 
@@ -946,7 +947,9 @@ def compose_brain_context(
     recent_text = _recent_memory_context(recent, topical_event_id)
     core_text = _core_memory_context(core)
     cue_parts, heard_requests, omitted_current_tool_kinds = _collect_timeline_cues(timeline)
-    requested_tools = _requested_tool_kinds(heard_requests)
+    # A live grant may have already identified both clauses before row eviction.
+    if requested_tools is None:
+        requested_tools = requested_tool_kinds(heard_requests)
     interaction = _budget_interaction(
         cue_parts, requested_tools, omitted_current_tool_kinds,
     )

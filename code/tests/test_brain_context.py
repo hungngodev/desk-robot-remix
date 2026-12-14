@@ -942,6 +942,78 @@ def test_full_multimodal_timeline_preserves_current_tool_kinds_before_idle_cues(
     assert "Some requested tool results did not fit" in limited_prompt
 
 
+@pytest.mark.parametrize("limit", range(6, 11))
+def test_split_questions_survive_tool_reservations(limit):
+    from desk_robot.brain_context import live_asr_in_current_grant
+
+    robot = "robot-01"
+    now = time.monotonic()
+    hub = CameraFrameHub([robot])
+    hub.notify(robot, "human_voice", now - 4)
+    hub.remember_heard(robot, "first", "What can you see?", now - 4, voice_turn_generation=2)
+    hub.remember_tool(robot, "visual_look", "White cat", now - 4)
+    hub.remember_heard(robot, "second", "Check your battery", now - 3, voice_turn_generation=2)
+    hub.remember_tool(robot, "robot_status", "Battery 31%", now - 2)
+    hub.remember_tool(robot, "sensor_telemetry", "Humidity 40%", now - 1)
+    hub.remember_tool(robot, "pickup_status", "Unverified", now - .5)
+    hub.notify(robot, "safety_fault", now)
+
+    rows, requested = hub.interaction_timeline_with_requests(
+        robot, now, limit=limit, eligible=lambda row: live_asr_in_current_grant(
+            row, now=now, enabled=True, consent_started_at=now - 4,
+            voice_turn_generations={robot: 2}, robot_id=robot,
+        ),
+    )
+    assert rows == hub.interaction_timeline(robot, now, limit=limit)
+    assert len(rows) == min(8, limit)
+    ages = [row["age_ms"] for row in rows]
+    assert ages == sorted(ages, reverse=True)
+    assert rows[0]["kind"] == "human_voice" and rows[-1]["kind"] == "safety_fault"
+    assert requested == {"visual_look", "robot_status"}
+    if limit == 6:
+        assert rows[1]["omitted_current_tool_kinds"] == ["visual_look"]
+    text = compose_brain_context([], [], rows, requested_tools=requested).interaction
+    assert len(text) <= 400 and "latched safety fault" in text and "Check your battery" in text
+    if limit == 6:
+        assert "Some requested tool results did not fit" in text
+    else:
+        assert "White cat" in text and "Battery 31%" in text
+        assert "Some requested tool results did not fit" not in text
+
+
+def test_expired_voice_cue_still_fences_split_requests_before_selection():
+    from desk_robot.brain_context import live_asr_in_current_grant
+
+    robot = "robot-01"
+    now = time.monotonic()
+    hub = CameraFrameHub([robot])
+    hub.remember_heard(robot, "prior", "Check your battery", now - 13, voice_turn_generation=2)
+    hub.notify(robot, "human_voice", now - 12)
+    hub.remember_heard(robot, "old", "Did you pick up the key?", now - 11, voice_turn_generation=2)
+    hub.remember_heard(robot, "seen", "What can you see?", now - 10, voice_turn_generation=2)
+    hub.remember_heard(robot, "late", "Temperature?", now - 9, voice_turn_generation=1)
+
+    def current(grant):
+        rows, requested = hub.interaction_timeline_with_requests(
+            robot, now, limit=6, eligible=lambda row: live_asr_in_current_grant(
+                row, now=now, enabled=True, consent_started_at=grant,
+                voice_turn_generations={robot: 2}, robot_id=robot,
+            ),
+        )
+        assert all(row["channel"] == "human_transcript" and row["source_at"] >= now - 12
+                   for row in rows)
+        return requested
+
+    assert current(now - 14) == {"pickup_status", "visual_look"}
+    assert current(now - 10) == {"visual_look"}
+    assert not current(now - 9)
+
+    # Three simultaneous clauses: retain the last two, not the oldest request.
+    for i, words in enumerate(("What can you see?", "Hello", "Thanks")):
+        hub.remember_heard(robot, f"tie{i}", words, now, voice_turn_generation=2)
+    assert current(now) == set()
+
+
 def test_newer_vad_does_not_promote_prior_turn_tools_into_current_answer():
     now = time.monotonic()
     hub = CameraFrameHub(["robot-01"])

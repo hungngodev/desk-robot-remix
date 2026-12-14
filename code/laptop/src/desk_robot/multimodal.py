@@ -28,6 +28,7 @@ from PIL import Image, ImageOps
 if TYPE_CHECKING:
     from .config import Settings
     from .transport import Head
+from .brain_context import requested_tool_kinds
 from .config import quiet_hours_active
 from .cue_ranking import rank_cues
 from .operations import bounded_head_reply as _bounded_head_reply
@@ -1095,6 +1096,19 @@ class CameraFrameHub:
         sensor, Mac JPEG receipt and completed model tool has a different
         source label and remains nonauthoritative for physical actions.
         """
+        timeline, _ = self.interaction_timeline_with_requests(
+            robot_id, now, limit=limit, eligible=eligible,
+        )
+        return timeline
+
+    def interaction_timeline_with_requests(
+        self, robot_id: str, now: float, *, limit: int,
+        eligible: Callable[[dict], bool] | None,
+    ) -> tuple[list[dict], set[str]]:
+        """Only classify ASR for callers supplying live eligibility checks.
+
+        Request kinds guide context packing, not tool dispatch or the public timeline.
+        """
         self._check(robot_id)
         if not _finite(now) or type(limit) is not int or not 1 <= limit <= 16:
             raise ValueError("Invalid interaction timeline clock or limit")
@@ -1107,12 +1121,20 @@ class CameraFrameHub:
         self._timeline_camera(robot_id, now, items)
         self._timeline_tools(robot_id, now, items)
         self._timeline_speech(robot_id, now, items)
+        requested: set[str] = set()
         if eligible is not None:
             items = [item for item in items if eligible(item[1])]
+            # _timeline_speech fences prior turns even after visible VAD expires.
+            # Match the composer's two newest clauses before receipts crowd one out.
+            heard = sorted(
+                (row for _, row in items if row["channel"] == "human_transcript"),
+                key=lambda row: row["source_at"],
+            )
+            requested = requested_tool_kinds([row["content"] for row in heard[-2:]])
         return rank_cues(
             items, limit=limit, current_voice_at=self.voice_started_at[robot_id],
             direct_kinds=DIRECT_INTERACTION_KINDS,
-        )
+        ), requested
 
     def _timeline_room(
         self, now: float, items: list[tuple[float, dict]],
