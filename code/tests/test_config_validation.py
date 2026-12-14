@@ -125,6 +125,20 @@ def _hardware_pair():
     ]
 
 
+@pytest.mark.parametrize("left,right", [("Mèo", "ME\u0300O"), ("Straße", "STRASSE")])
+def test_spoken_pet_names_must_be_distinct(left, right):
+    robots = _hardware_pair()
+    robots[0]["name"], robots[1]["name"] = left, right
+    with pytest.raises(ValueError, match="unique pet names"):
+        Settings(robots=robots)
+
+
+@pytest.mark.parametrize("name", ["Robot", "Pet!", "A" * 33])
+def test_reserved_or_invalid_spoken_pet_name_is_rejected(name):
+    with pytest.raises(ValueError, match="Pet name"):
+        RobotConfig(**{**_robot(), "name": name})
+
+
 @pytest.mark.parametrize("alias", [
     "http://HEAD-ONE.local.:8081/", "https://head-one.local:443",
 ])

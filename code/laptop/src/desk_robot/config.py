@@ -26,6 +26,7 @@ from pydantic import (
 from .fleet_identity import device_identity_key, valid_unique_robot_ids
 from .personality_policy import PersonalityProfile
 from .private_files import read_private_env as read_private_env
+from .realtime_omni_protocol import pet_name_key
 from .serial_device import is_local_serial_path
 
 CredentialEnvName = Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
@@ -151,8 +152,11 @@ class RobotConfig(BaseModel):
 
     @model_validator(mode="after")
     def local_http(self):
-        if not self.name.strip():
-            raise ValueError("Robot name cannot be blank")
+        if pet_name_key(self.name) in (None, "robot"):
+            raise ValueError(
+                "Pet name must start with a letter, use 1..32 letters, digits, spaces, _ or -, "
+                "and cannot be the reserved address 'robot'"
+            )
         if self.dock_turn_sign == 0 or self.dock_forward_sign == 0:
             raise ValueError("Dock movement polarity cannot be zero")
         try:
@@ -310,6 +314,8 @@ class Settings(BaseModel):
         # volume. Reject case variants before initializing any fleet services.
         if not valid_unique_robot_ids(ids):
             raise ValueError("At least one robot and unique robot IDs are required")
+        if len({pet_name_key(r.name) for r in self.robots}) != len(ids):
+            raise ValueError("Fleet requires unique pet names after Unicode and case comparison")
         credential_names = [
             self.coordinator_token_env,
             self.tools_token_env,

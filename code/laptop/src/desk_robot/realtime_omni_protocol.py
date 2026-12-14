@@ -15,12 +15,26 @@ import base64
 import binascii
 import ipaddress
 import os
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 DEFAULT_COORDINATOR_URL = "http://127.0.0.1:8765"
 MAX_IMAGE_BYTES = 1_000_000
+MAX_PET_NAME_INPUT = 4 * 32  # A single NFC character can decompose to four code points.
+
+
+def pet_name_key(value: object) -> str | None:
+    """Compare bounded spoken addresses, never device IDs or display text."""
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_PET_NAME_INPUT:
+        return None
+    name = unicodedata.normalize("NFC", value)
+    if (len(name) > 32 or not name[0].isalpha()
+            or any(not (c.isalnum() or c in " _-" or unicodedata.category(c) in {"Mn", "Mc"})
+                   for c in name)):
+        return None
+    return unicodedata.normalize("NFC", " ".join(name.split()).casefold())
 
 
 def is_bounded_jpeg(value: object, *, max_bytes: int = MAX_IMAGE_BYTES) -> bool:

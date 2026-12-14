@@ -3378,25 +3378,74 @@ def test_native_current_configured_pet_name_routes_safe_readonly_only(
     ) == ((), False)
 
 
-def test_native_named_question_routes_only_on_addressed_physical_head(native):
+@pytest.mark.parametrize("accented", ["Mèo", "Me\u0300o"])
+async def test_native_named_question_routes_only_on_addressed_physical_head(
+    native, fleet, tokens, accented,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.config import Settings
+
     module, bridge = native
-    bridge.robot_for_device = lambda device: {
-        "mac-01": "robot-01", "mac-02": "robot-02",
-    }.get(device)
-    pip_conn, _ = connection()
-    dot_conn, _ = connection()
-    dot_conn.device_id = "mac-02"
-    bridge.connections.update({"mac-01": pip_conn, "mac-02": dot_conn})
-    tokens = dict(
-        url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
-        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
-    )
-    pip = module.NativeOmniSession(pip_conn, **tokens)
-    dot = module.NativeOmniSession(dot_conn, **tokens)
-    for session, name in ((pip, "Pip"), (dot, "Dot")):
-        session._live_transcript_enabled = True
-        session._robot_name = name
-        session._fleet_pet_names = ("Pip", "Dot", "Chip", "Byte", "Bob")
+    names = ("Pip", "Dot", "Chip", "Meo", accented)
+    data = fleet.model_dump()
+    data.update(mode="hardware", voice_vision_tools_enabled=True)
+    for i, robot in enumerate(data["robots"]):
+        robot.update(name=names[i], head_url=f"http://head-{i}", voice=f"af_voice{i}",
+                     device_id=f"mac-{i + 1:02d}")
+    settings = Settings.model_validate(data)
+    bridge.robot_for_device = {r.device_id: r.id for r in settings.robots}.get
+    app = create_app(settings, runtime=SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot), start=AsyncMock(), close=AsyncMock(),
+    ))
+    sessions = []
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+    ) as client:
+        @asynccontextmanager
+        async def get(url, *, headers, timeout):
+            response = await client.get(url, headers=headers)
+            assert response.status_code == 200
+            yield SimpleNamespace(status=200, json=AsyncMock(return_value=response.json()))
+
+        for pet in settings.robots:
+            conn, _ = connection()
+            conn.device_id = pet.device_id
+            bridge.connections[pet.device_id] = conn
+            session = module.NativeOmniSession(
+                conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+                model="openbmb/MiniCPM-o-4_5", token=tokens["DESK_ROBOT_TOOL_TOKEN"],
+            )
+            session.connected = True
+            session._reserve_tool_speech = AsyncMock()
+            await session._load_private_persona(SimpleNamespace(get=get))
+            assert session.robot == pet.id and session._robot_name == pet.name
+            assert session._fleet_pet_names == names
+            sessions.append(session)
+
+    for turn, (transcript, target) in enumerate([
+        ("Hey Pip, check your battery", 0),
+        ("Hey Meo, check your battery", 3),
+        ("Hey Mèo, check your battery", 4),
+        ("Hey ME\u0300O, check your battery", 4),
+        ("How do I charge you? Hey Mèo, check your battery.", 4),
+        ("Hey Other, check your battery", None),
+        ("Hey Pip, look around. Hey Mèo, check your battery.", None),
+    ]):
+        for i, session in enumerate(sessions):
+            session._advance_human_turn()
+            item = f"item-{turn}"
+            session._pending_audio_commits.append((session._input_generation, session._readonly_turn))
+            session._bind_native_audio_commit({"item_id": item, "event": {"turn_id": turn}})
+            await session._receive_asr({"item_id": item, "transcript": transcript})
+            if i == target:
+                assert session._readonly_queue.get_nowait()[0] == "power-status"
+            assert session._readonly_queue.empty()
+
+    pip, dot = sessions[:2]
     request = {
         "item_id": "targeted-input",
         "transcript": "Hey Pip, can you look around?",
