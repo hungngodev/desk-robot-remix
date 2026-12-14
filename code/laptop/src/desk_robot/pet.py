@@ -21,7 +21,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from threading import Event, Lock, get_ident
@@ -317,6 +317,7 @@ class ProactiveEvidence:
     tool_permissions: list[Callable[[], bool]] = field(default_factory=list)
     source_age_s: float = 0.0
     claim_max_age_s: float | None = None
+    refresh_fuel: Callable[[], str | None] | None = None
 
     def sources_current(self) -> bool:
         return all(check() for check in self.tool_permissions)
@@ -4858,7 +4859,7 @@ class PetController:
         return receipt
 
     async def _load_proactive_context(
-        self, robot_id: str, change: SceneChange,
+        self, robot_id: str, change: SceneChange, *, evidence: ProactiveEvidence | None = None,
     ) -> tuple | None:
         """Gather one per-pet evidence context under existing consent fences.
 
@@ -5089,6 +5090,24 @@ class PetController:
                 relevant_memory[0].event_id if relevant_memory else None
             ),
         )
+        if evidence is not None and self.multimodal is not None:
+            row = next((item for item in timeline if item.get("channel") == "tool"
+                        and item.get("kind") == "sensor_telemetry"), None)
+            if row is not None:
+                cue = hub.fuel_cue(robot_id, row["source_at"], row["content"])
+                if cue is not None:
+                    # Recompose only from the original consent-filtered rows.
+                    def refresh_fuel() -> str | None:
+                        current = cue()
+                        if current == row["content"]:
+                            return None
+                        updated = [
+                            item if item is not row else {**item, "content": current}
+                            for item in timeline if item is not row or current is not None
+                        ]
+                        return compose_brain_context((), (), updated).interaction
+
+                    evidence.refresh_fuel = refresh_fuel
         return (
             sent_history, context, private_memory_allowed,
             live_context_used, room_context_used, camera_context_generation,
@@ -5495,10 +5514,18 @@ class PetController:
                     "robot_status" if tool == "status" else
                     "pickup_status" if tool == "pickup_status" else "sensor_telemetry"
                 )
-                summary = json.dumps({
-                    key: data[key] for key in order if key in data
-                }, separators=(",", ":"), ensure_ascii=True)
-                remember(robot_id, hub_kind, summary, time.monotonic())
+                facts = {key: data[key] for key in order if key in data}
+                summary = json.dumps(facts, separators=(",", ":"))
+                if "fuel_age_s" in receipt:
+                    del facts["fuel_gauge"]
+                    remember(
+                        robot_id, hub_kind, summary, receipt["received_at"],
+                        fuel_age_s=receipt["fuel_age_s"],
+                        received_continuous_at=receipt["received_continuous_at"],
+                        without_fuel=json.dumps(facts, separators=(",", ":")) if facts else "",
+                    )
+                else:
+                    remember(robot_id, hub_kind, summary, time.monotonic())
         history.append({
             "role": "assistant", "content": "",
             "tool_calls": [{"function": {"name": tool, "arguments": {}}}],
@@ -5635,6 +5662,14 @@ class PetController:
         tools = first_tools
         prompt = history[0]["content"]
         for step in range(3):
+            if evidence.refresh_fuel is not None:
+                interaction = evidence.refresh_fuel()
+                if interaction is not None:
+                    history[1] = PetController._build_proactive_history(
+                        self, robot_id, change, replace(context, interaction=interaction),
+                        offered_at=offered_at,
+                    )[1]
+                    evidence.refresh_fuel = None
             choice = await PetController._timely_proactive_model(
                 self,
                 lambda tools=tools: decide(history, tools=tools),
@@ -6226,6 +6261,7 @@ class PetController:
         context: Any,
         generation: int,
         *,
+        evidence: ProactiveEvidence,
         offered_at: float,
         offered_continuous_at: float | None = None,
         social_peer_id: str,
@@ -6246,7 +6282,6 @@ class PetController:
             sharing_grant = grants.sharing_grant
             social_grant = grants.social_grant
         if callable(getattr(self.conversation.chat, "proactive_decision", None)):
-            evidence = ProactiveEvidence()
             if await self._generate_proactive_line(
                 robot_id, change, context, offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at, evidence=evidence,
@@ -6295,6 +6330,7 @@ class PetController:
         context: Any,
         generation: int,
         *,
+        evidence: ProactiveEvidence,
         offered_at: float,
         offered_continuous_at: float | None = None,
         scheduled_activity: bool,
@@ -6334,7 +6370,6 @@ class PetController:
             )
         transmitted = False
         try:
-            evidence = ProactiveEvidence()
             text = await self._generate_proactive_line(
                 robot_id, change, context, offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at, evidence=evidence,
@@ -6424,7 +6459,8 @@ class PetController:
                 state.suppressed += 1
                 state.last_initiative_suppression = precheck
                 return
-            gathered = await self._load_proactive_context(robot_id, change)
+            evidence = ProactiveEvidence()
+            gathered = await self._load_proactive_context(robot_id, change, evidence=evidence)
             if gathered is None:
                 return
             recent, context, mem_allowed, live_ctx, room_ctx, cam_ctx_gen = gathered
@@ -6450,7 +6486,8 @@ class PetController:
                 return
             if social_peer_id is not None:
                 await PetController._dispatch_social_proactive_turn(
-                    self, robot_id, change, context, generation, offered_at=offered_at,
+                    self, robot_id, change, context, generation, evidence=evidence,
+                    offered_at=offered_at,
                     offered_continuous_at=offered_continuous_at, social_peer_id=social_peer_id,
                     social_peer_generation=social_peer_generation, camera_derived=camera_derived,
                     camera_generation=camera_generation, permitted=permitted,
@@ -6459,7 +6496,8 @@ class PetController:
                 )
                 return
             await PetController._dispatch_single_proactive_turn(
-                self, robot_id, state, robot, change, context, generation, offered_at=offered_at,
+                self, robot_id, state, robot, change, context, generation, evidence=evidence,
+                offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at, scheduled_activity=scheduled_activity,
                 non_focus_exempt=non_focus_exempt, recent_memory=recent, grants=grants,
                 private_memory_allowed=mem_allowed, live_context_used=live_ctx,
