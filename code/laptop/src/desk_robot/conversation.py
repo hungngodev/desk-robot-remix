@@ -140,6 +140,7 @@ class Conversation:
         self.session_lock = asyncio.Lock()  # One owned device-audio session across group and pet.
         self._group_budget = RollingGroupBudget()
         self._active: asyncio.Task | None = None
+        self.pending_social_owner: asyncio.Task | None = None
         self._active_changed = asyncio.Event()
         # A STOP also invalidates API admission awaiting pet preemption.
         self.stop_generation = 0
@@ -259,6 +260,7 @@ class Conversation:
         if owner is self._active:
             return
         self._active = owner
+        self.pending_social_owner = None
         previous = self._active_changed
         self._active_changed = asyncio.Event()
         previous.set()
@@ -913,6 +915,7 @@ class Conversation:
                 if not turn_claimed:
                     self._group_budget.claim(len(robots))
                     turn_claimed = True
+                self.pending_social_owner = None
                 last_audio_robot = robot
 
             effective_timeout_deadline()
@@ -922,6 +925,8 @@ class Conversation:
             )
 
         self.active = asyncio.current_task()
+        if origin == "autonomous_social":
+            self.pending_social_owner = self.active
         self._active_private_memory_ids = (
             frozenset(robot_ids) if memory_context_at_start else frozenset()
         )

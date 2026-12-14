@@ -1,6 +1,7 @@
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from desk_robot.conversation import Conversation, KokoroHeadSpeaker, conversatio
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+from desk_robot.vision import SceneChange
 from fastapi.testclient import TestClient
 
 
@@ -2745,6 +2747,123 @@ def test_operator_group_api_requires_peer_sharing_before_interrupting(
         assert "A first robot's observation" in relayed_peer_context
         assert len(interrupts) == len(settings.robots)
         assert allowed.json()["physical_playback_verified"] is False
+
+
+@pytest.mark.parametrize("case,status", [
+    ("pending", 200), ("late_segment", 409), ("at_send", 409), ("operator", 409),
+    ("regrant", 409), ("stop", 409), ("replace", 409), ("uncertain", 409),
+    ("failed_release", 409), ("timeout", 503),
+])
+async def test_operator_takes_only_pending_social_floor(fleet, tokens, monkeypatch, case, status):
+    fleet.fleet_text_sharing_enabled = fleet.fleet_social_autonomy_enabled = True
+    ids = ["robot-01", "robot-02"]
+    body = {"robot_ids": ids, "topic": "Help me plan dinner", "utterances": 2}
+    entered, release = asyncio.Event(), asyncio.Event()
+    sessions = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools=None):
+            return {"action": "speak", "text": "Look at that key!", "tool": "none"}
+
+        async def stream_reply(self, history):
+            if body["topic"] in history[1]["content"]:
+                yield "Dinner!"
+                return
+            if case != "at_send":
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    if case != "late_segment":
+                        raise
+            yield "Red key!"
+
+    class Speaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            sessions.append("enter")
+            try:
+                yield
+            finally:
+                if len(sessions) == 1:
+                    if case == "regrant":
+                        fleet.fleet_social_autonomy_enabled = False
+                        fleet.fleet_text_sharing_enabled = False
+                        fleet.fleet_text_sharing_enabled = True
+                    elif case == "stop":
+                        await owner.stop()
+                    elif case == "replace":
+                        runtime.conversation = Conversation(fleet, Chat(), self)
+                    elif case == "uncertain":
+                        owner.speaker_stop_unconfirmed = True
+                    elif case == "failed_release":
+                        sessions.append("failed")
+                        raise RuntimeError("Xiaozhi speaker session release unconfirmed")
+                    elif case == "timeout":
+                        await release.wait()
+                sessions.append("exit")
+
+        async def say(self, robot, text, *, permission_check=None):
+            if case == "at_send" and not entered.is_set():
+                entered.set()
+                await release.wait()
+            await super().say(robot, text, permission_check=permission_check)
+
+    app = create_app(fleet)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        runtime = app.state.runtime
+        owner, pet = runtime.conversation, runtime.pet
+        owner.chat, owner.speaker = Chat(), Speaker()
+        if case == "operator":
+            pending = asyncio.create_task(owner.run(ids, "Look at a key", 2))
+        else:
+            for rid in ids:
+                assert (await client.post(f"/v1/pet/{rid}/start")).status_code == 200
+            key = SceneChange("key", "A red key appeared", .98)
+            assert await pet._store_observation(ids[0], key, camera_derived=True)
+            assert pet._consider_speech(
+                ids[0], key, pet.states[ids[0]].generation, camera_derived=True,
+            )
+            pending = pet._speech_task
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            original = owner.active
+            assert original is not None and not owner.speaker.spoken
+            assert all(owner.group_activity_timeline(rid)[0]["sent_segments"] == 0 for rid in ids)
+            if case == "timeout":
+                monkeypatch.setattr("desk_robot.conversation._CONVERSATION_STOP_TIMEOUT_S", .05)
+            if case == "pending":
+                invalid = await client.post("/v1/conversation", json=body | {"topic": "   "})
+                assert invalid.status_code == 422
+                assert owner.active is original and not original.cancelling()
+            result = await client.post("/v1/conversation", json=body)
+            assert result.status_code == status
+            if case == "timeout":
+                assert owner.active is original and owner.session_lock.locked()
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), 3)
+            if case == "replace":
+                runtime.conversation = owner
+            if case == "uncertain":
+                owner.speaker_stop_unconfirmed = False
+        assert owner.active is None and not owner.session_lock.locked()
+        if status == 200:
+            assert sessions == ["enter", "exit"] * 2
+            assert owner.speaker.spoken == [(rid, "Dinner!") for rid in ids]
+            assert result.json()["transcript"] == [
+                {"robot_id": rid, "text": "Dinner!"} for rid in ids
+            ]
+        else:
+            assert sessions == ["enter", "failed" if case == "failed_release" else "exit"]
+            continuing = case in {"at_send", "operator"}
+            assert owner.speaker.spoken == ([(rid, "Red key!") for rid in ids] if continuing else [])
 
 
 def test_operator_group_api_allows_explicit_request_while_pet_stays_quiet(
