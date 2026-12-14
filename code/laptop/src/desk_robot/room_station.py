@@ -166,11 +166,12 @@ def _summary(readings: dict, calibration: SoilCalibration | None = None) -> str:
     bits: list[str] = []
     scd = readings["scd40"]
     if scd["valid"]:
-        bits.append(f"Station CO2 {scd['co2_ppm']} ppm")
+        bits.append(f"SCD40 CO2 {scd['co2_ppm']} ppm, "
+                    f"{scd['temp_c']:.1f} C, {scd['humidity_pct']:.0f}% RH")
     bme = readings["bme688"]
     if bme["valid"]:
-        bits.append(f"Station air {bme['temp_c']:.1f} C, "
-                    f"humidity {bme['humidity_pct']:.0f}%, "
+        bits.append(f"BME688 {bme['temp_c']:.1f} C, {bme['humidity_pct']:.0f}% RH, "
+                    f"{bme['pressure_pa']:.0f} Pa, "
                     f"raw gas resistance {bme['gas_ohms']:.0f} ohms")
     radar = readings["ld2410c"]
     if radar["valid"]:
@@ -182,9 +183,9 @@ def _summary(readings: dict, calibration: SoilCalibration | None = None) -> str:
             if radar["stationary"]:
                 targets.append(f"stationary {radar['stationary_cm']:.0f} cm")
             detail = (", " + ", ".join(targets)) if targets else ""
-            bits.append("Station radar detected an echo" + detail)
+            bits.append("Radar echo" + detail)
         else:
-            bits.append("Station radar reported no echo")
+            bits.append("Radar no echo")
     soil = readings["soil"]
     if soil["valid"]:
         bits.append(f"Station soil probe raw ADC {soil['raw_adc']}")

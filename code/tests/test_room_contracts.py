@@ -368,7 +368,7 @@ def test_inactive_radar_ranges_remain_compatible_with_firmware():
     )
     result = RoomStationDecoder().accept(json.dumps(payload), now=1.0)
     assert result.readings["ld2410c"]["valid"]
-    assert "Station radar detected an echo" in result.summary
+    assert "Radar echo" in result.summary
     assert "65535 cm" not in result.summary
 
 

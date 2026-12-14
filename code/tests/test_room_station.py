@@ -179,7 +179,7 @@ def test_shared_room_context_retains_raw_thermal_range_and_radar_distance():
     payload = frame()
     payload["readings"]["amg8833"]["pixels_c"][17] = 37.5
     evidence = accept(payload)
-    assert "Station radar detected an echo, stationary 107 cm" in evidence.summary
+    assert "Radar echo, stationary 107 cm" in evidence.summary
     assert "Station thermal raw 23.0..37.5 C" in evidence.summary
     assert "unclassified pixels" in evidence.summary
     assert len(evidence.summary) <= 300
@@ -213,12 +213,26 @@ def test_full_read_only_room_frame_has_provenance_not_actuator_authority():
     assert not evidence.motion_authorized
     assert not evidence.charging_authorized
     assert not evidence.person_identified
-    assert "Station CO2 630 ppm" in evidence.summary
+    assert "SCD40 CO2 630 ppm, 23.4 C, 46% RH" in evidence.summary
     assert "raw gas resistance" in evidence.summary
-    assert "radar detected an echo" in evidence.summary
+    assert "Radar echo" in evidence.summary
     assert "person" not in evidence.summary.lower()
     assert "VOC ppm" not in evidence.summary
     assert "soil" not in evidence.summary
+
+
+def test_partial_room_cue_fits_both_climate_sources_at_maximum_width():
+    payload = frame()
+    readings = payload["readings"]
+    readings["scd40"].update(co2_ppm=40000, temp_c=125, humidity_pct=100)
+    readings["bme688"].update(temp_c=-40, humidity_pct=100, pressure_pa=110000)
+    readings["ld2410c"] = readings["amg8833"] = {"valid": False}
+    hub = CameraFrameHub(["robot-01"])
+    hub.remember_room(accept(payload))
+    timeline = hub.interaction_timeline("robot-01", now=1.0)
+    cue = compose_brain_context([], [], timeline).interaction
+    assert "SCD40 CO2 40000 ppm, 125.0 C, 100% RH" in cue
+    assert "BME688 -40.0 C, 100% RH, 110000 Pa" in cue
 
 
 @pytest.mark.parametrize("change", [
@@ -360,7 +374,7 @@ def test_rejected_frame_does_not_revoke_co2_and_new_conversion_recovers():
     missing["readings"]["scd40"] = {"valid": False}
     assert "CO2" not in accept(missing, decoder=decoder, now=7.0).summary
     recovered = accept(frame(4, 8000), decoder=decoder, now=8.0)
-    assert "Station CO2 630 ppm" in recovered.summary
+    assert "SCD40 CO2 630 ppm" in recovered.summary
 
 
 def test_sensor_acquisition_rollover_and_rejection_are_atomic():
@@ -500,7 +514,7 @@ def test_shared_room_snapshot_is_detached_and_origin_is_identical_for_five_pets(
     assert expected[0]["station_seq"] == 1
     assert "630 ppm" in expected[0]["content"]
     assert "24.0 C" in expected[0]["content"]
-    assert "radar detected an echo" in expected[0]["content"]
+    assert "Radar echo" in expected[0]["content"]
 
     # Neither the producer's mutable payload nor an exposed snapshot can
     # change the evidence another pet receives.
@@ -1395,19 +1409,21 @@ def test_room_station_per_sensor_expiry_drops_old_readings_before_12s_cap():
     fresh = hub.interaction_timeline("robot-01", now=10.5)
     assert len(fresh) == 1
     assert "CO2 630 ppm" in fresh[0]["content"]
-    assert "Station air 24.0 C" in fresh[0]["content"]
+    assert "BME688 24.0 C, 44% RH, 100830 Pa" in fresh[0]["content"]
 
     # At +2.0s bme688 (2000+2000 > 3000ms) expired while amg8833 & scd40 stay valid.
     mid = hub.interaction_timeline("robot-01", now=12.0)
     assert len(mid) == 1
     assert "CO2 630 ppm" in mid[0]["content"]
-    assert "Station air 24.0 C" not in mid[0]["content"]
+    assert "BME688" not in mid[0]["content"]
+    assert "100830 Pa" not in mid[0]["content"]
     assert "thermal raw" in mid[0]["content"]
+    assert "stationary 107 cm" in compose_brain_context([], [], mid).interaction
 
     # At +3.5s 3s sensors (amg8833, ld2410c, soil) also expired while scd40 stays.
     late = hub.interaction_timeline("robot-01", now=13.5)
     assert len(late) == 1
-    assert "CO2 630 ppm" in late[0]["content"]
+    assert "SCD40 CO2 630 ppm, 23.4 C, 46% RH" in late[0]["content"]
     assert "thermal raw" not in late[0]["content"]
 
     # At +8.5s even SCD40 (500+8500 > 8500ms) expired; room entry omitted despite <12s.
@@ -1549,7 +1565,7 @@ def test_room_summary_strict_expiry_boundary(now, expected):
     observation = accept(payload, now=10.0)
     summary = fresh_room_summary(observation, now=now)
     if expected:
-        assert summary is not None and "Station air 24.0 C" in summary
+        assert summary is not None and "BME688 24.0 C, 44% RH, 100830 Pa" in summary
     else:
         assert summary is None
 
