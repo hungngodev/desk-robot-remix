@@ -15,8 +15,10 @@ from pathlib import Path
 
 import httpx
 
+from .calibration import Calibration
 from .config import RobotConfig, Settings, load_settings, read_private_env, secret
 from .conversation import conversation_turns
+from .operations import OperationError
 from .runtime import Runtime
 from .serial_device import require_local_serial_device
 
@@ -223,21 +225,30 @@ async def inspect_live_media(settings: Settings, robot_id: str, *, look: bool = 
 async def demo(settings: Settings) -> dict[str, object]:
     if settings.mode != "simulation":
         raise ValueError("Demo requires the simulation config; it never talks to physical heads")
+    participants = [r.id for r in settings.robots[:5]]
+    solo = len(participants) == 1
     runtime = await Runtime.create(settings)
     try:
-        robot = settings.robots[0].id
+        robot = participants[0]
         await runtime.coordinator.operator_arm(robot)
-        job = runtime.coordinator.pickup(robot, "key")
+        try:
+            job = runtime.coordinator.pickup(robot, "key")
+        except OperationError as exc:
+            raise ValueError(str(exc)) from None
         await runtime.coordinator.tasks[job.id]
-        transcript = await runtime.conversation.run(
-            [r.id for r in settings.robots[:5]], "Take turns describing the desk"
-        )
-        return {
+        report = {
             "mode": "simulation",
             "physical_acceptance_pass": False,
             "pickup": job.data(),
-            "conversation": transcript,
+            "conversation": [],
         }
+        if solo:
+            report["conversation_skipped_reason"] = "single_robot"
+        else:
+            report["conversation"] = await runtime.conversation.run(
+                participants, "Take turns describing the desk"
+            )
+        return report
     finally:
         await runtime.close()
 
@@ -318,19 +329,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Desk robot setup and supervised controls")
     p.add_argument("--config", type=Path, default=ROOT / "config/robots.example.toml")
     p.add_argument("--secrets", type=Path,
-                   help="Private credentials file (default: local.env beside --config)")
+                   help="Private file (default: local.env beside --config); ignored by demo")
     p.add_argument("--url", default="http://127.0.0.1:8765")
     sub = p.add_subparsers(dest="action", required=True)
     setup = sub.add_parser("setup", help="Guide local USB installation setup without arming")
     setup.add_argument("--port", required=True, help="Exact WROOM USB serial device")
-    sub.add_parser("demo", help="Run simulated pickup and a bounded group conversation")
+    demo_help = "Simulate pickup. With two or more robots, also run a group conversation."
+    sub.add_parser("demo", help=demo_help, description=demo_help)
     doctor = sub.add_parser("doctor", help="Check local and optional live read-only prerequisites")
     doctor.add_argument("--live", action="store_true",
                         help="Verify real XIAO JPEG and Mac multimodal context")
     doctor.add_argument("--look", action="store_true",
                         help="Also invoke the read-only local vision tool")
     doctor.add_argument("--robot", default=None,
-                        help="Physical robot ID, default first configured")
+                        help="Robot ID for --live or --look only (default: first configured)")
     credentials = sub.add_parser("secrets", help="Create private tokens; never prints their values")
     credentials.add_argument(
         "--add-missing",
@@ -387,6 +399,42 @@ def _doctor_room_station(settings: Settings) -> dict[str, str]:
     return {"status": "device_present_not_verified"}
 
 
+def _doctor_calibration(robot: RobotConfig, *, simulation: bool) -> dict[str, object]:
+    """Check the fixture only. Pickup owns verify_ready and its durable expiry state."""
+    path = robot.calibration
+    if not simulation:
+        return {"calibration_file_present": bool(path and path.is_file())}
+
+    present = False
+    try:
+        if path is None:
+            status = "missing"
+        elif not stat.S_ISREG(path.stat().st_mode):
+            status = "unreadable"
+        else:
+            present = True
+            fixture = Calibration.load(path)
+            if not fixture.measured:
+                status = "unmeasured"
+            elif (
+                (not fixture.simulation_only and fixture.robot_id is None)
+                or fixture.robot_id not in (None, robot.id)
+                or fixture.head_device_id not in (None, robot.device_id)
+            ):
+                status = "identity_mismatch"
+            else:
+                status = "valid"
+    except FileNotFoundError:
+        status = "missing"
+    except OSError:
+        status = "unreadable"
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        status = "invalid_json"
+    except ValueError:
+        status = "invalid_schema"
+    return {"calibration_file_present": present, "simulation_fixture_status": status}
+
+
 def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, object]:
     trials_file = getattr(settings, "trials_file", None)
     result: dict[str, object] = {
@@ -406,7 +454,7 @@ def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, ob
             {
                 "id": r.id,
                 "motion_enabled": r.motion_enabled,
-                "calibration_file_present": bool(r.calibration and r.calibration.is_file()),
+                **_doctor_calibration(r, simulation=settings.mode == "simulation"),
             }
             for r in settings.robots
         ],
@@ -422,6 +470,28 @@ def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, ob
             look=args.look, base_url=args.url,
         ))
     return result
+
+
+def _demo_exit_code(report: dict[str, object], settings: Settings) -> int:
+    pickup = report.get("pickup")
+    if not isinstance(pickup, dict) or pickup.get("state") != "succeeded":
+        return 1
+    result = pickup.get("result")
+    if not isinstance(result, dict) or result.get("placed_visually_verified") is not True:
+        return 1
+
+    participants = [r.id for r in settings.robots[:5]]
+    turns = report.get("conversation")
+    if len(participants) == 1:
+        skipped = report.get("conversation_skipped_reason") == "single_robot"
+        return 0 if skipped and turns == [] else 1
+    if not isinstance(turns, list) or len(turns) != conversation_turns(participants):
+        return 1
+    for index, turn in enumerate(turns):
+        expected = participants[index % len(participants)]
+        if not isinstance(turn, dict) or turn.get("robot_id") != expected:
+            return 1
+    return 0
 
 
 def _status_state(value: object, robot_id: str) -> str | None:
@@ -477,6 +547,8 @@ def _run_uvicorn_server(app: object, *, host: str, port: int) -> None:
 def main() -> None:
     p = _build_parser()
     args = p.parse_args()
+    if args.action == "doctor" and args.robot is not None and not (args.live or args.look):
+        p.error("--robot requires --live or --look")
     filesystem_diagnostic = None
     try:
         if args.action == "setup":
@@ -485,13 +557,14 @@ def main() -> None:
             print(json.dumps(run_imu_setup(args.port), indent=2))
             return
         settings = load_settings(args.config)
-        if args.secrets is None:
-            args.secrets = args.config.resolve().with_name("local.env")
-        if args.action == "secrets":
-            count = write_secrets(args.secrets, settings, add_missing=args.add_missing)
-            print(f"Added {count} private credentials at {args.secrets}; values hidden")
-            return
-        load_env(args.secrets)
+        if args.action != "demo":
+            if args.secrets is None:
+                args.secrets = args.config.resolve().with_name("local.env")
+            if args.action == "secrets":
+                count = write_secrets(args.secrets, settings, add_missing=args.add_missing)
+                print(f"Added {count} private credentials at {args.secrets}; values hidden")
+                return
+            load_env(args.secrets)
         if args.action == "serve":
             from .api import create_app
 
@@ -499,14 +572,16 @@ def main() -> None:
             # postpone lifespan cleanup and its independent WROOM STOP attempts.
             _run_uvicorn_server(create_app(settings), host=args.host, port=args.port)
             return
+        exit_code = 0
         if args.action == "doctor":
             result = _doctor_report(args, settings)
         elif args.action == "demo":
             result = asyncio.run(demo(settings))
+            exit_code = _demo_exit_code(result, settings)
         else:
             result = asyncio.run(request(args, settings))
-        # Validate status provenance before exposing the payload or claiming success.
-        exit_code = _status_exit_code(result, args.robot) if args.action == "status" else 0
+            if args.action == "status":
+                exit_code = _status_exit_code(result, args.robot)
         print(json.dumps(result, indent=2))
         if exit_code:
             p.exit(exit_code)

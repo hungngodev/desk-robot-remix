@@ -180,3 +180,49 @@ def test_blank_routing_labels_cannot_displace_current_receipts(limit, blank):
     assert kinds(result) == ["safety_fault", "asr", "status"]
     assert "omitted_current_tool_kinds" not in result[1]
     assert items == original
+
+
+@pytest.mark.parametrize("limit", range(1, 17))
+def test_handling_survives_repeated_frames_after_reserved_priorities(limit):
+    items = [
+        cue(1, "sensor", "safety_fault"), cue(2, "tool", "prior"),
+        cue(3, "sensor", "handling_tilt"), cue(4, "sensor", "stable_putdown"),
+        cue(5, "sensor", "touch_tap"), cue(6, "human_voice", "vad"),
+        cue(7, "human_transcript", "asr"), cue(8, "tool", "status"),
+        cue(9, "tool", "visual_look"), cue(10, "sensor", "touch_tap"),
+        cue(11, "tool", "status"), cue(12, "camera", "speech"),
+        cue(13, "camera", "speech"), cue(14, "camera", "speech"),
+        cue(15, "sensor", "touch_tap"), cue(16, "camera", "sensor"),
+    ]
+    original = deepcopy(items)
+    priority = [1, 6, 7, 11, 9, 15, 16, 4, 3, 14, 13, 12, 10, 8, 5, 2]
+    for order in (items, items[::-1]):
+        result = rank_cues(order, limit=limit, current_voice_at=6, direct_kinds=DIRECT)
+        assert [item["source_at"] for item in result] == sorted(priority[:limit])
+        if limit == 4:
+            assert result[2]["omitted_current_tool_kinds"] == ["visual_look"]
+    assert items == original
+
+
+@pytest.mark.parametrize("events,expected", [
+    (["handling_tilt", "stable_putdown"], [0, 1]),
+    (["stable_putdown", "handling_tilt"], [1, 3]),
+    (["handling_tilt", "handling_tilt"], [1, 3]),
+    (["stable_putdown", "stable_putdown"], [1, 3]),
+])
+def test_handling_uses_admitted_order_not_a_manufactured_pair(events, expected):
+    items = [cue(1, "sensor", kind) for kind in events + ["touch_tap"]]
+    items.extend([cue(1, "camera", "speech"), cue(1, "camera", "speech")])
+    for i, (_, entry) in enumerate(items):
+        entry["index"] = i
+    result = rank_cues(items, limit=4, current_voice_at=0, direct_kinds=DIRECT)
+    assert [entry["index"] for entry in result] == sorted([*expected, 2, 4])
+
+
+def test_newest_sensor_already_covers_the_tilt():
+    items = [
+        cue(1, "sensor", "handling_tilt"), cue(2, "camera", "speech"),
+        cue(3, "camera", "speech"), cue(4, "sensor", "handling_tilt"),
+    ]
+    result = rank_cues(items, limit=3, current_voice_at=0, direct_kinds=DIRECT)
+    assert [entry["source_at"] for entry in result] == [2, 3, 4]

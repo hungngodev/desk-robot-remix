@@ -180,15 +180,32 @@ def _match_latest_pickup(
     return None
 
 
+_POWER_TARGET = r"(?:battery(?: voltage| level| status)?|charge level|power level|cell voltage)"
+
+
+def aux_check_excluding_power(question: str) -> str | None:
+    """Return only an affirmative sensor check with an explicit power exclusion."""
+    normalized = " ".join(question.casefold().split()).strip(" ?!.,")
+    match = re.search(
+        rf"\b(check [\w -]+)(?:, ?| )not (?:the |your |my )?{_POWER_TARGET}"
+        r"(?: please)?(?=$|[,;]| (?:and|then|also)\b)",
+        normalized,
+    )
+    if match and _match_aux_status(question, normalized, match[1]) is not None:
+        return match[1]
+    return None
+
+
 def _match_power_status(
     text: str, spoken: str, polite: str,
 ) -> dict[str, str] | None:
     # A physical battery estimate comes from the real WROOM auxiliary fuel
     # gauge, not from generic motor status. An absent/unqualified gauge must
     # return unavailable rather than a fabricated percentage.
+    if polite.startswith("check "):
+        polite = aux_check_excluding_power(polite) or polite
     if (re.match(r"^(?:check|what|how|is|are|tell|show)\b", polite)
-            and re.search(r"\b(?:battery|charge level|power level|"
-                          r"battery voltage|cell voltage)\b", polite)):
+            and re.search(rf"\b{_POWER_TARGET}\b", polite)):
         return {}
     if re.match(
         r"^(?:how much (?:battery|power) (?:is )?left)\b", polite
@@ -448,20 +465,10 @@ def native_readonly_requests_with_capacity(
             prior = found[index][1]
             if prior == payload:
                 continue
-            # A single camera observation can answer multiple explicit
-            # visual questions. Preserve all distinct targets in one
-            # bounded request rather than silently dropping the later one.
-            if (route == "look" and type(prior.get("question")) is str
-                    and type(payload.get("question")) is str):
-                earlier = prior["question"].strip()
-                later = payload["question"].strip()
-                if " ".join(earlier.casefold().split()) == (
-                    " ".join(later.casefold().split())
-                ):
-                    continue
-                combined = earlier + "; " + later
-                if len(combined) <= 280:
-                    found[index] = (route, {"question": combined})
+            if route == "look":
+                joined = join_look_questions(prior, payload)
+                if joined is not None:
+                    found[index] = (route, joined)
                     continue
             # Other routes may not support combining distinct questions.
             # Disclose an unexecuted read rather than imply a full answer.
@@ -498,6 +505,19 @@ def native_readonly_requests(
     )[0]
 
 
+def join_look_questions(first: dict, second: dict) -> dict[str, str] | None:
+    """One camera read may cover two targets, but never clip either question."""
+    rule = _INTENT_RULES["look"]
+    if not all(_valid_intent_payload(rule, payload) for payload in (first, second)):
+        return None
+    earlier, later = first["question"].strip(), second["question"].strip()
+    if min(len(earlier), len(later)) < 3:
+        return None
+    if " ".join(earlier.casefold().split()) == " ".join(later.casefold().split()):
+        return first
+    separator = " " if earlier.endswith((",", ";", ".", "?", "!")) else "; "
+    combined = earlier + separator + later
+    return {"question": combined} if len(combined) <= rule.question_limit else None
 
 
 def prompt_data_json(value: object) -> str:
@@ -641,6 +661,48 @@ def _ground_look(result: dict) -> dict | None:
             "interpretation_not_proof": interpretation[:350]}
 
 
+_AUX_SOURCE = "validated_wroom_raw_aux_not_calibrated"
+
+
+def _with_aux_availability(fact: dict) -> dict:
+    if not any(key in fact for key in (
+        "sht41", "bmp280", "apds9960", "fuel_gauge", "dock_pins", "nfc",
+    )):
+        fact["available"] = False
+    return fact
+
+
+def requested_nose_reading(question: str, result: dict) -> dict | None:
+    """Only lane zero is the nose. Never promote wheel angles or infer travel."""
+    if not (re.search(r"\bnose\b", question, re.I)
+            and re.search(r"\b(?:as5600|magnetic angle)\b", question, re.I)):
+        return None
+    unavailable = {"available": False}
+    angles = result.get("angles")
+    if result.get("available") is False or not isinstance(angles, dict):
+        return unavailable
+    boot = angles.get("boot_id")
+    if not _measured(boot, 1, 0xffffffff):
+        return unavailable
+    for name in ("force", "proximity"):
+        group = result.get(name)
+        if (not isinstance(group, dict) or type(group.get("boot_id")) is not int
+                or group["boot_id"] != boot):
+            return unavailable
+    present, valid = angles.get("present_mask"), angles.get("valid_mask")
+    lanes = [angles.get(k) for k in ("raw", "magnet", "seq", "age_ms")]
+    if (not _measured(present, 1, 7) or not _measured(valid, 1, 7)
+            or valid & ~present or not valid & 1
+            or angles.get("wheel_travel_qualified", False) is not False
+            or not all(isinstance(row, list) and len(row) == 3 for row in lanes)):
+        return unavailable
+    raw, magnet, seq, age = (row[0] for row in lanes)
+    if (not _measured(raw, 0, 4095) or not _measured(magnet, 0x20, 0x20)
+            or not _measured(seq, 1, 0xffffffff) or not _measured(age, 0, 349)):
+        return unavailable
+    return {"lane": 0, "raw": raw, "boot_id": boot, "seq": seq, "source_age_ms": age}
+
+
 def _ground_aux_status(result: dict) -> dict | None:
     if result.get("available") is False:
         return {"source": "wroom_aux", "available": False}
@@ -655,7 +717,7 @@ def _ground_aux_status(result: dict) -> dict | None:
     # a generated spoken response as supposed physical observations.
 
     observed = {
-        "source": "validated_wroom_raw_aux_not_calibrated",
+        "source": _AUX_SOURCE,
         "physical_acceptance_verified": False,
     }
     temp, humidity = climate.get("temp_centi"), climate.get("rh_centi")
@@ -719,7 +781,7 @@ def _ground_aux_status(result: dict) -> dict | None:
     if (isinstance(nfc, dict) and nfc.get("v") is True
             and _measured(nfc.get("e"), 0, 0xffffffff)):
         observed["nfc"] = {"events": nfc["e"]}
-    return observed
+    return _with_aux_availability(observed)
 
 
 def _ground_power_status(result: dict) -> dict | None:
@@ -749,9 +811,20 @@ def _ground_latest_pickup(result: dict) -> dict | None:
     state = result.get("state")
     if state not in ("queued", "running", "succeeded", "failed", "cancelled"):
         state = "unknown"
-    return {"source": "mac_pickup_job",
+    fact = {"source": "mac_pickup_job",
             "state": state if result.get("available") is True else "none",
             "physical_grasp_verified": False}
+    if fact["state"] == "succeeded":
+        # Only the completed Job result identifies the target. The latest
+        # success says nothing about a pickup of the other object.
+        details = result.get("result")
+        target = details.get("target") if isinstance(details, dict) else None
+        supported = ("key", "candy")
+        if target not in supported or result.get("target", target) != target:
+            target = "unknown"
+        fact["target"] = target
+        fact["unconfirmed_targets"] = [name for name in supported if name != target]
+    return fact
 
 
 def _blocked_host_stop_fact(raw: object) -> dict | None:
@@ -828,7 +901,8 @@ def _ground_voice_context(result: dict) -> dict | None:
             "private_memory_generation": revision,
             "recollections": [],
             "available": False,
-            "reason": "no_matching_retained_memory",
+            "reason": ("no_matching_retained_human_statement"
+                       if result.get("speech_scope") == "human" else "no_matching_retained_memory"),
         }
     recollections = []
     limit = 3 if result.get("retrieval") == "topic" else 2
@@ -986,10 +1060,30 @@ def fuel_sample_fresh(
     """True only when WROOM age + transport/model/queue/sleep < max_age_s."""
     if not _valid_clock(source_age_s) or not _valid_clock(max_age_s):
         return False
+    if now_mono is None:
+        now_mono = time.monotonic()
+    if started_cont is not None and now_cont is None:
+        now_cont = continuous_monotonic()
     elapsed = elapsed_with_sleep(
         started_mono, started_cont, now_mono=now_mono, now_cont=now_cont,
     )
-    return elapsed is not None and (source_age_s + elapsed) < max_age_s
+    if elapsed is None or source_age_s + elapsed >= max_age_s:
+        return False
+    # Clock subtraction can round the exact expiry down. Also compare both
+    # absolute deadlines using the gauge's original millisecond precision.
+    remaining = (max_age_s * 1000 - source_age_s * 1000) / 1000
+    return now_mono < started_mono + remaining and (
+        started_cont is None or now_cont < started_cont + remaining
+    )
+
+
+def recheck_nose_reading(fact: dict, timing: tuple[float, float, float] | None) -> None:
+    """Keep the raw count only if its original receipt survived the scene wait."""
+    if timing is not None and fuel_sample_fresh(*timing, max_age_s=0.350):
+        fact.pop("available", None)
+    else:
+        fact["as5600_nose"] = {"available": False}
+        _with_aux_availability(fact)
 
 
 def strip_expired_fuel_from_fact(fact: dict) -> dict:
@@ -1000,18 +1094,8 @@ def strip_expired_fuel_from_fact(fact: dict) -> dict:
             "available": False,
             "stale_reading_discarded": True,
         }
-    obs = fact.get("observed")
-    if isinstance(obs, dict) and "fuel_gauge" in obs:
-        trimmed_obs = {k: v for k, v in obs.items() if k != "fuel_gauge"}
-        if not trimmed_obs:
-            return {
-                "source": "wroom_fuel_gauge",
-                "available": False,
-                "stale_reading_discarded": True,
-            }
-        updated = dict(fact)
-        updated["observed"] = trimmed_obs
-        return updated
+    if fact.get("source") == _AUX_SOURCE and "fuel_gauge" in fact:
+        return _with_aux_availability({k: v for k, v in fact.items() if k != "fuel_gauge"})
     return fact
 
 
@@ -1026,17 +1110,16 @@ def _synthetic_fuel_receipt(facts: list[dict]) -> dict | None:
             mv = fact.get("cell_mv")
             if type(pct) in (int, float) and math.isfinite(pct) and type(mv) is int:
                 data["fuel_gauge"] = {"soc_centi": round(pct * 100), "cell_mv": mv}
-        obs = fact.get("observed")
-        if isinstance(obs, Mapping):
-            fg = obs.get("fuel_gauge")
+        elif fact.get("source") == _AUX_SOURCE:
+            fg = fact.get("fuel_gauge")
             if isinstance(fg, Mapping):
                 soc = fg.get("reported_soc_centi")
                 mv = fg.get("reported_cell_mv")
                 if type(soc) is int and type(mv) is int:
                     data["fuel_gauge"] = {"soc_centi": soc, "cell_mv": mv}
-            sht = obs.get("sht41")
-            if isinstance(sht, Mapping) and type(sht.get("rh_centi")) is int:
-                data["sht41"] = {"rh_centi": sht["rh_centi"]}
+            sht = fact.get("sht41")
+            if isinstance(sht, Mapping) and type(sht.get("humidity_centi")) is int:
+                data["sht41"] = {"rh_centi": sht["humidity_centi"]}
     if not data:
         return None
     return {

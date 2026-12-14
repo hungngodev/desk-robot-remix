@@ -302,10 +302,11 @@ class CameraFrameHub:
             self._room_listener_ref = _purge_revoked_room
 
     def _sync_room_consent(self) -> tuple[bool, int | None]:
-        """Purge cached shared room observation on consent revocation or grant turnover."""
+        """Purge a cached observation after consent or USB connection turnover."""
         allowed, grant = self._room_grant()
         if self._shared_room is not None and (
             not allowed or grant != self._shared_room_grant
+            or self._shared_room_epoch != self._room_connection_epoch
         ):
             self._shared_room = None
             self._shared_room_grant = None

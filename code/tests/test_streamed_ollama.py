@@ -267,9 +267,8 @@ async def test_partially_transmitted_stream_is_private_and_labeled_uncertain(
     assert memory.recent("robot-02") == []
     # A later model may know what was SENT without being told the peer heard.
     reloaded = Conversation(settings, Chat(), Speaker(), memory=memory)
-    assert "playback unverified" in reloaded._persona_with_memory(
-        settings.robot("robot-01")
-    )
+    persona, _ = reloaded._persona_with_memory(settings.robot("robot-01"))
+    assert "playback unverified" in persona
 
 
 async def test_cancelled_stream_keeps_only_completed_sends_for_speaker_owner(

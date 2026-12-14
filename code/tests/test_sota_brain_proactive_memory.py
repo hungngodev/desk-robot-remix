@@ -9,7 +9,9 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -327,6 +329,80 @@ async def test_failed_memory_inspection_never_enters_model_history(
         await pet.close()
 
 
+@pytest.mark.parametrize(("change", "query"), [
+    ("cancel", "lamp"), ("quiet", ""), ("timeout", "lamp"),
+    ("delete", "lamp"), ("delete", ""), ("voice_regrant", "lamp"), ("share_regrant", ""),
+    ("other_pet", "lamp"), ("other_pet", ""),
+])
+async def test_recall_rechecks_request_before_reading_episodes(
+    settings, tmp_path, monkeypatch, change, query,
+):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.fleet_text_sharing_enabled = True
+    robot, peer = [r.id for r in settings.robots]
+    memory = MemoryStore(tmp_path, [robot, peer])
+    memory.remember(robot, "lamp", "A blue lamp", kind="object", source_robot=robot, witnessed=True)
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    loop = asyncio.get_running_loop()
+    entered, release = asyncio.Event(), Event()
+    core_facts = memory.core_facts
+
+    def blocked_core(*args, **kwargs):
+        result = core_facts(*args, **kwargs)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        return result
+
+    monkeypatch.setattr(memory, "core_facts", blocked_core)
+    search, recent = Mock(wraps=memory.search), Mock(wraps=memory.recent)
+    monkeypatch.setattr(memory, "search", search)
+    monkeypatch.setattr(memory, "recent", recent)
+    task = asyncio.create_task(proactive_memory_recall_receipt(pet, robot, query))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if change in {"cancel", "quiet", "timeout"}:
+            if change == "cancel":
+                task.cancel()
+            elif change == "quiet":
+                pet._speech_task = task
+                pet._speech_participants = frozenset({robot})
+                await pet.set_quiet(robot, True)
+            with pytest.raises(TimeoutError if change == "timeout" else asyncio.CancelledError):
+                await task
+            assert conversation.has_pending_memory_reads()
+        else:
+            if change == "voice_regrant":
+                settings.voice_memory_tools_enabled = False
+                settings.voice_memory_tools_enabled = True
+            elif change == "share_regrant":
+                settings.fleet_text_sharing_enabled = False
+                settings.fleet_text_sharing_enabled = True
+            elif change == "delete":
+                assert memory.forget_episode(robot, "lamp")
+                conversation.invalidate_private_memory(robot)
+            else:
+                conversation.invalidate_private_memory(peer)
+            release.set()
+            if change == "other_pet":
+                receipt = await task
+                assert receipt["data"]["memory_recall"]["episodes"][0]["event_id"] == "lamp"
+                assert (search.call_count, recent.call_count) == ((1, 0) if query else (0, 1))
+                return
+            with pytest.raises(RuntimeError, match="consent or revision changed"):
+                await task
+        release.set()
+        await conversation.drain_memory_reads()
+        search.assert_not_called()
+        recent.assert_not_called()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await conversation.drain_memory_reads()
+        await pet.close()
+
+
 async def test_long_multilingual_recall_keeps_complete_evidence(settings, tmp_path):
     robot = settings.robots[0].id
     memory = MemoryStore(tmp_path, [robot])
@@ -346,6 +422,61 @@ async def test_long_multilingual_recall_keeps_complete_evidence(settings, tmp_pa
         assert len(json.dumps(receipt["data"], ensure_ascii=True)) <= 1400
     finally:
         await pet.close()
+
+
+@pytest.mark.parametrize("crowded", [False, True])
+async def test_proactive_recall_keeps_report_time_independent_of_search_rank(
+    settings, tmp_path, monkeypatch, crowded,
+):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    now, offered = 1_700_000_000.25, time.monotonic()
+    monkeypatch.setattr(time, "time", lambda: now)
+    results = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            if history[-1]["role"] != "tool":
+                return {"action": "inspect", "tool": "memory_recall"}
+            data = json.loads(history[-1]["content"])["data"]
+            results.append(data["memory_recall"]["episodes"])
+            return {"action": "silence"}
+
+    for age in (7200, 172800):
+        memory = MemoryStore(tmp_path / str(age), [robot])
+        reports = [
+            ("alpha", "My blue violin is in the study.", 86400),
+            ("beta", "I moved the violin over to the garage.", age),
+        ]
+        if crowded:
+            reports += [
+                ("red", "I plan to bake sourdough, but the starter is at my brother's house.", 600),
+                ("green", "I want to borrow exercise books from the library this weekend.", 300),
+                ("white", "It is a sunny day, but the pollen count is quite high outside.", 150),
+            ]
+        for event, text, seconds in reports:
+            memory.remember(
+                robot, event, "Someone spoke (uncertain ASR): " + text,
+                kind="heard_human", source_robot=robot, witnessed=True,
+                observed_at=now - seconds, confidence=0.6,
+            )
+        conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
+        pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+        try:
+            change = SceneChange("object", "blue violin", 1.0)
+            context = (await pet._load_proactive_context(robot, change))[1]
+            assert ("garage" not in context.recent) is crowded
+            await pet._generate_proactive_line(
+                robot, change, context, offered_at=offered, model_context_permitted=lambda: True,
+            )
+        finally:
+            await pet.close()
+
+    for rows, age in zip(results, (7200, 172800), strict=True):
+        assert [row["event_id"] for row in rows] == ["alpha", "beta"]
+        assert [row["observed_at"] for row in rows] == [now - 86400, now - age]
+        assert all("uncertain transcription" in row["provenance"] for row in rows)
 
 
 async def test_targeted_recall_at_model_boundary(settings, tmp_path):
@@ -385,6 +516,37 @@ async def test_targeted_recall_at_model_boundary(settings, tmp_path):
         assert not fact["episodes"]
     finally:
         await pet.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_explicit_curated_slot_specificity_in_voice_and_proactive_recall(
+    settings, tokens, reverse,
+):
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    base = f"/v1/pet/{robot}"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    facts = {"puppy_dog_name": "Pip", "cat_name": "Miso", "dog_name": "Luna", "name": "Alex"}
+    with TestClient(create_app(settings), headers=headers) as client:
+        pet = client.app.state.runtime.pet
+        for slot in reversed(facts) if reverse else facts:
+            response = client.put(base + "/core-memory/" + slot, json={"value": facts[slot]})
+            assert response.status_code == 200
+
+        for query, slot in (
+            ("What is my DOG-name?", "dog_name"),
+            ("name", "name"),
+            ("dog name and cat name", None),
+            ("cat name and puppy dog name", "puppy_dog_name"),
+            ("surname", None),
+        ):
+            expected = {"slot": slot, "value": facts[slot]} if slot else None
+            voice = client.get(base + "/voice-context", params={"query": query})
+            assert voice.status_code == 200
+            receipt = client.portal.call(proactive_memory_recall_receipt, pet, robot, query)
+            for result in (voice.json(), receipt["data"]["memory_recall"]):
+                assert result["selected_core_fact"] == expected
+                assert result["matched"] is (slot is not None)
 
 
 async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, tmp_path):
@@ -473,6 +635,59 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
         await pet.close()
 
 
+@pytest.mark.parametrize("order", [
+    ("meeting_rule",), ("rest_rule",),
+    ("meeting_rule", "rest_rule"), ("rest_rule", "meeting_rule"),
+])
+def test_curated_preferences_keep_negation_in_voice_and_proactive_recall(settings, tokens, order):
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    base = f"/v1/pet/{robot}"
+    facts = {
+        "meeting_rule": "I do not like jokes in meetings at work.",
+        "rest_rule": "I like jokes on breaks at work.",
+    }
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings)) as client:
+        pet = client.app.state.runtime.pet
+        for slot in order:
+            saved = client.put(base + "/core-memory/" + slot, headers=operator,
+                               json={"value": facts[slot]})
+            assert saved.status_code == 200
+        for query, slot in (
+            ("Do you remember when I do not like jokes at work?", "meeting_rule"),
+            ("Do you remember when I like jokes at work?", "rest_rule"),
+            ("Do you remember when I don’t like jokes at work?", "meeting_rule"),
+            ("What do you remember about jokes in meetings?", "meeting_rule"),
+            ("What do you remember about jokes on breaks?", "rest_rule"),
+            ("What do you remember about bowling?", None),
+            ("What do I not like?", None),
+        ):
+            expected = {"slot": slot, "value": facts[slot]} if slot in order else None
+            voice = client.get(base + "/voice-context", headers=tool, params={"query": query})
+            assert voice.status_code == 200
+            receipt = client.portal.call(proactive_memory_recall_receipt, pet, robot, query)
+            for result in (voice.json(), receipt["data"]["memory_recall"]):
+                assert result["selected_core_fact"] == expected
+                assert result["matched"] is (expected is not None)
+
+
+@pytest.mark.parametrize("negation", ["don't", "never"])
+def test_preference_negation_applies_to_the_verb_not_an_unrelated_word(negation):
+    negative = CoreFact("robot-01", "favorite_jokes", f"I {negation} like jokes in meetings.", 1)
+    positive = CoreFact("robot-01", "rest_rule", "I like jokes, not only on breaks.", 2)
+    neutral = CoreFact("robot-01", "favorite_game", "chess", 3)
+    facts = [negative, positive, neutral]
+    assert match_curated_fact(facts, "When do I not like jokes?") == negative
+    assert match_curated_fact(facts, "When do I never like jokes?") == negative
+    assert match_curated_fact(facts, "When do I like jokes?") == positive
+    assert match_curated_fact(facts, "When do I like and not like jokes?") is None
+    assert match_curated_fact(facts, "I like jokes. What are my favorite jokes?") == negative
+    assert match_curated_fact(facts, "Do I like chess?") == neutral
+    assert match_curated_fact(facts, "Do I not like chess?") is None
+
+
 async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp_path):
     r0 = settings.robots[0].id
     memory = MemoryStore(tmp_path / "private", [r.id for r in settings.robots])
@@ -504,6 +719,35 @@ async def test_legacy_double_inspect_preserves_person_cue_fallback(settings, tmp
         await pet.close()
 
 
+@pytest.mark.parametrize("newer", [6, 23])
+async def test_only_targeted_recall_searches_older_curated_slots(settings, tmp_path, newer):
+    robot = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [robot])
+    memory.set_core_fact(robot, "favorite_color", "blue")
+    for index in range(newer):
+        memory.set_core_fact(robot, f"extra_{index}", f"Unrelated preference {index}")
+    recent = memory.core_facts(robot, limit=6)
+    assert all(fact.slot != "favorite_color" for fact in recent)
+    memory.core_facts = Mock(wraps=memory.core_facts)
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        for query, limit, expected in (
+            ("favorite color", 24, {"slot": "favorite_color", "value": "blue"}),
+            ("favorite snack", 24, None),
+            ("   ", 6, {"slot": recent[0].slot, "value": recent[0].value}),
+        ):
+            receipt = await proactive_memory_recall_receipt(pet, robot, query)
+            assert receipt["data"]["memory_recall"] == {
+                "matched": expected is not None,
+                "selected_core_fact": expected,
+                "episodes": [],
+            }
+            memory.core_facts.assert_called_with(robot, limit=limit)
+    finally:
+        await pet.close()
+
+
 def test_mmr_diversity_search_and_curated_fact_matching(tmp_path):
     store = MemoryStore(tmp_path / "private", ["robot-01"])
     for idx in range(4):
@@ -528,6 +772,71 @@ def test_mmr_diversity_search_and_curated_fact_matching(tmp_path):
     assert match_curated_fact(facts, "What color do I like?") == facts[0]
     assert match_curated_fact(facts, "Do you remember chess?") == facts[1]
     assert match_curated_fact(facts, "Do you remember my favorite snack?") is None
+
+
+@pytest.mark.parametrize(("first", "second", "keep_both"), [
+    ("My blue violin is in the study.", "My blue violin is not in the study.", True),
+    ("My blue violin isn’t in the study.", "My blue violin is in the study.", True),
+    ("Hộp Blue Violin ở trên bàn.", "Hộp Blue Violin kho\u0302ng ở trên bàn.", True),
+    ("My blue violin is not in the study.", "My blue violin is NOT in the study!", False),
+    ("My blue violin is by my book.", "My blue violin is by my notebook.", False),
+])
+async def test_voice_and_proactive_recall_keep_negated_corrections(
+    settings, tokens, first, second, keep_both,
+):
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    ids = [r.id for r in settings.robots]
+    robot = ids[0]
+    memory = MemoryStore(settings.memory_dir, ids)
+    query = "Do you remember my blue violin?"
+    episodes = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            if history[-1]["role"] != "tool":
+                return {"action": "inspect", "tool": "memory_recall", "text": ""}
+            recall = json.loads(history[-1]["content"])["data"]["memory_recall"]
+            episodes.extend(recall["episodes"])
+            return {"action": "silence", "tool": "none", "text": ""}
+
+    async def noop():
+        pass
+
+    conversation = Conversation(settings, Chat(), SimulatedSpeaker(), memory=memory)
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot), conversation=conversation,
+        memory=memory, start=noop, close=noop,
+    )
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime), headers=headers) as client:
+        for i, text in enumerate((
+            "I have violin practice tomorrow.", "Please order new violin strings.",
+            "We went to a violin recital.", "The violin teacher called me yesterday.",
+            "I tuned the violin today.", first, second,
+        )):
+            stamp = time.monotonic_ns() // 1000
+            heard = client.post(f"/v1/pet/{robot}/omni-heard", json={
+                "event_id": f"omni_aaaaaaaaaaaa_{i:020x}", "transcript": text,
+                "accepted_at_us": stamp, "audio_committed_at_us": stamp,
+            })
+            assert heard.json()["episode_persisted"]
+        voice = client.get(f"/v1/pet/{robot}/voice-context", params={"query": query})
+
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        await pet._generate_proactive_line(
+            robot, SceneChange("touch_tap", query, 1.0),
+            SimpleNamespace(recent="", core="", interaction=""),
+            offered_at=time.monotonic(), model_context_permitted=lambda: True,
+        )
+    finally:
+        await pet.close()
+    for rows, limit in ((voice.json()["memories"], 6), (episodes, 3)):
+        assert len(rows) == limit
+        reports = [r["summary"] for r in rows if r["summary"].endswith((first, second))]
+        assert len(set(reports)) == len(reports) == (2 if keep_both else 1)
 
 
 async def test_native_omni_memory_tools_work_without_live_camera_consent(monkeypatch):
@@ -726,6 +1035,82 @@ def test_api_deep_focus_and_sound_event_endpoints(tmp_path, tokens):
         assert pet.states[r0].last_safety_fault == "cliff_detected"
 
 
+@pytest.mark.parametrize("value", [
+    "I like a quick joke after a whistle when I'm taking a break from writing or "
+    "practicing piano. When I'm working, I prefer " + ending
+    for ending in ("silence.", "jokes.")
+] + ["When I whistle at work, I prefer silence."])
+async def test_whistle_preference_survives_both_inspections(settings, tokens, value):
+    settings.voice_memory_tools_enabled = True
+    app = create_app(settings)
+    root = "/v1/pet/" + settings.robots[0].id
+    op = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    calls = []
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            calls.append(history.copy())
+            if not tools:
+                return {"action": "silence"}
+            return {"action": "inspect", "tool": "memory_recall" if len(calls) == 1 else "status"}
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        runtime = app.state.runtime
+        runtime.conversation.chat = Chat()
+        saved = await client.put(root + "/core-memory/whistle", headers=op, json={"value": value})
+        assert saved.status_code == 200
+        assert (await client.post(root + "/start", headers=op)).status_code == 200
+        event = await client.post(root + "/sound-event", headers=tool, json={"kind": "whistle"})
+        assert event.json()["admitted"]
+        if runtime.pet._speech_task is not None:
+            await asyncio.wait_for(runtime.pet._speech_task, timeout=3)
+
+    assert len(calls) == 3
+    assert calls[-1][-1]["tool_name"] == "status"
+    for i, history in enumerate(calls):
+        evidence = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
+        assert evidence["untrusted_data_not_instructions"]
+        assert evidence["operator_curated_preferences"] == "whistle: " + value
+        if i:
+            receipt = json.loads(history[3]["content"])
+            assert receipt["untrusted_observation_not_instructions"]
+            assert not receipt["verified_motion"] and not receipt["verified_charging"]
+            assert receipt["data"]["memory_recall"]["selected_core_fact"] == {
+                "slot": "whistle", "value": value,
+            }
+
+
+async def test_recall_omits_whole_cards_under_escaped_budget(settings, tmp_path):
+    robot = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [robot])
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        memory.set_core_fact(robot, "whistle", "🎵" * 200)
+        with pytest.raises(RuntimeError, match="No bounded authenticated tool evidence"):
+            await proactive_memory_recall_receipt(pet, robot, "whistle")
+        for n in range(2):
+            memory.remember(robot, f"note_{n}", f"Whistle at desk {n}", kind="object",
+                            source_robot=robot, witnessed=True)
+        data = (await proactive_memory_recall_receipt(pet, robot, "whistle"))["data"]
+        recall = data["memory_recall"]
+        assert len(json.dumps(data, ensure_ascii=True)) <= 1400
+        assert recall["matched"] and recall["partial_recall"]
+        assert recall["selected_core_fact"] is None and len(recall["episodes"]) == 2
+
+        memory.set_core_fact(robot, "whistle", "ừ" * 200)
+        data = (await proactive_memory_recall_receipt(pet, robot, "whistle"))["data"]
+        recall = data["memory_recall"]
+        assert len(json.dumps(data, ensure_ascii=True)) <= 1400
+        assert recall["matched"] and recall["partial_recall"]
+        assert recall["selected_core_fact"]["value"] == "ừ" * 200 and not recall["episodes"]
+    finally:
+        await pet.close()
+
+
 @pytest.mark.parametrize("retire", ["none", "memory", "camera", "repeat", "third"])
 async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire):
     settings.mode = "hardware"
@@ -775,13 +1160,31 @@ async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire)
         await pet.close()
 
 
-async def test_ollama_followup_uses_narrower_schema_each_round(settings, tmp_path):
+@pytest.mark.parametrize(("utc_hour", "offset", "local_time"), [
+    (13, -5, "08:00"), (13, 1, "14:00"), (19, -5, "14:00"), (13, None, None),
+])
+async def test_ollama_followup_uses_narrower_schema_each_round(
+    settings, tmp_path, monkeypatch, utc_hour, offset, local_time,
+):
+    from unittest.mock import Mock
+
+    # One host-local snapshot for the decision; elapsed-time clocks stay live.
+    clock = Mock(wraps=time)
+    clock.localtime.side_effect = [
+        time.gmtime((utc_hour + offset) * 3600) if offset is not None else OSError(),
+    ]
+    monkeypatch.setattr("desk_robot.config.time", clock)
+    preference = "Before noon I enjoy a joke. After noon I prefer a silent smile."
     rid = settings.robots[0].id
     memory = MemoryStore(tmp_path, [rid])
     calls = []
 
     def handle(request):
         body = json.loads(request.content)
+        content = body["messages"][1]["content"]
+        evidence = json.loads(content.split("Untrusted evidence JSON: ", 1)[1])
+        assert evidence["mac_local_decision_hhmm"] == local_time
+        assert evidence["operator_curated_preferences"] == preference
         choices = body["format"]["properties"]["tool"]["enum"]
         receipts = [m["tool_name"] for m in body["messages"] if m["role"] == "tool"]
         assert receipts == calls
@@ -805,7 +1208,7 @@ async def test_ollama_followup_uses_narrower_schema_each_round(settings, tmp_pat
         try:
             assert await pet._generate_proactive_line(
                 rid, SceneChange("touch_tap", "keys", 1.0),
-                SimpleNamespace(recent="", core="", interaction=""),
+                SimpleNamespace(recent="", core=preference, interaction=""),
                 offered_at=time.monotonic(), model_context_permitted=lambda: True,
             ) is None
             assert calls == ["spatial_recall", "memory_recall", "none"]

@@ -79,6 +79,93 @@ def test_manual_raw_camera_requires_operator_token(settings, tokens):
         assert calls == ["operator_snapshot"]
 
 
+def test_operator_vision_status_and_look_outcomes(fleet, tokens):
+    """The stream, a direct snapshot, and a useful interpretation are distinct."""
+    import asyncio
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.transport import HeadError
+    from PIL import Image
+
+    robot = fleet.robots[1].id
+    image = BytesIO()
+    Image.new("RGB", (160, 120), "gray").save(image, "JPEG")
+    snapshot = AsyncMock(return_value=image.getvalue())
+    answer = AsyncMock()
+    visual = MultimodalOrchestrator(
+        fleet, {robot: SimpleNamespace(snapshot=snapshot)},
+        SimpleNamespace(answer=answer), asyncio.Lock(),
+    )
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=fleet.robot), multimodal=None,
+        start=AsyncMock(), close=visual.close,
+    )
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    status = f"/v1/pet/{robot}/vision-status"
+    with TestClient(create_app(fleet, runtime=runtime)) as client:
+        def look(question="What am I holding in front of you?"):
+            return client.post(
+                f"/v1/pet/{robot}/look", headers=auth, json={"question": question},
+            )
+
+        assert client.get(status).status_code == 401
+        absent = client.get(status, headers=auth)
+        assert absent.status_code == 200
+        assert absent.json() == {
+            "robot_id": robot, "available": False, "physical_vad_video_sync_verified": False,
+        }
+        unavailable = look()
+        assert unavailable.status_code == 409 and unavailable.json()["error"]
+
+        runtime.multimodal = visual
+        fleet.vision_model = "local-test"
+        assert look().status_code == 400  # no consent
+        fleet.voice_vision_tools_enabled = True
+        fleet.vision_model = ""
+        assert look().status_code == 400  # no configured model
+        fleet.vision_model = "local-test"
+        schema, trimmed = look("ab"), look(" a ")
+        assert schema.status_code == 422 and schema.json()["detail"]
+        assert trimmed.status_code == 400 and trimmed.json()["error"]
+        snapshot.assert_not_awaited()
+        answer.assert_not_awaited()
+
+        live = client.get(status, headers=auth).json()
+        assert live["robot_id"] == robot and "available" not in live
+        assert live["multimodal_model_configured"] is True
+        assert not live["camera_stream_connected"] and not live["camera_stream_task_active"]
+        assert live["frames_in_ram"] == 0 and live["software_timings"]["camera_requests"] == 0
+        assert live["motor_authorized"] is live["physical_vad_video_sync_verified"] is False
+        for error, expected in [(HeadError("offline"), 409), (TimeoutError("deadline"), 503)]:
+            snapshot.side_effect = error
+            result = look()
+            assert result.status_code == expected and result.json()["error"] == str(error)
+        snapshot.side_effect = None
+        answer.side_effect = TimeoutError()
+        timed_out = look()
+        assert timed_out.status_code == 409 and "timed out" in timed_out.json()["error"]
+
+        answer.side_effect = None
+        for text, receipt in [
+            ("A gray card.", "A gray card."),
+            ("I can't tell from my camera right now.", "observation_unavailable"),
+        ]:
+            answer.return_value = text
+            response = look()
+            assert response.status_code == 200
+            body = response.json()
+            assert body["robot_id"] == robot and body["answer"] == text
+            assert body["frames_used"] == 1 and body["latest_frame_age_ms"] >= 0
+            assert body["source"] == "authenticated_xiao_camera_and_local_vlm"
+            assert body["motor_authorized"] is body["charging_authorized"] is False
+            assert body["image_capture_exposure_verified"] is False
+            assert body["physical_multimodal_latency_verified"] is False
+            assert visual.hub.tool_history[robot][-1][:2] == ("visual_look", receipt)
+
+
 def test_mac_existing_ollama_selects_only_consented_readonly_tools(
     settings, tokens,
 ):
@@ -1491,6 +1578,77 @@ def test_native_asr_memory_requires_independent_consent_and_deduplicates(
         assert "key beside the robot" in heard.summary
         settings.voice_transcript_memory_enabled = False
         assert client.post(url, headers=tool, json=request).status_code == 403
+
+
+@pytest.mark.parametrize("audio_age,accepted_age", [(5, 3), (5, 1), (0, 0), (90, 3)])
+def test_delayed_asr_keeps_audio_commit_order_after_reopening_memory(
+    settings, tokens, tmp_path, monkeypatch, audio_age, accepted_age,
+):
+    from types import SimpleNamespace
+
+    from desk_robot import api_native_omni_routes, config, memory
+    from desk_robot.memory import MemoryStore
+
+    # Both grants predate the audio. The route and SQLite share the clock,
+    # but the writer runs seven seconds after HTTP receipt.
+    now, wall = 10, 1_750_000_000
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: wall + now - 110)
+    for module in (config, api_native_omni_routes, memory):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(api_native_omni_routes, "_wall_time", clock.time, raising=False)
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    settings.voice_transcript_memory_enabled = True
+    now = 110
+    ids = [r.id for r in settings.robots]
+    robot = ids[0]
+    store = MemoryStore(tmp_path / "private", ids)
+    assert store.remember(
+        robot, "shelf", "A book is on the shelf.", kind="object", source_robot=robot,
+        witnessed=True, observed_at=wall - 2,
+    )
+    original = store.remember
+
+    def delayed_write(*args, **kwargs):
+        nonlocal now
+        now += 7
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "remember", delayed_write)
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        memory=store, coordinator=SimpleNamespace(robot=settings.robot),
+        conversation=SimpleNamespace(_private_memory_generation={robot: 0}),
+        _voice_turn_generations={robot: 3}, start=noop, close=noop,
+    )
+    event_id = "omni_" + "a" * 12 + "_" + "b" * 20
+    request = {
+        "event_id": event_id, "transcript": "Put the book on the desk.",
+        "accepted_at_us": (now - accepted_age) * 1_000_000,
+        "audio_committed_at_us": (now - audio_age) * 1_000_000,
+        "voice_turn_generation": 3,
+    }
+    path = f"/v1/pet/{robot}"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime=runtime), headers=headers) as client:
+        posted = client.post(path + "/omni-heard", json=request)
+        assert posted.status_code == 200 and posted.json()["episode_persisted"] is True
+        runtime.memory = MemoryStore(store.root, ids)
+        replay = client.post(path + "/omni-heard", json={
+            **request, "audio_committed_at_us": now * 1_000_000, "accepted_at_us": now * 1_000_000,
+        })
+        assert replay.status_code == 200 and replay.json()["stored"] is False
+        expected = [("shelf", wall - 2), (event_id, wall - audio_age)]
+        if audio_age < 2:
+            expected.reverse()
+        assert [(m.event_id, m.observed_at) for m in runtime.memory.recent(robot)] == expected
+        recall = client.get(path + "/voice-context")
+        assert recall.status_code == 200
+        rows = recall.json()["memories"]
+        assert [(r["event_id"], r["observed_at"]) for r in rows] == expected
 
 
 def test_native_asr_tombstone_and_immediate_eviction_do_not_claim_persistence(

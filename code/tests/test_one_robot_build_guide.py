@@ -9,20 +9,96 @@ import sys
 from pathlib import Path
 
 import pytest
+from handbook_links import _assert_local_link
 
 ROOT = Path(__file__).resolve().parents[2]
 GUIDE = ROOT / "docs/guides/one-complete-robot.md"
 
 
-def test_one_complete_robot_guide_is_discoverable_and_links_real_files():
-    text = GUIDE.read_text(encoding="utf-8")
-    assert "one-complete-robot.md" in (ROOT / "README.md").read_text()
-    assert "guides/one-complete-robot.md" in (ROOT / "docs/README.md").read_text()
-    for target in re.findall(r"\]\(([^)]+)\)", text):
-        if target.startswith(("https://", "http://")):
+def test_one_complete_robot_guide_is_discoverable():
+    for readme in (ROOT / "README.md", ROOT / "docs/README.md"):
+        target = GUIDE.relative_to(readme.parent).as_posix()
+        assert f"]({target})" in readme.read_text(encoding="utf-8")
+
+
+_GATE = "../hardware/one-robot-power-gate.md#staged-connector-level-first-power-preflight-checklist"
+_CAMERA = "interfaces.md#head-http-api-port-8081"
+_CENTERING = "build.md#center-the-two-hornless-mg90s-before-measuring-installed-lift-travel"
+_CONSENT = "sense-aec-port.md#authenticated-one-shot-sense-microphonereference-capture"
+
+
+def _assert_guide_links(caller, required):
+    links = set(re.findall(r"\]\(([^)\n]+)\)", caller.read_text(encoding="utf-8")))
+    assert required <= links, f"Missing required links in {caller}: {required - links}"
+    for link in links:
+        if link.startswith(("https://", "http://")):
             continue
-        path = target.split("#", 1)[0]
-        assert path and (GUIDE.parent / path).is_file(), target
+        path, marker, _ = link.partition("#")
+        if path:
+            assert (caller.parent / path).is_file(), f"Missing file in {caller}: {link}"
+        if marker:
+            _assert_local_link(caller, link)
+
+
+@pytest.mark.parametrize("caller,required", [
+    (GUIDE.name, {"build.md", "imu-handling.md", "first-gripper-test.md",
+                  "force-feedback-gripper.md", "sense-aec-port.md"}),
+    ("build.md", {_GATE, _CAMERA, "firmware-foundation.md", "imu-handling.md",
+                  "first-gripper-test.md", "jaw-calibration-helper.md"}),
+    ("first-gripper-test.md", {
+        _CENTERING, "force-feedback-gripper.md", "../records/physical-trials.csv",
+        "../cad/originals/gripper/README.md", "../cad/remixes/gripper/README.md",
+        "../cad/originals/forklift/README.md", "../cad/FUSION_ONE_ROBOT_ASSEMBLY.md",
+        "../cad/remixes/gripper/servo_case_arm_repaired.stl",
+        "../cad/remixes/gripper/arm_rack_repaired.stl",
+    }),
+    ("force-feedback-gripper.md", {"jaw-calibration-helper.md"}),
+    ("jaw-calibration-helper.md", {"local-ai.md"}),
+    ("imu-handling.md", {"local-ai.md"}),
+    ("audio-barge-in.md", {_CONSENT}),
+    ("sense-aec-port.md", {"audio-barge-in.md"}),
+])
+def test_builder_guides_link_to_required_steps(caller, required):
+    _assert_guide_links(GUIDE.with_name(caller), required)
+
+
+@pytest.mark.parametrize("link", [_GATE, _CAMERA, _CENTERING, _CONSENT])
+def test_builder_sections_reject_stale_fragments(tmp_path, link):
+    caller = tmp_path / "guides" / "caller.md"
+    caller.parent.mkdir()
+    caller.write_text(f"[steps]({link})", encoding="utf-8")
+    path = link.partition("#")[0]
+    target = caller.parent / path
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes((GUIDE.parent / path).read_bytes())
+    _assert_guide_links(caller, {link})
+    target.write_text("## Renamed section\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="Broken anchor"):
+        _assert_guide_links(caller, {link})
+
+
+@pytest.mark.parametrize("target", [
+    "build.md", "arm_rack_repaired.stl", "force-feedback-gripper.md",
+    "jaw-calibration-helper.md", "local-ai.md", "audio-barge-in.md",
+])
+def test_builder_steps_require_the_link_and_a_file(tmp_path, target):
+    guide = tmp_path / "caller.md"
+    required = {target}
+    guide.write_text(f"[steps]({target})", encoding="utf-8")
+    destination = tmp_path / target
+    with pytest.raises(AssertionError, match="Missing file"):
+        _assert_guide_links(guide, required)
+    destination.mkdir()
+    with pytest.raises(AssertionError, match="Missing file"):
+        _assert_guide_links(guide, required)
+    destination.rmdir()
+    destination.touch()
+    (tmp_path / "other.md").touch()
+    _assert_guide_links(guide, required)
+    for text in (target, "[steps](other.md)"):
+        guide.write_text(text, encoding="utf-8")
+        with pytest.raises(AssertionError, match="Missing required"):
+            _assert_guide_links(guide, required)
 
 
 def test_builder_guide_does_not_claim_unqualified_power_or_print_release():

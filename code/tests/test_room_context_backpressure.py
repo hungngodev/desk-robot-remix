@@ -1,7 +1,10 @@
 """Latest-only shared room context cannot monopolize the realtime Mac loop."""
 from __future__ import annotations
 
+import asyncio
 import threading
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -209,6 +212,90 @@ def test_room_delivery_preserves_original_epochs(monkeypatch, boundary, change):
     runtime._queue_room_observation(loop, room(2))
     loop.callbacks.pop()()
     assert hub.shared_room.seq == 2
+
+
+@pytest.mark.parametrize("cleared", [False, True])
+def test_room_outage_requires_a_new_admitted_stamp(monkeypatch, cleared):
+    runtime, _ = make_runtime()
+    runtime.settings = SimpleNamespace(
+        mode="hardware", room_station_context_enabled=True, room_station_consent_generation=1,
+    )
+    hub = CameraFrameHub(["robot-01"], room_settings=runtime.settings)
+    runtime.multimodal = SimpleNamespace(hub=hub)
+    loop = QueuedLoop()
+    now = time.monotonic()
+
+    def deliver(sample):
+        runtime._queue_room_observation(loop, sample)
+        loop.callbacks.pop()()
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private room reading")
+
+    first = replace(room(1), received_at=now - 2)
+    fresh = replace(room(2), received_at=now - 1)
+    deliver(first)
+    with monkeypatch.context() as patch:
+        patch.setattr(hub, "remember_room", fail)
+        deliver(fresh)
+    assert runtime._room_context_outage_active
+    deliver(first)  # Equal timestamp: the prior stamp is not a new acceptance.
+    assert runtime._room_context_outage_active
+    deliver(fresh)
+    assert not runtime._room_context_outage_active
+
+    invalidate = hub.invalidate_room
+
+    def interrupted_disconnect(*, epoch):
+        if cleared:
+            invalidate(epoch=epoch)
+        raise RuntimeError("private room reading")
+
+    runtime._queue_room_observation(loop, fresh)
+    monkeypatch.setattr(hub, "invalidate_room", interrupted_disconnect)
+    runtime._on_room_disconnect()
+    loop.callbacks.pop()()
+    assert runtime.room_context_failures == 2
+    assert runtime._room_context_outage_active
+    assert hub.shared_room is None
+    assert hub.admitted_room_stamp() is None
+    assert hub.interaction_timeline("robot-01", now) == []
+    hub.remember_room(fresh, epoch=0)
+    assert hub.admitted_room_stamp() is None
+
+    runtime._queue_room_observation(loop, fresh)
+    runtime.settings.room_station_consent_generation += 1
+    loop.callbacks.pop()()  # A regrant cannot recover using the previous grant.
+    assert runtime._room_context_outage_active
+    assert hub.admitted_room_stamp() is None
+    deliver(replace(room(3), received_at=now - 30))
+    assert runtime._room_context_outage_active
+    deliver(replace(room(4), received_at=now))
+    assert hub.admitted_room_stamp() == (now, 1)
+    assert not runtime._room_context_outage_active
+
+
+@pytest.mark.parametrize("required", [False, True])
+async def test_failed_room_invalidation_does_not_mask_terminal_exit(monkeypatch, caplog, required):
+    runtime, _ = make_runtime()
+    runtime.settings.room_station_required = required
+
+    def fail(**kwargs):
+        raise RuntimeError("private room reading")
+
+    monkeypatch.setattr(runtime.multimodal.hub, "invalidate_room", fail, raising=False)
+    escalations = []
+    runtime._on_service_done = lambda label, task: escalations.append((label, task))
+    task = runtime._room_task = asyncio.get_running_loop().create_future()
+    task.set_result(None)
+    runtime._on_optional_room_service_done(task)
+    assert runtime._room_task is None
+    assert runtime.room_context_failures == 1
+    assert "private room reading" not in caplog.text
+    if required:
+        assert escalations == [("Shared room USB", task)]
+    else:
+        assert not escalations and runtime.room_station_degraded
 
 
 def test_room_disabled_flood_never_schedules_dispatch():

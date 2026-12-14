@@ -18,7 +18,7 @@ from .memory_worker import MemoryAdmissionController
 from .multimodal import MultimodalOrchestrator
 from .operations import bounded_head_reply as _bounded_head_reply
 from .pet import PetController
-from .room_station import RoomObservation, RoomSerialFeed
+from .room_station import RoomObservation, RoomSerialFeed, fresh_room_summary
 from .simulator import (
     SimulatedChat,
     SimulatedHead,
@@ -193,8 +193,33 @@ class Runtime:
             if (grant_generation is not None and grant_generation !=
                     getattr(self.settings, "room_station_consent_generation", None)):
                 return
-            self.multimodal.hub.remember_room(
-                observation, epoch=epoch, grant_generation=grant_generation,
+            hub = self.multimodal.hub
+            stamp = getattr(hub, "admitted_room_stamp", None)
+            recovering = getattr(self, "_room_context_outage_active", False) and callable(stamp)
+            previous = stamp() if recovering else None
+            hub.remember_room(observation, epoch=epoch, grant_generation=grant_generation)
+            if recovering:
+                # A rejected replay may have the exact same stamp as the cache.
+                admitted = stamp()
+                now = time.monotonic()
+                if (admitted != previous and admitted == (observation.received_at, epoch)
+                        and 0 <= now - observation.received_at <= 12
+                        and fresh_room_summary(observation, now=now) is not None):
+                    self._room_context_outage_active = False
+                    self._last_room_context_error_log_at = None
+
+    def _record_room_context_failure(self, exc: Exception) -> None:
+        self.room_context_failures = getattr(self, "room_context_failures", 0) + 1
+        now = time.monotonic()
+        last_log = getattr(self, "_last_room_context_error_log_at", None)
+        new_outage = not getattr(self, "_room_context_outage_active", False)
+        self._room_context_outage_active = True
+        if new_outage or last_log is None or now - last_log >= 10.0:
+            self._last_room_context_error_log_at = now
+            logging.getLogger(__name__).error(
+                "Room context consumer failed (%d total): %s",
+                self.room_context_failures,
+                type(exc).__name__,
             )
 
     def _on_room_disconnect(self) -> None:
@@ -206,7 +231,15 @@ class Runtime:
         multimodal = getattr(self, "multimodal", None)
         hub = getattr(multimodal, "hub", None)
         if hub is not None and hasattr(hub, "invalidate_room"):
-            hub.invalidate_room(epoch=epoch)
+            try:
+                hub.invalidate_room(epoch=epoch)
+            except Exception as exc:
+                self._record_room_context_failure(exc)
+                # A failed callback may already have advanced the hub. Fence
+                # cache reads without invoking it again or retiring two epochs.
+                previous = getattr(hub, "_room_connection_epoch", None)
+                if type(previous) is int and previous < epoch:
+                    hub._room_connection_epoch = epoch
 
     def _deliver_room_observation(self) -> None:
         """Consume the latest room measurement, not every intermediate sample.
@@ -238,27 +271,7 @@ class Runtime:
                     observation, epoch=conn_epoch, grant_generation=grant_generation,
                 )
             except Exception as exc:
-                # An optional context consumer must never fault the event-loop
-                # callback or prevent the next fresh USB observation arriving.
-                self.room_context_failures = getattr(self, "room_context_failures", 0) + 1
-                now = time.monotonic()
-                last_log = getattr(self, "_last_room_context_error_log_at", None)
-                new_outage = not getattr(self, "_room_context_outage_active", False)
-                self._room_context_outage_active = True
-                if (
-                    new_outage
-                    or last_log is None
-                    or now - last_log >= 10.0
-                ):
-                    self._last_room_context_error_log_at = now
-                    logging.getLogger(__name__).error(
-                        "Room context consumer failed (%d total): %s",
-                        self.room_context_failures,
-                        type(exc).__name__,
-                    )
-            else:
-                self._room_context_outage_active = False
-                self._last_room_context_error_log_at = None
+                self._record_room_context_failure(exc)
 
     def _queue_room_observation(self, loop, observation: RoomObservation) -> None:
         """Bound the USB-to-Mac handoff to one scheduled callback per runtime.

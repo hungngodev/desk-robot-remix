@@ -27,6 +27,13 @@ This uses generated camera images and mock conversation/speech, then reports
 utterances**, robot-01 through robot-05 twice. It does not run the real LLM/audio
 models or verify physical robot interaction.
 
+With one simulated robot, `demo` still reports the pickup result. It skips group
+chat and returns `"conversation": []` and `"conversation_skipped_reason": "single_robot"`.
+
+Check the exit code as well as the JSON. The demo exits 1 if pickup did not
+finish with verified simulated placement or the group did not complete all
+turns in order. A failed pickup still leaves the group transcript available for diagnosis.
+
 A session supports two to five distinct IDs. Defaults and hard limits are six
 utterances for two/three, eight for four, ten for five, with a five-minute overall
 timeout. One rolling five-minute allowance is shared by all group sessions,
@@ -69,29 +76,35 @@ serializes responses and applies spontaneous cooldown.
 
 ### Operator selected one event relay, recovered from historical PR #4
 
-With `fleet_text_sharing_enabled = true`, an operator may copy **one already
-witnessed text memory** to one named peer rather than relying only on the
-automatic fleet fanout. Reuse the existing Mac authenticated API; do not add
-another peer database, network bus, camera stream or speech worker.
+Use the private operator token on the Mac and the exact configured robot IDs.
+A model or tool token cannot read or share these memories. First list robot-01's
+recent text memories. Keep the URL quoted so zsh passes the query to curl.
 
 ```sh
-# List robot 01's recent private text memories to obtain an event ID.
-curl http://127.0.0.1:8765/v1/pet/robot-01/memories?limit=12 \
+curl --fail-with-body -sS 'http://127.0.0.1:8765/v1/pet/robot-01/memories?limit=12' \
   -H "Authorization: Bearer $DESK_ROBOT_API_TOKEN"
+```
 
-# Copy one already witnessed event to robot 03.
-curl -X POST http://127.0.0.1:8765/v1/pet/robot-01/share \
+Check `$?` immediately after **each** curl command, including group stop below.
+Only treat the JSON as a result if curl exits 0. On curl 7.76.0 or newer,
+`--fail-with-body` keeps the error body on HTTP failure. On older versions,
+replace `--fail-with-body -sS` with `-fsS`; errors omit the body.
+
+**Do not share** if the read failed or `records` is empty. Sharing requires
+`fleet_text_sharing_enabled = true`. For selective sharing with robot-03,
+also set `fleet_text_auto_fanout_enabled = false` as described above.
+Replace `<existing-event-id>` with an `event_id` from a record where
+`witnessed=true` and `source_robot` matches the sender (here `robot-01`).
+
+```sh
+curl --fail-with-body -sS -X POST 'http://127.0.0.1:8765/v1/pet/robot-01/share' \
   -H "Authorization: Bearer $DESK_ROBOT_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"to_robot":"robot-03","event_id":"<existing-event-id>"}'
 ```
 
-Supply an actual `event_id` from the operator-only read-only memories endpoint.
-It exposes bounded text and original source/witness tags, not JPEG or audio. An operator credential is mandatory; a model/tool
-token alone cannot share. Repeating the same event to that peer is idempotent:
-`stored=false` means no new copy was created. Each original local observation
-remains `witnessed=true` only for its own camera or touch; the recipient stores
-the same text, origin and observation timestamp with `witnessed=false`.
+On success, `stored=false` means no new copy was needed, not a failed request.
+The recipient stores the text, origin and observation time with `witnessed=false`.
 When auto fanout has already delivered that event, a manual share does not
 duplicate it.
 
@@ -254,13 +267,13 @@ authenticated POST endpoint (not the per-robot
 motion-stop CLI command). Supply the operator token from the private environment:
 
 ```sh
-curl -X POST http://127.0.0.1:8765/v1/conversation/stop \
+curl --fail-with-body -sS -X POST 'http://127.0.0.1:8765/v1/conversation/stop' \
   -H "Authorization: Bearer $DESK_ROBOT_API_TOKEN"
 ```
 
-The response `stopped=true` confirms the Mac conversation stop request, not
-measured acoustic silence or a physical motor STOP. The group does not drive
-automatically during conversation. Current movement/pickup still requires its own operator permit and existing
+After a zero exit status, `stopped=true` confirms only the Mac conversation
+stop request, not acoustic silence or a physical motor STOP. Group chat does
+not drive the robots. Movement and pickup still require an operator permit and the
 watchdog/bounded-command path. Planned pet mode uses a separate expiring
 operator lease, never model-authorized arming.
 

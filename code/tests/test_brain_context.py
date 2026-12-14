@@ -715,6 +715,84 @@ async def test_repeating_an_old_spontaneous_line_is_silently_suppressed(
         await pet.close()
 
 
+@pytest.mark.parametrize("kind", ["touch_tap", "activity_reconsideration"])
+@pytest.mark.parametrize("newer_objects", [11, 12])
+async def test_unrelated_observations_do_not_displace_sent_history(
+    settings, tmp_path, kind, newer_objects,
+):
+    robot = "robot-01"
+    memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
+    said = "Want to play a game?"
+    now = time.time()
+    assert memory.remember(
+        robot, "sent", said, kind="own_utterance", source_robot=robot,
+        witnessed=True, observed_at=now - 700,
+    )
+    for i in range(newer_objects):
+        assert memory.remember(
+            robot, f"obj{i}", f"Desk object {i}", kind="object", source_robot=robot,
+            witnessed=True, observed_at=now - 100 + i,
+        )
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            # Novelty evidence must not expand the ordinary model context.
+            assert said not in str(history)
+            return {"action": "speak", "text": said}
+
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(settings, Chat(), speaker, memory=memory)
+    pet = PetController(settings, {}, conversation, memory, scene=None)
+    state = pet.states[robot]
+    state.enabled = True
+    change = SceneChange(kind, "A deliberate tap", 1.0)
+    try:
+        await pet._speak(robot, change, state.generation, offered_at=time.monotonic())
+        assert state.last_initiative_suppression == "repetitive_spontaneous_reply"
+        assert speaker.spoken == []
+        assert memory.forget_episode(robot, "sent")
+        await pet._speak(robot, change, state.generation, offered_at=time.monotonic())
+        assert speaker.spoken == [(robot, said)]
+    finally:
+        await pet.close()
+
+
+def test_sent_history_scopes_and_orders_before_limiting(tmp_path, monkeypatch):
+    now = 1_700_000_000
+    monkeypatch.setattr(time, "time", lambda: now)
+    robot, peer = "robot-01", "robot-02"
+    memory = MemoryStore(tmp_path, [robot, peer])
+
+    def record(event, age, *, owner=robot, source=robot, kind="own_utterance"):
+        assert memory.remember(
+            owner, event, event, kind=kind, source_robot=source, witnessed=source == owner,
+            observed_at=now - age,
+        )
+
+    record("boundary", 3600)
+    record("expired", 3600.01)
+    record("future", -1)
+    record("asr", 2, kind="heard_human")
+    record("secondhand", 2, source=peer)
+    record("neighbor", 2, source=peer, owner=peer)
+    record("edited", 2)
+    assert memory.correct_episode(robot, "edited", "Never spoken")
+    assert [row.event_id for row in memory.recent_own_utterances(robot)] == ["boundary"]
+    for index in range(11):
+        record(f"tie{index:02}", 4)
+
+    rows = memory.recent_own_utterances(robot)
+    assert [row.event_id for row in rows] == [f"tie{i:02}" for i in range(10, -1, -1)] + [
+        "boundary"
+    ]
+    assert repeated_spontaneous_line("boundary", rows, now_wall=now)
+    assert not repeated_spontaneous_line("boundary", rows, now_wall=now + 0.01)
+    assert not repeated_spontaneous_line("Never spoken", rows, now_wall=now)
+    record("latest", 0)
+    rows = memory.recent_own_utterances(robot)
+    assert len(rows) == 12 and rows[0].event_id == "latest" and rows[-1].event_id == "tie00"
+
+
 def test_novelty_comparison_preserves_distinct_accents():
     assert not repeated_spontaneous_line(
         "mà", [], now_wall=time.time(), recent_transmitted=["má"],
@@ -1800,6 +1878,83 @@ async def test_group_dialogue_activity_reports_real_transmissions(settings):
     assert conversation.group_activity_timeline(
         "robot-01", now=__import__("time").monotonic() + 46
     ) == []
+
+
+@pytest.mark.parametrize("outcome", ["completed", "interrupted", "failed"])
+async def test_group_history_expires_from_last_transition_across_sleep(
+    fleet, tokens, monkeypatch, outcome,
+):
+    import asyncio
+
+    import httpx
+    from desk_robot import attention, conversation
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.simulator import SimulatedScene
+
+    awake, elapsed = time.monotonic(), 0.0
+    monkeypatch.setattr(conversation, "time", SimpleNamespace(monotonic=lambda: awake))
+    monkeypatch.setattr(conversation, "continuous_monotonic", lambda: elapsed)
+    monkeypatch.setattr(attention, "continuous_monotonic", lambda: elapsed)
+    fleet.fleet_text_sharing_enabled = True
+    app = create_app(fleet)
+    first, peer, outsider = [r.id for r in fleet.robots[:3]]
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+    ) as client:
+        runtime = app.state.runtime
+        runtime.multimodal = MultimodalOrchestrator(
+            fleet, runtime.pet.heads, SimulatedScene(), runtime.pet._vision_lock,
+        )
+        owner = runtime.conversation
+
+        async def reply(history):
+            nonlocal elapsed
+            elapsed += 50
+            # The task still owns its speaking and waiting goals beyond 45 s.
+            assert owner.active_dialogue_timeline(first)
+            assert owner.active_dialogue_timeline(peer)
+            if outcome == "interrupted":
+                raise asyncio.CancelledError
+            if outcome == "failed":
+                raise RuntimeError("offline")
+            return "Sounds good."
+
+        monkeypatch.setattr(owner.chat, "reply", reply)
+        turn = owner.run([first, peer], "Rehearsal is Friday", 1)
+        if outcome == "completed":
+            await turn
+        else:
+            error = asyncio.CancelledError if outcome == "interrupted" else RuntimeError
+            with pytest.raises(error):
+                await turn
+
+        assert owner.active_dialogue_timeline(first) == []
+        assert owner.group_activity_timeline(outsider) == []
+        assert owner.group_activity_timeline(peer)[0]["age_ms"] == 0
+        assert owner.group_activity_timeline(peer, now=awake - 1) == []
+        awake += 0.01
+        finished = elapsed
+        for age, expected_ms in (
+            (0.01, [10]), (45.0, [45000]), (45.001, []), (180.0, []),
+            (-1.0, []), (float("nan"), []),
+        ):
+            elapsed = finished + age
+            response = await client.get(f"/v1/pet/{first}/interaction-context")
+            assert response.status_code == 200
+            body = response.json()
+            loaded = await runtime.pet._load_proactive_context(
+                peer, SceneChange("touch_tap", "Tap", 1.0),
+            )
+            for text in (body["model_context"], loaded[1].interaction):
+                assert (f"Group dialogue {outcome}" in text) is bool(expected_ms)
+            timeline = body["current_interaction_timeline"]
+            assert [item["age_ms"] for item in timeline
+                    if item["kind"] == "group_conversation"] == expected_ms
+            if age == 45.001:
+                # The independent 120 s attention record is still useful.
+                assert any(item["kind"] == "conversation_continuity" for item in timeline)
 
 
 async def test_group_dialogue_cancellation_preserves_unplayed_status(settings):

@@ -41,14 +41,18 @@ from desk_robot_voice_intents import (
     _advice_only_request,
     addressed_to_other_pet,
     append_prompt_data,
+    aux_check_excluding_power,
     continuous_monotonic,
     fuel_sample_fresh,
+    join_look_questions,
     native_grounded_fact,
     native_readonly_request,
     native_readonly_requests_with_capacity,
     native_tool_speech_violates_facts,
     pack_grounded_facts,
     prompt_data_json,
+    recheck_nose_reading,
+    requested_nose_reading,
     strip_expired_fuel_from_fact,
     tool_receipt_fuel_age_ms,
     withdraws_readonly_request,
@@ -147,6 +151,7 @@ MAX_OUTGOING_AUDIO_BYTES = 384_000
 # 16 kHz mono PCM16: 32 bytes per millisecond.
 _PCM16K_BYTES_PER_MS = 32
 _END_OF_TURN_SILENCE_MS = 300
+_MIC_QUEUE_MAX_AGE_S = 1.5
 # Bound single Opus sends to one 60 ms frame so urgent flush_head() can reach
 # the head within the 120 ms digital barge-in cutoff (not physical acoustic proof).
 _OPUS_SEND_TIMEOUT_S = 0.06
@@ -448,6 +453,7 @@ class MicFrame:
     pcm16k: bytes
     speech: bool
     received_at: float
+    peer_turn: object | None = None
 
 
 @dataclass(frozen=True)
@@ -542,6 +548,9 @@ class NativeOmniSession:
         self.latest_frame_time = 0.0
         self._tasks: list[asyncio.Task] = []
         self._pending_cancels: set[asyncio.Task] = set()
+        self._peer_stops: set[asyncio.Task] = set()
+        self._peer_flush: tuple[asyncio.Task, tuple] | None = None
+        self._peer_turn: object | None = None
         self._socket = None
         self._socket_lock = asyncio.Lock()
         # One stable lock per physical XIAO device, shared before, during and
@@ -601,6 +610,9 @@ class NativeOmniSession:
         # Never infer a transcript's owner from receive time alone.
         self._pending_audio_commits: deque[tuple[int, int] | tuple[int, int, int]] = deque()
         self._asr_item_turns: dict[str, tuple[int, int] | tuple[int, int, int]] = {}
+        # The single mic sender can have just one final append/commit in flight.
+        self._submitting_audio: tuple[int, int] | tuple[int, int, int] | None = None
+        self._early_asr: dict | None = None
         self._accepted_audio_committed_at_us = 0
         self._server_input_turn_id: int | None = None
         self._readonly_queue: asyncio.Queue[tuple[str, dict, int, int]] = (
@@ -656,8 +668,10 @@ class NativeOmniSession:
         self._spoken_meta: dict[
             str, tuple[str, int | None, str | None]
         ] = {}
-        self._turn_fuel_deadlines: dict[
-            tuple[int, int], dict[int, tuple[float, float, float]]
+        # Retain the exact reading with its clocks, outside prompt data. AUX
+        # fuel expiry may copy the outer fact, but keeps the nested nose object.
+        self._turn_sample_times: dict[
+            tuple[int, int], dict[int, tuple[dict, tuple[float, float, float]]]
         ] = {}
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
@@ -691,8 +705,9 @@ class NativeOmniSession:
             return
         try:
             received_at = time.monotonic()
-            self.incoming.put_nowait(MicFrame(pcm, speech, received_at))
+            self.incoming.put_nowait(MicFrame(pcm, speech, received_at, self._peer_turn))
             self._last_mic_received_at = received_at
+            self._peer_flush = None  # Even equal-clock PCM is a new input boundary.
         except asyncio.QueueFull:
             # Never quietly drop a block of live speech and then hallucinate
             # that the model heard the complete utterance.
@@ -1634,6 +1649,7 @@ class NativeOmniSession:
         """Forget superseded turn work without changing committed dialogue."""
         self._voice_timing = _VoiceStageTiming()
         self._readonly_requests.clear()
+        self._turn_sample_times.clear()
         self._discard_queued_readonly()
         self._readonly_capacity_exceeded = None
         self._tool_speech_turn = None
@@ -1836,43 +1852,29 @@ class NativeOmniSession:
             for source_age_s, started_mono, started_cont in deadlines
         )
 
+    @staticmethod
     def _fresh_facts_for_speech(
-        self,
         facts: list[dict],
-        epoch: int,
-        request_turn: int,
-    ) -> tuple[list[dict], list[tuple[float, float, float]], bool]:
-        """Drop or fail stale fuel readings before synthesis and speech."""
-        deadlines = getattr(self, "_turn_fuel_deadlines", {}).get(
-            (epoch, request_turn), {},
-        )
+        sample_times: dict[int, tuple[dict, tuple[float, float, float]]],
+    ) -> tuple[list[dict], list[tuple[float, float, float]]]:
+        """Keep the unavailable fact even when the gauge was the only requested read."""
         fresh_deadlines: list[tuple[float, float, float]] = []
         filtered: list[dict] = []
-        kept_non_expired = False
         now_mono = time.monotonic()
         now_cont = continuous_monotonic()
         for fact in facts:
-            timing = deadlines.get(id(fact))
-            if timing is None:
-                filtered.append(fact)
-                kept_non_expired = True
-                continue
-            source_age_s, started_mono, started_cont = timing
-            if fuel_sample_fresh(
-                source_age_s, started_mono, started_cont,
-                now_mono=now_mono, now_cont=now_cont,
-            ):
-                filtered.append(fact)
-                fresh_deadlines.append(timing)
-                kept_non_expired = True
-                continue
-            stripped = strip_expired_fuel_from_fact(fact)
-            if not stripped.get("stale_reading_discarded"):
-                kept_non_expired = True
-            filtered.append(stripped)
-        if not kept_non_expired:
-            return [], [], True
-        return filtered, fresh_deadlines, False
+            sample = sample_times.get(id(fact))
+            if sample is not None and sample[0] is fact:
+                if fuel_sample_fresh(*sample[1], now_mono=now_mono, now_cont=now_cont):
+                    fresh_deadlines.append(sample[1])
+                else:
+                    fact = strip_expired_fuel_from_fact(fact)
+            nose = fact.get("as5600_nose")
+            if nose is not None:
+                sample = sample_times.get(id(nose))
+                recheck_nose_reading(fact, sample[1] if sample and sample[0] is nose else None)
+            filtered.append(fact)
+        return filtered, fresh_deadlines
 
     async def _speak_tool_results(
         self, http: aiohttp.ClientSession, transcript: str,
@@ -1890,14 +1892,7 @@ class NativeOmniSession:
             return
         self._tool_answer_started_turn = (epoch, request_turn)
         audio_queued = False
-        facts, fresh_fuel_deadlines, pure_fuel_expired = (
-            self._fresh_facts_for_speech(facts, epoch, request_turn)
-        )
-        if pure_fuel_expired or not facts:
-            self.native_tool_speech_errors += 1
-            if self._tool_speech_turn == (epoch, request_turn):
-                self._tool_speech_turn = None
-            return
+        sample_times = self._turn_sample_times.pop((epoch, request_turn), {})
         endpoint = chat_completion_endpoint(self.url)
         # Keep current physical sensor and camera-tool cues alongside the
         # human question; don't force the next model to invent continuity.
@@ -1922,6 +1917,8 @@ class NativeOmniSession:
         if (not self._tool_head_current() or self.closed
                 or self._tool_speech_turn != (epoch, request_turn)):
             return
+        # The scene check can outlive a reading. Use the original receipts, not a new clock.
+        facts, fresh_fuel_deadlines = self._fresh_facts_for_speech(facts, sample_times)
         previous_dialogue = self._tool_dialogue_context(time.monotonic())
         try:
             packed_facts = pack_grounded_facts(facts, limit=1800)
@@ -2017,9 +2014,6 @@ class NativeOmniSession:
                 RuntimeError):
             self.native_tool_speech_errors += 1
         finally:
-            deadlines_map = getattr(self, "_turn_fuel_deadlines", None)
-            if isinstance(deadlines_map, dict):
-                deadlines_map.pop((epoch, request_turn), None)
             # A failed backend text+audio request must not retain the
             # speaker floor forever. Preserve the one-answer-per-human-turn
             # fence; never retry stale tools or claim phantom audio.
@@ -2435,17 +2429,23 @@ class NativeOmniSession:
                 self._context_wakeup.set()
                 fact = native_grounded_fact(route, result)
                 if fact is not None:
+                    if route == "aux-status" and aux_check_excluding_power(self._tool_question):
+                        fact = strip_expired_fuel_from_fact(fact)
                     facts[index] = fact
                     fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
-                    if fuel_age_ms is not None:
-                        deadlines_map = self.__dict__.setdefault(
-                            "_turn_fuel_deadlines", {},
-                        )
-                        deadlines_map.setdefault((epoch, request_turn), {})[id(fact)] = (
-                            fuel_age_ms / 1000.0,
-                            started_mono,
-                            started_cont,
-                        )
+                    if fuel_age_ms is not None and (route != "aux-status" or "fuel_gauge" in fact):
+                        samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
+                        samples[id(fact)] = fact, (fuel_age_ms / 1000.0, started_mono, started_cont)
+                    if route == "aux-status":
+                        nose = requested_nose_reading(self._tool_question, result)
+                        if nose is None:
+                            continue
+                        fact["as5600_nose"] = nose
+                        if "raw" in nose:
+                            samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
+                            samples[id(nose)] = (
+                                nose, (nose["source_age_ms"] / 1000, started_mono, started_cont),
+                            )
                 elif route != "plan-readonly":
                     # Do not voice the unqualified payload. A valid sibling
                     # fact may only accompany an explicit unavailable clause.
@@ -2494,15 +2494,27 @@ class NativeOmniSession:
             collected: list[dict] = []
             while not self.closed:
                 batch = [first]
+                look_index = 0 if first[0] == "look" else None
                 for _ in range(2):
                     try:
                         item = self._readonly_queue.get_nowait()
                     except asyncio.QueueEmpty:
                         break
-                    if item[2:] == (epoch, request_turn):
-                        batch.append(item)
-                    else:
+                    if item[2:] != (epoch, request_turn):
                         self.native_readonly_tools_dropped += 1
+                        continue
+                    # Concurrent looks for one head supersede each other on the Mac.
+                    # Join only pending clauses, never a request already in flight.
+                    if item[0] == "look" and look_index is not None:
+                        joined = join_look_questions(batch[look_index][1], item[1])
+                        if joined is None:
+                            self._readonly_capacity_exceeded = (epoch, request_turn)
+                        else:
+                            batch[look_index] = ("look", joined, epoch, request_turn)
+                        continue
+                    if item[0] == "look":
+                        look_index = len(batch)
+                    batch.append(item)
                 pending = asyncio.create_task(self._run_readonly_batch(batch))
                 self._readonly_inflight = pending
                 try:
@@ -2780,10 +2792,24 @@ class NativeOmniSession:
     async def _send_mic(self) -> None:
         while not self.closed:
             packet = await self.incoming.get()
+            # A peer onset already admitted on this loop owns the old turn.
+            # Keep capturing PCM, but do not advance this session's next turn
+            # between wire.interrupt() and its two matching remote epoch steps.
+            if self._peer_stops:
+                try:
+                    age = time.monotonic() - packet.received_at
+                    async with asyncio.timeout(_MIC_QUEUE_MAX_AGE_S - age):
+                        while self._peer_stops:
+                            await asyncio.wait(self._peer_stops)
+                except TimeoutError:
+                    self.fail("Native microphone packet expired during peer cancellation")
+                    return
+            if self.closed:
+                return
             # If the realtime socket stalls, queued audio is historical,
             # not a new human voice turn. Do not replay it as fresh speech
             # to the duplex thinker after the connection recovers.
-            if not 0 <= time.monotonic() - packet.received_at <= 1.5:
+            if not 0 <= time.monotonic() - packet.received_at <= _MIC_QUEUE_MAX_AGE_S:
                 self.fail("Native microphone packet expired in input queue")
                 return
             # Upstream vLLM-Omni rejects MiniCPM instruction edits after handshake.
@@ -2796,7 +2822,8 @@ class NativeOmniSession:
                 self._clear_overlap_state(revoke_consent=True)
                 clear_preroll_for_device(self.device, "privacy_revoked")
             was_talking = self._user_was_talking
-            if packet.speech:
+            # Keep pre-onset PCM in the transport, but it cannot open a new turn.
+            if packet.speech and packet.peer_turn is self._peer_turn:
                 self._last_human_speech_at = time.monotonic()
                 self._user_was_talking = True
                 if not was_talking:
@@ -2842,43 +2869,74 @@ class NativeOmniSession:
             # A wedged model WebSocket cannot accumulate several seconds
             # of stale voice input. An unsent PCM append is not a forwarded
             # microphone frame; the session supervisor handles the timeout.
-            await asyncio.wait_for(self._send(event), timeout=1.5)
+            owner = self._input_generation, self._readonly_turn
+            silence = self._silent_pcm_ms + len(packet.pcm16k) // _PCM16K_BYTES_PER_MS
+            final = was_talking and not packet.speech and silence >= _END_OF_TURN_SILENCE_MS
+            if final:
+                self._submitting_audio = owner
+                voice = self._voice_turn_generation()
+            try:
+                await asyncio.wait_for(self._send(event), timeout=1.5)
+            finally:
+                self._submitting_audio = None
             self._last_mic_forwarded_at = time.monotonic()
             self.audio_frames += 1
             if not packet.speech:
                 # Count only PCM successfully submitted to the model, not
                 # background noise guessed from VAD or queued mic packets.
                 self.quiet_pcm_frames += 1
+            if self.closed or owner != (self._input_generation, self._readonly_turn):
+                continue
             # The pinned duplex wire selects at most one JPEG on each
             # one-second audio unit; do not offer the same receipt again.
             if event.get("video_frames"):
                 self._last_video_sent_receipt_us = receipt
                 self.video_frames_forwarded += 1
+            if packet.peer_turn is not self._peer_turn:
+                continue  # An onset during send retired this packet's commit authority.
             if packet.speech:
                 self._silent_pcm_ms = 0
             elif was_talking:
-                self._silent_pcm_ms += len(packet.pcm16k) // _PCM16K_BYTES_PER_MS
-                if self._silent_pcm_ms >= _END_OF_TURN_SILENCE_MS:
-                    if len(self._pending_audio_commits) >= 16:
-                        self.fail("Native model input commit acknowledgements stalled")
-                        return
-                    self._pending_audio_commits.append((
-                        self._input_generation, self._readonly_turn,
-                        # This audio was sent before native model ASR and
-                        # cannot be retimed by HTTP queue backpressure.
-                        time.monotonic_ns() // 1000,
-                    ))
+                self._silent_pcm_ms = silence
+                if not final:
+                    continue
+                if len(self._pending_audio_commits) >= 16:
+                    self.fail("Native model input commit acknowledgements stalled")
+                    return
+                # Queue the immutable source time before the socket can yield an ACK.
+                stamp = (*owner, time.monotonic_ns() // 1000)
+                self._pending_audio_commits.append(stamp)
+                self._submitting_audio = stamp
+                try:
                     await asyncio.wait_for(
                         self._send(self.wire.commit(final=True)), timeout=1.5,
                     )
+                except (Exception, asyncio.CancelledError):
+                    # The backend may already have committed. Never retry or
+                    # shift its ACK to the next utterance on this connection.
+                    self.fail("Native final audio submission interrupted")
+                    self._pending_audio_commits.clear()
+                    self._asr_item_turns.clear()
+                    raise
+                finally:
+                    early, self._early_asr = self._early_asr, None
+                    self._submitting_audio = None
+                if self.closed:
+                    return
+                if owner == (self._input_generation, self._readonly_turn):
                     self._silent_pcm_ms = 0
                     self._user_was_talking = False
-                    if self._active_overlap_key is None:
+                    if voice != self._voice_turn_generation():
+                        # Authenticated speech can precede its queued PCM.
+                        self._input_generation += 1
+                    elif self._active_overlap_key is None:
                         self._video_turn += 1
                         if self._live_transcript_enabled:
                             self._context_wakeup.set()
                         self.latest_jpeg = None
                         self._latest_frame_receipt_us = None
+                if early is not None:
+                    await self._receive_asr(early)
 
     async def _receive_model(self) -> None:
         terminal_response: tuple[int, str] | None = None
@@ -2960,70 +3018,7 @@ class NativeOmniSession:
             if kind == "input_audio_buffer.committed":
                 self._bind_native_audio_commit(event)
             elif kind == "conversation.item.input_audio_transcription.completed":
-                if self._accept_current_audio_item(event):
-                    raw_heard = event.get("transcript")
-                    heard = (
-                        " ".join(raw_heard.split())[:180]
-                        if isinstance(raw_heard, str) and "\x00" not in raw_heard
-                        else ""
-                    )
-                    overlap_key = getattr(self, "_active_overlap_key", None)
-                    if overlap_key is not None and _overlap_arbiter is not None:
-                        import desk_robot_bridge as bridge
-                        if self._overlap_consent_revoked():
-                            self._clear_overlap_state(revoke_consent=True)
-                            clear_preroll_for_device(self.device, "privacy_revoked")
-                            continue
-                        decision, committed = _overlap_arbiter.resolve(
-                            overlap_key,
-                            now=time.monotonic(),
-                            transcript=heard,
-                            robot_speaking=bool(
-                                getattr(self.conn, "client_is_speaking", False)
-                            ),
-                            connection_current=(
-                                bridge.connections.get(self.device) is self.conn
-                            ),
-                        )
-                        if decision == "backchannel":
-                            # Timely backchannel preserves active speech/tools.
-                            # Cancel deadline timer; keep key so a later
-                            # correction on this same turn can still interrupt once.
-                            self._cancel_overlap_timer()
-                            continue
-                        if decision == "pending_overlap":
-                            continue
-                        if decision == "unknown":
-                            self._clear_overlap_state()
-                            continue
-                        if committed:
-                            await self._commit_overlap_interruption(
-                                overlap_key, transcript=heard,
-                            )
-                            if self.closed or not self.connected:
-                                break
-                        else:
-                            self._clear_overlap_state()
-                            continue
-                    if heard:
-                        self._last_human_transcript = heard
-                    self._accept_heard_transcript(event)
-                    if self._queue_readonly_tool(event):
-                        self._voice_timing.intent(
-                            self._accepted_audio_committed_at_us, time.monotonic(),
-                        )
-                        clause = " ".join(str(event.get("transcript", "")).split())
-                        if self._tool_question and clause and (
-                                clause.casefold() not in self._tool_question.casefold()):
-                            self._tool_question = (
-                                self._tool_question + " " + clause
-                            )[:280]
-                        elif not self._tool_question:
-                            self._tool_question = clause[:280]
-                        # Real tool results cannot enter this native duplex's
-                        # established KV. Cancel its competing audio and speak
-                        # the Mac grounded response through the SAME speaker.
-                        await self._reserve_tool_speech()
+                await self._receive_asr(event)
             elif kind == "response.done" and self._live_transcript_enabled:
                 # Refresh the next model turn from the same Mac evidence
                 # owner. Never await tool/context HTTP in audio reception.
@@ -3055,6 +3050,87 @@ class NativeOmniSession:
                     raise RuntimeError(
                         "Native model output queue full before terminal STOP"
                     ) from exc
+
+    async def _receive_asr(self, event: dict) -> None:
+        item = event.get("item_id")
+        if (self._submitting_audio is not None and isinstance(item, str)
+                and self._asr_item_turns.get(item) is self._submitting_audio):
+            # A matching ACK and completion can both beat send_json's return.
+            # Keep only the first; do not block the receiver (including EOF).
+            if self._early_asr is None:
+                self._early_asr = event
+            return
+        if not self._accept_current_audio_item(event):
+            return
+        raw_heard = event.get("transcript")
+        heard = (
+            " ".join(raw_heard.split())[:180]
+            if isinstance(raw_heard, str) and "\x00" not in raw_heard
+            else ""
+        )
+        overlap_key = getattr(self, "_active_overlap_key", None)
+        if overlap_key is not None and _overlap_arbiter is not None:
+            import desk_robot_bridge as bridge
+            if self._overlap_consent_revoked():
+                self._clear_overlap_state(revoke_consent=True)
+                clear_preroll_for_device(self.device, "privacy_revoked")
+                return
+            decision, committed = _overlap_arbiter.resolve(
+                overlap_key,
+                now=time.monotonic(),
+                transcript=heard,
+                robot_speaking=bool(
+                    getattr(self.conn, "client_is_speaking", False)
+                ),
+                connection_current=(
+                    bridge.connections.get(self.device) is self.conn
+                ),
+            )
+            if decision == "backchannel":
+                # Timely backchannel preserves active speech/tools.
+                # Cancel deadline timer; keep key so a later
+                # correction on this same turn can still interrupt once.
+                self._cancel_overlap_timer()
+                return
+            if decision == "pending_overlap":
+                return
+            if decision == "unknown":
+                self._clear_overlap_state()
+                return
+            if committed:
+                source_us = self._accepted_audio_committed_at_us
+                next_turn = self._input_generation + 1, self._readonly_turn + 1
+                voice = self._voice_turn_generation()
+                await self._commit_overlap_interruption(
+                    overlap_key, transcript=heard,
+                )
+                if (self.closed or not self.connected
+                        or next_turn != (self._input_generation, self._readonly_turn)
+                        or voice != self._voice_turn_generation()):
+                    return
+                self._accepted_audio_committed_at_us = source_us
+            else:
+                self._clear_overlap_state()
+                return
+        if heard:
+            self._last_human_transcript = heard
+        self._accept_heard_transcript(event)
+        if self._queue_readonly_tool(event):
+            self._voice_timing.intent(
+                self._accepted_audio_committed_at_us, time.monotonic(),
+            )
+            clause = " ".join(str(event.get("transcript", "")).split())
+            if self._tool_question and clause and (
+                    clause.casefold() not in self._tool_question.casefold()):
+                self._tool_question = (
+                    self._tool_question + " " + clause
+                )[:280]
+            elif not self._tool_question:
+                self._tool_question = clause[:280]
+            # Real tool results cannot enter this native duplex's
+            # established KV. Cancel its competing audio and speak
+            # the Mac grounded response through the SAME speaker.
+            await self._reserve_tool_speech()
 
     def _drain_outgoing(self) -> None:
         while not self.outgoing.empty():
@@ -3537,12 +3613,29 @@ class NativeOmniSession:
         await asyncio.sleep(remaining_packet_delay(packet_started, time.monotonic()))
         return True
 
-    async def _invalidate_head_first(self, *, force_flush: bool = False) -> tuple[dict, ...]:
-        """Local audio generation, queued PCM and actual head flush first."""
+    def _peer_flush_key(self) -> tuple:
+        return (
+            self._generation, self._readonly_turn, self._voice_turn_generation(),
+            self._policy_revision, self._direct_reply_available, self._direct_reply_active,
+            self._head_playback_counter, self.head_packets, self.audio_frames,
+            self.wire.epoch, self.wire.response_id,
+        )
+
+    def _release_peer_flush(self, task: asyncio.Task) -> None:
+        if self._peer_flush is not None and self._peer_flush[0] is task:
+            self._peer_flush = None
+
+    def _invalidate_local_head(self) -> None:
+        """Retire local output, tool and camera work on every onset."""
         self._clear_overlap_state(retire_active=True)
         self._generation += 1
         self._policy_revision += 1
         self._clear_head_playback()
+        if self._submitting_audio is not None:
+            # Only a terminal VAD packet is retired here. A mid-utterance
+            # barge must not cut off the human who is still speaking.
+            self._user_was_talking = False
+            self._silent_pcm_ms = 0
         self._direct_reply_available = False
         self._direct_reply_active = False
         self._readonly_turn += 1
@@ -3569,6 +3662,9 @@ class NativeOmniSession:
         self._last_video_selected_at = float("-inf")
         if self._user_was_talking:
             self._camera_wakeup.set()
+
+    async def _invalidate_head_first(self, *, force_flush: bool = False) -> tuple[dict, ...]:
+        self._invalidate_local_head()
         return await self._interrupt_wire_and_flush(force_flush=force_flush)
 
     async def _interrupt_wire_and_flush(self, *, force_flush: bool = False) -> tuple[dict, ...]:
@@ -3578,8 +3674,13 @@ class NativeOmniSession:
         except (Exception, asyncio.CancelledError):
             # Keep the failed local owner fenced even if the socket send
             # succeeds: bookkeeping did not establish safe retirement.
+            self._peer_flush = None
             await flush_head(self, force=True, retain_uncertain=True)
             raise
+        # Match both a same-loop burst and a later edge during this exact
+        # worker's STOP. Its local invalidation and wire epochs just advanced.
+        if self._peer_flush is not None and self._peer_flush[0] is asyncio.current_task():
+            self._peer_flush = (self._peer_flush[0], self._peer_flush_key())
         await flush_head(self, force=force_flush)
         return events
 
@@ -3593,7 +3694,7 @@ class NativeOmniSession:
             except (asyncio.TimeoutError, aiohttp.ClientError, RuntimeError) as exc:
                 self.fail(f"Native model interrupt failed: {type(exc).__name__}")
 
-    def _schedule_remote_cancel(self, events: tuple[dict, ...]) -> None:
+    def _schedule_remote_cancel(self, events: tuple[dict, ...]) -> asyncio.Task | None:
         """After physical flush, free the shared five pet audio floor fast."""
         if not self.connected or self.closed:
             return
@@ -3603,6 +3704,7 @@ class NativeOmniSession:
         task = asyncio.create_task(self._cancel_remote(events))
         self._pending_cancels.add(task)
         task.add_done_callback(self._pending_cancels.discard)
+        return task
 
     async def barge(self) -> None:
         """The actual XIAO gets its flush before remote model cancellation."""
@@ -4287,7 +4389,7 @@ async def flush_head(
                 pass
 
 
-async def preempt_others_for_human(source_device: str) -> None:
+def preempt_others_for_human(source_device: str):
     """Silence every other native model concurrently when any human speaks.
 
     An idle model may already have queued audio before its TTS START event.
@@ -4295,7 +4397,6 @@ async def preempt_others_for_human(source_device: str) -> None:
     WebSocket must not delay other pets' independent local flush requests.
     The shared speaker claim clears only after its own abort succeeds.
     """
-    global _output_owner, _output_owner_unverified
     import desk_robot_bridge as bridge
 
     # Native audio cancellation alone does NOT stop the Mac's proactive
@@ -4317,18 +4418,85 @@ async def preempt_others_for_human(source_device: str) -> None:
         external = None
         external_device = None
 
-    peers = [
-        (device, session) for device, session in list(_sessions.items())
-        if device != source_device and not session.closed
-    ]
+    # Reserve each exact session synchronously in the bridge's VAD callback.
+    # A second head can supply its entire onset before a scheduled fanout runs.
+    peers = []
+    attempts = []
+    for device, session in list(_sessions.items()):
+        if device == source_device or session.closed:
+            continue
+        session._peer_turn = object()
+        session._user_was_talking = False
+        session._silent_pcm_ms = 0
+        connection = bridge.connections.get(device)
+        native_playback = (
+            _output_owner == device and _output_owner_unverified is None
+            and _external_speaker_owner is None and _external_speaker_connection is None
+            and connection is not None and getattr(connection, "client_is_speaking", False)
+            and not bridge.lease_stopping and not bridge.lease_ids
+            and session.conn is connection and session._tool_head_current()
+            and not session._external_speech_active
+            and session._voice_turn_generation() is not None
+        )
+        if native_playback and session._peer_flush is not None:
+            pending, key = session._peer_flush
+            if (pending in session._peer_stops and not pending.done()
+                    and not pending.cancelling() and key == session._peer_flush_key()):
+                # Only the existing owner sends STOP and the matched remote
+                # cancel/clear pair. Never share a result or skip local fences.
+                try:
+                    session._invalidate_local_head()
+                except (Exception, asyncio.CancelledError):
+                    # Fall back to independent cleanup rather than aborting fanout.
+                    session._release_peer_flush(pending)
+                else:
+                    session._peer_flush = (pending, session._peer_flush_key())
+                    continue
+        session._peer_flush = None
+        task = asyncio.create_task(_preempt_peer(device, session, connection))
+        session._peer_stops.add(task)
+        task.add_done_callback(session._peer_stops.discard)
+        if native_playback:
+            session._peer_flush = (task, session._peer_flush_key())
+            task.add_done_callback(session._release_peer_flush)
+        peers.append((device, session))
+        attempts.append(task)
+    return _finish_peer_stops(peers, attempts, external, external_device)
+
+
+async def _preempt_peer(device: str, session: NativeOmniSession, connection) -> bool:
+    global _output_owner
+    import desk_robot_bridge as bridge
+
+    if (_sessions.get(device) is not session or session.closed
+            or bridge.connections.get(device) is not connection):
+        return False
+    try:
+        events = await session._invalidate_head_first()
+    except (Exception, asyncio.CancelledError):
+        # The local wire may already require two remote epoch advances.
+        # A recovered head STOP alone cannot resynchronize that session.
+        session.fail("Peer preemption failed before remote cancellation")
+        raise
+    remote = session._schedule_remote_cancel(events)
+    if remote is not None:
+        session._peer_stops.add(remote)
+        remote.add_done_callback(session._peer_stops.discard)
+    async with _output_owner_lock:
+        if (_sessions.get(device) is session and bridge.connections.get(device) is connection
+                and _output_owner == device and _output_owner_unverified != device):
+            _output_owner = None
+    return True
+
+
+async def _finish_peer_stops(peers, attempts, external, external_device) -> None:
+    global _output_owner, _output_owner_unverified
+    import desk_robot_bridge as bridge
+
     # A disconnected head can hang inside its physical STOP send. Bound the
     # whole fleet wait instead of holding the human's interrupt callback
     # indefinitely. Timed-out peers retain their speaker lease: cancellation
     # of a Python task is never proof that a decoder stopped.
-    attempts = [
-        asyncio.create_task(session._invalidate_head_first())
-        for _, session in peers
-    ]
     done: set[asyncio.Task] = set()
     try:
         if attempts:
@@ -4342,15 +4510,14 @@ async def preempt_others_for_human(source_device: str) -> None:
                     else completed.exception()
                 )
     safely_invalidated: set[str] = set()
-    for (device, session), task in zip(peers, attempts, strict=True):
+    for (device, _), task in zip(peers, attempts, strict=True):
         if task not in done or task.cancelled():
             continue  # A failed or timed-out STOP is not physical acceptance.
         try:
-            events = task.result()
+            if task.result():
+                safely_invalidated.add(device)
         except Exception:
             continue
-        safely_invalidated.add(device)
-        session._schedule_remote_cancel(events)
 
     # If no live native session owns this Mac speaker, no native session
     # invalidation could have flushed its physical head. Still send urgent
@@ -4419,10 +4586,6 @@ async def preempt_others_for_human(source_device: str) -> None:
                         if _output_owner == uncertain_id:
                             _output_owner = None
                         _output_owner_unverified = None
-    async with _output_owner_lock:
-        if (_output_owner in safely_invalidated
-                and _output_owner_unverified != _output_owner):
-            _output_owner = None
 
 
 async def _retire_opt_out_session(device: str, session: NativeOmniSession) -> None:
