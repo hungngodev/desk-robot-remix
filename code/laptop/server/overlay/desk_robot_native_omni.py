@@ -39,6 +39,7 @@ from desk_robot_omni_http_protocol import (
 )
 from desk_robot_voice_intents import (
     _advice_only_request,
+    _with_aux_availability,
     addressed_to_other_pet,
     append_prompt_data,
     aux_check_excluding_power,
@@ -1720,6 +1721,7 @@ class NativeOmniSession:
         *, require_private_consent: bool = False,
         require_live_consent: bool = False,
         expected_private_memory_generation: int | None = None,
+        omit_bmp280: bool = False,
     ) -> str:
         """Read real transient sensor, speech and vision context from Mac.
 
@@ -1740,9 +1742,12 @@ class NativeOmniSession:
                 or self._tool_speech_turn != (epoch, request_turn)):
             return ""
         try:
+            headers = {"Authorization": f"Bearer {self.token}"}
+            if omit_bmp280:
+                headers["X-Desk-Robot-Omit-BMP280"] = "1"
             async with http.get(
                 _pet_coordinator_url(self.robot, "interaction-context"),
-                headers={"Authorization": f"Bearer {self.token}"},
+                headers=headers,
                 timeout=aiohttp.ClientTimeout(total=1.2),
             ) as response:
                 if response.status in (401, 403):
@@ -1883,6 +1888,19 @@ class NativeOmniSession:
                     fresh_deadlines.append(sample[1])
                 else:
                     fact = strip_expired_fuel_from_fact(fact)
+            bmp = fact.get("bmp280")
+            if bmp is not None:
+                sample = sample_times.get(id(bmp))
+                fresh = False
+                if sample is not None and sample[0] is bmp:
+                    remaining, start, continuous = sample[1]
+                    fresh = fuel_sample_fresh(
+                        0, start, continuous, max_age_s=remaining,
+                        now_mono=now_mono, now_cont=now_cont,
+                    )
+                if not fresh:
+                    fact["bmp280"] = {"available": False}
+                    _with_aux_availability(fact)
             nose = fact.get("as5600_nose")
             if nose is not None:
                 sample = sample_times.get(id(nose))
@@ -1929,6 +1947,7 @@ class NativeOmniSession:
         live_scene = await self._current_tool_scene(
             http, epoch, request_turn, require_private_consent=private_facts,
             expected_private_memory_generation=expected_revision,
+            omit_bmp280=any("bmp280" in fact for fact in facts),
         )
         if (not self._tool_head_current() or self.closed
                 or self._tool_speech_turn != (epoch, request_turn)):
@@ -2482,6 +2501,16 @@ class NativeOmniSession:
                         samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
                         samples[id(fact)] = fact, (fuel_age_ms / 1000.0, started_mono, started_cont)
                     if route == "aux-status":
+                        bmp = fact.get("bmp280")
+                        if bmp is not None:
+                            # Subtract integer milliseconds before converting to the clock's units.
+                            remaining = (2000 - result["bmp280"]["age_ms"]) / 1000
+                            samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
+                            samples[id(bmp)] = bmp, (remaining, started_mono, started_cont)
+                        elif "bmp280" in result or re.search(
+                            r"\b(?:pressure|bmp280)\b", self._tool_question, re.I,
+                        ):
+                            fact["bmp280"] = {"available": False}
                         nose = requested_nose_reading(self._tool_question, result)
                         if nose is None:
                             continue

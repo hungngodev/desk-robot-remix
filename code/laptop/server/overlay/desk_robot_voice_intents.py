@@ -755,8 +755,8 @@ _AUX_SOURCE = "validated_wroom_raw_aux_not_calibrated"
 
 def _with_aux_availability(fact: dict) -> dict:
     if not any(key in fact for key in (
-        "sht41", "bmp280", "apds9960", "fuel_gauge", "dock_pins", "nfc",
-    )):
+        "sht41", "apds9960", "fuel_gauge", "dock_pins", "nfc",
+    )) and "pressure_pa" not in fact.get("bmp280", {}):
         fact["available"] = False
     return fact
 
@@ -821,17 +821,21 @@ def _ground_aux_status(result: dict) -> dict | None:
             reading["age_ms"] = age
         observed["sht41"] = reading
     bmp = result.get("bmp280")
+    force, prox = result.get("force"), result.get("proximity")
+    boot = force.get("boot_id") if isinstance(force, dict) else None
     if (isinstance(bmp, dict) and bmp.get("valid") is True
+            and _measured(boot, 1, 0xffffffff) and isinstance(prox, dict)
+            and _measured(prox.get("boot_id"), boot, boot)
+            and bmp.get("present") is True and _measured(bmp.get("chip_id"), 0x58, 0x58)
+            and _measured(bmp.get("seq"), 1, 0xffffffff)
             and _measured(bmp.get("pressure_pa"), 30000, 120000)
             and _measured(bmp.get("temp_centi"), -4000, 8500)
-            and (bmp.get("age_ms") is None
-                 or _measured(bmp["age_ms"], 0, 1999))):
+            and _measured(bmp.get("age_ms"), 0, 1999)):
         observed["bmp280"] = {
             "pressure_pa": bmp["pressure_pa"],
             "temp_centi": bmp["temp_centi"],
             "physically_verified": False,
         }
-    prox = result.get("proximity")
     if (isinstance(prox, dict) and prox.get("valid") is True
             and _measured(prox.get("raw"), 0, 255)
             and _measured(prox.get("gesture"), 0, 4)):
