@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 
 from .api_lifecycle import require_runtime_ready
 from .config import Settings
@@ -21,7 +21,7 @@ def register_dock_routes(
         return coordinator().dock(robot_id).data()
 
     @app.get("/v1/robots/{robot_id}/dock/observe", dependencies=[Depends(authorize)])
-    async def dock_observe(robot_id: str):
+    async def dock_observe(robot_id: str, request: Request):
         """Passive marker detection only, bounded by the original camera grant."""
         robot = coordinator().robot(robot_id)
         # Capture the generation before reading consent so an intervening
@@ -39,31 +39,48 @@ def register_dock_routes(
             )
 
         loop = asyncio.get_running_loop()
-        request_task = asyncio.current_task()
         observation = asyncio.create_task(observe_actual_dock(
             coordinator().heads[robot_id], robot,
             consent_valid=original_camera_grant_valid,
         ))
 
+        def cancel_observation() -> None:
+            if not observation.done() and not observation.cancelling():
+                observation.cancel()
+
         def revoke_observation(_settings: Settings) -> None:
             # Settings can be updated by an operator on another thread.
-            loop.call_soon_threadsafe(observation.cancel)
+            loop.call_soon_threadsafe(cancel_observation)
+
+        async def wait_for_disconnect() -> None:
+            # APIIngress replays the admitted body before forwarding disconnects.
+            while True:
+                if (await request.receive())["type"] == "http.disconnect":
+                    return
 
         settings.register_camera_revocation(revoke_observation)
+        disconnected = asyncio.create_task(wait_for_disconnect())
         try:
-            result = await observation
-        except asyncio.CancelledError:
-            # Do not turn unrelated client or server cancellation into a
-            # consent response. Only the revoked observation is retired here.
-            if original_camera_grant_valid() or (
-                request_task is not None and request_task.cancelling()
-            ):
-                raise
-            result = None
+            await asyncio.wait((observation, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # DetectorPool owns worker retirement. Never wait on a late diagnostic.
+            cancel_observation()
+            observation.add_done_callback(
+                lambda task: None if task.cancelled() else task.exception()
+            )
+            disconnected.cancel()
+            await asyncio.gather(disconnected, return_exceptions=True)
+
         if not settings.voice_vision_tools_enabled:
             raise HTTPException(403, "Camera consent revoked during dock observation")
         if settings.camera_consent_generation != camera_grant:
             raise HTTPException(409, "Camera grant changed during dock observation")
+        if not disconnected.cancelled():
+            disconnected.result()
+            return Response(status_code=499)
+        if observation.cancelling():
+            raise asyncio.CancelledError
+        result = observation.result()
         # A runtime consent denial must never become a successful diagnostic.
         if result is None or result.get("source") == "camera_consent_revoked":
             raise HTTPException(403, "Camera consent revoked during dock observation")

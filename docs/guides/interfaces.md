@@ -229,7 +229,7 @@ status, not a guarantee that a request passes consent or runtime checks.
 | `POST /v1/conversation` | operator | 200 | JSON `robot_ids`, `topic`, optional `utterances`; response `mode`, `transcript`, `physical_playback_verified` (false) |
 | `POST /v1/conversation/stop` | tool or operator | 200 | `stopped` |
 | `POST /v1/robots/{robot_id}/dock/approach` | operator | 202 | Guarded job admission, not charging authorization |
-| `GET /v1/robots/{robot_id}/dock/observe` | tool or operator | 200 | Passive marker observation; camera consent required (403); changed grant (409) |
+| `GET /v1/robots/{robot_id}/dock/observe` | tool or operator | 200 | Passive marker observation; camera consent required (403); changed grant (409); disconnect cancels only this observation (internal 499, no result), not an accepted approach job |
 | `GET /v1/robots/{robot_id}/dock/ir` | tool or operator | 200 | Simulation: `available`, `physical_qualified`, `motor_authorized`, `charging_authorized` all false |
 | `GET /v1/robots/{robot_id}/dock/evidence` | tool or operator | 200 | Simulation: `state=no_physical_hardware`, `charging_verified=false`, `motor_authorized=false`, `charging_authorized=false` |
 | `GET /v1/pet/{robot_id}/memories` | operator | 200 | Query `limit` 1 to 50 (default 12); `robot_id`, `records` |
