@@ -373,6 +373,8 @@ class PetState:
     stale_camera_events: int = 0
     last_event: str | None = None
     last_scene_frame_at: float | None = None  # latest processed Mac receipt, this robot only
+    camera_writes: dict[str, bool] = field(default_factory=dict, repr=False)
+    active_camera_id: str | None = field(default=None, repr=False)
     camera_habituation: HabituationWindow[tuple[str, str]] = field(
         default_factory=HabituationWindow, repr=False,
     )
@@ -423,7 +425,7 @@ class PetState:
         default_factory=lambda: deque(maxlen=12), repr=False,
     )
     deferred_speech_candidate: tuple[
-        SceneChange, int, bool, float, int, int | None, str
+        SceneChange, int, bool, float, int, int | None, str, str | None
     ] | None = field(default=None, repr=False)
     deferred_speech_social_grant: tuple[bool, int, int] | None = field(
         default=None, repr=False,
@@ -1711,13 +1713,13 @@ class PetController:
         camera_source_identity: tuple[int, int, int] | None = None,
         camera_received_wall_at: float | None = None,
         camera_received_continuous_at: float | None = None,
-    ) -> bool:
+    ) -> str | None:
         """Same text/event ID, different eyewitness provenance per local DB.
 
         Use the existing MemoryStore and its provenance validation. Never send
         JPEG/PCM to another head and never claim a peer saw this firsthand.
         Operator must explicitly enable text sharing in local settings.
-        Return True only for a newly admitted observation; a replay or
+        Return the ID only for a newly admitted observation; a replay or
         invalidated source must not trigger a new proactive action.
         """
         current_visual_epoch, camera_receipt_current, camera_permitted = (
@@ -1728,27 +1730,42 @@ class PetController:
             )
         )
         if not current_visual_epoch() or not camera_permitted():
-            return False
+            return None
         receipt = self._prepare_observation_receipt(
             robot_id, camera_derived, camera_received_at, camera_source_identity,
             camera_received_wall_at=camera_received_wall_at,
             camera_received_continuous_at=camera_received_continuous_at,
         )
         if receipt is None:
-            return False
-        if not await self._persist_observation_eyewitness(
-            robot_id, change, receipt, current_visual_epoch,
-            camera_receipt_current, camera_permitted,
-        ):
-            return False
-        if (self.settings.fleet_text_sharing_enabled
-                and self.settings.fleet_text_auto_fanout_enabled
-                and current_visual_epoch() and camera_permitted()):
-            return await self._fanout_observation(
+            return None
+        # The operator can edit a committed sighting before the writer resumes.
+        # Keep the ID reserved until this writer exits, even after invalidation.
+        event_id = receipt[0]
+        writes = self.states[robot_id].camera_writes if camera_derived else None
+        if writes is not None:
+            if event_id in writes:
+                return None
+            writes[event_id] = True
+        try:
+            if not await self._persist_observation_eyewitness(
                 robot_id, change, receipt, current_visual_epoch,
                 camera_receipt_current, camera_permitted,
-            )
-        return True
+            ):
+                return None
+            if (self.settings.fleet_text_sharing_enabled
+                    and self.settings.fleet_text_auto_fanout_enabled
+                    and current_visual_epoch() and camera_permitted()):
+                if writes is not None and not writes[event_id]:
+                    return None
+                if not await self._fanout_observation(
+                    robot_id, change, receipt, current_visual_epoch,
+                    camera_receipt_current, camera_permitted,
+                ):
+                    return None
+            return event_id if writes is None or writes[event_id] else None
+        finally:
+            if writes is not None:
+                del writes[event_id]
 
     def _observation_guards(
         self, robot_id: str, camera_derived: bool, camera_generation: int | None,
@@ -2161,6 +2178,17 @@ class PetController:
             "witnessed": False,
             "text_only": True,
         }
+
+    def discard_camera_episode(self, robot_id: str, event_id: str) -> None:
+        """Retire only the affected pet's offer after an operator edit or deletion."""
+        state = self.states[robot_id]
+        if event_id in state.camera_writes:
+            state.camera_writes[event_id] = False
+        pending = state.deferred_speech_candidate
+        if pending is not None and pending[-1] == event_id:
+            self._clear_deferred_speech(state)
+        if state.active_camera_id == event_id:
+            state.active_camera_id = None
 
     def _clear_deferred_speech(self, state: PetState) -> None:
         """Discard coalesced busy-floor candidate without blocking pause/quiet."""
@@ -4013,7 +4041,7 @@ class PetController:
                             and (self.settings.mode != "hardware"
                                  or self.settings.voice_vision_tools_enabled)
                             and not self._human_active_in_fleet(time.monotonic())):
-                        stored = await self._store_observation(
+                        episode_id = await self._store_observation(
                             robot_id, change, camera_derived=True,
                             camera_generation=hub_generation,
                             camera_consent_generation=camera_consent_generation,
@@ -4023,7 +4051,7 @@ class PetController:
                             camera_received_wall_at=camera_wall,
                             camera_received_continuous_at=camera_cont,
                         )
-                        if not stored:
+                        if not episode_id:
                             state.stale_camera_events += 1
                             state.suppressed += 1
                             state.last_initiative_suppression = "camera_receipt_not_admitted"
@@ -4073,6 +4101,7 @@ class PetController:
                                 offered_turn_gen=frame_turn_gen,
                                 camera_consent_generation=camera_consent_generation,
                                 camera_generation=hub_generation,
+                                camera_episode_id=episode_id,
                                 camera_region_key=camera_region_key,
                                 person_cue_fallback=person_cue,
                             )
@@ -4443,6 +4472,7 @@ class PetController:
         offered_turn_gen: int | None = None,
         camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
+        camera_episode_id: str | None = None,
         camera_region_key: str = "",
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
         admitted_social_grant: tuple[bool, int, int] | None = None,
@@ -4637,7 +4667,7 @@ class PetController:
             if replace_pending:
                 state.deferred_speech_candidate = (
                     change, generation, camera_derived, offered_at,
-                    admitted_camera_grant, camera_generation, camera_region_key,
+                    admitted_camera_grant, camera_generation, camera_region_key, camera_episode_id,
                 )
                 state.deferred_speech_continuous_at = offered_continuous_at
                 state.deferred_speech_turn_gen = baseline_turn_gen
@@ -4681,6 +4711,7 @@ class PetController:
         peer_generation = (
             self.states[peer_id].generation if peer_id is not None else None
         )
+        state.active_camera_id = camera_episode_id
         self._speech_robot = robot_id
         self._speech_participants = frozenset(
             {robot_id, peer_id} if peer_id is not None else {robot_id}
@@ -4707,6 +4738,7 @@ class PetController:
                         camera_derived=camera_derived,
                         camera_consent_generation=admitted_camera_grant,
                         camera_generation=camera_generation,
+                        camera_episode_id=camera_episode_id,
                         person_cue_fallback=person_cue_fallback)
         )
         return True
@@ -4759,13 +4791,17 @@ class PetController:
         state.deferred_speech_social_grant = None
         if candidate is None or self._closed or not state.enabled or state.generation != generation:
             return
-        change, cand_gen, camera_derived, offered_at, cam_grant, cam_gen, region_key = candidate
+        (
+            change, cand_gen, camera_derived, offered_at,
+            cam_grant, cam_gen, region_key, episode_id,
+        ) = candidate
         self._consider_speech(
             robot_id, change, cand_gen,
             camera_derived=camera_derived, received_at=offered_at,
             received_continuous_at=offered_cont,
             offered_turn_gen=offered_turn_gen,
             camera_consent_generation=cam_grant, camera_generation=cam_gen,
+            camera_episode_id=episode_id,
             camera_region_key=region_key,
             admitted_social_grant=offered_social_grant,
         )
@@ -5284,6 +5320,7 @@ class PetController:
         newer_human_turn: Callable[[], bool],
         offered_continuous_at: float | None = None,
         camera_consent_generation: int | None = None,
+        camera_episode_id: str | None = None,
         camera_generation: int | None = None,
         sharing_grant: int | None = None,
         social_grant: int | None = None,
@@ -5389,6 +5426,7 @@ class PetController:
                 and safety_current()
                 and state.enabled and not self.is_quiet(robot_id)
                 and not getattr(state, "deep_focus", False)
+                and (camera_episode_id is None or state.active_camera_id == camera_episode_id)
                 and state.generation == generation
                 and peer.enabled and not self.is_quiet(social_peer_id)
                 and not getattr(peer, "deep_focus", False)
@@ -6401,6 +6439,7 @@ class PetController:
         camera_generation: int | None,
         camera_context_generation: int | None,
         newer_human_turn: Callable[[], bool],
+        camera_episode_id: str | None = None,
         change_kind: str = "",
         receptivity_epoch: int = 0,
     ) -> Callable[[], bool]:
@@ -6444,6 +6483,7 @@ class PetController:
             return (
                 not self._closed and self.voice_monitor_ready
                 and state.enabled and not self.is_quiet(robot_id)
+                and (camera_episode_id is None or state.active_camera_id == camera_episode_id)
                 and turn_lease.is_valid(
                     now,
                     current_session_id=f"pet:{robot_id}:{state.generation}",
@@ -6497,6 +6537,7 @@ class PetController:
         permitted: Callable[[], bool],
         newer_human_turn: Callable[[], bool],
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+        camera_episode_id: str | None = None,
         camera_grant: int = 0,
         grants: _ProactiveGrants | None = None,
         sharing_grant: int | None = None,
@@ -6547,6 +6588,7 @@ class PetController:
             social_peer_generation=social_peer_generation,
             camera_derived=camera_derived,
             camera_consent_generation=camera_grant,
+            camera_episode_id=camera_episode_id,
             camera_generation=camera_generation,
             newer_human_turn=newer_human_turn,
             sharing_grant=sharing_grant,
@@ -6707,6 +6749,7 @@ class PetController:
         receptivity_epoch: int | None = None,
         camera_derived: bool = False, camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
+        camera_episode_id: str | None = None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         state, robot = self.states[robot_id], self.settings.robot(robot_id)
@@ -6753,6 +6796,7 @@ class PetController:
                 non_focus_exempt=non_focus_exempt, grants=grants,
                 private_memory_allowed=mem_allowed, live_context_used=live_ctx,
                 room_context_used=room_ctx, camera_derived=camera_derived,
+                camera_episode_id=camera_episode_id,
                 camera_generation=camera_generation, newer_human_turn=newer_human_turn,
                 camera_context_generation=cam_ctx_gen, change_kind=change.kind,
                 receptivity_epoch=receptivity_epoch,
@@ -6767,6 +6811,7 @@ class PetController:
                     offered_at=offered_at,
                     offered_continuous_at=offered_continuous_at, social_peer_id=social_peer_id,
                     social_peer_generation=social_peer_generation, camera_derived=camera_derived,
+                    camera_episode_id=camera_episode_id,
                     camera_generation=camera_generation, permitted=permitted,
                     newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
                     grants=grants,
@@ -6793,6 +6838,7 @@ class PetController:
                     and state.last_activity_decision in {"consider", "speak_candidate"}):
                 state.last_activity_decision = "defer"
             if asyncio.current_task() is self._speech_task:
+                state.active_camera_id = None
                 self._speech_task = self._speech_robot = None
                 self._speech_participants = frozenset()
                 self._speech_non_focus_exempt = True

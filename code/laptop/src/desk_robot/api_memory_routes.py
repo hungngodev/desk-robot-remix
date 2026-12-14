@@ -189,7 +189,7 @@ def _invalidate_private_prompt(app: FastAPI, robot_id: str) -> None:
         discard(robot_id)
 
 
-def _retract_live_asr(app: FastAPI, robot_id: str, event_id: str) -> None:
+def _retract_live_episode(app: FastAPI, robot_id: str, event_id: str) -> None:
     """Keep an operator correction/deletion out of volatile speech context."""
     runtime = app.state.runtime
     visual = getattr(runtime, "multimodal", None)
@@ -204,6 +204,9 @@ def _retract_live_asr(app: FastAPI, robot_id: str, event_id: str) -> None:
     discard_attention = getattr(attention, "discard_heard", None)
     if callable(discard_attention):
         discard_attention(robot_id, event_id)
+    discard_camera = getattr(getattr(runtime, "pet", None), "discard_camera_episode", None)
+    if callable(discard_camera):
+        discard_camera(robot_id, event_id)
     # Keep an already-composed group prompt from quoting deleted text.
     _invalidate_private_prompt(app, robot_id)
 
@@ -326,7 +329,7 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
                 app.state.runtime.memory.reserve_episode_mutation,
                 app.state.runtime.memory.correct_episode,
                 robot_id, event_id, request.summary,
-                invalidate=lambda: _retract_live_asr(app, robot_id, event_id),
+                invalidate=lambda: _retract_live_episode(app, robot_id, event_id),
             )
         return {
             "robot_id": robot_id,
@@ -347,7 +350,7 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
             removed = await apply_mutation(
                 app.state.runtime.memory.reserve_episode_mutation,
                 app.state.runtime.memory.forget_episode, robot_id, event_id,
-                invalidate=lambda: _retract_live_asr(app, robot_id, event_id),
+                invalidate=lambda: _retract_live_episode(app, robot_id, event_id),
                 always_invalidate=True,
             )
         return {"robot_id": robot_id, "event_id": event_id,
