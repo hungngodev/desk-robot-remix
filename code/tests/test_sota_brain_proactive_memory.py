@@ -518,6 +518,37 @@ async def test_targeted_recall_at_model_boundary(settings, tmp_path):
         await pet.close()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_explicit_curated_slot_specificity_in_voice_and_proactive_recall(
+    settings, tokens, reverse,
+):
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    base = f"/v1/pet/{robot}"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    facts = {"puppy_dog_name": "Pip", "cat_name": "Miso", "dog_name": "Luna", "name": "Alex"}
+    with TestClient(create_app(settings), headers=headers) as client:
+        pet = client.app.state.runtime.pet
+        for slot in reversed(facts) if reverse else facts:
+            response = client.put(base + "/core-memory/" + slot, json={"value": facts[slot]})
+            assert response.status_code == 200
+
+        for query, slot in (
+            ("What is my DOG-name?", "dog_name"),
+            ("name", "name"),
+            ("dog name and cat name", None),
+            ("cat name and puppy dog name", "puppy_dog_name"),
+            ("surname", None),
+        ):
+            expected = {"slot": slot, "value": facts[slot]} if slot else None
+            voice = client.get(base + "/voice-context", params={"query": query})
+            assert voice.status_code == 200
+            receipt = client.portal.call(proactive_memory_recall_receipt, pet, robot, query)
+            for result in (voice.json(), receipt["data"]["memory_recall"]):
+                assert result["selected_core_fact"] == expected
+                assert result["matched"] is (slot is not None)
+
+
 async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, tmp_path):
     settings.mode = "hardware"
     settings.voice_memory_tools_enabled = True
