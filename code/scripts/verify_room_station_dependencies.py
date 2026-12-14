@@ -114,9 +114,11 @@ def verify_inventory(directory, lock):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--install-transitives', action='store_true')
-    parser.add_argument('--verify-adapted-drivers', action='store_true',
-                        help='Exercise adapted drivers against each selected environment core')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--install-transitives', action='store_true',
+                      help='Install locked dependencies before the build, without verification')
+    mode.add_argument('--verify-adapted-drivers', action='store_true',
+                      help='After the build, also check adapted drivers against each selected core')
     parser.add_argument(
         '--core-dir', type=Path,
         default=Path(os.environ.get('PLATFORMIO_CORE_DIR', Path.home() / '.platformio')),
