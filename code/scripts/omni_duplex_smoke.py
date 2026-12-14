@@ -12,11 +12,13 @@ import argparse
 import asyncio
 import ipaddress
 import json
+import os
 import time
 import wave
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -356,7 +358,9 @@ def main() -> None:
     parser.add_argument("--model", default="openbmb/MiniCPM-o-4_5")
     parser.add_argument("--input-wav", required=True, type=Path)
     parser.add_argument("--frame-jpeg", type=Path)
-    parser.add_argument("--output-wav", required=True, type=Path)
+    parser.add_argument("--output-wav", required=True, type=Path,
+                        help="New path (.petNN per session) on a volume supporting hard links. "
+                             "Required even for quiet input; listen reports null with no WAV.")
     parser.add_argument("--deadline-s", type=float, default=90.0,
                         help="Total communication deadline; bounded socket cleanup may follow")
     parser.add_argument("--fleet-sessions", type=int, choices=range(1, 6),
@@ -364,6 +368,18 @@ def main() -> None:
     parser.add_argument("--quiet-input", action="store_true",
                         help="Feed actual quiet PCM as non-speech; allow model listen")
     args = parser.parse_args()
+    path = args.output_wav
+    if not path.name:
+        parser.error("--output-wav requires a file name")
+    destinations = [
+        path if args.fleet_sessions == 1 else
+        path.with_name(f"{path.stem}.pet{index:02d}{path.suffix}")
+        for index in range(1, args.fleet_sessions + 1)
+    ]
+    parent = Path(os.path.realpath(path.parent))
+    for dest in destinations:
+        if os.path.lexists(parent / dest.name):
+            parser.error(f"Output exists: {dest}. Use a fresh path even for quiet input.")
     pcm = read_wav(args.input_wav)
     jpeg = read_jpeg(args.frame_jpeg)
     results = asyncio.run(probe_fleet(
@@ -371,21 +387,21 @@ def main() -> None:
         count=args.fleet_sessions, quiet_input=args.quiet_input,
     ))
     reports = []
-    for index, (output, stats) in enumerate(results, 1):
-        # Never overwrite one pet's evidence with another's output WAV.
-        dest = (
-            args.output_wav if args.fleet_sessions == 1 else
-            args.output_wav.with_name(
-                f"{args.output_wav.stem}.pet{index:02d}{args.output_wav.suffix}"
-            )
-        )
+    for dest, (output, stats) in zip(destinations, results, strict=True):
         if output:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            with wave.open(str(dest), "wb") as dst:
-                dst.setnchannels(1)
-                dst.setsampwidth(2)
-                dst.setframerate(24000)
-                dst.writeframes(output)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with NamedTemporaryFile(dir=dest.parent) as staged:
+                    with wave.open(staged, "wb") as dst:
+                        dst.setnchannels(1)
+                        dst.setsampwidth(2)
+                        dst.setframerate(24000)
+                        dst.writeframes(output)
+                    staged.flush()
+                    # Publish only complete WAVs; link never replaces a late arrival.
+                    os.link(staged.name, dest)
+            except (OSError, wave.Error) as exc:
+                parser.error(f"Cannot save {dest}: {exc}. Earlier WAVs are kept.")
         reports.append({**stats, "output_wav": str(dest) if output else None})
     if args.fleet_sessions == 1:
         print(json.dumps(reports[0], indent=2))
