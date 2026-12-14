@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from .api_ingress import require_configured_robot
 from .aux import aux_boot_epoch, fresh_aux_acquisition, ina226_monitor_warning
 from .config import Settings
+from .readiness import derive_capability_readiness
 from .transport import HeadError
 
 
@@ -230,6 +231,47 @@ def _register_inventory_route(app, settings, authorize) -> None:
         }
 
 
+def _status_capabilities(
+    settings: Settings,
+    request: Request,
+    owner: object,
+    robot_id: str,
+    *,
+    body_status: Mapping[str, object] | None,
+    host_stop: Mapping[str, object] | None,
+    head_reachable: bool,
+) -> dict[str, dict[str, object]]:
+    mode = str(getattr(settings, "mode", "hardware"))
+    runtime = getattr(request.app.state, "runtime", None)
+    spatial = getattr(owner, "spatial", None) or getattr(runtime, "spatial", None)
+    grid_reader = getattr(spatial, "grid_summary", None)
+    spatial_summary = grid_reader(robot_id) if callable(grid_reader) else None
+    inhibit_reader = getattr(owner, "dock_inhibited", None)
+    dock_inhibited = bool(inhibit_reader(robot_id)) if callable(inhibit_reader) else False
+    robot_cfg = next(
+        (r for r in getattr(settings, "robots", ()) if getattr(r, "id", None) == robot_id),
+        None,
+    )
+    dock_qualified = bool(getattr(robot_cfg, "dock_motion_qualified", False))
+    vision_enabled = bool(getattr(settings, "voice_vision_tools_enabled", False))
+    camera_blockers: list[str] = []
+    if not head_reachable:
+        camera_blockers.append("camera_head_unavailable")
+    if mode == "hardware" and not vision_enabled:
+        camera_blockers.append("camera_consent_disabled")
+    camera_ready = head_reachable and (mode == "simulation" or vision_enabled)
+    return derive_capability_readiness(
+        body_status,
+        mode=mode,
+        host_stop=host_stop,
+        camera_ready=camera_ready,
+        camera_blockers=tuple(camera_blockers),
+        spatial_summary=spatial_summary,
+        dock_inhibited=dock_inhibited,
+        dock_qualified=dock_qualified,
+    )
+
+
 def _register_status_route(
     app, settings, authorize, coordinator,
     requested_tool_context, remember_tool_context, current_tool_context,
@@ -251,7 +293,15 @@ def _register_status_route(
                 settings, request, "adapter_unavailable", "unconfirmed",
                 host_stop=host_stop,
             )
-            payload = {"robot_id": robot_id, "detail": detail, "health": health}
+            payload = {
+                "robot_id": robot_id,
+                "detail": detail,
+                "health": health,
+                "capabilities": _status_capabilities(
+                    settings, request, owner, robot_id,
+                    body_status=None, host_stop=host_stop, head_reachable=False,
+                ),
+            }
             if host_stop is not None:
                 payload["host_stop_state"] = host_stop
             return JSONResponse(payload, status_code=503)
@@ -265,6 +315,11 @@ def _register_status_route(
                 "robot_id": robot_id, "error": "Robot status unavailable",
                 "health": _status_health(
                     settings, request, head_state, body_state, host_stop=host_stop,
+                ),
+                "capabilities": _status_capabilities(
+                    settings, request, owner, robot_id,
+                    body_status=None, host_stop=host_stop,
+                    head_reachable=(head_state == "responded"),
                 ),
             }
             if host_stop is not None:
@@ -283,7 +338,14 @@ def _register_status_route(
             "simulated" if simulated else "status_received",
             host_stop=host_stop,
         )
-        result = {**data, "health": health}
+        result = {
+            **data,
+            "health": health,
+            "capabilities": _status_capabilities(
+                settings, request, owner, robot_id,
+                body_status=data, host_stop=host_stop, head_reachable=True,
+            ),
+        }
         if host_stop is not None:
             result["host_stop_state"] = host_stop
         return result

@@ -72,10 +72,13 @@ def test_status_preserves_incomplete_source_metadata():
     with client:
         result = client.get("/v1/robots/robot-01/status")
     assert result.status_code == 200
-    health = result.json().pop("health")
+    payload = result.json()
+    health = payload.pop("health")
+    capabilities = payload.pop("capabilities")
     assert health["head"] == "responded"
     assert health["body"] == "status_received"
-    assert {k: v for k, v in result.json().items() if k != "health"} == packet
+    assert payload == packet
+    assert capabilities["wheels"]["ready"] is False
     assert "health" not in packet
 
 
@@ -234,7 +237,9 @@ def test_status_disconnect_never_reuses_previous_sensor_receipt(failure, head_st
 
         offline = client.get("/v1/robots/robot-01/status")
         assert offline.status_code == 503
-        assert offline.json() == {
+        offline_body = offline.json()
+        assert offline_body.pop("capabilities")["wheels"]["state"] == "unavailable"
+        assert offline_body == {
             "robot_id": "robot-01", "error": "Robot status unavailable",
             "health": {"head": head_state, "body": body_state,
                        "room_station": "disabled", "state": "degraded",
@@ -244,7 +249,9 @@ def test_status_disconnect_never_reuses_previous_sensor_receipt(failure, head_st
 
         after = client.get("/v1/robots/robot-01/status")
         assert after.status_code == 200
-        assert after.json() == {
+        after_body = after.json()
+        assert after_body.pop("capabilities")["wheels"]["state"] == "fault"
+        assert after_body == {
             **recovered,
             "health": {"head": "responded", "body": "status_received",
                        "room_station": "disabled", "state": "reported",
