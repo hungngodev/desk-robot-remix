@@ -5362,7 +5362,7 @@ async def test_native_tool_worker_releases_speaker_if_no_audio_was_queued(
     session._tool_question = "Look at the mug"
     spoken = asyncio.Event()
 
-    async def read(batch):
+    async def read(batch, *, reads):
         return [{"source": "authenticated_xiao_camera_and_local_vlm",
                  "observed": "blue mug"}] if facts else []
 
@@ -6338,7 +6338,7 @@ async def test_new_human_tool_turn_cancels_stalled_old_model_speech_http(
     entered_chat, next_tool = asyncio.Event(), asyncio.Event()
     cancelled = []
 
-    async def fake_read_batch(entries):
+    async def fake_read_batch(entries, *, reads):
         if entries[0][2:] == (1, 1):
             next_tool.set()
         return [{"source": "mac_readonly", "route": entries[0][0]}]
@@ -10686,7 +10686,7 @@ async def test_native_readonly_queue_overflow_speaks_limitation_not_partial_answ
     spoken = []
     finished = asyncio.Event()
 
-    async def fake_read(entries):
+    async def fake_read(entries, *, reads):
         assert len(entries) == 3
         return [{"source": "legitimate_first_tool", "available": True}]
 
@@ -12629,6 +12629,112 @@ async def test_native_tool_speech_fuel_freshness_and_claim_contract(
         "Check desk and battery", facts4, 0, 0,
     )
     assert s4.native_tool_audio_queued == 1
+
+
+@pytest.mark.parametrize("first,later,scenario,expected", [
+    ("KMP", "", "", ["Yes", "No", "power-status"]),
+    ("KM", "P", "", ["Yes", "No", "power-status"]),
+    ("MK", "", "", ["No", "Yes"]),
+    ("KM", "", "plan", ["status", "Yes", "aux-status", "No"]),
+    ("KM", "", "K", ["look", "No"]),
+    ("KM", "", "M", ["Yes", "look"]),
+    ("M", "P", "", ["No", "power-status"]),
+    ("P", "M", "", ["power-status", "No"]),
+    ("K", "M", "join", ["Yes, then no"]),
+    ("M", "P", "M", []),
+    ("M", "", "empty", ["No"]),
+])
+async def test_native_spoken_read_order(
+    native, native_sensor_speech, monkeypatch, first, later, scenario, expected,
+):
+    from contextlib import asynccontextmanager
+    from unittest.mock import MagicMock
+
+    module, _ = native
+    make_session, make_http, _, prompts = native_sensor_speech
+    session = make_session()
+    session._tool_speech_turn = None
+    session._live_transcript_enabled = True
+    session._schedule_remote_cancel = lambda events: None
+    questions = {
+        "K": "Could you tell me whether my keys are visible?",
+        "M": "Do you see a mug?", "P": "Check your battery",
+    }
+
+    async def hear(clauses, start=0):
+        events = []
+        for i, key in enumerate(clauses, start):
+            session._pending_audio_commits.append((0, 0))
+            events.extend([
+                {"type": "input_audio_buffer.committed", "item_id": key, "event": {"turn_id": i}},
+                {"type": "conversation.item.input_audio_transcription.completed",
+                 "item_id": key, "transcript": questions[key]},
+            ])
+        session._socket = MagicMock()
+        session._socket.__aiter__.return_value = [
+            SimpleNamespace(type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event))
+            for event in events
+        ]
+        await session._receive_model()
+
+    looks = []
+    async def read(_conn, route, payload):
+        ok = {"robot_id": "robot-01", "motor_authorized": False, "charging_authorized": False}
+        if route == "plan-readonly":
+            if scenario == "join":
+                await hear(later, 1)  # The later direct look queues before the planned child.
+            tools = [{"route": "look", "payload": {"question": questions["K"]}}]
+            if scenario == "plan":
+                tools.insert(0, {"route": "status", "payload": {}})
+                tools.append({"route": "aux-status", "payload": {}})
+            return {**ok, "source": "existing_mac_ollama_readonly_route_selection",
+                    "untrusted_model_selection": True, "model_can_arm_motors": False,
+                    "tools": tools}
+        if route == "look":
+            question = payload["question"]
+            looks.append(question)
+            if question != questions.get(scenario):
+                answer = "Yes, then no" if "keys" in question and "mug" in question else (
+                    "Yes" if "keys" in question else "No"
+                )
+                return {**ok, "source": "authenticated_xiao_camera_and_local_vlm",
+                        "frames_used": 1, "answer": answer}
+        return {"error": "HTTP 503"}
+
+    @asynccontextmanager
+    async def client():
+        yield make_http("I cannot verify the reading.")
+
+    await _patch_plugins_tools(monkeypatch, read)
+    monkeypatch.setattr(module.aiohttp, "ClientSession", client)
+    await hear(first)
+    waiting = _observe_playback_drain(session._readonly_queue, monkeypatch)
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)  # Current turn's clause grace.
+        if scenario == "empty" or (later and scenario != "join"):
+            waiting.clear()
+            if scenario == "empty":
+                session._readonly_queue.put_nowait(("unknown", {}, *session._tool_speech_turn))
+            else:
+                await hear(later, len(first))
+            await asyncio.wait_for(waiting.wait(), 2)
+        waiting.clear()
+        await asyncio.wait_for(waiting.wait(), 2)  # Back to waiting for the next turn.
+        if scenario == "join":
+            assert looks == [questions["K"] + " " + questions["M"]]
+        assert session.native_tool_audio_queued == len(prompts) == int(bool(expected))
+        if expected:
+            [facts] = prompts
+            assert [f.get("interpretation_not_proof", f.get("route")) for f in facts] == expected
+            for fact in facts:
+                if "route" in fact:
+                    assert fact == {"source": "mac_tool_execution_unavailable", "route": fact["route"],
+                                    "available": False, "physical_action_verified": False}
+            assert "503" not in json.dumps(facts)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
 
 
 @pytest.mark.parametrize("recall,stage", [
