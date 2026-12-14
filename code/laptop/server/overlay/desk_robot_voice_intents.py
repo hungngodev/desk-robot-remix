@@ -432,27 +432,38 @@ def native_readonly_requests_with_capacity(
     whole = native_readonly_request(
         transcript, robot_name=robot_name, fleet_names=fleet_names,
     )
-    # Split only at a new spoken request. Splitting every "and" loses
-    # object names in "look at the key and the mug and check the battery".
-    clauses = re.split(
-        # Natural ASR frequently uses a comma or pause instead of "and".
-        # Only split before an explicit NEW request verb, never object lists
-        # such as "look at the key, the mug, and the blue cube".
+    # Split only at a new spoken request, not an object list such as
+    # "look at the key and the mug and check the battery".
+    boundary = (
         r"(?:\s+(?:and(?:\s+then)?|then|also)\s+|[,;]\s+)"
-        r"(?=(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
-        r"(?:what|where|how|is|are|did|do|does|have|has|"
-        r"check|look|tell|show|describe|inspect|remember|recall|"
-        r"remind|pick|drive|move|start)\b)",
+        r"(?=(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?(?:{})\b)"
+    )
+    clauses = re.split(
+        boundary.format(
+            "what|where|how|is|are|did|do|does|have|has|"
+            "check|look|tell|show|describe|inspect|remember|recall|"
+            "remind|pick|drive|move|start"
+        ),
         transcript, flags=re.IGNORECASE,
     )
-    # Inspect a fourth explicit distinct read-only clause before truncating:
-    # otherwise the unexecuted request disappears before the queue can
-    # honestly warn that the answer will not be complete.
-    candidates = [
-        native_readonly_request(
-            part, robot_name=robot_name, fleet_names=fleet_names,
-        ) for part in clauses
-    ]
+    # Inspect a fourth distinct read before truncating so overflow remains visible.
+    # "I stopped and read the humidity" is narration. Split ambiguous verbs
+    # only when the same unquoted clause starts with a live request and
+    # every part stands alone (keep "look at the mug and read the label").
+    candidates = []
+    for clause in clauses:
+        parts = re.split(boundary.format("read|count"), clause, flags=re.IGNORECASE)
+        if len(parts) > 1 and not re.search(r"""["“”‘]|(?<!\w)'|\bwhat did\b""", clause, re.I):
+            parsed = [
+                native_readonly_request(part, robot_name=robot_name, fleet_names=fleet_names)
+                for part in parts
+            ]
+            if all(parsed) and parsed[0][0] not in {"voice-context", "interaction-context"}:
+                candidates.extend(parsed)
+                continue
+        candidates.append(native_readonly_request(
+            clause, robot_name=robot_name, fleet_names=fleet_names,
+        ))
     found: list[tuple[str, dict]] = []
     seen: dict[str, int] = {}
     unmerged_requested_read = False

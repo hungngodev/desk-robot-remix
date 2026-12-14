@@ -3533,6 +3533,53 @@ def test_native_compound_speech_dispatches_only_explicit_readonly_tools(
 @pytest.mark.parametrize(
     ("spoken", "routes", "visual_question"),
     [
+        ("Check your battery and read the humidity.", ("power-status", "aux-status"), None),
+        ("Read your BMP280 pressure and check your battery.", ("aux-status", "power-status"), None),
+        (
+            "Check your battery and count the mugs on my desk.",
+            ("power-status", "look"),
+            "count the mugs on my desk.",
+        ),
+        (
+            "Count the mugs on my desk and check your battery.",
+            ("look", "power-status"),
+            "Count the mugs on my desk",
+        ),
+        (
+            "Check your battery, check your status and read the humidity.",
+            ("power-status", "status", "aux-status"),
+            None,
+        ),
+        (
+            "Check the battery, then remember when I stopped and read the humidity.",
+            ("power-status", "voice-context"),
+            None,
+        ),
+        (
+            "Check your battery and read the humidity and what did I say about my dog?",
+            ("power-status", "aux-status", "voice-context"),
+            None,
+        ),
+        (
+            "Look at the mug and read the label, check your battery",
+            ("look", "power-status"),
+            "Look at the mug and read the label",
+        ),
+        (
+            "Check your battery and read the humidity and count the mugs on my desk.",
+            ("power-status", "aux-status", "look"),
+            "count the mugs on my desk.",
+        ),
+        ("I stopped and read the humidity.", (), None),
+        ("I sit and count the mugs on my desk.", (), None),
+        ("Can you remember when I sat and read the humidity?", ("voice-context",), None),
+        ("What did I say about work and count the mugs on my desk?", ("voice-context",), None),
+        (
+            'Look at the sign saying "stand and read the humidity".',
+            ("look",),
+            'Look at the sign saying "stand and read the humidity".',
+        ),
+        ("Check your battery and count the mugs on my desk, never mind.", (), None),
         (
             "Look at the key and the mug and check your battery status?",
             ("look", "power-status"),
@@ -3582,7 +3629,7 @@ def test_native_compound_clauses_preserve_multi_object_questions(
     requests = module.native_readonly_requests(spoken)
     assert tuple(route for route, _ in requests) == routes
     if visual_question is not None:
-        assert requests[0][1]["question"] == visual_question
+        assert dict(requests)["look"]["question"] == visual_question
 
 
 def test_native_long_natural_asr_uses_only_explicit_final_readonly_question(native):
@@ -10498,6 +10545,11 @@ def test_native_four_distinct_readonly_requests_report_cap_without_silent_drop(n
         "look", "power-status", "aux-status",
     ]
     assert module.native_readonly_requests(transcript) == selected
+    counted, overflow = module.native_readonly_requests_with_capacity(
+        "Check your battery, check the humidity, check your status and count the mugs on my desk"
+    )
+    assert overflow
+    assert [route for route, _ in counted] == ["power-status", "aux-status", "status"]
     # A repeated request for the same route does not consume a fourth slot.
     repeated, repeated_overflow = module.native_readonly_requests_with_capacity(
         "Look at my desk and check your battery "
