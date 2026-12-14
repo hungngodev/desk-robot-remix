@@ -549,6 +549,46 @@ def test_explicit_curated_slot_specificity_in_voice_and_proactive_recall(
                 assert result["matched"] is (slot is not None)
 
 
+@pytest.mark.parametrize("remove_head", [False, True])
+async def test_proactive_offers_only_this_pets_available_reads(fleet, tmp_path, remove_head):
+    ids = [r.id for r in fleet.robots]
+    robot, peer = ids[:2]
+    memory = MemoryStore(tmp_path / "private", ids)
+    speaker = SimulatedSpeaker()
+    offers = []
+
+    def handle(request):
+        props = json.loads(request.content)["format"]["properties"]
+        offers.append(props["tool"]["enum"])
+        if len(offers) == 1:
+            if remove_head:
+                pet.heads.pop(robot)
+            reply = {"action": "inspect", "tool": "memory_recall", "text": ""}
+        else:
+            reply = {"action": "speak", "tool": "none", "text": "Hello there."}
+        return httpx.Response(200, json={"message": {"content": json.dumps(reply)}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        heads = {robot: SimulatedHead(robot), peer: SimpleNamespace(aux_status=Mock())}
+        conv = Conversation(fleet, OllamaChat(fleet, client), speaker, memory=memory)
+        pet = PetController(fleet, heads, conv, memory, SimulatedScene(), speech_cooldown=0)
+        pet.spatial = SimpleNamespace(states={peer: SimpleNamespace()})
+        pet.set_voice_monitor_ready(True)
+        state = pet.states[robot]
+        state.generation, state.enabled = 1, True
+        try:
+            assert pet._consider_speech(robot, SceneChange("touch_tap", "A deliberate tap", 1.0), 1)
+            await asyncio.wait_for(pet._speech_task, 3)
+            assert offers == [
+                ["none", "status", "memory_recall"],
+                ["none"] if remove_head else ["none", "status"],
+            ]
+            assert speaker.spoken == [(robot, "Hello there.")]
+        finally:
+            state.enabled = False
+            await pet.close()
+
+
 async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, tmp_path):
     settings.mode = "hardware"
     settings.voice_memory_tools_enabled = True
@@ -570,6 +610,7 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
     ))
     hub = CameraFrameHub(ids)
     heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+    heads[r0].aux_status = Mock()
     calls: list[tuple[str, tuple[str, ...] | None]] = []
     step_tools = ["memory_recall", "pickup_status", "spatial_recall"]
     current_tool = step_tools[0]
@@ -610,6 +651,7 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
         )
         assert calls[1][1] == ("status", "aux_status", "pickup_status", "spatial_recall")
         assert calls[3][1] == ()
+        heads[r0].aux_status.assert_not_called()
         # pickup_status populates hub tool_history; memory_recall and spatial_recall never do.
         tool_kinds = [item["kind"] for item in hub.recent_tool_context(r0, time.monotonic())]
         assert "pickup_status" in tool_kinds

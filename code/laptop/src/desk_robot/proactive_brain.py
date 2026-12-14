@@ -50,9 +50,11 @@ def _is_hardware(settings: Any) -> bool:
     return getattr(settings, "mode", None) == "hardware"
 
 
-def available_proactive_tools(owner: Any, _robot_id: str) -> tuple[str, ...]:
+def available_proactive_tools(owner: Any, robot_id: str) -> tuple[str, ...]:
     """Return currently permitted read-only tools for one proactive pass."""
-    tools: list[str] = list(PROACTIVE_DEFAULT_TOOLS)
+    heads = getattr(owner, "heads", None)
+    head = heads.get(robot_id) if isinstance(heads, Mapping) else None
+    tools = [tool for tool in PROACTIVE_DEFAULT_TOOLS if callable(getattr(head, tool, None))]
     settings = getattr(owner, "settings", None)
     hw = _is_hardware(settings)
     if getattr(owner, "memory", None) is not None and (
@@ -61,10 +63,10 @@ def available_proactive_tools(owner: Any, _robot_id: str) -> tuple[str, ...]:
         tools.append("memory_recall")
     if isinstance(getattr(owner, "coordinator_jobs", None), Mapping):
         tools.append("pickup_status")
-    if getattr(owner, "spatial", None) is not None and (
-        not hw or getattr(settings, "voice_vision_tools_enabled", False) is True
-    ):
-        tools.append("spatial_recall")
+    if not hw or getattr(settings, "voice_vision_tools_enabled", False) is True:
+        states = getattr(getattr(owner, "spatial", None), "states", None)
+        if isinstance(states, Mapping) and states.get(robot_id) is not None:
+            tools.append("spatial_recall")
     return tuple(tools)
 
 
