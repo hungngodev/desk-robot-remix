@@ -988,13 +988,31 @@ async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire)
         await pet.close()
 
 
-async def test_ollama_followup_uses_narrower_schema_each_round(settings, tmp_path):
+@pytest.mark.parametrize(("utc_hour", "offset", "local_time"), [
+    (13, -5, "08:00"), (13, 1, "14:00"), (19, -5, "14:00"), (13, None, None),
+])
+async def test_ollama_followup_uses_narrower_schema_each_round(
+    settings, tmp_path, monkeypatch, utc_hour, offset, local_time,
+):
+    from unittest.mock import Mock
+
+    # One host-local snapshot for the decision; elapsed-time clocks stay live.
+    clock = Mock(wraps=time)
+    clock.localtime.side_effect = [
+        time.gmtime((utc_hour + offset) * 3600) if offset is not None else OSError(),
+    ]
+    monkeypatch.setattr("desk_robot.config.time", clock)
+    preference = "Before noon I enjoy a joke. After noon I prefer a silent smile."
     rid = settings.robots[0].id
     memory = MemoryStore(tmp_path, [rid])
     calls = []
 
     def handle(request):
         body = json.loads(request.content)
+        content = body["messages"][1]["content"]
+        evidence = json.loads(content.split("Untrusted evidence JSON: ", 1)[1])
+        assert evidence["mac_local_decision_hhmm"] == local_time
+        assert evidence["operator_curated_preferences"] == preference
         choices = body["format"]["properties"]["tool"]["enum"]
         receipts = [m["tool_name"] for m in body["messages"] if m["role"] == "tool"]
         assert receipts == calls
@@ -1018,7 +1036,7 @@ async def test_ollama_followup_uses_narrower_schema_each_round(settings, tmp_pat
         try:
             assert await pet._generate_proactive_line(
                 rid, SceneChange("touch_tap", "keys", 1.0),
-                SimpleNamespace(recent="", core="", interaction=""),
+                SimpleNamespace(recent="", core=preference, interaction=""),
                 offered_at=time.monotonic(), model_context_permitted=lambda: True,
             ) is None
             assert calls == ["spatial_recall", "memory_recall", "none"]
