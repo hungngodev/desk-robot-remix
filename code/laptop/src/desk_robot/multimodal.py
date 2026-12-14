@@ -926,6 +926,7 @@ class CameraFrameHub:
     def remember_spoken(
         self, robot_id: str, text: str, sent_at: float, *,
         source: str = "mac_tts_transmitted_not_speaker_playback_ack",
+        event_id: str | None = None,
     ) -> None:
         """Bounded sent audio text, never proof of acoustic playback."""
         self._check(robot_id)
@@ -937,7 +938,14 @@ class CameraFrameHub:
                 }):
             raise ValueError("Invalid actual transmitted pet speech")
         self.spoken_history[robot_id].append(
-            (" ".join(text.split())[:200], sent_at, source)
+            (" ".join(text.split())[:200], sent_at, source, event_id)
+        )
+
+    def discard_spoken(self, robot_id: str, event_id: str) -> None:
+        self._check(robot_id)
+        entries = self.spoken_history[robot_id]
+        self.spoken_history[robot_id] = deque(
+            (entry for entry in entries if entry[3] != event_id), maxlen=entries.maxlen,
         )
 
     def remember_native_spoken(
@@ -1330,7 +1338,7 @@ class CameraFrameHub:
                     item["robot_id"] = robot_id
                     item["voice_turn_generation"] = gen
                 items.append((stamp, item))
-        for said, stamp, source in self.spoken_history[robot_id]:
+        for said, stamp, source, _ in self.spoken_history[robot_id]:
             if 0 <= now - stamp <= 30:
                 items.append((stamp, {
                     "channel": "robot_speech",

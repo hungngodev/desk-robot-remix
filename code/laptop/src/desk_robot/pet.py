@@ -419,7 +419,8 @@ class PetState:
     last_force_squeeze: bool | None = None
     last_belly_seq: int | None = None
     last_near_hand: bool | None = None
-    recent_optional_transmissions: deque[tuple[str, float]] = field(
+    pending_spoken_event_id: str | None = field(default=None, repr=False)
+    recent_optional_transmissions: deque[tuple[str, float, str | None]] = field(
         default_factory=lambda: deque(maxlen=12), repr=False,
     )
     deferred_speech_candidate: tuple[
@@ -6157,7 +6158,7 @@ class PetController:
                     )):
                 evidence.claim_max_age_s = max_receipt_age_s
         sent_recently: list[str] = [
-            line for line, sent_at in state.recent_optional_transmissions
+            line for line, sent_at, _ in state.recent_optional_transmissions
             if 0 <= now - sent_at <= _OPTIONAL_SPEECH_DEDUP_WINDOW_S
         ]
         if self.multimodal is not None:
@@ -6219,6 +6220,18 @@ class PetController:
             return None
         return clean
 
+    def discard_spoken_episode(self, robot_id: str, event_id: str) -> None:
+        """Retire only this episode's words, not the completed send or its cooldown."""
+        state = self.states[robot_id]
+        if state.pending_spoken_event_id == event_id:
+            state.pending_spoken_event_id = None
+        recent = state.recent_optional_transmissions
+        state.recent_optional_transmissions = deque(
+            (entry for entry in recent if entry[2] != event_id), maxlen=recent.maxlen,
+        )
+        if self.multimodal is not None:
+            self.multimodal.hub.discard_spoken(robot_id, event_id)
+
     async def _record_transmitted_proactive_speech(
         self,
         robot_id: str,
@@ -6250,23 +6263,34 @@ class PetController:
         accounting_permitted = transmission_permitted or permitted
         if not accounting_permitted():
             return
+        event_id = None
         if not room_context_used and permitted():
-            await self._persist_transmitted_proactive_speech(robot_id, text, now, permitted)
+            # A DELETE can finish after SQLite commits but before the speech task resumes.
+            event_id = state.pending_spoken_event_id = uuid.uuid4().hex
+            try:
+                await self._persist_transmitted_proactive_speech(
+                    robot_id, text, now, permitted, event_id,
+                )
+                if state.pending_spoken_event_id != event_id:
+                    return
+            finally:
+                if state.pending_spoken_event_id == event_id:
+                    state.pending_spoken_event_id = None
         if not accounting_permitted():
             return
-        state.recent_optional_transmissions.append((text, now))
+        state.recent_optional_transmissions.append((text, now, event_id))
         if permitted() and not room_context_used and self.multimodal is not None:
             remember_spoken = getattr(self.multimodal.hub, "remember_spoken", None)
             if callable(remember_spoken):
-                remember_spoken(robot_id, text, now)
+                remember_spoken(robot_id, text, now, event_id=event_id)
 
     async def _persist_transmitted_proactive_speech(
         self, robot_id: str, text: str, transmitted_at: float, permitted: Callable[[], bool],
+        event_id: str,
     ) -> None:
         if self._closed:
             return
         loop = asyncio.get_running_loop()
-        event_id = uuid.uuid4().hex
         observed_at = time.time()
         cancelled = Event()
 

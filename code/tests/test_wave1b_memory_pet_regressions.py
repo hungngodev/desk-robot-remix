@@ -270,7 +270,7 @@ async def test_repeat_suppression_survives_sqlite_operational_error(tmp_path):
             )
         assert pet.states["robot-01"].spoken == 1
         assert pet.states["robot-01"].last_error is not None
-        sent = [line for line, _ in pet.states["robot-01"].recent_optional_transmissions]
+        sent = [line for line, _, _ in pet.states["robot-01"].recent_optional_transmissions]
         assert repeated_spontaneous_line(
             "The sunny corner looks cozy today!", (), now_wall=time.time(),
             recent_transmitted=sent,

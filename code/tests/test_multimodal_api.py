@@ -1828,6 +1828,114 @@ def test_native_queued_asr_cannot_impersonate_a_newer_human_vad(
             assert invalid.status_code == 409
 
 
+@pytest.mark.parametrize("action", ["keep", "delete", "delete_during_write", "equal_receipt"])
+def test_operator_delete_retracts_only_the_matching_proactive_sentence(
+    settings, tokens, monkeypatch, action,
+):
+    from contextlib import asynccontextmanager
+    from threading import Event
+    from types import SimpleNamespace
+
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.runtime import Runtime
+    from desk_robot.simulator import SimulatedSpeaker
+    from desk_robot.vision import SceneChange
+
+    runtime = Runtime(settings)  # Simulated devices, with hardware consent checks below.
+    policy = settings.model_copy()
+    policy.mode = "hardware"
+    policy.voice_vision_tools_enabled = True
+    policy.fleet_text_sharing_enabled = True
+    policy.voice_memory_tools_enabled = action != "delete_during_write"
+    robot, peer = (r.id for r in settings.robots[:2])
+    line = "The indigo notebook is under the lamp."
+    other = "A different remark."
+    prompts = []
+    committed, resume = Event(), Event()
+    remember = runtime.memory.remember
+
+    def hold_after_commit(*args, **kwargs):
+        added = remember(*args, **kwargs)
+        if added and action == "delete_during_write":
+            committed.set()
+            assert resume.wait(5)
+        return added
+
+    class Speaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
+        @asynccontextmanager
+        async def session(self, robots, *, passive=False):
+            assert passive
+            yield
+
+    async def decide(history, *, tools=None):
+        prompts.append(json.dumps(history))
+        if len(prompts) == 1:
+            return {"action": "speak", "text": line, "tool": "none"}
+        return {"action": "silence", "text": "", "tool": "none"}
+
+    async def offer():
+        await pet._speak(
+            robot, SceneChange("key", "A key appeared", 0.99), state.generation,
+            offered_at=time.monotonic(),
+        )
+
+    monkeypatch.setattr(runtime.memory, "remember", hold_after_commit)
+    with TestClient(create_app(policy, runtime=runtime)) as client:
+        pet = runtime.pet
+        state = pet.states[robot]
+        state.enabled = True
+        pet.settings = runtime.conversation.settings = policy
+        runtime.conversation.chat = SimpleNamespace(proactive_decision=decide)
+        runtime.conversation.speaker = Speaker()
+        runtime.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=1)
+        client.portal.call(runtime._on_voice_generations, {robot: 4})
+        runtime.multimodal = pet.multimodal = MultimodalOrchestrator(
+            policy, {}, None, pet._vision_lock,
+        )
+        hub = pet.multimodal.hub
+        hub.remember_spoken(robot, other, time.monotonic())
+        hub.remember_spoken(peer, line, time.monotonic())
+        pending = client.portal.start_task_soon(offer)
+        try:
+            if action == "delete_during_write":
+                assert committed.wait(5)
+            else:
+                pending.result(timeout=5)
+            episode, = runtime.memory.recent(robot)
+            assert episode.kind == "own_utterance" and episode.summary == line
+            sent_at = pet._group_last_spoken
+            if action == "equal_receipt":
+                hub.remember_spoken(robot, line, sent_at)  # Independent, same words and time.
+            if action != "keep":
+                deleted = client.delete(
+                    f"/v1/pet/{robot}/memories/{episode.event_id}",
+                    headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+                )
+                assert deleted.json()["removed"]
+                assert runtime.memory.get_episode(robot, episode.event_id) is None
+        finally:
+            resume.set()
+            pending.result(timeout=5)
+
+        assert state.spoken == 1 and pet._group_last_spoken == sent_at
+        assert hub.spoken_history[peer][0][0] == line
+        assert bool(state.recent_optional_transmissions) == (action == "keep")
+        policy.voice_memory_tools_enabled = True
+        survives = action in {"keep", "equal_receipt"}
+        for route in ("interaction-context", "voice-context"):
+            path = f"/v1/pet/{robot}/{route}"
+            headers = _signed_tool_headers(policy, tokens, robot, path, 4, monkeypatch)
+            timeline = client.get(path, headers=headers).json()["current_interaction_timeline"]
+            sent = [item["content"] for item in timeline if item["kind"] == "own_utterance"]
+            assert other in sent and sent.count(line) == int(survives)
+            assert episode.event_id not in json.dumps(timeline)
+        client.portal.call(offer)
+        assert len(prompts) == 2 and (line if survives else other) in prompts[-1]
+        assert (line in prompts[-1]) == survives
+
+
 def test_native_asr_delete_keeps_live_ordering_fence(settings, tokens, tmp_path):
     """An operator deletion cannot promote a delayed older ASR into live context."""
     from types import SimpleNamespace

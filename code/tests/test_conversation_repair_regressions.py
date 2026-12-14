@@ -126,7 +126,7 @@ async def test_completed_fuel_transmission_remains_deduped_after_receipt_expiry(
         await asyncio.wait_for(task, timeout=1)
         await conversation.memory_admission.drain()
         assert state.last_error is None
-        assert [text for text, _ in state.recent_optional_transmissions] == (
+        assert [text for text, _, _ in state.recent_optional_transmissions] == (
             [phrase] if keep_dedup else []
         )
         assert memory.count("robot-01") == 1 + int(keep_memory)
@@ -161,7 +161,7 @@ async def test_proactive_memory_permission_dispatch_failure_is_closed_and_recove
         with monkeypatch.context() as patch:
             patch.setattr(loop, "call_soon_threadsafe", reject_permission_dispatch)
             await pet._persist_transmitted_proactive_speech(
-                "robot-01", "Retired attempt", time.monotonic(), lambda: True,
+                "robot-01", "Retired attempt", time.monotonic(), lambda: True, "retired",
             )
             await conversation.memory_admission.drain()
         assert rejected
@@ -169,7 +169,7 @@ async def test_proactive_memory_permission_dispatch_failure_is_closed_and_recove
         gc.collect()
         assert not [warning for warning in recwarn if warning.category is RuntimeWarning]
         await pet._persist_transmitted_proactive_speech(
-            "robot-01", "Current attempt", time.monotonic(), lambda: True,
+            "robot-01", "Current attempt", time.monotonic(), lambda: True, "current",
         )
         assert [item.summary for item in memory.recent("robot-01")] == ["Current attempt"]
     finally:
@@ -378,7 +378,7 @@ async def test_pet_close_cancels_pending_proactive_write_bounded_and_blocks_post
         # Even if a caller directly invokes persistence after close, no post-close
         # row may be admitted or committed once released.
         await pet._persist_transmitted_proactive_speech(
-            "robot-01", "Late post-close remark", time.monotonic(), lambda: True,
+            "robot-01", "Late post-close remark", time.monotonic(), lambda: True, "closed",
         )
         allow_write.set()
         settled = await conversation.memory_admission.seal_and_drain(timeout_s=2.0)

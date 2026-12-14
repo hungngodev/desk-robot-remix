@@ -190,6 +190,9 @@ def _invalidate_private_prompt(app: FastAPI, robot_id: str) -> None:
 def _retract_live_asr(app: FastAPI, robot_id: str, event_id: str) -> None:
     """Keep an operator correction/deletion out of volatile speech context."""
     runtime = app.state.runtime
+    discard_spoken = getattr(getattr(runtime, "pet", None), "discard_spoken_episode", None)
+    if callable(discard_spoken):
+        discard_spoken(robot_id, event_id)
     visual = getattr(runtime, "multimodal", None)
     owner = getattr(visual, "hub", None)
     discard = getattr(owner, "discard_heard", None)
