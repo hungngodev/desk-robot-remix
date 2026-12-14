@@ -129,6 +129,7 @@ class AccessorySensors {
   void gesture_fifo(std::uint32_t now_ms);
   void force(std::uint32_t now_ms);
   void climate(std::uint32_t now_ms);
+  bool configure_barometer(std::uint8_t address);
   void barometer(std::uint32_t now_ms);
   void power(std::uint32_t now_ms);
   McpPortDirectionLock mcp_ports_{};

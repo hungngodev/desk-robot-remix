@@ -3016,6 +3016,79 @@ int main() {
       desk_robot::AccessorySensors bme_sensors;
       CHECK(bme_sensors.begin(bme_wire));
       CHECK(!bme_sensors.readings().barometer.present);
+
+      // A WROOM restart need not reset the BMP. Keep the reserved bit high
+      // and model an old four-second standby that ignores F5 until sleep.
+      TwoWire warm;
+      warm.bmp_connected = true;
+      warm.bmp_address = bmp_addr;
+      warm.bmp_ctrl_meas = 0x27U;
+      warm.bmp_config = 0xE2U;
+      desk_robot::AccessorySensors sensors;
+      CHECK(sensors.begin(warm));
+      const auto& sample = sensors.readings().barometer;
+      CHECK(sample.present && !sample.valid && sample.sample_seq == 0U);
+      CHECK(warm.bmp_config == 0xA2U && warm.bmp_ctrl_meas == 0x27U);
+      std::uint32_t now = 0xFFFFFF00U;
+      const auto sweep = [&]() {
+        for (unsigned lane = 1; lane <= 7; ++lane, now += 12U) {
+          const auto before = warm.transactions;
+          CHECK(sensors.poll(now));
+          if (lane == 3) CHECK(warm.transactions - before <= 24U);
+          CHECK(!warm.unsafe_parallel_mux && !warm.extras && !warm.ranges);
+        }
+      };
+      sweep();
+      CHECK(sample.valid && sample.sample_seq == 1U);
+      const auto first = sample.at_ms;
+      for (int i = 0; i < 14; ++i) sweep();  // still within 1250 ms across wrap
+      CHECK(sample.valid && sample.at_ms == first && sample.sample_seq == 1U);
+
+      // Local reset with stale, plausible ADC bytes: no relabeling the old sample.
+      warm.bmp_ctrl_meas = warm.bmp_config = 0;
+      const auto unavailable = [&]() {
+        sweep();
+        CHECK(!sample.present && !sample.valid && !sample.full_accuracy);
+        CHECK(sample.at_ms == first && sample.sample_seq == 1U);
+        CHECK(sensors.readings().climate.valid);
+      };
+      unavailable();
+      warm.bmp_status = 8U;  // conversion underway
+      unavailable();
+      warm.bmp_status = 1U;  // NVM still copying
+      unavailable();
+      CHECK(warm.bmp_config == 0U);
+      warm.bmp_status = 0U;
+      warm.fail_bmp_config_write = true;
+      unavailable();
+      warm.fail_bmp_config_write = false;
+      warm.bmp_ignored_register = 0xF5;
+      unavailable();
+      CHECK(warm.bmp_ctrl_meas == 0U);
+      warm.bmp_ignored_register = 0xF4;
+      unavailable();
+      warm.bmp_ignored_register = -1;
+      sweep();
+      CHECK(sample.present && !sample.valid && sample.sample_seq == 1U);
+      sweep();
+      CHECK(sample.valid && sample.full_accuracy && sample.sample_seq == 2U);
+      CHECK(sample.at_ms - first >= 1250U);
+
+      // Disabled-conversion sentinel despite apparently intact controls.
+      warm.bmp_raw[0] = 0x80U;
+      warm.bmp_raw[1] = 0U;
+      for (int i = 0; i < 15; ++i) sweep();
+      CHECK(!sample.present && !sample.valid && sample.sample_seq == 2U);
+      warm.bmp_chip_id = 0x60U;
+      sweep();
+      CHECK(!sample.present && !sample.valid && sample.sample_seq == 2U);
+      warm.bmp_chip_id = 0x58U;
+      warm.bmp_raw[0] = 0xE7U;
+      warm.bmp_raw[1] = 0x96U;
+      sweep();
+      CHECK(sample.present && !sample.valid && sample.sample_seq == 2U);
+      sweep();
+      CHECK(sample.valid && sample.sample_seq == 3U);
     }
 
     check_ina226_shared_fault_cvrf_reprime();
