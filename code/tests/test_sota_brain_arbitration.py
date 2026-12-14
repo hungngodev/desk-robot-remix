@@ -790,7 +790,6 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
     fleet, tmp_path, tokens,
 ):
     """B02: real /v1/pet/{id}/omni-heard route & hardware camera consent revocation."""
-    import json
     import time as time_mod
     from contextlib import asynccontextmanager
 
