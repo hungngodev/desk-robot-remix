@@ -2577,6 +2577,7 @@ def test_slow_readonly_tool_receipt_cannot_cross_into_new_human_turn(
     import asyncio
     import threading
     from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
     from types import SimpleNamespace
 
     from desk_robot.memory import MemoryStore
@@ -2598,8 +2599,12 @@ def test_slow_readonly_tool_receipt_cannot_cross_into_new_human_turn(
     async def noop():
         pass
 
-    for route in ("aux", "voice-context"):
+    for route, stale_reads in (
+        ("aux", []), ("voice-context", [6]),
+        ("voice-context", [6, 8]), ("voice-context", [6, 8, 24]),
+    ):
         entered, release = threading.Event(), threading.Event()
+        reads = []
 
         class Head:
             def __init__(self):
@@ -2619,20 +2624,17 @@ def test_slow_readonly_tool_receipt_cannot_cross_into_new_human_turn(
                                 "temp_centi": 2210, "rh_centi": 5400},
                 }
 
-        original_search = MemoryStore.search
-
-        def delayed_search(self, *args, route=route, entered=entered,
-                           release=release, original_search=original_search,
-                           **kwargs):
-            if route == "voice-context":
+        def delayed_read(read, *args, entered=entered, release=release,
+                         reads=reads, stale_reads=stale_reads, **kwargs):
+            reads.append(kwargs["limit"])
+            if reads == stale_reads:
                 entered.set()
                 if not release.wait(3):
                     raise RuntimeError("Timed out waiting for fresh human turn")
-            return original_search(self, *args, **kwargs)
+            return read(memory, *args, **kwargs)
 
-        # This tests a genuine awaited SQLite search in its own worker,
-        # not a pre-completed fake result.
-        memory.search = delayed_search.__get__(memory, MemoryStore)
+        memory.search = partial(delayed_read, MemoryStore.search)
+        memory.core_facts = partial(delayed_read, MemoryStore.core_facts)
         runtime = SimpleNamespace(
             coordinator=SimpleNamespace(
                 robot=lambda rid: settings.robot(rid),
@@ -2669,11 +2671,14 @@ def test_slow_readonly_tool_receipt_cannot_cross_into_new_human_turn(
                 assert stale.status_code == 409
                 assert "superseded" in stale.json()["detail"]
             assert not hub.tool_history[robot]
+            assert reads == stale_reads  # No further SQLite read after supersession.
+            reads.clear()
             # A genuinely NEW tool request in that turn is still recorded.
             assert client.get(url, headers=_signed_tool_headers(
                 settings, tokens, robot, url, runtime._voice_turn_generations[robot],
                 monkeypatch,
             )).status_code == 200
+            assert reads == ([] if route == "aux" else [6, 8, 24])
             expected = ("sensor_telemetry" if route == "aux"
                         else "memory_recall")
             assert [entry[0] for entry in hub.tool_history[robot]] == [expected]
