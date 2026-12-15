@@ -93,59 +93,59 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
         req_seq = mutation_seq
 
         async def owned_mutation():
-            entered = False
-            try:
-                async with reservation_locks[robot_id]:
-                    generation = await asyncio.to_thread(reserve, robot_id, *args)
-                    in_flight_robots[robot_id] = in_flight_robots.get(robot_id, 0) + 1
-                    entered = True
-                admission = admission_getter() if callable(admission_getter) else None
-                if isinstance(admission, MemoryAdmissionController):
-                    outcome: list[object] = []
-                    failure: list[BaseException] = []
+            async with reservation_locks[robot_id]:
+                generation = await asyncio.to_thread(reserve, robot_id, *args)
+            admission = admission_getter() if callable(admission_getter) else None
+            if isinstance(admission, MemoryAdmissionController):
+                outcome: list[object] = []
+                failure: list[BaseException] = []
 
-                    def _run_required_mutation() -> None:
-                        try:
-                            outcome.append(
-                                mutate(robot_id, *args, mutation_generation=generation)
-                            )
-                        except BaseException as exc:
-                            failure.append(exc)
-                            raise
-
+                def _run_required_mutation() -> None:
                     try:
-                        receipt = await admission.submit_required(
-                            request_id=f"op:{robot_id}:{req_seq}:{generation}",
-                            robot_id=robot_id,
-                            write=_run_required_mutation,
+                        outcome.append(
+                            mutate(robot_id, *args, mutation_generation=generation)
                         )
-                    except MemoryWriteBackpressure as exc:
-                        raise HTTPException(503, str(exc)) from exc
-                    if failure:
-                        raise failure[0]
-                    if not receipt.committed:
-                        raise RuntimeError(
-                            receipt.error or "Required operator memory mutation failed"
-                        )
-                    changed = outcome[0]
-                else:
-                    changed = await asyncio.to_thread(
-                        mutate, robot_id, *args, mutation_generation=generation,
-                    )
-                if changed or always_invalidate:
-                    invalidate()
-                return changed
-            finally:
-                if entered:
-                    in_flight_robots[robot_id] = max(
-                        0, in_flight_robots.get(robot_id, 1) - 1
-                    )
+                    except BaseException as exc:
+                        failure.append(exc)
+                        raise
 
-        worker = asyncio.create_task(owned_mutation())
+                try:
+                    receipt = await admission.submit_required(
+                        request_id=f"op:{robot_id}:{req_seq}:{generation}",
+                        robot_id=robot_id,
+                        write=_run_required_mutation,
+                    )
+                except MemoryWriteBackpressure as exc:
+                    raise HTTPException(503, str(exc)) from exc
+                if failure:
+                    raise failure[0]
+                if not receipt.committed:
+                    raise RuntimeError(
+                        receipt.error or "Required operator memory mutation failed"
+                    )
+                changed = outcome[0]
+            else:
+                changed = await asyncio.to_thread(
+                    mutate, robot_id, *args, mutation_generation=generation,
+                )
+            if changed or always_invalidate:
+                invalidate()
+            return changed
+
+        # Fence voice reads while this pet waits for its reservation, too.
+        in_flight_robots[robot_id] += 1
+        operation = owned_mutation()
+        try:
+            worker = asyncio.create_task(operation)
+        except BaseException:
+            in_flight_robots[robot_id] -= 1
+            operation.close()
+            raise
         pending_mutations.add(worker)
 
         def finished(done):
             pending_mutations.discard(done)
+            in_flight_robots[robot_id] -= 1
             if not done.cancelled():
                 done.exception()
 
@@ -167,8 +167,7 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
 
     async def drain_pending() -> None:
         while pending_mutations:
-            snapshot = tuple(pending_mutations)
-            await asyncio.gather(*snapshot, return_exceptions=True)
+            await asyncio.wait(tuple(pending_mutations))
 
     apply_mutation.has_pending = has_pending
     apply_mutation.drain_pending = drain_pending

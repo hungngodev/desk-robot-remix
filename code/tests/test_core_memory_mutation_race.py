@@ -1,6 +1,7 @@
 """Operator core fact mutation order survives delayed SQLite workers."""
 
 import asyncio
+import inspect
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from desk_robot.api import create_app
 from desk_robot.api_memory_routes import (
     CoreMemoryRequest,
     EpisodeMemoryCorrectionRequest,
+    _create_memory_mutation_runner,
     register_memory_routes,
 )
 from desk_robot.memory import CoreMemoryMutationSuperseded, MemoryStore
@@ -196,8 +198,19 @@ def test_cancelled_dispatched_memory_edit_still_retracts_prompt(
             request.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await request
+            pending = app.state._has_pending_memory_mutations
+            assert pending(robot_id) and not pending("robot-02")
+            drain = asyncio.create_task(app.state._drain_operator_memory_mutations())
+            await asyncio.sleep(0)
+            assert not drain.done()
+            drain.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await drain
+            assert pending(robot_id)
         finally:
             release.set()
+            await asyncio.wait_for(app.state._drain_operator_memory_mutations(), timeout=8)
+        assert not pending()
         await asyncio.wait_for(invalidated.wait(), timeout=8)
         assert revisions == discarded_tools == [robot_id]
         if action.startswith("episode_"):
@@ -224,11 +237,35 @@ def test_cancelled_dispatched_memory_edit_still_retracts_prompt(
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("creation_fails", [True, False])
+async def test_edit_retired_when_worker_never_starts(settings, monkeypatch, creation_fails):
+    edit = _create_memory_mutation_runner(settings)
+    submitted = []
+
+    def dispatch(coro):
+        submitted.append((coro, edit.has_pending("robot-01")))
+        if creation_fails:
+            raise RuntimeError("dispatch failed")
+        worker = asyncio.get_running_loop().create_task(coro)
+        worker.cancel()
+        return worker
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_task", dispatch)
+        with pytest.raises(RuntimeError if creation_fails else asyncio.CancelledError):
+            await edit(pytest.fail, pytest.fail, "robot-01", invalidate=pytest.fail)
+    (coro, pending), = submitted
+    assert pending and not edit.has_pending()
+    assert inspect.getcoroutinestate(coro) == inspect.CORO_CLOSED
+
+
 def test_core_memory_reservation_lock_orders_put_before_competing_delete(
     settings, tokens, tmp_path, monkeypatch,
 ):
     """Stalling PUT before its reservation must serialize competing DELETE on the same pet."""
     settings.memory_dir = tmp_path
+    settings.voice_memory_tools_enabled = True
+    tool = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
     auth = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
     key = "/v1/pet/robot-01/core-memory/favorite_color"
     peer = "/v1/pet/robot-02/core-memory/favorite_color"
@@ -306,6 +343,14 @@ def test_core_memory_reservation_lock_orders_put_before_competing_delete(
                     )
                     assert peer_resp.status_code == 200
                     assert store.core_facts("robot-02")[0].value == "cyan"
+
+                    blocked = await client.get("/v1/pet/robot-01/voice-context", headers=tool)
+                    assert blocked.status_code == 409
+                    free = await client.get("/v1/pet/robot-02/voice-context", headers=tool)
+                    assert free.status_code == 200
+                    assert free.json()["core_facts"] == [
+                        {"slot": "favorite_color", "value": "cyan"}
+                    ]
 
                     # Per-pet reservation lock keeps DELETE behind PUT's reservation.
                     assert not delete_reserve_entered.is_set()
