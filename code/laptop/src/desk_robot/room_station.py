@@ -1,6 +1,6 @@
 """One shared, opt-in USB room sensor feed, not a motor/speaker authority.
 
-The Feather firmware is the only source of physical data. This decoder checks
+Station firmware is the only source of physical data. This decoder checks
 framing, source identity, monotonic sample ages, counters and sensor units.
 Every connection owns a fresh decoder epoch. USB serial is not cryptographic
 device authentication and no observation can establish person identity.
@@ -52,7 +52,7 @@ class RoomObservation:
     charging_authorized: bool = False
     person_identified: bool = False
     # The USB frame station field is validated above; this is protocol
-    # provenance, not cryptographic authentication of the attached Feather.
+    # provenance, not cryptographic authentication of the attached station.
     station_id: str = STATION
     sensor_ages_ms: dict[str, int] | None = field(default=None, repr=False, compare=False)
     soil_calibration: SoilCalibration | None = field(default=None, repr=False, compare=False)
@@ -204,7 +204,7 @@ def _summary(readings: dict, calibration: SoilCalibration | None = None) -> str:
     if not bits:
         return "No fresh room station measurements"
     fresh_count = sum(readings[sensor]["valid"] for sensor in SENSORS)
-    prefix = (f"Partial room profile ({fresh_count}/{len(SENSORS)} fresh sensors): "
+    prefix = (f"Fresh room data ({fresh_count}/{len(SENSORS)} protocol slots): "
               if fresh_count < len(SENSORS) else "")
     return (prefix + "; ".join(bits))[:400]
 
@@ -439,11 +439,11 @@ class RoomSerialFeed:
                 last_clock = now
                 return now
 
-            # The Feather accepts repeated SYNC challenges. Re-issue one
+            # The station accepts repeated SYNC challenges. Re-issue one
             # after each report to exclude stale USB frames after a stall.
             def request_sync() -> tuple[bytes, float]:
                 nonce = secrets.token_hex(8).encode("ascii")
-                # Retire any partial command left in the powered Feather
+                # Retire any partial command left in the powered station
                 # parser by an interrupted USB write. A stale ACK produced
                 # by that delimiter still cannot match the fresh nonce.
                 request = b"\nSYNC " + nonce + b"\n"
@@ -525,7 +525,7 @@ class RoomSerialFeed:
                     self.received += 1
                 if running():
                     # Even a callback failure must not authorize the next
-                    # sensor report without a fresh host/Feather causal ACK.
+                    # sensor report without a fresh host/station causal ACK.
                     expected, deadline = request_sync()
                     synchronized = False
 
