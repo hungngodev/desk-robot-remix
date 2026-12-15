@@ -135,14 +135,23 @@ def patch_intent_speech_guard(source: str) -> str:
     source = once(
         source,
         '    if conn.intent_type == "function_call":\n',
+        '    def current_utterance():\n'
+        '        return not _desk_registered or (\n'
+        '            _desk_turn.connections.get(_desk_device) is conn\n'
+        '            and _desk_turn.voice_turn_generation.get(_desk_device, 0)\n'
+        '                == _desk_generation\n'
+        '        )\n'
         '    if _desk_registered:\n'
         '        await _desk_turn.inject_live_context_into_legacy_llm(conn)\n'
-        '        # Live context HTTP must not delay a now-obsolete human turn.\n'
-        '        if (_desk_turn.connections.get(_desk_device) is not conn\n'
-        '                or _desk_turn.voice_turn_generation.get(_desk_device, 0)\n'
-        '                    != _desk_generation):\n'
+        '        if not current_utterance():\n'
         '            return True\n'
         '    if conn.intent_type == "function_call":\n',
+    )
+    classify = '    intent_result = await analyze_intent_with_llm(conn, text)\n'
+    source = once(
+        source, classify,
+        classify + '    if not current_utterance():\n'
+        '        return True\n',
     )
     source = once(
         source, "    return await process_intent_result(conn, intent_result, text)\n",
@@ -370,7 +379,41 @@ def files(root):
         '    import desk_robot_bridge\n'
         '    if (desk_robot_bridge.muted(conn.device_id)\n'
         '            and not desk_robot_bridge.was_interrupted_by_human(conn.device_id)):\n'
-        '        return',
+        '        return\n'
+        '    _desk_device = conn.device_id\n'
+        '    _desk_generation = (\n'
+        '        desk_robot_bridge.voice_turn_generation.get(_desk_device, 0)\n'
+        '        if desk_robot_bridge.robot_for_device(_desk_device) is not None else None\n'
+        '    )\n'
+        '    def current_utterance():\n'
+        '        return _desk_generation is None or (\n'
+        '            desk_robot_bridge.connections.get(_desk_device) is conn\n'
+        '            and desk_robot_bridge.voice_turn_generation.get(_desk_device, 0)\n'
+        '                == _desk_generation\n'
+        '        )\n',
+    )
+    intent = '    intent_handled = await handle_user_intent(conn, actual_text)\n'
+    source = once(
+        source, intent + '\n    if intent_handled:\n',
+        '    if not current_utterance():\n'
+        '        return\n'
+        + intent + '    if intent_handled or not current_utterance():\n',
+    )
+    stt = '    await send_stt_message(conn, actual_text)\n'
+    source = once(
+        source, stt,
+        stt + '    if not current_utterance():\n'
+        '        return\n',
+    )
+    source = once(
+        source, '    conn.executor.submit(conn.chat, actual_text)\n',
+        '    if _desk_generation is None:\n'
+        '        conn.executor.submit(conn.chat, actual_text)\n'
+        '        return\n'
+        '    def chat_current():\n'
+        '        if current_utterance():\n'
+        '            return conn.chat(actual_text)\n'
+        '    conn.executor.submit(chat_current)\n',
     )
     changes[path] = source
     path = "app.py"

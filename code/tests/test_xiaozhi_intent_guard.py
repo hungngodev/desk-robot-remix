@@ -21,15 +21,16 @@ def source_function(name: str):
     spec = importlib.util.spec_from_file_location("desk_intent_installer", path)
     installer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(installer)
-    pinned = (ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
-              / "core/handle/intentHandler.py")
-    source = installer.patch_intent_speech_guard(pinned.read_text())
+    root = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
+    handler = "receiveAudioHandle" if name == "startToChat" else "intentHandler"
+    path = f"core/handle/{handler}.py"
+    source = installer.files(root)[path]
     module = ast.parse(source)
     target = next(
         node for node in module.body if isinstance(node, ast.AsyncFunctionDef)
         and node.name == name
     )
-    return compile(ast.Module(body=[target], type_ignores=[]), str(pinned), "exec")
+    return compile(ast.Module(body=[target], type_ignores=[]), str(root / path), "exec")
 
 
 @pytest.mark.parametrize("new_speech_at", ["before_tool_done", "during_model", "never"])
@@ -120,14 +121,16 @@ async def test_pinned_tool_worker_cannot_speak_outside_original_human_turn(
     assert reports
 
 
-async def test_pinned_intent_remembers_generation_before_slow_llm_detection(
-    monkeypatch,
+@pytest.mark.parametrize("phase", ["turn", "reconnect", "current", "nonrobot"])
+@pytest.mark.parametrize("intent", [None, "continue_chat", "desk_robot_situation"])
+async def test_pinned_intent_rechecks_owner_after_slow_detection(
+    monkeypatch, phase, intent,
 ):
     detected, resume = asyncio.Event(), asyncio.Event()
     bridge = ModuleType("desk_robot_bridge")
     bridge.voice_turn_generation = {"head-01": 4}
     bridge.robot_for_device = lambda device: (
-        "robot-01" if device == "head-01" else None
+        "robot-01" if device == "head-01" and phase != "nonrobot" else None
     )
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
     received = []
@@ -135,11 +138,11 @@ async def test_pinned_intent_remembers_generation_before_slow_llm_detection(
     async def analyze(_conn, text):
         detected.set()
         await resume.wait()
-        return '{"function_call":{"name":"desk_robot_situation"}}'
+        return json.dumps({"function_call": {"name": intent}}) if intent else None
 
     async def handle(_conn, _intent, _text, *, expected_generation):
         received.append(expected_generation)
-        return True
+        return intent != "continue_chat"
 
     conn = SimpleNamespace(device_id="head-01", intent_type="other")
     bridge.connections = {"head-01": conn}
@@ -167,10 +170,81 @@ async def test_pinned_intent_remembers_generation_before_slow_llm_detection(
         conn, "Do you see my key?"
     ))
     await asyncio.wait_for(detected.wait(), 1)
-    bridge.voice_turn_generation["head-01"] = 5
+    if phase == "reconnect":
+        bridge.connections["head-01"] = object()
+    elif phase != "current":
+        bridge.voice_turn_generation["head-01"] = 5
+    conn.sentence_id = "newer"
     resume.set()
-    assert await asyncio.wait_for(task, 1) is True
-    assert received == [4]
+    handled = await asyncio.wait_for(task, 1)
+    if phase in {"turn", "reconnect"}:
+        assert handled is True and received == []
+        assert conn.sentence_id == "newer"
+    else:
+        assert handled is (intent == "desk_robot_situation")
+        generation = None if phase == "nonrobot" else 4
+        assert received == ([generation] if intent else [])
+        assert (conn.sentence_id != "newer") is bool(intent)
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+@pytest.mark.parametrize(("phase", "expected"), [
+    ("abort", ["abort"]),
+    ("intent", ["abort", "intent"]),
+    ("stt", ["abort", "intent", "stt"]),
+    ("worker", ["abort", "intent", "stt"]),
+    ("current", ["abort", "intent", "stt", "hello"]),
+    ("nonrobot", ["abort", "intent", "stt", "hello"]),
+])
+async def test_pinned_ordinary_chat_rechecks_owner_at_handoff(
+    monkeypatch, phase, expected, reconnect,
+):
+    bridge = ModuleType("desk_robot_bridge")
+    bridge.voice_turn_generation = {"head": 4}
+    bridge.robot_for_device = lambda _: None if phase == "nonrobot" else "robot-01"
+    bridge.muted = lambda _: False
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    seen, queue = [], []
+    conn = SimpleNamespace(
+        device_id="head", need_bind=False, max_output_size=0, client_is_speaking=True,
+        client_listen_mode="auto", client_abort=False,
+        executor=SimpleNamespace(submit=lambda fn, *args: queue.append((fn, args))),
+        chat=seen.append,
+    )
+    bridge.connections = {"head": conn}
+
+    def retire():
+        if reconnect:
+            bridge.connections["head"] = object()
+        else:
+            bridge.voice_turn_generation["head"] = 5
+        conn.client_abort = True
+        conn.sentence_id = "newer"
+
+    async def boundary(stage):
+        seen.append(stage)
+        if phase == stage or (phase == "nonrobot" and stage == "stt"):
+            retire()
+        return False
+
+    namespace = {
+        "json": json,
+        "handleAbortMessage": lambda _: boundary("abort"),
+        "handle_user_intent": lambda *_: boundary("intent"),
+        "send_stt_message": lambda *_: boundary("stt"),
+    }
+    exec(source_function("startToChat"), namespace)
+    await namespace["startToChat"](conn, "hello")
+    if phase == "worker":
+        retire()
+    assert len(queue) == int(phase in {"worker", "current", "nonrobot"})
+    for fn, args in queue:
+        await asyncio.to_thread(fn, *args)
+    assert seen == expected
+    if phase in {"current", "nonrobot"}:
+        assert conn.client_abort is False
+    else:
+        assert conn.client_abort is True and conn.sentence_id == "newer"
 
 
 @pytest.mark.parametrize("phase", [
