@@ -2249,34 +2249,33 @@ class MultimodalOrchestrator:
                         )):
                     break
                 if self.hub.due(robot_id, time.monotonic()):
+                    question = self._question_epoch[robot_id]
+                    generation = self.hub._generation[robot_id]
+                    last_capture = self.hub.last_capture[robot_id]
                     try:
                         await self.capture(
                             robot_id, source="speech", reuse_if_recent_s=0.65
                         )
                         if turn != self._turn_epoch[robot_id]:
                             return  # Older cancelled sampler cannot own a new VAD turn.
-                    except RuntimeError as exc:
-                        if turn != self._turn_epoch[robot_id]:
-                            return  # Obsolete failure cannot clear new frames.
-                        # A cancelled lower-priority sensor snapshot can still
-                        # be the sole real device reader for one more event-loop
-                        # tick. The strict single-owner gate must not kill the
-                        # current human VAD camera sampler permanently. Retry
-                        # ONLY that bounded ownership contention, without
-                        # launching a second physical capture or reviving an
-                        # older conversation generation.
-                        if str(exc) == "Previous XIAO camera snapshot still in flight":
-                            await asyncio.sleep(0.05)
-                            continue
-                        self.hub.discard_video(robot_id)
-                        break
-                    except Exception:
-                        if turn != self._turn_epoch[robot_id]:
-                            return  # Obsolete failure cannot clear new frames.
-                        # Camera failure does NOT prove the human stopped
-                        # speaking. Only discard stale frames, never VAD state.
-                        self.hub.discard_video(robot_id)
-                        break
+                    except Exception as exc:
+                        if (self._closed or turn != self._turn_epoch[robot_id]
+                                or not self._camera_grant_valid(robot_id, camera_grant)):
+                            return
+                        # A question can take over during decode. Keep its comparison
+                        # frames and resume the same utterance at the normal cadence.
+                        if question == self._question_epoch[robot_id]:
+                            if (
+                                isinstance(exc, RuntimeError)
+                                and str(exc) == "Previous XIAO camera snapshot still in flight"
+                            ):
+                                # Allow the previous reader to retire without overlapping it.
+                                await asyncio.sleep(0.05)
+                                continue
+                            self.hub.discard_video_if_current(
+                                robot_id, generation=generation, last_capture=last_capture,
+                            )
+                            break
                 await asyncio.sleep(1)
         except asyncio.CancelledError:
             raise
