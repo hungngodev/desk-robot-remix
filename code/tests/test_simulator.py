@@ -131,6 +131,62 @@ async def test_simulated_status_outage_disables_real_pet_poller(settings, tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("duration", "elapsed", "y", "timed_out"), [
+    (150, 0, 120, False), (150, 50, 115, False),
+    (150, 149, 105.1, False), (150, 150, 105, False), (150, 151, 105, False),
+    (250, 199, 100.1, False), (250, 200, 100, True), (250, 201, 100, True),
+    (200, 200, 100, True),  # Active watchdog wins ties with drive expiry.
+])
+async def test_body_replay_accounts_for_motion_without_a_poll(
+    monkeypatch, duration, elapsed, y, timed_out,
+):
+    clock = [10.0]
+    monkeypatch.setattr(simulator, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    frames = []
+    for poll in (None, "status", "snapshot"):
+        clock[0] = 10.0
+        head = simulator.SimulatedHead("robot-01")
+        await head.command("arm")
+        await head.command(f"drive 20 20 {duration}")
+        clock[0] += elapsed / 1000
+        if poll:
+            await getattr(head, poll)()
+
+        sample = {"robot_id": "foreign", "armed": True, "drive_ms": "bad"}
+        head.replay_body_status(sample)
+        assert head.position == pytest.approx([130, y])
+        assert head._command_timeout_latched is timed_out
+        assert not head.armed and head._motor == (0, 0) and head._drive_deadline_ms == 0
+        assert await head.status() == sample
+        frames.append(await head.snapshot())
+        clock[0] += 1
+        assert await head.snapshot() == frames[-1]
+        assert head._command_timeout_latched is timed_out
+    assert frames[0] == frames[1] == frames[2]
+
+
+@pytest.mark.asyncio
+async def test_invalid_replay_leaves_active_drive_untouched(monkeypatch):
+    monkeypatch.setattr(simulator, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    head = simulator.SimulatedHead("robot-01")
+    await head.command("arm")
+    await head.command("drive 20 20 150")
+    before = await head.status()
+
+    class Uncopyable(dict):
+        def __deepcopy__(self, memo):
+            raise ValueError("copy failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(simulator.time, "monotonic", lambda: pytest.fail("unexpected clock read"))
+        with pytest.raises(ValueError, match="status dictionary"):
+            head.replay_body_status(None)
+        with pytest.raises(ValueError, match="copy failed"):
+            head.replay_body_status(Uncopyable())
+    assert await head.status() == before
+
+
+@pytest.mark.asyncio
 async def test_body_replay_is_snapshot_isolated_and_has_no_motion_authority():
     head = simulator.SimulatedHead("robot-01")
     await head.command("arm")

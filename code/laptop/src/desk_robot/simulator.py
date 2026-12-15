@@ -93,7 +93,9 @@ class SimulatedHead:
         """
         if not isinstance(sample, dict):
             raise ValueError("Simulated body replay requires a status dictionary")
-        self._body_replay = deepcopy(sample)
+        replay = deepcopy(sample)
+        self._watchdog(round(time.monotonic() * 1000))
+        self._body_replay = replay
         self.armed = False
         self._stop_motion()
 
