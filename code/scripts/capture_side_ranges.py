@@ -86,6 +86,20 @@ def _reading(body: object, robot: str, side: str, elapsed_ms: float):
     return data, stamps[channel], boot
 
 
+def _capture_option_error(
+    interval: float, firmware_commit: str, mount_id: str, surface_condition: str | None,
+) -> str | None:
+    if type(interval) not in (int, float) or not .05 <= interval <= 2:
+        return "--interval must be 0.05 to 2 seconds"
+    labels = [("--firmware-commit", firmware_commit), ("--mount-id", mount_id)]
+    if surface_condition is not None:
+        labels.append(("--surface-condition", surface_condition))
+    for option, value in labels:
+        if type(value) is not str or not 1 <= len(value.strip()) <= 128:
+            return f"{option} must contain 1 to 128 characters after trimming whitespace"
+    return None
+
+
 async def capture_phase(
     client: httpx.AsyncClient, *, base_url: str, robot: str, token: str,
     side: str, label: str, count: int, interval: float,
@@ -100,14 +114,9 @@ async def capture_phase(
             or (previous_boot is not None and (
                 type(previous_boot) is not int or not 1 <= previous_boot <= 0xffffffff))
             or type(count) is not int or not 1 <= count <= 100
-            or type(interval) not in (int, float) or not .05 <= interval <= 2
             or type(sample_id_start) is not int or sample_id_start < 1
             or type(token) is not str or len(token) < 24 or not token.isascii()
-            or any(type(x) is not str or not 1 <= len(x.strip()) <= 128
-                   for x in (firmware_commit, mount_id))
-            or (surface_condition is not None and (
-                type(surface_condition) is not str
-                or not 1 <= len(surface_condition.strip()) <= 128))):
+            or _capture_option_error(interval, firmware_commit, mount_id, surface_condition)):
         raise ValueError("Authenticated, labeled physical ToF capture required")
     endpoint = _status_url(base_url, robot)
     samples = []
@@ -228,15 +237,20 @@ async def main() -> None:
     parser.add_argument("--url", default="http://127.0.0.1:8008")
     parser.add_argument("--robot", required=True)
     parser.add_argument("--token-env", default="DESK_ROBOT_API_TOKEN")
-    parser.add_argument("--firmware-commit", required=True)
-    parser.add_argument("--mount-id", required=True)
+    label_help = "1 to 128 characters after trimming whitespace"
+    parser.add_argument("--firmware-commit", required=True, help=label_help)
+    parser.add_argument("--mount-id", required=True, help=label_help)
     parser.add_argument(
-        "--surface-condition",
-        help="Operator description of target material and lighting for this run",
+        "--surface-condition", help=f"Target material and lighting ({label_help})",
     )
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--interval", default=.18, type=float)
+    parser.add_argument("--interval", default=.18, type=float, help="0.05 to 2 seconds")
     args = parser.parse_args()
+    error = _capture_option_error(
+        args.interval, args.firmware_commit, args.mount_id, args.surface_condition,
+    )
+    if error:
+        parser.error(error)
     _status_url(args.url, args.robot)
     output_parent = preflight_private_output(args.output)
     token = os.environ.get(args.token_env, "")
