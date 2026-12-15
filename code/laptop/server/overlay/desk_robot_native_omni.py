@@ -2313,8 +2313,16 @@ class NativeOmniSession:
         if not entries:
             return []
         epoch, request_turn = entries[0][2:]
-        if (not self._tool_head_current() or self.closed or not self.connected
-                or self._generation != epoch or self._readonly_turn != request_turn):
+        voice = self._voice_turn_generation()
+
+        def current():
+            return (
+                not self.closed and self.connected and self._tool_head_current()
+                and self._generation == epoch and self._readonly_turn == request_turn
+                and voice is not None and self._voice_turn_generation() == voice
+            )
+
+        if not current():
             return []
         allowed = {
             "status", "power-status", "aux-status",
@@ -2327,6 +2335,16 @@ class NativeOmniSession:
         async def invoke(index: int, route: str, payload: dict):
             started_mono = time.monotonic()
             started_cont = continuous_monotonic()
+            if not current():
+                return index, route, None, True, started_mono, started_cont
+
+            async def dispatch():
+                # Both the scheduler and wait_for can start the child after
+                # another turn has retired this batch.
+                if not current():
+                    return None
+                return await call(self.conn, route, payload)
+
             scheduler = getattr(self, "_tool_scheduler", None)
             if (
                 scheduler is not None
@@ -2351,7 +2369,7 @@ class NativeOmniSession:
                 try:
                     admitted_id = scheduler.admit(
                         lease,
-                        lambda r=route, p=payload: call(self.conn, r, p),
+                        dispatch,
                         request_signature=f"{seq}:{index}:{route}",
                         now=created_at,
                     )
@@ -2402,9 +2420,7 @@ class NativeOmniSession:
                     started_mono, started_cont,
                 )
             try:
-                result = await asyncio.wait_for(
-                    call(self.conn, route, payload), timeout=24,
-                )
+                result = await asyncio.wait_for(dispatch(), timeout=24)
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
@@ -2451,8 +2467,7 @@ class NativeOmniSession:
             if entry is not None
         ]
         if not tasks:
-            if (not self._tool_head_current() or self.closed or not self.connected
-                    or self._generation != epoch or self._readonly_turn != request_turn):
+            if not current():
                 return []
             for index, fact in facts.items():
                 reads.outcomes[positions[index]] = fact
@@ -2474,9 +2489,7 @@ class NativeOmniSession:
                 except Exception:
                     self.native_readonly_tools_dropped += 1
                     continue
-                if (not self._tool_head_current() or self.closed or not self.connected
-                        or self._generation != epoch
-                        or self._readonly_turn != request_turn):
+                if not current():
                     continue
                 if failed:
                     self.native_readonly_tools_dropped += 1
@@ -2589,8 +2602,7 @@ class NativeOmniSession:
                     # Do not voice the unqualified payload. A valid sibling
                     # fact may only accompany an explicit unavailable clause.
                     rejected_routes[index] = route
-            if (not self._tool_head_current() or self.closed or not self.connected
-                    or self._generation != epoch or self._readonly_turn != request_turn):
+            if not current():
                 return []
             for index, route in rejected_routes.items():
                 reads.outcomes[positions[index]] = route
