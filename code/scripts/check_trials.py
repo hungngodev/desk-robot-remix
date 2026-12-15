@@ -379,19 +379,7 @@ def summarize(
     }
 
 
-if __name__ == "__main__":
-    default_trials = Path(__file__).resolve().parents[2] / "docs/records/physical-trials.csv"
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--file", type=Path, default=None)
-    p.add_argument("--config", type=Path, default=None)
-    p.add_argument("--robot", default="robot-01")
-    p.add_argument("--run-id", default=None)
-    p.add_argument("--assembly-id", default=None)
-    p.add_argument("--current-run", type=Path, default=None)
-    p.add_argument("--run-manifest", type=Path, default=None)
-    p.add_argument("--require-pass", action="store_true")
-    p.add_argument("--require-manifest", action="store_true")
-    args = p.parse_args()
+def _score_inputs(args: argparse.Namespace, default_trials: Path) -> dict:
     if args.file is None and args.config is not None:
         laptop_src = str(Path(__file__).resolve().parents[1] / "laptop/src")
         if laptop_src not in sys.path:
@@ -481,6 +469,43 @@ if __name__ == "__main__":
                 result["physical_trial_count"] = sum(
                     cat["attempts"] for cat in result["categories"].values()
                 )
+    return result
+
+
+if __name__ == "__main__":
+    default_trials = Path(__file__).resolve().parents[2] / "docs/records/physical-trials.csv"
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--file", type=Path, default=None)
+    p.add_argument("--config", type=Path, default=None)
+    p.add_argument("--robot", default="robot-01")
+    p.add_argument("--run-id", default=None)
+    p.add_argument("--assembly-id", default=None)
+    p.add_argument("--current-run", type=Path, default=None)
+    p.add_argument("--run-manifest", type=Path, default=None)
+    p.add_argument("--require-pass", action="store_true")
+    p.add_argument("--require-manifest", action="store_true")
+    args = p.parse_args()
+    try:
+        result = _score_inputs(args, default_trials)
+    except OSError as exc:
+        p.error(f"Cannot read trial input: {exc.strerror or type(exc).__name__}")
+    except csv.Error as exc:
+        p.error(f"Invalid trial CSV: {exc}")
+    except json.JSONDecodeError as exc:
+        p.error(f"Invalid selector or manifest JSON at line {exc.lineno}, column {exc.colno}")
+    except UnicodeError:
+        p.error("Trial inputs must use UTF-8")
+    except ValueError as exc:
+        # Keep field diagnostics, not private JSON keys, paths or archived run IDs.
+        reason, _, field = str(exc).partition("\n")[0].partition(": ")
+        if "archived" in reason.lower():
+            reason = "Invalid archived trial metadata"
+        elif reason in (
+            "Nonphysical trial provenance", "Unmeasured A5 trial outcome",
+            "Invalid physical measurement", "Out-of-envelope physical measurement",
+        ):
+            reason += f": {field}"
+        p.error(f"Invalid trial input: {reason}")
     print(json.dumps(result, indent=2))
     if args.require_pass and not result["physical_acceptance_pass"]:
         p.exit(1, "Physical trial target has not been met.\n")

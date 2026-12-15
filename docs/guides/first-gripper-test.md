@@ -70,6 +70,9 @@ python3 code/scripts/check_trials.py --robot robot-01 --require-pass
 ```
 
 For a separate private record, supply `--file` with its actual CSV path.
+The command prints a JSON score and exits 0 for valid input, except that
+`--require-pass` exits 1 with the score if the target is unmet. Invalid or
+unreadable inputs exit 2 with a diagnostic on stderr and no score.
 A nonzero result is a hold; do not replace measured rows with simulated trials.
 A zero exit from `--require-pass` alone is only the outcome score, not physical
 qualification. For manifest-backed A5 evidence, also supply
