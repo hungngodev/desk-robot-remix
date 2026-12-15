@@ -17,6 +17,8 @@ After actual measurement, example command:
     cd code
     uv run python scripts/power_preflight.py --peak-5v-a 3.0 --continuous-5v-a 1.8
 
+Invalid inputs exit with status 2 and an error on stderr, with no JSON on stdout. Valid inputs still produce a JSON report and exit 0 when the ratings are insufficient or unknown.
+
 The numbers above are **illustrative, not measurements of the user's robot**. The printed result never sets physical_load_verified or candidate_physically_qualified true. A charger with a power path and the protection/BMS are separate electrical design and physical verification tasks. Keep the charge contacts unpowered during software-only testing.
 
 ## Pack ordering versus installed power qualification
