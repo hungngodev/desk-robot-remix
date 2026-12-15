@@ -817,11 +817,11 @@ async def test_background_camera_cancel_for_user_speech_does_not_kill_pet_loop(
 
 
 
-@pytest.mark.parametrize("preemption", ["human", "direct_question"])
+@pytest.mark.parametrize("preemption", ["human", "direct_question", "held_question"])
 async def test_late_native_gray_decode_does_not_rewrite_proactive_scene_baseline(
     fleet, tmp_path, monkeypatch, preemption,
 ):
-    """A VAD or direct look during Pillow must not mutate the visual gate."""
+    """A VAD or look during the first decode supersedes the whole selected batch."""
     import threading
 
     entered, release = threading.Event(), threading.Event()
@@ -850,6 +850,7 @@ async def test_late_native_gray_decode_does_not_rewrite_proactive_scene_baseline
     state = pet.states["robot-01"]
     state.enabled, state.generation, state.quiet = True, 17, True
     hub.offer("robot-01", WHITE, time.monotonic(), source="proactive")
+    second = hub.offer("robot-01", RED, time.monotonic(), source="sensor")
     observer = asyncio.create_task(pet._observe("robot-01", 17))
     try:
         assert await asyncio.to_thread(entered.wait, 1)
@@ -857,13 +858,24 @@ async def test_late_native_gray_decode_does_not_rewrite_proactive_scene_baseline
             last_human[0] = time.monotonic()
             hub.notify("robot-01", "human_voice", last_human[0])
         else:
-            pet.preempt_background_vision()
+            pet.begin_direct_vision()
+            if preemption == "direct_question":
+                pet.end_direct_vision()
         release.set()
-        await wait_for(lambda: state.stale_camera_events >= 1, timeout=1)
+        await wait_for(lambda: state.stale_camera_events == 2 or state.gate._baseline is not None)
+        assert state.stale_camera_events == 2
+        assert state.last_scene_frame_at == second.received_at
         assert state.gate._baseline is None
         assert state.gate._pixel_baseline is None
         assert state.events == 0
         assert memory.count("robot-01") == 0
+        if preemption == "held_question":
+            pet.end_direct_vision()
+        if preemption != "human":
+            fresh = hub.offer("robot-01", WHITE, time.monotonic(), source="proactive")
+            await wait_for(lambda: state.gate._baseline is not None)
+            assert state.gate._baseline == fresh.jpeg
+            assert state.last_scene_frame_at == fresh.received_at
         assert not observer.done()  # permanent perception owner survives
     finally:
         release.set()

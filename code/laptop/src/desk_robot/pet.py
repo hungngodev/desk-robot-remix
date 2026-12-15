@@ -3837,6 +3837,11 @@ class PetController:
                     await asyncio.sleep(self.interval)
                     continue
 
+                # A direct look can begin and end while the first frame is decoding.
+                # Bind the entire selection, including any pending capture, just once.
+                preemption_epoch = (
+                    None if self._direct_vision_requests else self._vision_preemption_epoch
+                )
                 candidates: list[tuple[
                     bytes, float, tuple[int, int, int] | None, float | None, float | None
                 ]] = []
@@ -3943,6 +3948,9 @@ class PetController:
                             and received <= state.last_scene_frame_at):
                         continue
                     state.last_scene_frame_at = received
+                    if preemption_epoch != self._vision_preemption_epoch:
+                        state.stale_camera_events += 1
+                        continue
                     # A brief human turn can begin and finish before this
                     # permanent observer reaches the frame. The current VAD
                     # flag alone would wrongly treat an old image as fresh.
@@ -3965,7 +3973,6 @@ class PetController:
                     # image decode to mutate the scene baseline after a human
                     # VAD, explicit question or pause. The actual gate update
                     # occurs synchronously on the event-loop owner.
-                    preemption_epoch = self._vision_preemption_epoch
                     gray = await asyncio.to_thread(state.gate._reduced, jpeg)
                     age_after_decode = PetController._observation_age_s(received, camera_cont)
                     if (not state.enabled or state.generation != generation
