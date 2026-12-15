@@ -3717,10 +3717,15 @@ def test_signed_status_result_drops_when_source_changes_during_head_await(
 
 
 @pytest.mark.parametrize("stale_axis", ["mac", "listener", "visual"])
+@pytest.mark.parametrize(("route", "failure"), [
+    ("status", None),
+    ("aux", "head"), ("aux", "timeout"),
+    ("power-status", "head"), ("power-status", "timeout"),
+])
 def test_signed_tool_status_rejects_each_single_epoch_change(
-    settings, tokens, monkeypatch, stale_axis,
+    settings, tokens, monkeypatch, stale_axis, route, failure,
 ):
-    """868AwRd: mutating any one epoch independently still fences late status."""
+    """Each epoch fences a late status result or a failed telemetry read."""
     import asyncio
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -3728,18 +3733,23 @@ def test_signed_tool_status_rejects_each_single_epoch_change(
 
     from desk_robot.api import create_app
     from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.transport import HeadError
     from fastapi.testclient import TestClient
 
+    if route == "power-status":
+        settings.mode = "hardware"
     robot = settings.robots[0].id
     hub = CameraFrameHub([robot])
     visual = SimpleNamespace(hub=hub, _turn_epoch={robot: 15})
     entered, release = threading.Event(), threading.Event()
 
-    class Head:
-        async def status(self):
-            entered.set()
-            assert await asyncio.to_thread(release.wait, 3)
-            return {"robot_id": robot, "safety": {"fault": "none"}}
+    async def read():
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 3)
+        if failure:
+            error = HeadError if failure == "head" else TimeoutError
+            raise error("old telemetry error")
+        return {"robot_id": robot, "safety": {"fault": "none"}}
 
     async def noop():
         pass
@@ -3747,13 +3757,15 @@ def test_signed_tool_status_rejects_each_single_epoch_change(
     listener = SimpleNamespace(monitor_ready=True, _event_generation=0)
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(
-            robot=lambda rid: settings.robot(rid), heads={robot: Head()},
+            robot=lambda rid: settings.robot(rid),
+            heads={robot: SimpleNamespace(status=read, aux_status=read)},
         ),
         multimodal=visual, _voice_turn_generations={robot: 61},
         voice_events=listener, pet=SimpleNamespace(voice_monitor_ready=True),
         start=noop, close=noop,
     )
-    path = f"/v1/robots/{robot}/status"
+    path = (f"/v1/pet/{robot}/power-status" if route == "power-status"
+            else f"/v1/robots/{robot}/{route}")
     old = _signed_tool_headers(settings, tokens, robot, path, 61, monkeypatch)
     with TestClient(create_app(settings, runtime=runtime)) as client:
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -3771,6 +3783,14 @@ def test_signed_tool_status_rejects_each_single_epoch_change(
             result = pending.result(timeout=4)
             assert result.status_code == 409
             assert "superseded" in result.json()["detail"]
+            assert "old telemetry error" not in result.text
+        if failure:
+            current = _signed_tool_headers(
+                settings, tokens, robot, path, runtime._voice_turn_generations[robot], monkeypatch,
+            )
+            dashboard = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+            assert client.get(path, headers=current).status_code == 503
+            assert client.get(path, headers=dashboard).status_code == 503
     assert not hub.tool_history[robot]
 
 
