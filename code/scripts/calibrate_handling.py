@@ -54,10 +54,14 @@ def load_trial_rows(path: Path) -> list[dict]:
     return records
 
 
+class _TrialError(ValueError):
+    """The supplied trial is unsuitable for analysis."""
+
+
 def analyze(records: list[dict]) -> dict:
     """Require real independent WROOM acquisitions from one mounted unit."""
     if not isinstance(records, list) or not 16 <= len(records) <= 500:
-        raise ValueError("Need 16..500 actual labeled independent MPU6050 samples")
+        raise _TrialError("Need 16..500 actual labeled independent MPU6050 samples")
     groups: dict[str, list[tuple[tuple[float, ...], tuple[float, ...]]]] = {
         "upright": [], "tilted": [], "shaking": [],
     }
@@ -69,10 +73,10 @@ def analyze(records: list[dict]) -> dict:
         if (not isinstance(record, dict)
                 or type(record.get("label")) is not str
                 or record["label"] not in groups):
-            raise ValueError("Use upright, tilted or shaking measured labels")
+            raise _TrialError("Use upright, tilted or shaking measured labels")
         observed = record.get("time_monotonic_s")
         if not is_finite_number(observed) or observed < 0:
-            raise ValueError("Require monotonic physical acquisition time")
+            raise _TrialError("Require monotonic physical acquisition time")
         body = record.get("body")
         # Legacy operator logs may omit transport timing; newer captures
         # preserve it so offline analysis enforces the live freshness budget.
@@ -80,39 +84,42 @@ def analyze(records: list[dict]) -> dict:
             body, request_elapsed_ms=record.get("request_elapsed_ms", 0.0),
         )
         if decoded is None:
-            raise ValueError("Each frame needs fresh stationary WROOM MPU6050 evidence")
+            raise _TrialError("Each frame needs fresh stationary WROOM MPU6050 evidence")
         observed_robot = body.get("robot_id")
         if "robot_id" in body and (
             type(observed_robot) is not str
             or not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", observed_robot)
         ):
-            raise ValueError("Invalid measured-trial robot identity")
+            raise _TrialError("Invalid measured-trial robot identity")
         if first_sample is None:
             robot_id = observed_robot
         elif observed_robot != robot_id:
-            raise ValueError("Do not mix robot identities or unidentified trials")
+            raise _TrialError("Do not mix robot identities or unidentified trials")
         imu = body["imu"]
-        seq = trial_low_g_counter(imu)
+        try:
+            seq = trial_low_g_counter(imu)
+        except ValueError as exc:
+            raise _TrialError(str(exc)) from exc
         if last_sample is not None and seq != previous_low_g_seq:
-            raise ValueError("Native low-g status changed during handling trial")
+            raise _TrialError("Native low-g status changed during handling trial")
         previous_low_g_seq = seq
         if boot_id is None:
             boot_id = imu["boot_id"]
         if imu["boot_id"] != boot_id:
-            raise ValueError("Do not mix WROOM boot identities")
+            raise _TrialError("Do not mix WROOM boot identities")
         stamp = imu["sample_ms"]
         if last_time is not None:
             if observed <= last_time or stamp == last_sample:
-                raise ValueError("No repeated, reversed or stale IMU conversions")
+                raise _TrialError("No repeated, reversed or stale IMU conversions")
             if stamp < last_sample:
                 # Legitimate near-0xffffffff rollover in same boot context
                 is_rollover = (last_sample >= 0xffff0000 and stamp <= 0xffff
                                and ((stamp - last_sample) & 0xffffffff) < 0x7fffffff)
                 if not is_rollover:
-                    raise ValueError("No repeated, reversed or stale IMU conversions")
+                    raise _TrialError("No repeated, reversed or stale IMU conversions")
             elif stamp - last_sample > 0x7fffffff:
                 # Replay of a pre-wrap packet arriving after rollover
-                raise ValueError("No repeated, reversed or stale IMU conversions")
+                raise _TrialError("No repeated, reversed or stale IMU conversions")
         # Device uptime and Mac receipt clocks have different origins, but
         # source acquisition cannot advance by minutes during milliseconds
         # of host observation. Compare cumulative progress, not individual
@@ -121,7 +128,7 @@ def analyze(records: list[dict]) -> dict:
             source_elapsed_ms = (stamp - first_sample) & 0xffffffff
             host_elapsed_ms = (observed - first_time) * 1000.0
             if source_elapsed_ms > host_elapsed_ms * 1.001 + 3000:
-                raise ValueError(
+                raise _TrialError(
                     "WROOM acquisition clock outpaced host receipt time"
                 )
         else:
@@ -131,14 +138,14 @@ def analyze(records: list[dict]) -> dict:
             or observed - last_time > MAX_IMU_GAP_MS / 1000
             or ((stamp - last_sample) & 0xffffffff) > MAX_IMU_GAP_MS
         ):
-            raise ValueError("Capture upright samples in one continuous window")
+            raise _TrialError("Capture upright samples in one continuous window")
         last_time, last_sample = observed, stamp
         for name, old in (("firmware_commit", firmware), ("mount_id", mount)):
             value = record.get(name)
             if not isinstance(value, str) or not 1 <= len(value.strip()) <= 128:
-                raise ValueError(f"Missing measured-trial provenance {name}")
+                raise _TrialError(f"Missing measured-trial provenance {name}")
             if old is not None and value != old:
-                raise ValueError("Do not combine firmware builds or IMU mount geometry")
+                raise _TrialError("Do not combine firmware builds or IMU mount geometry")
         firmware = record["firmware_commit"]
         mount = record["mount_id"]
         accel = decoded[0]
@@ -146,27 +153,27 @@ def analyze(records: list[dict]) -> dict:
         # with otherwise valid raw bytes. Calibration must be at least as
         # strict as the consumer it proposes to tune.
         if not 0.5 <= math.hypot(*accel) <= 3.5:
-            raise ValueError("Implausible MPU6050 acceleration in trial log")
+            raise _TrialError("Implausible MPU6050 acceleration in trial log")
         gyro = tuple(raw / GYRO_COUNTS_PER_DPS for raw in imu["gyro"])
         groups[record["label"]].append((accel, gyro))
 
     if any(len(groups[label]) < count for label, count in (
             ("upright", 8), ("tilted", 4), ("shaking", 4))):
-        raise ValueError("Need at least 8 upright, 4 tilted and 4 shaking trials")
+        raise _TrialError("Need at least 8 upright, 4 tilted and 4 shaking trials")
     upright = groups["upright"]
     # The normal baseline is calibrated only while roughly 1g and quiet,
     # rather than learning an intentionally inverted or moving pose.
     if any(not 0.91 <= math.hypot(*acc) <= 1.09
            or math.hypot(*gyro) > 7 for acc, gyro in upright):
-        raise ValueError("Upright reference is not stationary and near 1g")
+        raise _TrialError("Upright reference is not stationary and near 1g")
     baseline = gravity_reference([acc for acc, _ in upright])
     if baseline is None:
-        raise ValueError("Upright reference has conflicting gravity vectors")
+        raise _TrialError("Upright reference has conflicting gravity vectors")
     bias = tuple(sum(gyro[i] for _, gyro in upright) / len(upright)
                  for i in range(3))
     if any(abs(gyro[i] - bias[i]) > 1.0
            for _, gyro in upright for i in range(3)):
-        raise ValueError("Gyroscope offset is not stationary across baseline")
+        raise _TrialError("Gyroscope offset is not stationary across baseline")
 
     def rotation(gyro: tuple[float, ...]) -> float:
         return math.hypot(*(value - center for value, center
@@ -181,18 +188,18 @@ def analyze(records: list[dict]) -> dict:
     tilted = groups["tilted"]
     if any(not 0.75 <= math.hypot(*acc) <= 1.25 or rotation(gyro) > 70
            for acc, gyro in tilted):
-        raise ValueError("Tilt trials contain dynamic acceleration or gyro motion")
+        raise _TrialError("Tilt trials contain dynamic acceleration or gyro motion")
     tilt_angles = [angle(acc) for acc, _ in tilted]
     min_tilt = min(tilt_angles)
     max_normal = max(normal_angles)
     tilt_choice = max(25.0, (max_normal + min_tilt) / 2)
     if min_tilt - max_normal < 10 or not 25 <= tilt_choice <= 75 or (
             tilt_choice > min_tilt - 5):
-        raise ValueError("Measured upright and tilted angles do not separate")
+        raise _TrialError("Measured upright and tilted angles do not separate")
 
     shake_records = groups["shaking"]
     if any(rotation(gyro) < 50 for _, gyro in shake_records):
-        raise ValueError("Shake must contain actual gyro motion")
+        raise _TrialError("Shake must contain actual gyro motion")
     shake_deviations = [
         abs(math.hypot(*acc) - 1.0) * 1000
         for acc, _ in shake_records
@@ -206,7 +213,7 @@ def analyze(records: list[dict]) -> dict:
     shake_choice = max(300.0, (lower + upper) / 2)
     if lower - upper < 100 or not 300 <= shake_choice <= 1400 or (
             shake_choice > lower - 50):
-        raise ValueError("Measured normal and shaken acceleration do not separate")
+        raise _TrialError("Measured normal and shaken acceleration do not separate")
     return {
         "robot_id": robot_id,
         "firmware_commit": firmware,
@@ -228,13 +235,30 @@ def analyze(records: list[dict]) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="Invalid logs exit with status 2 and no candidate JSON.",
+    )
     parser.add_argument("jsonl", type=Path)
     args = parser.parse_args()
-    if not args.jsonl.is_file() or args.jsonl.stat().st_size > 300000:
-        raise ValueError("Missing or oversized handling trial log")
-    records = load_trial_rows(args.jsonl)
-    print(json.dumps(analyze(records), indent=2))
+    try:
+        if not args.jsonl.is_file() or args.jsonl.stat().st_size > 300000:
+            parser.error("Missing or oversized handling trial log")
+        records = load_trial_rows(args.jsonl)
+    except OSError:
+        parser.error("Cannot read handling trial log")
+    except UnicodeDecodeError:
+        parser.error("Expected a UTF-8 handling trial log")
+    except json.JSONDecodeError:
+        parser.error("Invalid JSON in handling trial log")
+    except ValueError as exc:
+        # Strict decoder diagnostics can include a field from the supplied log.
+        parser.error(str(exc).partition(":")[0])
+
+    try:
+        report = analyze(records)
+    except _TrialError as exc:
+        parser.error(str(exc))
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

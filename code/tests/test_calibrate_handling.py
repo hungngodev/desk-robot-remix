@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import json
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-calibrator = runpy.run_path(str(
-    Path(__file__).resolve().parents[1] / "scripts/calibrate_handling.py"
-))
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/calibrate_handling.py"
+calibrator = runpy.run_path(str(SCRIPT))
 analyze = calibrator["analyze"]
 load_trial_rows = calibrator["load_trial_rows"]
 
@@ -387,3 +388,51 @@ def test_upright_window_cannot_span_missing_conversions(clock):
             row["body"]["imu"]["sample_ms"] += 1000
     with pytest.raises(ValueError, match="upright"):
         analyze(rows)
+
+
+def _cli(*args):
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args], capture_output=True, text=True, timeout=10,
+    )
+
+
+def test_cli_reports_only_a_deterministic_candidate(tmp_path):
+    source = tmp_path / "trials.jsonl"
+    rows = native_trial_rows()
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    first = _cli(source)
+    second = _cli(source)
+    assert first.returncode == second.returncode == 0
+    assert not first.stderr and not second.stderr
+    assert first.stdout == second.stdout
+    report = json.loads(first.stdout)
+    assert report == analyze(rows)
+    for field in ("calibrated", "thresholds_physically_qualified", "motor_authorization"):
+        assert report[field] is False
+
+
+@pytest.mark.parametrize("payload,reason", [
+    (None, "Missing"),
+    (b" " * 300001, "oversized"),
+    (b"\xff\n", "UTF-8"),
+    (b"{\n", "JSON"),
+    (b'{"private-field":1,"private-field":2}\n', "Duplicate"),
+    (b'{"x":NaN}\n', "Nonfinite"),
+    (b"{}\n" * 16, "labels"),
+])
+def test_cli_rejects_bad_logs_without_a_report(tmp_path, payload, reason):
+    source = tmp_path / "private-input.jsonl"
+    if payload is not None:
+        source.write_bytes(payload)
+    result = _cli(source)
+    assert result.returncode == 2 and not result.stdout
+    assert reason in result.stderr.splitlines()[-1]
+    assert "Traceback" not in result.stderr and "private-" not in result.stderr
+
+
+def test_cli_help_and_missing_argument():
+    help_result = _cli("--help")
+    assert help_result.returncode == 0 and "jsonl" in help_result.stdout
+    missing = _cli()
+    assert missing.returncode == 2 and not missing.stdout
+    assert "jsonl" in missing.stderr and "Traceback" not in missing.stderr
