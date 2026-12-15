@@ -163,11 +163,42 @@ uv run desk-robot --config config/local.toml serve
 ```
 
 Local API documentation is at localhost:8765/docs. For integrated Xiaozhi voice operation, tools and optional native context default to `http://127.0.0.1:8765`. If you explicitly change `serve --port`, pass the matching `--url` before `doctor --live` or other CLI requests and set `DESK_ROBOT_COORDINATOR_URL=http://127.0.0.1:<port>` (an operator-controlled loopback `http://` origin without credentials, paths, or queries) before launching `run_server.py` so the speech server, tools, and native omni share that validated loopback coordinator endpoint. The speech server and head must also use their configured endpoints.
-Use the operator token for
-manual enable/move, the separate tool token for the Xiaozhi pickup/stop/job
-functions. Tools cannot enable movement themselves. Ordinary head camera
-explanations remain upstream functionality; the separate detector supplies
-experimental pickup geometry.
+
+Use the operator token for manual enable/move and the separate tool token for
+Xiaozhi pickup/stop/job functions. Tools cannot enable movement themselves.
+
+### Spoken camera questions
+
+The optional YOLO-World detector (`vision_weights`) supplies experimental
+pickup geometry, not spoken answers. Xiaozhi’s `desk_robot_look` asks the Mac’s
+local vision model via authenticated `POST /v1/pet/{id}/look`. It grants no
+motion or charging.
+
+1. Follow [Enable on the actual Mac](multimodal-voice-video-orchestration.md#enable-on-the-actual-mac).
+   Check the Ollama model’s documentation for image input support. Verify its
+   installed tag with `ollama list` and put that exact tag in `vision_model` in
+   private `config/local.toml` (above the first `[[robots]]`). Keep
+   `voice_vision_tools_enabled` off by default.
+   Set it to `true` only with explicit consent for continuous camera streaming
+   and visual questions. Proactive remarks are separate; no need to enable pet autostart.
+   Restart the Mac coordinator and pinned Xiaozhi server after changes.
+2. From `code/`, replace `robot-01` in both checks with the provisioned ID.
+   Read `vision-status` first (operator token, no image requested). A true
+   `multimodal_model_configured` means a model was named, not that camera
+   consent was granted or that inference works.
+
+   ```sh
+   uv run desk-robot --config config/local.toml --url http://127.0.0.1:8765 vision robot-01
+   ```
+
+3. **Only after opt-in**, with the actual device ID and verified motor backend
+   configured, this check uses the separate tool token to request live media,
+   interaction context and a visual answer. HTTP success does not prove
+   audible speech.
+
+   ```sh
+   uv run desk-robot --config config/local.toml --url http://127.0.0.1:8765 doctor --live --look --robot robot-01
+   ```
 
 The server adapter uses existing WAV-to-Opus conversion and head playback. It
 reports successful **transmission**, not proof that sound physically played.
