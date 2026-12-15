@@ -3892,9 +3892,9 @@ def test_native_asr_storage_error_retracts_new_live_receipt(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("source_only", [False, True])
+@pytest.mark.parametrize("change", ["vad", "late", "replace", "remove", "restore", "operator"])
 async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
-    settings, tokens, monkeypatch, source_only,
+    settings, tokens, monkeypatch, change,
 ):
     """A retired source turn cannot claim a new look or publish old VLM text."""
     import asyncio
@@ -3903,11 +3903,12 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
 
     import httpx
     from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.runtime import Runtime
     from PIL import Image
 
     settings.voice_vision_tools_enabled = True
     settings.vision_model = "local-vlm"
-    robot = settings.robots[0].id
+    robot, peer = (r.id for r in settings.robots[:2])
     path = f"/v1/pet/{robot}/look"
     old_question = "Where is the red mug?"
     new_question = "Where is the blue book?"
@@ -3953,13 +3954,16 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
     async def noop():
         pass
 
-    runtime = SimpleNamespace(
-        coordinator=SimpleNamespace(robot=settings.robot),
-        multimodal=service, start=noop, close=noop,
-        _voice_turn_generations={robot: 10},
-        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=0),
-        pet=SimpleNamespace(voice_monitor_ready=True),
-    )
+    reservations = []
+    service.begin_direct_vision = lambda: reservations.append(robot)
+    service.end_direct_vision = reservations.pop
+    runtime = Runtime.__new__(Runtime)
+    runtime.coordinator = SimpleNamespace(robot=settings.robot)
+    runtime.multimodal = service
+    runtime.start = runtime.close = noop
+    runtime.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=0)
+    runtime.pet = SimpleNamespace(voice_monitor_ready=True)
+    runtime._on_voice_generations({robot: 10, peer: 1})
     app = create_app(settings, runtime=runtime)
 
     def headers(generation):
@@ -3980,31 +3984,40 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
                 ))
                 tasks.append(old)
                 await asyncio.wait_for(old_entered.wait(), timeout=2)
-                runtime._voice_turn_generations[robot] = 11
-                if source_only:
-                    # The bridge's updated generation can arrive before the
-                    # local VAD event. It alone must prevent publication.
+                runtime._on_voice_generations({robot: 10, peer: 2})
+                assert not service._look_tasks[robot].cancelling()
+                if change == "late":
+                    # Preserve the completion fence even without a callback.
+                    runtime._voice_turn_generations[robot] = 11
                     old_release.set()
                 else:
-                    service.prepare_human_turn(robot, end_expected=True)
+                    if change == "vad":
+                        service.prepare_human_turn(robot, end_expected=True)
+                    else:
+                        runtime._on_voice_generations({} if change == "remove" else {robot: 11})
+                        if change == "restore":
+                            runtime._on_voice_generations({robot: 10})
                     await asyncio.wait_for(old_cancelled.wait(), timeout=2)
 
                 previous = await asyncio.wait_for(old, timeout=2)
                 assert previous.status_code == 409
                 assert "Obsolete red mug" not in previous.text
                 assert service.hub.recent_tool_context(robot, time.monotonic()) == []
-                if source_only:
-                    service.prepare_human_turn(robot, end_expected=True)
-                else:
+                assert not reservations and not service.inference_lock.locked()
+                if change != "late":
                     assert not old_finished.is_set()
 
+                runtime._on_voice_generations({robot: 11})
+                new_headers = ({"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+                               if change == "operator" else headers(11))
                 new = asyncio.create_task(client.post(
-                    path, headers=headers(11), json={"question": new_question},
+                    path, headers=new_headers, json={"question": new_question},
                 ))
                 tasks.append(new)
                 await asyncio.wait_for(new_entered.wait(), timeout=2)
                 question_epoch = service._question_epoch[robot]
                 current_owner = service._look_tasks[robot]
+                runtime._on_voice_generations({robot: 12 if change == "operator" else 11})
 
                 delayed = await asyncio.wait_for(client.post(
                     path, headers=delayed_headers, json={"question": old_question},
@@ -4029,7 +4042,7 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
                 assert calls == [old_question, new_question]
                 assert service._metrics[robot]["visual_questions"] == 2
                 assert service._metrics[robot]["visual_answers"] == 1
-                assert not service._look_tasks
+                assert not service._look_tasks and not reservations
     finally:
         old_release.set()
         new_release.set()
