@@ -20,6 +20,8 @@ from desk_robot.config import load_settings
 from desk_robot.transport import HttpHead
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_HOLD_MIN_S = 0.8
+DEFAULT_QUIET_GRACE_S = 0.2
 
 
 def _private_report_directory_fd(parent: Path) -> int:
@@ -102,20 +104,29 @@ def _valid(sample: dict, robot_id: str) -> bool:
     )
 
 
-async def measure(head, robot_id: str, *, seconds: float = 15,
-                  poll_period_s: float = 0.1, hold_min_s: float = 0.8,
-                  quiet_grace_s: float = 0.2,
-                  clock=time.monotonic, sleeper=asyncio.sleep,
-                  on_ready=None) -> dict:
-    """Read the real authenticated codec while a human toggles BOOT twice."""
+def _validate_timing(
+    seconds: float, poll_period_s: float, hold_min_s: float, quiet_grace_s: float,
+) -> None:
     values = (seconds, poll_period_s, hold_min_s, quiet_grace_s)
-    if (any(type(v) not in (int, float) or not math.isfinite(v)
-            for v in values)
+    if (any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
             or not 0.1 <= seconds <= 600
             or not 0.05 <= poll_period_s <= 2
             or not 0.1 <= hold_min_s <= 10
-            or not 0 <= quiet_grace_s < hold_min_s
-            or not isinstance(robot_id, str) or not robot_id):
+            or not 0 <= quiet_grace_s < hold_min_s):
+        raise ValueError("Invalid Sense physical privacy trial limits")
+    if seconds <= hold_min_s:
+        raise ValueError(f"Invalid Sense trial duration: exceed the {hold_min_s:g}s muted hold")
+
+
+async def measure(head, robot_id: str, *, seconds: float = 15,
+                  poll_period_s: float = 0.1,
+                  hold_min_s: float = DEFAULT_HOLD_MIN_S,
+                  quiet_grace_s: float = DEFAULT_QUIET_GRACE_S,
+                  clock=time.monotonic, sleeper=asyncio.sleep,
+                  on_ready=None) -> dict:
+    """Read the real authenticated codec while a human toggles BOOT twice."""
+    _validate_timing(seconds, poll_period_s, hold_min_s, quiet_grace_s)
+    if not isinstance(robot_id, str) or not robot_id:
         raise ValueError("Invalid Sense physical privacy trial limits")
     started = clock()
     deadline = started + seconds
@@ -240,10 +251,18 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config/local.toml")
     parser.add_argument("--robot", required=True)
-    parser.add_argument("--seconds", type=float, default=15)
+    parser.add_argument(
+        "--seconds", type=float, default=15,
+        help=f"Must exceed the {DEFAULT_HOLD_MIN_S:g}s muted hold. Allow extra time "
+             "to observe live input, both button presses and resumed input.",
+    )
     parser.add_argument("--poll-period", type=float, default=0.1)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
+    try:
+        _validate_timing(args.seconds, args.poll_period, DEFAULT_HOLD_MIN_S, DEFAULT_QUIET_GRACE_S)
+    except ValueError as exc:
+        parser.error(str(exc))
     settings = load_settings(args.config)
     if settings.mode != "hardware":
         parser.error("Use real hardware, not simulation")

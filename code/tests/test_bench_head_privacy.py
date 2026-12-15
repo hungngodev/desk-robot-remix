@@ -199,6 +199,8 @@ async def test_privacy_bench_rejects_untrusted_typed_head_status(broken):
 
 @pytest.mark.parametrize("duration, period, hold, grace", [
     (float("inf"), .05, .2, .05),
+    (.1, .05, .2, .05),
+    (.2, .05, .2, .05),
     (.8, 0, .2, .05),
     (.8, .05, True, .05),
     (.8, .05, .2, .2),
@@ -211,6 +213,44 @@ async def test_privacy_bench_refuses_invalid_trial_limits(duration, period, hold
             poll_period_s=period, hold_min_s=hold,
             quiet_grace_s=grace, clock=timer, sleeper=timer.sleep,
         )
+
+
+@pytest.mark.parametrize("option", [
+    "--seconds=nan", "--seconds=inf", "--seconds=0", "--seconds=0.1", "--seconds=0.8",
+    "--seconds=600.01", "--poll-period=nan", "--poll-period=inf", "--poll-period=0",
+    "--poll-period=2.1",
+])
+async def test_cli_rejects_invalid_privacy_timing_before_setup(
+    option, tmp_path, monkeypatch, capsys,
+):
+    report = tmp_path / "new" / "privacy.json"
+    monkeypatch.setattr("sys.argv", [
+        "bench_head_privacy.py", "--robot", "robot-01", "--report", str(report), option,
+    ])
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid timing reached privacy trial setup")
+
+    monkeypatch.setattr(bench, "load_settings", unexpected)
+    monkeypatch.setattr(bench, "preflight_private_report", unexpected)
+    monkeypatch.setattr(bench.httpx, "AsyncClient", unexpected)
+    monkeypatch.setattr(bench, "HttpHead", unexpected)
+    with pytest.raises(SystemExit) as exc:
+        await bench.main()
+    captured = capsys.readouterr()
+    assert exc.value.code == 2
+    assert not captured.out and "error:" in captured.err
+    assert not report.parent.exists()
+
+
+async def test_duration_longer_than_hold_does_not_prove_a_privacy_cycle():
+    timer = Clock()
+    report = await bench.measure(
+        Head(CYCLE), "robot-01", seconds=0.8001, clock=timer, sleeper=timer.sleep,
+    )
+    assert report["polls_accepted"] > 0
+    assert report["software_boot_privacy_cycle_observed"] is False
+    assert report["physical_audio_privacy_qualified"] is False
 
 
 @pytest.mark.asyncio
