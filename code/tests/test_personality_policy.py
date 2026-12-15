@@ -143,6 +143,10 @@ def test_explicit_humidity_never_borrows_battery(claim, rh):
 @pytest.mark.parametrize("claim", [
     "Battery -48%", "Battery −48%", "Battery .48%", "Battery 1e-48%", "Cell -3.8 V",
     "Battery NaN%", "Battery inf%", "Cell 1e999 V", "Cell -infinity V",
+    "Battery 1048%", "Battery 1,048%", "Battery 1 048%", "Battery − 48%",
+    "Battery minus 48%", "Battery minus forty eight percent",
+    "Battery one hundred and forty-eight percent", "Battery one point forty eight percent",
+    "Cell 1,3800 mV", "Cell minus 3.8 V", "Cell 3.8 V, battery 1,048%",
 ])
 def test_numeric_claim_cannot_be_reinterpreted(claim):
     receipt = {"source": "authenticated_wroom_read_only_aux_status", "data": {
@@ -162,6 +166,8 @@ def test_claim_must_be_in_physical_percent_range(claim):
 @pytest.mark.parametrize("claim", [
     "48% battery", "32% humidity", "thirty two percent RH",
     "Battery 48%, humidity 32% RH", "Cell 3.8 V", "Battery 4.8e1%",
+    "Cell 3.8 V, 48%", "Battery +48% at +3.8 V", "Battery 4.8e+1% at 38e-1 V",
+    "Battery forty-eight percent", "Pet one reports 48%", "Model 1, 48%",
 ])
 def test_correct_typed_claim_still_allowed(claim):
     receipt = {"source": "authenticated_wroom_read_only_aux_status", "data": {

@@ -123,6 +123,9 @@ async def test_proactive_speaker_blocks_contradictory_and_unbacked_battery_claim
         ("aux_status", "My battery is 48% at 4150 mV."),
         ("aux_status", "My battery is 48%."),  # will run with stale fuel_age_ms=900
         ("none", "My battery is 48%."),
+        ("aux_status", "My battery is one hundred and forty eight percent."),
+        ("aux_status", "My battery is 1,048%."),
+        ("aux_status", "My battery is 48% at minus 3.75 V."),
         ("aux_status", "Gauge estimate is 48% around 3750 mV."),
     ]
 
@@ -186,7 +189,7 @@ async def test_proactive_speaker_blocks_contradictory_and_unbacked_battery_claim
     state = pet.states["robot-01"]
     state.enabled = True
     try:
-        for idx in range(5):
+        for idx in range(len(replies) - 1):
             if idx == 3:
                 fuel_age_ms[0] = 900  # stale fuel_gauge omitted from aux_status receipt
             else:
