@@ -109,6 +109,48 @@ def test_vad_before_pickup_sensor_reconciles_with_consent_and_retraction_fences(
     assert not ledger.heard("pet", previous, "the red mug", 18, consent_generation=7)
 
 
+@pytest.mark.parametrize("new_at", [None, 15.5, 16.5])
+@pytest.mark.parametrize("sensor_cont", [120, 120.001])
+def test_delayed_pickup_uses_the_original_words_clock(monkeypatch, new_at, sensor_cont):
+    monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 300.0)
+    ledger = AttentionLedger(["pet"])
+    previous = "omni_" + "a" * 12 + "_" + "b" * 20
+    current = "omni_" + "a" * 12 + "_" + "c" * 20
+    assert ledger.heard("pet", previous, "red mug", 11, consent_generation=7, continuous_at=111)
+    ledger.human_started("pet", 15, continuous_at=115)
+    if new_at == 15.5:
+        assert ledger.heard(
+            "pet", current, "blue cup", new_at, consent_generation=7, continuous_at=116,
+        )
+    assert ledger.sensor("pet", "handling_tilt", 16, continuous_at=sensor_cont)
+    if new_at == 16.5:
+        assert ledger.heard(
+            "pet", current, "blue cup", new_at, consent_generation=7, continuous_at=121,
+        )
+
+    # At most 5 s to reconcile; the 90 s lifetime still starts at the old ASR.
+    for now_cont in (201, 201.001):
+        cue = ledger.timeline("pet", 17, live_consent_generation=7, now_continuous=now_cont)
+        assert ("red mug" in str(cue)) == (sensor_cont == 120 and now_cont == 201)
+        assert ("blue cup" in str(cue)) == (new_at is not None)
+
+
+@pytest.mark.parametrize("edge_at,edge_cont,expected", [
+    (14, 114, True), (14, 116, True), (16, 114, False), (14, 121, False),
+])
+def test_delayed_pickup_distinguishes_backdated_edges_from_reversed_clocks(
+    monkeypatch, edge_at, edge_cont, expected,
+):
+    monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 300.0)
+    ledger = AttentionLedger(["pet"])
+    previous = "omni_" + "a" * 12 + "_" + "b" * 20
+    assert ledger.heard("pet", previous, "red mug", 11, consent_generation=7, continuous_at=111)
+    ledger.human_started("pet", 15, continuous_at=115)
+    ledger.sensor("pet", "handling_tilt", edge_at, continuous_at=edge_cont)
+    cue = ledger.timeline("pet", 17, live_consent_generation=7, now_continuous=122)
+    assert ("red mug" in str(cue)) == expected
+
+
 def test_retracted_or_stale_pending_candidate_cannot_promote_on_later_sensor(monkeypatch):
     monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 300.0)
     ledger = AttentionLedger(["pet"])
