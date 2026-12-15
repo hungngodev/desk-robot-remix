@@ -7453,6 +7453,61 @@ async def test_native_batch_refuses_malformed_authority_and_cross_pet(
         await asyncio.gather(worker, return_exceptions=True)
 
 
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("same_question", [False, True])
+async def test_native_planned_recall_keeps_distinct_questions_in_speech_order(
+    native, monkeypatch, first, same_question,
+):
+    from desk_robot.api_readonly_planner import _plan_response
+
+    session = _fleet_read_session(native, "recall")
+    session._memory_tools_enabled = True
+    questions = ["Could you remember my travel plans?", "Could you remember my favorite food?"]
+    release, answered = asyncio.Event(), asyncio.Event()
+    reads, spoken = [], []
+
+    async def call(conn, route, payload):
+        if route == "plan-readonly":
+            question = payload["transcript"]
+            if question != questions[first]:
+                await release.wait()
+            return _plan_response(
+                "robot-01", questions[0] if same_question else question, ["voice-context"],
+            )
+        assert route == "voice-context"
+        reads.append(payload["question"])
+        return {
+            "robot_id": "robot-01", "private_memory_generation": 5,
+            "memories": [{"summary": "train" if payload["question"] == questions[0] else "apple"}],
+        }
+
+    async def speak(http, question, facts, *args, **kwargs):
+        spoken.extend(facts)
+        answered.set()
+
+    await _patch_plugins_tools(monkeypatch, call)
+    session._speak_tool_results = speak
+    session._tool_speech_turn = (0, 0)
+    for index, question in enumerate(questions):
+        assert session._queue_readonly_tool({"item_id": str(index), "transcript": question})
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        async with asyncio.timeout(2):
+            # The first plan's child is queued while the sibling plan is still running.
+            while session._readonly_queue.qsize() != 1:
+                await asyncio.sleep(0)
+            release.set()
+            await answered.wait()
+        assert sorted(reads) == sorted(questions[:1] if same_question else questions)
+        assert [fact["recollections"][0]["summary"] for fact in spoken] == (
+            ["train"] if same_question else ["train", "apple"]
+        )
+    finally:
+        session.closed = True
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def test_ambiguous_completed_asr_uses_existing_mac_planner_then_three_real_tools(
     native, monkeypatch,
 ):
