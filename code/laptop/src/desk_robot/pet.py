@@ -5387,6 +5387,7 @@ class PetController:
         camera_generation: int | None = None,
         sharing_grant: int | None = None,
         social_grant: int | None = None,
+        decision_permitted: Callable[[], bool] | None = None,
     ) -> None:
         """Reuse one fleet speech owner for a consent-fenced social event."""
         state = self.states[robot_id]
@@ -5487,6 +5488,7 @@ class PetController:
                 and getattr(self.settings, "fleet_social_autonomy_generation", None)
                     == social_grant
                 and safety_current()
+                and (decision_permitted is None or decision_permitted())
                 and state.enabled and not self.is_quiet(robot_id)
                 and not getattr(state, "deep_focus", False)
                 and (camera_episode_id is None or state.active_camera_id == camera_episode_id)
@@ -6638,6 +6640,11 @@ class PetController:
                 person_cue_fallback=person_cue_fallback,
             ) is None or not evidence.permitted():
                 return
+
+            def decision_permitted() -> bool:
+                return permitted() and evidence.permitted()
+        else:
+            decision_permitted = None
         await self._speak_social(
             robot_id, change, generation, offered_at=offered_at,
             offered_continuous_at=offered_continuous_at,
@@ -6650,6 +6657,7 @@ class PetController:
             newer_human_turn=newer_human_turn,
             sharing_grant=sharing_grant,
             social_grant=social_grant,
+            decision_permitted=decision_permitted,
         )
 
     def _newer_human_turn_checker(

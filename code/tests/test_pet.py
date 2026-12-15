@@ -12577,62 +12577,88 @@ async def test_blocked_face_cue_does_not_delay_speech_and_cancels_on_interrupt(f
         await pet.close()
 
 
-async def test_social_event_proactive_decision_silence_and_permission_revocation(fleet, tmp_path):
-    """Social events honor proactive_decision silence and abort cleanly on revocation."""
-    import time
+@pytest.mark.parametrize(("case", "sent"), [
+    ("silence", 0), ("quiet", 0), ("current", 2), ("peer_edit", 2),
+    ("memory_off", 0), ("memory_regrant", 0), ("source_edit", 0),
+    ("map_reset", 0), ("map_reset_during_reply", 1),
+])
+async def test_social_event_proactive_decision_silence_and_permission_revocation(fleet, case, sent):
+    from desk_robot.spatial_runtime import SpatialRuntime
 
-    from desk_robot.conversation import Conversation
-    from desk_robot.memory import MemoryStore
-    from desk_robot.pet import PetController
-    from desk_robot.simulator import SimulatedChat, SimulatedHead, SimulatedScene, SimulatedSpeaker
-    from desk_robot.vision import SceneChange
+    fleet.mode = "hardware"
+    fleet.voice_memory_tools_enabled = fleet.voice_vision_tools_enabled = True
+    fleet.fleet_text_sharing_enabled = fleet.fleet_social_autonomy_enabled = True
+    source, peer = "robot-01", "robot-02"
+    memory = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    spatial = SpatialRuntime(fleet, memory)
+    interrupted = []
 
-    fleet.memory_dir = tmp_path / "mem"
-    mem = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
-    say_group_calls = []
+    class Speaker(SimulatedSpeaker):
+        async def interrupt(self, robot):
+            interrupted.append(robot.id)
 
-    class SilentSocialChat(SimulatedChat):
-        async def proactive_decision(self, history, *, tools=None):
-            return {"action": "silence", "text": "", "tool": "none"}
+    class Chat:
+        decisions = replies = 0
 
-    heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
-    conv = Conversation(fleet, SilentSocialChat(), SimulatedSpeaker(), memory=mem)
+        async def proactive_decision(self, history, *, tools):
+            self.decisions += 1
+            if case == "silence":
+                return {"action": "silence"}
+            if case == "quiet":
+                await pet.set_quiet(source, True)
+            elif self.decisions == 1:
+                return {"action": "inspect", "tool": "spatial_recall"}
+            return {"action": "speak", "text": "Want to play?"}
 
-    async def forbid_social(*args, **kwargs):
-        say_group_calls.append((args, kwargs))
-        return []
+        async def reply(self, history):
+            self.replies += 1
+            if case == "map_reset_during_reply" and self.replies == 2:
+                spatial.invalidate_robot(source, reason="pickup")
+            return "Would you like to play?"
 
-    conv.say_group = forbid_social  # type: ignore[method-assign]
-    pet = PetController(fleet, heads, conv, mem, SimulatedScene())
-    for r in fleet.robots:
-        pet.start(r.id)
+    chat, speaker = Chat(), Speaker()
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    run = conversation.run
+
+    async def enter_group(*args, **kwargs):
+        # The decision has finished, but the group hasn't captured its own grants.
+        if case in {"memory_off", "memory_regrant"}:
+            fleet.voice_memory_tools_enabled = False
+            if case == "memory_regrant":
+                fleet.voice_memory_tools_enabled = True
+        elif case in {"source_edit", "peer_edit"}:
+            conversation.invalidate_private_memory(source if case == "source_edit" else peer)
+        elif case == "map_reset":
+            spatial.invalidate_robot(source, reason="pickup")
+        return await run(*args, **kwargs)
+
+    conversation.run = enter_group
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    pet.spatial = spatial
+    pet.set_voice_monitor_ready(True)
     try:
+        for rid in (source, peer):
+            pet.states[rid].enabled = True
+            await pet._observe_body_safety(rid, 0, {"safety": {
+                "required": True, "ready": True, "fault": "none",
+            }})
         await pet._speak(
-            "robot-01",
-            SceneChange("key", "a key on the desk", 0.95),
-            pet.states["robot-01"].generation,
-            offered_at=time.monotonic(),
-            social_peer_id="robot-02",
-            social_peer_generation=pet.states["robot-02"].generation,
+            source, SceneChange("nfc_tag", "An NFC tag was presented", 1.0), 0,
+            offered_at=time.monotonic(), social_peer_id=peer, social_peer_generation=0,
         )
-        assert pet.states["robot-01"].last_initiative_suppression == "model_chose_silence"
-        assert say_group_calls == []
-
-        # Mid-decision quiet revocation aborts via speech_context_permitted().
-        async def revoking_decision(history):
-            await pet.set_quiet("robot-01", True)
-            return {"action": "speak", "text": "Should not speak", "tool": "none"}
-
-        conv.chat.proactive_decision = revoking_decision  # type: ignore[method-assign]
-        await pet._speak(
-            "robot-01",
-            SceneChange("key", "key moved", 0.95),
-            pet.states["robot-01"].generation,
-            offered_at=time.monotonic(),
-            social_peer_id="robot-02",
-            social_peer_generation=pet.states["robot-02"].generation,
-        )
-        assert say_group_calls == []
+        assert chat.decisions == (1 if case in {"silence", "quiet"} else 2)
+        assert chat.replies == (2 if sent else 0)
+        assert [rid for rid, _ in speaker.spoken] == [source, peer][:sent]
+        assert pet._social_round == int(bool(sent))
+        if case == "silence":
+            assert pet.states[source].last_initiative_suppression == "model_chose_silence"
+        if case == "quiet":
+            assert pet.is_quiet(source)
+        assert interrupted == ([source] if sent == 1 else [])
+        if case not in {"quiet", "silence"} and sent < 2:
+            assert "Group conversation consent revoked" in (pet.states[source].last_error or "")
+        else:
+            assert pet.states[source].last_error is None
     finally:
         await pet.close()
 
