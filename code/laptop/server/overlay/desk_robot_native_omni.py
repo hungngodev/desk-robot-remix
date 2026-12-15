@@ -3672,6 +3672,11 @@ class NativeOmniSession:
                 # send lock. Suppress the TTS START packet in that case.
                 elif state == "start" and bridge.human_speech_active():
                     speech_raced = True
+                elif (passive_start
+                      and (response_id is None or response_id != self._tool_audio_response_id)
+                      and (not passive_speech_allowed(self.robot)
+                           or _peer_has_active_higher_priority_work(self.device))):
+                    refused_after_claim = True
                 else:
                     if state == "start":
                         self.conn.client_abort = False
@@ -3763,6 +3768,12 @@ class NativeOmniSession:
                     return False
                 if bridge.human_speech_active():
                     blocked_by_human = True
+                elif (not self._direct_reply_active
+                      and (response_id is None or response_id != self._tool_audio_response_id)
+                      and _peer_has_active_higher_priority_work(self.device)):
+                    # START already spent this reply's passive budget. Only
+                    # new peer work should interrupt it here.
+                    return False
                 else:
                     # A slow/broken head transport must release the device lock
                     # so urgent human STOP can acquire it. Unsent Opus is never
