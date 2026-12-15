@@ -33,13 +33,41 @@ from fastapi.testclient import TestClient
 @pytest.fixture(params=["simulation.toml", "fleet.simulation.toml"])
 def demo_config(tmp_path, request):
     source = cli.ROOT / "config"
-    config = tmp_path / request.param
-    config.write_text(
-        'memory_dir = "memory"\ntrials_file = "trials.csv"\n' + (source / config.name).read_text()
-    )
-    calibration = "calibration.simulation.json"
-    (tmp_path / calibration).write_bytes((source / calibration).read_bytes())
+    config = tmp_path / "code/config" / request.param
+    config.parent.mkdir(parents=True)
+    for path in (config, config.with_name("calibration.simulation.json")):
+        path.write_bytes((source / path.name).read_bytes())
     return config
+
+
+async def test_shipped_demo_memory_is_separate_from_hardware(demo_config, tmp_path):
+    simulation = cli.load_settings(demo_config)
+    ids = [robot.id for robot in simulation.robots]
+    assert simulation.memory_dir.resolve().is_relative_to(tmp_path)
+    assert simulation.trials_file.is_relative_to(tmp_path)
+    roots = set()
+    for name in ("fleet.hardware.example.toml", "fleet.example.toml", "robots.example.toml"):
+        template = demo_config.with_name(name)
+        template.write_bytes((cli.ROOT / "config" / name).read_bytes())
+        hardware = cli.load_settings(template)
+        assert [robot.id for robot in hardware.robots][:len(ids)] == ids
+        roots.add(hardware.memory_dir.resolve())
+    physical_dir = tmp_path / "code/data/private/memory"
+    assert physical_dir in roots
+    original = MemoryStore(physical_dir, ids)
+    assert original.remember(
+        ids[0], "sentinel", "Fixture note", kind="note", source_robot=ids[0], witnessed=True,
+    )
+
+    await cli.demo(simulation)
+
+    physical = MemoryStore(physical_dir, ids)
+    simulated = MemoryStore(simulation.memory_dir, ids)
+    assert simulation.memory_dir.resolve() not in roots
+    assert physical.get_episode(ids[0], "sentinel").summary == "Fixture note"
+    assert [physical.count(robot) for robot in ids] == [1] + [0] * (len(ids) - 1)
+    assert simulated.get_episode(ids[0], "sentinel") is None
+    assert all(simulated.count(robot) > 0 for robot in ids)
 
 
 @pytest.mark.parametrize("contents,mode,explicit", [

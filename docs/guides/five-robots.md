@@ -27,6 +27,11 @@ This uses generated camera images and mock conversation/speech, then reports
 utterances**, robot-01 through robot-05 twice. It does not run the real LLM/audio
 models or verify physical robot interaction.
 
+Both shipped simulation configs keep demo memories between runs in
+`code/data/private/simulation-memory/`, separate from the hardware examples.
+This does not move or remove earlier records. If you use a custom simulation
+config, set `memory_dir` to a different directory from your physical pets.
+
 With one simulated robot, `demo` still reports the pickup result. It skips group
 chat and returns `"conversation": []` and `"conversation_skipped_reason": "single_robot"`.
 

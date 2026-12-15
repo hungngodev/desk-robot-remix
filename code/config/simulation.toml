@@ -1,4 +1,5 @@
 mode = "simulation"
+memory_dir = "../data/private/simulation-memory"
 max_job_seconds = 20
 
 [[robots]]
