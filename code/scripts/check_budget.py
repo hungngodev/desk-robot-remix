@@ -187,7 +187,10 @@ if __name__ == "__main__":
         if args.shipping is not None or args.tax is not None:
             p.error("Current first-unit landed prices require verified receipts; "
                     "--shipping/--tax are only valid with an explicit --bom")
-        report = generate(_load_cli_json(PLAN, "canonical plan"))
+        try:
+            report = generate(_load_cli_json(PLAN, "canonical plan"))
+        except ValueError as exc:
+            p.error(f"Invalid canonical budget: {exc}")
         first = first_robot_projection(report)
         cart = pilot_supplier_cart(report)
         print(json.dumps({
