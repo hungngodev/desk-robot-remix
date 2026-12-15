@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -84,24 +85,31 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
     # A disconnected request must not leave a committed reservation without
     # its corresponding privacy edit. Keep a strong reference until completion.
     pending_mutations: set[asyncio.Task] = set()
-    mutation_seq = 0
 
     async def apply_mutation(reserve, mutate, robot_id, *args, invalidate,
                              always_invalidate=False):
-        nonlocal mutation_seq
-        mutation_seq += 1
-        req_seq = mutation_seq
-
         async def owned_mutation():
-            async with reservation_locks[robot_id]:
-                generation = await asyncio.to_thread(reserve, robot_id, *args)
+            lock = reservation_locks[robot_id]
             admission = admission_getter() if callable(admission_getter) else None
             if isinstance(admission, MemoryAdmissionController):
                 outcome: list[object] = []
                 failure: list[BaseException] = []
 
+                loop = asyncio.get_running_loop()
+                released = False
+
+                def release_reservation() -> None:
+                    nonlocal released
+                    if not released:
+                        released = True
+                        lock.release()
+
                 def _run_required_mutation() -> None:
                     try:
+                        # A rejected edit must not supersede an admitted write.
+                        # Release ordering on the loop as soon as SQLite reserves it.
+                        generation = reserve(robot_id, *args)
+                        loop.call_soon_threadsafe(release_reservation)
                         outcome.append(
                             mutate(robot_id, *args, mutation_generation=generation)
                         )
@@ -109,14 +117,18 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                         failure.append(exc)
                         raise
 
+                await lock.acquire()
                 try:
                     receipt = await admission.submit_required(
-                        request_id=f"op:{robot_id}:{req_seq}:{generation}",
+                        request_id=f"op:{secrets.token_hex(16)}",
                         robot_id=robot_id,
                         write=_run_required_mutation,
                     )
                 except MemoryWriteBackpressure as exc:
                     raise HTTPException(503, str(exc)) from exc
+                finally:
+                    # No worker callback on rejection, submission or reservation failure.
+                    release_reservation()
                 if failure:
                     raise failure[0]
                 if not receipt.committed:
@@ -125,6 +137,8 @@ def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None)
                     )
                 changed = outcome[0]
             else:
+                async with lock:
+                    generation = await asyncio.to_thread(reserve, robot_id, *args)
                 changed = await asyncio.to_thread(
                     mutate, robot_id, *args, mutation_generation=generation,
                 )
@@ -291,7 +305,6 @@ def _register_core_memory_routes(app: FastAPI, settings: Settings, operator, app
                               request: CoreMemoryRequest):
         require_configured_robot(settings, robot_id)
         with _mutation_errors(CoreMemoryMutationSuperseded):
-            # Record authenticated request order BEFORE dispatch to a worker.
             # A delayed PUT must never restore a completed newer DELETE.
             changed = await apply_mutation(
                 app.state.runtime.memory.reserve_core_fact_mutation,
@@ -323,7 +336,6 @@ def _register_episode_memory_routes(app: FastAPI, settings: Settings, operator, 
     ):
         require_configured_robot(settings, robot_id)
         with _mutation_errors(EpisodeMemoryMutationSuperseded):
-            # Reserve request order before asynchronously scheduling SQLite.
             corrected = await apply_mutation(
                 app.state.runtime.memory.reserve_episode_mutation,
                 app.state.runtime.memory.correct_episode,
