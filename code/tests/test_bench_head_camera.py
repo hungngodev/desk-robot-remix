@@ -566,6 +566,84 @@ async def test_cancelled_camera_bench_closes_stream_lease():
     assert closed.is_set()  # Lease closed before cancellation completes.
 
 
+@pytest.mark.parametrize("failure", ["stream", "scoring", "close"])
+async def test_recent_frame_cannot_hide_nested_timeout(monkeypatch, failure):
+    now = 0.0
+    ready, closed = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr(bench, "time", SimpleNamespace(monotonic=lambda: now))
+
+    def score(jpeg):
+        if now == 4.5:
+            raise TimeoutError("scoring")
+        return jpeg, bytes(64 * 48), 1.0
+
+    monkeypatch.setattr(bench, "prepare_frame", score)
+
+    class Head:
+        async def status(self):
+            ready.set()
+            return {"robot_id": "robot-01"}
+
+        async def stream_frames(self):
+            nonlocal now
+            await ready.wait()
+            try:
+                for seq in range(1, 6):
+                    now = seq - 0.5
+                    self._last_camera = (1, seq, seq * 1_000_000)
+                    yield JPEG, now
+                if failure == "stream":
+                    raise TimeoutError("stream")
+                now = 5.0
+                yield JPEG, now  # End the loop, then let aclosing retire this generator.
+            finally:
+                closed.set()
+                now = 5.0
+                if failure == "close":
+                    raise TimeoutError("close")
+
+    report = await bench.measure(
+        Head(), "robot-01", seconds=5, status_period_s=.05, stream=True,
+        score_motion=failure == "scoring",
+    )
+    assert closed.is_set() and report["camera_frames_received"] == 5
+    assert report["status_latency"]["count"] and not report["status_error_count"]
+    assert report["camera_error_count"] == 1
+    assert "timed out" in report["camera_errors"][0]
+    assert not bench.bench_passed(report, require_audio=False)
+    assert not report["physical_motion_qualified"] and not report["physical_aec_latency_measured"]
+
+
+@pytest.mark.parametrize("case", ["deadline", "deadline_and_close_error", "cancel_and_close_error"])
+async def test_stream_timeout_preserves_deadline_and_caller_cancellation(case):
+    entered, closed = asyncio.Event(), asyncio.Event()
+
+    class Head:
+        _last_camera = (1, 1, 100_000)
+
+        async def stream_frames(self):
+            try:
+                yield JPEG, time.monotonic()
+                entered.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+                if case != "deadline":
+                    raise TimeoutError("close")
+
+    run = bench._BenchRun(Head(), "robot-01", .12, 1, .05, True, False)
+    task = asyncio.create_task(run.receive_stream())
+    await asyncio.wait_for(entered.wait(), 1)
+    if case == "cancel_and_close_error":
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await asyncio.wait_for(task, 2)
+        assert run.camera_error_count == int(case == "deadline_and_close_error")
+    assert closed.is_set()
+
+
 async def test_stalled_continuous_mjpeg_is_reported_not_mistaken_for_live():
     class StalledHead:
         _last_camera = None
