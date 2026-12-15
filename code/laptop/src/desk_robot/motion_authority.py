@@ -103,12 +103,21 @@ class StopConfirmationTracker:
             return "Fleet motion blocked: WROOM STOP pending or unconfirmed"
         return None
 
-    def host_stop_state(self, robot_id: str | None = None) -> HostStopState:
-        """Return the host STOP latch view for one robot or the fleet."""
-        pending_robots = sorted(self.pending)
-        unconfirmed_robots = sorted(self.unconfirmed)
+    def host_stop_state(
+        self, robot_id: str | None = None, *,
+        terminal: tuple[str, Literal["pending", "unconfirmed"]] | None = None,
+    ) -> HostStopState:
+        """Include the retained job's terminal receipt without creating a STOP attempt."""
+        pending_robots = set(self.pending)
+        unconfirmed_robots = self.unconfirmed.copy()
+        if terminal is not None:
+            owner, receipt = terminal
+            if receipt == "pending":
+                pending_robots.add(owner)
+            else:
+                unconfirmed_robots.add(owner)
         local_fault_robots = sorted(self.local_faults)
-        fleet_blocked = self.blocked()
+        fleet_blocked = bool(pending_robots or unconfirmed_robots)
         if robot_id is None:
             robot_pending = bool(pending_robots)
             robot_unconfirmed = bool(unconfirmed_robots)
@@ -125,10 +134,10 @@ class StopConfirmationTracker:
             else:
                 state = "idle_or_confirmed"
         else:
-            robot_pending = robot_id in self.pending
-            robot_unconfirmed = robot_id in self.unconfirmed
+            robot_pending = robot_id in pending_robots
+            robot_unconfirmed = robot_id in unconfirmed_robots
             robot_local_fault = robot_id in self.local_faults
-            robot_blocked = self.blocked(robot_id)
+            robot_blocked = robot_pending or robot_unconfirmed or robot_local_fault
             if robot_unconfirmed:
                 state = "unconfirmed"
             elif robot_local_fault:
@@ -148,8 +157,8 @@ class StopConfirmationTracker:
             "stop_pending": robot_pending,
             "stop_unconfirmed": robot_unconfirmed,
             "local_fault_latched": robot_local_fault,
-            "pending_robots": pending_robots,
-            "unconfirmed_robots": unconfirmed_robots,
+            "pending_robots": sorted(pending_robots),
+            "unconfirmed_robots": sorted(unconfirmed_robots),
             "local_fault_robots": local_fault_robots,
             "explicit_recovery_required": bool(
                 unconfirmed_robots or local_fault_robots

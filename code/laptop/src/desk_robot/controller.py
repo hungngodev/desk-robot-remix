@@ -8,7 +8,7 @@ import uuid
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from types import MappingProxyType
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Literal
 
 from .calibration import Calibration
 from .command_framing import (
@@ -187,7 +187,9 @@ class Job:
     _body_boot: int | None = field(default=None, repr=False)
     _motion_toggle_generation: int | None = field(default=None, repr=False)
     _origin: str | None = field(default=None, repr=False)
-    _cleanup_entered: bool = field(default=False, repr=False)
+    _terminal_stop: Literal["pending", "acknowledged", "unconfirmed"] | None = field(
+        default=None, repr=False,
+    )
 
     def data(self):
         data = asdict(self)
@@ -195,7 +197,7 @@ class Job:
         data.pop("_body_boot")
         data.pop("_motion_toggle_generation")
         data.pop("_origin")
-        data.pop("_cleanup_entered")
+        data.pop("_terminal_stop")
         return data
 
 
@@ -539,7 +541,11 @@ class Coordinator:
         """Expose the typed, source-labelled host WROOM STOP latch state."""
         if robot_id is not None:
             self.robot(robot_id)
-        return self._stop_confirmations.host_stop_state(robot_id)
+        owner = self.jobs.get(self._fleet_motion_owner)
+        terminal = None
+        if owner is not None and owner._terminal_stop in ("pending", "unconfirmed"):
+            terminal = (owner.robot_id, owner._terminal_stop)
+        return self._stop_confirmations.host_stop_state(robot_id, terminal=terminal)
 
     async def _tracked_stop(
         self, robot_id: str, *, explicit_recovery: bool, local_fault: bool = False,
@@ -583,7 +589,7 @@ class Coordinator:
                 if pending_acks is not None:
                     pending_acks[jid] = pending_acks.get(jid, 0) + 1
         for jid, task in zip(active_job_ids, running, strict=True):
-            if not task.cancelling() and not getattr(self.jobs[jid], "_cleanup_entered", False):
+            if not task.cancelling() and not getattr(self.jobs[jid], "_terminal_stop", None):
                 task.cancel()
         # Stop physical wheels FIRST. A canceled job can be stuck in camera,
         # network or model cleanup; waiting for it would delay the real WROOM
@@ -1270,7 +1276,7 @@ class Coordinator:
                 job.state = "failed"
                 job.error = str(exc) or type(exc).__name__
             finally:
-                job._cleanup_entered = True
+                job._terminal_stop = "pending"
                 # Fence children before cancellation or any awaited terminal HALT.
                 if (job._motion_epoch is not None
                         and self._permit_epoch[job.robot_id] == job._motion_epoch):
@@ -1298,6 +1304,8 @@ class Coordinator:
                 except Exception as exc:
                     job.error = f"{job.error or ''}; STOP failed: {exc}; rely on body watchdog"
                     job.state = "failed"
+                finally:
+                    job._terminal_stop = "acknowledged" if stop_acknowledged else "unconfirmed"
                 pending = [t for t in (operation, keeper, watchdog) if t is not None]
                 unresponsive: set[asyncio.Task] = set()
                 if pending:

@@ -302,6 +302,7 @@ def active_job_timeline(jobs: Iterable[object], robot_id: str) -> list[dict[str,
     for job in reversed(tuple(jobs)):
         state = getattr(job, "state", None)
         if (getattr(job, "robot_id", None) != robot_id
+                or getattr(job, "_terminal_stop", None) is not None
                 or type(state) is not str
                 or state not in {"queued", "running"}):
             continue

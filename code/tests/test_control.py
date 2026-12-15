@@ -2213,9 +2213,13 @@ async def test_older_idle_stop_success_cannot_clear_newer_failed_stop(settings):
 @pytest.mark.parametrize("halt_fails", [False, True])
 async def test_job_result_not_published_before_terminal_halt_receipt(settings, halt_fails):
     """Hold the terminal receipt to verify publication order, rather than elapsed setup time."""
+    from desk_robot.brain_context import active_job_timeline, host_stop_timeline
+    from desk_robot.runtime import Runtime
     from desk_robot.transport import HeadError
 
-    c, head = make(settings)
+    runtime = Runtime(settings)
+    c = runtime.coordinator
+    head = c.heads["robot-01"]
     entered = asyncio.Event()
     release = asyncio.Event()
     original = head.command
@@ -2228,6 +2232,16 @@ async def test_job_result_not_published_before_terminal_halt_receipt(settings, h
                 raise HeadError("Terminal HALT acknowledgement lost")
         return await original(command)
 
+    def check_readers(local, peer):
+        for rid, expected in (("robot-01", local), ("robot-02", peer)):
+            state = runtime.pet.status(rid)["host_stop_state"]
+            assert state == runtime.conversation.host_stop_state(rid)
+            assert state["state"] == expected
+            assert not state["motor_authorized"] and not state["physical_stop_verified"]
+            cues = host_stop_timeline(runtime.conversation, rid)
+            expected_cues = [] if expected == "idle_or_confirmed" else [expected]
+            assert [cue["state"] for cue in cues] == expected_cues
+
     head.command = delayed_terminal_halt
     await c.operator_arm("robot-01")
     job = c.manual("robot-01", "drive 0 0 10")
@@ -2236,6 +2250,8 @@ async def test_job_result_not_published_before_terminal_halt_receipt(settings, h
         assert job.state == "running"
         assert job.result is None
         assert c._fleet_motion_owner == job.id
+        check_readers("pending", "fleet_blocked")
+        assert not active_job_timeline(c.jobs.values(), "robot-01")
         release.set()
         await asyncio.wait_for(c.tasks[job.id], timeout=2)
         if halt_fails:
@@ -2243,15 +2259,17 @@ async def test_job_result_not_published_before_terminal_halt_receipt(settings, h
             assert job.result is None
             assert "STOP failed" in job.error
             assert c._fleet_motion_owner == job.id
+            check_readers("unconfirmed", "fleet_blocked")
         else:
             assert job.state == "succeeded"
             assert job.result["ok"] is True
             assert c._fleet_motion_owner is None
+            check_readers("idle_or_confirmed", "idle_or_confirmed")
     finally:
         release.set()
         head.command = original
         await c.stop("robot-01")
-        await c.close()
+        await runtime.close()
 
 
 async def test_manual_command_rejection_precedes_permit_consumption_and_dispatch(settings):
