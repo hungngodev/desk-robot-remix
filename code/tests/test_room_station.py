@@ -1122,6 +1122,58 @@ def test_usb_reader_rechallenges_after_a_stalled_post_ack_frame(monkeypatch, asl
     assert opened[0].sync_count == 4
 
 
+@pytest.mark.parametrize("late_line", [False, True])
+def test_room_resync_requires_an_accepted_report(monkeypatch, late_line):
+    """ACKs alone cannot retain a decoder that rejects the station's new sequence."""
+    import sys
+    from types import SimpleNamespace
+
+    import desk_robot.room_station as module
+
+    clock = 100.0
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: clock)
+    unavailable = frame(3601, 3_601_000)
+    unavailable["readings"] = {key: {"valid": False} for key in unavailable["readings"]}
+    # One missed window, then an accepted report with no working sensors.
+    # A later restart without port closure misses both windows instead.
+    reports = iter([
+        frame(3600, 3_600_000), None, unavailable, frame(1), None, frame(2, 2000), None,
+    ])
+
+    class Port(SynchronizedFakePort):
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def readline(self, size):
+            nonlocal clock
+            ack = self._read_session_reply()
+            if ack is not None:
+                return ack
+            sample = next(reports)
+            if sample is None:
+                clock += module.USB_POST_SYNC_FRAME_TIMEOUT_S
+                if not late_line:
+                    return b""
+                sample = frame(3602, 3_602_000)
+            return json.dumps(sample).encode() + b"\n"
+
+    monkeypatch.setattr(module, "require_local_serial_device", lambda _: None)
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=Port))
+    seen = []
+    feed = RoomSerialFeed("/dev/cu.test", lambda obs: seen.append(obs.seq))
+    with pytest.raises(RuntimeError, match="report missing after resync"):
+        feed._read_port(lambda: True)
+    assert seen == [3600, 3601]
+    assert feed.rejected == 2
+
+
 def test_usb_reader_never_accepts_second_frame_without_its_own_ack(monkeypatch):
     """Missing a per-report ACK must not turn queued JSON into live context."""
     import sys

@@ -444,7 +444,15 @@ class RoomSerialFeed:
 
             # The Feather accepts repeated SYNC challenges. Re-issue one
             # after each report to exclude stale USB frames after a stall.
-            def request_sync() -> tuple[bytes, tuple[float, float]]:
+            retrying_report = False
+
+            def request_sync(*, retry: bool = False) -> tuple[bytes, tuple[float, float]]:
+                nonlocal retrying_report
+                # A matching ACK alone is not progress. If re-sync still
+                # yields no accepted report, reopen with a new decoder epoch.
+                if retry and retrying_report:
+                    raise RuntimeError("Room station report missing after resync")
+                retrying_report = retry
                 nonce = secrets.token_hex(8).encode("ascii")
                 # Retire any partial command left in the powered Feather
                 # parser by an interrupted USB write. A stale ACK produced
@@ -472,7 +480,7 @@ class RoomSerialFeed:
                 if not synchronized and expired(now):
                     raise RuntimeError("Room station post-connect SYNC unacknowledged")
                 if synchronized and expired(now):
-                    expected, deadline = request_sync()
+                    expected, deadline = request_sync(retry=True)
                     synchronized = False
                 # pySerial readline() inherits RawIOBase's per-read timeout.
                 # A steady byte trickle can hide the outer SYNC/stop deadline
@@ -498,7 +506,7 @@ class RoomSerialFeed:
                 if synchronized and expired(now):
                     # An old line may finish arriving after a USB stall.
                     # Discard it rather than assigning a new host timestamp.
-                    expected, deadline = request_sync()
+                    expected, deadline = request_sync(retry=True)
                     synchronized = False
                     continue
                 if discard_frame:
