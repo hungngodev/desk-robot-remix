@@ -1479,8 +1479,15 @@ async def _release_session_lease(
     return None
 
 
+async def _read_speech_request(request):
+    try:
+        return await request.json(loads=loads_strict)
+    except (ValueError, RecursionError):
+        raise ValueError("Request body must be a JSON object") from None
+
+
 async def _handle_session(request):
-    enabled, selected, passive, token = _parse_session_request(await request.json())
+    enabled, selected, passive, token = _parse_session_request(await _read_speech_request(request))
     if enabled:
         _grant_session_lease(selected, passive, token)
     else:
@@ -1499,7 +1506,7 @@ async def _handle_session(request):
 
 
 async def _handle_speak(request):
-    body = await request.json()
+    body = await _read_speech_request(request)
     if type(body) is not dict:
         raise ValueError("Request body must be a JSON object")
     device, text = body.get("device_id"), body.get("text")
@@ -1564,7 +1571,7 @@ async def _handle_interrupt(request):
     fences previously queued, encoding and transmitting requests. A returned
     result acknowledges the request to flush, not queue drain or audible stop.
     """
-    body = await request.json()
+    body = await _read_speech_request(request)
     device = body.get("device_id") if isinstance(body, dict) else None
     revoke = body.get("revoke_initiative", False) if isinstance(body, dict) else False
     monitor_lost = body.get("monitor_unavailable", False) if isinstance(body, dict) else False

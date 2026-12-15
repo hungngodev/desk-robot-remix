@@ -638,8 +638,8 @@ def body_request(body):
     elif bridge is not None and (body.get("enabled") is False or "wav_base64" in body):
         body.setdefault("lease_id", bridge.lease_token)
 
-    async def json_body():
-        return body
+    async def json_body(*, loads=json.loads):
+        return loads(json.dumps(body))
 
     return SimpleNamespace(json=json_body)
 
@@ -4708,6 +4708,22 @@ async def test_lease_isolates_nonparticipant_heads_and_holds_until_stop_cleanup(
     bridge.active_device_id = None
     assert not bridge.muted("mac-02")
     assert not bridge.suppress_message(three, b"normal unleased speech")
+
+
+@pytest.mark.parametrize("endpoint", ["/session", "/speak", "/interrupt"])
+@pytest.mark.parametrize("error", [ValueError, RecursionError])
+async def test_speech_routes_sanitize_strict_decode_errors(bridge, monkeypatch, endpoint, error):
+    _, handlers = fleet_handlers(bridge, monkeypatch)
+
+    async def rejected_json(*, loads=json.loads):
+        assert loads is bridge.loads_strict
+        raise error("private decoder detail")
+
+    with pytest.raises(ValueError, match="^Request body must be a JSON object$"):
+        await handlers[endpoint](SimpleNamespace(json=rejected_json))
+    assert bridge.lease_ids == frozenset()
+    assert bridge.lease_token is None
+    assert bridge.interrupt_generation == {}
 
 
 @pytest.mark.parametrize("endpoint", ["/session", "/speak"])
