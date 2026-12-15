@@ -13156,6 +13156,56 @@ async def test_deep_focus_forces_deterministic_activity_silence_without_recent_r
         await pet.close()
 
 
+@pytest.mark.parametrize("camera", [False, True])
+@pytest.mark.parametrize("elapsed,eligible", [(899.999, False), (900, True), (900.001, True)])
+async def test_habituation_includes_sleep_for_scheduled_and_new_events(
+    fleet, tmp_path, monkeypatch, camera, elapsed, eligible,
+):
+    from unittest.mock import AsyncMock
+
+    clock = [1000.0, 5000.0]
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, localtime=time.localtime,
+    ))
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: clock[1])
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, chat, memory, KeyScene())
+    pet._store_observation = AsyncMock()
+    pet._speak = AsyncMock()
+    pet.voice_monitor_ready = True
+    robot = fleet.robots[0].id
+    state = pet.states[robot]
+    state.enabled = True
+
+    async def offer():
+        if camera:
+            return pet._consider_speech(
+                robot, SceneChange("key", "Keys on the mat", 0.9),
+                state.generation, camera_derived=True,
+            )
+        return await pet.observe_sound_event(robot, "sound_clap")
+
+    try:
+        assert await offer()
+        await pet._speech_task
+        clock[0] += 180
+        clock[1] += 180
+        assert not await offer()
+        clock[0] += 180
+        clock[1] += elapsed
+        pet._reconsider_activity()
+        assert state.last_activity_decision == ("consider" if eligible else "silence")
+        if eligible:
+            await pet._speech_task
+        assert await offer() is eligible
+        if eligible:
+            await pet._speech_task
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 async def test_sound_clap_and_whistle_habituate_without_clearing_safety_latch(
     fleet, tmp_path,
 ):

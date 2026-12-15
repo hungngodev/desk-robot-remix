@@ -1675,12 +1675,19 @@ class PetController:
         desc = " ".join(description.split())[:160] or f"External {kind} sound detected"
         state.events += 1
         state.last_event = desc
-        self._notify_sensor(robot_id, kind, received_at=stamp)
+        recorded = self._notify_sensor(
+            robot_id, kind, received_at=stamp, received_continuous_at=stamp_cont,
+        )
         # A newer report can advance the window while this observation is saved.
-        repeated = state.session_habituation.recent_repeats(stamp).get(kind, 0) >= 2
+        repeated = kind in state.session_habituation.recent_repeats(
+            stamp, continuous_at=stamp_cont,
+        )
         change = SceneChange(kind, desc, 1.0)
         await self._store_observation(robot_id, change)
         if self._closed or not state.enabled or state.generation != generation:
+            return False
+        if not recorded:
+            state.suppress_initiative("event_expired_before_admission")
             return False
         if repeated:
             state.suppress_initiative("repetitive_sound_event")
@@ -2312,9 +2319,10 @@ class PetController:
 
     def _notify_sensor(
         self, robot_id: str, kind: str, *, received_at: float | None = None,
+        received_continuous_at: float | None = None,
         detail: str | None = None, side: str | None = None,
-    ) -> None:
-        """One physical event path into the existing adaptive camera owner.
+    ) -> bool:
+        """Notify every owner and return whether habituation accepted the timestamp.
 
         Sensor polling never awaits a JPEG or VLM. A test shim that exposes
         only the old hub continues to receive the pure priority hint.
@@ -2322,11 +2330,12 @@ class PetController:
         received_at = time.monotonic() if received_at is None else received_at
         states = getattr(self, "states", None)
         state = states.get(robot_id) if isinstance(states, Mapping) else None
+        recorded = False
         habituation = getattr(state, "session_habituation", None)
         if isinstance(habituation, HabituationWindow):
             # Context only: rejection or decay never blocks sensor delivery.
             key = f"{kind}:{side}" if kind == "side_object" and side in SIDE_NAMES else kind
-            habituation.record(key, received_at)
+            recorded = habituation.record(key, received_at, continuous_at=received_continuous_at)
         if kind in {"handling_tilt", "handling_shake", "safety_fault"}:
             spatial = getattr(self, "spatial", None)
             if spatial is not None:
@@ -2344,7 +2353,7 @@ class PetController:
             else:
                 attention.sensor(robot_id, kind, received_at)
         if self.multimodal is None:
-            return
+            return recorded
         schedule = getattr(self.multimodal, "sensor_event", None)
         target = schedule if callable(schedule) else self.multimodal.hub.notify
         if detail is not None:
@@ -2354,6 +2363,7 @@ class PetController:
                 target(robot_id, kind, received_at)
         else:
             target(robot_id, kind, received_at)
+        return recorded
 
     async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> bool:
         """Isolate optional persistence failures from the remaining body events.
@@ -4489,8 +4499,9 @@ class PetController:
             state.last_initiative_suppression = "deep_focus_active"
             state.last_initiative_gate_reason = "deep_focus_active"
             return
-        if (state.session_habituation.recent_repeats(now)
-                or state.camera_habituation.recent_repeats(now)):
+        cont_now = continuous_monotonic()
+        if (state.session_habituation.recent_repeats(now, continuous_at=cont_now)
+                or state.camera_habituation.recent_repeats(now, continuous_at=cont_now)):
             state.activity_silences += 1
             state.last_activity_decision = "silence"
             state.last_initiative_suppression = "repetitive_background"
@@ -4642,7 +4653,9 @@ class PetController:
                 if change.kind == "scene" else description_key
             )
             habituation_key = (change.kind, episode_key)
-            if state.camera_habituation.refresh_if_repeated(habituation_key, now):
+            if state.camera_habituation.refresh_if_repeated(
+                habituation_key, now, continuous_at=cont_now,
+            ):
                 state.suppress_initiative("repeated_camera_scene")
                 return False
         direct_interaction = change.kind in _DIRECT_INTERACTION_KINDS
@@ -4757,7 +4770,7 @@ class PetController:
             return False
         self._admitted_event_kinds[event_key] = now
         if habituation_key is not None:
-            state.camera_habituation.record(habituation_key, now)
+            state.camera_habituation.record(habituation_key, now, continuous_at=cont_now)
         state.last_initiative_suppression = None
         social_grant_current = (
             social_grant_snapshot[0]
@@ -5228,7 +5241,9 @@ class PetController:
                 ),
             ) if attention is not None else []
         )
-        repeated = sorted(state.session_habituation.recent_repeats(now).items())
+        repeated = sorted(state.session_habituation.recent_repeats(
+            now, continuous_at=continuous_monotonic(),
+        ).items())
         if repeated or job_kind:
             parts = []
             if repeated:
