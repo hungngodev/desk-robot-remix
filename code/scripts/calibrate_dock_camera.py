@@ -18,12 +18,20 @@ from pathlib import Path
 from types import ModuleType
 
 
+class _MissingOpenCV(RuntimeError):
+    """The optional vision dependency is unavailable."""
+
+
+class _DirectorySyncError(OSError):
+    """The candidate is published but the directory sync failed."""
+
+
 def _require_cv2() -> ModuleType:
     """Load optional OpenCV only when actual image processing is needed."""
     try:
         import cv2
     except ImportError as exc:
-        raise RuntimeError(
+        raise _MissingOpenCV(
             "Install the existing vision extra for OpenCV dock camera calibration"
         ) from exc
     return cv2
@@ -387,7 +395,10 @@ def _publish_candidate(folder_fd: int, name: str, contents: str) -> None:
         )
     finally:
         os.unlink(temporary, dir_fd=folder_fd)
-    os.fsync(folder_fd)
+    try:
+        os.fsync(folder_fd)
+    except OSError as exc:
+        raise _DirectorySyncError(*exc.args) from exc
 
 
 def write_private_dock_candidate(target: Path, candidate: dict) -> None:
@@ -440,7 +451,11 @@ def write_private_dock_candidate(target: Path, candidate: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Exit 2 for invalid input, 1 for dependency or I/O errors. "
+               "A failed directory sync leaves a published candidate of uncertain durability.",
+    )
     parser.add_argument("--images", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--robot-id", required=True,
@@ -468,9 +483,18 @@ def main() -> None:
             camera_sensor_pid=args.camera_sensor_pid,
             robot_id=args.robot_id, head_device_id=args.head_device_id,
         )
-        write_private_dock_candidate(args.output, candidate)
+        try:
+            write_private_dock_candidate(args.output, candidate)
+        except FileExistsError:
+            parser.exit(1, "Candidate or staging file already exists; refused to overwrite.\n")
     except ValueError as exc:
         parser.error(str(exc))
+    except _MissingOpenCV as exc:
+        parser.exit(1, f"{exc}\n")
+    except _DirectorySyncError:
+        parser.exit(1, "Candidate published, directory sync failed; durability unconfirmed.\n")
+    except OSError:
+        parser.exit(1, "Camera file I/O failed; check inputs and output before retrying.\n")
     print(json.dumps(candidate, indent=2))
 
 
