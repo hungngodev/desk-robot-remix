@@ -138,6 +138,93 @@ def test_readonly_pose_old_firmware_returns_501_without_breaking_status(
     assert commands == []
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_pose_diagnostic_owns_reader_until_exit(settings, tokens, monkeypatch, cancel):
+    robot, peer = settings.robots[:2]
+    monkeypatch.setenv(peer.token_env, "d" * 40)
+    entered, retiring, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def handler(request):
+        assert request.method == "GET"
+        if request.headers["Authorization"] == "Bearer " + "d" * 40:
+            assert request.url.path == "/api/pose"
+            return httpx.Response(501)
+        assert request.headers["Authorization"] == "Bearer " + tokens[robot.token_env]
+        calls.append(request.url.path)
+        if request.url.path == "/api/status":
+            return httpx.Response(200, json={"robot_id": robot.id, "armed": False})
+        assert request.url.path == "/api/pose"
+        seq = calls.count("/api/pose")
+        if seq == 1:
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                retiring.set()
+                await release.wait()
+        return httpx.Response(200, json={
+            "robot_id": robot.id, "v": 2, "body_boot": 41, "head_boot": 99,
+            "heading_quality": "valid", "xy_quality": "valid", "quality": "valid",
+            "origin": 3, "seq": seq, "sample_us": seq * 100_000,
+            "x_mm": 25, "y_mm": -10, "yaw_mrad": 300,
+        })
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    heads = {r.id: HttpHead(r, http) for r in (robot, peer)}
+    coord = Coordinator(settings, heads, None)
+    app = create_app(settings, runtime=SimpleNamespace(coordinator=coord, close=http.aclose))
+    path = f"/v1/robots/{robot.id}/pose"
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+    ) as client:
+        first = asyncio.create_task(client.get(path))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            busy = await asyncio.wait_for(client.get(path), 0.5)
+            assert busy.status_code == 503 and "in progress" in busy.text
+            assert (await client.get(f"/v1/robots/{peer.id}/pose")).status_code == 501
+            if cancel:
+                first.cancel()
+            await asyncio.wait({first}, timeout=2)
+            assert first.done()
+            if cancel:
+                assert first.cancelled()
+            else:
+                assert first.result().status_code == 503 and "timed out" in first.result().text
+            await asyncio.wait_for(retiring.wait(), 1)
+            status = asyncio.create_task(client.get(f"/v1/robots/{robot.id}/status"))
+            assert (await asyncio.wait_for(client.get(path), 0.5)).status_code == 503
+            assert not status.done()
+        finally:
+            release.set()
+            await asyncio.gather(first, return_exceptions=True)
+        assert (await asyncio.wait_for(status, 1)).status_code == 200
+        assert heads[robot.id].pose_fence.blocked_reason == "pose_transport_unavailable"
+        fresh = await client.get(path)
+        assert fresh.status_code == 200 and fresh.json()["pose"]["seq"] == 2
+        assert calls == ["/api/pose", "/api/status", "/api/pose"]
+        assert not coord.permits and not coord.jobs
+
+
+async def test_pose_diagnostic_deadline_includes_lock_without_touching_fence(settings, tokens):
+    def no_send(request):
+        pytest.fail("A timed-out lock waiter must not poll the head")
+
+    test_client, _, head = _client(settings, no_send)
+    app = test_client.app
+    head.pose_fence.invalidate("prior_failure")
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+    ) as client, head.lock:
+        request = client.get(f"/v1/robots/{settings.robots[0].id}/pose")
+        response = await asyncio.wait_for(request, 2)
+        assert response.status_code == 503 and "timed out" in response.text
+    assert head.pose_fence.blocked_reason == "prior_failure"
+
+
 def test_readonly_pose_replay_and_foreign_robot_fail_closed(settings, tokens):
     robot = settings.robots[0]
     base_packet = {

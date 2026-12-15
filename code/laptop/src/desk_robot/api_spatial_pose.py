@@ -6,6 +6,7 @@ The existing authenticated HttpHead/PoseFence own the source validation.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import sqlite3
 import time
@@ -15,7 +16,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .operations import OperationError
+from .operations import OperationError, bounded_head_reply
 from .spatial_pose import PoseFence, PoseReceipt
 from .transport import HeadError, PoseUnsupported
 
@@ -53,6 +54,7 @@ def register_spatial_pose_route(
     motion_ready=None,
 ) -> None:
     read_dep = authorize if authorize is not None else operator
+    pose_reads: dict[str, asyncio.Future] = {}
 
     @app.get("/v1/robots/{robot_id}/pose", dependencies=[Depends(operator)])
     async def read_body_pose(robot_id: str):
@@ -65,9 +67,17 @@ def register_spatial_pose_route(
         reader = getattr(head, "pose_status", None)
         if not callable(reader):
             raise HTTPException(501, "Pose unsupported by configured head")
+        if robot_id in pose_reads:
+            raise HTTPException(503, "Pose diagnostic already in progress")
 
         try:
-            receipt = await reader()
+            # A cancelled adapter may still hold the shared status lock.
+            pending = asyncio.ensure_future(reader())
+            pose_reads[robot_id] = pending
+            pending.add_done_callback(lambda _: pose_reads.pop(robot_id))
+            receipt = await bounded_head_reply(
+                pending, seconds=1.0, timeout_message="Pose diagnostic timed out",
+            )
         except PoseUnsupported as exc:
             raise HTTPException(501, "Pose unsupported by head/body firmware") from exc
         except HeadError as exc:
