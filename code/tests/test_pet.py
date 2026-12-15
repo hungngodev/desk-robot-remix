@@ -4215,6 +4215,8 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 7
 
+    boot = 3
+
     def report(seq, ir, *, age=20, valid=True):
         return {
             "robot_id": "robot-01",
@@ -4226,13 +4228,13 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
             "angles": {"raw": [0, 0, 0], "present_mask": 0,
                        "valid_mask": 0, "magnet": [0, 0, 0]},
             "force": {"adc": [0, 0], "jaw_seq": 0, "valid": False,
-                      "calibrated": False, "boot_id": 3},
+                      "calibrated": False, "boot_id": boot},
             "climate": {"temp_centi": 0, "rh_centi": 0, "valid": False},
             "power": {"cell_mv": 0, "soc_centi": 0, "bus_mv": 0,
                       "shunt_uv": 0, "fuel_valid": False,
                       "monitor_valid": False, "current_calibrated": False},
             "proximity": {"raw": 0, "valid": False, "gesture": 0,
-                          "gesture_events": 0, "physically_qualified": False, "boot_id": 3},
+                          "gesture_events": 0, "physically_qualified": False, "boot_id": boot},
         }
 
     try:
@@ -4244,14 +4246,15 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
         await pet._observe_aux(
             "robot-01", 7, report(12, 33000, age=249), request_elapsed_ms=2,
         )
-        assert state.last_paw_seq is None
+        assert (state.last_paw_seq, state.last_paw_contact) == (11, None)
         assert not any(m.kind == "paw_contact" for m in memory.recent("robot-01"))
-        await observe(1, 1000)
-        await observe(2, 262143)  # raw ADC rail cannot establish contact
-        assert state.last_paw_seq is None
-        await observe(3, 262143)
-        assert state.last_paw_seq is None
+        await observe(12, 1000)
+        await observe(13, 262143)  # raw ADC rail cannot establish contact
+        assert (state.last_paw_seq, state.last_paw_contact) == (12, None)
+        await observe(14, 262143)
+        assert (state.last_paw_seq, state.last_paw_contact) == (12, None)
         assert not any(m.kind == "paw_contact" for m in memory.recent("robot-01"))
+        boot = 4
         await observe(1, 1000)  # initial optical baseline never announces touch
         await observe(2, 30000)
         await observe(2, 30000)  # HTTP replay does not count twice
@@ -4269,23 +4272,63 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
         reads_before = state.aux_reads
         await observe(9, 1000, age=400)  # stale sample is normalized to valid=False
         assert state.aux_reads == reads_before + 1
-        assert state.last_paw_seq is None
+        assert (state.last_paw_seq, state.last_paw_contact) == (8, None)
         assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 2
         stale = report(9, 1000, age=400, valid=False)
         stale["power"].update({"cell_mv": 3950, "soc_centi": 8000, "fuel_valid": True, "fuel_seq": 10, "fuel_age_ms": 10})
         await pet._observe_aux("robot-01", 7, stale)  # stale pulse resets only paw baseline
         assert state.aux_reads == reads_before + 2
-        assert state.last_paw_seq is None
+        assert (state.last_paw_seq, state.last_paw_contact) == (8, None)
         assert state.last_fuel_seq == 10
+
+        await observe(6, 1000)
+        await observe(7, 30000)
+        await observe(8, 33000)
+        await observe(0x80000008, 1000)  # exact half-range is not newer
+        assert (state.last_paw_seq, state.last_paw_contact) == (8, None)
+        await observe(9, 30000, age=250)  # new baseline, not a rising edge
+        await observe(10, 30000)
+        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 2
+        await observe(11, 1000)
+        await observe(12, 1000)
+        await observe(13, 30000)
+        await observe(14, 30000)
+        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 3
+
+        boot = 5
         await observe(1, 30000)  # firmware reboot: rebaseline, no old replay
         await observe(1, 30000)
-        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 2
+        assert (state.last_paw_seq, state.last_paw_contact) == (1, True)
+        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 3
         assert memory.count("robot-02") == 0
         assert not any("heartbeat" in m.summary.lower()
                        for m in memory.recent("robot-01"))
     finally:
         state.enabled = False
         await pet.close()
+
+
+@pytest.mark.parametrize("boot, cursor", [(3, 102), (None, None)])
+async def test_optical_paw_read_failure_breaks_contact_not_known_boot_order(monkeypatch, boot, cursor):
+    from desk_robot.pet import PetState
+
+    state = PetState(enabled=True, generation=7, last_aux_boot_id=boot,
+                     last_paw_seq=102, last_paw_contact=True, paw_release_streak=1)
+
+    async def fail():
+        raise TimeoutError("synthetic")
+
+    async def stop_after_poll(delay):
+        state.enabled = False
+
+    pet = SimpleNamespace(states={"robot-01": state}, _closed=False,
+                          heads={"robot-01": SimpleNamespace(aux_status=fail)})
+    monkeypatch.setattr(asyncio, "sleep", stop_after_poll)
+    await PetController._poll_aux(pet, "robot-01", 7)
+    assert "TimeoutError" in state.last_error
+    assert state.last_paw_seq == cursor
+    assert state.last_paw_contact is None
+    assert state.paw_release_streak == state.paw_contact_streak == 0
 
 
 async def test_optical_paw_is_silent_until_hardware_qualified(fleet, tmp_path):
