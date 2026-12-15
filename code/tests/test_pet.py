@@ -9263,6 +9263,7 @@ async def test_pet_hardware_body_monitor_does_not_survive_stalled_status(
     import desk_robot.pet as pet_module
 
     fleet.mode = "hardware"
+    fleet.vision_model = "local-vision"
     monkeypatch.setattr(
         pet_module, "_PET_OBSERVER_CANCEL_TIMEOUT_S", 0.1,
     )
@@ -9295,8 +9296,79 @@ async def test_pet_hardware_body_monitor_does_not_survive_stalled_status(
         await asyncio.wait_for(polling, timeout=4)
         assert state.enabled is False
         assert "Pet WROOM body status unavailable" in (state.last_error or "")
+        if failure == "timeout":
+            with pytest.raises(RuntimeError, match="Previous pet task still shutting down"):
+                pet.start("robot-01")
         assert state.events == 0
         assert memory.recent("robot-01") == []
+    finally:
+        release.set()
+        await pet.close()
+
+
+@pytest.mark.parametrize("cleanup", ["immediate", "late_error", "close"])
+async def test_pet_pause_retains_status_read_until_adapter_exits(
+    fleet, tmp_path, monkeypatch, cleanup,
+):
+    fleet.mode = "hardware"
+    fleet.vision_model = "local-vision"
+    monkeypatch.setattr("desk_robot.pet._PET_OBSERVER_CANCEL_TIMEOUT_S", .1)
+    entered, release = asyncio.Event(), asyncio.Event()
+    reads = []
+
+    class Body:
+        async def snapshot(self):
+            await asyncio.Event().wait()
+
+        async def status(self):
+            reads.append(asyncio.current_task())
+            if len(reads) == 1:
+                entered.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    if cleanup != "immediate":
+                        await release.wait()
+                    if cleanup == "late_error":
+                        raise RuntimeError("late adapter error") from None
+                    raise
+            return {"robot_id": "robot-01"}
+
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {"robot-01": Body()},
+        Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), touch_interval=5,
+    )
+    state = pet.states["robot-01"]
+    try:
+        pet.start("robot-01")
+        await asyncio.wait_for(entered.wait(), 1)
+        speech = pet._speech_task = asyncio.create_task(asyncio.sleep(60))
+        pet._speech_participants = frozenset({"robot-01"})
+        pause = asyncio.create_task(pet.pause("robot-01"))
+        if cleanup == "immediate":
+            await pause
+        else:
+            await asyncio.wait({speech, pause}, return_when=asyncio.FIRST_COMPLETED)
+            assert speech.cancelled() and not pause.done()
+            if cleanup == "close":
+                pet._owned_task_shutdown_timeout_s = .05
+                with pytest.raises(RuntimeError, match="observers did not stop"):
+                    await pet.close()
+            with pytest.raises(TimeoutError, match="cancellation unconfirmed"):
+                await pause
+            assert len(reads) == 1 and not reads[0].done() and reads[0].cancelling() == 1
+            if cleanup == "close":
+                return
+            with pytest.raises(RuntimeError, match="Previous pet task still shutting down"):
+                pet.start("robot-01")
+            release.set()
+            await wait_for(reads[0].done)
+            assert not state.enabled and state.last_error is None
+        assert pet.start("robot-01")["enabled"]
+        await wait_for(lambda: len(reads) == 2)
+        assert reads[0].done() and state.enabled
     finally:
         release.set()
         await pet.close()

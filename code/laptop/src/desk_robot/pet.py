@@ -1552,6 +1552,8 @@ class PetController:
             # A second cancel could interrupt the observer's async cleanup.
             if not task.done() and not task.cancelling():
                 task.cancel()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _PET_OBSERVER_CANCEL_TIMEOUT_S
         try:
             if tasks:
                 done, pending = await asyncio.wait(
@@ -1576,6 +1578,20 @@ class PetController:
                     # Discard the RAM-only JPEG even during failed cleanup.
                     # Human VAD remains owned by the live voice source.
                     self.multimodal.hub.discard_video(robot_id)
+        # The bounded waiter already requested cancellation. Let the read
+        # finish cleanup without delaying speech STOP or renewing the budget.
+        current = asyncio.current_task()
+        reads = {
+            task for task, owner in self._owned_task_meta.items()
+            if owner == (robot_id, "body_status") and not task.done()
+            and task is not current and task.get_loop() is loop
+        }
+        if reads:
+            remaining = deadline - loop.time()
+            if remaining > 0:
+                _, reads = await asyncio.wait(reads, timeout=remaining)
+            if reads:
+                raise TimeoutError("Pet observer cancellation unconfirmed")
         return self.status(robot_id)
 
     async def set_quiet(self, robot_id: str, quiet: bool) -> PetStatus:
@@ -3580,8 +3596,12 @@ class PetController:
             # A disconnected or cancellation-resistant alternate head must
             # not leave proactive observation active without touch/safety IO.
             try:
+                read = self._register_owned_task(
+                    asyncio.create_task(getter()), robot_id=robot_id, kind="body_status",
+                    generation=generation, record_errors=False,
+                )
                 body = await _bounded_head_reply(
-                    getter(), seconds=_BODY_STATUS_TIMEOUT_SECONDS,
+                    read, seconds=_BODY_STATUS_TIMEOUT_SECONDS,
                     timeout_message="Pet WROOM body status read timed out",
                 )
             except asyncio.CancelledError:
