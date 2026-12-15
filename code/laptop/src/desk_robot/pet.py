@@ -5445,7 +5445,7 @@ class PetController:
                 or (age_s := PetController._observation_age_s(
                     offered_at, offered_continuous_at,
                 )) is None
-                or age_s > self.max_observation_age):
+                or age_s >= self.max_observation_age):
             state.suppressed += 1
             state.last_initiative_suppression = "social_peer_or_event_unavailable"
             return
@@ -5548,13 +5548,19 @@ class PetController:
                 sent_speakers.add(sent_robot_id)
                 self.states[sent_robot_id].spoken += 1
 
-        await asyncio.wait_for(
-            self.conversation.run(
-                [robot_id, social_peer_id], topic, utterances=2,
-                permission_check=social_permission, origin="autonomous_social",
-                invitation_started=count_invitation, segment_sent=count_sent_segment,
-            ), timeout=75.0
-        )
+        try:
+            await asyncio.wait_for(
+                self.conversation.run(
+                    [robot_id, social_peer_id], topic, utterances=2,
+                    permission_check=social_permission, origin="autonomous_social",
+                    invitation_started=count_invitation, segment_sent=count_sent_segment,
+                ), timeout=min(75.0, self.max_observation_age - age_s),
+            )
+        except TimeoutError as error:
+            age = PetController._observation_age_s(offered_at, offered_continuous_at)
+            if age is None or age < self.max_observation_age or str(error):
+                raise
+            state.last_initiative_suppression = "social_event_expired"
 
     def _build_proactive_history(
         self,

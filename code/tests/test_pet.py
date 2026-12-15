@@ -7315,6 +7315,61 @@ async def test_opt_in_sensor_event_invites_one_peer_without_extra_audio_owner(
 
 
 
+@pytest.mark.parametrize("stall", ["reply", "first_token", "between", "provider_error"])
+async def test_social_group_inherits_the_event_time_left(fleet, tmp_path, monkeypatch, stall):
+    fleet.fleet_text_sharing_enabled = fleet.fleet_social_autonomy_enabled = True
+    now = time.monotonic()
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    entered = asyncio.Event()
+
+    async def reply(history):
+        nonlocal now
+        entered.set()
+        if stall == "provider_error":
+            raise TimeoutError("provider unavailable")
+        now += 1
+        await asyncio.Event().wait()
+
+    async def stream(history):
+        if stall == "between":
+            yield "I saw the tag."
+        yield await reply(history)
+
+    chat = (SimpleNamespace(stream_reply=stream) if stall in {"first_token", "between"}
+            else SimpleNamespace(reply=reply))
+    memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
+    speaker = SimulatedSpeaker()
+    group = Conversation(fleet, chat, speaker, memory=memory)
+    pet = PetController(fleet, {}, group, memory, KeyScene())
+    rid, peer = "robot-01", "robot-02"
+    for robot_id in (rid, peer):
+        pet.states[robot_id].enabled = True
+    budget = group._group_budget.remaining(2)
+    try:
+        # Only the final quarter second of this observation belongs to the group.
+        await asyncio.wait_for(pet._speak(
+            rid, SceneChange("nfc_tag", "A tag was presented", 1.0),
+            pet.states[rid].generation, offered_at=now - pet.max_observation_age + .25,
+            social_peer_id=peer, social_peer_generation=pet.states[peer].generation,
+        ), timeout=2)
+        assert entered.is_set()
+        assert group.active is None and not group.session_lock.locked()
+        assert not group.speaker_lock.locked()
+        sent = int(stall == "between")
+        assert len(speaker.spoken) == pet.states[rid].spoken == sent
+        assert group._group_budget.remaining(2) == budget - sent
+        assert memory.count(rid) == sent and memory.count(peer) == 0
+        if stall == "provider_error":
+            assert pet.states[rid].last_error == "TimeoutError: provider unavailable"
+        else:
+            assert pet.states[rid].last_error is None
+            assert pet.states[rid].last_initiative_suppression == "social_event_expired"
+    finally:
+        for state in pet.states.values():
+            state.enabled = False
+        await pet.close()
+
+
 async def test_partial_social_speech_consumes_budget_before_peer_reply(
     fleet, tmp_path,
 ):
