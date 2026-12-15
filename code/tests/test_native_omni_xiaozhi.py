@@ -3011,6 +3011,73 @@ async def test_native_camera_rejects_late_jpeg_from_previous_vad_turn(native):
         await asyncio.gather(worker, return_exceptions=True)
 
 
+@pytest.mark.parametrize(("occupied", "parts"), [(10, 2), (11, 2), (12, 2), (0, 13)])
+async def test_heard_queue_keeps_a_correction_with_its_utterance(native, occupied, parts):
+    session = _fleet_read_session(native, "one-turn")
+    queue = session._heard_queue
+    for i in range(occupied):
+        session._accept_heard_transcript({"item_id": str(i), "transcript": "earlier"})
+    seen = set(session._heard_seen)
+    pending = session._heard_turn_generations.copy()
+    text = "The keys are in the drawer. " + "blue " * 42 + "Correction: in my bag."
+    if parts == 13:
+        # Each space is a valid cut at 180, even within the 2,400 character limit.
+        text = ("x" * 180 + " ") * 12 + "y" * 228
+    stamp = time.monotonic_ns() // 1000
+    item = {"item_id": "current", "transcript": text}
+    session._asr_item_turns["current"] = (0, 0, stamp)
+    await session._receive_asr(item)
+    await session._receive_asr(item)  # The completion itself is single-use.
+    if occupied + parts > queue.maxsize:
+        assert queue.qsize() == occupied
+        assert set(session._heard_seen) == seen
+        assert session._heard_turn_generations == pending
+        assert session.heard_memories_dropped == parts
+        return
+    assert queue.qsize() == occupied + parts and session.heard_memories_dropped == 0
+    for _ in range(occupied):
+        assert queue.get_nowait()[1] == "earlier"
+    group = [queue.get_nowait() for _ in range(parts)]
+    assert " ".join(part for _, part, *_ in group) == text
+    assert len({accepted for _, _, accepted, _ in group}) == 1
+    assert all(commit == stamp <= accepted for _, _, accepted, commit in group)
+
+
+async def test_heard_replay_window_keeps_in_flight_and_pending_ids(native):
+    session = _fleet_read_session(native, "one-turn")
+    for i in range(126):
+        session._accept_heard_transcript({"item_id": str(i), "transcript": "earlier"})
+        event_id, *_ = session._heard_queue.get_nowait()
+        session._heard_turn_generations.pop(event_id)
+
+    entered = asyncio.Event()
+
+    class Blocked:
+        async def __aenter__(self):
+            entered.set()
+            await asyncio.Future()
+
+        async def __aexit__(self, *_):
+            pass
+
+    first = {"item_id": "first", "transcript": "in flight"}
+    pair = {"item_id": "pair", "transcript": "blue " * 51}
+    session._accept_heard_transcript(first)
+    mac = SimpleNamespace(post=lambda *a, **kw: Blocked())
+    worker = asyncio.create_task(session._persist_heard(mac))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        session._accept_heard_transcript(pair)
+        session._accept_heard_transcript(first)
+        session._accept_heard_transcript(pair)
+        assert session._heard_queue.qsize() == len(session._heard_turn_generations) == 2
+        assert len(session._heard_seen) == 128
+        assert session.heard_memories_dropped == 0
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 async def test_native_completed_audio_transcript_has_opt_in_bounded_private_memory(
     native,
 ):

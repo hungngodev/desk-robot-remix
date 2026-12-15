@@ -741,7 +741,7 @@ class NativeOmniSession:
         ] = {}
         self.native_spoken_context_delivered = 0
         self.native_spoken_context_dropped = 0
-        self._heard_seen: set[str] = set()
+        self._heard_seen: deque[str] = deque(maxlen=128)
         self._heard_turn_generations: dict[str, int] = {}
         self.heard_memories_stored = 0
         self.heard_memories_dropped = 0
@@ -1327,26 +1327,26 @@ class NativeOmniSession:
         # network delivery can occur after the next authenticated VAD edge.
         # Both processes run on the same Mac monotonic clock.
         accepted_at_us = time.monotonic_ns() // 1000
+        pending = []
         for index, part in enumerate(chunks):
             key = f"{item_id}:{index}"
             digest = hashlib.sha256(key.encode()).hexdigest()[:20]
             event_id = f"omni_{self._heard_session}_{digest}"
             if event_id in self._heard_seen:
-                continue
-            if len(self._heard_seen) >= 128:
-                self._heard_seen.clear()  # Mac SQLite still dedupes event IDs.
-            self._heard_seen.add(event_id)
-            try:
-                self._heard_queue.put_nowait((
-                    event_id, part, accepted_at_us,
-                    self._accepted_audio_committed_at_us or accepted_at_us,
-                ))
-            except asyncio.QueueFull:
-                self.heard_memories_dropped += 1
-            else:
-                if len(self._heard_turn_generations) >= 128:
-                    self._heard_turn_generations.clear()
-                self._heard_turn_generations[event_id] = turn_generation
+                return
+            pending.append((event_id, part))
+
+        # One loop turn, no awaits: a correction must fit with its prefix.
+        if self._heard_queue.qsize() + len(pending) > self._heard_queue.maxsize:
+            self.heard_memories_dropped += len(pending)
+            return
+        for event_id, part in pending:
+            self._heard_queue.put_nowait((
+                event_id, part, accepted_at_us,
+                self._accepted_audio_committed_at_us or accepted_at_us,
+            ))
+            self._heard_seen.append(event_id)
+            self._heard_turn_generations[event_id] = turn_generation
 
     async def _persist_heard(self, http: aiohttp.ClientSession) -> None:
         """Deliver uncertain ASR for live RAM context or opt-in disk memory."""
