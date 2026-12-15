@@ -323,8 +323,8 @@ def run_stages(jobs: list[tuple[str, list[str], Path, int]]) -> list[dict]:
     return records
 
 
-def _open_report_parent(parent: Path) -> int:
-    """Open or create real directories without following a symbolic link."""
+def _open_report_parent(parent: Path, *, create_missing: bool = True) -> int:
+    """Open real directories, stopping at the first missing component in preflight."""
     absolute = parent.absolute()
     if ".." in absolute.parts:
         raise OSError("Report path must not contain parent traversal")
@@ -335,6 +335,8 @@ def _open_report_parent(parent: Path) -> int:
             try:
                 child = os.open(component, flags, dir_fd=directory)
             except FileNotFoundError:
+                if not create_missing:
+                    break
                 try:
                     os.mkdir(component, mode=0o700, dir_fd=directory)
                 except FileExistsError:
@@ -364,6 +366,11 @@ def main() -> int:
     # Refuse even a dangling symlink before starting expensive checks.
     if args.report.exists() or args.report.is_symlink():
         parser.error("Verification report already exists; choose an unused path")
+    # Check existing directories now; reopen and create missing ones only at publication.
+    try:
+        os.close(_open_report_parent(args.report.parent, create_missing=False))
+    except OSError as exc:
+        parser.exit(1, f"Cannot create verification report directory: {exc}\n")
     checkout_before = source_snapshot()
     # A workspace or remote environment failing before pytest/cmake/Pio is
     # explicitly INCOMPLETE. Never manufacture a green CI result.
