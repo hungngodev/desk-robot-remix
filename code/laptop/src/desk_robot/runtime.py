@@ -4,6 +4,7 @@ import asyncio
 import logging
 import threading
 import time
+from contextlib import contextmanager
 
 import httpx
 
@@ -836,30 +837,41 @@ class Runtime:
             self._voice_speech_active = speech_active
         coord = getattr(self, "coordinator", None)
         sync_voice = getattr(coord, "set_voice_state", None)
-        if attention is not None and kind in ("speech_start", "normal", "group"):
-            attention.human_started(
-                robot_id,
-                time.monotonic(),
-                source_turn_gen=source_turn_gen,
-                bridge_session_id=bridge_session_id,
-            )
+        visual = getattr(self, "multimodal", None)
+        reports: list[BaseException] = []
+
+        @contextmanager
+        def report():
+            # Only synchronous notifications. An error must reach the listener
+            # for replay, but cannot skip another owner or prevent urgent STOP.
+            try:
+                yield
+            except (Exception, asyncio.CancelledError) as exc:
+                reports.append(exc)
+
+        def raise_failures(urgent=()):
+            errors = [*urgent, *reports]
+            if errors:
+                raise next((e for e in errors if isinstance(e, asyncio.CancelledError)), errors[0])
+
         if kind == "speech_end":
             speech_active.discard(robot_id)
             if callable(sync_voice):
-                sync_voice(active_robots=speech_active)
+                with report():
+                    sync_voice(active_robots=speech_active)
             if attention is not None:
-                attention.human_ended(
-                    robot_id,
-                    time.monotonic(),
-                    source_turn_gen=source_turn_gen,
-                    bridge_session_id=bridge_session_id,
-                )
-            # A real VAD-negative transition only slows camera sampling.
-            # It MUST NOT stop current Xiaozhi playback or clear the last
-            # visual evidence needed by the human's just-finished question.
-            visual = getattr(self, "multimodal", None)
+                with report():
+                    attention.human_ended(
+                        robot_id,
+                        time.monotonic(),
+                        source_turn_gen=source_turn_gen,
+                        bridge_session_id=bridge_session_id,
+                    )
+            # Slow the camera sampler without clearing the question's evidence.
             if visual is not None:
-                visual.voice_ended(robot_id)
+                with report():
+                    visual.voice_ended(robot_id)
+            raise_failures()
             if (
                 not speech_active
                 and not getattr(self, "_voice_stop_unconfirmed", False)
@@ -869,15 +881,13 @@ class Runtime:
         self._cancel_deferred_voice_dispatch()
         if kind == "speech_start":
             speech_active.add(robot_id)
-        visual = getattr(self, "multimodal", None)
         prepare = getattr(visual, "prepare_human_turn", None)
         # The VAD producer is authenticated already. Fence old camera/tool
         # work synchronously BEFORE awaiting slow audio STOP. This does not
         # launch another camera HTTP request, inference, or audio owner.
         prepared_epoch = None
         prepared_peers: dict[str, int] = {}
-        camera_error: Exception | None = None
-        try:
+        with report():
             if callable(prepare) and kind in ("speech_start", "normal", "group"):
                 prepared_epoch = prepare(robot_id, end_expected=kind == "speech_start")
                 read_epoch = getattr(visual, "prepared_turn_epoch", None)
@@ -889,18 +899,20 @@ class Runtime:
                     for peer in visual.hub.robots:
                         if peer != robot_id and visual.hub.user_active(peer, now):
                             prepared_peers[peer] = read_epoch(peer)
-        except Exception as exc:
-            camera_error = exc
-            logging.getLogger(__name__).exception("Camera turn preparation failed")
-        # Human speech cancels one shared five-pet speech floor once. The
-        # authenticated human camera must still start if audio STOP fails,
-        # without treating the unresolved speaker lease as a success.
         stop_attempt = self._begin_voice_stop()
-        if callable(sync_voice):
-            sync_voice(
-                active_robots=speech_active,
-                voice_stop_unconfirmed=True,
-            )
+        published = False
+        with report():
+            if callable(sync_voice):
+                sync_voice(active_robots=speech_active, voice_stop_unconfirmed=True)
+            published = True
+        if attention is not None and kind in ("speech_start", "normal", "group"):
+            with report():
+                attention.human_started(
+                    robot_id,
+                    time.monotonic(),
+                    source_turn_gen=source_turn_gen,
+                    bridge_session_id=bridge_session_id,
+                )
         outcomes = await asyncio.gather(
             self._preempt_audio_floor(),
             self._stop_autonomous_roaming_for_voice(),
@@ -909,36 +921,28 @@ class Runtime:
         failures = [
             result for result in outcomes if isinstance(result, BaseException)
         ]
-        preempt_error = failures[0] if failures else None
-        if preempt_error is None:
-            self._confirm_voice_stop(stop_attempt)
-            if callable(sync_voice):
-                sync_voice(
-                    voice_stop_unconfirmed=getattr(self, "_voice_stop_unconfirmed", False),
-                )
-        if getattr(self, "_closed", False):
-            return  # A late STOP completion must not reopen camera workers.
-        if visual is not None and camera_error is None:
-            if callable(prepare):
-                if kind in ("speech_start", "normal", "group"):
-                    if type(prepared_epoch) is int:
-                        visual.start_speech_frames(
-                            robot_id, prepared_epoch=prepared_epoch,
-                        )
-                        for peer, epoch in sorted(prepared_peers.items()):
-                            visual.start_speech_frames(peer, prepared_epoch=epoch)
-                    else:
-                        # Older test adapters have no turn token; the real
-                        # multimodal owner always provides one.
-                        visual.start_speech_frames(robot_id)
-            elif kind == "speech_start":
-                visual.voice_started(robot_id)
-            elif kind in ("normal", "group"):
-                visual.voice_interrupted(robot_id)
-        if preempt_error is not None:
-            raise preempt_error
-        if camera_error is not None:
-            raise camera_error
+        if not failures and published and self._voice_stop_attempt == stop_attempt:
+            # A stale or failed publication cannot release a newer turn's latch.
+            with report():
+                if callable(sync_voice):
+                    sync_voice(voice_stop_unconfirmed=False)
+                self._confirm_voice_stop(stop_attempt)
+        # Authenticated camera work can proceed after an audio failure, but
+        # never after a failed turn notification or shutdown.
+        if (visual is not None and not reports and not getattr(self, "_closed", False)
+                and kind in ("speech_start", "normal", "group")):
+            with report():
+                if type(prepared_epoch) is int:
+                    visual.start_speech_frames(robot_id, prepared_epoch=prepared_epoch)
+                    for peer, epoch in sorted(prepared_peers.items()):
+                        visual.start_speech_frames(peer, prepared_epoch=epoch)
+                elif callable(prepare):
+                    visual.start_speech_frames(robot_id)
+                elif kind == "speech_start":
+                    visual.voice_started(robot_id)
+                else:
+                    visual.voice_interrupted(robot_id)
+        raise_failures(failures)
 
     def _cancel_deferred_voice_dispatch(self) -> None:
         task = getattr(self, "_voice_deferred_dispatch_task", None)
