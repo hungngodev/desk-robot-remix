@@ -210,6 +210,10 @@ class DockPose:
             raise ValueError("Dock pose must be physically meaningful")
 
 
+class DockFrameRejected(ValueError):
+    """An unusable camera image, not a failure of the detector worker."""
+
+
 def detect_apriltag(
     jpeg: bytes,
     calibration: DockCameraCalibration,
@@ -233,17 +237,20 @@ def detect_apriltag(
     # Reuse the camera header gate before invoking the native decoder.
     try:
         encoded_size = check_camera_jpeg(jpeg, max_bytes=512000)
-    except (OSError, ValueError) as exc:
-        raise ValueError("Invalid JPEG frame") from exc
-    if (calibration.image_width_px is not None
-            and encoded_size != (calibration.image_width_px, calibration.image_height_px)):
-        raise ValueError("Dock JPEG resolution differs from measured intrinsics")
+    except (OSError, ValueError):
+        encoded_size = None
+    # An expired calibration is not a recoverable frame rejection.
     if calibration.expires_at is not None:
         expires_dt = parse_aware_utc_datetime(
             calibration.expires_at, label="Dock calibration expires_at",
         )
         if datetime.now(UTC) >= expires_dt:
             raise ValueError("Dock calibration expired; re-calibrate before use")
+    if encoded_size is None:
+        raise DockFrameRejected("Invalid JPEG frame")
+    if (calibration.image_width_px is not None
+            and encoded_size != (calibration.image_width_px, calibration.image_height_px)):
+        raise DockFrameRejected("Dock JPEG resolution differs from measured intrinsics")
     try:
         import cv2
         import numpy as np
@@ -258,7 +265,9 @@ def detect_apriltag(
         )
     except cv2.error:
         return None  # A native decoder failure is not a trusted dock observation
-    if (frame is None or not isinstance(frame, np.ndarray)
+    if frame is None:
+        raise DockFrameRejected("Invalid JPEG frame")
+    if (not isinstance(frame, np.ndarray)
             or frame.ndim != 2 or frame.dtype != np.uint8 or frame.size == 0
             or frame.shape[0] < 1 or frame.shape[1] < 1):
         raise ValueError("Invalid JPEG frame")

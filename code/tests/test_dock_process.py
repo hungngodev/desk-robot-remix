@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 import time
+from dataclasses import replace
 
 import pytest
 from desk_robot.dock_process import DetectorPool, DockDetectorBusy
@@ -155,14 +156,26 @@ async def test_real_opencv_worker_receives_generated_jpeg():
     frame[160:320, 240:400] = cv2.aruco.generateImageMarker(dictionary, 12, 160)
     ok, jpeg = cv2.imencode(".jpg", frame)
     assert ok
+    ok, wrong_mode = cv2.imencode(".jpg", frame[:240, :320])
+    assert ok
+    camera = replace(CAMERA, image_width_px=640, image_height_px=480)
     pool = DetectorPool()
     try:
         await pool.prewarm()
-        assert len(pool._ready) == 2
+        first, spare = pool._ready
+        for invalid in (wrong_mode.tobytes(), b"\xff\xd8\xff\xd9"):
+            assert await pool.detect(invalid, camera, captured_at=time.monotonic()) is None
+            assert pool._ready == [first, spare]
         captured = time.monotonic()
-        pose = await pool.detect(jpeg.tobytes(), CAMERA, captured_at=captured)
+        pose = await pool.detect(jpeg.tobytes(), camera, captured_at=captured)
+        assert pool._ready == [first, spare]
         assert pose is not None and 140 < pose.z_mm < 170
         assert pose.captured_at == captured
+
+        expired = replace(camera, expires_at="2000-01-01T00:00:00Z")
+        with pytest.raises(ValueError):
+            await pool.detect(wrong_mode.tobytes(), expired, captured_at=time.monotonic())
+        assert first.returncode is not None and first not in pool._owned
     finally:
         await pool.close()
     assert not pool._owned

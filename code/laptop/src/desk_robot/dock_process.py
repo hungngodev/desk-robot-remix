@@ -10,7 +10,7 @@ import time
 from dataclasses import asdict
 
 from .dock_timing import DOCK_OBSERVATION_MAX_AGE_S, dock_time_remaining
-from .dock_vision import DockCameraCalibration, DockPose, detect_apriltag
+from .dock_vision import DockCameraCalibration, DockFrameRejected, DockPose, detect_apriltag
 from .json_strict import make_unique_pairs_hook
 
 FRAME_AGE_S = DOCK_OBSERVATION_MAX_AGE_S
@@ -44,9 +44,11 @@ def _worker_main() -> None:
             calibration = request["calibration"]
             if isinstance(calibration.get("distortion_coeffs"), list):
                 calibration["distortion_coeffs"] = tuple(calibration["distortion_coeffs"])
-            pose = detect_apriltag(
-                jpeg, DockCameraCalibration(**calibration), captured_at=request["captured_at"],
-            )
+            calibration = DockCameraCalibration(**calibration)
+            try:
+                pose = detect_apriltag(jpeg, calibration, captured_at=request["captured_at"])
+            except DockFrameRejected:
+                pose = None
             result = {"id": request["id"], "pose": asdict(pose) if pose is not None else None}
             print(json.dumps(result, allow_nan=False), flush=True)
             del jpeg, calibration, pose, request, line
