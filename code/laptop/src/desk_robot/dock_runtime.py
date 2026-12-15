@@ -301,7 +301,7 @@ async def observe_actual_dock(
             source="camera_identity_mismatch",
         )
     # Identity may be slow; never refresh the original JPEG receipt clock.
-    if time.monotonic() - received_at > DOCK_OBSERVATION_MAX_AGE_S:
+    if dock_time_remaining(time.monotonic() - received_at) <= 0:
         return _hold(
             robot.id, reason="Dock camera receipt expired during identity check",
             source="head_snapshot_invalid",

@@ -1,5 +1,6 @@
 """Dock observation must never gain motor/charging rights from JPEG geometry."""
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -929,6 +930,51 @@ async def test_selected_dock_frame_verification_is_bounded_even_if_cancel_ignore
         release.set()
         if entered.is_set():
             await asyncio.wait_for(finished.wait(), timeout=1.0)
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("finished, admitted", [
+    (math.nextafter(0.2, 0.0), True),
+    (0.2, False), (math.nextafter(0.2, math.inf), False),
+    (-0.001, False), (math.nan, False),
+])
+async def test_dock_budget_after_successful_identity(monkeypatch, strict, finished, admitted):
+    now = 0.125
+    monkeypatch.setattr(dock_runtime, "time", SimpleNamespace(monotonic=lambda: now))
+    head = Head()
+    receipt = (b"\xff\xd8\xff\xd9", 0.0)
+    if strict:
+        receipt += ((1, 1, 1), 1)
+
+    async def snapshot():
+        return receipt
+
+    async def identity(*args):
+        nonlocal now
+        assert args == ((receipt,) if strict else ())
+        now = finished
+        return head.sensor_pid
+
+    attempts = []
+
+    def busy(jpeg, camera, *, captured_at):
+        attempts.append(captured_at)
+        raise dock_runtime.DockDetectorBusy("Worker occupied")
+
+    monkeypatch.setattr(head, "snapshot", snapshot)
+    monkeypatch.setattr(head, "camera_identity", identity)
+    monkeypatch.setattr(dock_runtime, "load_real_dock_calibration", lambda *a, **kw: (
+        SimpleNamespace(camera_sensor_pid=head.sensor_pid), 120,
+    ))
+    mock_dock_detector(monkeypatch, busy)
+    result = await dock_runtime.observe_actual_dock(
+        head, SimpleNamespace(id="robot-01", dock_calibration=None),
+    )
+    assert attempts == ([0.0] if admitted else [])
+    assert result["source"] == ("apriltag_detector_busy" if admitted else "head_snapshot_invalid")
+    assert result["phase"] == "hold" and result["pose"] is None
+    assert not result["motor_authorized"] and not result["charging_authorized"]
+    assert not result["physical_acceptance_pass"] and not head.commands
+
 
 @pytest.mark.parametrize("strict_receipt", [False, True])
 async def test_dock_identity_lookup_expires_with_original_frame(
