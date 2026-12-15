@@ -3189,17 +3189,28 @@ class PetController:
             return
         safety = body.get("safety")
         fault = safety.get("fault") if isinstance(safety, dict) else None
-        if (
+        invalid = (
             not isinstance(fault, str) or not 1 <= len(fault) <= 48
             or safety.get("required") is not True
             or type(safety.get("ready")) is not bool
             or any(ch not in "abcdefghijklmnopqrstuvwxyz_" for ch in fault)
-        ):
+        )
+        previous = state.last_safety_fault
+        new_fault = not invalid and previous != fault and fault not in ("none", "not_required")
+        # A recovery can admit a new invitation, not revive one awaiting a reply.
+        readiness_lost = (
+            not new_fault and previous == "none" and state.last_safety_ready is True
+            and received_at >= state.last_safety_received_at
+            and (invalid or fault != "none" or not safety["ready"])
+            and self.settings.mode == "hardware"
+        )
+        if new_fault or readiness_lost:
+            state.last_social_fault_at = time.monotonic()
+        if invalid:
             if received_at >= state.last_safety_received_at:
                 state.last_safety_ready = None
                 state.last_safety_received_at = received_at
             return
-        previous = state.last_safety_fault
         # A routine status received before a fault must not clear the fault
         # while its urgent stop is pending. Recovery requires a newer ready
         # body report; this host receipt fence is not a firmware rearm.
@@ -3222,8 +3233,6 @@ class PetController:
         if (not same_lift or fault not in ("floor_out_of_range", "touch_active")
                 or (fault == "touch_active" and gate.upright_at != received_at)):
             state.lift_reference = None
-        if previous != fault and fault not in ("none", "not_required"):
-            state.last_social_fault_at = time.monotonic()
         # Normal human head-touch doubles as the WROOM's immediate physical
         # motion stop. Revoke Mac motion authority, but do not fabricate a
         # second autobiographical "latched fault" for an ordinary petting
@@ -3231,8 +3240,7 @@ class PetController:
         # The first unsafe sample is a memory baseline, not a motion grant.
         # An independently authorized Mac job may predate observer startup.
         if fault == "touch_active" or previous is None:
-            if (previous != fault and fault not in ("none", "not_required")
-                    and safety["ready"] is False and state.enabled
+            if (new_fault and safety["ready"] is False and state.enabled
                     and state.generation == generation
                     and self.on_local_fault is not None):
                 try:
@@ -5401,7 +5409,7 @@ class PetController:
             return (
                 self._social_safety_clear(robot_id)
                 and self._social_safety_clear(social_peer_id)
-                and offered_at >= max(state.last_social_fault_at, peer.last_social_fault_at)
+                and offered_at > max(state.last_social_fault_at, peer.last_social_fault_at)
             )
 
         social_now = time.monotonic()
