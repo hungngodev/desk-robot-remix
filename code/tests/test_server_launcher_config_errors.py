@@ -1,11 +1,15 @@
 """Malformed local fleet configuration must stop the launcher cleanly."""
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -60,6 +64,73 @@ def launcher(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "laptop/src"))
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize(("phase", "error"), [
+    ("missing", "Create data/.config.yaml"),
+    ("unreadable", "Cannot check data/.config.yaml"),
+    ("auth", "requires device token authentication"),
+    ("tts", "requires selected_module.TTS=CustomTTS"),
+    ("overlay", "overlay out of date"),
+    ("disappeared", "Cannot enter the installed Xiaozhi server directory"),
+    ("app-error", None),
+    ("valid", None),
+])
+def test_launcher_preflight(launcher, tmp_path, monkeypatch, capsys, phase, error):
+    server = tmp_path / "laptop/server/build/xiaozhi/main/xiaozhi-server"
+    local = server / "data/.config.yaml"
+    local.parent.mkdir(parents=True)
+    settings = yaml.safe_load((ROOT / "config/xiaozhi.local.example.yaml").read_text())
+    settings["server"]["auth_key"] = "x" * 40
+    if phase == "auth":
+        settings["server"]["auth"]["enabled"] = False
+    if phase == "tts":
+        settings["selected_module"]["TTS"] = "other"
+    if phase != "missing":
+        local.write_text(yaml.safe_dump(settings))
+        local.chmod(0o600)
+    fleet = tmp_path / "fleet.toml"
+    fleet.write_text('[[robots]]\nid="robot-01"\ndevice_id="head-01"\nvoice="af_heart"\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["run_server.py", "--config", str(fleet)])
+    env = {"DESK_ROBOT_COORDINATOR_URL": "http://127.0.0.1:9876/"}
+    monkeypatch.setattr(launcher.os, "environ", env)
+
+    def verify(*_):
+        if phase == "overlay":
+            raise ValueError("overlay out of date")
+        if phase == "disappeared":
+            server.rename(tmp_path / "moved")
+
+    overlay = SimpleNamespace(verify_installed_overlay=verify)
+    monkeypatch.setitem(sys.modules, "install_overlay", overlay)
+    run = Mock(side_effect=OSError("application failed") if phase == "app-error" else None)
+    monkeypatch.setattr(launcher.runpy, "run_path", run)
+    if phase == "unreadable":
+        monkeypatch.setattr(Path, "is_file", Mock(side_effect=PermissionError("private path")))
+    if error:
+        old_path = sys.path.copy()
+        with pytest.raises(SystemExit) as exc:
+            launcher.main()
+        assert exc.value.code == 2
+        diagnostic = capsys.readouterr().err
+        assert error in diagnostic and "private path" not in diagnostic
+        assert sys.path == old_path and Path.cwd() == tmp_path
+        run.assert_not_called()
+        return
+    if phase == "app-error":
+        with pytest.raises(OSError, match="application failed"):
+            launcher.main()
+    else:
+        launcher.main()
+    run.assert_called_once_with(
+        str(server / "app.py"), run_name="__main__", init_globals={"_desk_voice_characters": {}},
+    )
+    assert Path.cwd() == server and sys.path[0] == str(server)
+    assert json.loads(env["DESK_ROBOT_DEVICE_MAP"]) == {"robot-01": "head-01"}
+    assert json.loads(env["DESK_ROBOT_NATIVE_VOICE_MAP"]) == {"robot-01": "af_heart"}
+    assert env["DESK_ROBOT_COORDINATOR_URL"] == "http://127.0.0.1:9876"
 
 
 @pytest.mark.parametrize("device_id", [False, 0, None, [], {}])
