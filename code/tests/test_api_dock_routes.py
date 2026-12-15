@@ -1,10 +1,19 @@
 """Keep dock route roles and runtime admission intact across router extraction."""
+import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
+from desk_robot.api import create_app
 from desk_robot.api_dock_routes import register_dock_routes
+from desk_robot.controller import Coordinator
+from desk_robot.operations import bounded_head_reply
+from desk_robot.transport import HttpHead
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
+from test_dock_evidence import FakeHead, fresh_samples
+from test_dock_ir import evidence
 
 
 def test_dock_route_roles_and_lifecycle():
@@ -137,3 +146,97 @@ def test_dock_observe_rejects_consent_cycle_during_admission(monkeypatch):
         # A genuinely new request may use the new grant.
         assert client.get(url).status_code == 200
     assert calls == [(head, robot)]
+
+
+@pytest.fixture
+async def dock_client(settings, tokens):
+    settings.mode = "hardware"
+    coord = Coordinator(settings, heads={}, vision=None)
+    app = create_app(settings, runtime=SimpleNamespace(coordinator=coord, close=AsyncMock()))
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+        headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]},
+    ) as client:
+        yield client, coord
+
+
+@pytest.fixture
+def short_ir_deadline(monkeypatch):
+    def shorten(coro, *, seconds, timeout_message):
+        assert seconds == 3.0
+        return bounded_head_reply(coro, seconds=0.1, timeout_message=timeout_message)
+
+    monkeypatch.setattr("desk_robot.api_dock_routes.bounded_head_reply", shorten, raising=False)
+
+
+async def test_ir_deadline_includes_head_lock(dock_client, short_ir_deadline):
+    client, coord = dock_client
+    calls = []
+    reading = evidence()
+
+    def reply(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(200, json=reading)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as mock:
+        head = HttpHead(coord.robot("robot-01"), mock)
+        coord.heads["robot-01"] = head
+        url = "/v1/robots/robot-01/dock/ir"
+        async with head.lock, asyncio.timeout(1):
+            assert (await client.get(url)).status_code == 503
+            assert not calls
+        assert (await client.get(url)).json() == reading
+        reading["robot_id"] = "robot-02"
+        assert (await client.get(url)).status_code == 503
+    assert calls == [("GET", "/api/ir")] * 2
+
+
+@pytest.mark.parametrize("cancel_request", [False, True])
+async def test_late_ir_cannot_replace_timeout_or_cancellation(
+    dock_client, short_ir_deadline, cancel_request,
+):
+    client, coord = dock_client
+    started = asyncio.get_running_loop().create_future()
+    release = asyncio.Event()
+
+    async def late_ir():
+        started.set_result(asyncio.current_task())
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        return evidence()
+
+    coord.heads["robot-01"] = SimpleNamespace(ir_status=late_ir)
+    request = asyncio.create_task(client.get("/v1/robots/robot-01/dock/ir"))
+    try:
+        reader = await asyncio.wait_for(started, 1)
+        if cancel_request:
+            request.cancel()
+        done, _ = await asyncio.wait({request}, timeout=1)
+        assert done and not reader.done()
+        if cancel_request:
+            assert request.cancelled()
+        else:
+            assert request.result().status_code == 503
+    finally:
+        release.set()
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+    assert await reader == evidence()
+
+
+async def test_passive_dock_diagnostics_dispatch_only_to_the_requested_robot(dock_client):
+    client, coord = dock_client
+    assert (await client.get("/v1/robots/unknown/dock/ir")).status_code == 409
+    coord.heads["robot-01"] = object()
+    for route in ("ir", "evidence"):
+        assert (await client.get(f"/v1/robots/robot-01/dock/{route}")).status_code == 409
+    samples = fresh_samples()
+    for sample in samples:
+        sample["robot_id"] = "robot-02"
+    head = FakeHead(samples)
+    coord.heads["robot-02"] = head
+    result = await client.get("/v1/robots/robot-02/dock/evidence")
+    assert result.status_code == 200 and result.json()["robot_id"] == "robot-02"
+    assert not head.commands

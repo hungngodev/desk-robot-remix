@@ -10,6 +10,7 @@ from .config import Settings
 from .controller import OperationError
 from .dock_evidence import observe_dock_evidence
 from .dock_runtime import observe_actual_dock
+from .operations import bounded_head_reply
 
 
 def register_dock_routes(
@@ -102,7 +103,9 @@ def register_dock_routes(
         getter = getattr(coordinator().heads[robot_id], "ir_status", None)
         if not callable(getter):
             raise OperationError("This head has no direct dual NEC receiver")
-        return await getter()
+        return await bounded_head_reply(
+            getter(), seconds=3.0, timeout_message="Dock IR observation timed out",
+        )
 
     @app.get("/v1/robots/{robot_id}/dock/evidence",
              dependencies=[Depends(authorize)])
