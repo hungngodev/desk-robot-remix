@@ -144,6 +144,19 @@ def _visual_requested(utterance: str) -> bool:
     # Require the observation verb and visual subject in ONE clause;
     # otherwise "I showed a photo, and check your battery" would grant
     # a camera call based on the unrelated preceding photo mention.
+    # A direct opt-out vetoes only the camera proposal, even after an earlier
+    # visual cue. Negated scene facts and text quoted from a sign are not commands.
+    spoken = re.sub(r'"[^"]*"|“[^”]*”', "…", utterance)
+    if re.search(
+        r"(?:^|[,.!?;]\s*|\b(?:and|then|also) )"
+        r"(?:hey [a-z]+ )?(?:actually )?(?:please )?"
+        r"(?:(?:can|could|would|will) you (?:please )?)?"
+        r"(?:(?:do not|don['’]?t|not|never) "
+        r"(?:look|inspect|take a look|use (?:your |the |a )?camera)|"
+        r"avoid (?:looking|inspecting|using (?:your |the |a )?camera))\b",
+        spoken,
+    ):
+        return False
     visual_question = False
     for clause in re.split(r",|\b(?:and|then|also)\b", utterance):
         piece = clause.strip()
