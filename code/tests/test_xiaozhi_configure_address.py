@@ -138,10 +138,43 @@ def test_lan_address_keeps_authenticated_head_configuration(configure, configura
     _, target = configuration_paths
     configure.main()
     server = yaml.safe_load(target.read_text())["server"]
+    assert server["port"] == 8000
     assert server["websocket"] == "ws://192.168.1.20:8000/xiaozhi/v1/"
     assert server["auth"] == {"enabled": True, "allowed_devices": []}
     assert len(server["auth_key"]) >= 32
     assert target.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("port", [1, 8001, 65535])
+def test_advertise_listener_port(configure, configuration_paths, port):
+    template, target = configuration_paths
+    config = yaml.safe_load(template.read_text())
+    config["server"].update(port=port, websocket="ws://old:8000/xiaozhi/v1/")
+    template.write_text(yaml.safe_dump(config))
+    configure.main()
+    server = yaml.safe_load(target.read_text())["server"]
+    assert server["port"] == port
+    assert server["websocket"] == f"ws://192.168.1.20:{port}/xiaozhi/v1/"
+
+
+@pytest.mark.parametrize("port", [
+    -1, 0, 65536, True, 8000.0, "8000", None, [], {}, "private-test-marker",
+])
+def test_invalid_listener_port_rejected_before_provisioning(
+    configure, configuration_paths, monkeypatch, capsys, port,
+):
+    template, target = configuration_paths
+    config = yaml.safe_load(template.read_text())
+    config["server"]["port"] = port
+    template.write_text(yaml.safe_dump(config))
+    monkeypatch.setattr(configure.secrets, "token_urlsafe", lambda _: pytest.fail("generated key"))
+    with pytest.raises(SystemExit) as error:
+        configure.main()
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert "server.port" in output.err
+    assert "private-test-marker" not in output.err + output.out
+    assert not target.parent.exists()
 
 
 @pytest.fixture
