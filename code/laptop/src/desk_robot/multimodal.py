@@ -2366,6 +2366,23 @@ class MultimodalOrchestrator:
     ) -> tuple[bytes, float, tuple[int, int, int] | None]:
         """One real device read until its task exits, even after a timeout."""
         camera_grant = getattr(self.settings, "camera_consent_generation", None)
+        turn = self._turn_epoch[robot_id]
+        question = self._question_epoch[robot_id]
+        generation = self.hub._generation[robot_id]
+
+        def require_owner():
+            if self._closed:
+                raise FrameAdmissionDropped("Multimodal orchestrator closed")
+            if (getattr(self.settings, "mode", "hardware") == "hardware"
+                    and not self._camera_grant_valid(robot_id, camera_grant)):
+                raise RuntimeError("Camera consent revoked before device capture")
+            if (turn != self._turn_epoch[robot_id]
+                    or question != self._question_epoch[robot_id]
+                    or generation != self.hub._generation[robot_id]):
+                raise FrameAdmissionDropped("Camera capture superseded before device read")
+            if self._scheduled_camera_quiet(source):
+                raise RuntimeError("Scheduled quiet hours block speculative camera capture")
+
         previous = self._head_snapshot_tasks.get(robot_id)
         if previous is not None:
             if not previous.done() and source in ("speech", "voice_question"):
@@ -2380,14 +2397,10 @@ class MultimodalOrchestrator:
             if not previous.done():
                 raise RuntimeError("Previous XIAO camera snapshot still in flight")
             self._head_snapshot_tasks.pop(robot_id, None)
+            require_owner()
 
         async def read_snapshot():
-            # The child can start after the parent last checked consent.
-            if (getattr(self.settings, "mode", "hardware") == "hardware"
-                    and not self._camera_grant_valid(robot_id, camera_grant)):
-                raise RuntimeError("Camera consent revoked before device capture")
-            if self._scheduled_camera_quiet(source):
-                raise RuntimeError("Scheduled quiet hours block speculative camera capture")
+            require_owner()
             head = self.heads[robot_id]
             receipt = getattr(head, "snapshot_receipt", None)
             if callable(receipt):
@@ -2396,7 +2409,6 @@ class MultimodalOrchestrator:
             jpeg = await head.snapshot()
             return jpeg, time.monotonic(), None
 
-        generation = self.hub._generation[robot_id]
         last_capture = self.hub.last_capture[robot_id]
         task = asyncio.create_task(read_snapshot())
         self._head_snapshot_tasks[robot_id] = task
@@ -2415,6 +2427,9 @@ class MultimodalOrchestrator:
                     if source == "proactive" else "Live human camera timed out"
                 ),
             )
+        except FrameAdmissionDropped:
+            # No device read failed. Preserve the previous turn's visual history.
+            raise
         except Exception:
             # A failed device read cannot leave a last-good JPEG eligible
             # for native speech coalescing. Preserve a genuinely newer
