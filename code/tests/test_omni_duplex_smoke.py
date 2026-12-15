@@ -62,7 +62,11 @@ def test_full_hardware_fleet_example_is_valid_and_disarmed():
     assert len(settings.robots) == 5
     assert not settings.voice_vision_tools_enabled
     assert not settings.voice_memory_tools_enabled
+    assert "fleet_text_sharing_enabled" in settings.model_fields_set
+    assert "fleet_text_auto_fanout_enabled" in settings.model_fields_set
     assert not settings.fleet_text_sharing_enabled
+    assert settings.fleet_text_auto_fanout_enabled
+    assert not settings.fleet_social_autonomy_enabled
     assert len({robot.id for robot in settings.robots}) == 5
     for robot in settings.robots:
         assert not robot.motion_enabled
