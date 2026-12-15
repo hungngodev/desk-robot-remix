@@ -438,6 +438,8 @@ async def call(conn, route, payload=None):
         return {"error": "Invalid local Mac coordinator URL", "retried": False}
 
     async def request_mac():
+        if readonly and (not connection_current() or turn_is_superseded()):
+            return _SUPERSEDED
         async with httpx.AsyncClient(
             base_url=coordinator_url,
             timeout=5,
@@ -446,6 +448,8 @@ async def call(conn, route, payload=None):
             headers={"Authorization": f"Bearer {token}"},
         ) as client:
             async def signed_request(method, path, **kwargs):
+                if readonly and (not connection_current() or turn_is_superseded()):
+                    return _SUPERSEDED
                 send = client.get if method == "GET" else client.post
                 return await send(
                     path,

@@ -1238,6 +1238,57 @@ async def test_already_cancelled_voice_turn_does_not_start_mac_tool_http(
     assert bridge_tools.voice_turn_response(result).action == 1
 
 
+@pytest.mark.parametrize("change", ["signal", "generation", "reconnect"])
+@pytest.mark.parametrize("queued", [True, False])
+async def test_readonly_tool_rechecks_turn_before_open_and_dispatch(
+    bridge_tools, monkeypatch, change, queued,
+):
+    import asyncio
+
+    bridge = bridge_tools.bridge
+    head = bridge_tools.registered_head
+    device = head.device_id
+    signal = asyncio.Event()
+    bridge.tool_turn_cancel_event = lambda _: signal
+    bridge.voice_turn_generation = {device: 0}
+    opened, sent = [], []
+
+    def supersede():
+        if change == "signal":
+            signal.set()
+        elif change == "generation":
+            bridge.voice_turn_generation[device] += 1
+        else:
+            bridge.connections[device] = SimpleNamespace(device_id=device)
+
+    def reply(request):
+        sent.append(request.method)
+        return httpx.Response(200, json={"robot_id": "robot-01"})
+
+    class Client(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            opened.append(True)
+            super().__init__(transport=httpx.MockTransport(reply), **kwargs)
+
+        async def __aenter__(self):
+            if not queued and len(opened) == 1:
+                supersede()
+            return await super().__aenter__()
+
+    monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", Client)
+    old = asyncio.create_task(bridge_tools.call(head, "look", {"question": "What moved?"}))
+    if queued:
+        # The outer call queues the HTTP child behind this turn change.
+        asyncio.get_running_loop().call_soon(supersede)
+    assert bridge_tools.voice_turn_response(await old).action == bridge_tools.Action.NONE
+    assert len(opened) == (0 if queued else 1)
+    assert not sent
+
+    signal = asyncio.Event()
+    assert await bridge_tools.call(bridge.connections[device], "status") == {"robot_id": "robot-01"}
+    assert sent == ["GET"]
+
+
 async def test_cancelled_turn_consumes_simultaneous_mac_failure(
     bridge_tools, monkeypatch,
 ):
