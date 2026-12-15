@@ -8,7 +8,7 @@ from typing import Protocol
 
 import httpx
 
-from . import command_framing
+from . import command_framing, sleep_clock
 from .aux import validate_aux
 from .config import RobotConfig, secret
 from .dock_ir import validate_ir
@@ -568,11 +568,15 @@ class HttpHead:
     async def ir_status(self) -> dict:
         """Independent read-only terminal IR evidence from actual WROOM RMT."""
         async with self.lock:
+            started = time.monotonic()
+            continuous = sleep_clock.continuous_monotonic()
             data = _response_object(await self._request("GET", "/api/ir"))
             try:
+                # Check transit here; downstream callers age the original report themselves.
                 return validate_ir(
                     data, self.config.id,
                     expected_dock_id=self.config.dock_beacon_id,
+                    elapsed_ms=sleep_clock.elapsed_with_sleep(started, continuous) * 1000,
                 )
             except ValueError as exc:
                 raise HeadError(str(exc)) from exc
