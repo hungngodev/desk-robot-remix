@@ -5,6 +5,7 @@ import asyncio
 import importlib.util
 import json
 import stat
+import sys
 import time
 from itertools import count
 from pathlib import Path
@@ -443,10 +444,8 @@ async def test_cli_rejects_audio_setup_before_client(tmp_path, monkeypatch, caps
 
 
 @pytest.fixture
-def audio_cli(tmp_path, monkeypatch):
+def audio_client(tmp_path, monkeypatch):
     """The operator's bearer and AEC diagnostics stay on the selected device."""
-    import sys
-
     monkeypatch.setenv("HTTPS_PROXY", "http://unexpected-proxy.invalid:8080")
     monkeypatch.setenv("ALL_PROXY", "http://unexpected-proxy.invalid:8080")
     monkeypatch.setattr(sys, "argv", [
@@ -480,12 +479,20 @@ def audio_cli(tmp_path, monkeypatch):
 
     monkeypatch.setattr(bench.httpx, "AsyncClient", Client)
 
+    head = SimpleNamespace()
+
     def head_factory(robot, client):
         assert robot.id == "robot-01"
         assert isinstance(client, Client)
-        return object()
+        return head
 
     monkeypatch.setattr(bench, "HttpHead", head_factory)
+    return client_options, head
+
+
+@pytest.fixture
+def audio_cli(audio_client, monkeypatch):
+    client_options, _ = audio_client
 
     async def fake_measure(head, robot_id, *, seconds, poll_period_s):
         assert head is not None
@@ -495,11 +502,57 @@ def audio_cli(tmp_path, monkeypatch):
         return report
 
     report = {
+        "coverage_complete": True,
         "reference_software_integrity_observed": False,
         "actual_speaker_playback_verified": False,
     }
     monkeypatch.setattr(bench, "measure", fake_measure)
     return client_options, report
+
+
+@pytest.mark.parametrize("first_gap_ns,span_ns,gaps,complete", [
+    (300_000_000, 4_800_000_000, 0, True),
+    (899_999_999, 4_800_000_000, 0, True),
+    (900_000_000, 4_100_000_000, 0, True),
+    (900_000_001, 4_800_000_000, 1, False),
+    (300_000_000, 4_099_999_999, 0, False),
+    (300_000_000, 4_100_000_001, 0, True),
+    (300_000_000, 3_900_000_000, 0, False),
+])
+async def test_audio_cli_requires_coverage_even_with_healthy_counters(
+    tmp_path, monkeypatch, capsys, audio_client, first_gap_ns, span_ns, gaps, complete,
+):
+    _, head = audio_client
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--poll-period", "0.3"])
+    # At 300 ms per poll, the maximum gap is 900 ms and the 5 s span floor is 4.1 s.
+    ticks = iter([*range(first_gap_ns, span_ns, 300_000_000), span_ns, 5_000_000_000])
+    now_ns = 0
+
+    async def advance(_delay):
+        nonlocal now_ns
+        now_ns = next(ticks)
+
+    async def sample():
+        mic = round(now_ns * 16_000 / 1_000_000_000)
+        return dict(_sample(0), microphone_frames_read=mic, speaker_frames_accepted=2 * mic)
+
+    head.audio_reference_status = sample
+    monkeypatch.setattr(bench, "time", SimpleNamespace(
+        monotonic=lambda: now_ns / 1_000_000_000,
+        monotonic_ns=lambda: now_ns,
+    ))
+    monkeypatch.setattr(bench, "asyncio", SimpleNamespace(
+        sleep=advance, wait_for=asyncio.wait_for, CancelledError=asyncio.CancelledError,
+    ))
+    status = await bench.main()
+    report = json.loads((tmp_path / "audio.json").read_text())
+    assert report == json.loads(capsys.readouterr().out)
+    assert report["reference_software_integrity_observed"] is True
+    assert report["counter_interval_s"] == span_ns / 1_000_000_000
+    assert report["first_receipt_span_s"] == round(span_ns / 1_000_000_000, 3)
+    assert report["gap_count"] == gaps
+    assert report["coverage_complete"] is complete
+    assert status == (0 if complete else 1)
 
 
 @pytest.mark.parametrize("integrity", [False, True])

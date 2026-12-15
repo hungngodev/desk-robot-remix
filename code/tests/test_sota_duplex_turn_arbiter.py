@@ -615,6 +615,8 @@ async def test_bench_head_audio_coverage_and_barge_strict_zero_gate(monkeypatch)
     report = await bench.measure(FakeHead(), "robot-01", seconds=2.0, poll_period_s=0.2)
     assert report["gap_count"] == 1
     assert report["max_poll_gap_s"] == pytest.approx(1.4)
+    assert report["counter_rate_within_tolerance"] is True
+    assert report["reference_software_integrity_observed"] is True
     assert report["coverage_complete"] is False
 
     # Missing false_vad_starts fails strict gate even when legacy gate passes.

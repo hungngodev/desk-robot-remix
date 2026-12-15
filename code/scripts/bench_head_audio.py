@@ -143,12 +143,9 @@ async def measure(head, robot_id: str, *, seconds: float,
     first: dict | None = None
     last: dict | None = None
     first_receipt_ns = last_receipt_ns = 0
-    first_mono: float | None = None
-    last_mono: float | None = None
-    prev_mono: float | None = None
-    max_poll_gap_s = 0.0
+    max_poll_gap_ns = 0
     gap_count = 0
-    gap_threshold_s = max(poll_period_s * 3.0, 0.5)
+    gap_threshold_ns = round(max(poll_period_s * 3.0, 0.5) * NANOSECONDS_PER_SECOND)
     errors: list[str] = []
     invalid_receipts = 0
     received = 0
@@ -188,19 +185,14 @@ async def measure(head, robot_id: str, *, seconds: float,
                 raise ValueError("Sense AEC counter reset or identity continuity lost")
             previous = sample
             received += 1
-            poll_mono = time.monotonic()
             if first is None:
                 first = sample
                 first_receipt_ns = receipt_ns
-                first_mono = poll_mono
-            if prev_mono is not None:
-                poll_gap_s = max(0.0, poll_mono - prev_mono)
-                if poll_gap_s > max_poll_gap_s:
-                    max_poll_gap_s = poll_gap_s
-                if poll_gap_s > gap_threshold_s:
+            else:
+                gap_ns = receipt_ns - last_receipt_ns
+                max_poll_gap_ns = max(max_poll_gap_ns, gap_ns)
+                if gap_ns > gap_threshold_ns:
                     gap_count += 1
-            prev_mono = poll_mono
-            last_mono = poll_mono
             last = sample
             last_receipt_ns = receipt_ns
             integrity_failure_seen |= sample["reference_integrity_failed"]
@@ -217,26 +209,22 @@ async def measure(head, robot_id: str, *, seconds: float,
         {key: last[key] - first[key] for key in COUNTERS}
         if first is not None and last is not None else None
     )
-    rate_report = _sample_rate_report(deltas, last_receipt_ns - first_receipt_ns)
-    first_receipt_span_s = (
-        round(max(0.0, last_mono - first_mono), 3)
-        if first_mono is not None and last_mono is not None else 0.0
-    )
-    expected_span_floor_s = max(
-        0.0, seconds - max(poll_period_s * 3.0, min(0.5, seconds * 0.5))
-    )
+    span_ns = last_receipt_ns - first_receipt_ns
+    rate_report = _sample_rate_report(deltas, span_ns)
+    allowance_s = max(poll_period_s * 3.0, min(0.5, seconds * 0.5))
+    expected_span_ns = round(max(0.0, seconds - allowance_s) * NANOSECONDS_PER_SECOND)
     return {
         "robot_id": robot_id,
         **rate_report,
         "head_boot": first["boot"] if first is not None else None,
         "elapsed_s": round(time.monotonic() - started, 3),
-        "first_receipt_span_s": first_receipt_span_s,
-        "max_poll_gap_s": round(max_poll_gap_s, 3),
+        "first_receipt_span_s": round(rate_report["counter_interval_s"], 3),
+        "max_poll_gap_s": round(max_poll_gap_ns / NANOSECONDS_PER_SECOND, 3),
         "gap_count": gap_count,
         "coverage_complete": (
             received >= 2
             and gap_count == 0
-            and first_receipt_span_s >= expected_span_floor_s
+            and span_ns >= expected_span_ns
         ),
         "samples": received,
         "probe_errors": invalid_receipts,
@@ -271,7 +259,8 @@ async def measure(head, robot_id: str, *, seconds: float,
 async def main() -> int:
     cli = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Exit: 0 integrity observed, 1 integrity not observed (both saved), "
+        epilog="Exit: 0 integrity observed with complete polling coverage, "
+               "1 integrity or coverage missing (report saved for 0 and 1), "
                "2 setup rejected before measurement, 3 measured but report save failed.",
     )
     cli.add_argument("--config", type=Path, default=ROOT / "config/local.toml")
@@ -309,7 +298,8 @@ async def main() -> int:
     except (ValueError, OSError):
         cli.exit(3, "Measurement complete but report save failed. Check permissions and space.\n")
     print(json.dumps(report, indent=2))
-    return 0 if report["reference_software_integrity_observed"] else 1
+    passed = report["reference_software_integrity_observed"] and report["coverage_complete"]
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
