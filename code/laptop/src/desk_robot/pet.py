@@ -2014,7 +2014,7 @@ class PetController:
                 return False
 
         def permitted() -> bool:
-            return (
+            if not (
                 self.settings.fleet_text_sharing_enabled
                 and self.settings.fleet_sharing_consent_generation
                 == sharing_grant
@@ -2022,9 +2022,14 @@ class PetController:
                 and self.settings.fleet_auto_fanout_consent_generation
                 == fanout_grant
                 and current_visual_epoch()
-                and camera_receipt_current()
-                and camera_permitted()
-            )
+            ):
+                return False
+            try:
+                current = camera_receipt_current()
+            except OSError:
+                # Let the worker retract its own pending copies on clock failure.
+                return False
+            return current and camera_permitted()
 
         return source_current, permitted
 

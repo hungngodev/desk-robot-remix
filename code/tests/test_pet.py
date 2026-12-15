@@ -2951,6 +2951,52 @@ async def test_auto_fanout_revocation_during_peer_sqlite_commit_retracts_only_co
         await pet.close()
 
 
+@pytest.mark.parametrize("clock_fails", [False, True])
+async def test_camera_fanout_final_clock_check_preserves_source_and_corrections(
+    fleet, tmp_path, monkeypatch, clock_fails,
+):
+    fleet.fleet_text_sharing_enabled = fleet.fleet_text_auto_fanout_enabled = True
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    remember = memory.remember
+    fail_next = False
+
+    def after_write(robot_id, event_id, *args, **kwargs):
+        nonlocal fail_next
+        stored = remember(robot_id, event_id, *args, **kwargs)
+        if stored and robot_id == ids[-1]:
+            memory.correct_episode(ids[1], event_id, "Corrected peer note")
+            fail_next = clock_fails
+        return stored
+
+    def clock():
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            raise OSError("Clock unavailable after the last peer insert")
+        return 42.0
+
+    monkeypatch.setattr(memory, "remember", after_write)
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", clock)
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(),
+    )
+    try:
+        event = await pet._store_observation(
+            ids[0], SceneChange("key", "A small key appeared", .9),
+            camera_derived=True, camera_received_at=time.monotonic(),
+            camera_received_continuous_at=42.0,
+        )
+        assert event and memory.get_episode(ids[0], event).witnessed
+        assert memory.get_episode(ids[1], event).summary == "Corrected peer note"
+        assert all(memory.count(peer) == (0 if clock_fails else 1) for peer in ids[2:])
+        if clock_fails:
+            assert (await pet.share_with_peer(ids[0], ids[2], event))["stored"]
+    finally:
+        await pet.close()
+
+
 async def test_cancelled_camera_eyewitness_insert_retracts_revoked_visual(
     fleet, tmp_path, monkeypatch,
 ):
