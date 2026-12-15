@@ -958,6 +958,61 @@ async def test_explicit_look_preempts_background_vlm_waiting_for_shared_lock(
         await pet.close()
 
 
+@pytest.mark.parametrize("stage", ["lock", "dispatch"])
+@pytest.mark.parametrize("elapsed", [0.5, 10.0, 15.0, -1.0, math.nan])
+async def test_proactive_comparison_needs_remaining_receipt_budget(
+    fleet, tmp_path, monkeypatch, stage, elapsed,
+):
+    from desk_robot.vision import validated_camera_sizes
+
+    continuous = 100.0
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
+    validations, posts = [], []
+
+    async def validate(*args, **kwargs):
+        nonlocal continuous
+        validations.append(True)
+        sizes = await validated_camera_sizes(*args, **kwargs)
+        if stage == "dispatch":
+            continuous += elapsed
+        return sizes
+
+    def submit(request):
+        posts.append(request.url.path)
+        return httpx.Response(200, json={"message": {"content": '{"notable":false}'}})
+
+    monkeypatch.setattr("desk_robot.vision.validated_camera_sizes", validate)
+    camera = ChangingCamera()
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(submit)) as client:
+        scene = OllamaScene(client, url="http://127.0.0.1:11434", model="local-vision")
+        pet = PetController(
+            fleet, {"robot-01": camera},
+            Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+            memory, scene, interval=.01, max_observation_age=10,
+        )
+        state = pet.states["robot-01"]
+        state.enabled, state.generation = True, 1
+        await pet._vision_lock.acquire()
+        observer = asyncio.create_task(pet._observe("robot-01", 1))
+        try:
+            await wait_for(lambda: pet._vision_lock._waiters)
+            if stage == "lock":
+                continuous += elapsed
+            pet._vision_lock.release()
+            await wait_for(lambda: camera.calls >= len(camera.frames))
+            # Only a fresh comparison may start or reach model submission.
+            fresh = 0 <= elapsed < 10
+            assert len(validations) == int(stage == "dispatch" or fresh)
+            assert posts == (["/api/chat"] if fresh else [])
+            assert state.last_error is None
+            assert bool(state.stale_camera_events) == (not fresh)
+        finally:
+            observer.cancel()
+            await asyncio.gather(observer, return_exceptions=True)
+            await pet.close()
+
+
 @pytest.mark.parametrize("local_object", [False, True])
 async def test_sensor_capture_burst_is_consumed_by_one_proactive_scene_owner(
     fleet, tmp_path, local_object
