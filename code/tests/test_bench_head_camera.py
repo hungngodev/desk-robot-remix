@@ -37,6 +37,33 @@ async def test_hardware_camera_cli_requires_live_mjpeg_not_snapshots(
     assert not (tmp_path / "camera.json").exists()
 
 
+@pytest.mark.parametrize("option", ["--camera-period", "--status-period"])
+@pytest.mark.parametrize("value", ["-1", "0", "0.049", "10.001", "nan", "inf", "-inf"])
+async def test_camera_cli_rejects_bad_period_before_setup(
+    tmp_path, monkeypatch, capsys, option, value,
+):
+    import sys
+
+    def unexpected_setup(*args, **kwargs):
+        pytest.fail("Invalid periods must fail before settings, report or client setup")
+
+    monkeypatch.setattr(bench, "load_settings", unexpected_setup)
+    monkeypatch.setattr(bench, "preflight_private_report", unexpected_setup)
+    monkeypatch.setattr(bench.httpx, "AsyncClient", unexpected_setup)
+    monkeypatch.setattr(sys, "argv", [
+        "bench_head_camera.py", "--robot", "robot-01", "--stream",
+        "--report", str(tmp_path / "private" / "camera.json"), f"{option}={value}",
+    ])
+    with pytest.raises(SystemExit) as caught:
+        await bench.main()
+    assert caught.value.code == 2
+    assert option in capsys.readouterr().err.splitlines()[-1]
+
+    field = option[2:].replace("-", "_") + "_s"
+    with pytest.raises(ValueError, match="periods"):
+        await bench.measure(object(), "robot-01", seconds=5, **{field: float(value)})
+
+
 def test_camera_only_pass_cannot_certify_simultaneous_aec_activity():
     result = {
         "camera_frames_received": 7,
@@ -595,8 +622,9 @@ async def test_stalled_continuous_mjpeg_is_reported_not_mistaken_for_live():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_error", [False, True])
+@pytest.mark.parametrize("period", [None, 0.05, 10])
 async def test_cli_ignores_ambient_proxy_for_authenticated_live_camera_bench(
-    tmp_path, monkeypatch, cleanup_error,
+    tmp_path, monkeypatch, cleanup_error, period,
 ):
     """The live MJPEG and status bearer cannot inherit a system HTTP proxy."""
     import sys
@@ -607,6 +635,9 @@ async def test_cli_ignores_ambient_proxy_for_authenticated_live_camera_bench(
         "bench_head_camera.py", "--robot", "robot-01", "--stream",
         "--seconds", "5", "--report", str(tmp_path / "camera.json"),
     ])
+
+    if period is not None:
+        sys.argv.extend(["--camera-period", str(period), "--status-period", str(period)])
 
     class Robot:
         id = "robot-01"
@@ -663,8 +694,8 @@ async def test_cli_ignores_ambient_proxy_for_authenticated_live_camera_bench(
         assert head is not None
         assert robot_id == "robot-01"
         assert seconds == 5
-        assert camera_period_s > 0
-        assert status_period_s > 0
+        assert camera_period_s == (1.0 if period is None else period)
+        assert status_period_s == (0.2 if period is None else period)
         assert stream is True
         assert score_motion is False
         return {"camera_frames_received": 0, "speaker_silence_verified": False,
