@@ -5,6 +5,7 @@ import importlib.util
 import json
 import subprocess
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import URLError
 from urllib.parse import urlsplit
 
@@ -191,6 +192,16 @@ def test_required_job_lookup_failure_stays_distinct_from_failed_ci():
                for error in verify.audit(full_ledger_with(row), offline_jobs))
 
 
+def test_metadata_decoder_depth_failure_keeps_procedure_diagnostic():
+    ledger = full_ledger_with(promoted()["procedures"][0])
+    with patch.object(verify, "urlopen"), patch.object(
+        verify.json, "load", side_effect=RecursionError,
+    ) as decoder:
+        errors = verify.audit(ledger, lambda url: verify.github_json(url, token="synthetic"))
+    decoder.assert_called_once()
+    assert errors == ["procedure 9: CI run not verified"]
+
+
 def test_ci_fails_if_github_reports_failure_or_wrong_sha():
     def failed(_):
         return {"head_sha": "b" * 40, "status": "completed",
@@ -360,6 +371,10 @@ def test_physical_json_rejects_duplicate_pass_key_and_nonfinite_measurement(enco
 
     assert verify.verified_procedure_record(
         row, SHA, lambda url: signed_file(url, good))
+    with patch.object(verify.json, "loads", side_effect=RecursionError) as decoder:
+        assert not verify.verified_procedure_record(
+            row, SHA, lambda url: signed_file(url, good))
+        decoder.assert_called_once()
     for corrupt in (
         good.replace('"result": "pass"',
                      '"result": "fail", "result": "pass"'),

@@ -173,7 +173,10 @@ def github_json(url: str, token: str | None = None) -> dict:
     if token:
         headers["Authorization"] = "Bearer " + token
     with urlopen(Request(url, headers=headers), timeout=20) as response:
-        data = json.load(response)
+        try:
+            data = json.load(response)
+        except RecursionError as exc:
+            raise ValueError("GitHub metadata JSON is nested too deeply") from exc
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object from GitHub")
     return data
@@ -464,13 +467,16 @@ def bounded_receipt_int(value: str) -> int:
 
 def parse_ledger(raw: str) -> object:
     """Decode evidence without duplicate fields or lossy numeric values."""
-    return json.loads(
-        raw,
-        object_pairs_hook=strict_receipt_object,
-        parse_constant=reject_nonfinite_receipt_value,
-        parse_float=finite_receipt_float,
-        parse_int=bounded_receipt_int,
-    )
+    try:
+        return json.loads(
+            raw,
+            object_pairs_hook=strict_receipt_object,
+            parse_constant=reject_nonfinite_receipt_value,
+            parse_float=finite_receipt_float,
+            parse_int=bounded_receipt_int,
+        )
+    except RecursionError as exc:
+        raise ValueError("Receipt JSON is nested too deeply") from exc
 
 
 def physical_record_revision(receipt: object, tested_sha: str) -> str | None:
