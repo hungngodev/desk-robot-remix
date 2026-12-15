@@ -16,7 +16,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
-from desk_robot.json_strict import make_unique_pairs_hook
+from desk_robot.json_strict import loads_strict, make_finite_float_parser
 
 # Numerical floor for mean-centered normalized PCM, not a measured noise gate.
 MIN_SIGNAL_RMS = 1e-4
@@ -60,10 +60,15 @@ def validate_capture_report(
     if len(raw) > 8192:
         raise ValueError("Sense capture report too large")
 
-    receipt = json.loads(
-        raw,
-        object_pairs_hook=make_unique_pairs_hook("Duplicate Sense capture report field: "),
-    )
+    try:
+        receipt = loads_strict(
+            raw,
+            duplicate_prefix="Duplicate Sense capture report field: ",
+            nonfinite_prefix="Non-finite Sense capture report constant: ",
+            parse_float=make_finite_float_parser("Non-finite Sense capture report number: "),
+        )
+    except RecursionError as exc:
+        raise ValueError("Sense capture report nesting too deep") from exc
     if not isinstance(receipt, dict):
         raise ValueError("Invalid Sense capture report")
     first, last = receipt.get("first_sample_us"), receipt.get("last_sample_us")
