@@ -86,6 +86,7 @@ def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_pa
         "core/providers/tools/server_plugins/plugin_executor.py",
         "core/providers/tools/unified_tool_handler.py",
         "core/handle/intentHandler.py",
+        "core/providers/asr/aliyunbl_stream.py",
     ):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,6 +145,7 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
         "core/providers/tools/server_plugins/plugin_executor.py",
         "core/providers/tools/unified_tool_handler.py",
         "core/handle/intentHandler.py",
+        "core/providers/asr/aliyunbl_stream.py",
     ):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
