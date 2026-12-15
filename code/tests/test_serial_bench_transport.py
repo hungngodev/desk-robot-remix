@@ -93,7 +93,8 @@ def test_invalid_reply_fails_without_retry(monkeypatch, fragments, error):
     assert port.writes == [b"stop\n"]
 
 
-def test_read_only_cli_reports_matched_goodput_and_rtt(monkeypatch, capsys):
+@pytest.fixture
+def fake_bench(monkeypatch):
     status = {
         "backend": "stepper_28byj48", "armed": False,
         "touch": {"active": False}, "safety": {"ready": False},
@@ -104,7 +105,7 @@ def test_read_only_cli_reports_matched_goodput_and_rtt(monkeypatch, capsys):
     }
     reply = json.dumps(status).encode("ascii") + b"\r\n"
 
-    class InspectPort(FakePort):
+    class BenchPort(FakePort):
         def __enter__(self):
             return self
 
@@ -117,9 +118,7 @@ def test_read_only_cli_reports_matched_goodput_and_rtt(monkeypatch, capsys):
         def sleep(self, seconds):
             self.now += seconds
 
-    # The first status reply takes two reads; exclude a complete unrelated
-    # diagnostic line from matched bytes, but include its time in RTT.
-    port = InspectPort([b"boot diagnostic\n", reply, reply])
+    port = BenchPort([])
     monkeypatch.setitem(cli_globals, "require_local_serial_device", lambda _: None)
 
     def open_port(name, baud, *, timeout, write_timeout):
@@ -133,6 +132,57 @@ def test_read_only_cli_reports_matched_goodput_and_rtt(monkeypatch, capsys):
     monkeypatch.setitem(
         cli_globals, "serial", SimpleNamespace(Serial=open_port),
     )
+    return port, reply
+
+
+@pytest.mark.parametrize("args", [
+    ["--command", "stop", "--samples", "9"],
+    ["--command", "stop", "--samples", "10"],
+    ["--command", "stop", "--samples=10"],
+    ["--command", "stop", "--samples", "11"],
+    ["--inspect", "--samples", "0"],
+    ["--inspect", "--samples", "51"],
+])
+def test_invalid_samples_stop_before_port_admission(monkeypatch, capsys, args):
+    def unexpected(*args, **kwargs):
+        pytest.fail("Unexpected port admission or open")
+
+    monkeypatch.setitem(cli_globals, "require_local_serial_device", unexpected)
+    monkeypatch.setitem(cli_globals, "serial", SimpleNamespace(Serial=unexpected))
+    monkeypatch.setattr(sys, "argv", ["serial_bench.py", "--port", "fake", *args])
+    with pytest.raises(SystemExit) as error:
+        _run_bench_cli(monkeypatch)
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out and "samples" in output.err
+
+
+@pytest.mark.parametrize(("args", "count"), [
+    ([], 10), (["--samples", "1"], 1), (["--samples", "10"], 10), (["--samples", "50"], 50),
+])
+def test_inspect_sample_count(monkeypatch, capsys, fake_bench, args, count):
+    port, reply = fake_bench
+    port.fragments = iter([reply] * count)
+    monkeypatch.setattr(sys, "argv", ["serial_bench.py", "--port", "fake", "--inspect", *args])
+    _run_bench_cli(monkeypatch)
+    assert port.writes == [b"status\n"] * count
+    assert len(json.loads(capsys.readouterr().out)["samples"]) == count
+
+
+def test_command_without_samples(monkeypatch, capsys, fake_bench):
+    port, _ = fake_bench
+    port.fragments = iter([b"OK stop\n"])
+    monkeypatch.setattr(sys, "argv", ["serial_bench.py", "--port", "fake", "--command", "stop"])
+    _run_bench_cli(monkeypatch)
+    assert port.writes == [b"stop\n"]
+    assert json.loads(capsys.readouterr().out)["physical_stop_verified"] is False
+
+
+def test_read_only_cli_reports_matched_goodput_and_rtt(monkeypatch, capsys, fake_bench):
+    port, reply = fake_bench
+    # The first status reply takes two reads; exclude a complete unrelated
+    # diagnostic line from matched bytes, but include its time in RTT.
+    port.fragments = iter([b"boot diagnostic\n", reply, reply])
     monkeypatch.setattr(
         sys, "argv", ["serial_bench.py", "--port", "fake", "--inspect", "--samples", "2"],
     )

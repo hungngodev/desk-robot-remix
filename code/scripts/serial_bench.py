@@ -319,16 +319,18 @@ def main():
     request.add_argument("--inspect", action="store_true",
                          help="Read raw status on a stationary catch tray without arming")
     request.add_argument("--command", help='One bounded command, e.g. "grip 95"')
-    p.add_argument("--samples", type=int, default=10,
+    p.add_argument("--samples", type=int,
                    help="Read-only status samples, 1..50, inspect mode only")
     p.add_argument("--local-rearm", action="store_true",
                    help="Explicit operator USB rearm after qualified sensors and a catch tray")
     args = p.parse_args()
     if args.inspect:
+        if args.samples is None:
+            args.samples = 10
         if args.local_rearm or not 1 <= args.samples <= 50:
             p.error("Inspect needs 1..50 samples and never permits --local-rearm")
     else:
-        if args.samples != 10:
+        if args.samples is not None:
             p.error("--samples is for --inspect only")
         op = "rearm" if args.command == "rearm" else validate_command(args.command)
         if args.local_rearm and op in {"stop", "disarm", "halt"}:
