@@ -56,6 +56,7 @@ class RoomObservation:
     station_id: str = STATION
     sensor_ages_ms: dict[str, int] | None = field(default=None, repr=False, compare=False)
     soil_calibration: SoilCalibration | None = field(default=None, repr=False, compare=False)
+    sensor_deadlines: dict[str, float] = field(default_factory=dict, repr=False, compare=False)
 
 
 _pairs = make_unique_pairs_hook("Duplicate room station JSON property: ")
@@ -234,9 +235,11 @@ def fresh_room_summary(observation: RoomObservation, *, now: float) -> str | Non
             filtered[sensor] = {"valid": False}
             continue
         age_at_receipt = observation.sensor_ages_ms.get(sensor)
-        # Compare the exact host deadline before rounding can extend freshness.
-        if (age_at_receipt is None or now > observation.received_at
-                + (MAX_AGES_MS[sensor] - age_at_receipt) / 1000):
+        # Decoded conversions retain their exact bound; age-only observations
+        # have just their own receipt to anchor it.
+        if age_at_receipt is None or now > observation.sensor_deadlines.get(
+            sensor, observation.received_at + (MAX_AGES_MS[sensor] - age_at_receipt) / 1000,
+        ):
             filtered[sensor] = {"valid": False}
         else:
             filtered[sensor] = raw
@@ -256,7 +259,7 @@ class RoomStationDecoder:
         self._station_elapsed_ms = 0
         self._last_sensor_elapsed_ms: dict[str, int] = {}
         self._last_sensor_readings: dict[str, dict] = {}
-        self._last_sensor_receipts: dict[str, tuple[float, int]] = {}
+        self._sensor_deadlines: dict[str, float] = {}
         self._revoked_sensors: set[str] = set()
         self._first_received_at: float | None = None
         self._last_received_at: float | None = None
@@ -330,7 +333,7 @@ class RoomStationDecoder:
         # or an intervening invalid reading. Stage all updates atomically.
         sensor_elapsed_ms = self._last_sensor_elapsed_ms.copy()
         sensor_readings = self._last_sensor_readings.copy()
-        sensor_receipts = self._last_sensor_receipts.copy()
+        deadlines = self._sensor_deadlines.copy()
         revoked = self._revoked_sensors.copy()
         sensor_ages_ms: dict[str, int] = {}
         for sensor in SENSORS:
@@ -338,6 +341,7 @@ class RoomStationDecoder:
             if _valid_reading(sensor, reading, clock):
                 age = (clock - reading["sample_ms"]) & UINT32
                 acquired = elapsed_ms - age
+                deadline = float(now) + (MAX_AGES_MS[sensor] - age) / 1000
                 previous = sensor_elapsed_ms.get(sensor)
                 if previous is not None and acquired < previous:
                     raise ValueError(f"Backwards {sensor} acquisition clock")
@@ -349,22 +353,21 @@ class RoomStationDecoder:
                     if sensor in revoked:
                         readings[sensor] = {"valid": False}
                         continue
-                    # A cached conversion cannot become younger merely because
-                    # the station clock lags the Mac receipt clock.
-                    first_at, first_age = sensor_receipts[sensor]
-                    elapsed = min((float(now) - first_at) * 1000, MAX_AGES_MS[sensor] + 1)
-                    age = max(age, first_age + round(elapsed))
+                    # Variable transport delay can tighten a conversion's
+                    # deadline on any receipt, but never extend it.
+                    deadline = min(deadline, deadlines[sensor])
                 else:
                     # Returned observations contain mutable dictionaries/lists.
                     # Keep a detached witness even if a consumer edits them.
                     revoked.discard(sensor)
                     sensor_readings[sensor] = deepcopy(reading)
-                    sensor_receipts[sensor] = (float(now), age)
+                deadlines[sensor] = deadline
                 sensor_elapsed_ms[sensor] = acquired
-                if age > MAX_AGES_MS[sensor]:
+                if now > deadline:
                     readings[sensor] = {"valid": False}
                 else:
-                    sensor_ages_ms[sensor] = age
+                    remaining_ms = round((deadline - now) * 1000)
+                    sensor_ages_ms[sensor] = max(age, MAX_AGES_MS[sensor] - remaining_ms)
             else:
                 revoked.add(sensor)
         # Invalid frames never mutate counter fences. A USB reconnect must
@@ -376,7 +379,7 @@ class RoomStationDecoder:
         self._station_elapsed_ms = elapsed_ms
         self._last_sensor_elapsed_ms = sensor_elapsed_ms
         self._last_sensor_readings = sensor_readings
-        self._last_sensor_receipts = sensor_receipts
+        self._sensor_deadlines = deadlines
         self._revoked_sensors = revoked
         self._last_received_at = float(now)
         return RoomObservation(
@@ -384,6 +387,7 @@ class RoomStationDecoder:
             _summary(readings, self._soil_calibration),
             station_id=payload["station"],
             sensor_ages_ms=sensor_ages_ms,
+            sensor_deadlines={sensor: deadlines[sensor] for sensor in sensor_ages_ms},
             soil_calibration=self._soil_calibration,
         )
 

@@ -1522,6 +1522,39 @@ def test_cached_room_sample_cannot_renew_host_age(sensor, first_age, limit):
     assert recovered.sensor_ages_ms[sensor] == 0
 
 
+@pytest.mark.parametrize("sensor,marker", [
+    ("scd40", "630 ppm"), ("bme688", "100830 Pa"), ("ld2410c", "107 cm"),
+    ("amg8833", "Station thermal"), ("soil", "2048"),
+])
+def test_repeated_room_conversion_retains_earliest_deadline(sensor, marker):
+    from math import inf, nextafter
+
+    from desk_robot.room_station import MAX_AGES_MS, fresh_room_summary
+
+    def report(seq, received_at):
+        packet = frame(seq, 9000 + 1000 * seq)
+        readings = packet["readings"]
+        readings["soil"] = {"valid": True, "sample_ms": packet["at_ms"], "raw_adc": 2048}
+        if seq <= 3:
+            readings[sensor]["sample_ms"] = 10000 - (MAX_AGES_MS[sensor] - 2400)
+        return accept(packet, decoder=decoder, now=received_at)
+
+    # The second packet arrives promptly after a delayed first packet.
+    # A later delay must not revive the same reading from the first packet.
+    deadline = 11.01 + 1.4
+    for received in (deadline - 0.0004, deadline, deadline + 0.0004, 12.75):
+        decoder = RoomStationDecoder()
+        report(1, 10.64)
+        report(2, 11.01)
+        repeated = report(3, received)
+        assert repeated.readings[sensor]["valid"] is (received <= deadline)
+        if received <= deadline:
+            assert marker in fresh_room_summary(repeated, now=deadline)
+        later = fresh_room_summary(repeated, now=max(received, nextafter(deadline, inf)))
+        assert later and marker not in later
+        assert marker in fresh_room_summary(report(4, 13.01), now=13.01)
+
+
 @pytest.mark.parametrize("port", ["/dev/null", "/dev/../tmp/cu.test", "/dev/serial/by-id/usb"])
 def test_invalid_room_port_is_rejected_by_config_and_feed(port):
     robots = [RobotConfig(id="robot-01", name="Pip", token_env="A")]
