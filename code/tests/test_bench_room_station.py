@@ -438,9 +438,41 @@ def test_room_bench_requires_explicit_local_port_and_bounded_capture(port, secon
         capture(port, seconds=seconds)
 
 
+@pytest.mark.parametrize(("period_ms", "expected_count"), [
+    (1000, 3600), (1001, 3596), (1100, 3273), (1500, 2400),
+])
+def test_hour_distinguishes_uninterrupted_receipts_from_minimum_count(period_ms, expected_count):
+    from desk_robot.room_station import RoomObservation
+
+    class Feed:
+        rejected = callback_failures = 0
+
+        def __init__(self, port, on_observation):
+            self.on_observation = on_observation
+
+        def _read_port(self, running):
+            for index, stamp in enumerate(range(500, 3_600_000, period_ms)):
+                self.on_observation(RoomObservation(
+                    seq=index, at_ms=stamp, received_at=stamp / 1000,
+                    readings={name: {"valid": False} for name in SENSORS},
+                    summary="Synthetic USB frame",
+                ))
+
+    ticks = iter((0.0, 3600.0))
+    report = capture("/dev/cu.synthetic", seconds=3600, feed_factory=Feed, clock=ticks.__next__)
+    nominal = expected_count >= 3600
+    assert report["accepted_frames"] == expected_count
+    assert report["observed_frames_per_second"] == expected_count / 3600
+    assert report["one_hour_usb_uninterrupted"] is True
+    assert report["one_hour_minimum_frame_count_met"] is nominal
+    assert report["one_hour_usb_continuity_screen_pass"] is nominal
+    assert report["one_hour_failed_checks"] == ([] if nominal else ["minimum_frame_count"])
+
+
 @pytest.mark.parametrize("fault", [
     "none", "short_request", "short_run", "missing_frame", "sequence_gap",
     "duplicate_sequence", "extra_duplicate", "slow_receipt", "terminal_silence",
+    "startup_silence", "slight_overrun",
     "rejected_frame", "callback_failure", "serial_failure",
     "source_slow", "source_duplicate", "source_backward", "source_late",
     "source_rollover",
@@ -498,12 +530,23 @@ def test_one_hour_usb_continuity_screen_requires_complete_read_only_receipts(fau
     finished = 3599 if fault == "short_run" else (
         3602 if fault == "terminal_silence" else 3600
     )
-    ticks = iter((0.0, float(finished)))
+    if fault == "slight_overrun":
+        finished = 3600.5
+    ticks = iter((-1.1 if fault == "startup_silence" else 0.0, float(finished)))
     result = capture("/dev/cu.synthetic", seconds=duration,
                      feed_factory=Feed, clock=lambda: next(ticks))
     assert result["one_hour_usb_continuity_screen_pass"] is (
-        fault in ("none", "source_rollover")
+        fault in ("none", "source_rollover", "slight_overrun")
     )
+    if fault == "short_request":
+        assert "one_hour_failed_checks" not in result
+    elif fault == "slight_overrun":
+        assert result["observed_frames_per_second"] < 1
+        assert result["one_hour_failed_checks"] == []
+    elif fault in ("slow_receipt", "terminal_silence", "startup_silence"):
+        assert result["one_hour_failed_checks"] == ["bounded_silence"]
+    elif fault in ("sequence_gap", "duplicate_sequence", "extra_duplicate"):
+        assert "consecutive_sequences" in result["one_hour_failed_checks"]
     if fault in ("source_slow", "source_duplicate", "source_backward", "source_late"):
         assert result["station_report_cadence_consistent"] is False
         assert result["read_only_usb_sample_captured"] is True

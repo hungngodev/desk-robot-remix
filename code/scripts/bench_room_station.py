@@ -173,28 +173,46 @@ def _station_metrics(frames: _CaptureFrames) -> tuple[int, bool]:
     return missing, cadence
 
 
-def _one_hour_continuity_pass(
+def _one_hour_screen(
     seconds: float, frames: _CaptureFrames, timing: _ReceiveTiming,
     reader: RoomSerialFeed, error: str | None, missing: int, cadence: bool,
-) -> bool:
-    # Diagnostic only. This cannot qualify sensor accuracy, power or motion.
+) -> dict:
+    if seconds != 3600:
+        return {"one_hour_usb_continuity_screen_pass": False}
+
     sequence = frames.sequence
-    return (
-        seconds == 3600
-        and timing.elapsed >= 3600
-        and len(sequence) >= 3600
-        and missing == 0
+    checks = {
+        "full_duration": timing.elapsed >= 3600,
         # A repeated sequence ID can have zero missing sequences.
-        and all(((b - a) & 0xffffffff) == 1
-                for a, b in zip(sequence[:-1], sequence[1:], strict=True))
-        and not frames.capture_limit_exceeded
-        and reader.rejected == 0
-        and reader.callback_failures == 0
-        and error is None
-        and timing.consistent
-        and cadence
-        and timing.silence_bounded()
-    )
+        "consecutive_sequences": missing == 0 and all(
+            ((b - a) & 0xffffffff) == 1
+            for a, b in zip(sequence[:-1], sequence[1:], strict=True)
+        ),
+        "frame_budget": not frames.capture_limit_exceeded,
+        "no_rejections": reader.rejected == 0,
+        "no_callback_failures": reader.callback_failures == 0,
+        "no_serial_error": error is None,
+        "receive_clock": timing.consistent,
+        "source_cadence": cadence,
+        "bounded_silence": timing.silence_bounded(),
+    }
+    failed = [name for name, passed in checks.items() if not passed]
+    uninterrupted = not failed
+    count_met = len(sequence) >= 3600
+    if not count_met:
+        failed.append("minimum_frame_count")
+
+    # The observed rate is descriptive; the existing gate uses the count.
+    rate = None
+    if timing.consistent and _is_finite_number(timing.elapsed) and timing.elapsed > 0:
+        rate = len(sequence) / timing.elapsed
+    return {
+        "one_hour_usb_continuity_screen_pass": not failed,
+        "one_hour_usb_uninterrupted": uninterrupted,
+        "one_hour_minimum_frame_count_met": count_met,
+        "one_hour_failed_checks": failed,
+        "observed_frames_per_second": rate if _is_finite_number(rate) else None,
+    }
 
 
 def _milliseconds(value: float | None) -> float | None:
@@ -206,7 +224,6 @@ def _capture_report(
     reader: RoomSerialFeed, error: str | None,
 ) -> dict:
     missing, cadence = _station_metrics(frames)
-    continuity = _one_hour_continuity_pass(seconds, frames, timing, reader, error, missing, cadence)
     sequence = frames.sequence
     return {
         "station": STATION,
@@ -230,7 +247,7 @@ def _capture_report(
         "valid_sensor_frames": frames.sensor_counts,
         "new_sensor_acquisitions": frames.new_sensor_acquisitions,
         "reused_sensor_samples": frames.reused_sensor_samples,
-        "one_hour_usb_continuity_screen_pass": continuity,
+        **_one_hour_screen(seconds, frames, timing, reader, error, missing, cadence),
         "receive_clock_consistent": timing.consistent,
         "station_report_cadence_consistent": cadence,
         "read_only_usb_sample_captured": (
@@ -359,7 +376,11 @@ def save_private_bench_report(path: Path, report: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, help="Actual /dev/ USB serial port")
-    parser.add_argument("--seconds", type=float, default=60.0)
+    parser.add_argument(
+        "--seconds", type=float, default=60.0,
+        help="At 3600 seconds, require uninterrupted USB receipts and at least 3600 frames. "
+             "Observed frames per second is diagnostic only.",
+    )
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     try:
