@@ -1,6 +1,7 @@
 """Dock visual pose disclosure requires the original operator camera grant."""
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -144,6 +145,71 @@ async def test_revocation_before_scheduled_capture_never_calls_head(
     assert result["source"] == "camera_consent_revoked"
     assert result["pose"] is None
     assert calls == []
+
+
+@pytest.mark.parametrize("before", [["snapshot"], ["snapshot", "identity", "detect"]])
+@pytest.mark.parametrize(("regrant", "status"), [(False, 403), (True, 409)])
+def test_revoked_dock_metadata_never_starts(settings, tokens, monkeypatch, before, regrant, status):
+    settings.voice_vision_tools_enabled = True
+    grant = settings.camera_consent_generation
+    robot = settings.robots[0].id
+    calls = []
+
+    class Head:
+        async def snapshot(self):
+            calls.append("snapshot")
+            self.frame = b"\xff\xd8\xff\xd9", time.monotonic(), (13, 17, 31), 5
+            return self.frame
+
+        async def camera_identity(self, frame):
+            assert frame is self.frame
+            calls.append("identity")
+            return "OV5640"
+
+        async def dock_receipt_current(self, frame):
+            assert frame is self.frame
+            calls.append("source")
+
+    async def detect(*args, **kwargs):
+        calls.append("detect")
+
+    def revoke():
+        settings.voice_vision_tools_enabled = False
+        if regrant:
+            settings.voice_vision_tools_enabled = True
+
+    original = dock_runtime._bounded_head_reply
+
+    async def change_before_child(coro, **kwargs):
+        if calls == before and settings.camera_consent_generation == grant:
+            # The API listener queues cancellation behind the scheduled child.
+            asyncio.get_running_loop().call_soon(revoke)
+        return await original(coro, **kwargs)
+
+    monkeypatch.setattr(dock_runtime, "_bounded_head_reply", change_before_child)
+    monkeypatch.setattr(dock_runtime, "detect_bounded", detect)
+    monkeypatch.setattr(
+        dock_runtime, "load_real_dock_calibration",
+        lambda *a, **kw: (SimpleNamespace(camera_sensor_pid="OV5640"), 200),
+    )
+
+    async def noop():
+        pass
+
+    coord = SimpleNamespace(robot=settings.robot, heads={robot: Head()})
+    runtime = SimpleNamespace(coordinator=coord, start=noop, close=noop)
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    path = f"/v1/robots/{robot}/dock/observe"
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        response = client.get(path, headers=tool)
+        assert response.status_code == status and "pose" not in response.text
+        assert calls == before
+        settings.voice_vision_tools_enabled = True
+        calls.clear()
+        fresh = client.get(path, headers=tool)
+        assert fresh.status_code == 200
+        assert calls == ["snapshot", "identity", "detect", "source"]
+        assert not fresh.json()["motor_authorized"] and not fresh.json()["charging_authorized"]
 
 
 @pytest.mark.parametrize(("regrant", "status"), [(False, 403), (True, 409)])
