@@ -139,6 +139,7 @@ class Runtime:
                 settings, heads, scene, self.pet._vision_lock
             )
             self.pet.multimodal = self.multimodal
+            self.pet._vision_admission = self.multimodal._model_admission
             self.conversation.multimodal = self.multimodal
             # Qualified hardware exploration shares this SAME stream.
             # Never start a second capture loop when the body is driving.

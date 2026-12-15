@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Coroutine
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, TypeVar
 
 from .sensor_event_contract import is_finite_number
 
@@ -96,6 +96,9 @@ async def vision_lock_until(lock: asyncio.Lock, remaining: float):
         lock.release()
 
 
+_Result = TypeVar("_Result")
+
+
 class VisionCallAdmission:
     """One current model call plus at most one cancellation-resistant retiree.
 
@@ -106,36 +109,47 @@ class VisionCallAdmission:
     """
 
     def __init__(self) -> None:
-        self._tasks: set[asyncio.Task[str]] = set()
-        self._revoked_tasks: set[asyncio.Task[str]] = set()
+        # Charge the actual provider until it settles. Its bounded waiter may
+        # already own cancellation, including the cleanup after preemption.
+        self._tasks: dict[asyncio.Task[Any], asyncio.Task[Any]] = {}
+        self._revoked_tasks: set[asyncio.Task[Any]] = set()
 
-    def active(self) -> set[asyncio.Task[str]]:
+    def active(self) -> set[asyncio.Task[Any]]:
         return {task for task in self._tasks if not task.done()}
 
-    def revoke(self) -> set[asyncio.Task[str]]:
+    def revoke(self) -> set[asyncio.Task[Any]]:
         active = self.active()
         self._revoked_tasks.update(active)
         for task in active:
-            if not task.cancelling():
-                task.cancel()
+            owner = self._tasks[task]
+            if not owner.done() and not owner.cancelling():
+                owner.cancel()
         return active
 
-    def start(self, request: Callable[[], Coroutine[Any, Any, str]]) -> asyncio.Task[str]:
+    def start(
+        self, request: Callable[[], Coroutine[Any, Any, _Result]], *,
+        cancel_owner: asyncio.Task[Any] | None = None,
+    ) -> asyncio.Task[_Result]:
         if any(not task.done() for task in self._revoked_tasks):
             raise RuntimeError(
                 "Visual model capacity occupied by unfinished revoked call"
             )
         if len(self.active()) >= 2:
             raise RuntimeError("Visual model capacity occupied by unfinished calls")
-        task = asyncio.create_task(request())
-        self._tasks.add(task)
+        call = request()
+        try:
+            task = asyncio.create_task(call)
+        except BaseException:
+            call.close()
+            raise
+        self._tasks[task] = cancel_owner if cancel_owner is not None else task
         task.add_done_callback(self._retire)
         return task
 
-    def _retire(self, task: asyncio.Task[str]) -> None:
+    def _retire(self, task: asyncio.Task[Any]) -> None:
         try:
             if not task.cancelled():
                 task.exception()
         finally:
-            self._tasks.discard(task)
+            self._tasks.pop(task, None)
             self._revoked_tasks.discard(task)
