@@ -3603,3 +3603,67 @@ async def test_legacy_dialogue_carries_visual_question_provenance_and_blocks_sta
     assert settings.camera_consent_generation > consent_gen
     await conv.run(["robot-01", "robot-02"], "After regrant", 2)
     assert "A brass key by the cup" not in prompts[1]
+
+
+@pytest.mark.parametrize(("cue", "change", "retired"), [
+    ("asr", "advance", True), ("asr", "peer", False),
+    ("look", "disconnect", True), ("look", "advance", True),
+    ("asr", "invalid", True), ("clipped", "advance", False),
+])
+async def test_group_rechecks_only_rendered_voice_sources(settings, cue, change, retired):
+    from desk_robot.runtime import Runtime
+
+    settings.mode = "hardware"
+    settings.fleet_text_sharing_enabled = True
+    settings.voice_vision_tools_enabled = True
+    source, peer = "robot-01", "robot-02"
+    hub = CameraFrameHub([source, peer])
+    runtime = Runtime.__new__(Runtime)
+    runtime.multimodal = SimpleNamespace(hub=hub)
+    runtime._on_voice_generations({source: 1, peer: 2})
+    if cue == "asr":
+        hub.remember_heard(source, "asr-1", "violet drawer", time.monotonic(),
+                           voice_turn_generation=1)
+    else:
+        hub.remember_tool(source, "visual_look", "A key in the violet drawer", time.monotonic(),
+                          question="Where is my key?", voice_turn_generation=1,
+                          camera_consent_generation=settings.camera_consent_generation)
+
+    entered = asyncio.get_running_loop().create_future()
+    resume = asyncio.Event()
+
+    class Chat:
+        async def reply(self, history):
+            entered.set_result(history[-1]["content"])
+            await resume.wait()
+            return "A reply."
+
+    speaker = SimulatedSpeaker()
+    conv = Conversation(settings, Chat(), speaker)
+    conv.multimodal = runtime.multimodal
+    conv._voice_turn_generations_fn = lambda: runtime._voice_turn_generations
+    if cue == "clipped":
+        hub.notify(source, "safety_fault", time.monotonic(), detail="front_obstacle")
+        conv.coordinator_jobs = {1: SimpleNamespace(robot_id=source, kind="pickup", state="queued")}
+        conv.host_stop_state = lambda _: {
+            "blocked": True, "state": "unconfirmed", "source": "mac_coordinator_stop_tracker",
+        }
+    task = asyncio.create_task(conv.run([source, peer], "Discuss the desk", 1))
+    try:
+        prompt = await asyncio.wait_for(entered, 2)
+        runtime._on_voice_generations({
+            "advance": {source: 2, peer: 2}, "peer": {source: 1, peer: 3},
+            "disconnect": None, "invalid": {source: True, peer: 2},
+        }[change])
+    finally:
+        resume.set()
+
+    if retired:
+        with pytest.raises(RuntimeError, match="consent revoked"):
+            await task
+        assert not speaker.spoken and not conv.histories
+    else:
+        assert len(await task) == len(speaker.spoken) == 1
+    assert ("violet drawer" in prompt) == (cue != "clipped")
+    if cue == "clipped":
+        assert "safety fault" in prompt

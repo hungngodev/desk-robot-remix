@@ -14,7 +14,6 @@ from . import memory_worker
 from .brain_context import (
     _memory_label,
     active_job_timeline,
-    compose_brain_context,
     evidence_excerpt,
     host_stop_timeline,
 )
@@ -841,7 +840,7 @@ class Conversation:
         timeline = consent.filter_live_transcripts(
             timeline, now=time.monotonic(), robot_id=robot_id,
         )
-        return compose_brain_context([], [], timeline).interaction
+        return consent.render_interaction(timeline, robot_id=robot_id)
 
     async def run(
         self, robot_ids: list[str], topic: str, utterances: int | None = None,
