@@ -231,14 +231,17 @@ def _original_camera_jpegs(folder: Path) -> list[tuple[str, bytes]]:
             child_fd = os.open(part, flags, dir_fd=folder_fd)
             os.close(folder_fd)
             folder_fd = child_fd
-        names = sorted(
-            name for name in os.listdir(folder_fd)
-            if Path(name).suffix.lower() in (".jpg", ".jpeg")
-        )
+        names = []
+        with os.scandir(folder_fd) as entries:
+            for entry in entries:
+                if Path(entry.name).suffix.lower() in (".jpg", ".jpeg"):
+                    names.append(entry.name)
+                    if len(names) > 40:
+                        raise ValueError("Choose one session of at most 40 checkerboard JPEGs")
         if len(names) < 12:
             raise ValueError("Provide at least 12 original checkerboard JPEGs")
         originals = []
-        for name in names:
+        for name in sorted(names):
             try:
                 image_fd = os.open(
                     name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
@@ -254,7 +257,12 @@ def _original_camera_jpegs(folder: Path) -> list[tuple[str, bytes]]:
                 if not stat.S_ISREG(os.fstat(image.fileno()).st_mode):
                     raise ValueError("Original checkerboard JPEG must be a regular file")
                 # Limit reads before handing camera bytes to native OpenCV.
-                originals.append((name, image.read(3_000_001)))
+                blob = image.read(3_000_001)
+                if (not 100 <= len(blob) <= 3_000_000
+                        or not blob.startswith(b"\xff\xd8")
+                        or not blob.endswith(b"\xff\xd9")):
+                    raise ValueError("Invalid or oversized original JPEG: " + name)
+                originals.append((name, blob))
         return originals
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
@@ -307,10 +315,6 @@ def calibrate_images(folder: Path, *, columns: int, rows: int,
     views = []
     size = None
     for filename, blob in files:
-        if (not 100 <= len(blob) <= 3_000_000
-                or not blob.startswith(b"\xff\xd8")
-                or not blob.endswith(b"\xff\xd9")):
-            raise ValueError("Invalid or oversized original JPEG: " + filename)
         # JPEG byte size alone does not bound decoded pixel allocation.
         # Preserve the sensor's encoded pixel coordinate system, not EXIF
         # display rotations that OpenCV may apply automatically.

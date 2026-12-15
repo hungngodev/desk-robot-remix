@@ -306,6 +306,42 @@ def test_operator_recorded_calibration_identity_validation_before_cv2(
         )
 
 
+@pytest.mark.parametrize("case", ["full", "over_count", "oversized", "bad_marker"])
+def test_original_checkerboard_session_stops_at_first_invalid_input(tmp_path, monkeypatch, case):
+    module = fitter()
+    envelope = b"\xff\xd8" + b"x" * 96 + b"\xff\xd9"
+    names = [f"{i:02}.jpg" for i in range(40)]
+    for name in reversed(names):
+        (tmp_path / name).write_bytes(envelope)
+    (tmp_path / "notes.txt").touch()
+    if case == "over_count":
+        (tmp_path / "extra.JPEG").write_bytes(envelope)
+    elif case == "oversized":
+        with (tmp_path / names[0]).open("wb") as image:
+            image.write(b"\xff\xd8")
+            image.seek(2_999_999)
+            image.write(b"\xff\xd9")
+    elif case == "bad_marker":
+        (tmp_path / names[0]).write_bytes(b"x" * 100)
+
+    opened = []
+    original_open = module.os.open
+
+    def track_open(name, flags, **kwargs):
+        if not flags & module.os.O_DIRECTORY:
+            opened.append(name)
+        return original_open(name, flags, **kwargs)
+
+    monkeypatch.setattr(module.os, "open", track_open)
+    if case == "full":
+        assert module._original_camera_jpegs(tmp_path) == [(name, envelope) for name in names]
+    else:
+        error = "40" if case == "over_count" else "Invalid or oversized original JPEG: 00.jpg"
+        with pytest.raises(ValueError, match=error):
+            module._original_camera_jpegs(tmp_path)
+        assert opened == ([] if case == "over_count" else ["00.jpg"])
+
+
 @pytest.mark.parametrize("kind", ["linked_image", "linked_folder", "linked_ancestor"])
 def test_original_checkerboard_sources_reject_symlink_aliases(tmp_path, kind):
     """A copied or linked unrelated JPEG is not an original head capture."""
