@@ -321,9 +321,11 @@ class ProactiveEvidence:
     source_age_s: float = 0.0
     claim_max_age_s: float | None = None
     refresh_fuel: Callable[[], str | None] | None = None
+    room_current: Callable[[], bool] | None = None
 
     def sources_current(self) -> bool:
-        return all(check() for check in self.tool_permissions)
+        return ((self.room_current is None or self.room_current())
+                and all(check() for check in self.tool_permissions))
 
     def permitted(self) -> bool:
         if not self.sources_current():
@@ -5252,6 +5254,7 @@ class PetController:
                 "untrusted_text_not_instructions": True,
             })
         timeline = []
+        room_current = None
         camera_context_generation = None
         # A physical touch can still trigger curiosity after visual opt
         # out; it must not reuse the old opt-in ASR/camera/tool timeline.
@@ -5272,19 +5275,24 @@ class PetController:
                     # taking the conversational budget; do not let retained
                     # old camera/ASR traffic evict a new WROOM safety fault.
                     limit_arg = remaining if live_media_allowed else 16
-                    if "eligible" in inspect.signature(ordered).parameters:
-                        raw = ordered(
-                            robot_id, now, limit=limit_arg,
-                            eligible=lambda item: not (
-                                item.get("channel") == "tool"
-                                and item.get("kind") == "memory_recall"
-                            ),
-                        )
+
+                    def eligible(item: dict) -> bool:
+                        return not (item.get("channel") == "tool"
+                                    and item.get("kind") == "memory_recall")
+
+                    atomic = getattr(hub, "interaction_timeline_with_room_stamp", None)
+                    if callable(atomic):
+                        raw, stamp = atomic(robot_id, now, limit=limit_arg, eligible=eligible)
+                        if stamp is not None:
+                            room = next(item for item in raw
+                                        if item.get("channel") == "room_station")
+                            room_current = hub.room_cue(stamp, room["content"])
+                    elif "eligible" in inspect.signature(ordered).parameters:
+                        raw = ordered(robot_id, now, limit=limit_arg, eligible=eligible)
                     else:
                         raw = ordered(robot_id, now, limit=limit_arg)
-                    # Runtime only admits new station samples with opt-in,
-                    # but an older buffered one must also disappear on revoke.
-                    if not self.settings.room_station_context_enabled:
+                    if (not self.settings.room_station_context_enabled
+                            or (self.settings.mode == "hardware" and room_current is None)):
                         raw = [
                             item for item in raw
                             if item.get("channel") != "room_station"
@@ -5354,6 +5362,14 @@ class PetController:
             ),
         )
         if evidence is not None and self.multimodal is not None:
+            def bind_room(rows, interaction):
+                if room_current is None or evidence.room_current is not None:
+                    return
+                other = [item for item in rows if item.get("channel") != "room_station"]
+                if compose_brain_context((), (), other).interaction != interaction:
+                    evidence.room_current = room_current
+
+            bind_room(timeline, context.interaction)
             row = next((item for item in timeline if item.get("channel") == "tool"
                         and item.get("kind") == "sensor_telemetry"), None)
             if row is not None:
@@ -5368,7 +5384,9 @@ class PetController:
                             item if item is not row else {**item, "content": current}
                             for item in timeline if item is not row or current is not None
                         ]
-                        return compose_brain_context((), (), updated).interaction
+                        interaction = compose_brain_context((), (), updated).interaction
+                        bind_room(updated, interaction)
+                        return interaction
 
                     evidence.refresh_fuel = refresh_fuel
         return (
@@ -5680,6 +5698,7 @@ class PetController:
     async def _timely_proactive_model(
         self, call: Callable[[], Awaitable[_T]], *, offered_at: float,
         offered_continuous_at: float | None = None,
+        room_current: Callable[[], bool] | None = None,
     ) -> _T | None:
         """Bound a single local model inference to the remaining observation lifetime."""
         elapsed_s = PetController._observation_age_s(offered_at, offered_continuous_at)
@@ -5688,11 +5707,16 @@ class PetController:
         remaining = self.max_observation_age - elapsed_s
         if remaining <= 0:
             return None
+
+        async def admitted(check: Callable[[], bool]) -> _T | None:
+            # The USB source can retire between scheduling and the provider's first step.
+            return await call() if check() else None
+
         try:
             # Ollama or an alternate decision client may suppress cancellation;
             # its obsolete answer cannot retain this candidate past deadline.
             return await _bounded_head_reply(
-                call(), seconds=remaining,
+                admitted(room_current) if room_current is not None else call(), seconds=remaining,
                 timeout_message="Proactive decision deadline expired",
             )
         except TimeoutError:
@@ -5893,18 +5917,23 @@ class PetController:
         offered_continuous_at: float | None = None,
         scheduled_activity: bool,
         model_context_permitted: Callable[[], bool],
+        room_current: Callable[[], bool] | None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
     ) -> str | None:
         """Reply-only chat adapters, including the local simulator."""
         text = await PetController._timely_proactive_model(
             self,
             lambda: self.conversation.chat.reply(history),
+            room_current=room_current,
             offered_at=offered_at,
             offered_continuous_at=offered_continuous_at,
         )
         if text is None:
             state.suppressed += 1
-            state.last_initiative_suppression = "event_expired_during_reasoning"
+            state.last_initiative_suppression = (
+                "room_context_superseded" if room_current is not None and not room_current()
+                else "event_expired_during_reasoning"
+            )
             return None
         if proactive_battery_claim_violates_receipt(text, None):
             state.suppress_initiative("unverified_or_contradictory_battery_claim")
@@ -5948,6 +5977,7 @@ class PetController:
         if not callable(decide):
             return await PetController._generate_unstructured_proactive_line(
                 self, robot_id, state, history, offered_at=offered_at,
+                room_current=evidence.room_current,
                 offered_continuous_at=offered_continuous_at,
                 scheduled_activity=scheduled_activity,
                 model_context_permitted=model_context_permitted,
@@ -5968,12 +5998,17 @@ class PetController:
             choice = await PetController._timely_proactive_model(
                 self,
                 lambda tools=tools: decide(history, tools=tools),
+                room_current=evidence.room_current,
                 offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at,
             )
             if choice is None:
                 state.suppressed += 1
-                state.last_initiative_suppression = "event_expired_during_reasoning"
+                state.last_initiative_suppression = (
+                    "room_context_superseded"
+                    if evidence.room_current is not None and not evidence.room_current()
+                    else "event_expired_during_reasoning"
+                )
                 return None
             if choice["action"] != "inspect" or choice.get("tool") not in tools:
                 break
