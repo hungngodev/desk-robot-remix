@@ -44,9 +44,9 @@ def head_build(tmp_path):
     return code, build, sdk
 
 
-def run_build(code):
+def run_build(code, args=("--board", "sense")):
     return subprocess.run(
-        ["bash", str(code / "scripts/build_head.sh"), "--board", "sense"],
+        ["bash", str(code / "scripts/build_head.sh"), *args],
         capture_output=True, text=True, timeout=10, check=False,
     )
 
@@ -56,6 +56,39 @@ def assert_rejected(result, diagnostic):
     assert diagnostic in result.stderr
     assert "SDK_EXPORTED" not in result.stdout
     assert "BUILD_RAN" not in result.stdout
+
+
+@pytest.mark.parametrize("flag", ["-h", "--help"])
+def test_head_help_without_setup(tmp_path, flag):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(CODE / "scripts/build_head.sh", scripts / "build_head.sh")
+    result = run_build(tmp_path, [flag])
+    assert result.returncode == 0, result.stderr
+    for item in ("Usage:", "default: cores3", "modular", "sense", "waveshare", "--private",
+                 "-- --help"):
+        assert item in result.stdout
+    assert not (tmp_path / "firmware").exists()
+
+
+def test_head_help_skips_lock_and_sdk_but_still_validates_board(head_build):
+    code, build, _ = head_build
+    result = run_build(code, ["--board", "sense", "--private", "--help"])
+    assert result.returncode == 0 and "Usage:" in result.stdout
+    assert "SDK_EXPORTED" not in result.stdout and "BUILD_RAN" not in result.stdout
+    for args in (["--help", "--board"], ["--board", "unknown", "-h"]):
+        assert run_build(code, args).returncode == 2
+    assert not (build / "dependencies.lock").exists()
+
+
+def test_head_upstream_help_preserves_arguments_and_preflight(head_build):
+    code, build, _ = head_build
+    args = ["--board", "sense", "--", "--help", "--name", "two words"]
+    result = run_build(code, args)
+    assert result.returncode == 0 and "SDK_EXPORTED" in result.stdout
+    assert json.loads(result.stdout.splitlines()[-1])[-4:] == ["disabled", *args[3:]]
+    (build / "dependencies.lock").write_text("different\n")
+    assert_rejected(run_build(code, args), "Build dependency lock differs")
 
 
 @pytest.mark.parametrize(
