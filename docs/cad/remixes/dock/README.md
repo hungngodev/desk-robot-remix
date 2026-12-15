@@ -125,6 +125,10 @@ uv run --extra vision python scripts/generate_dock_tag.py --dock-id 1 --marker-i
 cd ..
 ```
 
+Use `--verify` to check an existing SVG or `--overwrite` to replace it, never
+both. The generator exits 0 on success. Invalid arguments, rejected tag data
+and file errors exit 2 with a diagnostic on stderr and no success message.
+
 ID 12 is a **candidate example**, not evidence of a qualified dock.
 `tag_assignments.json` now lists one distinct candidate AprilTag 36h11 marker
 for each of the five docks. Each manifest row contains `dock_id`, `beacon_id`

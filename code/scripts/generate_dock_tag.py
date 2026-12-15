@@ -265,14 +265,18 @@ def main() -> None:
     parser.add_argument("--marker-id", type=int, required=True)
     parser.add_argument("--assignments", type=Path, default=ASSIGNMENTS)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--verify", action="store_true")
-    parser.add_argument("--overwrite", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true")
+    mode.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
-    save_or_verify(
-        args.output, args.dock_id, args.marker_id,
-        assignments=args.assignments, verify=args.verify,
-        overwrite=args.overwrite,
-    )
+    try:
+        save_or_verify(
+            args.output, args.dock_id, args.marker_id,
+            assignments=args.assignments, verify=args.verify,
+            overwrite=args.overwrite,
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     print(
         "SVG source geometry verified. Physical print scale, "
         "camera calibration and real docking remain unqualified."
