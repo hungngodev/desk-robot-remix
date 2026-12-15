@@ -14,11 +14,7 @@ import json
 import math
 from pathlib import Path
 
-from desk_robot.json_strict import (
-    is_finite_number,
-    make_nonfinite_rejector,
-    make_unique_pairs_hook,
-)
+from desk_robot.json_strict import is_finite_number, loads_strict
 
 ROOT = Path(__file__).resolve().parents[2]
 CAD = ROOT / "docs/cad/remixes/one_robot_adapter_kit.scad"
@@ -85,6 +81,10 @@ def verify_source_contract() -> dict:
     }
 
 
+class _MeasurementError(ValueError):
+    """Rejected operator data, distinct from a broken CAD or firmware contract."""
+
+
 def evaluate(*, chassis_mount_above_desk_mm: float | None = None,
              measured_lens_above_desk_mm: float | None = None,
              optical_tilt_deg: float,
@@ -99,7 +99,7 @@ def evaluate(*, chassis_mount_above_desk_mm: float | None = None,
     # the slowest 5% of stopping trials. Accept only a separately named
     # observed worst-case distance with a nondecreasing bound.
     if (chassis_mount_above_desk_mm is None) == (measured_lens_above_desk_mm is None):
-        raise ValueError("Provide exactly one chassis datum or measured lens height")
+        raise _MeasurementError("Provide exactly one chassis datum or measured lens height")
     height_input = (measured_lens_above_desk_mm if measured_lens_above_desk_mm is not None
                     else chassis_mount_above_desk_mm)
     vals = (height_input, optical_tilt_deg,
@@ -107,14 +107,14 @@ def evaluate(*, chassis_mount_above_desk_mm: float | None = None,
             remaining_vision_or_sensor_latency_ms, measured_travel_speed_mm_s,
             engineering_margin_mm)
     if any(not _finite_real(v) for v in vals):
-        raise ValueError("Every geometry value must be a finite measured number")
+        raise _MeasurementError("Every geometry value must be a finite measured number")
     worst_supplied = measured_worst_stopping_distance_mm is not None
     if worst_supplied and (
             not _finite_real(measured_worst_stopping_distance_mm)
             or measured_worst_stopping_distance_mm <= 0
             or measured_worst_stopping_distance_mm <
             measured_p95_stopping_distance_mm):
-        raise ValueError("Worst observed stop must be positive, finite and at least p95")
+        raise _MeasurementError("Worst observed stop must be positive, finite and at least p95")
     if (height_input < 0
             or (measured_lens_above_desk_mm is not None and height_input == 0)
             # The forward cone extremity must intersect the floor. A beam
@@ -125,7 +125,7 @@ def evaluate(*, chassis_mount_above_desk_mm: float | None = None,
             or remaining_vision_or_sensor_latency_ms <= 0
             or measured_travel_speed_mm_s <= 0
             or engineering_margin_mm < 0):
-        raise ValueError("Invalid cliff sensor clearance or stopping envelope")
+        raise _MeasurementError("Invalid cliff sensor clearance or stopping envelope")
     baseline = verify_source_contract()
     if measured_lens_above_desk_mm is not None:
         height = measured_lens_above_desk_mm
@@ -166,7 +166,7 @@ def evaluate(*, chassis_mount_above_desk_mm: float | None = None,
             height, slant, nearest_slant, farthest_slant,
             rear_floor_setback, stopping, required_physical_lead,
             effective_lead)):
-        raise ValueError("Geometry computation overflowed its safe range")
+        raise _MeasurementError("Geometry computation overflowed its safe range")
     clearance_ok = leading_wheel_behind_sensor_mm > required_physical_lead
     return {
         **baseline,
@@ -220,17 +220,17 @@ def screen_planar_cliff_coverage(
               measured_worst_braking_mm, engineering_margin_mm,
               optical_tilt_deg, qualified_lateral_sensor_coverage_mm)
     if any(not _finite_real(x) for x in scalar):
-        raise ValueError("Motion, geometry and qualification inputs must be finite")
+        raise _MeasurementError("Motion, geometry and qualification inputs must be finite")
     if (track_width_mm <= 0 or chassis_mount_above_desk_mm < 0
             or not 0 <= optical_tilt_deg < 90 - ST_SYSTEM_FOV_DEG / 2
             or detection_latency_ms <= 0 or measured_worst_braking_mm <= 0
             or engineering_margin_mm < 0
             or qualified_lateral_sensor_coverage_mm < 0):
-        raise ValueError("Invalid differential drive dimensions or stop budget")
+        raise _MeasurementError("Invalid differential drive dimensions or stop budget")
     if (not isinstance(floor_sensor_points_mm, (list, tuple))
             or not isinstance(support_points_mm, (list, tuple))
             or len(floor_sensor_points_mm) != 4 or len(support_points_mm) < 3):
-        raise ValueError("Need four floor sensors and every supporting contact")
+        raise _MeasurementError("Need four floor sensors and every supporting contact")
     for point in [*support_points_mm, *floor_sensor_points_mm]:
         if (not isinstance(point, (list, tuple)) or len(point) != 2
                 or any(not _finite_real(c) for c in point)
@@ -238,14 +238,14 @@ def screen_planar_cliff_coverage(
                 # kilometre from its origin. This is input sanitation, not
                 # an assumed enclosure size or an optical clearance.
                 or any(abs(c) > 1_000_000 for c in point)):
-            raise ValueError("Each measured chassis point needs plausible finite x,y")
+            raise _MeasurementError("Each measured chassis point needs plausible finite x,y")
 
     # Four entries must represent four distinct mounted optical centers.
     # Repeated support points likewise cannot replace omitted contacts.
     if len(set(map(tuple, floor_sensor_points_mm))) != len(floor_sensor_points_mm):
-        raise ValueError("Duplicate floor sensor coordinates")
+        raise _MeasurementError("Duplicate floor sensor coordinates")
     if len(set(map(tuple, support_points_mm))) != len(support_points_mm):
-        raise ValueError("Duplicate support contact coordinates")
+        raise _MeasurementError("Duplicate support contact coordinates")
 
     baseline = verify_source_contract()
     h = (chassis_mount_above_desk_mm
@@ -275,18 +275,18 @@ def screen_planar_cliff_coverage(
     if (not math.isfinite(fov_rear_setback)
             or not math.isfinite(nominal_lateral_radius)
             or qualified_lateral_sensor_coverage_mm > nominal_lateral_radius):
-        raise ValueError("Cliff optical coverage exceeds finite manufacturer geometry")
+        raise _MeasurementError("Cliff optical coverage exceeds finite manufacturer geometry")
     v = (left_wheel_mm_s + right_wheel_mm_s) / 2
     omega = (right_wheel_mm_s - left_wheel_mm_s) / track_width_mm
     if not math.isfinite(v) or not math.isfinite(omega):
-        raise ValueError("Differential wheel speed overflow")
+        raise _MeasurementError("Differential wheel speed overflow")
     cases = []
     active = 0
     for index, (x, y) in enumerate(support_points_mm):
         dx_dt, dy_dt = v - omega * y, omega * x
         speed = math.hypot(dx_dt, dy_dt)
         if not math.isfinite(speed):
-            raise ValueError("Support contact speed overflow")
+            raise _MeasurementError("Support contact speed overflow")
         if speed == 0:
             cases.append({"support_index": index, "motion_mm_s": 0.0,
                           "requires_cliff_coverage": False, "covered": True})
@@ -301,13 +301,13 @@ def screen_planar_cliff_coverage(
         ]
         best_lead = max(projected_leads) if projected_leads else None
         if any(not math.isfinite(lead) for lead in projected_leads):
-            raise ValueError("Projected floor sensor lead overflow")
+            raise _MeasurementError("Projected floor sensor lead overflow")
         required = (measured_worst_braking_mm + engineering_margin_mm
                     + speed * detection_latency_ms / 1000
                     + fov_rear_setback)
         if not all(math.isfinite(z) for z in
                    (speed, required, fov_rear_setback)):
-            raise ValueError("Turning geometry or latency overflow")
+            raise _MeasurementError("Turning geometry or latency overflow")
         cases.append({
             "support_index": index, "motion_mm_s": speed,
             "requires_cliff_coverage": True,
@@ -316,7 +316,7 @@ def screen_planar_cliff_coverage(
             "covered": best_lead is not None and best_lead > required,
         })
     if active == 0:
-        raise ValueError("Evaluate a moving command, not a stationary robot")
+        raise _MeasurementError("Evaluate a moving command, not a stationary robot")
     return {
         "body_translation_mm_s": v,
         "body_turn_rate_rad_s": omega,
@@ -351,18 +351,18 @@ def screen_floor_mounts(records: object) -> dict:
     low, high = baseline["firmware_valid_min_mm"], baseline["firmware_valid_max_mm"]
     expected = set(range(4))
     if not isinstance(records, list):
-        raise ValueError("Floor mount measurements must be a list")
+        raise _MeasurementError("Floor mount measurements must be a list")
     checks = {}
     for record in records:
         if not isinstance(record, dict) or set(record) != set(floor_mount_template()[0]):
-            raise ValueError(
+            raise _MeasurementError(
                 "Each floor mount requires channel, lens_height_mm, tilt_deg, min_mm, max_mm"
             )
         channel = record["channel"]
         if type(channel) is not int or channel not in expected:
-            raise ValueError(f"Invalid downward floor sensor channel: {channel!r}")
+            raise _MeasurementError(f"Invalid downward floor sensor channel: {channel!r}")
         if channel in checks:
-            raise ValueError(f"Duplicate floor sensor channel {channel}")
+            raise _MeasurementError(f"Duplicate floor sensor channel {channel}")
         height, tilt = record["lens_height_mm"], record["tilt_deg"]
         lo, hi = record["min_mm"], record["max_mm"]
         failures = []
@@ -417,15 +417,11 @@ def planar_measurement_template() -> dict:
     }
 
 
-_unique_planar_fields = make_unique_pairs_hook("Duplicate planar measurement field: ")
-_reject_planar_constant = make_nonfinite_rejector("Nonfinite planar measurement: ")
-
-
 def screen_planar_record(record: object) -> dict:
     if (not isinstance(record, dict)
             or set(record) != {"coordinate_frame", *PLANAR_MEASUREMENT_FIELDS}
             or record["coordinate_frame"] != PLANAR_COORDINATE_FRAME):
-        raise ValueError("Exact planar measurement fields and body frame required")
+        raise _MeasurementError("Exact planar measurement fields and body frame required")
     return {
         "coordinate_frame": PLANAR_COORDINATE_FRAME,
         **screen_planar_cliff_coverage(**{
@@ -434,8 +430,29 @@ def screen_planar_record(record: object) -> dict:
     }
 
 
+def _read_measurements(path: Path, mode: str):
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise _MeasurementError(f"Cannot read file ({exc.strerror})") from exc
+    except UnicodeDecodeError as exc:
+        raise _MeasurementError("Expected UTF-8 JSON") from exc
+    try:
+        return loads_strict(
+            raw, duplicate_prefix=f"Duplicate {mode} measurement field: ",
+            nonfinite_prefix=f"Nonfinite {mode} measurement: ",
+        )
+    except json.JSONDecodeError as exc:
+        raise _MeasurementError(f"Invalid JSON at line {exc.lineno}, column {exc.colno}") from exc
+    except ValueError as exc:
+        raise _MeasurementError(str(exc)) from exc
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Exit 2 for invalid inputs. Exit 0 prints JSON even when a paper check fails.",
+    )
     planar = parser.add_mutually_exclusive_group()
     planar.add_argument("--planar-template", action="store_true",
                         help="Print blank measurements for one wheel command")
@@ -462,45 +479,44 @@ def main():
     scalar = (args.mount_above_desk_mm, args.lens_above_desk_mm, args.tilt_deg,
               args.sensor_ahead_of_wheel_mm, args.measured_worst_stopping_mm,
               args.latency_ms, args.speed_mm_s)
-    if args.floor_mount_template or args.floor_mount_measurements is not None:
-        if any(value is not None for value in scalar):
-            parser.error("Do not mix floor lane and straight-drive measurements")
-        if args.floor_mount_template:
-            print(json.dumps(floor_mount_template(), indent=2))
+    mode = "straight-drive"
+    try:
+        if args.floor_mount_template or args.floor_mount_measurements is not None:
+            mode = "floor-mount"
+            if any(value is not None for value in scalar):
+                parser.error("Do not mix floor lane and straight-drive measurements")
+            if args.floor_mount_template:
+                result = floor_mount_template()
+            else:
+                result = screen_floor_mounts(
+                    _read_measurements(args.floor_mount_measurements, mode)
+                )
+        elif args.planar_template or args.planar_measurements is not None:
+            mode = "planar"
+            if any(value is not None for value in scalar):
+                parser.error("Do not mix planar and straight-drive measurements")
+            if args.planar_template:
+                result = planar_measurement_template()
+            else:
+                result = screen_planar_record(_read_measurements(args.planar_measurements, mode))
         else:
-            record = json.loads(
-                args.floor_mount_measurements.read_text(encoding="utf-8"),
-                object_pairs_hook=_unique_planar_fields,
-                parse_constant=_reject_planar_constant,
+            if ((args.mount_above_desk_mm is None and args.lens_above_desk_mm is None)
+                    or any(value is None for value in scalar[2:])):
+                parser.error("A height and all five other straight-drive measurements are required")
+            result = evaluate(
+                chassis_mount_above_desk_mm=args.mount_above_desk_mm,
+                measured_lens_above_desk_mm=args.lens_above_desk_mm,
+                optical_tilt_deg=args.tilt_deg,
+                leading_wheel_behind_sensor_mm=args.sensor_ahead_of_wheel_mm,
+                measured_p95_stopping_distance_mm=args.measured_worst_stopping_mm,
+                measured_worst_stopping_distance_mm=args.measured_worst_stopping_mm,
+                remaining_vision_or_sensor_latency_ms=args.latency_ms,
+                measured_travel_speed_mm_s=args.speed_mm_s,
             )
-            print(json.dumps(screen_floor_mounts(record), indent=2))
-        return
-    if args.planar_template or args.planar_measurements is not None:
-        if any(value is not None for value in scalar):
-            parser.error("Do not mix planar and straight-drive measurements")
-        if args.planar_template:
-            print(json.dumps(planar_measurement_template(), indent=2))
-        else:
-            record = json.loads(
-                args.planar_measurements.read_text(encoding="utf-8"),
-                object_pairs_hook=_unique_planar_fields,
-                parse_constant=_reject_planar_constant,
-            )
-            print(json.dumps(screen_planar_record(record), indent=2))
-        return
-    if ((args.mount_above_desk_mm is None and args.lens_above_desk_mm is None)
-            or any(value is None for value in scalar[2:])):
-        parser.error("A height and all five other straight-drive measurements are required")
-    print(json.dumps(evaluate(
-        chassis_mount_above_desk_mm=args.mount_above_desk_mm,
-        measured_lens_above_desk_mm=args.lens_above_desk_mm,
-        optical_tilt_deg=args.tilt_deg,
-        leading_wheel_behind_sensor_mm=args.sensor_ahead_of_wheel_mm,
-        measured_p95_stopping_distance_mm=args.measured_worst_stopping_mm,
-        measured_worst_stopping_distance_mm=args.measured_worst_stopping_mm,
-        remaining_vision_or_sensor_latency_ms=args.latency_ms,
-        measured_travel_speed_mm_s=args.speed_mm_s,
-    ), indent=2))
+    except _MeasurementError as exc:
+        # Keep raw duplicate keys and malformed channel values out of the diagnostic.
+        parser.error(f"{mode}: {str(exc).partition(':')[0]}")
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

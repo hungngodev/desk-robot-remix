@@ -345,12 +345,12 @@ def test_planar_cli_matches_function_and_preserves_physical_hold(tmp_path):
         [*cmd, "--planar-measurements", str(path)],
         capture_output=True, text=True,
     )
-    assert wrong.returncode != 0
+    assert wrong.returncode == 2 and not wrong.stdout
     mixed = subprocess.run(
         [*cmd, "--planar-template", "--tilt-deg", "0"],
         capture_output=True, text=True,
     )
-    assert mixed.returncode != 0
+    assert mixed.returncode == 2 and not mixed.stdout
     duplicate = json.dumps(record).replace(
         '"track_width_mm": 100.0', '"track_width_mm": 100.0, "track_width_mm": 80.0'
     )
@@ -359,8 +359,48 @@ def test_planar_cli_matches_function_and_preserves_physical_hold(tmp_path):
         [*cmd, "--planar-measurements", str(path)],
         capture_output=True, text=True,
     )
-    assert rejected.returncode != 0
+    assert rejected.returncode == 2 and not rejected.stdout
     assert "Duplicate planar measurement field" in rejected.stderr
+
+
+@pytest.mark.parametrize("mode", ["planar", "floor-mount"])
+@pytest.mark.parametrize("payload,reason", [
+    ("missing", "Cannot read"),
+    ("directory", "Cannot read"),
+    (bytes([255]), "UTF-8"),
+    (b"[", "JSON"),
+    (b'{"private-key":1,"private-key":2}', "Duplicate"),
+    (b'{"x":NaN}', "Nonfinite"),
+    (b"{}", "measurement"),
+])
+def test_measurement_cli_errors(tmp_path, mode, payload, reason):
+    import subprocess
+    import sys
+
+    path = tmp_path if payload == "directory" else tmp_path / "private-file.json"
+    if isinstance(payload, bytes):
+        path.write_bytes(payload)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), f"--{mode}-measurements", str(path)],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 2 and not result.stdout
+    assert "Traceback" not in result.stderr and "private-" not in result.stderr
+    message = result.stderr.splitlines()[-1]
+    assert mode in message and reason in message
+
+
+@pytest.mark.parametrize("failure", [ValueError, OSError])
+def test_measurement_cli_preserves_source_failures(tmp_path, monkeypatch, failure):
+    def broken_source():
+        raise failure("source check failed")
+
+    path = tmp_path / "floor.json"
+    path.write_text("[]", encoding="utf-8")
+    monkeypatch.setattr("sys.argv", [SCRIPT.name, "--floor-mount-measurements", str(path)])
+    monkeypatch.setattr(tool, "verify_source_contract", broken_source)
+    with pytest.raises(failure, match="source check failed"):
+        tool.main()
 
 
 def test_legacy_straight_drive_cli_remains_available():
@@ -492,6 +532,9 @@ def test_measured_lens_cli_preserves_datum_and_rejects_conflicts():
     completed = subprocess.run(cmd, capture_output=True, text=True, check=True)
     assert json.loads(completed.stdout) == evaluate(
         chassis_mount_above_desk_mm=None, measured_lens_above_desk_mm=35)
+    invalid = subprocess.run([*cmd[:-1], "0"], capture_output=True, text=True)
+    assert invalid.returncode == 2 and not invalid.stdout
+    assert "stopping envelope" in invalid.stderr and "Traceback" not in invalid.stderr
     for conflicting in (["--mount-above-desk-mm", "20"], ["--planar-template"],
                         ["--floor-mount-template"]):
         rejected = subprocess.run([*cmd, *conflicting], capture_output=True, text=True)
