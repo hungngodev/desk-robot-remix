@@ -133,20 +133,22 @@ def test_documented_address_is_one_argument_or_fails_closed(
     assert variable in result.stderr
 
 @pytest.mark.parametrize(
-    ("script", "seconds", "filename"),
+    ("script", "seconds", "filename", "combined"),
     [
-        ("bench_head_camera.py", 60, "sense-camera-bench-local.json"),
-        ("bench_head_privacy.py", 15, "sense-boot-privacy-local.json"),
-        ("bench_head_audio.py", 60, "sense-aec-reference-local.json"),
+        ("bench_head_camera.py", 60, "head-bench/sense-camera-bench-local.json", False),
+        ("bench_head_camera.py", 60, "head_camera_trial.json", True),
+        ("bench_head_privacy.py", 15, "head-bench/sense-boot-privacy-local.json", False),
+        ("bench_head_audio.py", 60, "head-bench/sense-aec-reference-local.json", False),
     ],
 )
 def test_documented_sense_bench_cli_and_private_report(
-    tmp_path, monkeypatch, script, seconds, filename,
+    tmp_path, monkeypatch, script, seconds, filename, combined,
 ):
     code = tmp_path / "code"
     code.mkdir()
     script = f"scripts/{script}"
-    command = shell_block("code/firmware/head/sense/README.md", script)
+    guide = "docs/guides/modular-head.md" if combined else "code/firmware/head/sense/README.md"
+    command = shell_block(guide, script)
     # The real shell expands the documented arguments, but never starts uv.
     result = subprocess.run(
         ["bash", "-c", 'set -e\nuv() { printf "%s\\n" "$@"; }\n' + command],
@@ -164,11 +166,13 @@ def test_documented_sense_bench_cli_and_private_report(
     if script == "scripts/bench_head_camera.py":
         assert parsed["stream"] is True
         assert parsed["status_period"] == 0.2
+        assert parsed["score_motion"] is combined
+        assert parsed["require_audio_activity"] is combined
 
     report = parsed["report"]
     # Exercise the actual privacy guard, not merely argparse acceptance.
     module.preflight_private_report(report)
-    assert report == Path("data/private/head-bench") / filename
+    assert report == Path("data/private") / filename
     assert report.parent.stat().st_mode & 0o777 == 0o700
     assert not report.exists()
     with pytest.raises(ValueError, match="parent traversal"):

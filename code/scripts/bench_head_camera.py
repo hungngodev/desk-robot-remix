@@ -112,18 +112,23 @@ def summarize(values: list[float]) -> dict:
     }
 
 
-def _camera_window_audio_delta(
-    samples: list[tuple[float, float, dict]], first: float | None, last: float | None,
-) -> tuple[int, dict | None]:
-    """Only count codec reads whose entire request interval lies inside video."""
-    if first is None or last is None or first >= last:
-        return 0, None
-    inside = [sample for begin, end, sample in samples if first <= begin <= end <= last]
-    if len(inside) < 2:
-        return len(inside), None
-    return len(inside), {
-        key: inside[-1][key] - inside[0][key] for key in CONCURRENT_AUDIO_COUNTERS
-    }
+def _audio_progress(
+    samples: list[tuple[float, float, dict]], *,
+    window: tuple[float | None, float | None] | None = None,
+) -> tuple[int, dict | None, float | None]:
+    """Aggregate counters and receipt-to-receipt span, not duration of activity."""
+    if window is not None:
+        first, last = window
+        if first is None or last is None or first >= last:
+            return 0, None, None
+        # Only include polls whose entire request lies inside the camera window.
+        samples = [poll for poll in samples if first <= poll[0] <= poll[1] <= last]
+    if len(samples) < 2:
+        return len(samples), None, None
+    _, start, before = samples[0]
+    _, end, after = samples[-1]
+    delta = {key: after[key] - before[key] for key in CONCURRENT_AUDIO_COUNTERS}
+    return len(samples), delta, round(1000 * (end - start), 1)
 
 
 def _camera_identity(head) -> tuple[int, int, int]:
@@ -428,16 +433,10 @@ class _BenchRun:
         return audio_reference, audio_reference_error
 
     def _audio_report(self, audio_reference, audio_reference_error):
-        concurrent_audio_delta = None
-        if len(self.concurrent_audio_samples) >= 2:
-            first = self.concurrent_audio_samples[0][2]
-            last = self.concurrent_audio_samples[-1][2]
-            concurrent_audio_delta = {
-                key: last[key] - first[key]
-                for key in CONCURRENT_AUDIO_COUNTERS
-            }
-        window_count, window_delta = _camera_window_audio_delta(
-            self.concurrent_audio_samples, self.camera_window_first, self.camera_window_last,
+        count, concurrent_audio_delta, span = _audio_progress(self.concurrent_audio_samples)
+        window_count, window_delta, window_span = _audio_progress(
+            self.concurrent_audio_samples,
+            window=(self.camera_window_first, self.camera_window_last),
         )
         # AEC samples from a different Sense boot cannot witness activity
         # alongside these camera frames, even when both counter sets advance.
@@ -447,17 +446,14 @@ class _BenchRun:
             and self.concurrent_audio_samples[0][2]["boot"] in camera_boots
         )
         return {
-            "concurrent_audio_samples": len(self.concurrent_audio_samples),
+            "concurrent_audio_samples": count,
             "concurrent_audio_errors": self.concurrent_audio_errors[:20],
             "concurrent_audio_counter_delta": concurrent_audio_delta,
             "camera_window_audio_samples": window_count,
             "camera_window_audio_counter_delta": window_delta,
             "concurrent_audio_boot_matches_camera": audio_boot_matches_camera,
-            "concurrent_audio_mac_span_ms": (
-                round(1000 * (
-                    self.concurrent_audio_samples[-1][1] - self.concurrent_audio_samples[0][1]
-                ), 1) if len(self.concurrent_audio_samples) >= 2 else None
-            ),
+            "concurrent_audio_mac_span_ms": span,
+            "camera_window_audio_mac_span_ms": window_span,
             "concurrent_audio_driver_activity_observed": (
                 self.stream and concurrent_audio_delta is not None
                 and not self.concurrent_audio_errors
@@ -565,8 +561,11 @@ async def main() -> int:
         "--score-motion", action="store_true",
         help="Instrument 1 FPS camera contrast/motion scores without storing images",
     )
-    parser.add_argument("--require-audio-activity", action="store_true",
-                        help="Also require actual PDM/I2S counter progress throughout MJPEG")
+    parser.add_argument(
+        "--require-audio-activity", action="store_true",
+        help="Require aggregate microphone and speaker counter progress within the MJPEG "
+             "receipt window, not continuous activity or verified playback",
+    )
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     # Real A9 qualification always requires continuous consented MJPEG.

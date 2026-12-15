@@ -124,14 +124,15 @@ def test_audio_request_window_brackets_reject_disjoint_or_straddling_samples():
         (4.5, 5.5, _counters(20)),  # finishes after last accepted JPEG
         (6.0, 6.5, _counters(30)),
     ]
-    count, delta = bench_2._camera_window_audio_delta(samples, 1.0, 5.0)
+    count, delta, span = bench_2._audio_progress(samples, window=(1.0, 5.0))
     assert count == 2
+    assert span == 1000
     assert delta == _counters(0)
-    assert bench_2._camera_window_audio_delta(samples, None, 5.0) == (0, None)
-    assert bench_2._camera_window_audio_delta(samples, 1.0, 2.0) == (0, None)
-    assert bench_2._camera_window_audio_delta(samples, 1.0, 3.0) == (1, None)
+    assert bench_2._audio_progress(samples, window=(None, 5.0)) == (0, None, None)
+    assert bench_2._audio_progress(samples, window=(1.0, 2.0)) == (0, None, None)
+    assert bench_2._audio_progress(samples, window=(1.0, 3.0)) == (1, None, None)
     samples[3] = (3.0, 3.5, _counters(15))
-    assert bench_2._camera_window_audio_delta(samples, 1.0, 5.0) == (2, _counters(5))
+    assert bench_2._audio_progress(samples, window=(1.0, 5.0)) == (2, _counters(5), 1000)
 
 
 def test_audio_request_window_includes_exact_boundaries_and_rejects_reversed_intervals():
@@ -141,13 +142,43 @@ def test_audio_request_window_includes_exact_boundaries_and_rejects_reversed_int
         (3.5, 3.0, _counters(15)),  # reversed request clock is not
         (4.75, 5.0, _counters(20)),
     ]
-    assert bench_2._camera_window_audio_delta(samples, 1.0, 5.0) == (3, _counters(10))
+    assert bench_2._audio_progress(samples, window=(1.0, 5.0)) == (3, _counters(10), 3750)
 
 
 def test_audio_request_window_requires_two_distinct_camera_receipt_times():
     samples = [(2.0, 2.0, _counters(10)), (2.0, 2.0, _counters(20))]
-    for first, last in ((None, 2.0), (2.0, None), (2.0, 2.0), (3.0, 1.0)):
-        assert bench_2._camera_window_audio_delta(samples, first, last) == (0, None)
+    for first, last in ((None, None), (None, 2.0), (2.0, None), (2.0, 2.0), (3.0, 1.0)):
+        assert bench_2._audio_progress(samples, window=(first, last)) == (0, None, None)
+
+
+@pytest.mark.parametrize("mic, speaker", [
+    ((2,), (2,)), ((4,), (4,)), ((6,), (6,)),  # One brief early, middle or late pulse.
+    ((2, 4, 6), (2, 4, 6)), ((2,), (6,)),     # Distributed or disjoint progress.
+    ((), ()), ((3,), ()), ((), (4,)),
+])
+def test_camera_window_reports_aggregate_progress_not_continuous_activity(mic, speaker):
+    run = bench_2._BenchRun(None, "robot-01", 8, 1, 0.2, stream=True, score_motion=False)
+    run.camera_window_first, run.camera_window_last = 1, 6.5
+    run.seen_camera_identities.add((7, 1, 1))
+    run.camera_sizes.append(100)
+    run.status_times.append(0.01)
+    for tick in range(8):
+        sample = {
+            **_counters(0), "boot": 7,
+            "microphone_frames_read": sum(step <= tick for step in mic),
+            "speaker_frames_accepted": sum(step <= tick for step in speaker),
+        }
+        run.concurrent_audio_samples.append((tick, tick + 0.5, sample))
+
+    report = run.report(8, None, None)
+    assert report["concurrent_audio_mac_span_ms"] == 7000
+    assert report["camera_window_audio_samples"] == 6
+    assert report["camera_window_audio_mac_span_ms"] == 5000
+    delta = report["camera_window_audio_counter_delta"]
+    assert delta["microphone_frames_read"] == len(mic)
+    assert delta["speaker_frames_accepted"] == len(speaker)
+    assert bench_2.bench_passed(report, require_audio=True) is bool(mic and speaker)
+    assert bench_2.bench_passed(report, require_audio=False)
 
 
 async def test_pre_camera_codec_activity_cannot_pass_combined_bench():
