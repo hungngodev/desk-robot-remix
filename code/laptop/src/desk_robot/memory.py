@@ -109,8 +109,7 @@ def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
         # no searchable terms must go through normal no-match handling.
         if not text[wrapper.end(wrapper.lastgroup):].strip(" ?!.,"):
             return wrapper.lastgroup, None
-        if wrapper.lastgroup == "human":
-            return "human", query
+        return wrapper.lastgroup, query
     return None, query
 
 
@@ -1576,7 +1575,7 @@ class MemoryStore:
             raise ValueError("Unknown robot memory identity")
         if type(own_only) is not bool:
             raise ValueError("own_only must be a bool")
-        if speech_scope not in (None, "human"):
+        if speech_scope not in (None, "human", "conversation"):
             raise ValueError("Invalid speech scope")
         min_observed, before_observed = _validate_time_bounds(since, until)
         _validate_memory_text(query, 240, "Bounded memory question and limit required")
@@ -1596,9 +1595,11 @@ class MemoryStore:
                        WHERE memories_fts MATCH ? AND m.witnessed=1 AND m.source_robot=?
                        AND m.kind NOT IN (?,?,?)
                        AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
-                       AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
+                       AND (? IS NULL OR m.kind='heard_human'
+                            OR (? AND m.kind IN ('own_utterance','peer_utterance'))) LIMIT 250""",
                     (expression, robot_id, *PEER_MEMORY_KINDS,
-                     min_observed, before_observed, before_observed, speech_scope),
+                     min_observed, before_observed, before_observed, speech_scope,
+                     speech_scope == "conversation"),
                 ).fetchall()
             else:
                 rows = db.execute(
@@ -1609,8 +1610,10 @@ class MemoryStore:
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ?
                        AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
-                       AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
-                    (expression, min_observed, before_observed, before_observed, speech_scope),
+                       AND (? IS NULL OR m.kind='heard_human'
+                            OR (? AND m.kind IN ('own_utterance','peer_utterance'))) LIMIT 250""",
+                    (expression, min_observed, before_observed, before_observed, speech_scope,
+                     speech_scope == "conversation"),
                 ).fetchall()
         rows = _filter_heard_human_rows(rows, expression)
         return _rank_search_rows(
