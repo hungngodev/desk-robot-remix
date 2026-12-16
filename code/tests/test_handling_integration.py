@@ -223,6 +223,58 @@ async def test_body_poll_counts_transport_age_before_handling_memory(tmp_path):
         await pet.close()
 
 
+@pytest.mark.parametrize(
+    "age_ms, transit, admission, expected",
+    [(20, 0.05, 0.08, 1), (75, 0.0625, 0.0625, 1), (76, 0.0625, 0.0625, 0)],
+)
+async def test_body_poll_charges_imu_admission_once(
+    tmp_path, monkeypatch, age_ms, transit, admission, expected,
+):
+    from desk_robot import pet as pet_module
+
+    settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    settings.mode = "hardware"
+    memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
+    conversation = Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory)
+    awake = continuous = 100.0
+    arrived = False
+
+    async def read_body():
+        nonlocal awake, continuous, arrived
+        awake += transit
+        continuous += transit
+        arrived = True
+        return frame
+
+    def read_continuous():
+        nonlocal continuous, arrived
+        stamp = continuous
+        if arrived:
+            # Suspend right after the receipt clock pair, before IMU admission.
+            arrived = False
+            continuous += admission
+        return stamp
+
+    clock = SimpleNamespace(monotonic=lambda: awake, time=pet_module.time.time)
+    monkeypatch.setattr(pet_module, "time", clock)
+    monkeypatch.setattr(pet_module, "continuous_monotonic", read_continuous)
+    pet = PetController(
+        settings, {"robot-01": SimpleNamespace(status=read_body)}, conversation, memory, NoneVision(),
+    )
+    state = pet.states["robot-01"]
+    state.enabled = state.quiet = True
+    try:
+        for acc in [(0, 0, 16384)] * 8 + [(12551, 0, 10531)] * 2:
+            frame = status(acc=acc)
+            frame["robot_id"] = "robot-01"
+            frame["motor"] = {"m0": frame.pop("left"), "m1": frame.pop("right")}
+            frame["imu"]["age_ms"] = age_ms
+            await pet._touch_from_body("robot-01", state.generation)
+        assert [item.kind for item in memory.recent("robot-01")] == ["handling_tilt"] * expected
+    finally:
+        await pet.close()
+
+
 async def test_drx062_fault_handling_discrimination_in_active_dialogue_without_memory(
     tmp_path,
 ):

@@ -3602,12 +3602,16 @@ class PetController:
         received_at = time.monotonic()
         received_cont = continuous_monotonic()
 
-        def _body_request_elapsed_ms() -> float:
+        def _body_request_elapsed_ms(end: tuple[float, float] | None = None) -> float:
             if self.settings.mode != "hardware":
                 return 0.0
-            elapsed_s = PetController._observation_age_s(
-                request_started_at, request_started_cont,
-            )
+            elapsed_s = None
+            if end is None or None not in (request_started_cont, *end):
+                mono, cont = end or (None, None)
+                elapsed_s = PetController._observation_age_s(
+                    request_started_at, request_started_cont,
+                    now_monotonic=mono, now_continuous=cont,
+                )
             return elapsed_s * 1000.0 if elapsed_s is not None else 999_999.0
 
         if not isinstance(body, dict):
@@ -3616,7 +3620,8 @@ class PetController:
         batch = _BodyBatch()
         await self._observe_imu(
             robot_id, generation, body, received_at=received_at,
-            request_elapsed_ms=_body_request_elapsed_ms(),
+            # _observe_imu adds the receipt-to-admission interval itself.
+            request_elapsed_ms=_body_request_elapsed_ms((received_at, received_cont)),
             received_continuous_at=received_cont, batch=batch,
         )
         await self._observe_body_safety(
