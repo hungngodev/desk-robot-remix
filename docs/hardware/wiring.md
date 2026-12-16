@@ -297,7 +297,8 @@ The separate `ESP32 Deskpet Ideas.html` is not an as-built wiring diagram. It
 incorrectly directs the optional GY-MAX30102 heartbeat pad to Sense GPIO41/42:
 these are **the onboard PDM microphone data and clock**, not spare I2C pins.
 The optional MAX30102 must instead be reviewed on the WROOM body I2C
-GPIO21 SDA / GPIO22 SCL, potentially through mux channel 5. Do **not** wire
+GPIO21 SDA / GPIO22 SCL, as shown in the [sensor topology](#sensor-topology)
+and [generated harness](one-robot-signal-harness.generated.md). Do **not** wire
 it until the actual purple breakout has been identified and its regulator,
 level shifting, pullups and voltage limits are verified. The reported quantity
 of about five remains an unconfirmed inventory claim, not an approved BOM line.
