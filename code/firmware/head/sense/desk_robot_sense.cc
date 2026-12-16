@@ -357,11 +357,12 @@ private:
                      voice_link_lost || board->display_ == nullptr) ?
                     board->body_bridge_->TakeCosmeticMoodCue() :
                     desk_robot::CosmeticMood::kNone;
+                const bool mood_expired = now_ms - model_mood_started_ms >= 1600U;
                 if (!render_lock) {
                     // Drop cosmetic work rather than delaying the next audio retry.
                     // Reconcile the latest status and HSM mood on the next frame.
                     last_face_available = false;
-                    model_mood_active = false;
+                    if (voice_link_lost || mood_expired) model_mood_active = false;
                     mood_morph.Step(now_ms, local_mood, false);
                     mouth_animator.Step({}, false);
                     board->eye_animator_.Step(
@@ -388,8 +389,7 @@ private:
                             board->display_->SetEmotion(CosmeticMoodName(requested_mood));
                             model_mood_active = true;
                             model_mood_started_ms = now_ms;
-                        } else if (voice_link_lost || !model_mood_active ||
-                                   now_ms - model_mood_started_ms >= 1600U) {
+                        } else if (voice_link_lost || !model_mood_active || mood_expired) {
                             if (last_priority_active || model_mood_active ||
                                 !last_face_available || action.set_mood) {
                                 local_mood = MoodName(board->face_behavior_.mood());
