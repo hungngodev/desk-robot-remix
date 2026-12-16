@@ -1488,6 +1488,75 @@ async def test_touch_reboot_without_zero_recovers_and_rejects_retired_boot(
         await pet.close()
 
 
+@pytest.mark.parametrize("next_kind", ["touch_hold", "touch_double"])
+async def test_touch_burst_starts_over_only_on_accepted_boot(
+    fleet, tmp_path, monkeypatch, next_kind,
+):
+    from desk_robot.attention import AttentionLedger
+    from desk_robot.simulator import SimulatedHead
+
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.multimodal.time", clock)
+    robot, peer = "robot-01", "robot-02"
+    head = SimulatedHead(robot)
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    stops = []
+
+    async def stop(robot_id):
+        stops.append(robot_id)
+
+    pet = PetController(
+        fleet, {robot: head}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), on_local_fault=stop,
+    )
+    pet.attention = AttentionLedger(ids)
+    pet.attention.begin_topic(robot, "My desk", now)
+    hub = CameraFrameHub(ids)
+    pet.multimodal = SimpleNamespace(hub=hub)
+    state = pet.states[robot]
+    state.enabled, state.generation = True, 1
+
+    async def poll(boot, holds=0, doubles=0, taps=0):
+        nonlocal now
+        now += 0.15
+        head.replay_body_status({
+            "robot_id": robot, "imu": {"boot_id": boot}, "side_ranges": {"boot_id": boot},
+            "touch": {"count": holds + 2 * doubles + taps, "tap_count": taps,
+                      "double_count": doubles, "hold_count": holds},
+        })
+        await pet._touch_from_body(robot, 1)
+
+    try:
+        await poll(901)
+        await poll(901, holds=1)
+        hub.notify(peer, "touch_tap", now)
+        await poll(903)
+        assert state.touch_burst_counts == {"touch_hold": 1}
+        assert stops == [robot] and state.quiet
+        hold, double = int(next_kind == "touch_hold"), int(next_kind == "touch_double")
+        await poll(903, hold, double)
+        assert state.touch_burst_counts == {next_kind: 1}
+        assert pet.attention._state(robot).sensor_edges[-1][:2] == (next_kind, now)
+        assert "burst" not in pet.attention.timeline(robot, now)[0]["content"]
+        assert [e["kind"] for e in hub.recent_events(robot, now)] == ["touch_hold", next_kind]
+        hub.notify(peer, "touch_tap", now)
+        assert hub.recent_events(peer, now)[0]["count"] == 2
+        await poll(901, holds=2)  # retired
+        await poll(903, hold, double, taps=1)
+        counts = {next_kind: 1, "touch_tap": 1}
+        assert state.touch_burst_counts == counts
+        assert hub.interaction_timeline(robot, now)[-1]["counts"] == counts
+        assert f"{next_kind} burst" in pet.attention.timeline(robot, now)[0]["content"]
+        assert stops == [robot] * 3 and state.quiet
+        assert [m.kind for m in memory.recent(robot)] == ["touch_tap", next_kind, "touch_hold"]
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 async def test_touch_rejects_conflicting_boot_id_without_replaying_gesture(
     fleet, tmp_path
 ):

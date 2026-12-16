@@ -3671,6 +3671,12 @@ class PetController:
             if state.last_touch_boot_id is not None and boot_changed:
                 state.last_touch_count = None
                 state.last_touch_events = None
+                state.touch_burst_generation = None
+                attention = getattr(self, "attention", None)
+                if attention is not None:
+                    attention.end_touch_burst(robot_id)
+                if self.multimodal is not None:
+                    self.multimodal.hub.end_touch_burst(robot_id)
             state.last_touch_boot_id = boot_id
         elif state.last_touch_boot_id is not None:
             return  # never downgrade to identity-free packets mid-session

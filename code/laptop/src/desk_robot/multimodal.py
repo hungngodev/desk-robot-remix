@@ -416,12 +416,18 @@ class CameraFrameHub:
         if type(robot_id) is not str or robot_id not in self.robots:
             raise ValueError("Unknown robot camera identity")
 
+    def end_touch_burst(self, robot_id: str) -> None:
+        bursts = self.touch_bursts[robot_id]
+        if bursts:
+            bursts[-1]["closed"] = True
+
     def _record_touch_burst(self, robot_id: str, kind: str, now: float) -> None:
         bursts = self.touch_bursts[robot_id]
         burst = bursts[-1] if bursts else None
         old_entry: tuple[str, float] | None = None
         if (
             burst is not None
+            and not burst.get("closed")
             and 0 <= now - burst["first_at"] <= TOUCH_BURST_WINDOW_S
             and now >= burst["last_at"]
         ):
