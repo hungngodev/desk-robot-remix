@@ -63,40 +63,59 @@ def test_native_snapshot_cannot_return_media_from_revoked_grant(
         assert response.content == source
 
 
-@pytest.mark.parametrize("regrant", [False, True])
-def test_native_push_drops_old_grant_jpeg_after_socket_await(
-    settings, tokens, monkeypatch, regrant,
+@pytest.mark.parametrize("transition", ["steady", "regrant", "disconnect", "turn", "source"])
+def test_native_push_rechecks_delivery_after_socket_await(
+    settings, tokens, monkeypatch, transition,
 ):
+    import base64
+
     from starlette.requests import Request
 
     settings.mode = "hardware"
     settings.voice_vision_tools_enabled = True
-    source = b"real-camera-jpeg"
 
     class Camera:
+        turn = generation = 0
+
+        def native_delivery_epoch(self, robot_id):
+            return self.turn, self.generation
+
         async def native_live_frames(self, robot_id):
+            now = time.monotonic()
             yield SimpleNamespace(
-                jpeg=source, received_at=time.monotonic(),
+                jpeg=b"old", received_at=now - 0.1,
                 motion_fraction=0.1, source="proactive",
             )
+            if not self.generation:  # A camera source loss ends the subscription.
+                yield SimpleNamespace(
+                    jpeg=b"fresh", received_at=now, motion_fraction=0.1, source="speech",
+                )
+
+    camera = Camera()
 
     async def socket_check(_request):
-        if regrant:
+        if transition == "regrant":
             settings.voice_vision_tools_enabled = False
             settings.voice_vision_tools_enabled = True
-        return False
+        elif transition == "turn":
+            camera.turn = 1
+        elif transition == "source":
+            camera.generation = 1
+        return transition == "disconnect"
 
     monkeypatch.setattr(Request, "is_disconnected", socket_check)
     robot = settings.robots[0].id
     url = f"/v1/pet/{robot}/omni-stream"
     headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
-    with TestClient(create_app(settings, runtime=Runtime(settings, Camera()))) as client:
+    with TestClient(create_app(settings, runtime=Runtime(settings, camera))) as client:
         response = client.get(url, headers=headers)
     assert response.status_code == 200
-    if regrant:
+    if transition in {"regrant", "disconnect", "source"}:
         assert response.content == b""
     else:
-        assert b"jpeg_base64" in response.content
+        # A dropped frame must not consume the send interval of its replacement.
+        sent = base64.b64decode(json.loads(response.content)["jpeg_base64"])
+        assert sent == (b"fresh" if transition == "turn" else b"old")
 
 
 @pytest.mark.parametrize("endpoint", ["omni-frame", "omni-stream"])
@@ -130,6 +149,9 @@ def test_native_camera_rejects_invalid_metadata(
     class Camera:
         async def native_frame(self, robot_id):
             return invalid
+
+        def native_delivery_epoch(self, robot_id):
+            return 0, 0
 
         async def native_live_frames(self, robot_id):
             yield invalid

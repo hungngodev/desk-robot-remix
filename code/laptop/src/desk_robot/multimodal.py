@@ -1609,6 +1609,10 @@ class MultimodalOrchestrator:
         task = self._stream_tasks.get(robot_id)
         return task is not None and not task.done()
 
+    def native_delivery_epoch(self, robot_id: str) -> tuple[int, int]:
+        """Identify the human turn and camera source across a live frame handoff."""
+        return self.prepared_turn_epoch(robot_id), self.hub._generation[robot_id]
+
     async def native_live_frames(self, robot_id: str):
         """Push real selected JPEGs to one authorized proactive model reader.
 
