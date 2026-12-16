@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -61,22 +62,31 @@ def tetra_stl(*, flip_one_face: bool = False) -> bytes:
 
 
 def test_clean_checkout_verify_explains_how_to_generate_candidate_manifest(
-    tmp_path,
+    tmp_path, monkeypatch,
 ):
     source = module()
+    monkeypatch.chdir(tmp_path)
     # Fresh source checkouts contain SCAD references but not generated STL
     # manifests. Include spaces to verify that the printed shell command is
     # safe to copy on a Mac without guessing the output directory.
-    checkout = tmp_path / "checkout with spaces"
+    checkout = Path("checkout with spaces")
     checkout.mkdir()
     output = checkout / "rendered candidates"
     with pytest.raises(ValueError, match="Candidate fit kit manifest missing") as exc:
         source.verify_fit_kit(checkout, output_dir=output)
     message = str(exc.value)
     assert "Install OpenSCAD" in message
-    assert "python code/scripts/export_fit_kit.py" in message
-    assert "--repo '" + str(checkout) + "'" in message
-    assert "--output '" + str(output) + "'" in message
+    command = shlex.split(message.splitlines()[1])
+    assert command == [
+        sys.executable, str(SCRIPT), "--repo", str(checkout.absolute()),
+        "--output", str(output.absolute()),
+    ]
+    for cwd in (ROOT, ROOT / "code", checkout):
+        result = subprocess.run(
+            [*command, "--help"], cwd=cwd, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "--verify" in result.stdout
     assert "--verify" in message
     assert "provisional" in message
     assert "power safety or dock charging" in message

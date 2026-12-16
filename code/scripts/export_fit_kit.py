@@ -568,14 +568,14 @@ def verify_fit_kit(root: Path = ROOT, *, output_dir: Path | None = None) -> dict
         # Fresh clones deliberately do not ship generated, unqualified STLs.
         # Tell the builder how to render the SAME candidate and verify it,
         # rather than surfacing a raw FileNotFoundError with no next step.
-        command = (
-            "python code/scripts/export_fit_kit.py --repo "
-            + shlex.quote(str(root))
-            + " --output " + shlex.quote(str(output))
-        )
+        command = shlex.join([
+            sys.executable, str(Path(__file__).resolve()),
+            "--repo", str(root.absolute()), "--output", str(output.absolute()),
+        ])
         raise ValueError(
             f"Candidate fit kit manifest missing: {manifest}. "
-            "Install OpenSCAD and run: " + command + ". "
+            f"Install OpenSCAD and run:\n{command}\n"
+            "If needed, append --openscad with the full path to your renderer. "
             "Then rerun with --verify using the same --repo and --output. "
             "Exported gauges are provisional and do not prove fitted production "
             "assembly, power safety or dock charging."
