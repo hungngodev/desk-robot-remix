@@ -335,10 +335,6 @@ private:
                 body_unhealthy, dock_lockout, mic_privacy_on, voice_link_lost);
             const bool priority_active = desk_robot::FaceStatusBlocksExpression(local_status);
             if (priority_active || !face_available) model_mood_active = false;
-            const bool mouth_allowed = speaking && !priority_active && !voice_link_lost;
-            const auto speech_level = mouth_allowed ?
-                static_cast<SenseReferenceCodec*>(board->GetAudioCodec())->ReadSpeechLevel(
-                    esp_timer_get_time()) : desk_robot::SpeechLevel{};
             if (board->local_eye_display_ == nullptr) {
                 // OledDisplay owns lvgl_port_init(); skip LVGL lock if OLED setup fell back to NoDisplay.
                 if (board->body_bridge_) (void)board->body_bridge_->TakeCosmeticMoodCue();
@@ -412,6 +408,11 @@ private:
                             now_ms, local_mood, face_available && !priority_active,
                             eyes.visible);
                         eyes = desk_robot::BlendMoodAperture(eyes, height);
+                        const bool mouth_allowed = speaking && !priority_active &&
+                            !voice_link_lost && app.GetDeviceState() == kDeviceStateSpeaking;
+                        const auto speech_level = mouth_allowed ?
+                            static_cast<SenseReferenceCodec*>(board->GetAudioCodec())
+                                ->ReadSpeechLevel(esp_timer_get_time()) : desk_robot::SpeechLevel{};
                         eyes.mouth_height = mouth_animator.Step(speech_level, mouth_allowed);
                         if (eyes.mouth_height != 0) eyes.visible = true;
                         board->local_eye_display_->ShowEyes(eyes);
