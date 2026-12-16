@@ -1721,6 +1721,10 @@ class PetController:
         """Reserve expensive fleet vision for the full human look operation."""
         self._direct_vision_requests += 1
         self.preempt_background_vision()
+        for state in self.states.values():
+            pending = state.deferred_speech_candidate
+            if pending is not None and pending[2]:  # Camera-derived, not a physical tap.
+                self._clear_deferred_speech(state)
 
     def end_direct_vision(self) -> None:
         """Release only our actual reservation, including on cancellation."""
@@ -4559,6 +4563,9 @@ class PetController:
                              != admitted_camera_grant))):
             state.suppress_initiative("pet_disabled_or_generation_changed")
             return False
+        if camera_derived and self._direct_vision_requests:
+            state.suppress_initiative("direct_vision_active")
+            return False
         if camera_derived and not self._camera_generation_current(
             robot_id, camera_generation,
         ):
@@ -4799,6 +4806,7 @@ class PetController:
                         sharing_grant=social_grant_snapshot[2],
                         social_grant=social_grant_snapshot[1],
                         camera_derived=camera_derived,
+                        vision_epoch=self._vision_preemption_epoch if camera_derived else None,
                         camera_consent_generation=admitted_camera_grant,
                         camera_generation=camera_generation,
                         camera_episode_id=camera_episode_id,
@@ -6696,10 +6704,15 @@ class PetController:
         permitted: Callable[[], bool],
         newer_human_turn: Callable[[], bool],
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+        vision_epoch: int | None,
     ) -> None:
         """Generate, validate, speak, and record a single-robot proactive remark."""
 
         def plan_current() -> bool:
+            if vision_epoch is not None and (
+                self._direct_vision_requests or vision_epoch != self._vision_preemption_epoch
+            ):
+                return False
             if change.kind == "battery_low":
                 return offered_at > state.last_battery_recovery_at
             # Leave the direct receipt to its existing waiter, with its original lifetime.
@@ -6773,7 +6786,9 @@ class PetController:
             if clean is not None and await self.conversation.say_proactive(
                 robot, clean, permission_check=still_current,
                 admission_check=(
-                    plan_current if scheduled_activity or change.kind == "battery_low" else None
+                    plan_current
+                    if camera_derived or scheduled_activity or change.kind == "battery_low"
+                    else None
                 ),
                 deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
                 **(
@@ -6812,6 +6827,7 @@ class PetController:
         camera_derived: bool = False, camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
         camera_episode_id: str | None = None,
+        vision_epoch: int | None = None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         state, robot = self.states[robot_id], self.settings.robot(robot_id)
@@ -6889,7 +6905,7 @@ class PetController:
                 room_context_used=room_ctx, camera_derived=camera_derived,
                 camera_generation=camera_generation, permitted=permitted,
                 camera_context_generation=cam_ctx_gen, newer_human_turn=newer_human_turn,
-                person_cue_fallback=person_cue_fallback,
+                vision_epoch=vision_epoch, person_cue_fallback=person_cue_fallback,
             )
         except asyncio.CancelledError:
             raise
