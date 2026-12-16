@@ -2953,6 +2953,42 @@ int main() {
         resting.UpdateIdlePower(425005, true, true, apply);
         assert(modes.back() == FacePanelMode::kAwake);
     }
+    // A visible widget can be cleared before FaceTask's next successful lock.
+    for (bool caption : {false, true}) {
+        using desk_robot::FacePanelMode;
+        desk_robot::LocalEyeDisplay display;
+        display.SetupUI();
+        std::vector<FacePanelMode> modes;
+        auto poll = [&](uint64_t elapsed) {
+            const uint64_t now = (1ULL << 32) - 62050 + elapsed;
+            display.UpdateIdlePower(now, true, true, [&](FacePanelMode mode) {
+                assert(lock_depth > 0);
+                modes.push_back(mode);
+                return elapsed != 62100;  // first wake attempt fails
+            });
+        };
+        for (auto at : {0, 60000, 61000, 62000}) poll(at);
+        display.ShowNotification("invalid", 0);
+        display.SetChatMessage("assistant", nullptr);
+        poll(62001);
+        assert(modes.size() == 4 && modes.back() == FacePanelMode::kOff);
+        if (caption) {
+            display.SetChatMessage("assistant", "brief");
+            display.RemoveChatMessage("assistant", "brief");
+        } else {
+            display.ShowNotification("brief", 20);
+            display.SetStatus("12:00");
+        }
+        assert(modes.size() == 4);
+        poll(62100);
+        poll(63099);
+        assert(modes.size() == 5 && modes.back() == FacePanelMode::kAwake);
+        poll(63100);
+        poll(122099);
+        assert(modes.size() == 6 && modes.back() == FacePanelMode::kAwake);
+        assert(display.StatusVisible() && display.notification_text.empty());
+        assert(display.subtitle_text.empty());
+    }
     {
         desk_robot::LocalEyeDisplay display;
         OledDisplay* upstream = &display;

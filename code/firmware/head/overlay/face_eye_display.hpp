@@ -110,7 +110,10 @@ public:
             duration_ms > std::numeric_limits<int>::max() / 1000) return;
         DisplayLockGuard lock(this);
         if (!lock || local_status_ != FaceStatus::kNormal) return;
+        const bool has_text = *notification != '\0';
         OledDisplay::ShowNotification(notification, duration_ms);
+        if (has_text && status_label_ && lv_obj_has_flag(status_label_, LV_OBJ_FLAG_HIDDEN))
+            idle_power_.NoteActivity();
     }
 
     void ShowNotification(const std::string& notification, int duration_ms = 3000) override {
@@ -134,6 +137,7 @@ public:
         const char* text = content ? content : "";
         if (*text) RenderEyesLocked({});
         OledDisplay::SetChatMessage(role, text);
+        if (HasChatMessageLocked()) idle_power_.NoteActivity();
     }
 
     void RemoveChatMessage(const char* role, const char* content) override {
