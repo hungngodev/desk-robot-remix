@@ -3162,7 +3162,10 @@ class PetController:
                     "My qualified MPU6050 sensed a short acceleration and rotation event"
                 )
                 change = SceneChange(kind, description, 1.0)
-                self._notify_sensor(robot_id, kind, received_at=received_at)
+                self._notify_sensor(
+                    robot_id, kind, received_at=received_at,
+                    received_continuous_at=received_continuous_at,
+                )
                 state.events += 1
                 state.handling_events += 1
                 state.last_event = description
