@@ -87,7 +87,8 @@ and the **unchanged real body status object**, including motor and IMU fields:
 ```
 
 That row is an **illustrative format only**, not proof of a captured MPU6050
-conversion. Do not submit copied or synthetic rows as physical evidence.
+conversion. It shows the legacy format without `body.robot_id` or
+`request_elapsed_ms`. Do not submit copied or synthetic rows as physical evidence.
 Capture genuine GPIO/I2C body status from the currently flashed WROOM, maintain
 forward `sample_ms` progression within one boot (including a valid uint32 rollover), and retain the raw log, unit identity,
 mounting orientation and physical rig notes. During all these observations,
@@ -119,8 +120,15 @@ pass the actual value. The capture helper rejects an existing output path;
 retain each raw trial under its own private filename. Preserve all native
 low-g metadata in the original IMU object when present: `low_g_valid` must be
 true, `low_g_irq` false, and `low_g_seq` unchanged across all three phases.
-A native low-g event, mixed metadata, reboot or acquisition replay invalidates
-the trial rather than becoming a qualified handling threshold.
+The recorder rejects invalid status or a reboot before comparing conversions.
+It skips otherwise valid repeats and delayed conversions, and fails if it
+cannot collect enough fresh samples within the polling limit. It checks
+native low-g evidence on new conversions and on duplicates of the last
+accepted sample. Conflicting evidence on a duplicate still fails the trial.
+
+The analyzer rejects repeated or reversed conversions **in the saved log**.
+A valid `sample_ms` rollover within one boot is not a reversal. Native low-g
+events and mixed metadata still invalidate the trial.
 
 The JSONL records a host monotonic **receipt time**, not a synchronized IMU
 conversion clock. New captures record `request_elapsed_ms` separately; capture
