@@ -137,10 +137,7 @@ def screen(measurement: object) -> dict:
             or not REQUIRED_POSES.issubset(names)):
         raise ValueError("Missing, unnamed or duplicated load pose")
     results = []
-    baseline_components: dict[str, float] | None = None
-    baseline_fixed_centers: dict[str, tuple[float, float, float]] = {}
-    baseline_roles: set[str] = set()
-    baseline_pose_name: str = ""
+    previous_poses = {}
     for case in cases:
         if set(case) != {"name", "components", "support_contacts_mm"}:
             raise ValueError("Each load pose needs measured components and support contacts")
@@ -174,39 +171,34 @@ def screen(measurement: object) -> dict:
         # Fixed assembly roles and their measured masses must remain consistent
         # across all poses for the same physical robot. Only the articulated
         # center-of-mass coordinates may move, and only payload mass may vary.
-        if baseline_components is None:
-            baseline_components = {
-                r: m for r, (m, _) in masses.items() if r != "payload"
-            }
-            baseline_fixed_centers = {
-                r: center for r, (_, center) in masses.items()
-                if r not in ARTICULATED_COM_ROLES
-            }
-            baseline_roles = set(masses.keys())
-            baseline_pose_name = case["name"]
-        else:
-            if set(masses.keys()) != baseline_roles:
+        # Closeness is not transitive: a middle pose can hide two incompatible extremes.
+        for baseline_pose_name, baseline in previous_poses.items():
+            if masses.keys() != baseline.keys():
                 raise ValueError(
                     f"Assembly roles in pose '{case['name']}' do not match baseline roles "
                     f"from '{baseline_pose_name}'"
                 )
-            for role, base_mass in baseline_components.items():
-                if not math.isclose(masses[role][0], base_mass, rel_tol=1e-7, abs_tol=0.0):
+            for role, (base_mass, prior_center) in baseline.items():
+                mass, center = masses[role]
+                if role != "payload" and not math.isclose(
+                    mass, base_mass, rel_tol=1e-7, abs_tol=0.0,
+                ):
                     raise ValueError(
                         f"Fixed assembly role '{role}' mass changed between poses "
                         f"({base_mass}g in '{baseline_pose_name}' "
-                        f"vs {masses[role][0]}g in '{case['name']}'); "
+                        f"vs {mass}g in '{case['name']}'); "
                         "stability screen requires consistent assembly mass evidence"
                     )
-            for role, first_center in baseline_fixed_centers.items():
-                center = masses[role][1]
+                if role in ARTICULATED_COM_ROLES:
+                    continue
                 if any(not math.isclose(a, b, rel_tol=0, abs_tol=0.001)
-                       for a, b in zip(center, first_center, strict=True)):
+                       for a, b in zip(center, prior_center, strict=True)):
                     raise ValueError(
                         f"Fixed assembly role '{role}' center changed between poses "
                         f"('{baseline_pose_name}' to '{case['name']}'); "
                         "stationary components cannot shift to improve paper stability"
                     )
+        previous_poses[case["name"]] = masses
 
         payload_mass = masses["payload"][0]
         if case["name"] == "stowed_empty" and payload_mass != 0:
