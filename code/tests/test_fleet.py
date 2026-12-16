@@ -40,9 +40,10 @@ def test_fleet_examples_keep_identical_core_and_hardware_disarmed(fleet):
                 (r.id, r.name, r.head_url, r.token_env)
                 for r in hardware.robots
             ]
-    assert all(not r.motion_enabled and not r.device_id
+    assert all(not r.motion_enabled and not r.device_id and r.motor_backend is None
                for r in starter.robots)
-    assert all(not r.motion_enabled and not r.device_id for r in hardware.robots)
+    assert all(not r.motion_enabled and not r.device_id and r.motor_backend is None
+               for r in hardware.robots)
     assert len({r.token_env for r in hardware.robots}) == 5
     assert len({r.head_url for r in hardware.robots}) == 5
     assert len({r.calibration for r in hardware.robots}) == 1
