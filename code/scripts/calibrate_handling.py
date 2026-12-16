@@ -213,6 +213,7 @@ def analyze(records: list[dict]) -> dict:
         "mount_id": mount,
         "wroom_boot_id": boot_id,
         "sample_counts": {name: len(group) for name, group in groups.items()},
+        "samples_with_request_elapsed_ms": sum("request_elapsed_ms" in row for row in records),
         "gyro_bias_dps": [round(v, 3) for v in bias],
         "tilt_threshold_deg_candidate": round(tilt_choice, 2),
         "shake_delta_mg_candidate": round(shake_choice),

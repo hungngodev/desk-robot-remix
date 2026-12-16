@@ -186,8 +186,11 @@ def test_handling_calibration_allows_real_elapsed_gaps_between_phases():
     assert report["thresholds_physically_qualified"] is False
     assert report["motor_authorization"] is False
 
-def test_handling_jsonl_reader_preserves_real_trial_shape(tmp_path):
+@pytest.mark.parametrize("timed", [0, 8, 15, 16])
+def test_handling_jsonl_reader_preserves_real_trial_shape(tmp_path, monkeypatch, capsys, timed):
     rows = trials()
+    for row in rows[:timed]:
+        row["request_elapsed_ms"] = 0
     source = tmp_path / "mounted_imu_trial.jsonl"
     source.write_text(
         "".join(json.dumps(row) + "\n" for row in rows),
@@ -196,6 +199,10 @@ def test_handling_jsonl_reader_preserves_real_trial_shape(tmp_path):
     decoded = load_trial_rows(source)
     assert decoded == rows
     result = analyze(decoded)
+    assert result["samples_with_request_elapsed_ms"] == timed
+    monkeypatch.setattr("sys.argv", ["calibrate_handling.py", str(source)])
+    calibrator["main"]()
+    assert json.loads(capsys.readouterr().out) == result
     assert result["sample_counts"] == {"upright": 8, "tilted": 4, "shaking": 4}
     assert result["thresholds_physically_qualified"] is False
     assert result["motor_authorization"] is False
