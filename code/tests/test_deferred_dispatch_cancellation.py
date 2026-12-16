@@ -1,9 +1,11 @@
 import asyncio
+import time
 from collections import deque
 from types import SimpleNamespace
 
 import pytest
 from desk_robot.controller import Coordinator, DeferredMotionRequest
+from desk_robot.sleep_clock import continuous_monotonic
 
 
 @pytest.mark.asyncio
@@ -22,7 +24,9 @@ async def test_cancelled_deferred_preflight_discards_request(swallow):
     def submit():
         pytest.fail("Cancelled deferred motion must never submit a job")
 
-    request = DeferredMotionRequest("request", "pet", "manual", float("inf"), 0, submit)
+    request = DeferredMotionRequest(
+        "request", "pet", "manual", (time.monotonic(), continuous_monotonic()), 30, 0, submit,
+    )
     coordinator = SimpleNamespace(
         _ensure_voice_gate=lambda: None,
         _deferred_dispatch_lock=asyncio.Lock(),
@@ -75,7 +79,7 @@ async def test_deferred_consent_failure_retires_request(failure_at, error_type):
         pytest.fail("Failed consent must never submit a motion job")
 
     request = DeferredMotionRequest(
-        "request", "pet", "exploration", float("inf"), 0, submit,
+        "request", "pet", "exploration", (time.monotonic(), continuous_monotonic()), 30, 0, submit,
         consent_check=consent,
     )
     coordinator = SimpleNamespace(
@@ -123,7 +127,9 @@ async def test_cancelled_deferred_submission_retires_permit():
         assert "pet" in coordinator._permit_continuous_deadlines
         raise asyncio.CancelledError("private submit diagnostic")
 
-    request = DeferredMotionRequest("request", "pet", "manual", float("inf"), 0, submit)
+    request = DeferredMotionRequest(
+        "request", "pet", "manual", (time.monotonic(), continuous_monotonic()), 30, 0, submit,
+    )
     coordinator = SimpleNamespace(
         _ensure_voice_gate=lambda: None,
         _deferred_dispatch_lock=asyncio.Lock(),

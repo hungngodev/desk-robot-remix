@@ -2352,8 +2352,21 @@ async def test_voice_before_actuation_fences_new_motion_job(settings, stage):
         await c.close()
 
 
-async def test_deferred_motion_expiry_rechecked_after_preflight(settings):
+@pytest.mark.parametrize("during_preflight", [False, True])
+@pytest.mark.parametrize("awake,continuous,fresh", [
+    (129.5, 529.5, True), (131, 531, False), (101, 561, False),
+    (130, 501, False), (101, 530, False), (99, 501, False),
+    (101, 499, False), (float("nan"), 501, False), (101, float("nan"), False),
+])
+async def test_deferred_motion_expiry_rechecked_after_preflight(
+    settings, monkeypatch, during_preflight, awake, continuous, fresh,
+):
+    from desk_robot import controller
+
     c, head = make(settings)
+    now = (100, 500)
+    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(controller, "continuous_monotonic", lambda: now[1])
     started, resume = asyncio.Event(), asyncio.Event()
     original = c._hardware_preflight
     task = None
@@ -2367,25 +2380,46 @@ async def test_deferred_motion_expiry_rechecked_after_preflight(settings):
         await c.operator_arm("robot-01")
         c.set_voice_state(active_robots={"robot-02"})
         request = c.defer_motion(
-            "robot-01", "manual",
-            submit_fn=lambda: c.manual("robot-01", "drive 10 10 100"),
+            "robot-01", "manual", submit_fn=lambda: SimpleNamespace(id="submitted"),
         )
         c.set_voice_state(active_robots=set())
         c._hardware_preflight = gated_preflight
         task = asyncio.create_task(c.dispatch_next_deferred())
-        await asyncio.wait_for(started.wait(), timeout=2)
-        # Move the deadline behind the current clock at the exact IO barrier.
-        request.expires_at = time.monotonic() - 1
+        if during_preflight:
+            await asyncio.wait_for(started.wait(), timeout=2)
+        now = (awake, continuous)
         resume.set()
-        assert await asyncio.wait_for(task, timeout=2) is None
-        assert request.state == "expired"
-        assert not c.permits
+        result = await asyncio.wait_for(task, timeout=2)
+        assert started.is_set() == (during_preflight or fresh)
+        assert not c._deferred_voice_queue
+        if fresh:
+            assert result.id == request.job_id == "submitted"
+            assert request.state == "dispatched"
+            assert c.permits["robot-01"] == awake + 5
+            assert c._permit_continuous_deadlines["robot-01"] == continuous + 5
+        else:
+            assert result is None and request.job_id is None
+            assert request.state == "expired"
+            assert not c.permits and not c._permit_continuous_deadlines
         assert not c.jobs
         assert head.commands == []
     finally:
         resume.set()
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
+        await c.close()
+
+
+@pytest.mark.parametrize("wait", [0, -1, True, float("nan"), float("inf")])
+async def test_invalid_deferred_window_retires_permit(settings, wait):
+    c, _ = make(settings)
+    try:
+        await c.operator_arm("robot-01")
+        with pytest.raises(OperationError):
+            c.defer_motion("robot-01", "manual", submit_fn=pytest.fail, max_wait_seconds=wait)
+        assert not c._deferred_voice_queue and not c._deferred_requests
+        assert not c.permits and not c._permit_continuous_deadlines
+    finally:
         await c.close()
 
 
