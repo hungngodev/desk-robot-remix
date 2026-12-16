@@ -402,6 +402,7 @@ class PetState:
     last_safety_ready: bool | None = None
     lift_reference: tuple[float, float, float] | None = None
     last_safety_received_at: float = -math.inf
+    last_social_ready_continuous_at: float | None = None
     last_social_fault_at: float = -math.inf
     safety_fault_events: int = 0
     last_extra_mask: int | None = None
@@ -1461,6 +1462,7 @@ class PetController:
         state.last_safety_ready = None
         state.lift_reference = None
         state.last_safety_received_at = -math.inf
+        state.last_social_ready_continuous_at = None
         state.aux_reads = 0
         state.last_battery_low = None
         state.last_fuel_seq = None
@@ -3207,6 +3209,7 @@ class PetController:
         ):
             if received_at >= state.last_safety_received_at:
                 state.last_safety_ready = None
+                state.last_social_ready_continuous_at = None
                 state.last_safety_received_at = received_at
             return
         previous = state.last_safety_fault
@@ -3221,9 +3224,14 @@ class PetController:
             if received_at > state.last_safety_received_at:
                 state.last_safety_received_at = received_at
                 state.last_safety_ready = False
+                state.last_social_ready_continuous_at = None
             return
         if received_at >= state.last_safety_received_at:
             state.last_safety_ready = safety["ready"]
+            state.last_social_ready_continuous_at = None
+            if safety["ready"] and batch is not None:
+                stamp = batch.received_continuous_at
+                state.last_social_ready_continuous_at = stamp if stamp is not None else -math.inf
         state.last_safety_received_at = max(state.last_safety_received_at, received_at)
         state.last_safety_fault = fault
         # A new startup window creates a new reference even at the same angle.
@@ -4336,12 +4344,15 @@ class PetController:
         state = self.states[robot_id]
         if self.settings.mode != "hardware":
             return state.last_safety_fault in (None, "none", "not_required")
-        age = time.monotonic() - state.last_safety_received_at
-        return (
-            state.last_safety_fault == "none"
-            and state.last_safety_ready is True
-            and 0 <= age <= self.touch_interval + _BODY_STATUS_TIMEOUT_SECONDS
-        )
+        if state.last_safety_fault != "none" or state.last_safety_ready is not True:
+            return False
+        try:
+            age = PetController._observation_age_s(
+                state.last_safety_received_at, state.last_social_ready_continuous_at,
+            )
+        except OSError:
+            return False
+        return age is not None and age <= self.touch_interval + _BODY_STATUS_TIMEOUT_SECONDS
 
     def _social_peer(self, robot_id: str, kind: str, now: float) -> str | None:
         """Offer a short, shared witnessed event to a different consenting pet.
