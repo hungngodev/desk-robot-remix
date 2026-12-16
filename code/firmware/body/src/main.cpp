@@ -110,6 +110,7 @@
 #include "TerminalIr.h"
 #include <Preferences.h>
 #include <esp_mac.h>
+void invalidate_shared_bus_if_faulted();
 #endif
 
 namespace {
