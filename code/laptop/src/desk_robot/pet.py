@@ -2436,7 +2436,7 @@ class PetController:
         state = self.states[robot_id]
         if (offer_speech and (batch is None or not batch.cleanup_errors)
                 and state.enabled and state.generation == generation):
-            if batch is not None and change.kind in TOUCH_EVENT_KINDS:
+            if batch is not None:
                 self._consider_speech(
                     robot_id, change, generation, received_at=received_at,
                     received_continuous_at=batch.received_continuous_at,
