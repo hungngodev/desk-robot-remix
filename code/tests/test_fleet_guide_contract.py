@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import RawTestServer
+from desk_robot.config import ConfigurationError, load_settings
 from desk_robot.fleet_identity import device_identity_key, valid_unique_robot_ids
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +91,29 @@ def test_documented_robot_id_rejections(ids):
 
 def test_documented_robot_id_acceptance():
     assert valid_unique_robot_ids(["Pip_01", "robot-02", "A" * 40])
+
+
+def _copy_fleet(tmp_path, device_id):
+    template = (ROOT / "config/fleet.example.toml").read_text(encoding="utf-8")
+    config = tmp_path / "local.toml"
+    config.write_text(
+        template.replace('device_id = ""', f"device_id = {json.dumps(device_id)}", 1),
+        encoding="utf-8",
+    )
+    return config
+
+
+@pytest.mark.parametrize("device_id", [" Head-A", "Head-A ", "Head A", "Head\tA", "Head\u00a0A"])
+def test_copied_fleet_rejects_whitespace_before_collision_check(tmp_path, device_id):
+    config = _copy_fleet(tmp_path, device_id)
+    with pytest.raises(ConfigurationError, match=r"robots\.0\.device_id"):
+        load_settings(config)
+
+
+def test_copied_fleet_preserves_exact_device_id_and_unbuilt_siblings(tmp_path):
+    robots = load_settings(_copy_fleet(tmp_path, "Head-A")).robots
+    assert [robot.device_id for robot in robots] == ["Head-A", "", "", "", ""]
+    assert not any(robot.motion_enabled for robot in robots)
 
 
 @pytest.mark.parametrize("device_id", [
