@@ -182,18 +182,21 @@ must be rebuilt before current Mac USB context can be enabled.
 
 ## Reproducible USB stream evidence capture
 
-After checking the actual Feather PCB and safe sensor voltage domains, run
-the read-only collector from the `code` directory against the physically
-connected USB port. It uses the same serial line, sensor value and replay
-decoder as the Mac, opens one device epoch, and never sends a motor or charger
-command.
+Verify the selected XIAO nRF52840 board and safe sensor voltage domains
+first. [PlatformIO's device list](https://docs.piolabs.com/reference/cli/pio-device/list)
+can help locate the serial port, but enumeration does not prove board identity.
+
+Run the example from the repository root, replacing the entire `--port`
+value with the verified USB path. The read-only collector uses the same
+serial line, sensor value and replay decoder as the Mac, opens one device
+epoch, and never sends a motor or charger command.
 
 The running Mac runtime and this standalone collector both acquire the same
 pySerial exclusive port lock. Before the bench capture, safely stop the
 Mac runtime and wait for its room USB reader to close; do not run a serial
 monitor on that port at the same time. A port-in-use failure is not a reason
 to open a second station or bypass the lock. After the collector exits,
-restart the normal Mac runtime against the same verified Feather port.
+restart the normal Mac runtime against the same verified station port.
 For the fleet trial, verify the same fresh shared observation in each of
 the five pets' consented contexts, not five concurrent serial readers.
 
@@ -204,7 +207,7 @@ ROOM_TRIAL_DIR="$HOME/.desk-robot/room-trials"
 mkdir -p "$ROOM_TRIAL_DIR"
 chmod 700 "$ROOM_TRIAL_DIR"
 uv run --no-sync python scripts/bench_room_station.py \
-  --port /dev/cu.YOUR_REAL_FEATHER_PORT --seconds 60 \
+  --port /dev/cu.YOUR_VERIFIED_STATION_PORT --seconds 60 \
   --report "$ROOM_TRIAL_DIR/room-usb-$(date -u +%Y%m%dT%H%M%SZ).json"
 ```
 
