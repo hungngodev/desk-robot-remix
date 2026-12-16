@@ -85,6 +85,21 @@ def test_assembly_record_cli_reports_both_servos_and_keeps_hold(tmp_path):
     assert receipt["physical_qualification"] == "HOLD"
 
 
+@pytest.mark.parametrize("servo", ["lift", "jaw"])
+@pytest.mark.parametrize("value", [None, [], "missing", True, 17])
+def test_invalid_keepout_container_returns_hold(tmp_path, servo, value):
+    record = assembly_record()
+    record[servo]["keepouts_mm"] = value
+    path = tmp_path / "input.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    result = subprocess.run([sys.executable, str(SOURCE), str(path)],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 2
+    assert not result.stdout
+    assert "HOLD" in result.stderr and "keepouts_mm" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 @pytest.mark.parametrize("missing", ["lift", "jaw", "assembly_revision", "tof_7"])
 def test_incomplete_assembly_record_never_returns_clear_receipt(tmp_path, missing):
     record = assembly_record()
