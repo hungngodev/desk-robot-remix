@@ -1,6 +1,8 @@
 """Render an explicitly unqualified layout from saved CAD, using Blender only.
 
 Run in a NEW background Blender process, never in the user's live scene.
+Each --head sparky (default) or --head eva run gets a new build/concepts/<head>-*/
+directory. The printed output path is a working preview, not an archive update.
 No source mesh is repaired, rescaled in its own file, or exported as printable CAD.
 The chassis STL is provisionally interpreted as mm; the head 3MF declares mm.
 Orange parts and all track geometry are illustrative envelopes, not print files.
@@ -13,8 +15,10 @@ import math
 import re
 import struct
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from datetime import date
 from pathlib import Path
 
 import bpy
@@ -24,8 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser()
 parser.add_argument("--head", choices=("eva", "sparky"), default="sparky")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else [])
-OUT = ROOT / "docs/cad/concepts/2026-11-03-rounded"
-OUT.mkdir(parents=True, exist_ok=True)
+if not bpy.app.background:
+    raise RuntimeError("Run this preview in a new Blender process with --background")
 scene = bpy.data.scenes.new("DeskRobot_Concept_Only")
 bpy.context.window.scene = scene
 bpy.context.preferences.filepaths.save_version = 0  # Owned background preview, no .blend1 copies.
@@ -89,13 +93,15 @@ def mesh(name, verts_mm, faces, mat, collection="SOURCE_CAD"):
 sources = []
 
 
+def file_record(path):
+    data = path.read_bytes()
+    if not data:
+        raise ValueError(f"Empty concept file: {path.name}")
+    return {"path": str(path.relative_to(ROOT)), "sha256": hashlib.sha256(data).hexdigest()}
+
+
 def source_record(path):
-    sources.append(
-        {
-            "path": str(path.relative_to(ROOT)),
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        }
-    )
+    sources.append(file_record(path))
 
 
 def stl(path, name, mat):
@@ -314,6 +320,9 @@ views = [
     ("front-layout", (0, -300, 90), (0, -13, 43), 235),
     ("top-layout", (0, -13, 400), (0, -13, 0), 285),
 ]
+preview_root = ROOT / "build/concepts"
+preview_root.mkdir(parents=True, exist_ok=True)
+OUT = Path(tempfile.mkdtemp(prefix=f"{args.head}-", dir=preview_root))
 for name, loc, target, scale in views:
     aim(loc, target, scale)
     caption(
@@ -346,15 +355,18 @@ for name, loc, target, scale in views:
         muted,
     )
     scene.render.filepath = str(OUT / (name + ".png"))
-    bpy.ops.render.render(write_still=True)
+    if bpy.ops.render.render(write_still=True) != {"FINISHED"}:
+        raise RuntimeError(f"Render did not finish: {name}")
     clear_text()
 
 # Save native layout with clean hero camera and annotations. Originals stay unchanged.
 aim(*views[0][1:])
 caption("CONCEPT ONLY - source CAD plus illustrative envelopes", -0.46, 0.435, 4.3)
-bpy.ops.wm.save_as_mainfile(filepath=str(OUT / "layout-study.blend"))
+scene_path = OUT / "layout-study.blend"
+if bpy.ops.wm.save_as_mainfile(filepath=str(scene_path)) != {"FINISHED"}:
+    raise RuntimeError("Concept scene save did not finish")
 report = {
-    "date": "2026-11-03",
+    "date": date.today().isoformat(),
     "blender_version": bpy.app.version_string,
     "render_script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     "delivery": "concept_layout_only",
@@ -387,13 +399,8 @@ report = {
         "slicer/fit coupon",
         "actual assembly and physical tests",
     ],
-    "previews": [
-        {
-            "path": str((OUT / (v[0] + ".png")).relative_to(ROOT)),
-            "sha256": hashlib.sha256((OUT / (v[0] + ".png")).read_bytes()).hexdigest(),
-        }
-        for v in views
-    ],
+    "previews": [file_record(OUT / (v[0] + ".png")) for v in views],
+    "scene": file_record(scene_path),
 }
 (OUT / "evidence.json").write_text(json.dumps(report, indent=2) + "\n")
 print(json.dumps({"status": "concept_only", "previews": len(views), "output": str(OUT)}))
