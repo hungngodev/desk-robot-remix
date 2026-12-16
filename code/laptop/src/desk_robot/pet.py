@@ -6585,6 +6585,11 @@ class PetController:
 
         return speech_context_permitted
 
+    def _camera_offer_current(self, epoch: int | None) -> bool:
+        return epoch is None or (
+            not self._direct_vision_requests and epoch == self._vision_preemption_epoch
+        )
+
     async def _dispatch_social_proactive_turn(
         self,
         robot_id: str,
@@ -6602,6 +6607,7 @@ class PetController:
         permitted: Callable[[], bool],
         newer_human_turn: Callable[[], bool],
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+        vision_epoch: int | None,
         camera_episode_id: str | None = None,
         camera_grant: int = 0,
         grants: _ProactiveGrants | None = None,
@@ -6614,6 +6620,8 @@ class PetController:
             camera_grant = grants.camera_grant
             sharing_grant = grants.sharing_grant
             social_grant = grants.social_grant
+        if not self._camera_offer_current(vision_epoch):
+            return
         social_now = time.monotonic()
         proactive_bids = getattr(self, "proactive_bids", None)
         if (
@@ -6642,7 +6650,9 @@ class PetController:
             if await self._generate_proactive_line(
                 robot_id, change, context, offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at, evidence=evidence,
-                model_context_permitted=permitted,
+                model_context_permitted=lambda: (
+                    permitted() and self._camera_offer_current(vision_epoch)
+                ),
                 person_cue_fallback=person_cue_fallback,
             ) is None or not evidence.permitted():
                 return
@@ -6709,9 +6719,7 @@ class PetController:
         """Generate, validate, speak, and record a single-robot proactive remark."""
 
         def plan_current() -> bool:
-            if vision_epoch is not None and (
-                self._direct_vision_requests or vision_epoch != self._vision_preemption_epoch
-            ):
+            if not self._camera_offer_current(vision_epoch):
                 return False
             if change.kind == "battery_low":
                 return offered_at > state.last_battery_recovery_at
@@ -6889,7 +6897,7 @@ class PetController:
                     offered_at=offered_at,
                     offered_continuous_at=offered_continuous_at, social_peer_id=social_peer_id,
                     social_peer_generation=social_peer_generation, camera_derived=camera_derived,
-                    camera_episode_id=camera_episode_id,
+                    camera_episode_id=camera_episode_id, vision_epoch=vision_epoch,
                     camera_generation=camera_generation, permitted=permitted,
                     newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
                     grants=grants,
