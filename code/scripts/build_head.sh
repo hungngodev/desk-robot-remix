@@ -23,7 +23,7 @@ case "$board" in
 esac
 build_root="firmware/head/build/$build_copy"
 if [[ ! -f "$build_root/scripts/build.py" ]]; then
-  echo "Missing $board build copy; run firmware/head/install_overlay.py --board $board first." >&2
+  echo "Missing $board build copy at code/$build_root. For prerequisites, see docs/guides/build.md#shared-head-build-environment." >&2
   exit 1
 fi
 # Resolve the same component versions as the verified project-local lock.

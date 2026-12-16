@@ -109,6 +109,18 @@ def test_head_build_rejects_missing_canonical_component_lock(head_build, existin
     assert local.exists() == existing_lock
 
 
+def test_missing_build_copy_points_to_shared_setup(tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    shutil.copyfile(CODE / "scripts/build_head.sh", scripts / "build_head.sh")
+    result = run_build(tmp_path)
+    assert result.returncode == 1
+    assert_rejected(result, "code/firmware/head/build/xiaozhi-sense")
+    assert "docs/guides/build.md#shared-head-build-environment" in result.stderr
+    assert "## Shared head build environment" in (CODE.parent / "docs/guides/build.md").read_text()
+    assert not (tmp_path / "firmware").exists()
+
+
 def test_documented_sense_build_modes_forward_exact_arguments(head_build):
     code, _, _ = head_build
     readme = (CODE / "firmware/head/sense/README.md").read_text()
