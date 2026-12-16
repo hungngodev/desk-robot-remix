@@ -101,6 +101,71 @@ def side_settings(tmp_path):
     return settings
 
 
+@pytest.mark.parametrize("change", ["renewed", "missing", "rejected", "retired_boot"])
+async def test_side_calibration_change_resets_votes_not_acquisitions(
+    tmp_path, side_settings, change,
+):
+    from datetime import timedelta
+    from unittest.mock import AsyncMock
+
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.side_ranging import SideRangeCalibration
+
+    settings = side_settings
+    robot = settings.robots[0]
+    path = robot.side_calibration
+    calibration = SideRangeCalibration.load(path)
+    ids = [r.id for r in settings.robots]
+    memory = MemoryStore(tmp_path, ids)
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(settings, SimulatedChat(), speaker, memory=memory)
+    head = SimpleNamespace(status=AsyncMock())
+    pet = PetController(settings, {robot.id: head}, conversation, memory, SimulatedScene())
+    hub = CameraFrameHub(ids)
+    pet.multimodal = SimpleNamespace(hub=hub)
+    state = pet.states[robot.id]
+    state.enabled, state.quiet, state.generation = True, True, 3
+
+    async def sample(stamp, right, boot=901):
+        head.status.return_value = body(
+            mm=(600, right, 600), sample_ms=(stamp,) * 3, boot_id=boot,
+        )
+        head.status.return_value["robot_id"] = robot.id
+        await pet._touch_from_body(robot.id, 3)
+
+    try:
+        await sample(100, 600, 900)
+        await sample(400, 600)
+        await sample(500, 70)
+        if change == "renewed":
+            calibration.expires_at += timedelta(days=1)
+            calibration.save(path)
+            await sample(600, 75)  # First reading under a new digest, same threshold.
+        else:
+            if change == "missing":
+                path.rename(tmp_path / "unavailable.json")
+            else:
+                calibration.model_copy(update={"robot_id": ids[1]}).save(path)
+            await sample(600, 75)
+            calibration.save(path)
+            boot = 900 if change == "retired_boot" else 901
+            for stamp, right in ((100, 600), (200, 70), (300, 75)):
+                await sample(stamp, right, boot)
+
+        assert pet.status(robot.id)["last_event"] is None
+        assert not hub.interaction_timeline(robot.id, time.monotonic())
+        assert memory.count(robot.id) == 0
+        for stamp, right in ((700, 600), (800, 600), (900, 70), (1000, 75)):
+            await sample(stamp, right)
+        records = memory.recent(robot.id)
+        assert len(records) == 1 and records[0].kind == "side_object" and records[0].witnessed
+        assert "right" in records[0].summary
+        assert memory.count(ids[1]) == 0 and not speaker.spoken
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 async def test_real_side_event_is_one_robot_memory_not_motion(tmp_path, side_settings):
     settings = side_settings
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
