@@ -54,6 +54,9 @@ class TimelineEntry(TypedDict, total=False):
     fault_detail: str
     robot_id: str
     state: str
+    local_fault_latched: bool
+    stop_unconfirmed: bool
+    stop_pending: bool
     range_caveat: str
     max_distance_mm: int
 
@@ -235,23 +238,37 @@ def memory_provenance_label(entry: Memory) -> str:
 _memory_label = memory_provenance_label
 
 
-_HOST_STOP_MESSAGES: dict[str, str] = {
-    "unconfirmed": (
-        "Mac WROOM STOP unconfirmed; motion recovery halted until explicit "
-        "acknowledged WROOM STOP"
-    ),
-    "local_fault_latched": (
-        "Mac WROOM local safety fault latched; motion halted until explicit "
-        "acknowledged WROOM STOP"
-    ),
-    "pending": (
-        "Mac WROOM STOP pending acknowledgement; motion halted pending WROOM reply"
-    ),
-    "fleet_blocked": (
-        "Mac fleet WROOM STOP unconfirmed or pending; fleet motion halted until "
-        "acknowledged WROOM STOP"
-    ),
-}
+_HOST_STOP_STATES = {"local_fault_latched", "unconfirmed", "pending", "fleet_blocked"}
+
+
+def _host_stop_flags(status: str, state: Mapping[str, object]) -> dict[str, bool]:
+    # The primary state is prioritized; other local facts can coexist with it.
+    local = status != "fleet_blocked"
+    return {
+        "local_fault_latched": status == "local_fault_latched" or (
+            local and state.get("local_fault_latched") is True
+        ),
+        "stop_unconfirmed": status == "unconfirmed" or (
+            local and state.get("stop_unconfirmed") is True
+        ),
+        "stop_pending": status == "pending" or (local and state.get("stop_pending") is True),
+    }
+
+
+def _host_stop_warning(status: str, state: Mapping[str, object]) -> str:
+    if status == "fleet_blocked":
+        return "Mac blocks fleet motion requests; physical stop unverified"
+    flags = _host_stop_flags(status, state)
+    facts = []
+    if flags["local_fault_latched"]:
+        facts.append("fault latched")
+    if flags["stop_unconfirmed"]:
+        facts.append("STOP unconfirmed")
+    if flags["stop_pending"]:
+        facts.append("STOP pending")
+    if flags["local_fault_latched"] or flags["stop_unconfirmed"]:
+        facts.append("need explicit STOP ACK")
+    return f"Mac blocks motion: WROOM {'; '.join(facts)}; physical stop unverified"
 
 
 def host_stop_activity_summary(host_stop: object) -> str:
@@ -261,9 +278,9 @@ def host_stop_activity_summary(host_stop: object) -> str:
     if host_stop.get("source") != "mac_coordinator_stop_tracker":
         return ""
     status = host_stop.get("state")
-    if type(status) is not str:
+    if type(status) is not str or status not in _HOST_STOP_STATES:
         return ""
-    return _HOST_STOP_MESSAGES.get(status, "")[:180]
+    return _host_stop_warning(status, host_stop)
 
 
 def host_stop_timeline(source: object, robot_id: str) -> list[dict[str, object]]:
@@ -280,12 +297,13 @@ def host_stop_timeline(source: object, robot_id: str) -> list[dict[str, object]]
     if state.get("source") != "mac_coordinator_stop_tracker":
         return []
     status = state.get("state")
-    if type(status) is not str or status not in _HOST_STOP_MESSAGES:
+    if type(status) is not str or status not in _HOST_STOP_STATES:
         return []
     return [{
         "channel": "mac_activity",
         "kind": "host_stop_state",
         "state": status,
+        **_host_stop_flags(status, state),
         "robot_id": robot_id,
         "source": "mac_coordinator_stop_tracker",
         "physical_action_verified": False,
@@ -350,7 +368,7 @@ def _valid_host_stop_entry(item: object) -> bool:
         and item.get("physical_action_verified") is False
         and item.get("motor_authorized") is False
         and type(status) is str
-        and status in _HOST_STOP_MESSAGES
+        and status in _HOST_STOP_STATES
     )
 
 
@@ -627,7 +645,7 @@ def _coordinator_job_cue(item: dict) -> str:
 def _host_stop_cue(item: dict) -> str:
     if not _valid_host_stop_entry(item):
         return ""
-    return _HOST_STOP_MESSAGES.get(str(item.get("state")), "")
+    return _host_stop_warning(item["state"], item)
 
 
 def _group_conversation_cue(item: dict) -> str:
