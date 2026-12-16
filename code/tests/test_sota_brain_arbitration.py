@@ -626,6 +626,26 @@ def test_irregular_polls_keep_unused_idle_time_across_restart():
         assert current.record_decline("robot-01", "person", 7801) == 240
 
 
+@pytest.mark.parametrize("saved_at, elapsed, expected", [
+    (2700 + 1 / 2048, 3600, 3),
+    (2700 - 1 / 2048, 3600 - 1 / 4096, 4),
+])
+def test_fractional_save_keeps_decline_boundary(saved_at, elapsed, expected):
+    # Binary fractions isolate the save's rounding from clock arithmetic.
+    live = ProactiveBidTracker()
+    for stamp in (100, 1100, 2100, 3100):
+        live.record_decline("robot-01", "person", stamp)
+    saved = live.export_metadata(wall_now=10_000 + saved_at, mono_now=3100 + saved_at)
+    restored = ProactiveBidTracker()
+    assert restored.import_metadata(json.loads(json.dumps(saved)), wall_now=13_200, mono_now=50)
+
+    for bids, now in ((live, 3100 + elapsed), (restored, 50 + elapsed - 3200)):
+        wait = bids.record_decline("robot-01", "person", now)
+        assert wait == backoff_seconds(expected)
+        assert bids.blocked_reason("robot-02", "scene", now + wait - 1) == "proactive_fleet_backoff"
+        assert bids.blocked_reason("robot-02", "scene", now + wait) is None
+
+
 @pytest.mark.parametrize("interval", [0, -1, False, True, math.inf, math.nan])
 def test_idle_decay_requires_a_positive_finite_interval(interval):
     with pytest.raises(ValueError):
