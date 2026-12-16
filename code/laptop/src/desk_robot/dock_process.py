@@ -139,10 +139,14 @@ class DetectorPool:
             self._warming = asyncio.create_task(self._warm(count))
 
     async def prewarm(self) -> None:
-        """Prepare both processes before acquiring any camera receipt."""
+        """Wait at most one startup budget; a return does not promise readiness."""
         self._schedule_warm()
-        if self._warming is not None:
-            await asyncio.shield(self._warming)
+        warming = self._warming
+        if warming is not None:
+            # A slow start still belongs to the pool, not the voice startup caller.
+            done, _ = await asyncio.wait({warming}, timeout=_START_S)
+            if done:
+                warming.result()
 
     async def _request(self, jpeg: bytes, camera: DockCameraCalibration,
                        captured_at: float, sequence: int) -> DockPose | None:
