@@ -704,22 +704,23 @@ class Coordinator:
         """Revoke permits and send bounded physical STOP before slow cleanup."""
         self.closed = True
         self.discard_deferred_motion(reason="Coordinator closing")
-        dispatch_task = getattr(self, "_deferred_dispatch_task", None)
-        if dispatch_task is not None and not dispatch_task.done():
-            dispatch_task.cancel()
         self.shutdown_stop_failures.clear()  # Each close attempt owns fresh evidence.
         self.permits.clear()
         if hasattr(self, "_permit_continuous_deadlines"):
             self._permit_continuous_deadlines.clear()
         for robot_id in self._permit_epoch:
             self._permit_epoch[robot_id] += 1
-        running = [task for task in self.tasks.values() if not task.done()]
-        children = [
+        wait_targets = [task for task in self.tasks.values() if not task.done()]
+        wait_targets.extend(
             child for group in self._motion_children.values()
             for child in group if not child.done()
-        ]
-        for task in (*running, *children):
-            task.cancel()
+        )
+        dispatch_task = getattr(self, "_deferred_dispatch_task", None)
+        if dispatch_task is not None and not dispatch_task.done():
+            wait_targets.append(dispatch_task)
+        for task in wait_targets:
+            if not task.cancelling():
+                task.cancel()
         # Every configured hardware body needs a STOP on shutdown, not just
         # active jobs: a previously uncertain command can leave motors armed.
         # One disconnected head cannot delay STOP on the other four.
@@ -736,9 +737,6 @@ class Coordinator:
                         if job.robot_id == robot_id and job.state in {"queued", "running"}:
                             job.state = "failed"
                             job.error = "Shutdown STOP unconfirmed; rely on WROOM watchdog"
-        wait_targets = [*running, *children]
-        if dispatch_task is not None and not dispatch_task.done():
-            wait_targets.append(dispatch_task)
         if wait_targets:
             done, pending = await asyncio.wait(wait_targets, timeout=2.0)
             for task in done:
@@ -750,6 +748,8 @@ class Coordinator:
                     self.jobs[jid].error = (
                         "Shutdown task ignored cancellation; WROOM watchdog required"
                     )
+            if pending:
+                raise TimeoutError("Coordinator shutdown unconfirmed: tasks still retiring")
 
     def _ensure_voice_gate(self) -> None:
         if not hasattr(self, "_voice_active_robots"):
