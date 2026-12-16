@@ -7,6 +7,7 @@ import json
 import sqlite3
 import sys
 import time
+import unicodedata
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -526,7 +527,10 @@ def test_explicit_curated_slot_specificity_in_voice_and_proactive_recall(
     robot = settings.robots[0].id
     base = f"/v1/pet/{robot}"
     headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
-    facts = {"puppy_dog_name": "Pip", "cat_name": "Miso", "dog_name": "Luna", "name": "Alex"}
+    facts = {
+        "puppy_dog_name": "Pip", "cat_name": "Miso", "dog_name": "Luna", "name": "Alex",
+        "ba": "Dad", "hue": "Blue",
+    }
     with TestClient(create_app(settings), headers=headers) as client:
         pet = client.app.state.runtime.pet
         for slot in reversed(facts) if reverse else facts:
@@ -539,6 +543,14 @@ def test_explicit_curated_slot_specificity_in_voice_and_proactive_recall(
             ("dog name and cat name", None),
             ("cat name and puppy dog name", "puppy_dog_name"),
             ("surname", None),
+            ("Do you remember ba?", "ba"),
+            ("Do you remember the hue?", "hue"),
+            ("Do you remember ba and hue?", None),
+            # Bà (grandmother) is not ba (dad), and the city Huế is not a hue.
+            ("Do you remember bà?", None),
+            (unicodedata.normalize("NFD", "Do you remember bà?"), None),
+            ("Do you remember ba in Huế?", "ba"),
+            (unicodedata.normalize("NFD", "Do you remember ba in Huế?"), "ba"),
         ):
             expected = {"slot": slot, "value": facts[slot]} if slot else None
             voice = client.get(base + "/voice-context", params={"query": query})

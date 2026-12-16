@@ -483,8 +483,9 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
         return None
     if query is None:
         return core[0]
+    folded = unicodedata.normalize("NFC", query.casefold())
     words = " " + " ".join(
-        "".join(ch if ch.isalnum() else " " for ch in query.casefold()).split()
+        "".join(ch if ch.isalnum() else " " for ch in folded).split()
     ) + " "
     width = 0
     exact = None
