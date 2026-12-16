@@ -3403,27 +3403,33 @@ def test_camera_receipt_exhaustion_and_monotonic_completion_are_fail_closed():
 
 
 def test_camera_workers_fault_injection(tmp_path):
-    """Compile the actual workers against deterministic capture/HTTP fakes."""
+    """Check HTTP worker retirement and camera faults with inert host adapters."""
     compiler = shutil.which("g++") or shutil.which("c++")
     if compiler is None:
         raise unittest.SkipTest("Native C++ compiler unavailable")
     bridge = (HEAD / "overlay/robot_bridge.cc").read_text()
-    start = bridge.index("void Bridge::CameraTask(void* context) {")
-    end = bridge.index("#if defined(CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3)", start)
-    workers = bridge[start:end]
+
+    def worker(name):
+        begin = bridge.index(f"void Bridge::{name}Task(void* context) {{")
+        return bridge[begin:bridge.index("\n}", begin) + 2]
+
+    tasks = ("BodyRead", "Command", "Camera", "CameraStream")
+    workers = "\n".join(worker(name) for name in tasks)
     prefix = r"""
 #include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 using esp_err_t = int;
 constexpr int ESP_OK = 0, ESP_FAIL = -1;
 #define CONFIG_DESK_ROBOT_ID "robot-01"
 #define pdMS_TO_TICKS(x) (x)
-struct httpd_req_t { void* user_ctx; };
+struct httpd_req_t { void* user_ctx; const char* uri = "/api/status"; };
 int calls = 0, fail_at = 0, completed_req = 0, errors = 0;
 std::int64_t now = 100;
 int result() { return ++calls == fail_at ? ESP_FAIL : ESP_OK; }
@@ -3431,7 +3437,8 @@ int httpd_resp_set_type(httpd_req_t*, const char*) { return result(); }
 int httpd_resp_set_hdr(httpd_req_t*, const char*, const char*) { return result(); }
 int httpd_resp_send(httpd_req_t*, const char*, size_t) { return result(); }
 int httpd_resp_send_chunk(httpd_req_t*, const char*, size_t) { return result(); }
-void httpd_req_async_handler_complete(httpd_req_t*) { ++completed_req; }
+std::unique_ptr<int> Parse(const std::string&) { return std::make_unique<int>(); }
+std::string EncodeBodyRead(int*, bool, uint32_t) { return "{}"; }
 void vTaskDelete(void*) {}
 void vTaskDelay(int) {}
 std::int64_t esp_timer_get_time() { return now; }
@@ -3460,13 +3467,38 @@ struct Bridge {
     uint32_t camera_sequence_ = 0, boot_nonce_ = 7;
     int64_t camera_completed_us_ = 0;
     std::atomic<bool> camera_busy_{true};
+    std::atomic<bool> body_read_busy_{true};
+    std::atomic<int> command_workers_{4};
+    struct Reply { bool ok; int status; std::string text; };
+    Reply Transact(const char*, bool) { return {true, 200, "{}"}; }
+    void HandleCommandBody(httpd_req_t*) {}
     void Json(httpd_req_t*, int, const std::string&) { ++errors; }
+    static void BodyReadTask(void*);
+    static void CommandTask(void*);
     static void CameraTask(void*);
     static void CameraStreamTask(void*);
 };
+esp_err_t httpd_req_async_handler_complete(httpd_req_t* req) {
+    // All lanes start full. None may admit a replacement inside completion.
+    auto* bridge = static_cast<Bridge*>(req->user_ctx);
+    assert(bridge->camera_busy_ && bridge->body_read_busy_ && bridge->command_workers_ == 4);
+    ++completed_req;
+    return fail_at ? ESP_FAIL : ESP_OK;
+}
 """
     suffix = r"""
 int main() {
+    for (bool command : {false, true}) {
+        for (int fail : {0, 1}) {
+            Bridge bridge{nullptr};
+            httpd_req_t req{&bridge, command ? "/api/command" : "/api/status"};
+            completed_req = 0; fail_at = fail;
+            (command ? Bridge::CommandTask : Bridge::BodyReadTask)(&req);
+            assert(completed_req == 1 && bridge.camera_busy_);
+            assert(bridge.body_read_busy_ == command);
+            assert(bridge.command_workers_ == (command ? 3 : 4));
+        }
+    }
     for (bool stream : {false, true}) {
         auto worker = stream ? Bridge::CameraStreamTask : Bridge::CameraTask;
         for (int fail = 0; fail <= 7; ++fail) {

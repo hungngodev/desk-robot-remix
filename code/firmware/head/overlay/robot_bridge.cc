@@ -754,8 +754,8 @@ void Bridge::BodyReadTask(void* context) {
             }
         }
     }
-    bridge->body_read_busy_.store(false, std::memory_order_release);
     httpd_req_async_handler_complete(req);
+    bridge->body_read_busy_.store(false, std::memory_order_release);
     vTaskDelete(nullptr);
 }
 
@@ -776,8 +776,8 @@ void Bridge::CommandTask(void* context) {
     auto* req = static_cast<httpd_req_t*>(context);
     auto* bridge = static_cast<Bridge*>(req->user_ctx);
     bridge->HandleCommandBody(req);
-    bridge->command_workers_.fetch_sub(1, std::memory_order_release);
     httpd_req_async_handler_complete(req);
+    bridge->command_workers_.fetch_sub(1, std::memory_order_release);
     vTaskDelete(nullptr);
 }
 
@@ -876,8 +876,8 @@ void Bridge::CameraTask(void* context) {
             }
         }
     }  // Destroy JPEG storage before vTaskDelete (which does not unwind C++ locals).
-    bridge->camera_busy_.store(false);
     httpd_req_async_handler_complete(req);
+    bridge->camera_busy_.store(false);
     vTaskDelete(nullptr);
 }
 
@@ -964,8 +964,8 @@ void Bridge::CameraStreamTask(void* context) {
         if (status != ESP_OK) break; // Client disconnect closes stream.
         vTaskDelay(pdMS_TO_TICKS(250)); // Max 4 FPS, not 4 VLM inferences/s.
     }
-    bridge->camera_busy_.store(false);
     httpd_req_async_handler_complete(req);
+    bridge->camera_busy_.store(false);
     vTaskDelete(nullptr);
 }
 
