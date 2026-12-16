@@ -312,7 +312,7 @@ private:
                 board->face_behavior_.pushEvent(Event(EventType::kSpeechFinished));
             }
             board->face_was_speaking_ = speaking;
-            const Observation obs{now_ms};
+            const Observation obs{now_ms, speaking};
             const Action action = board->face_behavior_.update(obs);
             // The upstream OLED keeps status text and emotion in separate
             // LVGL labels. Preserve Xiaozhi's Speaking/Listening text while

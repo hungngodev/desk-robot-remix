@@ -17,6 +17,12 @@ def test_face_hsm_preemption_and_timer_matrix(tmp_path):
         pytest.skip("Native C++ compiler unavailable")
     source = tmp_path / "matrix.cc"
     binary = tmp_path / "matrix"
+    board = (OVERLAY.parent / "sense/desk_robot_sense.cc").read_text()
+    begin = board.index("const bool speaking = device_state == kDeviceStateSpeaking;")
+    update = "const Action action = board->face_behavior_.update(obs);"
+    speech_step = board[begin:board.index(update, begin) + len(update)]
+    picks = board.index("face_behavior_.pick_min_ms = ")
+    board_timing = board[picks:board.index(";", board.index("face_behavior_.pick_max_ms =", picks)) + 1]
     source.write_text(r"""
 #include "face_eye_animator.hpp"
 #include "face_mood_morph.hpp"
@@ -141,7 +147,60 @@ static void CheckMoodAndGazeComposition() {
     }
 }
 
+static void CheckDeviceSpeech(uint32_t start) {
+    enum DeviceState { kDeviceStateSpeaking, kDeviceStateListening };
+    struct Board {
+        HsmBehavior face_behavior_{3340260338U};  // FNV seed for robot-04
+        bool face_was_speaking_ = false;
+        Board() { """ + board_timing + r""" }
+        Action step(uint32_t now_ms, DeviceState device_state) {
+            auto* board = this;
+            """ + speech_step + r"""
+            return action;
+        }
+    } board;
+    auto& pet = board.face_behavior_;
+    board.step(start - 1000U, kDeviceStateListening);
+    for (uint32_t t = 0; t < 12400U; t += 100U)
+        board.step(start + t, kDeviceStateSpeaking);
+    // A hidden idle pick at 12300 ms must not surface as a smile after speech.
+    board.step(start + 12400U, kDeviceStateListening);
+    assert(pet.state() == State::kIdle && pet.mood() == Mood::kNeutral);
+
+    start += 13000U;
+    board.step(start, kDeviceStateSpeaking);
+    for (uint32_t t : {1999U, 2000U, 2001U, 3000U, 16000U, 310000U}) {
+        if (t == 3000U) pet.pushEvent(EventType::kPersonDetected);
+        assert(board.step(start + t, kDeviceStateSpeaking).empty());
+        assert(pet.state() == State::kTalking);
+    }
+    // A cue sampled while talking is not replayed at the finish edge.
+    pet.pushEvent(EventType::kPersonDetected);
+    board.step(start + 310100U, kDeviceStateListening);
+    assert(pet.state() == State::kIdle);
+    pet.pushEvent(EventType::kPersonDetected);
+    board.step(start + 310200U, kDeviceStateListening);
+    assert(pet.state() == State::kAttentive);
+    board.step(start + 310300U, kDeviceStateSpeaking);
+    board.step(start + 310400U, kDeviceStateListening);
+    assert(pet.state() == State::kIdle);
+    board.step(start + 310500U, kDeviceStateSpeaking);
+    pet.pushEvent(EventType::kBatteryLow);
+    board.step(start + 310600U, kDeviceStateSpeaking);
+    assert(pet.state() == State::kLowBattery);
+
+    HsmBehavior text;
+    text.pushEvent(Event(EventType::kSpeakRequest, ""));
+    text.update({start});
+    text.update({start + 2000U});
+    assert(text.state() == State::kTalking);
+    text.update({start + 2001U});
+    assert(text.state() == State::kIdle);
+}
+
 int main() {
+    CheckDeviceSpeech(10000U);
+    CheckDeviceSpeech(0xffffff00U);
     CheckMoodAndGazeComposition();
     CheckGazeRetargeting();
     CheckBlinkCadence();

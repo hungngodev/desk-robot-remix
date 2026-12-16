@@ -87,7 +87,9 @@ struct Event {
 
 struct Observation {
   uint32_t now_ms;
-  constexpr Observation(uint32_t now = 0) : now_ms(now) {}
+  bool device_speaking;
+  constexpr Observation(uint32_t now = 0, bool speaking = false)
+      : now_ms(now), device_speaking(speaking) {}
 };
 
 /// What the controller wants to change. Only the fields with `set_*` / motion != kNone should be applied.
@@ -207,7 +209,7 @@ class HsmBehavior {
       handle(e);
     }
 
-    updateState();
+    updateState(obs.device_speaking);
     return action_;
   }
 
@@ -404,7 +406,7 @@ class HsmBehavior {
     }
   }
 
-  void updateState() {
+  void updateState(bool device_speaking) {
     uint32_t elapsed = now_ - entered_ms_;
     switch (state_) {
       case State::kIdle:
@@ -431,7 +433,8 @@ class HsmBehavior {
         break;
 
       case State::kTalking:
-        if (elapsed > talk_ms_) {
+        // Xiaozhi owns the speaking interval. The estimate is for text-only balloons.
+        if (!device_speaking && elapsed > talk_ms_) {
           transition(State::kIdle, "talking timeout");
         }
         break;
