@@ -4923,8 +4923,15 @@ class PetController:
         selected: ProactiveToolData = {}
         if tool == "aux_status":
             boot = aux_boot_epoch(result)
-            if boot in self._proactive_aux_retired_boots.get(robot_id, set()):
-                boot = None  # A reconnect cannot replay an earlier boot.
+            # Stage admission before selecting even untimed labels. A label-only
+            # packet must not retire the active boot or advance a cursor.
+            retired = set(self._proactive_aux_retired_boots.get(robot_id, ()))
+            if boot is not None:
+                admitted, _ = _admit_boot_epoch(
+                    boot, self._proactive_aux_active_boot.get(robot_id), retired,
+                )
+                if not admitted:
+                    boot = None
             pending_seq: dict[tuple[str, str], tuple[int, int]] = {}
 
             def novel(
@@ -5021,27 +5028,10 @@ class PetController:
                     "charge_indicated": dock["charge_indicated"],
                     "charging_verified": False,
                 }
-            # Commit only valid new conversions. An unspecified or retired
-            # boot remains readable as raw status but cannot refresh a fact.
             if pending_seq:
-                prior_boot = self._proactive_aux_active_boot.get(robot_id)
-                if prior_boot is not None and prior_boot != boot:
-                    retired = self._proactive_aux_retired_boots.setdefault(
-                        robot_id, set()
-                    )
-                    if len(retired) >= 128:
-                        # Refuse this new boot rather than silently promoting
-                        # its readings without a replay fence.
-                        selected.pop("sht41", None)
-                        selected.pop("bmp280", None)
-                        selected.pop("fuel_gauge", None)
-                        selected.pop("dock_contacts", None)
-                        pending_seq.clear()
-                    else:
-                        retired.add(prior_boot)
-                if pending_seq:
-                    self._proactive_aux_active_boot[robot_id] = boot
-                    self._proactive_aux_cursors.update(pending_seq)
+                self._proactive_aux_retired_boots[robot_id] = retired
+                self._proactive_aux_active_boot[robot_id] = boot
+                self._proactive_aux_cursors.update(pending_seq)
         else:
             # Head status contains nested firmware diagnostics that can
             # evolve independently of the model. Never forward arbitrary
