@@ -165,11 +165,18 @@ def _load_historical_json(path: Path) -> object:
         raise ValueError(f"historical budget JSON is invalid or ambiguous: {exc}") from exc
 
 
+def _fee_argument(value: str) -> Decimal:
+    try:
+        return Decimal(value)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError("expected a decimal amount") from exc
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bom", type=Path, help="Explicit historical/custom budget only")
-    p.add_argument("--shipping", type=Decimal)
-    p.add_argument("--tax", type=Decimal)
+    p.add_argument("--shipping", type=_fee_argument)
+    p.add_argument("--tax", type=_fee_argument)
     p.add_argument("--require-ready", action="store_true")
     args = p.parse_args()
     if args.bom is None:
