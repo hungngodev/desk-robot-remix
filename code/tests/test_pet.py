@@ -10772,6 +10772,47 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
         await pet.close()
 
 
+@pytest.mark.parametrize("paired,elapsed,eligible", [
+    (True, 899.999, False), (True, 900, True), (True, 900.001, True), (False, 900, False),
+])
+async def test_aux_habituation_uses_original_receipt_pair(
+    fleet, tmp_path, monkeypatch, paired, elapsed, eligible,
+):
+    from unittest.mock import AsyncMock
+
+    clock = [1000.0, 5000.0]
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, localtime=time.localtime,
+    ))
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: clock[1])
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, chat, memory, KeyScene())
+    pet._speak = AsyncMock()
+    pet.voice_monitor_ready = False
+    robot = fleet.robots[0].id
+    state = pet.states[robot]
+    state.enabled = True
+    change = SceneChange("ambient_shift", "Local temperature changed", 1.0)
+    try:
+        for delay in (2, 1):
+            await pet._dispatch_aux_changes(
+                robot, state.generation, [change], clock[0] - delay, None,
+                received_continuous_at=clock[1] - delay if paired else None,
+            )
+        assert state.events == 2
+        pet.voice_monitor_ready = True
+        clock[0] += 180
+        clock[1] += elapsed - 1
+        pet._reconsider_activity()
+        assert state.last_activity_decision == ("consider" if eligible else "silence")
+        if eligible:
+            await pet._speech_task
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 @pytest.mark.parametrize("first", ("speech", "motion"))
 async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
     fleet, tmp_path, monkeypatch, first,

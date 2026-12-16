@@ -3052,7 +3052,10 @@ class PetController:
         for change in changes:
             if not state.enabled or state.generation != generation:
                 return
-            self._notify_sensor(robot_id, change.kind, received_at=received_at)
+            self._notify_sensor(
+                robot_id, change.kind, received_at=received_at,
+                received_continuous_at=received_continuous_at,
+            )
             state.events += 1
             state.last_event = change.description
             state.last_aux_kind = change.kind
