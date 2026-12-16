@@ -1422,6 +1422,33 @@ def _make_bundle_lookup(entries):
     return bundle_lookup
 
 
+@pytest.mark.parametrize("scope", [["fitted_unit"], {"name": "fixture"}])
+@pytest.mark.parametrize("source", ["signoff", "record"])
+def test_malformed_evidence_scope_preserves_procedure_diagnostics(source, scope):
+    ledger = promoted("MEASURED")
+    row = ledger["procedures"][0]
+    signoff = row["physical_measurement_receipt"]
+    signoff["raw_data_url"] = RAW.replace("bench.csv", "bench.json")
+    record = {
+        **signoff, "procedure_id": 9, "source_sha": SHA, "gate": "MEASURED",
+        "measurement": {"lift_mm": 10},
+    }
+    if source == "signoff":
+        signoff["evidence_scope"] = scope
+        assert not verify.is_historical_physical_receipt(signoff, 9)
+        assert not verify.valid_physical_signoff(signoff, procedure_id=9)
+        diagnostic = "incomplete physical signoff"
+    else:
+        record["evidence_scope"] = scope
+        diagnostic = "immutable physical record not matched"
+    lookup = _make_bundle_lookup([(9, record, "docs/records/bench.json", REVIEW_URL, "json")])
+    assert not verify.verified_procedure_record(row, SHA, lookup)
+    ledger["procedures"].append({"id": 10, "gate": "invalid"})
+    errors = verify.audit(ledger, lookup)
+    assert f"procedure 9: {diagnostic}" in errors
+    assert "procedure 10: unknown gate 'invalid'" in errors
+
+
 def test_procedure_scope_partitions_cover_all_physical_and_mixed_procedures():
     all_scoped = (
         verify.FITTED_UNIT_PROCEDURE_IDS

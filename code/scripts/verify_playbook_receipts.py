@@ -594,7 +594,7 @@ def is_historical_physical_receipt(
     if type(receipt) is not dict:
         return False
     scope = receipt.get("evidence_scope")
-    if scope in HISTORICAL_EVIDENCE_SCOPES:
+    if type(scope) is str and scope in HISTORICAL_EVIDENCE_SCOPES:
         return True
     if procedure_id in FITTED_UNIT_PROCEDURE_IDS and scope is None:
         binding_keys = (
@@ -789,6 +789,8 @@ def _record_binding_matches(
     proc_id = identifier if type(identifier) is int else None
     rec_scope = _optional_record_field(record, "evidence_scope", from_csv=from_csv)
     sign_scope = signoff.get("evidence_scope")
+    if any(isinstance(scope, (dict, list)) for scope in (rec_scope, sign_scope)):
+        return False
     if rec_scope in HISTORICAL_EVIDENCE_SCOPES or sign_scope in HISTORICAL_EVIDENCE_SCOPES:
         return False
     if proc_id in FITTED_UNIT_PROCEDURE_IDS or sign_scope == "fitted_unit":
@@ -1035,7 +1037,7 @@ def valid_physical_signoff(
         if not isinstance(value, str) or value.strip().casefold() in placeholders:
             return False
     scope = receipt.get("evidence_scope")
-    if scope in HISTORICAL_EVIDENCE_SCOPES:
+    if scope is not None and (type(scope) is not str or scope in HISTORICAL_EVIDENCE_SCOPES):
         return False
     if procedure_id in FITTED_UNIT_PROCEDURE_IDS:
         return scope == "fitted_unit" and _valid_fitted_unit_signoff(
