@@ -201,6 +201,10 @@ def screen_selected_segment(upstream: dict, selected: dict) -> dict:
                     rail = _num(
                         entry.get("pullup_v"), f"{label}.{line}.pullup_ohms[{idx}].pullup_v",
                     )
+                    if rails_v is not None:
+                        field = f"{label}.{line}.pullup_rails_v[{idx}]"
+                        if _num(rails_v[idx], field) != rail:
+                            raise ValueError(f"{field}: conflicts with resistor pullup_v")
                 else:
                     ohms = _num(entry, f"{label}.{line}.pullup_ohms")
                     rail = (

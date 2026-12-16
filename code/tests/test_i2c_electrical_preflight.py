@@ -113,6 +113,23 @@ def test_one_carrier_pulled_up_to_5v_fails_not_translated_by_assumption():
         tool.screen_selected_segment(upstream, downstream)
 
 
+@pytest.mark.parametrize("line", ["sda", "scl"])
+@pytest.mark.parametrize("owner", [0, 1])
+@pytest.mark.parametrize("bad_rail", [tool.PULLUP_MIN_V, None, True])
+def test_parallel_rail_must_agree_with_resistor_record(line, owner, bad_rail):
+    segments = segment()
+    expected = tool.screen_selected_segment(*segments)
+    part = segments[owner][line]
+    resistors = part["pullup_ohms"]
+    resistors[-1] = {"ohms": resistors[-1], "pullup_v": part["pullup_v"]}
+    part["pullup_rails_v"] = [part["pullup_v"]] * len(resistors)
+    assert tool.screen_selected_segment(*segments) == expected
+
+    part["pullup_rails_v"][-1] = bad_rail
+    with pytest.raises(ValueError, match="pullup_rails_v"):
+        tool.screen_selected_segment(*segments)
+
+
 def test_measured_unsafe_rise_and_voltage_low_override_paper_rc_pass():
     upstream, downstream = segment()
     downstream["sda"]["measured_rise_ns"] = 540
