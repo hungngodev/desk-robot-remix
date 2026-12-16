@@ -151,6 +151,12 @@ private Sense configuration with `--continuous-audio --bench-aec-capture
 required robot, private configuration and Mac LAN IP, then build with
 `bash scripts/build_head.sh --board sense --private` from `code/`.
 A private firmware build and bearer alone do not grant raw recording.
+
+Before each attempt, including negative controls, start at the repository
+root and choose an unused trial ID in that shell, e.g. `AEC_TRIAL_ID=trial_01`
+(letters, digits, underscores and hyphens only). Keep it unchanged through
+steps 3 and 4. Both commands return to the repository root.
+
 For EACH trial, mute with BOOT, hold BOOT while already muted until the
 long-press event, release, then deliberately tap within 30 seconds to
 unmute while connected and idle. This distinct calibration gesture
@@ -180,12 +186,12 @@ store them outside the local protected trial directory.
 3. Within 30 seconds of physical consent, capture the four-second source-tagged device window:
 
    ```sh
-   cd code
-   uv run --no-sync python scripts/capture_sense_aec.py \
-     --head-url "http://${SENSE_IP:?Set SENSE_IP to the head LAN IPv4}:8081" \
-     --robot-id robot-01 --token-env DESK_ROBOT_HEAD_01_TOKEN \
-     --output-dir data/private/aec_lab_trial \
-     --i-consent-to-private-raw-audio
+   (cd code &&
+     uv run --no-sync python scripts/capture_sense_aec.py \
+       --head-url "http://${SENSE_IP:?Set SENSE_IP to the head LAN IPv4}:8081" \
+       --robot-id robot-01 --token-env DESK_ROBOT_HEAD_01_TOKEN \
+       --output-dir "data/private/aec_${AEC_TRIAL_ID:?Choose a fresh trial ID}" \
+       --i-consent-to-private-raw-audio)
    ```
 
    The client checks the head's authenticated reference diagnostics
@@ -247,14 +253,14 @@ store them outside the local protected trial directory.
    Both WAV files are mono 16 kHz PCM16,
    including `speaker_reference.wav`: it already contains the codec's filtered
    and decimated reference, not raw 32 kHz speaker PCM. Do not decimate it again.
-4. Read these real source frames with the existing offline estimator:
+4. Only after a successful capture, run the offline estimator in the same shell:
 
    ```sh
-   cd code
-   uv run --no-sync python scripts/estimate_aec_delay.py \
-     --microphone data/private/aec_lab_trial/microphone.wav \
-     --speaker data/private/aec_lab_trial/speaker_reference.wav \
-     --capture-report data/private/aec_lab_trial/capture.json
+   (cd code &&
+     uv run --no-sync python scripts/estimate_aec_delay.py \
+       --microphone "data/private/aec_${AEC_TRIAL_ID:?Use the captured trial ID}/microphone.wav" \
+       --speaker "data/private/aec_${AEC_TRIAL_ID}/speaker_reference.wav" \
+       --capture-report "data/private/aec_${AEC_TRIAL_ID}/capture.json")
    ```
 
    Keep the two WAVs and their receipt together. SHA-256 PCM digests detect
@@ -268,7 +274,9 @@ store them outside the local protected trial directory.
    zero-valued digital reference or microphone is expected to fail the
    capture validity check and produce no accepted calibration WAV. Record
    those rejections and authenticated integrity counters separately, not
-   as successful acoustic delay estimates. Retain a source-qualified
+   as successful acoustic delay estimates. Record local setup or path failures
+   separately by trial ID: a rejection before START is not a device negative
+   control. Retain a source-qualified
    local verification receipt with the tested board revision, actual
    output volume, delay estimates, clock drift and rejected/valid runs.
    Securely delete raw WAVs after analysis.

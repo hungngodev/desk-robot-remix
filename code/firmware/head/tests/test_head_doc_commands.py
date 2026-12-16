@@ -100,6 +100,8 @@ def test_documented_address_is_one_argument_or_fails_closed(
     command = stub + shell_block(path, needle)
     env = dict(os.environ)
     env[variable] = "192.0.2.10"
+    if variable == "SENSE_IP":
+        env["AEC_TRIAL_ID"] = "trial_01"
     result = subprocess.run(
         ["bash", "-c", command], cwd=tmp_path, env=env,
         capture_output=True, text=True, check=False, timeout=5,
@@ -120,7 +122,7 @@ def test_documented_address_is_one_argument_or_fails_closed(
     else:
         assert parsed["robot_id"] == "robot-01"
         assert parsed["token_env"] == "DESK_ROBOT_HEAD_01_TOKEN"
-        assert parsed["output_dir"] == Path("data/private/aec_lab_trial")
+        assert parsed["output_dir"] == Path("data/private/aec_trial_01")
         assert parsed["i_consent_to_private_raw_audio"] is True
 
     env.pop(variable)
@@ -173,3 +175,40 @@ def test_documented_sense_bench_cli_and_private_report(
     assert not report.exists()
     with pytest.raises(ValueError, match="parent traversal"):
         module.preflight_private_report(Path("../docs/records/reports") / filename)
+
+
+@pytest.mark.parametrize("mode", ["", "set -e"])
+def test_aec_commands_share_one_fresh_trial_from_repo_root(tmp_path, mode):
+    guide = "docs/guides/sense-aec-port.md"
+    capture = shell_block(guide, "scripts/capture_sense_aec.py")
+    estimate = shell_block(guide, "scripts/estimate_aec_delay.py")
+    stub = 'uv() { printf "%s\\t" "$PWD" "$@"; printf "\\n"; }\n'
+
+    def run(commands):
+        return subprocess.run(
+            ["/bin/bash", "-c", mode + "\n" + stub + commands],
+            cwd=tmp_path, env={"PATH": "", "SENSE_IP": "192.0.2.10"},
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+
+    code = tmp_path / "code"
+    for command in (capture, estimate):
+        failed = run("AEC_TRIAL_ID=first\n" + command)
+        assert failed.returncode != 0 and not failed.stdout  # No code directory.
+    code.mkdir()
+    for command in (capture, estimate):
+        failed = run(command)
+        assert failed.returncode != 0 and not failed.stdout
+        assert "AEC_TRIAL_ID" in failed.stderr
+
+    trials = ("first", "second")
+    result = run("".join(f"AEC_TRIAL_ID={trial}\n{capture}\n{estimate}\n" for trial in trials))
+    assert result.returncode == 0, result.stderr
+    calls = [line.rstrip("\t").split("\t") for line in result.stdout.splitlines()]
+    assert len(calls) == 4 and all(Path(call[0]) == code.resolve() for call in calls)
+    for trial, record, measure in zip(trials, calls[::2], calls[1::2], strict=True):
+        base = f"data/private/aec_{trial}"
+        assert record[record.index("--output-dir") + 1] == base
+        assert measure[measure.index("--microphone") + 1] == f"{base}/microphone.wav"
+        assert measure[measure.index("--speaker") + 1] == f"{base}/speaker_reference.wav"
+        assert measure[measure.index("--capture-report") + 1] == f"{base}/capture.json"
