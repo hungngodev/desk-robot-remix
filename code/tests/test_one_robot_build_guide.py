@@ -115,6 +115,9 @@ def test_builder_guide_does_not_claim_unqualified_power_or_print_release():
     assert "only two builder facing lists" in text
     assert "pilot-cart-markdown" in text
     assert "one shared room station" in text
+    station = [line for line in text.splitlines() if "USB room observations" in line]
+    assert len(station) == 1 and "XIAO nRF52840" in station[0]
+    assert "Feather" not in station[0]
     assert "read-only" in text
     assert "signed net battery current" in text
     assert "86 mm" in text and "68 mm" in text
