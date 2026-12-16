@@ -673,7 +673,12 @@ def main() -> None:
         p.exit(1, "Private memory database unavailable. Check memory_dir permissions, "
                "free space and database integrity; preserve existing memory files.\n")
     except OSError as exc:
-        if isinstance(exc, PermissionError):
+        if args.action == "setup" and isinstance(exc, TimeoutError):
+            filesystem_diagnostic = (
+                "Local USB setup timed out; completion unconfirmed. "
+                "Check the connection and saved state."
+            )
+        elif isinstance(exc, PermissionError):
             filesystem_diagnostic = (
                 "Local file permission denied. Check the configured private files."
             )
