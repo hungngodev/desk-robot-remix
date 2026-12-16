@@ -303,6 +303,36 @@ def _run_manifest(
     }
 
 
+@pytest.mark.parametrize("state", ["bench_passed", "hold"])
+@pytest.mark.parametrize(("elapsed", "valid"), [
+    (0, True), (0.5, True), (86_400_000, True), (86_400_000.0, True),
+    (86_400_001, False), (-1, False), (True, False), ("1", False),
+    (float("nan"), False), (float("inf"), False), (float("-inf"), False),
+    pytest.param(10**400, False, id="oversized-positive"),
+    pytest.param(-(10**400), False, id="oversized-negative"),
+])
+def test_manifest_duration_bounds_match_for_both_validators(state, elapsed, valid):
+    identity = dict(
+        robot_id="robot-01", run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+    )
+    digest = "a" * 64
+    manifest = _run_manifest(**identity, csv_sha256=digest, acceptance_state=state)
+    manifest["elapsed_ms"] = elapsed
+
+    def validate():
+        if state == "bench_passed":
+            _load_check_trials()._validate_run_manifest(manifest, **identity, csv_sha256=digest)
+        else:
+            ledger._validate_nonpassing_manifest(manifest, selector=identity, csv_sha256=digest)
+
+    if valid:
+        validate()
+    else:
+        with pytest.raises(ValueError, match="A5 run manifest elapsed_ms"):
+            validate()
+
+
 def _write_multi_run_ledger(
     tmp_path: Path,
     *,
