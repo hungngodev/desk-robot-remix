@@ -481,6 +481,15 @@ def export_kit(
     return report
 
 
+def _validate_build_volume(bed_xyz_mm: list[float] | tuple[float, float, float]) -> None:
+    if (not isinstance(bed_xyz_mm, (list, tuple))
+            or len(bed_xyz_mm) != 3
+            or any(type(v) not in (float, int)
+                   or not 1 <= v <= 5000 or not isfinite(v)
+                   for v in bed_xyz_mm)):
+        raise ValueError("Printer X/Y/Z build dimensions must be finite positive mm")
+
+
 def screen_print_bed_fit(
     report: dict,
     bed_xyz_mm: tuple[float, float, float],
@@ -495,12 +504,7 @@ def screen_print_bed_fit(
     span longer than the plate diagonal rules out every in-plane yaw.
     Do not treat the result as print strength, support, material or fit proof.
     """
-    if (not isinstance(bed_xyz_mm, (list, tuple))
-            or len(bed_xyz_mm) != 3
-            or any(type(v) not in (float, int)
-                   or not 1 <= v <= 5000 or not isfinite(v)
-                   for v in bed_xyz_mm)):
-        raise ValueError("Printer X/Y/Z build dimensions must be finite positive mm")
+    _validate_build_volume(bed_xyz_mm)
     if not isinstance(report, dict) or not isinstance(report.get("parts"), list):
         raise ValueError("Printer screen requires a candidate mesh manifest")
     x_bed, y_bed, z_bed = bed_xyz_mm
@@ -697,6 +701,11 @@ def main() -> None:
                         metavar=("X", "Y", "Z"),
                         help="Source STL bounding screen for your measured printer X Y Z mm")
     args = parser.parse_args()
+    if args.build_volume_mm is not None:
+        try:
+            _validate_build_volume(args.build_volume_mm)
+        except ValueError as exc:
+            parser.error(f"--build-volume-mm: {exc} (1 to 5000 mm)")
     if args.verify:
         report = verify_fit_kit(args.repo, output_dir=args.output)
     else:
