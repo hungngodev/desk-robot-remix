@@ -189,11 +189,12 @@ the original README files, including noncommercial and share alike restrictions.
    Place two electrically independent fail-closed seat switches with measured
    travel and service access; the AprilTag and decoded IR are not seat
    evidence. Before final mounting, create a new source-pinned record for
-   the actual dock number (example for dock 01, from the repository root):
+   the actual dock number. After the [locked Python 3.11 setup](../../code/README.md),
+   run from the repository root (example for dock 01):
 
    ```sh
-   python3 code/scripts/screen_dock_seat_mechanics.py --template-for-dock 1 --output dock01_seat.json
-   python3 code/scripts/screen_dock_seat_mechanics.py --measurements dock01_seat.json
+   uv run --project code --no-sync python code/scripts/screen_dock_seat_mechanics.py --template-for-dock 1 --output dock01_seat.json
+   uv run --project code --no-sync python code/scripts/screen_dock_seat_mechanics.py --measurements dock01_seat.json
    ```
 
    Fill measured fields before the second command. Require
