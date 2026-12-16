@@ -452,10 +452,52 @@ def test_order_review_cli_rejects_legacy_multipack_when_all_pack_fields_absent(
     assert "State: **PACKAGE_QUOTE_REQUIRED**" in markdown
 
 
+@pytest.mark.parametrize(("target", "field", "value"), [
+    ("plan", "order_review", []),
+    ("contract", "reviewed_on", []),
+    ("contract", "post_delivery_checks", [1]),
+    ("part", "order_review", None),
+    ("selection", "sourcing_blockers", "pending"),
+    ("station", "selected_linked_decision", {}),
+    ("linked", "cost_binding", []),
+    ("linked", "post_delivery_checks", ["inspect", None]),
+    ("quote", "evidence_kind", []),
+    ("quote", "evidence_kind", {}),
+    ("quote", "observed_on", "2026-02-31"),
+])
+def test_order_review_cli_rejects_malformed_metadata(tmp_path, target, field, value):
+    source = plan()
+    part = next(row for row in source["parts"] if row["id"] == "cliff_obstacle")
+    station = next(row for row in source["room_pod"]["modules"] if row["id"] == "scd40")
+    linked = next(row for row in source["linked_subassemblies"]
+                  if row["id"] == "n20_motor_candidate")
+    rows = {
+        "plan": source, "contract": source["order_review"], "part": part,
+        "selection": part["order_review"], "quote": part["order_review"]["quote"],
+        "station": station["order_review"], "linked": linked["order_review"],
+    }
+    rows[target][field] = value
+    fixture = tmp_path / "plan.json"
+    fixture.write_text(json.dumps(source), encoding="utf-8")
+    for output in ("json", "markdown"):
+        run = subprocess.run(
+            [sys.executable, str(SCRIPT), "--plan", str(fixture),
+             "--format", "order-review-" + output],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert run.returncode == 2 and not run.stdout
+        assert ("observation date" if field == "observed_on" else field) in run.stderr
+        assert "Traceback" not in run.stderr
+
+
 @pytest.mark.parametrize(
     ("part_id", "quote_shape", "expected_subtotal"),
     [
         ("amp", {}, "231.28"),
+        ("amp", {"unit_price_usd": "0.86", "observed_on": "2026-12-04",
+                 "availability": "In stock", "evidence_kind": None}, "231.28"),
+        ("amp", {"unit_price_usd": "0.86", "observed_on": "2026-12-04",
+                 "availability": "In stock", "evidence_kind": "unknown"}, "231.28"),
         ("cliff_obstacle", {}, "221.91"),
         ("i2c_mux", {}, "219.97"),
         ("amp", {"unit_price_usd": "0.86", "observed_on": "2026-12-04"}, "231.28"),
