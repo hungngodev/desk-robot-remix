@@ -405,7 +405,7 @@ private:
                     // speaker activity can open the optional cosmetic mouth.
                     if (board->local_eye_display_ != nullptr) {
                         auto eyes = board->eye_animator_.Step(
-                            now_ms, action.motion,
+                            now_ms, board->local_eye_display_->IdleMotionLocked(action.motion),
                             face_available && !priority_active && !model_mood_active,
                             priority_active || !isAwake(board->face_behavior_.state()));
                         const auto height = mood_morph.Step(
