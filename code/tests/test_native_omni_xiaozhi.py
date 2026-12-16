@@ -2529,7 +2529,7 @@ async def test_native_microphone_refuses_queued_stale_or_future_audio(
     session._socket = ModelSocket()
     session.incoming.put_nowait(module.MicFrame(
         b"\x00" * 3200, True,
-        module.time.monotonic() + offset_seconds,
+        module.time.monotonic() + offset_seconds, module.continuous_monotonic(),
     ))
     await asyncio.wait_for(session._send_mic(), timeout=1)
     assert session.closed
@@ -2538,6 +2538,50 @@ async def test_native_microphone_refuses_queued_stale_or_future_audio(
     assert session.wire.input_ms == 0
     assert not session._user_was_talking
     assert not session._direct_reply_available
+
+
+@pytest.mark.parametrize("during_peer_stop", [False, True])
+@pytest.mark.parametrize("now, fresh", [
+    (101.5, True), (101.501, False), (99.9, False), (None, False), (OSError(), False),
+])
+async def test_native_microphone_queue_counts_sleep_before_turn(
+    native, monkeypatch, during_peer_stop, now, fresh,
+):
+    module, _ = native
+    session = _fleet_read_session(native, "mic-clock")
+    sent = []
+    clock = 100.0
+
+    def continuous():
+        if isinstance(clock, OSError):
+            raise clock
+        return clock
+
+    async def record(event):
+        sent.append(event["type"])
+        session.closed = True
+
+    monkeypatch.setattr(module, "continuous_monotonic", continuous)
+    session._send = record
+    session.queue_mic(bytes(3200), True)
+    if during_peer_stop:
+        stop = asyncio.get_running_loop().create_future()
+        session._peer_stops.add(stop)
+
+        def release():
+            nonlocal clock
+            clock = now
+            session._peer_stops.remove(stop)
+            stop.set_result(None)
+
+        asyncio.get_running_loop().call_soon(release)
+    else:
+        clock = now
+    async with asyncio.timeout(1):
+        await session._send_mic()
+    assert sent == (["input_audio_buffer.append"] if fresh else [])
+    assert session._readonly_turn == int(fresh)
+    assert session.wire.input_ms == (100 if fresh else 0)
 
 
 async def test_native_proactive_model_sees_video_while_microphone_reports_no_speech(
@@ -12155,7 +12199,7 @@ async def test_native_omni_sessions_isolate_pets_and_keep_voice_identity_unquali
         )
         s1._voice_persona = "warm storyteller persona"
         s2._voice_persona = "concise analytical persona"
-        s1.incoming.put_nowait(module.MicFrame(b"\x01\x00" * 160, True, 1.0))
+        s1.incoming.put_nowait(module.MicFrame(b"\x01\x00" * 160, True, 1.0, 1.0))
         s1.last_error = "ws_disconnected"
 
         module._sessions["mac-01"] = s1
