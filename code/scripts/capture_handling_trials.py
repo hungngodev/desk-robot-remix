@@ -13,13 +13,13 @@ import json
 import os
 import re
 import stat
-import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 from desk_robot.handling import raw_mpu6050, trial_low_g_counter
 from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+from desk_robot.sleep_clock import continuous_monotonic
 
 LABELS = (("upright", 8), ("tilted", 4), ("shaking", 4))
 _ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
@@ -127,13 +127,13 @@ async def capture_phase(
     previous_low_g_seq = trial_low_g_counter(previous_imu) if previous_imu is not None else None
     low_g_seen = previous_imu is not None
     for _ in range(count * 10):
-        started = time.monotonic()
+        started = continuous_monotonic()
         response = await client.get(
             endpoint,
             headers={"Authorization": f"Bearer {token}"}, timeout=3.0,
         )
         response.raise_for_status()
-        observed = time.monotonic()
+        observed = continuous_monotonic()
         request_elapsed_ms = (observed - started) * 1000.0
         body = response.json(
             object_pairs_hook=_unique_status_fields,

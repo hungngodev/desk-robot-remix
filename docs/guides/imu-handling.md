@@ -122,6 +122,10 @@ true, `low_g_irq` false, and `low_g_seq` unchanged across all three phases.
 A native low-g event, mixed metadata, reboot or acquisition replay invalidates
 the trial rather than becoming a qualified handling threshold.
 
+New captures include host sleep in `time_monotonic_s` and request duration
+where the OS provides a continuous clock; older logs cannot recover missing
+sleep time.
+
 The JSONL records a host monotonic **receipt time**, not a synchronized IMU
 conversion clock. New captures record `request_elapsed_ms` separately; capture
 and analysis reject samples when that duration plus firmware `age_ms` exceeds
