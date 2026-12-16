@@ -47,8 +47,10 @@ coverage instead of treating an arbitrary set of twenty identical
 interruptions as acceptance evidence. The input is JSON Lines containing
 twenty `kind: human` records at 50 cm and another twenty at 100 cm,
 plus one `kind: robot_only` record and one `kind: quiet` record (42 total).
-From the repository root, run `python code/scripts/check_barge_in_trials.py
-PATH_TO_PRIVATE_TRIALS.jsonl`. Inspect the JSON `meets_proposed_gate` field;
+After [setting up the locked Python environment](../../code/README.md),
+run `cd code` from the repository root, then
+`uv run --no-sync python scripts/check_barge_in_trials.py /absolute/private/trials.jsonl`.
+Inspect the JSON `meets_proposed_gate` field;
 a zero process exit status alone does not mean the gate passed.
 One complete twenty-trial distance set alone can be inspected but **never
 passes A2 overall**. Both controls must be observed for at least
