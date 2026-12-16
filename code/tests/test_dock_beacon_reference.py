@@ -28,6 +28,12 @@ def test_per_dock_beacon_and_dual_receiver_are_counted():
     assert "SAME classic NEC frame" in parts["dock_ir_emitter_channels"]["notes"]
     assert not p["qualified_assumptions"] and p["physical_trial_count"] == 0
 
+    beacon = parts["dock_ir_beacon_controller"]["order_review"]
+    guide = (ROOT / "docs/plans/first-unit-shopping-agent-checklist.md").read_text()
+    row = next(s for s in guide.splitlines() if s.startswith("| `dock_ir_beacon_controller`"))
+    assert f"Quote **{beacon['vendor']} {beacon['sku']}**" in row
+    assert "USB data cable" in row
+
 
 def test_dock_ir_purchase_references_match_cad_and_charging_guide():
     plan = json.loads(PLAN.read_text())
