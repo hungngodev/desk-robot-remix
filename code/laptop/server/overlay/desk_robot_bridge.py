@@ -32,6 +32,7 @@ from desk_robot_json_strict import loads_strict
 from desk_robot_voice_intents import (
     continuous_clock_supported,
     continuous_monotonic,
+    elapsed_with_sleep,
     fuel_sample_fresh,
 )
 
@@ -477,8 +478,19 @@ async def inject_live_context_into_legacy_llm(conn) -> None:
                     or data.get("nonce") != getattr(
                         conn, "_desk_live_context_request", None
                     )
-                    or not isinstance(data.get("expires_at"), float)
-                    or time.monotonic() > data["expires_at"]):
+                    or data.get("received_cont") is None):
+                return messages
+            try:
+                now_mono, now_cont = time.monotonic(), continuous_monotonic()
+            except OSError:
+                return messages
+            if now_mono is None or now_cont is None:
+                return messages
+            age = elapsed_with_sleep(
+                data.get("received_mono"), data["received_cont"],
+                now_mono=now_mono, now_cont=now_cont,
+            )
+            if age is None or age > 2.0:
                 return messages
             # This is a real completed read-only tool call, not a model-made
             # physical action. The downstream model receives its source and
@@ -547,12 +559,16 @@ async def inject_live_context_into_legacy_llm(conn) -> None:
         return
     # A completed Mac observation is visible to the model but never added
     # to the durable Dialogue list later summarized by memory providers.
+    try:
+        received_cont, received_mono = continuous_monotonic(), time.monotonic()
+    except OSError:
+        return
     owner._desk_transient_mac_context = {
         "generation": generation,
         "nonce": nonce,
-        # A later unrelated model request cannot replay this short-lived
-        # sensor/tool receipt if the bridge never saw another human VAD.
-        "expires_at": time.monotonic() + 2.0,
+        # This observation can expire during Mac sleep without another human VAD.
+        "received_mono": received_mono,
+        "received_cont": received_cont,
         "call_id": "call_mac_context_" + secrets.token_hex(12),
         "content": json.dumps({
             "robot_id": robot,

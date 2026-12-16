@@ -2830,8 +2830,23 @@ async def test_legacy_mac_context_uses_pinned_upstream_tool_message_serializer(b
     )
 
 
-async def test_legacy_mac_context_expires_without_persisting_to_session_memory(bridge, monkeypatch):
-    """A late model call cannot replay a stale, unconsented tool result."""
+@pytest.mark.parametrize(("awake", "continuous"), [
+    (22.001, 92.0), (22.0, 92.001), (22.0, 390.0), (19.0, 92.0),
+    (22.0, 89.0), (22.0, float("nan")), (22.0, None),
+])
+async def test_legacy_mac_context_expires_without_persisting_to_session_memory(
+    bridge, monkeypatch, awake, continuous,
+):
+    """Neither Mac sleep nor clock failure should revive a short-lived observation."""
+    clocks = [20.0, 90.0]
+
+    def continuous_now():
+        if clocks[1] is None:
+            raise OSError("clock unavailable")
+        return clocks[1]
+
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: clocks[0]))
+    monkeypatch.setattr(bridge, "continuous_monotonic", continuous_now)
     system = SimpleNamespace(role="system", content="Trusted pet persona")
     dialogue = model_dialogue(system)
     conn = SimpleNamespace(device_id="mac-01", dialogue=dialogue)
@@ -2866,10 +2881,17 @@ async def test_legacy_mac_context_expires_without_persisting_to_session_memory(b
     assert "Ephemeral personal sensor" in dialogue.get_llm_dialogue_with_memory()[-1]["content"]
     assert dialogue.dialogue == [system]  # Upstream save_memory sees no tool data.
 
-    dialogue._desk_transient_mac_context["expires_at"] = time.monotonic() - 1
+    clocks[:] = 22.0, 92.0  # Exactly two seconds remains eligible.
+    assert "Ephemeral personal sensor" in dialogue.get_llm_dialogue_with_memory()[-1]["content"]
+    clocks[:] = awake, continuous
     assert dialogue.get_llm_dialogue_with_memory() == [
         {"role": "system", "content": "Trusted pet persona"}
     ]
+    assert dialogue.dialogue == [system]
+
+    clocks[:] = 30.0, 500.0
+    await bridge.inject_live_context_into_legacy_llm(conn)
+    assert "Ephemeral personal sensor" in dialogue.get_llm_dialogue_with_memory()[-1]["content"]
     assert dialogue.dialogue == [system]
 
 
