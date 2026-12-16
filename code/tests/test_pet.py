@@ -9565,6 +9565,63 @@ def test_oversized_visual_confidence_never_schedules_spontaneous_speech():
     ))
 
 
+@pytest.mark.parametrize("before_send,before_ack,submitted,accepted", [
+    (5.0, 0.0, True, True),
+    (5.001, 0.0, False, False),
+    (0.0, 5.001, True, False),
+])
+async def test_person_face_uses_original_frame_age_after_sleep(
+    fleet, tmp_path, monkeypatch, before_send, before_ack, submitted, accepted,
+):
+    from unittest.mock import AsyncMock
+
+    continuous = 5000.0
+    for module in ("desk_robot.pet", "desk_robot.multimodal"):
+        monkeypatch.setattr(f"{module}.continuous_monotonic", lambda: continuous)
+    fleet.mode = "hardware"
+    fleet.memory_dir = tmp_path
+    fleet.voice_vision_tools_enabled = True
+    robot = fleet.robots[0].id
+    hub = CameraFrameHub([r.id for r in fleet.robots])
+    hub.offer(robot, WHITE, time.monotonic(), source="proactive")
+    sent = []
+
+    async def face_event(event):
+        nonlocal continuous
+        sent.append(event)
+        continuous += before_ack
+
+    async def next_frame(*args, **kwargs):
+        nonlocal continuous
+        continuous += before_send
+        await state.face_cue_task
+        state.enabled = False
+
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {robot: SimpleNamespace(face_event=face_event)},
+        Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory), memory,
+        SimpleNamespace(compare=AsyncMock(return_value=SceneChange("person", "A visitor", .96))),
+        max_observation_age=5.0,
+    )
+    pet.multimodal = SimpleNamespace(
+        hub=hub, stream_owns_camera=lambda _: True, wait_for_proactive_frame=next_frame,
+    )
+    pet._store_observation = AsyncMock(return_value="episode")
+    pet.voice_monitor_ready = False
+    state = pet.states[robot]
+    state.enabled = True
+    state.gate.observe_reduced = lambda *_: RED
+    try:
+        await asyncio.wait_for(pet._observe(robot, state.generation), timeout=2)
+        assert state.events == 1
+        assert sent == (["person_detected"] if submitted else [])
+        assert math.isfinite(state.last_person_face_attempt_at) is submitted
+        assert math.isfinite(state.last_person_face_cue_at) is accepted
+    finally:
+        await pet.close()
+
+
 async def test_person_face_failed_or_cancelled_head_ack_retries_without_stale_cue(fleet):
     """Only a confirmed queued face cue consumes the ten second cooldown."""
     from types import SimpleNamespace

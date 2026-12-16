@@ -4141,8 +4141,8 @@ class PetController:
                             person_cue = (
                                 (lambda rid=robot_id, ch=change, gen=generation, rec=received,
                                  pe=preemption_epoch, ccg=camera_consent_generation,
-                                 cg=hub_generation: self._cue_person_face(
-                                     rid, ch, gen, rec, pe,
+                                 cg=hub_generation, cont=camera_cont: self._cue_person_face(
+                                     rid, ch, gen, rec, pe, captured_continuous_at=cont,
                                      camera_consent_generation=ccg,
                                      camera_generation=cg,
                                  ))
@@ -4198,12 +4198,22 @@ class PetController:
         generation: int, captured_at: float, preemption_epoch: int,
         camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
+        captured_continuous_at: float | None = None,
     ) -> None:
         """Animate this head only for a fresh, credible live person observation.
 
         Never infer identity, wake the mic, retry a physical command, or
         permit an obsolete camera comparison to affect the OLED.
         """
+        def fresh(at: float) -> bool:
+            try:
+                age = PetController._observation_age_s(
+                    captured_at, captured_continuous_at, now_monotonic=at,
+                )
+            except OSError:
+                return False
+            return age is not None and age <= self.max_observation_age
+
         state = self.states[robot_id]
         now = time.monotonic()
         if (self.settings.mode != "hardware"
@@ -4218,7 +4228,7 @@ class PetController:
                 or not self._camera_generation_current(robot_id, camera_generation)
                 or self._vision_preemption_epoch != preemption_epoch
                 or self._human_active_in_fleet(now)
-                or now - captured_at > self.max_observation_age):
+                or not fresh(now)):
             return
         reservation = reserve_face_cue(
             now, last_cue_at=state.last_person_face_cue_at,
@@ -4251,7 +4261,7 @@ class PetController:
                 and self._camera_generation_current(robot_id, camera_generation)
                 and self._vision_preemption_epoch == preemption_epoch
                 and not self._human_active_in_fleet(confirmed_at)
-                and confirmed_at - captured_at <= self.max_observation_age
+                and fresh(confirmed_at)
             )
         except (HeadError, TimeoutError, OSError) as error:
             state.last_error = f"Head cosmetic cue unavailable: {type(error).__name__}"
