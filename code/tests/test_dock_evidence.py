@@ -107,6 +107,52 @@ async def test_dock_gpio_consumer_age_includes_http_transport(
     assert head.commands == []
 
 
+@pytest.mark.parametrize(("receipt", "second_start", "pin_age", "expected"), [
+    (1.125, 1.875, 374, "charger_reports_active"),  # 499 ms, exact gap + 500 ms
+    (1.125, 1.875, 375, "dock_telemetry_stale_at_consumer"),
+    (2.05, 2.30, 35, "dock_telemetry_stale_at_consumer"),
+    (1.125, 11.375, 35, "dock_observation_window_expired"),
+    (1.125, 1.124, 35, "dock_observation_window_expired"),
+    (0.999, 1.875, 35, "dock_observation_window_expired"),
+    (float("nan"), 1.875, 35, "dock_observation_window_expired"),
+    (None, 1.875, 35, "dock_observation_window_expired"),
+    (OSError(), 1.875, 35, "dock_observation_window_expired"),
+])
+async def test_three_samples_include_sleep_in_read_and_gap(
+    monkeypatch, receipt, second_start, pin_age, expected,
+):
+    from unittest.mock import Mock
+
+    from desk_robot import sleep_clock
+
+    async def fast(_seconds):
+        pass
+
+    monkeypatch.setattr("desk_robot.dock_evidence.asyncio.sleep", fast)
+    monkeypatch.setattr(sleep_clock, "continuous_monotonic", Mock(
+        side_effect=[1.0, receipt, second_start, 2.0, 2.75, 2.875],
+    ))
+    samples = fresh_samples(6)
+    samples[0]["dock"]["age_ms"] = pin_age
+    for index, sample in enumerate(samples, 1):
+        sample["power"].update(
+            shunt_uv=-150, pack_ma=-30, pack_valid=True, pack_seq=index,
+            monitor_valid=True, pack_age_ms=375,
+        )
+
+    head = FakeHead(samples)
+    result = await observe_dock_evidence(head, "robot-01", gap=0.25, clock=lambda: 1.0)
+    assert result["state"] == expected
+    assert result["stable_three_samples"] is (expected == "charger_reports_active")
+    assert not result["raw_pack_samples_fresh"]  # 375 + 125 ms even when pins are fresh
+    assert not result["charging_authorized"] and not result["motor_authorized"]
+
+    monkeypatch.setattr(sleep_clock, "continuous_monotonic", lambda: 4.0)
+    retry = await observe_dock_evidence(head, "robot-01", clock=lambda: 4.0)
+    assert retry["stable_three_samples"] and retry["raw_pack_samples_fresh"]
+    assert not retry["charging_verified"] and not head.commands
+
+
 async def test_asymmetric_switch_or_changing_input_refuses_seated_claim(monkeypatch):
     async def fast(_seconds):
         pass
