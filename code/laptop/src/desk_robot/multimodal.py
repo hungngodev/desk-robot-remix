@@ -2817,23 +2817,31 @@ class MultimodalOrchestrator:
             chosen, model_started, now_continuous=model_started_cont,
         ):
             raise RuntimeError("Camera observation expired while queued")
-        # The oldest selected image limits the whole inference budget across
-        # both awake and suspend clocks.
+        remaining = min(
+            self._vision_timeout_s,
+            self._look_frame_budget(chosen, model_started, model_started_cont),
+        )
+        if remaining <= 0:
+            raise RuntimeError("Camera observation expired while queued")
+        return model_started, remaining
+
+    @staticmethod
+    def _look_frame_budget(
+        chosen: list[CameraEvidence], now: float, now_continuous: float,
+    ) -> float:
+        """The oldest selected frame limits both the queue wait and the inference."""
         frame_budgets: list[float] = []
         for frame in chosen:
             elapsed, reason = validate_elapsed_with_sleep(
                 frame.received_at,
                 getattr(frame, "received_continuous_at", None),
-                now_monotonic=model_started,
-                now_continuous=model_started_cont,
+                now_monotonic=now,
+                now_continuous=now_continuous,
             )
             if reason is not None or elapsed is None:
                 raise RuntimeError("Camera observation expired while queued")
             frame_budgets.append(_VISUAL_FRAME_MAX_AGE_S - elapsed)
-        remaining = min(self._vision_timeout_s, *frame_budgets)
-        if remaining <= 0:
-            raise RuntimeError("Camera observation expired while queued")
-        return model_started, remaining
+        return min(frame_budgets)
 
     def _look_answer_admissible(
         self, robot_id: str, chosen: list[CameraEvidence],
@@ -2969,9 +2977,8 @@ class MultimodalOrchestrator:
         chosen = await self._select_look_frames(robot_id, question, current_turn)
         # Camera-only loss preserves the human turn but invalidates its frames.
         camera_generation = self.hub._generation[robot_id]
-        queue_remaining = (
-            min(frame.received_at for frame in chosen) + _VISUAL_FRAME_MAX_AGE_S
-            - time.monotonic()
+        queue_remaining = self._look_frame_budget(
+            chosen, time.monotonic(), continuous_monotonic(),
         )
         async with vision_lock_until(self.inference_lock, queue_remaining):
             model_started, remaining = self._queued_look_budget(
