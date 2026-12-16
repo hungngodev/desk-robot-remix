@@ -353,11 +353,11 @@ returns one complete JSON line. There is no arbitrary UART tunnel, background
 keepalive or retry. The same per-robot bearer authentication and currently
 configured head `robot_id` apply as `GET /api/ir`. The head appends
 `robot_id` and a head-local `head_boot` (its Sense boot nonce) to the
-nine validated body fields without modifying body timestamps or coordinates.
+nine v1 or eleven v2 body fields without changing timestamps or coordinates.
 The Mac source reader uses `head_boot` to invalidate old pose continuity
 if Sense alone reboots while WROOM remains powered.
 
-The exact required nine body fields are `v=1`, `body_boot` (nonzero uint32),
+The nine required v1 body fields are `v=1`, `body_boot` (nonzero uint32),
 `origin` (uint32 origin identity), `seq` (uint32 sample sequence),
 `sample_us` (body monotonic sample-start microseconds, at most the exact
 JSON integer range 2^53-1), `x_mm`, `y_mm` (signed 32 bit millimeters),
@@ -409,28 +409,33 @@ curl --fail-with-body \
   http://127.0.0.1:8765/v1/robots/robot-01/pose
 ```
 
-Legacy head/body firmware that responds with HTTP 404 or 501 is represented
-as HTTP 501 at this Mac route. A head response with the correct robot identity
-and an explicit non-v1 unsigned 32-bit integer wire version also returns 501.
-Both outcomes invalidate cached pose continuity; the next supported readings
-must establish a new baseline. Missing, malformed or duplicate version fields,
-foreign identities, replayed body sequences and other failed head requests
-do not return a usable pose. Additional unknown fields in a v1 head response
-are ignored by the Mac's typed decoder; the body UART schema remains exact.
-No pose compatibility outcome grants movement or disables unrelated routes.
-A legacy status protocol missing current safety evidence remains rejected;
-compatibility never bypasses the current WROOM motor permit or safety latch. A successful diagnostic
-response includes the version-one body values, head boot, quality and the
-`PoseFence` continuity result. Its `available: true` means that the
-head returned a typed packet, **not** calibrated displacement or localization.
-The first valid receipt is only a baseline. Two continuous fresh valid
-receipts can establish `local_odometry_continuous: true`, but the route
-still reports `needs_reanchor: true`, `map_anchored: false`,
+The [Mac route](../../code/laptop/src/desk_robot/api_spatial_pose.py) returns
+`schema_version: 1` for both supported wire versions. Read `pose.v` for the
+body version. For v1, `pose.heading_quality` and `pose.xy_quality` are
+`unavailable` even if `pose.quality` is `valid`. For v2 they carry the
+reported component qualities. Both head schemas reject unknown fields.
+
+The Mac returns HTTP 501 when the configured head has no pose reader, when
+legacy firmware returns 404 or 501, or when a matching robot reports an
+explicit unsigned 32-bit wire version outside {1, 2}. A missing, malformed
+or duplicate version, a foreign identity, a replayed sequence or an unknown
+field on a supported version is an invalid reply (503), not an unsupported
+version. Unsupported or invalid head replies reset continuity; fresh
+readings must establish a new baseline. No pose compatibility outcome
+grants movement or disables unrelated routes. A legacy status protocol
+missing current safety evidence remains rejected; compatibility never
+bypasses the WROOM motor permit or safety latch.
+
+`available: true` means a typed diagnostic reply, not localization. For
+`local_odometry_continuous: true`, the current receipt must follow another
+fresh, ordered v2 receipt with the same head boot, body boot and origin.
+Both need a known head identity and valid aggregate, heading and XY quality.
+Neither v1 nor heading-only v2 establishes continuity. In all cases the
+route reports `needs_reanchor: true`, `map_anchored: false`,
 `navigation_authorized: false`, `motor_authorized: false`,
 `charging_authorized: false` and `physical_acceptance_pass: false`.
-An `unavailable` quality remains diagnostic only. Never use this route's
-values as an execution permit, a completed arrival or physical acceptance.
-Synthetic API fixtures: `code/tests/test_api_spatial_pose.py`.
+Never use this route's values as an execution permit, a completed arrival
+or physical acceptance. See the [synthetic API fixtures](../../code/tests/test_api_spatial_pose.py).
 
 Camera JPEG identity is separate. Three illustrative accepted JPEG header
 fixtures, with independent headset monotonic microseconds, are:
