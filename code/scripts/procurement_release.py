@@ -1177,6 +1177,9 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
                 **package,
                 "product_url": row.get("product_url"),
                 "evidence_kind": row["quote"]["evidence_kind"],
+                "availability": row["quote"]["availability"],
+                "availability_is_listing_claim_only": row["availability_is_listing_claim_only"],
+                "sourcing_blockers": list(row["sourcing_blockers"]),
                 "observed_on": row["quote"]["observed_on"]})
         elif row["order_review_status"] == "CURRENT_QUOTE_REQUIRED":
             row["listed_purchase_projection"] = _order_listing_package_projection(
