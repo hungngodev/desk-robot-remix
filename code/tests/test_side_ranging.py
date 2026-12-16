@@ -155,6 +155,7 @@ async def test_side_offers_keep_the_packet_receipt_through_storage(
     now, continuous, turn = 1000.0, 2000.0, 0
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
     monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.multimodal.time", clock)
     monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
 
     async def status():
