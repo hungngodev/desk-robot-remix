@@ -324,6 +324,7 @@ EVIDENCE_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 
 def source_unchanged_since_test(
     source_sha: object, evidence_sha: object, lookup=github_json,
+    *, propagate_lookup_errors: bool = False,
 ) -> bool:
     """Allow a later immutable evidence commit without relabeling test inputs.
 
@@ -373,8 +374,11 @@ def source_unchanged_since_test(
                 for item in files
             )
         )
-    except (AttributeError, TypeError, ValueError, IndexError, KeyError,
-            HTTPError, URLError, OSError, TimeoutError):
+    except (HTTPError, URLError, OSError, TimeoutError):
+        if propagate_lookup_errors:
+            raise
+        return False
+    except (AttributeError, TypeError, ValueError, IndexError, KeyError):
         return False
 
 
@@ -870,6 +874,7 @@ def _record_binding_matches(
 
 def verified_procedure_record(
     row: dict, sha: str, lookup=github_json, *, release_target: object = None,
+    propagate_lookup_errors: bool = False,
 ) -> bool:
     """Require the immutable data file to identify the measured procedure.
 
@@ -905,7 +910,10 @@ def verified_procedure_record(
             return False
         if source_revision != evidence_sha and (
             not evidence_digest_matches(raw, digest)
-            or not source_unchanged_since_test(source_revision, evidence_sha, lookup)
+            or not source_unchanged_since_test(
+                source_revision, evidence_sha, lookup,
+                propagate_lookup_errors=propagate_lookup_errors,
+            )
         ):
             return False
         content = raw.decode("utf-8-sig")
@@ -1180,7 +1188,8 @@ def audit(ledger: dict, lookup=github_json) -> list[str]:
                 signoff = row.get("physical_measurement_receipt")
                 evidence_sha = physical_record_revision(signoff, sha)
                 if (not verified_procedure_record(
-                        row, sha, lookup, release_target=release_target)
+                        row, sha, lookup, release_target=release_target,
+                        propagate_lookup_errors=True)
                         or not verified_regular_record_path(
                             signoff["raw_data_url"], evidence_sha, lookup)):
                     errors.append(f"procedure {identifier}: immutable physical record not matched")
