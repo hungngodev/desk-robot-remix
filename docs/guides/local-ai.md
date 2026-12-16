@@ -5,12 +5,12 @@ M1 Max/64 GB Mac, but **no LLM, speech or vision weights were downloaded**, and
 the full AI server has not been launched. The steps below use existing projects
 and keep their larger dependencies isolated. No paid API is required.
 
-Run commands from the repository’s `code/` folder. On a clean checkout, install
-`uv`, then restore the pinned source projects and install the coordinator:
+Run commands from the repository’s `code/` folder. Install `uv` first.
+Continue to the `--no-sync` commands only after the locked setup succeeds:
 
 ```sh
-uv sync --extra dev
-uv run python scripts/restore_upstreams.py
+uv sync --extra dev --python 3.11 --locked
+uv run --no-sync python scripts/restore_upstreams.py
 ```
 
 ## Conversation stack
@@ -43,7 +43,7 @@ and tokenizer files, not the weights. Place the downloaded weights at
 When changing the server pin in `upstream-lock.json`, update the link and review
 the guide and `main/xiaozhi-server/requirements.txt` at the new revision.
 
-4. Run `uv run python laptop/server/configure.py --server-ip MAC_LAN_IP`, replacing
+4. Run `uv run --no-sync python laptop/server/configure.py --server-ip MAC_LAN_IP`, replacing
    the address with the Mac's reachable LAN IPv4. It writes private
    `data/.config.yaml` once with a generated authentication secret, English
    Kokoro reply language defaults (`TTS.CustomTTS.language: English`,
@@ -60,7 +60,7 @@ the guide and `main/xiaozhi-server/requirements.txt` at the new revision.
    IP and its Xiaozhi `device-id` from its boot/server connection. Keep movement
    disabled until stand tests and measured calibration pass.
 6. Generate `config/local.env` once with
-   `uv run desk-robot --config config/local.toml secrets`. Head token
+   `uv run --no-sync desk-robot --config config/local.toml secrets`. Head token
    values must match each head's private firmware build. The operator and model
    tool tokens are distinct. Do not paste credentials into committed config.
 
@@ -146,7 +146,7 @@ upstream TTS initialization, not physical sound.
 Install the optional detector in the coordinator environment:
 
 ```sh
-uv sync --extra dev --extra vision
+uv sync --extra dev --extra vision --python 3.11 --locked
 ```
 
 Download the official `yolov8s-worldv2.pt` weights through
@@ -159,7 +159,7 @@ or commercializing the project. No physical detection accuracy is established.
 Start the coordinator:
 
 ```sh
-uv run desk-robot --config config/local.toml serve
+uv run --no-sync desk-robot --config config/local.toml serve
 ```
 
 Local API documentation is at localhost:8765/docs. For integrated Xiaozhi voice operation, tools and optional native context default to `http://127.0.0.1:8765`. If you explicitly change `serve --port`, pass the matching `--url` before `doctor --live` or other CLI requests and set `DESK_ROBOT_COORDINATOR_URL=http://127.0.0.1:<port>` (an operator-controlled loopback `http://` origin without credentials, paths, or queries) before launching `run_server.py` so the speech server, tools, and native omni share that validated loopback coordinator endpoint. The speech server and head must also use their configured endpoints.
