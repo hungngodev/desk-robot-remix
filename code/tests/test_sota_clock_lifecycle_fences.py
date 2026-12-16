@@ -531,6 +531,58 @@ async def test_pet_owned_task_ownership_pause_reopen_block_and_close(tmp_path, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_pet_close_drains_latest_admitted_cooldown(tmp_path, monkeypatch, blocked):
+    fleet = load_settings(ROOT / "config/fleet.simulation.toml")
+    fleet.mode = "hardware"
+    fleet.memory_dir = tmp_path
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conv = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conv, memory, SimulatedScene())
+    now = 100.0
+    monkeypatch.setattr(
+        pet_mod, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: now + 9000),
+    )
+    entered, release = threading.Event(), threading.Event()
+    writes = []
+    publish = pet._write_fleet_cooldowns_sync
+
+    def write(path, payload):
+        entered.set()
+        assert release.wait(5)
+        publish(path, payload)
+        writes.append(payload["group_last_spoken_wall"])
+
+    monkeypatch.setattr(pet, "_write_fleet_cooldowns_sync", write)
+    try:
+        await pet.interrupt("robot-01")
+        if blocked:
+            assert await asyncio.to_thread(entered.wait, 2)
+        now = 101.0
+        await pet.interrupt("robot-02")
+        now = 102.0
+        await pet.interrupt("robot-03")
+        if blocked:
+            pet._owned_task_shutdown_timeout_s = 0
+            writer = pet._cooldown_persist_task
+            with pytest.raises(RuntimeError, match="pet observers did not stop"):
+                await pet.close()
+            assert writer in pet._owned_tasks and not writer.cancelling()
+            now = 103.0
+            await pet.interrupt("robot-04")  # Shutdown has sealed new snapshots.
+    finally:
+        release.set()
+        pet._owned_task_shutdown_timeout_s = 2
+        await pet.close()
+
+    assert not pet._owned_tasks
+    assert writes == ([9100.0, 9102.0] if blocked else [9102.0])
+    restarted = PetController(fleet, {}, conv, memory, SimulatedScene())
+    assert restarted._group_last_spoken == 102.0
+    await restarted.close()
+
+
+@pytest.mark.asyncio
 async def test_pet_interrupt_cancels_speech_before_blocked_cooldown_persist(tmp_path, monkeypatch):
     fleet = load_settings(ROOT / "config/fleet.simulation.toml")
     fleet.mode = "hardware"

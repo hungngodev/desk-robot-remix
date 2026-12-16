@@ -661,7 +661,7 @@ class PetController:
         self._owned_task_meta: dict[asyncio.Task[Any], tuple[str | None, str]] = {}
         self._owned_task_shutdown_timeout_s: float = 1.0
         self._cooldown_persist_task: asyncio.Task[None] | None = None
-        self._cooldown_persist_dirty: bool = False
+        self._pending_cooldown_write: tuple[int, Any, dict[str, Any]] | None = None
         self._cooldown_seq_lock = Lock()
         self._cooldown_write_lock = Lock()
         self._cooldown_latest_seq: int = 0
@@ -794,6 +794,9 @@ class PetController:
                     task_loop.call_soon_threadsafe(task.cancel)
                 continue
             matched.append(task)
+            if task is self._cooldown_persist_task:
+                # Join this writer: cancelling its waiter cannot stop the native write.
+                continue
             if not task.done() and not task.cancelling():
                 task.cancel()
         return matched
@@ -816,34 +819,29 @@ class PetController:
             self._cooldown_written_seq = write_seq
 
     async def _drain_persist_fleet_cooldowns(self) -> None:
-        while not self._closed:
-            self._cooldown_persist_dirty = False
-            next_write = self._next_cooldown_write_payload()
-            if next_write is not None:
-                await asyncio.to_thread(self._commit_fleet_cooldowns_sync, *next_write)
-            if not self._cooldown_persist_dirty:
-                break
+        while (next_write := self._pending_cooldown_write) is not None:
+            self._pending_cooldown_write = None
+            await asyncio.to_thread(self._commit_fleet_cooldowns_sync, *next_write)
 
     def _schedule_persist_fleet_cooldowns(self) -> None:
-        if self._build_fleet_cooldown_payload() is None or self._closed:
+        if self._closed:
+            return
+        next_write = self._next_cooldown_write_payload()
+        if next_write is None:
             return
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
-            next_write = self._next_cooldown_write_payload()
-            if next_write is not None:
-                self._commit_fleet_cooldowns_sync(*next_write)
+            self._commit_fleet_cooldowns_sync(*next_write)
             return
         existing = self._cooldown_persist_task
         if existing is not None and not existing.done():
             if existing.get_loop() is running_loop:
-                self._cooldown_persist_dirty = True
-                return
-            next_write = self._next_cooldown_write_payload()
-            if next_write is not None:
+                self._pending_cooldown_write = next_write
+            else:
                 self._commit_fleet_cooldowns_sync(*next_write)
             return
-        self._cooldown_persist_dirty = False
+        self._pending_cooldown_write = next_write
         task = asyncio.create_task(self._drain_persist_fleet_cooldowns())
         self._cooldown_persist_task = task
         self._register_owned_task(
