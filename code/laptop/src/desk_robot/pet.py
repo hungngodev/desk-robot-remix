@@ -3536,6 +3536,8 @@ class PetController:
         self, robot_id: str, generation: int, body: dict, *,
         request_elapsed_ms: float = 0.0,
         received_at: float | None = None,
+        received_continuous_at: float | None = None,
+        offered_turn_gen: int | None = None,
     ) -> None:
         """Read real WROOM channels 5..7 with no new drive authority."""
         received_at = time.monotonic() if received_at is None else received_at
@@ -3570,6 +3572,8 @@ class PetController:
                 continue
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
+                received_continuous_at=received_continuous_at,
+                offered_turn_gen=offered_turn_gen,
             )
 
     async def _touch_from_body(self, robot_id: str, generation: int) -> None:
@@ -3643,6 +3647,8 @@ class PetController:
         await self._observe_side_ranges(
             robot_id, generation, body, request_elapsed_ms=_body_request_elapsed_ms(),
             received_at=received_at,
+            received_continuous_at=batch.received_continuous_at,
+            offered_turn_gen=batch.offered_turn_gen,
         )
 
     async def _observe_touch(
