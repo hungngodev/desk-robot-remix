@@ -19,6 +19,50 @@ _operator_status_client = _capture_module["_operator_status_client"]
 save_private_trial_rows = _capture_module["save_private_trial_rows"]
 
 
+@pytest.mark.parametrize(("option", "value", "error"), [
+    ("--interval", "nan", "polling interval"),
+    ("--interval", "inf", "polling interval"),
+    ("--interval", "0.01", "polling interval"),
+    ("--interval", "2.1", "polling interval"),
+    ("--firmware-commit", " ", "identities"),
+    ("--firmware-commit", "x" * 129, "identities"),
+    ("--mount-id", " ", "identities"),
+    ("--mount-id", "x" * 129, "identities"),
+    ("--output", "missing", "output parent"),
+    ("--output", "file", "output parent"),
+    ("--interval", "0.05", None),
+    ("--interval", "2", None),
+])
+async def test_main_validates_before_setup(monkeypatch, tmp_path, capsys, option, value, error):
+    from types import SimpleNamespace
+
+    def stop_at_setup(*args):
+        raise RuntimeError("reached setup")
+
+    main = _capture_module["main"]
+    monkeypatch.setitem(main.__globals__, "os", SimpleNamespace(getenv=stop_at_setup))
+    monkeypatch.setitem(main.__globals__, "_operator_status_client", pytest.fail)
+    monkeypatch.setitem(main.__globals__, "input", pytest.fail)
+    output = tmp_path / "unused.jsonl"
+    if option == "--output":
+        parent = tmp_path / "missing" if value == "missing" else Path(__file__)
+        value = str(parent / output.name)
+    monkeypatch.setattr("sys.argv", [
+        "capture", "--url", "http://localhost:8765", "--robot", "robot-01",
+        "--firmware-commit", "fw", "--mount-id", "mount", "--output", str(output),
+        option, value,
+    ])
+    if error is None:
+        with pytest.raises(RuntimeError, match="reached setup"):
+            await main()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            await main()
+        assert exc.value.code == 2
+        assert error in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.mark.parametrize("delay_s", [0.179, 0.181])
 async def test_capture_counts_http_duration_against_imu_age(monkeypatch, delay_s):
     from types import SimpleNamespace
