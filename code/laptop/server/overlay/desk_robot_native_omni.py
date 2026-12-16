@@ -44,6 +44,7 @@ from desk_robot_voice_intents import (
     append_prompt_data,
     aux_check_excluding_power,
     continuous_monotonic,
+    elapsed_with_sleep,
     fuel_sample_fresh,
     join_look_questions,
     native_grounded_fact,
@@ -2492,6 +2493,16 @@ class NativeOmniSession:
                             "physical_action_verified": False,
                         }
                     continue
+                # The 24 s read budget includes laptop sleep even when the
+                # scheduler or the fallback HTTP waiter completed on time.
+                try:
+                    now_cont = continuous_monotonic()
+                    elapsed = elapsed_with_sleep(
+                        started_mono, started_cont,
+                        now_mono=time.monotonic(), now_cont=now_cont,
+                    ) if started_cont is not None and now_cont is not None else None
+                except OSError:
+                    elapsed = None
                 # Even an HTTP 200 is not trustworthy if it belongs to
                 # another pet or advertises physical action authority.
                 if (not isinstance(result, dict)
@@ -2501,7 +2512,8 @@ class NativeOmniSession:
                         or ("charging_authorized" in result
                             and result["charging_authorized"] is not False)
                         or result.get("error")
-                        or result.get("_desk_robot_turn_superseded")):
+                        or result.get("_desk_robot_turn_superseded")
+                        or elapsed is None or elapsed >= 24.0):
                     self.native_readonly_tools_dropped += 1
                     if route != "plan-readonly":
                         rejected_routes[index] = route
