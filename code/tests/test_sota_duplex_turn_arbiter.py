@@ -482,6 +482,45 @@ def test_native_spoken_route_rejects_stale_turn_and_attention_clear_owner_token(
     assert attention._state("robot-01").owner_token is None
 
 
+@pytest.mark.parametrize("age", [0.125, 1.5, 1.501, 60.0, -1.0])
+def test_idle_onset_freezes_only_current_preroll_across_sleep(monkeypatch, age):
+    native, bridge = _load_native(monkeypatch, bridge=_load_bridge(monkeypatch))
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01")
+    conn = SimpleNamespace(device_id="mac-01", session_id="one", client_listen_mode="auto")
+    bridge.connections["mac-01"] = conn
+    bridge.lease_ids = frozenset({"mac-02"})  # Silent peer holds the lease.
+    bridge.lease_until = 405.0
+    forwarded = []
+    native._sessions["mac-01"] = SimpleNamespace(
+        conn=conn, closed=False, queue_mic=lambda frame, voice: forwarded.append(frame),
+    )
+    now = SimpleNamespace(awake=100.0, continuous=1000.0)
+    clock = SimpleNamespace(
+        monotonic=lambda: now.awake, monotonic_ns=lambda: int(now.awake * 1e9),
+    )
+    monkeypatch.setattr(native, "time", clock)
+    monkeypatch.setattr(bridge, "time", clock)
+    monkeypatch.setattr(native, "continuous_monotonic", lambda: now.continuous)
+
+    def feed(frame, voice):
+        bridge.observe_idle_human_voice(conn, voice, frame)
+        assert native.route_audio(conn, frame, voice)
+
+    a, b, c, d = (label * 32 for label in (b"A", b"B", b"C", b"D"))
+    feed(a, False)
+    now.awake += 0.0625
+    now.continuous += age - 0.0625
+    feed(b, True)
+    now.awake += 0.0625
+    now.continuous += 0.0625
+    feed(c, True)
+    assert bridge.fleet_human_generation == 1
+    assert not forwarded
+    bridge.lease_ids = frozenset()
+    feed(d, True)
+    assert forwarded == ([a, b, c, d] if 0 <= age <= 1.5 else [b, c, d])
+
+
 @pytest.mark.asyncio
 async def test_mic_preroll_buffer_and_route_audio_onset_preservation(monkeypatch):
     buf = MicPreRollBuffer(max_age_s=1.5)
@@ -492,15 +531,18 @@ async def test_mic_preroll_buffer_and_route_audio_onset_preservation(monkeypatch
             chunks[i],
             have_voice=(i >= 4),
             captured_at=10.0 + i * 0.06,
+            captured_continuous_at=100.0 + i * 0.06,
             seq=i + 1,
             connection_id="c1",
             robot_id="robot-01",
             consent_epoch=1,
             now=10.0 + i * 0.06,
         )
-    assert buf.commit_onset(10.35, connection_id="c1", robot_id="robot-01", consent_epoch=1)
+    assert buf.commit_onset(
+        10.35, now_continuous=100.35, connection_id="c1", robot_id="robot-01", consent_epoch=1,
+    )
     assert buf.stage_frame(
-        chunks[6], have_voice=True, captured_at=10.36, seq=7,
+        chunks[6], have_voice=True, captured_at=10.36, captured_continuous_at=100.36, seq=7,
         connection_id="c1", robot_id="robot-01", consent_epoch=1, now=10.36,
     )
     drained = buf.drain_ordered(10.40, connection_id="c1", robot_id="robot-01", consent_epoch=1)

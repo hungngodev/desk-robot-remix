@@ -181,6 +181,7 @@ class StagedPcmFrame:
     pcm: bytes
     have_voice: bool
     captured_at: float
+    captured_continuous_at: float | None
     seq: int
 
 
@@ -235,6 +236,7 @@ class MicPreRollBuffer:
         *,
         have_voice: bool,
         captured_at: float,
+        captured_continuous_at: float | None,
         seq: int,
         connection_id: str,
         robot_id: str,
@@ -257,7 +259,10 @@ class MicPreRollBuffer:
         if self._last_seq is not None and seq <= self._last_seq:
             return False
         self._last_seq = seq
-        frame = StagedPcmFrame(pcm=pcm, have_voice=have_voice, captured_at=captured_at, seq=seq)
+        frame = StagedPcmFrame(
+            pcm=pcm, have_voice=have_voice, captured_at=captured_at,
+            captured_continuous_at=captured_continuous_at, seq=seq,
+        )
         if not self._onset_committed:
             self._ring.append(frame)
             self._ring_bytes += len(pcm)
@@ -280,6 +285,7 @@ class MicPreRollBuffer:
         self,
         now: float,
         *,
+        now_continuous: float | None,
         connection_id: str,
         robot_id: str,
         consent_epoch: int,
@@ -291,7 +297,11 @@ class MicPreRollBuffer:
         if self._onset_committed:
             return True
         self._frozen_prefix = [
-            f for f in self._ring if 0 <= now - f.captured_at <= self.max_age_s
+            f for f in self._ring
+            if 0 <= now - f.captured_at <= self.max_age_s
+            and _valid_stamp(now_continuous)
+            and _valid_stamp(f.captured_continuous_at)
+            and 0 <= now_continuous - f.captured_continuous_at <= self.max_age_s
         ]
         self._ring.clear()
         self._ring_bytes = 0
