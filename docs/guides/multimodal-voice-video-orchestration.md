@@ -1,5 +1,28 @@
 # Native Xiaozhi + adaptive live video: full desk pet orchestration
 
+## Verify the revision you are using
+
+In [Host verification](https://github.com/hungngodev/desk-robot-remix/actions/workflows/host-verification.yml),
+match the run to the exact commit SHA and check each job. The November
+notes below describe earlier revisions. Their references to PR #17 and
+failures before the first CI step are history, not a report on your revision.
+Track remaining work in [open issues](https://github.com/hungngodev/desk-robot-remix/issues).
+
+For a **focused** check, start at the repository root:
+
+```sh
+cd code
+uv sync --extra dev --python 3.11 --locked
+# Restore both pinned Xiaozhi fixtures as in the workflow before running pytest.
+uv run --no-sync pytest -q -ra tests/test_multimodal_api.py tests/test_brain_context.py \
+  tests/test_native_omni_xiaozhi.py tests/test_multimodal.py tests/test_runtime_voice_priority.py
+```
+
+See the [Python and head host tests job](../../.github/workflows/host-verification.yml)
+for the server and device fixture steps, lint and full suite. Review the skip
+reasons. These five files do not cover all CI jobs or establish microphone,
+camera or playback timing on a device.
+
 ## November 12 integrated speech, sensor and camera evidence path
 
 This is a **source implementation checkpoint**, not proof of acoustic latency
@@ -109,12 +132,6 @@ separates thread-scoped interaction state from long-lived knowledge.
 Their architecture motivates our single Mac evidence owner, but the
 selected models, sensor transport, device latency and permissions differ.
 
-**Focused verification still required on the exact PR head:**
-`python -m pytest code/tests/test_multimodal_api.py
-code/tests/test_brain_context.py code/tests/test_native_omni_xiaozhi.py
-code/tests/test_multimodal.py code/tests/test_runtime_voice_priority.py -q`.
-The code additions and test definitions are committed, but the latest
-GitHub Actions run still terminates before any recorded test step.
 Run real ESP-IDF/PlatformIO builds and measure synchronized microphone,
 JPEG receipt, model and audible output timing before claiming production
 multimodal quality.
