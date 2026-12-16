@@ -245,13 +245,20 @@ Two independent legacy ESP-IDF 4.4 RMT receivers and a strict 34-symbol classic 
 
 The WROOM now includes two independent legacy RMT receiver channels only in the `esp32_full` profile. The simple five-range `esp32_stepper` staging build does not initialize these channels. Its `ir` UART command, the XIAO `/api/ir` route and the authenticated Mac `/v1/robots/{robot_id}/dock/ir` endpoint all remain **read-only**. The strict 34-symbol classic NEC checksum decoder accepts only complete non-repeat frames, and the Mac rejects claimed charger or motor permission. Source protocol tests and a separate C++ mirror smoke exist; actual WROOM flash and real 38kHz optical receiver tests are not recorded.
 
-Once the receiver **signal lines only** are powered from a bench-qualified 3.3V rail and the dock's charge contacts are physically isolated from any source, a human can hold the assembled but **motor-disconnected** robot left, centered and right of a test beacon and record optical evidence with existing authorized Mac API. Run these commands from the `code` directory with your private `DESK_ROBOT_OPERATOR_TOKEN` environment variable set on the local machine:
+Once the receiver **signal lines only** are powered from a bench-qualified 3.3V rail and the dock's charge contacts are physically isolated from any source, a human can hold the assembled but **motor-disconnected** robot left, centered and right of a test beacon and record optical evidence with existing authorized Mac API.
+
+From `code/`, with `DESK_ROBOT_OPERATOR_TOKEN` set locally, create a fresh private
+directory (mode `0700`) for each trial. Continue only if creation succeeds.
+Use the same shell and run one command at a time, repositioning the robot
+before each labeled capture. The three positions share one log and do not
+test the reflection-only control.
 
 ```sh
-uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label left --samples 30 --out /tmp/robot-01-ir.jsonl
-uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label center --samples 30 --out /tmp/robot-01-ir.jsonl
-uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label right --samples 30 --out /tmp/robot-01-ir.jsonl
-uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --input /tmp/robot-01-ir.jsonl
+IR_DIR=$(mktemp -d "${HOME:?}/desk-robot-ir.XXXXXX")
+uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label left --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label center --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label right --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --input "${IR_DIR:?}/robot-01-ir.jsonl"
 ```
 
 Each saved IR record requires integer `schema_version: 1`. The writer stages and syncs a complete capture batch before replacing the private JSONL log. Older unversioned logs and truncated or corrupt records are rejected; retain them for historical review and capture a new trial rather than relabeling measurements as current evidence.
