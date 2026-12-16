@@ -567,7 +567,7 @@ def _publish_voice_recall(
     # Topical curated facts take precedence; general recall remains episode-first.
     curated = (
         _matching_curated_fact(core, query)
-        if query is not None or (not records and not time_scope) else None
+        if not time_scope and (query is not None or not records) else None
     )
     if owner is not None:
         if curated is not None:
