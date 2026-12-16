@@ -47,7 +47,8 @@ rather than being accepted as universal. Physical mounting height, actual
 lens position, optical direction and the chosen wheel/chassis are still
 unmeasured.
 
-Execute `python code/scripts/cliff_mount_preflight.py
+After the [locked Python 3.11 setup](../../code/README.md), return to the
+repository root and run `uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py
 --mount-above-desk-mm VALUE --tilt-deg VALUE
 --sensor-ahead-of-wheel-mm VALUE --measured-worst-stopping-mm VALUE
 --latency-ms VALUE --speed-mm-s VALUE` with actual numbers.
