@@ -3298,6 +3298,47 @@ async def test_admitted_snapshot_failure_still_retires_cached_frame():
         await service.close()
 
 
+@pytest.mark.parametrize("successor", [None, 2])
+async def test_queued_voice_question_rechecks_source_before_snapshot(successor):
+    from desk_robot.multimodal import CameraEvidence
+
+    rid = "robot-01"
+    source = 1
+    calls = []
+
+    async def snapshot():
+        calls.append(source)
+        raise RuntimeError("reached adapter")
+
+    service = MultimodalOrchestrator(
+        config(), {rid: SimpleNamespace(snapshot=snapshot)}, Vision(), asyncio.Lock(),
+    )
+    old = CameraEvidence(b"", time.monotonic() - 2, 0.0, "proactive")
+    service.hub.frames[rid].append(old)
+    try:
+        async with service._camera_locks[rid]:
+            look = asyncio.create_task(service.look(
+                rid, "What is on the desk?", turn_is_current=lambda: source == 1,
+                voice_turn_generation=1,
+            ))
+            await asyncio.sleep(0)
+        # The camera lock has admitted the question, not yet its device read.
+        await asyncio.sleep(0)
+        assert rid in service._head_snapshot_tasks and not calls
+        source = successor
+        with pytest.raises(RuntimeError, match="superseded"):
+            await look
+        assert not calls and service.hub.frames[rid][-1] is old
+
+        source = 3
+        with pytest.raises(RuntimeError, match="reached adapter"):
+            await service.look(rid, "What changed?", turn_is_current=lambda: source == 3,
+                               voice_turn_generation=3)
+        assert calls == [3]
+    finally:
+        await service.close()
+
+
 async def test_cancel_resistant_snapshot_keeps_physical_read_owned_across_turns(
     monkeypatch,
 ):

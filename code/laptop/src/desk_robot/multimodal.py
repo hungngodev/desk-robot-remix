@@ -2363,6 +2363,7 @@ class MultimodalOrchestrator:
 
     async def _head_snapshot(
         self, robot_id: str, *, source: str,
+        current_turn: Callable[[], bool] | None = None,
     ) -> tuple[bytes, float, tuple[int, int, int] | None]:
         """One real device read until its task exits, even after a timeout."""
         camera_grant = getattr(self.settings, "camera_consent_generation", None)
@@ -2378,7 +2379,8 @@ class MultimodalOrchestrator:
                 raise RuntimeError("Camera consent revoked before device capture")
             if (turn != self._turn_epoch[robot_id]
                     or question != self._question_epoch[robot_id]
-                    or generation != self.hub._generation[robot_id]):
+                    or generation != self.hub._generation[robot_id]
+                    or (current_turn is not None and not current_turn())):
                 raise FrameAdmissionDropped("Camera capture superseded before device read")
             if self._scheduled_camera_quiet(source):
                 raise RuntimeError("Scheduled quiet hours block speculative camera capture")
@@ -2447,7 +2449,8 @@ class MultimodalOrchestrator:
 
     async def capture(self, robot_id: str, *, source: str,
                       reuse_if_recent_s: float = 0.0,
-                      trigger_kind: str | None = None) -> CameraEvidence:
+                      trigger_kind: str | None = None,
+                      current_turn: Callable[[], bool] | None = None) -> CameraEvidence:
         self.hub._check(robot_id)
         _validate_camera_cue(source, trigger_kind)
         if not _finite(reuse_if_recent_s) or not 0 <= reuse_if_recent_s <= 1.0:
@@ -2515,7 +2518,7 @@ class MultimodalOrchestrator:
                 if source == "proactive" and self._any_human_active(time.monotonic()):
                     raise RuntimeError("Human speech preempts autonomous camera")
                 jpeg, received, source_identity = await self._head_snapshot(
-                    robot_id, source=source
+                    robot_id, source=source, current_turn=current_turn,
                 )
                 received_cont = continuous_monotonic()
                 wall_clock = getattr(time, "time", None)
@@ -2778,7 +2781,7 @@ class MultimodalOrchestrator:
             # A recent pre-VAD idle frame is NOT evidence captured during
             # the current spoken visual question. Still retain earlier
             # frames for before/after questions when a new one arrives.
-            await self.capture(robot_id, source="voice_question")
+            await self.capture(robot_id, source="voice_question", current_turn=current_turn)
         if not current_turn():
             raise RuntimeError("Visual question superseded by new human speech")
         self._sync_camera_boot(robot_id)
