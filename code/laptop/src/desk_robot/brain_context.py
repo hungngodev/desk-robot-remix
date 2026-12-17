@@ -224,8 +224,11 @@ def memory_provenance_label(entry: Memory) -> str:
     if entry.kind in {"person", "hand", "key", "candy", "object", "scene"}:
         # The robot witnessed a camera frame, NOT the truth of a local VLM
         # classification. Keep uncertainty across local and peer memory.
-        return ("My camera model suggested" if
-                entry.witnessed and entry.source_robot == entry.robot_id
+        local = entry.witnessed and entry.source_robot == entry.robot_id
+        if getattr(entry, "operator_edited", False) is True:
+            owner = "My" if local else f"{entry.source_robot}'s"
+            return f"{owner} camera guess, operator edit"
+        return ("My camera model suggested" if local
                 else f"{entry.source_robot} reported a camera model guess")
     return ("I observed" if entry.witnessed and entry.source_robot == entry.robot_id
             else f"{entry.source_robot} reported")
