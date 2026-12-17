@@ -238,7 +238,11 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
                 pet, f"object-{i}", f"Cello case {i}", kind="object", source_robot=pet,
                 witnessed=True, observed_at=yesterday + 3600 + i,
             )
-        for question in (day, topic, "What did we discuss about the violin yesterday?"):
+        assert ask("Have we talked?") == ask("What did we discuss?")
+        questions = (
+            day, topic, "Have we discussed the cello?", "Have we talked about the cello yesterday?",
+        )
+        for question in (*questions, "What did we discuss about the violin yesterday?"):
             assert "no_matching_retained_memory" in ask(question)
         assert "case" in ask("Do you remember yesterday?")
         assert "Sheet music" in ask("Do you remember the cello?")
@@ -250,7 +254,7 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
                 pet, event, f"Cello {event}", kind=kind, source_robot=source,
                 witnessed=source == pet, observed_at=yesterday + 1800,
             )
-        for question in (day, topic, "What did we discuss about the cello yesterday?"):
+        for question in (*questions, "What did we discuss about the cello yesterday?"):
             result = json.loads(ask(question))[0]
             assert {m["event_id"] for m in result["recollections"]} == {"request", "reply"}
             assert "operator_curated_preference" not in result
