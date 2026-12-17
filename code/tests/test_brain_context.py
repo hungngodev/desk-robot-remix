@@ -96,6 +96,15 @@ def test_unwitnessed_peer_speech_cannot_claim_firsthand_hearing():
     assert "robot-02 said (peer report, not my sighting)" in context.recent
     assert "I heard robot-02 say" not in context.recent
 
+    edited = Memory(
+        robot_id=peer.robot_id, event_id="peer-note", source_robot=peer.source_robot,
+        witnessed=False, kind=peer.kind, summary="I put the keys in the drawer.",
+        observed_at=peer.observed_at, confidence=1.0, operator_edited=True,
+    )
+    recall = compose_brain_context([edited], [], []).recent
+    assert "robot-02's peer speech report, operator edit: I put the keys in the drawer." in recall
+    assert "robot-02 said" not in recall and "confidence 1.00" in recall
+
 
 def test_peer_sourced_human_asr_never_claims_firsthand_hearing():
     peer_asr = episode("robot-01", "peer-asr", "heard_human",
