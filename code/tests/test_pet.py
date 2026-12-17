@@ -9813,6 +9813,51 @@ async def test_person_face_cue_needs_fresh_credible_live_source(fleet, tmp_path)
     assert head.cues == ["person_detected"]
 
 
+async def test_direct_look_preempts_unsubmitted_person_face_without_spending_retry(
+    fleet, tmp_path,
+):
+    fleet.mode = "hardware"
+    fleet.voice_vision_tools_enabled = True
+    robot = fleet.robots[0].id
+    sent = []
+    before_look = []
+
+    async def face_event(event):
+        sent.append(event)
+
+    async def direct_look():
+        # An adapter that already entered before the look owns its attempt.
+        before_look.extend(sent)
+        pet.begin_direct_vision()
+        pet.end_direct_vision()
+
+    pet = PetController(
+        fleet, {robot: SimpleNamespace(face_event=face_event)},
+        Conversation(fleet, GroundedChat(), SimulatedSpeaker()),
+        MemoryStore(tmp_path, [robot]), KeyScene(),
+    )
+    state = pet.states[robot]
+    state.enabled = True
+    change = SceneChange("person", "A visitor", .96)
+
+    def offer():
+        return pet._cue_person_face(
+            robot, change, state.generation, time.monotonic(), pet._vision_preemption_epoch,
+        )
+
+    try:
+        task = pet._schedule_face_cue(robot, offer)
+        await asyncio.gather(task, direct_look())
+        assert sent == before_look
+        assert math.isfinite(state.last_person_face_attempt_at) is bool(sent)
+        # Fresh, simultaneous offers share one attempt, not one each.
+        await asyncio.gather(offer(), offer())
+        assert sent == ["person_detected"]
+        assert math.isfinite(state.last_person_face_cue_at)
+    finally:
+        await pet.close()
+
+
 def test_direct_visual_change_gate_rejects_oversized_jpeg_header_before_decode():
     """Direct pet vision must enforce the same raster limits as camera hub."""
     frame = bytearray(jpeg("white"))
