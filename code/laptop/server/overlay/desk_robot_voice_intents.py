@@ -999,6 +999,7 @@ def _ground_voice_context(result: dict) -> dict | None:
             "reason": ("no_matching_retained_human_statement"
                        if result.get("speech_scope") == "human" else "no_matching_retained_memory"),
         }
+    robot_id = result.get("robot_id")
     recollections = []
     limit = 3 if result.get("retrieval") == "topic" else 2
     for item in records[:limit]:
@@ -1023,6 +1024,12 @@ def _ground_voice_context(result: dict) -> dict | None:
                 and source_robot == recollection["source_robot"] == result.get("robot_id")
                 and item.get("operator_edited") is True):
             recollection["summary_source"] = "Operator edit, not verbatim speech"
+        elif (item.get("operator_edited") is True
+                and recollection["kind"] in ("person", "hand", "key", "candy", "object", "scene")
+                and source_robot == recollection["source_robot"] and len(source_robot) <= 40
+                and isinstance(robot_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", robot_id)
+                and witnessed is (source_robot == robot_id)):
+            recollection["summary_source"] = "Operator edit of a camera guess"
         event_id = item.get("event_id")
         observed_at = item.get("observed_at")
         confidence = item.get("confidence")

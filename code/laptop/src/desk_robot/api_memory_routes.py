@@ -622,9 +622,13 @@ def _voice_context_payload(robot_id, memory_revision, core, curated, records, qu
                 "confidence": getattr(entry, "confidence", None),
                 **_episode_provenance_metadata(entry),
                 **({"operator_edited": True} if (
-                    entry.kind == "own_utterance" and entry.witnessed is True
-                    and entry.source_robot == robot_id
-                    and getattr(entry, "operator_edited", False) is True
+                    getattr(entry, "operator_edited", False) is True
+                    and (
+                        (entry.kind == "own_utterance" and entry.witnessed is True
+                         and entry.source_robot == robot_id)
+                        or (entry.kind in ("person", "hand", "key", "candy", "object", "scene")
+                            and entry.witnessed is (entry.source_robot == robot_id))
+                    )
                 ) else {}),
             } for entry in records
         ],
