@@ -152,6 +152,15 @@ def test_github_actions_also_compiles_all_body_and_room_envs():
         for name in environments:
             command = f"pio run -d code/firmware/{directory} -e {name}"
             assert command in workflow, f"Missing GitHub Actions build: {command}"
+        if directory == "room_station":
+            plan = (ROOT / "docs/PLAN.md").read_text()
+            gate = plan.split("**Complete software gate:**", 1)[1].split("\n\n", 1)[0]
+            default = re.search(r"^default_envs\s*=\s*(\w+)$", config, re.MULTILINE)
+            assert default and default[1] in environments
+            assert f"`{default[1]}`" in gate and "legacy Feather" in gate
+            for name in environments:
+                if name.startswith("xiao_"):
+                    assert f"`{name}`" in gate
     # The five Nano dock variants are intentionally built by a single loop.
     assert "for id in 01 02 03 04 05; do" in workflow
     assert 'pio run -d code/firmware/dock -e "bench_nano_dock_$id"' in workflow

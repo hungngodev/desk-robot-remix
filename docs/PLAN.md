@@ -77,13 +77,25 @@ commits, and an executed failing test is not a pre-step runner failure.
 commit: Mac conversation and memory regression; Python and head host tests
 (including lint, generated procurement ledger, pinned upstream fixtures,
 OpenCV/CAD and playbook receipt checks); body C++ host tests with sanitizers
-(including room station host tests); WROOM PlatformIO builds (including the
-Feather room station and five dock beacon builds); and Sense ESP-IDF builds
-(including default and private opt-in PCM compiler coverage). Missing, skipped,
-failed, cancelled or pending required jobs are not a complete gate. Inspect
-actual executed steps; a partial test run is not a substitute.
-The local `code/scripts/verify_system.py --suite all` receipt is complementary,
-not equivalent to every CI-only check. Require `source_suite_pass` and
+(including room station host tests); WROOM PlatformIO builds; and Sense ESP-IDF
+builds (including default and private opt-in PCM compiler coverage). The WROOM
+job also builds five dock beacons and four legacy Feather room profiles (bench,
+full and both thermal variants). For the [selected XIAO nRF52840 room station](../code/firmware/room_station/README.md#selected-xiao-station-wiring),
+it preinstalls locked dependencies, builds `xiao_nrf52840_room_bench` (default)
+and `xiao_nrf52840_room_full`, then checks the resolved library inventory and
+adapted drivers. Missing, skipped, failed, cancelled or pending required jobs
+are not a complete gate. Inspect actual executed steps; a partial test run is
+not a substitute.
+
+For a local receipt, start in the real `code/` directory with the
+[locked development environment](../code/README.md), fixtures and toolchains
+prepared. Choose a [fresh report path](records/reports/README.md) without
+symlinks or `..` (see [#794](https://github.com/hungngodev/desk-robot-remix/issues/794)).
+For example, if the filename is unused:
+`uv run --no-sync python scripts/verify_system.py --suite all --report ./new-verification.json`.
+This builds all six room profiles but does not run the separate CI dependency
+and adapted-driver checks. The local receipt complements CI; it does not
+replace it. Require `source_suite_pass` and
 `same_commit_clean_checkout` for a successful local receipt, and preserve
 physical, assembly, charging and procurement HOLD regardless of either result. The stepper
 design is intended to refuse arming without fresh required sensors and calibration,
