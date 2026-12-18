@@ -211,10 +211,27 @@ def test_head_preparation_must_succeed_before_build(tmp_path, guide, boards):
     text = GUIDE.with_name(guide).read_text(encoding="utf-8")
     blocks = re.findall(r"^\x60{3}sh\n(.*?)^\x60{3}\s*$", text, re.M | re.S)
     recipes = [block for block in blocks if "bash scripts/build_head.sh " in block]
-    for name in ("uv", "python3", "bash"):
+    for name in ("python3", "bash"):
         stub = tmp_path / name
         stub.write_text('#!/bin/sh\nprintf "%s\\n" "$*"\nif [ "$1" = "$FAIL" ]; then exit 17; fi\n')
         stub.chmod(0o700)
+    uv_stub = tmp_path / "uv"
+    uv_stub.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$*"\n'
+        'if [ "$1" = "$FAIL" ]; then exit 17; fi\n'
+        'if [ "$1" = "run" ]; then shift; fi\n'
+        'if [ "$1" = "--no-sync" ]; then shift; fi\n'
+        'if [ "$1" = "python" ]; then shift; fi\n'
+        'if [ "$1" = "$FAIL" ]; then exit 17; fi\n'
+    )
+    uv_stub.chmod(0o700)
+
+    def _invoked_step(line: str) -> str:
+        tokens = line.split()
+        if tokens[:3] == ["run", "--no-sync", "python"] and len(tokens) > 3:
+            return tokens[3]
+        return tokens[0]
 
     def run(block, **env):
         result = subprocess.run(
@@ -239,11 +256,11 @@ def test_head_preparation_must_succeed_before_build(tmp_path, guide, boards):
                 args = shlex.split(call)
                 assert args.count("--config") == 1
                 assert args[args.index("--config") + 1] == "config/local.toml"
-                if args[0] == "run":
+                if "desk-robot" in args:
                     assert args.index("--config") < args.index("secrets")
         else:
             steps = ["scripts/restore_upstreams.py", "firmware/head/install_overlay.py"]
-        assert [call.split()[0] for call in calls[:-1]] == steps
+        assert [_invoked_step(call) for call in calls[:-1]] == steps
         for i, step in enumerate([*steps, "scripts/build_head.sh"]):
             assert run(block, MAC_LAN_IP="192.0.2.10", FAIL=step) == (17, calls[:i + 1])
 

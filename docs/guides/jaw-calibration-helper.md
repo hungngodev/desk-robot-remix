@@ -11,11 +11,14 @@ different hardware conversion IDs*: (1) unloaded, (2) gentle contact on the repr
 or narrow threshold margins. It proposes `grip_force_delta_raw`, `grip_force_limit_raw`,
 `grip_force_sign` and `grip_step_deg`. The optional `--samples` count must be an integer from 5 to
 40 per phase (default 8); an out-of-range count is rejected before any manual pressure prompt.
-Signed raw ADC counts, including zero, are not inherently invalid: clipped endpoints, unstable
-readings and insufficient separation are rejected. At the ADS1115 `±4.096 V` PGA setting (`125
+While generic ADS1115 two's-complement hardware conversions span signed 16-bit codes,
+the current `calibrate_jaw_fsr.py` manual trial policy strictly requires integer codes
+`1` through `32766` in all three phases (`0`, negative values, and clipped `+32767`
+abort the trial; keep servos and wheels unpowered and inspect the physical divider and
+wiring rather than guessing an open or short or loosening validator bounds). At the ADS1115 `±4.096 V` PGA setting (`125
 µV/LSB`), the `3.3 V` supply rail corresponds to roughly `26,400` counts rather than `+32,767`
 clipping, and a stuck-at-ground fault can read `0`. The current conversion helper excludes converter
-endpoints. The fitted divider must separately characterize supply-rail, ground, and open-lead
+endpoints; acceptance of `1`–`32766` never establishes a healthy sensor or force in newtons. The fitted divider must separately characterize supply-rail, ground, and open-lead
 faults, including any overlap with legitimate unloaded readings. The contact threshold and stop
 ceiling are relative raw ADC deltas, not absolute readings or newtons. The candidate uses 55% of the
 median representative contact delta (clamped to 50 through 20000 counts) and 80% of the median upper

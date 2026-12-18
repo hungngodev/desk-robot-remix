@@ -18,7 +18,7 @@ def clear_records():
     return [f'[{name!r}, [[[0,0,0],[1,1,1]]]]' for name in INTERFACES]
 
 
-def render(tmp_path, *, swept="[[[3,0,0],[4,1,1]]]", keepouts=None):
+def render(tmp_path, *, swept="[[[3,0,0],[4,1,1]]]", keepouts=None, terminal_dock_fitted=False):
     openscad = shutil.which("openscad")
     if not openscad:
         pytest.skip("OpenSCAD unavailable")
@@ -26,9 +26,10 @@ def render(tmp_path, *, swept="[[[3,0,0],[4,1,1]]]", keepouts=None):
         keepouts = clear_records()
     driver = tmp_path / "driver.scad"
     records = ",".join(keepouts).replace("'", '"')
+    fitted_flag = "true" if terminal_dock_fitted else "false"
     driver.write_text(
         f"use <{SOURCE.as_posix()}>\n"
-        f"costume_keepout_guard({swept}, [{records}]) cube(1);\n",
+        f"costume_keepout_guard({swept}, [{records}], {fitted_flag}) cube(1);\n",
         encoding="utf-8",
     )
     return subprocess.run(
@@ -95,6 +96,27 @@ def test_multiple_protected_boxes_checked(tmp_path):
     records[-1] = '["amp_vent", [[[0,0,0],[1,1,1]], [[3,0,0],[4,1,1]]]]'
     result = render(tmp_path, keepouts=records)
     assert_rejected(tmp_path, result, "Costume occlusion: amp_vent")
+
+
+def test_terminal_dock_fitted_costume_checks_left_and_right_receivers(tmp_path):
+    fitted = clear_records() + [
+        "['terminal_ir_left', [[[0,0,0],[1,1,1]]]]",
+        "['terminal_ir_right', [[[0,0,0],[1,1,1]]]]",
+    ]
+    result = render(tmp_path, keepouts=fitted, terminal_dock_fitted=True)
+    assert result.returncode == 0, result.stderr
+    assert "cube" in (tmp_path / "result.csg").read_text()
+
+    missing = render(tmp_path, keepouts=clear_records(), terminal_dock_fitted=True)
+    assert_rejected(tmp_path, missing, "Missing or extra costume keepout interfaces")
+
+    for side in ("terminal_ir_left", "terminal_ir_right"):
+        occluded = clear_records() + [
+            f"['{s}', {[[[2,0,0],[3,1,1]]] if s == side else [[[0,0,0],[1,1,1]]]}]"
+            for s in ("terminal_ir_left", "terminal_ir_right")
+        ]
+        result = render(tmp_path, keepouts=occluded, terminal_dock_fitted=True)
+        assert_rejected(tmp_path, result, f"Costume occlusion: {side}")
 
 
 def _tof_view_cone_aperture_margin_mm(

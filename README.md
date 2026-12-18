@@ -8,7 +8,7 @@ release remain on HOLD under the linked gates.
 
 - [Build one complete robot](docs/guides/one-complete-robot.md)
 - [Read the handbook](docs/README.md)
-- [Run and develop the code](code/README.md)
+- [Run and develop the code (baseline vs full CI host checks)](code/README.md)
 - [Check current work](agents/README.md)
 
 The [machine plan](docs/hardware/full-feature-plan.json) owns component allocation.

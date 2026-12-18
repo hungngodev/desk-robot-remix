@@ -250,15 +250,15 @@ Once the receiver **signal lines only** are powered from a bench-qualified 3.3V 
 From `code/`, with `DESK_ROBOT_OPERATOR_TOKEN` set locally, create a fresh private
 directory (mode `0700`) for each trial. Continue only if creation succeeds.
 Use the same shell and run one command at a time, repositioning the robot
-before each labeled capture. The three positions share one log and do not
-test the reflection-only control.
+before each labeled capture. The three positions share one log; run the
+`reflection_only` negative control separately against the same beacon check.
 
 ```sh
 IR_DIR=$(mktemp -d "${HOME:?}/desk-robot-ir.XXXXXX")
-uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label left --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
-uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label center --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
-uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label right --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
-uv run python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --input "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label left --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label center --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label right --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --input "${IR_DIR:?}/robot-01-ir.jsonl"
 ```
 
 Each saved IR record requires integer `schema_version: 1`. The writer stages and syncs a complete capture batch before replacing the private JSONL log. Older unversioned logs and truncated or corrupt records are rejected; retain them for historical review and capture a new trial rather than relabeling measurements as current evidence.

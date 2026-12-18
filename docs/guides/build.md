@@ -54,16 +54,16 @@ them into a second shopping list or hand-edit generated pin tables.
    actual delivered parts. Protected pack body, leads and connector, charger,
    boost, fuse, switch, service path, track width, two dock seat switches,
    MG90S geometry, GY-530 optics and head interfaces remain separate inputs.
-3. **Print reversible fit pieces first.** Generate and verify the provisional
-   kit with `python3 code/scripts/export_fit_kit.py` and then
-   `python3 code/scripts/export_fit_kit.py --verify`. Follow
+3. **Print reversible fit pieces first.** After preparing the locked environment above, generate and verify the provisional
+   kit with `uv run --project code --no-sync python code/scripts/export_fit_kit.py` and then
+   `uv run --project code --no-sync python code/scripts/export_fit_kit.py --verify`. Follow
    [the adapter kit instructions](../cad/remixes/one_robot_adapter_kit_README.md).
    These parts are fit references, not the final installed print set.
    For source-derived A4 **paper** fit overlays, separately run from the repository root:
 
    ```bash
-   python3 docs/cad/remixes/print_2d_fit_templates.py --output /tmp/robot-paper-fit
-   python3 docs/cad/remixes/print_2d_fit_templates.py --output /tmp/robot-paper-fit --verify
+   uv run --project code --no-sync python docs/cad/remixes/print_2d_fit_templates.py --output /tmp/robot-paper-fit
+   uv run --project code --no-sync python docs/cad/remixes/print_2d_fit_templates.py --output /tmp/robot-paper-fit --verify
    ```
 
    Print **all five** source-derived A4 SVGs at **100% / actual size**:
@@ -169,7 +169,7 @@ From the repository root, enter `code/` before running the build commands.
 
 ```sh
 cd code
-uv sync --extra dev
+uv sync --extra dev --python 3.11 --locked
 uv venv ../.tools/body-pio-venv --python 3.12
 uv pip install --python ../.tools/body-pio-venv/bin/python platformio==6.1.18
 export PLATFORMIO_CORE_DIR="$PWD/../.tools/platformio"
@@ -428,13 +428,13 @@ motion, charging and final assembly remain separate gates.
 Prepare its own build copy, leaving `upstream/` and the CoreS3 reference untouched:
 
 ```sh
-python3 scripts/restore_upstreams.py &&
-python3 firmware/head/install_overlay.py --board modular --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-modular &&
+uv run --no-sync python scripts/restore_upstreams.py &&
+uv run --no-sync python firmware/head/install_overlay.py --board modular --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-modular &&
 bash scripts/build_head.sh --board modular
 ```
 
 On an existing modular copy, check it with
-`python3 firmware/head/install_overlay.py --board modular --target firmware/head/build/xiaozhi-modular`.
+`uv run --no-sync python firmware/head/install_overlay.py --board modular --target firmware/head/build/xiaozhi-modular`.
 The installer refuses changed overlay files. Remove only unchanged overlay files
 with `--remove`; preserve local edits first.
 
@@ -457,8 +457,8 @@ Complete [local AI setup](local-ai.md) first. Use the Mac's private
 `config/local.toml` to add missing credentials and configure the head:
 
 ```sh
-uv run desk-robot --config config/local.toml secrets --add-missing &&
-python3 firmware/head/private_config.py --board modular --config config/local.toml --robot robot-01 --server-ip MAC_LAN_IP &&
+uv run --no-sync desk-robot --config config/local.toml secrets --add-missing &&
+uv run --no-sync python firmware/head/private_config.py --board modular --config config/local.toml --robot robot-01 --server-ip MAC_LAN_IP &&
 bash scripts/build_head.sh --board modular --private
 ```
 
@@ -481,13 +481,13 @@ These commands are retained for the earlier board and do not build modular-head
 firmware:
 
 ```sh
-python3 scripts/restore_upstreams.py &&
-python3 firmware/head/install_overlay.py --board cores3 --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi &&
+uv run --no-sync python scripts/restore_upstreams.py &&
+uv run --no-sync python firmware/head/install_overlay.py --board cores3 --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi &&
 bash scripts/build_head.sh --board cores3
 ```
 
 If the build copy already exists, check the overlay with
-`python3 firmware/head/install_overlay.py --target firmware/head/build/xiaozhi`.
+`uv run --no-sync python firmware/head/install_overlay.py --target firmware/head/build/xiaozhi`.
 It refuses changed overlay files. `--remove` restores only unchanged overlay
 files; preserve any local edits first. Upstream clones remain separate.
 
@@ -497,8 +497,8 @@ For a real head, complete [local AI setup](local-ai.md) first. Use the Mac's
 private `config/local.toml` to add missing credentials and configure the head:
 
 ```sh
-uv run desk-robot --config config/local.toml secrets --add-missing &&
-python3 firmware/head/private_config.py --board cores3 --config config/local.toml --robot robot-01 --server-ip MAC_LAN_IP &&
+uv run --no-sync desk-robot --config config/local.toml secrets --add-missing &&
+uv run --no-sync python firmware/head/private_config.py --board cores3 --config config/local.toml --robot robot-01 --server-ip MAC_LAN_IP &&
 bash scripts/build_head.sh --board cores3 --private
 ```
 

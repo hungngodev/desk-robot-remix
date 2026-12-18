@@ -44,18 +44,18 @@ default empty token disables the robot bridge and all movement tools. Snapshots
 capture a fresh frame and share a recursive lock with upstream capture/explain.
 They run outside the HTTP control task. No background movement keepalive exists.
 
-Prepare an independent build copy from the repository root; nothing is flashed:
+First complete the canonical locked Python setup, pinned upstream restore (`scripts/restore_upstreams.py`), and ESP-IDF SDK setup documented in [the root setup guide](../../../README.md), [the build guide](../../../../docs/guides/build.md), and [local AI setup](../../../../docs/guides/local-ai.md) (`code/upstream/xiaozhi-esp32` and the pinned ESP-IDF environment must already exist). Prepare an independent build copy from the repository root; nothing is flashed:
 
 ```sh
 cd code
-python3 firmware/head/install_overlay.py --board modular --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-modular
+uv run --no-sync python firmware/head/install_overlay.py --board modular --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-modular
 bash scripts/build_head.sh --board modular
 ```
 
 For private local-server firmware, after generating local credentials:
 
 ```sh
-python3 firmware/head/private_config.py --board modular \
+uv run --no-sync python firmware/head/private_config.py --board modular \
   --config config/local.toml --robot robot-01 \
   --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP to the Mac LAN IPv4}"
 bash scripts/build_head.sh --board modular --private

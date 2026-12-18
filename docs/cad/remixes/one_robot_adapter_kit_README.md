@@ -2,23 +2,25 @@
 
 ## Reproducible prototype STL export
 
-From the repository root, with OpenSCAD installed:
+From the repository root, after preparing the locked Python 3.11 environment
+in [the code README](../../../code/README.md), with OpenSCAD installed:
 
 ```sh
-python3 code/scripts/export_fit_kit.py
+uv run --project code --no-sync python code/scripts/export_fit_kit.py
 ```
 
 This renders seven adapter candidates including the rectangular speaker front to
 `docs/cad/remixes/adapter_stls/` for the Fusion scaffold and the
 current **16** provisional fit references across
-`docs/cad/remixes/fit_stls/` and `docs/cad/remixes/dock_stls/`. Each STL is exported in deterministic binary
-format, checked for nonzero triangles and exact file length, and listed in
+`docs/cad/remixes/fit_stls/` and `docs/cad/remixes/dock_stls/`. Each STL is exported in binary
+format (repeatable on the same OpenSCAD build and platform, not guaranteed
+byte-identical across different OpenSCAD versions), checked for nonzero triangles and exact file length, and listed in
 `docs/cad/remixes/fit_kit_manifest.json`, including SHA256 digests of every
 binary STL and its source SCAD file, declared millimeter units, and
 actual triangle-derived `bbox_mm` minimum, maximum and dimensions for every
 provisional STL. Those bounds help identify wrong print scale and oversize
 envelopes, but cannot prove an assembled part fits. Run
-`python3 code/scripts/export_fit_kit.py --verify` before slicing. It
+`uv run --project code --no-sync python code/scripts/export_fit_kit.py --verify` before slicing. It
 checks every expected part, current SCAD and STL digests, and watertight mesh
 topology. Passing verifies source traceability, not actual part fit, license,
 dock power, charging or physical qualification. A failed rebuild invalidates an earlier
@@ -169,9 +171,9 @@ budget is exceeded or if the required clearance or uncertainty is unknown.
 Do not average the horizontal and vertical scale ratios or substitute this
 screen for caliper measurements and printed coupon trials.
 
-The
-`power_reference_A4.svg` page outlines the candidate protected 1S pack BODY
-(86 x 35 mm) inside the provisional 91.6 x 40.6 mm tray outer walls. It is a
+The `power_reference_A4.svg` page draws the solid nominal candidate protected 1S pack body
+(`86 x 30 mm` for LPHD7430085 before leads) separately inside the dashed `86 x 35 mm`
+nominal tray interior cavity and `91.6 x 40.6 mm` tray outer walls. It is a
 paper collision check, **not** an approved pack housing. It excludes the actual
 connector and NTC exits, PCM overhang, wiring bends, charger, boost, switch,
 fuse, and mounting/service clearances. If the real assembly exceeds either

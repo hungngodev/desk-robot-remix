@@ -15,14 +15,16 @@ GUIDE = ROOT / "docs/cad/remixes/dock/README.md"
 
 def test_dock_apriltag_block_restores_repo_root_before_seat_script():
     guide = GUIDE.read_text(encoding="utf-8")
-    marker = "```sh\ncd code\nuv sync --extra vision"
-    assert guide.count(marker) == 1
-    tag_start = guide.index(marker) + len("```sh\n")
-    tag_end = guide.index("\n```", tag_start)
-    commands = guide[tag_start:tag_end].splitlines()
+    blocks = re.findall(r"```sh\n(.*?)\n```", guide, re.DOTALL)
+    tag_blocks = [b for b in blocks if "scripts/generate_dock_tag.py" in b]
+    assert len(tag_blocks) == 1
+    commands = tag_blocks[0].splitlines()
     assert commands[0] == "cd code"
+    assert commands[1] == "uv sync --extra dev --extra vision --python 3.11 --locked"
     assert commands[-1] == "cd .."
     assert sum(line.startswith("cd ") for line in commands) == 2
+    tag_start = guide.index(tag_blocks[0])
+    tag_end = guide.index("\n```", tag_start)
     logical = []
     cur = ""
     for line in commands:
@@ -35,6 +37,7 @@ def test_dock_apriltag_block_restores_repo_root_before_seat_script():
             cur = ""
     tag_cmds = [c for c in logical if "scripts/generate_dock_tag.py" in c]
     assert len(tag_cmds) == 2
+    assert all(c[:4] == ["uv", "run", "--no-sync", "python"] for c in tag_cmds)
     assert any("--verify" in c for c in tag_cmds)
     assert all((ROOT / "code/scripts/generate_dock_tag.py").is_file() for _c in tag_cmds)
     next_block = guide.index("```sh", tag_end + 4)

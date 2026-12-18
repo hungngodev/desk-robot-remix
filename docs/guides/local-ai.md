@@ -143,15 +143,14 @@ upstream TTS initialization, not physical sound.
 
 ## Vision and coordinator
 
-Install the optional detector in the coordinator environment:
+Download the official `yolov8s-worldv2.pt` weights through
+[Ultralytics YOLO-World instructions](https://docs.ultralytics.com/models/yolo-world/)
+and place them in `models/` (or set `vision_weights` to a different local file).
+Note that optional vision requires `--extra dev --extra vision` together:
 
 ```sh
 uv sync --extra dev --extra vision --python 3.11 --locked
 ```
-
-Download the official `yolov8s-worldv2.pt` weights through
-[Ultralytics YOLO-World instructions](https://docs.ultralytics.com/models/yolo-world/)
-and place them in `models/` (or set `vision_weights` to a different local file).
 The code deliberately requires a real local file; it does not silently download
 one during a movement job. Review the model/code licensing before redistributing
 or commercializing the project. No physical detection accuracy is established.
@@ -188,7 +187,7 @@ motion or charging.
    consent was granted or that inference works.
 
    ```sh
-   uv run desk-robot --config config/local.toml --url http://127.0.0.1:8765 vision robot-01
+   uv run --no-sync desk-robot --config config/local.toml --url http://127.0.0.1:8765 vision robot-01
    ```
 
 3. **Only after opt-in**, with the actual device ID and verified motor backend
@@ -197,7 +196,7 @@ motion or charging.
    audible speech.
 
    ```sh
-   uv run desk-robot --config config/local.toml --url http://127.0.0.1:8765 doctor --live --look --robot robot-01
+   uv run --no-sync desk-robot --config config/local.toml --url http://127.0.0.1:8765 doctor --live --look --robot robot-01
    ```
 
 The server adapter uses existing WAV-to-Opus conversion and head playback. It

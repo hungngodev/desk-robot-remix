@@ -83,12 +83,13 @@ receipt time, flashed firmware revision, mechanical IMU mount revision
 and the **unchanged real body status object**, including motor and IMU fields:
 
 ```json
-{"label":"upright","time_monotonic_s":100.0,"firmware_commit":"actual-flashed-sha","mount_id":"actual-imu-mount","body":{"drive_ms":0,"motor":{"m0":0,"m1":0},"imu":{"family":4,"gyro_id":104,"valid":true,"age_ms":20,"boot_id":123,"sample_ms":100000,"acc":[0,0,16384],"gyro":[0,0,0]}}}
+{"label":"upright","time_monotonic_s":100.0,"request_elapsed_ms":12.5,"firmware_commit":"actual-flashed-sha","mount_id":"actual-imu-mount","body":{"robot_id":"robot-01","drive_ms":0,"motor":{"m0":0,"m1":0},"imu":{"family":4,"gyro_id":104,"valid":true,"age_ms":20,"boot_id":123,"sample_ms":100000,"acc":[0,0,16384],"gyro":[0,0,0]}}}
 ```
 
-That row is an **illustrative format only**, not proof of a captured MPU6050
-conversion. It shows the legacy format without `body.robot_id` or
-`request_elapsed_ms`. Do not submit copied or synthetic rows as physical evidence.
+That row is a **synthetic illustrative format only**, not proof of a captured MPU6050
+conversion; do not submit copied or synthetic rows as physical evidence.
+Legacy trial files lacking `body.robot_id` or `request_elapsed_ms` remain operator-supplied
+unattested inputs without measured transport freshness.
 Capture genuine GPIO/I2C body status from the currently flashed WROOM, maintain
 forward `sample_ms` progression within one boot (including a valid uint32 rollover), and retain the raw log, unit identity,
 mounting orientation and physical rig notes. During all these observations,
@@ -121,10 +122,12 @@ retain each raw trial under its own private filename. Preserve all native
 low-g metadata in the original IMU object when present: `low_g_valid` must be
 true, `low_g_irq` false, and `low_g_seq` unchanged across all three phases.
 The recorder rejects invalid status or a reboot before comparing conversions.
-It skips otherwise valid repeats and delayed conversions, and fails if it
-cannot collect enough fresh samples within the polling limit. It checks
-native low-g evidence on new conversions and on duplicates of the last
-accepted sample. Conflicting evidence on a duplicate still fails the trial.
+It discards isolated duplicate or backward/delayed conversions without counting
+them toward the batch, and aborts if it exhausts the polling limit, receives
+conflicting native low-g evidence on a duplicate, sees invalid status, or
+detects a reboot. It checks native low-g evidence on new conversions and on
+duplicates of the last accepted sample; conflicting evidence on a duplicate
+always fails the trial.
 
 The analyzer rejects repeated or reversed conversions **in the saved log**.
 A valid `sample_ms` rollover within one boot is not a reversal. Native low-g

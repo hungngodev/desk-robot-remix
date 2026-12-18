@@ -15,8 +15,11 @@ image resolution and collect at least six well-spaced pixel/ground-mm pairs;
 keep extra measured points for an independent reprojection check. A ground-plane
 mapping does not establish object height, grip force or obstacle distance.
 
-Copy `config/calibration.example.json` to an ignored `config/local.robot-01.json`.
-Replace all example geometry with measured values, confirm motor polarity on
+Copy `config/calibration.example.json` to an ignored `config/local.robot-01.json`
+and complete [the Fusion measurement sheet](../cad/FUSION_MEASUREMENT_SHEET.md) and
+[jaw FSR calibration helper](jaw-calibration-helper.md) prerequisites. Set `"robot_id"`
+to the exact configured unit identifier (for example `"robot-01"`, matching `config/local.toml`),
+replace all example geometry with measured values, confirm motor polarity on
 stands, set conservative open/closed/lift angles and measure the raised-jaw image
 region. Set `measured=true` only after verification; reference that file in
 `local.toml`. `calibration.simulation.json` is rejected in hardware mode.
@@ -47,7 +50,8 @@ This is a camera-based software check, not measured grip force or contact.
 The detector needs exactly one confident key/candy candidate in the bounded,
 clear, flat work area. Lost/ambiguous targets, uncertain ACKs, no visible lift,
 failed placement, camera faults and the configured job deadline stop the job.
-Set a measured hardware hold interval of at least three seconds. The WROOM
+Set `"hold_seconds"` (schema range `0.5`–`3`; set to `3` for current hardware
+admission, matching the required three-second held-object verification). The WROOM
 software has independent four-corner cliff and front ranging, but these still
 require actual optical calibration, stop-distance and fault trials. It does
 not have complete collision avoidance. Use a tethered, contained test area.

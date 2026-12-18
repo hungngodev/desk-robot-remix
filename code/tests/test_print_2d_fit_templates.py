@@ -97,7 +97,7 @@ def test_a4_real_scale_and_source_dimensions(tmp_path):
         "ranger": [10.5, 13.3], "speaker": [20, 16],
         "dock": [60, 70, 71.2],
         "dock_guide": [126, 138, 107, 5, 8, 7, 100, 37],
-        "power": [86, 35, 91.6, 40.6, 8, 9, 5],
+        "power": [86, 30, 86, 35, 91.6, 40.6, 8, 9, 5],
     }
     assert len(report["pages"]) == 5
     assert report["approved_drill_holes"] == 0
@@ -116,8 +116,11 @@ def test_a4_real_scale_and_source_dimensions(tmp_path):
     assert 'width="71.2" height="71.2"' in (
         output / "dock_reference_A4.svg").read_text()
     power = (output / "power_reference_A4.svg").read_text()
+    assert 'width="86" height="30"' in power
     assert 'width="86" height="35"' in power
     assert 'width="91.6" height="40.6"' in power
+    assert "Solid: nominal candidate pack body: 86 x 30 mm" in power
+    assert "Dashed tray: 86 x 35 mm cavity; 91.6 x 40.6 mm outer" in power
     assert '<rect x="51.2" y="93" width="8" height="9"' in power
     assert '<rect x="150.8" y="114.6" width="8" height="9"' in power
     assert "Overall span including tabs: 107.6 x 40.6 mm" in power
@@ -206,6 +209,20 @@ def test_power_overlay_rejects_undersized_candidate_pack_layout(tmp_path):
     with pytest.raises(ValueError, match="shorter than candidate protected pack"):
         source.export(tmp_path, output)
     assert not output.exists()
+
+
+def test_power_overlay_keeps_candidate_pack_body_fixed_when_tray_width_changes(tmp_path):
+    source = load()
+    setup_sources(tmp_path)
+    scad = tmp_path / "docs/cad/remixes/remaining_fit_gauges.scad"
+    scad.write_text(scad.read_text().replace("power_w = 35;", "power_w = 38;"), encoding="utf-8")
+    output = tmp_path / "paper"
+    source.export(tmp_path, output)
+    power = (output / "power_reference_A4.svg").read_text(encoding="utf-8")
+    assert 'width="86" height="30"' in power
+    assert 'width="86" height="38"' in power
+    assert "Solid: nominal candidate pack body: 86 x 30 mm" in power
+    assert "Dashed tray: 86 x 38 mm cavity; 91.6 x 43.6 mm outer" in power
 
 
 def test_power_overlay_rejects_a4_label_collision(tmp_path):
@@ -352,7 +369,7 @@ def test_a4_power_tabs_with_printable_web_remain_provisional(tmp_path):
         encoding="utf-8",
     )
     manifest = source.export(tmp_path, tmp_path / "paper")
-    assert manifest["source_dimensions_mm"]["power"][4:6] == [7.5, 7.5]
+    assert manifest["source_dimensions_mm"]["power"][6:8] == [7.5, 7.5]
     assert manifest["approved_drill_holes"] == 0
     assert manifest["actual_fit_verified"] is False
 
@@ -414,6 +431,7 @@ def test_a4_power_tray_inside_envelope_remains_provisional(tmp_path):
     )
     manifest = source.export(tmp_path, tmp_path / "paper")
     assert manifest["source_dimensions_mm"]["power"][1] == 30
+    assert manifest["source_dimensions_mm"]["power"][3] == 30
     assert manifest["provisional_only"] is True
     assert manifest["actual_fit_verified"] is False
 
@@ -637,7 +655,7 @@ def test_a4_calibration_centerlines_and_no_drill_marks(tmp_path):
             assert any("solid flared rail" in label for label in labels)
             assert any(label.startswith("Dashed base:") for label in labels)
         if filename == "power_reference_A4.svg":
-            assert any(label.startswith("Solid: nominal body envelope:") for label in labels)
+            assert any(label.startswith("Solid: nominal candidate pack body:") for label in labels)
         assert any("FRONT / TOP" in label for label in labels)
         assert any("BACK / BOTTOM" in label for label in labels)
         assert any("NOT FOR DRILLING" in label for label in labels)
@@ -767,7 +785,7 @@ def test_a4_dock_accepts_valid_tag_recess_boundaries(tmp_path, old, new):
     ("ranger", (180, 13.3)),
     ("speaker", (180, 16)),
     ("dock_guide", (180, 138, 107, 5, 8, 7, 154, 37)),
-    ("power", (140, 35, 164, 40.6, 8, 9, 5)),
+    ("power", (140, 30, 140, 35, 164, 40.6, 8, 9, 5)),
 ])
 def test_a4_outline_rejects_ink_inside_side_margin(name, dims):
     source = load()
@@ -779,7 +797,7 @@ def test_a4_outline_rejects_ink_inside_side_margin(name, dims):
     ("ranger", (179.7, 13.3)),
     ("speaker", (179.7, 16)),
     ("dock_guide", (179.7, 138, 107, 5, 8, 7, 153.7, 37)),
-    ("power", (140, 35, 163.7, 40.6, 8, 9, 5)),
+    ("power", (140, 30, 140, 35, 163.7, 40.6, 8, 9, 5)),
     ("dock", (60, 70, 71.2)),
 ])
 def test_a4_outline_stroke_and_scale_margins(name, dims):

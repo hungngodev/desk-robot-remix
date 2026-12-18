@@ -84,14 +84,21 @@ the original README files, including noncommercial and share alike restrictions.
    as assembled positions. Use Modify > Move/Copy and align using actual
    axle, shaft and mating geometry. Autodesk help:
    https://help.autodesk.com/cloudhelp/ENU/Fusion-Mesh/files/MESH-INSERT-MESH.htm
-3. In the stepper reference design, install two **28BYJ48** motor envelope
+3. In the selected **reported-owned 5 V 28BYJ-48 / ULN2003** stepper design (see [first-robot order review](../hardware/first-robot-order-review.md) — distinguish stock inspection from any new purchase), install two **28BYJ48** motor envelope
    components and ULN2003 electronics placeholders in the chassis. These are
-   reference envelopes, not a released drivetrain purchase or a qualified
-   motor cutoff. Do not reuse the fit result for the guarded DC alternative. Align real shaft centers, verify two wheels,
+   reference envelopes, not a released drivetrain qualification, and the firmware
+   default (`esp32_full`, `DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0`) keeps
+   coil energization blocked until an **independent fail-low motor-rail cutoff**
+   assembly is designed, fitted, and physically qualified. Record the actual stepper
+   body envelope, mounting ear/hole pitch and fastener depth, shaft projection/flat
+   and wheel mating, populated ULN2003 height/connector/wire exit envelope, and
+   cutoff assembly clearance in [the measurement sheet](FUSION_MEASUREMENT_SHEET.md).
+   Do not reuse the fit result for the guarded DC alternative. Align real shaft centers, verify two wheels,
    rear/slave and repeated track links rotate without intersecting chassis.
    Use the SMARS original instructions for exact track piece count; do not
    infer track count from one STL file. Verify the slow stepper output torque,
-   wheel axle length and fastener retention.
+   wheel axle length and fastener retention with power disconnected before any
+   qualified bench actuation.
 4. Insert the two original forklift pieces and three original gripper meshes.
    Assemble the two **positional MG90S** envelopes as Lift and Jaw only.
    Install a sliding rack and servo-driven pinion; use joints for actual
@@ -247,14 +254,19 @@ the undecorated baseline:
 | BOOT (GPIO0), USB and switch | Retain deliberate finger/tool and connector insertion/removal access; the attachment must not press BOOT or obstruct emergency power-off. Check with power disconnected first. |
 | Cooling and RF | Keep Sense, WROOM and amplifier cooling paths and their actual Wi-Fi antenna keepouts clear. Compare temperatures and connectivity under the same sustained workload and ambient conditions; a vent visible in CAD is not thermal acceptance. |
 | Retention and sensors | Capture magnets mechanically, insulate conductive decorations, and check accidental reed activation, touch, encoder magnets, mechanical snag and loose-part risk. A flexible cosmetic antenna is passive, not a mains probe or a second radio. |
+| Terminal IR receivers (`TSOP38438`, dock-compatible only) | For any costume permitted during terminal docking, keep both independent left and right TSOP38438 receiver/baffle aperture envelopes clear (`terminal_ir_left`, `terminal_ir_right`), and compare installed versus bare reception using the existing read-only beacon procedure. Otherwise mark the accessory explicitly incompatible with terminal docking. |
 
 Use the [OpenSCAD costume keepout guard](remixes/costume_keepouts.scad) as a
 conservative preflight before exporting any modeled costume. In a common
 assembly coordinate frame, supply nonempty swept accessory bounding boxes
 expanded for tolerance, play and deflection, and nonempty measured protected
 boxes for camera, ToF lanes 0 through 7, PDM inlet, speaker, and the Sense,
-WROOM and amplifier cooling paths, in the order returned by `costume_interfaces()`.
-Wrap the accessory geometry in `costume_keepout_guard(swept, keepouts) { ... }`.
+WROOM and amplifier cooling paths, in the order returned by `costume_interfaces()`
+for an unfitted baseline (without claiming dock compatibility), or pass
+`terminal_dock_fitted=true` with records in the order returned by
+`terminal_dock_costume_interfaces()` (adding `terminal_ir_left` and
+`terminal_ir_right`) for a costume permitted during terminal docking.
+Wrap the accessory geometry in `costume_keepout_guard(swept, keepouts, terminal_dock_fitted=...) { ... }`.
 Each box is `[minimum_xyz, maximum_xyz]` in millimeters; protected volumes
 must include the required clearance. Missing inputs, overlap and even contact
 fail the screen. A passing screen only checks the supplied boxes, not whether

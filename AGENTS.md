@@ -63,8 +63,13 @@ The [source map](docs/source-map.md) identifies implementation owners and upstre
 ## Verification
 
 Run commands from `code/`. Install the locked development dependencies with
-`uv sync --extra dev --python 3.11 --locked`.
-Use [the CI workflow](.github/workflows/host-verification.yml) for exact lint, host,
+`uv sync --extra dev --python 3.11 --locked`, then run the **baseline** host suite
+with `uv run --no-sync pytest -q -ra`. Full fixture-complete CI also requires
+restoring both pinned Xiaozhi checkouts (`scripts/restore_upstreams.py`), OpenSCAD,
+cJSON headers, pkg-config, Linux-only hash-pinned headless OpenCV (`requirements-ci-opencv.txt`),
+and repo-root Body CMake / station checks.
+Use [the CI workflow](.github/workflows/host-verification.yml) and
+[the code README](code/README.md#host-test-coverage) for exact lint, host,
 firmware and pinned OpenCV commands. Run focused regressions before broader suites.
 Keep safety, interruption, stale data, retry, cancellation and identity checks at real entry points.
 Update [the source inventory](docs/source-map.md) when source modules change.
