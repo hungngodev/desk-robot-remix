@@ -3238,6 +3238,66 @@ async def test_uncooperative_visual_model_timeout_releases_fleet_inference_lock(
         await service.close()
 
 
+@pytest.mark.parametrize("waiting_for_reader", [False, True])
+@pytest.mark.parametrize("change", ["turn", "question", "reset", "generation"])
+async def test_native_snapshot_rechecks_owner_before_read(waiting_for_reader, change):
+    rid = "robot-01"
+    head = Head()
+    service = MultimodalOrchestrator(
+        config(), {rid: head, "robot-02": Head()}, Vision(), asyncio.Lock(),
+    )
+    release = asyncio.Event()
+    if waiting_for_reader:
+        previous = asyncio.create_task(release.wait())
+        service._head_snapshot_tasks[rid] = previous
+    old = service.hub.offer(rid, image(), time.monotonic(), source="proactive")
+    request = asyncio.create_task(service.native_frame(rid))
+    try:
+        # The request either awaits the retiring reader or has just queued its own.
+        await asyncio.sleep(0)
+        reader = service._head_snapshot_tasks[rid]
+        assert not reader.done() and not head.captures
+        if waiting_for_reader:
+            assert reader is previous
+        if change == "turn":
+            service.prepare_human_turn("robot-02", end_expected=True)
+        elif change == "question":
+            service._question_epoch[rid] += 1
+        elif change == "reset":
+            service.voice_transport_unavailable()
+        else:
+            service.hub.discard_video(rid)
+        release.set()
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(request, 1)
+        assert head.captures == 0
+        assert list(service.hub.frames[rid]) == ([old] if change in ("turn", "question") else [])
+        fresh = await service.native_frame(rid)
+        assert head.captures == 1 and fresh is service.hub.frames[rid][-1]
+    finally:
+        release.set()
+        await asyncio.gather(request, return_exceptions=True)
+        await service.close()
+
+
+async def test_admitted_snapshot_failure_still_retires_cached_frame():
+    class FailingHead(Head):
+        async def snapshot(self):
+            raise RuntimeError("Capture failed")
+
+    rid = "robot-01"
+    service = MultimodalOrchestrator(
+        config(), {rid: FailingHead(), "robot-02": Head()}, Vision(), asyncio.Lock(),
+    )
+    try:
+        service.hub.offer(rid, image(), time.monotonic(), source="proactive")
+        with pytest.raises(RuntimeError, match="Capture failed"):
+            await service.native_frame(rid)
+        assert not service.hub.frames[rid]
+    finally:
+        await service.close()
+
+
 async def test_cancel_resistant_snapshot_keeps_physical_read_owned_across_turns(
     monkeypatch,
 ):
