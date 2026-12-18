@@ -1,5 +1,6 @@
 """Electrical arithmetic only, never substitutes for measuring hardware."""
 import runpy
+from decimal import ROUND_DOWN, Inexact, localcontext
 from pathlib import Path
 
 import pytest
@@ -1192,6 +1193,39 @@ def plausible_hypothetical_one_cell_stack():
         pack_shunt_milliohm=5, pack_shunt_rated_w=2, pack_shunt_derated_w=1,
         charger_pgood_routed_on_paper=True,
     )
+
+
+@pytest.mark.parametrize("limit, expected", [(1.379, False), (1.38, True)])
+def test_dock_reserve_rounds_only_after_combining_loads(limit, expected):
+    ratings = _qualified_dock_ratings()
+    ratings.update(measured_sys_v=4.3, measured_boost_efficiency=0.78, charger_input_limit_a=limit)
+    report = docked(0.645, 0.1, reserve=1.3, **ratings)
+    # (5 * 0.645 / (4.3 * 0.78) + 0.1) * 1.3 is exactly 1.380 A.
+    assert report["minimum_sustained_dock_input_a"] == 1.38
+    assert report["candidate_docked_load_on_paper"] is expected
+    assert report["candidate_physically_qualified"] is False
+
+
+@pytest.mark.parametrize("precision, trap", [(4, False), (3, False), (28, True)])
+def test_sizing_ignores_and_preserves_caller_decimal_context(precision, trap):
+    cfg = plausible_hypothetical_one_cell_stack()
+    cfg.update(active_peak_5v_a=1.5, pack_shunt_derated_w=0.07824968,
+               boost_regulator_min_input_v=2.88022)
+    baseline = one_stack(**cfg)
+    with localcontext() as ctx:
+        ctx.prec = precision
+        ctx.rounding = ROUND_DOWN
+        ctx.traps[Inexact] = trap
+        ctx.clear_flags()
+        report = tool(
+            0.6, 0.4, boost_max_input_a=1.529, boost_continuous_input_a=1.529,
+            boost_continuous_output_a=1, protected_cell_continuous_a=2,
+        )
+        assert report["minimum_rated_cell_and_boost_input_a"] == 1.53
+        assert report["candidate_electrically_sufficient_on_paper"] is False
+        assert one_stack(**cfg) == baseline
+        assert (ctx.prec, ctx.rounding, ctx.traps[Inexact]) == (precision, ROUND_DOWN, trap)
+        assert not any(ctx.flags.values())
 
 
 @pytest.mark.parametrize("bad_rating", ["1.5", [], {}, True, 10 ** 1000])

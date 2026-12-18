@@ -8,7 +8,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from decimal import ROUND_CEILING, Decimal
+from decimal import Decimal
+from fractions import Fraction
 
 
 def _finite_number(value: object) -> bool:
@@ -35,6 +36,11 @@ def _pack_fuse_covers_peak(derated_hold_a: float | None, required_peak_a: float)
             not _finite_number(derated_hold_a) or derated_hold_a <= 0):
         raise ValueError("Pack fuse derated hold current must be positive and finite")
     return _ratings_cover((derated_hold_a,), (required_peak_a,)) is True
+
+
+def _ceil_amps(value: Fraction) -> float:
+    """Round the exact demand up once, to whole milliamps."""
+    return math.ceil(value * 1000) / 1000
 
 
 def size_5v_supply(
@@ -69,21 +75,15 @@ def size_5v_supply(
     if (boost_max_input_a is not None and boost_continuous_input_a is not None
             and boost_continuous_input_a > boost_max_input_a):
         raise ValueError("Continuous boost input rating exceeds maximum input rating")
-    # Decimal input values avoid floating point false equality at a rating
-    # boundary. Report required amperes rounded UP, never below actual need.
-    required_5v_peak = Decimal(str(measured_peak_5v_a)) * Decimal(str(margin))
-    required_cell_peak = (Decimal(5) * required_5v_peak
-                          / (Decimal(str(cell_low_v))
-                             * Decimal(str(measured_boost_efficiency))))
-    required_5v_cont = Decimal(str(measured_continuous_5v_a)) * Decimal(str(margin))
-    required_cell_cont = (Decimal(5) * required_5v_cont
-                          / (Decimal(str(cell_low_v))
-                             * Decimal(str(measured_boost_efficiency))))
-    milliamp = Decimal("0.001")
-    boosted_peak = float(required_5v_peak.quantize(milliamp, rounding=ROUND_CEILING))
-    cell_peak = float(required_cell_peak.quantize(milliamp, rounding=ROUND_CEILING))
-    boosted_cont = float(required_5v_cont.quantize(milliamp, rounding=ROUND_CEILING))
-    cell_cont = float(required_cell_cont.quantize(milliamp, rounding=ROUND_CEILING))
+    # Preserve the stated decimal inputs through division, independent of caller precision.
+    reserve = Fraction(str(margin))
+    input_per_output = 5 / (Fraction(str(cell_low_v)) * Fraction(str(measured_boost_efficiency)))
+    required_5v_peak = Fraction(str(measured_peak_5v_a)) * reserve
+    required_5v_cont = Fraction(str(measured_continuous_5v_a)) * reserve
+    boosted_peak = _ceil_amps(required_5v_peak)
+    cell_peak = _ceil_amps(required_5v_peak * input_per_output)
+    boosted_cont = _ceil_amps(required_5v_cont)
+    cell_cont = _ceil_amps(required_5v_cont * input_per_output)
     requirements = {
         "measured_peak_5v_a": measured_peak_5v_a,
         "measured_continuous_5v_a": measured_continuous_5v_a,
@@ -324,26 +324,17 @@ def assess_docked_load(
     if any(v is not None and (not _finite_number(v) or v <= 0)
            for v in ratings):
         raise ValueError("Positive real component ratings are required")
-    def decimal(x):
-        return Decimal(str(x))
-    boost_input = (Decimal("5") * decimal(measured_idle_5v_a)
-                   / (decimal(measured_sys_v)
-                      * decimal(measured_boost_efficiency)))
+    idle = Fraction(str(measured_idle_5v_a))
+    pack_charge = Fraction(str(requested_cell_charge_a))
+    factor = Fraction(str(reserve))
+    boost_input = 5 * idle / (Fraction(str(measured_sys_v))
+                              * Fraction(str(measured_boost_efficiency)))
     # Do not use a status LED as evidence that the battery has net charge.
     # With a linear 1S charger, conservatively budget separate pack charge
     # current plus measured system draw on the dock input.
-    required_dock_input = (
-        boost_input + decimal(requested_cell_charge_a)) * decimal(reserve)
-    required_5v = decimal(measured_idle_5v_a) * decimal(reserve)
-    required_pack = decimal(requested_cell_charge_a) * decimal(reserve)
-    milliamp = Decimal("0.001")
-
-    def ceiling(value: Decimal) -> float:
-        return float(value.quantize(milliamp, rounding=ROUND_CEILING))
-
-    total = ceiling(required_dock_input)
-    five_v = ceiling(required_5v)
-    charge = ceiling(required_pack)
+    total = _ceil_amps((boost_input + pack_charge) * factor)
+    five_v = _ceil_amps(idle * factor)
+    charge = _ceil_amps(pack_charge * factor)
     # The silicon limit and the motor interlock are known independently of
     # whether every carrier, adapter and pack specification is available.
     on_paper = (
@@ -356,7 +347,7 @@ def assess_docked_load(
         "fixed_5v_rail_requires_separate_converter": True,
         "measured_idle_5v_a": measured_idle_5v_a,
         "requested_cell_charge_a": requested_cell_charge_a,
-        "required_sys_to_boost_input_a": ceiling(boost_input * decimal(reserve)),
+        "required_sys_to_boost_input_a": _ceil_amps(boost_input * factor),
         "minimum_sustained_dock_input_a": total,
         "minimum_sustained_5v_output_a": five_v,
         "minimum_protected_pack_charge_rating_a": charge,
@@ -390,28 +381,28 @@ def _pack_shunt_checks(
         raise ValueError("Pack shunt ratings must be positive and finite")
     if rated_w is not None and derated_w is not None and derated_w > rated_w:
         raise ValueError("Pack shunt derated power cannot exceed rated power")
-    resistance = Decimal("0.005")
-    discharge = Decimal(str(discharge_peak_a))
-    peak = max(discharge, Decimal(str(charge_peak_a)))
+    resistance = Fraction("0.005")
+    discharge = Fraction(str(discharge_peak_a))
+    peak = max(discharge, Fraction(str(charge_peak_a)))
     # The WROOM/INA226 conversion is fixed at 5mOhm. The canonical wiring
     # requires a 2W or larger Kelvin part, plus real board thermal derating.
     shunt_matches = milliohm == 5
     thermal_ok = (
         shunt_matches and rated_w is not None and rated_w >= 2
-        and derated_w is not None and Decimal(str(derated_w)) >= peak**2 * resistance
+        and derated_w is not None and Fraction(str(derated_w)) >= peak**2 * resistance
     )
     # Reserve the shunt's drop in addition to the existing illustrative
     # BAT-to-OUT dropout. Neither bound qualifies loaded rails or restarts.
-    input_after_shunt = Decimal(str(dropout_input_v)) - discharge * resistance
+    input_after_shunt = Fraction(str(dropout_input_v)) - discharge * resistance
     return {
         "pack_shunt_matches_firmware_and_thermal_rating": thermal_ok,
         # TI INA226 register 0x01: 2.5uV/LSB; firmware rejects both rail
         # codes. Use the smaller nonrail magnitude (81915uV / 5mOhm),
         # for either polarity. This is nominal ADC range, not stall protection.
         "pack_shunt_peak_within_ina226_nominal_range": (
-            shunt_matches and peak <= Decimal("16.383")),
+            shunt_matches and peak <= Fraction("16.383")),
         "regulator_covers_pack_shunt_drop": (
-            shunt_matches and Decimal(str(regulator_min_input_v)) <= input_after_shunt),
+            shunt_matches and Fraction(str(regulator_min_input_v)) <= input_after_shunt),
     }
 
 
