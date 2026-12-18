@@ -685,7 +685,7 @@ def _modular_board_files(files: dict[str, bytes], board: str) -> dict[str, bytes
         if path.is_file() and path.suffix in (".cc", ".h", ".hpp", ".json", ".md"):
             files[f"{BOARDS[board]}/{path.name}"] = path.read_bytes()
     for path in (HERE / "overlay").iterdir():
-        if path.suffix in (".h", ".cc", ".hpp"):
+        if path.is_file() and path.suffix in (".h", ".cc", ".hpp"):
             files[f"{BOARDS[board]}/{path.name}"] = path.read_bytes()
     return files
 
