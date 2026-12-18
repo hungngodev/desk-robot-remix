@@ -1368,31 +1368,29 @@ class CameraFrameHub:
                     "physical_action_verified": False,
                 }))
 
-    def discard_memory_tools(self, robot_id: str) -> None:
-        """Retract cached private recall after operator memory correction."""
+    def discard_tool_receipts(self, robot_id: str, *, kind: str | None = None) -> None:
+        """Retire tool evidence and its provenance, even for already detached rows."""
         self._check(robot_id)
         entries = self.tool_history[robot_id]
         metadata = self.tool_metadata[robot_id]
-        for kind, _, stamp in tuple(entries):
-            if kind == "memory_recall":
-                metadata.pop((kind, stamp), None)
-        self.tool_history[robot_id] = deque(
-            (entry for entry in entries if entry[0] != "memory_recall"),
-            maxlen=entries.maxlen,
-        )
+        if kind is None:
+            entries.clear()
+            metadata.clear()
+            return
+        for entry in tuple(entries):
+            if entry[0] == kind:
+                entries.remove(entry)
+        for key in tuple(metadata):
+            if key[0] == kind:
+                del metadata[key]
+
+    def discard_memory_tools(self, robot_id: str) -> None:
+        """Retract cached private recall after operator memory correction."""
+        self.discard_tool_receipts(robot_id, kind="memory_recall")
 
     def discard_visual_tools(self, robot_id: str) -> None:
         """Expire visual guesses without erasing independent read-only facts."""
-        self._check(robot_id)
-        tools = self.tool_history[robot_id]
-        metadata = self.tool_metadata[robot_id]
-        for kind, _, stamp in tuple(tools):
-            if kind == "visual_look":
-                metadata.pop((kind, stamp), None)
-        self.tool_history[robot_id] = deque(
-            (entry for entry in tools if entry[0] != "visual_look"),
-            maxlen=tools.maxlen,
-        )
+        self.discard_tool_receipts(robot_id, kind="visual_look")
 
     def discard_video_if_current(
         self, robot_id: str, *, generation: int, last_capture: float,
@@ -1419,7 +1417,7 @@ class CameraFrameHub:
 
     def clear(self, robot_id: str) -> None:
         self.discard_video(robot_id)
-        self.tool_history[robot_id].clear()
+        self.discard_tool_receipts(robot_id)
         self.spoken_history[robot_id].clear()
         self.spoken_event_ids[robot_id].clear()
         self.native_spoken_ids[robot_id].clear()
@@ -2134,7 +2132,7 @@ class MultimodalOrchestrator:
             self.hub.discard_video(robot_id)  # not voice_until
             # A lost authenticated voice session invalidates its tool turn,
             # unlike a camera-only outage that preserves nonvisual readings.
-            self.hub.tool_history[robot_id].clear()
+            self.hub.discard_tool_receipts(robot_id)
             # Transport loss ends provenance for native audio transcripts,
             # even when their 30-second display TTL has not yet elapsed.
             self.hub.heard_history[robot_id].clear()
@@ -2173,7 +2171,7 @@ class MultimodalOrchestrator:
             # A human speaking to another pet must not erase this pet's
             # independent completed pickup, status or private memory facts.
             if peer == robot_id:
-                self.hub.tool_history[peer].clear()
+                self.hub.discard_tool_receipts(peer)
             else:
                 self.hub.discard_visual_tools(peer)
             self._cancel_proactive_snapshot(peer)

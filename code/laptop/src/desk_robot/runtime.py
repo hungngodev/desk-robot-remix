@@ -499,7 +499,7 @@ class Runtime:
                 # historical transmitted speech and receipt replay fences.
                 for robot_id, generation in previous.items():
                     if generations.get(robot_id) != generation:
-                        hub.tool_history[robot_id].clear()
+                        hub.discard_tool_receipts(robot_id)
                         self._clear_ephemeral_heard(robot_id)
             self._last_voice_turn_generations = dict(generations)
         else:

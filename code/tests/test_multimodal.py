@@ -2178,6 +2178,7 @@ async def test_new_human_turn_rejects_late_cancellation_resistant_peer_vision():
         assert not service._look_tasks
         assert service.status("robot-02")["software_timings"]["visual_answers"] == 0
         assert service.hub.recent_tool_context("robot-02", time.monotonic()) == []
+        assert not service.hub.tool_metadata["robot-02"]
         assert service.status("robot-01")["software_timings"]["visual_answers"] == 1
     finally:
         release.set()
@@ -2997,7 +2998,9 @@ def test_video_loss_retains_five_kinds_of_tool_receipts_without_visual_guess():
         "sensor_telemetry", "memory_recall",
     )
     for index, kind in enumerate(kinds):
-        hub.remember_tool("robot-01", kind, kind + " evidence", 100.0 + index * .1)
+        hub.remember_tool(
+            "robot-01", kind, kind + " evidence", 100.0 + index * .1, question=kind,
+        )
     hub.remember_tool("robot-02", "visual_look", "other pet visual guess", 100.0)
     assert {item["kind"] for item in hub.recent_tool_context("robot-01", 101)} == set(kinds)
 
@@ -3012,8 +3015,28 @@ def test_video_loss_retains_five_kinds_of_tool_receipts_without_visual_guess():
     assert all(entry["kind"] != "visual_look" for entry in hub.interaction_timeline(
         "robot-01", 101
     ))
+    assert {kind for kind, _ in hub.tool_metadata["robot-01"]} == set(kinds) - {"visual_look"}
     hub.clear("robot-01")
     assert hub.recent_tool_context("robot-01", 101) == []
+    assert not hub.tool_metadata["robot-01"]
+
+
+@pytest.mark.parametrize(("kind", "discard"), [
+    ("visual_look", CameraFrameHub.discard_visual_tools),
+    ("memory_recall", CameraFrameHub.discard_memory_tools),
+])
+def test_selective_tool_discard_retires_metadata_even_without_history(kind, discard):
+    robot = "robot-01"
+    hub = CameraFrameHub([robot])
+    now = time.monotonic()
+    hub.remember_tool(robot, kind, "old", now, question="old question")
+    hub.remember_tool(robot, "robot_status", "ready", now, question="ready?")
+    hub.tool_history[robot].popleft()  # The matching row was already detached.
+
+    discard(hub, robot)
+    discard(hub, robot)
+    assert hub.tool_metadata[robot] == {("robot_status", now): {"question": "ready?"}}
+    assert hub.recent_tool_context(robot, now)[0]["question"] == "ready?"
 
 
 async def test_native_stream_subscriber_ignores_interleaved_sensor_snapshot():
@@ -3045,7 +3068,10 @@ async def test_native_stream_subscriber_ignores_interleaved_sensor_snapshot():
         await visual.close()
 
 
-async def test_other_pets_new_human_turn_preserves_my_completed_nonvisual_tools():
+@pytest.mark.parametrize("voice_edge", [
+    MultimodalOrchestrator.voice_started, MultimodalOrchestrator.voice_interrupted,
+])
+async def test_other_pets_new_human_turn_preserves_my_completed_nonvisual_tools(voice_edge):
     """One robot's voice cannot silently erase another pet's tool history."""
     visual = MultimodalOrchestrator(
         config(), {"robot-01": Head(), "robot-02": Head()},
@@ -3054,10 +3080,13 @@ async def test_other_pets_new_human_turn_preserves_my_completed_nonvisual_tools(
     try:
         now = time.monotonic()
         for kind in ("robot_status", "pickup_status", "memory_recall"):
-            visual.hub.remember_tool("robot-01", kind, kind, now)
-        visual.hub.remember_tool("robot-01", "visual_look", "old scene", now)
-        visual.hub.remember_tool("robot-02", "robot_status", "old turn", now)
-        visual.voice_started("robot-02")
+            visual.hub.remember_tool("robot-01", kind, kind, now, question=kind)
+        peer = visual.hub.tool_metadata["robot-01"].copy()
+        visual.hub.remember_tool("robot-01", "visual_look", "old scene", now, question="what?")
+        visual.hub.remember_tool("robot-02", "robot_status", "old turn", now, question="status?")
+        voice_edge(visual, "robot-02")
+        assert visual.hub.tool_metadata["robot-01"] == peer
+        assert not visual.hub.tool_metadata["robot-02"]
         assert {entry["kind"] for entry in visual.hub.recent_tool_context(
             "robot-01", time.monotonic()
         )} == {"robot_status", "pickup_status", "memory_recall"}
@@ -3078,12 +3107,13 @@ async def test_lost_voice_transport_invalidates_old_tool_turn_not_only_visuals()
     try:
         now = time.monotonic()
         for robot_id in ("robot-01", "robot-02"):
-            visual.hub.remember_tool(robot_id, "robot_status", "old status", now)
-            visual.hub.remember_tool(robot_id, "visual_look", "old guess", now)
+            visual.hub.remember_tool(robot_id, "robot_status", "old status", now, question="ok?")
+            visual.hub.remember_tool(robot_id, "visual_look", "old guess", now, question="what?")
             assert visual.hub.recent_tool_context(robot_id, now)
         visual.voice_transport_unavailable()
         for robot_id in ("robot-01", "robot-02"):
             assert visual.hub.recent_tool_context(robot_id, time.monotonic()) == []
+            assert not visual.hub.tool_metadata[robot_id]
         # Audio/transcript provenance is reset without forging a speech end.
         assert all(not visual.hub.heard_history[robot_id]
                    for robot_id in ("robot-01", "robot-02"))
