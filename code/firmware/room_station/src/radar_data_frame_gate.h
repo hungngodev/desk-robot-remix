@@ -62,7 +62,11 @@ class RadarDataFrameGate {
       // successor. If both interpretations share the footer, neither is
       // trustworthy. Discard both and wait for an unambiguous report.
       const bool unambiguous = valid && !has_competing_suffix(expected_);
-      if (unambiguous) {
+      // LD2410C target energies range from 0 to 100 in both layouts. Leave
+      // structural validation separate so neither overlapping frame can win.
+      static constexpr uint8_t kMaxTargetEnergy = 100;
+      if (unambiguous && frame_[11] <= kMaxTargetEnergy &&
+          frame_[14] <= kMaxTargetEnergy) {
         // LD2410 basic target data occupies the same offsets in basic and
         // engineering packets. Distances are little-endian centimeters.
         const uint8_t target = frame_[8];
@@ -73,8 +77,8 @@ class RadarDataFrameGate {
             completed_.moving_cm > 0 && frame_[11] > 0;
         completed_.stationary = (target & 0x02) != 0 &&
             completed_.stationary_cm > 0 && frame_[14] > 0;
+        accepted = true;
       }
-      if (unambiguous) accepted = true;
       // Keep a possible successor header after a malformed candidate.
       discard(valid ? expected_ : 1);
     }

@@ -1,6 +1,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "radar_data_frame_gate.h"
 #include "radar_sample_clock.h"
@@ -51,6 +52,53 @@ void check_target_evidence() {
   }
 }
 
+template <std::size_t N>
+void check_target_energy_limits(const uint8_t (&layout)[N]) {
+  using desk_robot_room::RadarDataFrameGate;
+  using desk_robot_room::RadarSampleClock;
+  constexpr std::size_t kMovingEnergy = 11;
+  constexpr std::size_t kStationaryEnergy = 14;
+  constexpr std::size_t offsets[] = {kMovingEnergy, kStationaryEnergy};
+  constexpr uint8_t energies[] = {0, 100, 101, 255};
+  for (std::size_t offset : offsets) {
+    for (uint8_t energy : energies) {
+      RadarDataFrameGate gate;
+      RadarSampleClock clock;
+      assert(feed(gate, kBasicFrame));
+      clock.observe(true, true, 100);
+      uint8_t frame[N] = {};
+      std::memcpy(frame, layout, N);
+      frame[8] = 0x03;
+      frame[9] = 49;
+      frame[12] = 44;
+      frame[kMovingEnergy] = 50;
+      frame[kStationaryEnergy] = 60;
+      frame[offset] = energy;
+      const bool accepted = feed(gate, frame);
+      clock.observe(accepted, true, 200);
+      assert(accepted == (energy <= 100));
+      const auto& sample = gate.completed_sample();
+      if (accepted) {
+        assert(clock.sample_ms() == 200);
+        assert(sample.presence && sample.moving_cm == 49 && sample.stationary_cm == 44);
+        assert(sample.moving == (offset != kMovingEnergy || energy != 0));
+        assert(sample.stationary == (offset != kStationaryEnergy || energy != 0));
+      } else {
+        assert(clock.sample_ms() == 100);
+        assert(!clock.fresh(3101, 3000));
+        assert(sample.presence && sample.moving && sample.stationary);
+        assert(sample.moving_cm == 42 && sample.stationary_cm == 35);
+      }
+      frame[offset] = 100;
+      assert(feed(gate, frame));
+      clock.observe(true, true, 3200);
+      assert(clock.fresh(3200, 3000) && clock.sample_ms() == 3200);
+      assert(sample.moving && sample.stationary);
+      assert(sample.moving_cm == 49 && sample.stationary_cm == 44);
+    }
+  }
+}
+
 void check_stream_recovery() {
   using desk_robot_room::RadarDataFrameGate;
   using desk_robot_room::RadarSampleClock;
@@ -69,12 +117,16 @@ void check_stream_recovery() {
     RadarSampleClock clock;
     for (uint8_t byte : kBasicFrame) clock.observe(gate.consume(byte), true, 100);
     maximum[4] = static_cast<uint8_t>(payload);
-    // Truncate at exactly the offset where the successor's tail would
-    // satisfy both candidates. Neither observation should renew freshness.
+    uint8_t successor[sizeof(kBasicFrame)] = {};
+    std::memcpy(successor, kBasicFrame, sizeof(successor));
+    maximum[11] = payload % 3 == 1 ? 101 : 0;
+    if (payload % 3 == 2) successor[11] = 101;
+    // Exactly overlapping interpretations remain ambiguous even if one has
+    // out-of-range target energy. Neither should renew freshness.
     for (std::size_t i = 0; i < payload + 10U - sizeof(kBasicFrame); ++i) {
       assert(!gate.consume(maximum[i]));
     }
-    for (uint8_t byte : kBasicFrame) {
+    for (uint8_t byte : successor) {
       const bool accepted = gate.consume(byte);
       assert(!accepted);
       clock.observe(accepted, true, 200);
@@ -89,6 +141,8 @@ void check_stream_recovery() {
     assert(clock.sample_ms() == 300);
   }
   maximum[4] = 54;
+  maximum[11] = 0;
+  check_target_energy_limits(maximum);
   for (std::size_t split = 1; split < sizeof(maximum); ++split) {
     RadarDataFrameGate gate;
     RadarSampleClock clock;
@@ -133,6 +187,7 @@ void check_stream_recovery() {
 }  // namespace
 
 int main() {
+  check_target_energy_limits(kBasicFrame);
   check_stream_recovery();
   check_target_evidence();
   // A dropped suffix (e.g. UART overflow during an I2C transaction)
