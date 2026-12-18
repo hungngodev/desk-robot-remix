@@ -7,6 +7,8 @@ import re
 import runpy
 import sys
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import yaml
@@ -135,6 +137,75 @@ def verified_xiaozhi_fleet_tts_config(path: Path, devices: dict[str, str]) -> No
             "Fleet Xiaozhi requires selected_module.TTS=CustomTTS (local Kokoro); "
             "cloud streaming profiles are isolated single-head benchmarks only"
         )
+
+
+def _extract_voice_names(payload: object) -> set[str] | None:
+    items = payload.get("voices") if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        return None
+    names: set[str] = set()
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            names.add(item.strip())
+        elif isinstance(item, dict):
+            name = item.get("id") if isinstance(item.get("id"), str) else item.get("name")
+            if isinstance(name, str) and name.strip():
+                names.add(name.strip())
+    return names
+
+
+def check_kokoro_voice_availability(
+    voices: dict[str, str],
+    base_url: str,
+    *,
+    api_key: str = "",
+    timeout_s: float = 2.0,
+) -> dict[str, object]:
+    """Read-only GET /v1/audio/voices readiness probe for provisioned robots."""
+    url = base_url.strip().rstrip("/")
+    if not url:
+        return {
+            "config_valid": bool(voices),
+            "inventory_verified": False,
+            "status": "unreachable",
+            "missing_voices": [],
+            "per_robot": {r: {"voice": v, "available": None} for r, v in voices.items()},
+        }
+    headers = {"Accept": "application/json"}
+    if api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    req = urllib.request.Request(f"{url}/v1/audio/voices", headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if getattr(resp, "status", 200) != 200:
+                raise ValueError("Non-200 voice inventory status")
+            payload = json.loads(resp.read(262_144).decode("utf-8"))
+    except (OSError, TimeoutError, UnicodeDecodeError, ValueError, urllib.error.URLError):
+        return {
+            "config_valid": bool(voices),
+            "inventory_verified": False,
+            "status": "unreachable",
+            "missing_voices": [],
+            "per_robot": {r: {"voice": v, "available": None} for r, v in voices.items()},
+        }
+    available = _extract_voice_names(payload)
+    if available is None:
+        return {
+            "config_valid": bool(voices),
+            "inventory_verified": False,
+            "status": "malformed_response",
+            "missing_voices": [],
+            "per_robot": {r: {"voice": v, "available": None} for r, v in voices.items()},
+        }
+    per_robot = {r: {"voice": v, "available": v in available} for r, v in voices.items()}
+    missing = sorted(v for r, v in voices.items() if v not in available)
+    return {
+        "config_valid": bool(voices),
+        "inventory_verified": not missing,
+        "status": "missing_voices" if missing else "verified",
+        "missing_voices": missing,
+        "per_robot": per_robot,
+    }
 
 
 def main() -> None:

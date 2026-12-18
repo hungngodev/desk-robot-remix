@@ -198,3 +198,61 @@ def test_launcher_preserves_exact_routing_ids_and_unprovisioned_siblings(launche
         {"Desk_Bot-01": "AA:BB:CC:11:22:33", "Desk_Bot-03": "  Head_Mac-03  "},
         {"Desk_Bot-01": "af_heart", "Desk_Bot-03": "am_adam"},
     )
+
+
+def test_kokoro_voice_availability_probe_distinguishes_verified_missing_and_error(
+    launcher, monkeypatch,
+):
+    """Verify #665: read-only GET /v1/audio/voices readiness helper."""
+    seen_requests = []
+
+    class FakeResp:
+        def __init__(self, body, status=200):
+            self._body = body
+            self.status = status
+
+        def read(self, _limit):
+            return json.dumps(self._body).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    voices = {"robot-01": "af_heart", "robot-02": "am_adam"}
+
+    monkeypatch.setattr(
+        launcher.urllib.request,
+        "urlopen",
+        lambda req, timeout=2.0: (
+            seen_requests.append((req.full_url, req.get_method(), req.get_header("Authorization")))
+            or FakeResp({"voices": ["af_heart", {"id": "am_adam"}]})
+        ),
+    )
+    ok = launcher.check_kokoro_voice_availability(voices, "http://127.0.0.1:8880", api_key="sec")
+    assert ok["status"] == "verified" and ok["inventory_verified"] is True
+    assert ok["missing_voices"] == []
+    assert seen_requests[0][:2] == ("http://127.0.0.1:8880/v1/audio/voices", "GET")
+
+    monkeypatch.setattr(
+        launcher.urllib.request, "urlopen",
+        lambda req, timeout=2.0: FakeResp({"voices": ["af_heart"]}),
+    )
+    missing = launcher.check_kokoro_voice_availability(voices, "http://127.0.0.1:8880")
+    assert missing["status"] == "missing_voices" and missing["inventory_verified"] is False
+    assert missing["missing_voices"] == ["am_adam"]
+
+    monkeypatch.setattr(
+        launcher.urllib.request, "urlopen",
+        lambda req, timeout=2.0: FakeResp({"unexpected": 123}),
+    )
+    bad = launcher.check_kokoro_voice_availability(voices, "http://127.0.0.1:8880")
+    assert bad["status"] == "malformed_response" and bad["inventory_verified"] is False
+
+    monkeypatch.setattr(
+        launcher.urllib.request, "urlopen",
+        Mock(side_effect=TimeoutError("timed out")),
+    )
+    down = launcher.check_kokoro_voice_availability(voices, "http://127.0.0.1:8880")
+    assert down["status"] == "unreachable" and down["inventory_verified"] is False
