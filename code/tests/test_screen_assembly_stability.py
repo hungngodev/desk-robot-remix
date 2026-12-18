@@ -356,3 +356,73 @@ def test_zero_mass_payload_may_use_origin_but_loaded_payload_may_not():
     payload["com_mm"] = [0, 0, 0]
     with pytest.raises(ValueError, match="above the support plane"):
         load().screen(record)
+
+
+def test_stability_report_binds_robot_id_assembly_revision_and_cli_check(
+    tmp_path, monkeypatch, capsys,
+):
+    """Verify #1095: CLI compares robot/assembly revision and echoes measurement digest."""
+    import hashlib
+    import json
+    import sys
+
+    tool = load()
+    record = complete()
+    record["robot_id"] = "robot-01"
+    record["assembly_revision"] = "rev-2026-12-b"
+    path = tmp_path / "bound.json"
+    raw = json.dumps(record, indent=2) + "\n"
+    path.write_text(raw, encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "screen_assembly_stability.py", "--measurements", str(path),
+            "--robot", "robot-01", "--assembly-revision", "rev-2026-12-b",
+        ],
+    )
+    tool.main()
+    ok = json.loads(capsys.readouterr().out)
+    assert ok["assembly_identity_bound"] is True
+    assert ok["robot_id"] == "robot-01"
+    assert ok["assembly_revision"] == "rev-2026-12-b"
+    assert ok["measurement_sha256"] == hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    assert ok["necessary_stability_on_paper"] is True
+    assert ok["actual_mass_and_support_locations_physically_verified"] is False
+    assert ok["assembly_print_or_purchase_approved"] is False
+
+    # Passing fixture presented against a different assembly revision is rejected cleanly.
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "screen_assembly_stability.py", "--measurements", str(path),
+            "--robot", "robot-01", "--assembly-revision", "rev-2026-12-c",
+        ],
+    )
+    with pytest.raises(SystemExit) as mismatch:
+        tool.main()
+    assert mismatch.value.code == 2
+
+    # Unbound historical fixture cannot masquerade as verified unless explicitly allowed.
+    hist_path = tmp_path / "legacy.json"
+    hist_path.write_text(json.dumps(complete()), encoding="utf-8")
+    monkeypatch.setattr(
+        sys, "argv",
+        ["screen_assembly_stability.py", "--measurements", str(hist_path)],
+    )
+    with pytest.raises(SystemExit) as unbound_err:
+        tool.main()
+    assert unbound_err.value.code == 2
+
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "screen_assembly_stability.py", "--measurements", str(hist_path),
+            "--allow-historical-unbound",
+        ],
+    )
+    tool.main()
+    migrated = json.loads(capsys.readouterr().out)
+    assert migrated["assembly_identity_bound"] is False
+    assert migrated["robot_id"] is None and migrated["assembly_revision"] is None
+    assert migrated["assembly_print_or_purchase_approved"] is False

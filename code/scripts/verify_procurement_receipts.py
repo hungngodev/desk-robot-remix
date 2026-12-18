@@ -395,7 +395,46 @@ POSITIVE_CLEARANCE_METRICS = frozenset({
 })
 
 
-def _qualified_trial_gate(gate: str, measurement: dict) -> bool:
+def valid_off_domain_limit_set(
+    limit_spec: object,
+    *,
+    expected_ref: str | None = None,
+) -> dict[str, float] | None:
+    """Validate an independently reviewed XIAO off-domain electrical ceiling set."""
+    if not isinstance(limit_spec, dict):
+        return None
+    ref = limit_spec.get("reference")
+    reviewer = limit_spec.get("reviewer")
+    if (type(ref) is not str or not ref.strip()
+            or (expected_ref is not None and ref != expected_ref)):
+        return None
+    if (type(reviewer) is not str
+            or reviewer.strip().casefold() in {"", "unknown", "tbd", "operator", "tester"}):
+        return None
+    limits = limit_spec.get("ceilings")
+    if not isinstance(limits, dict):
+        return None
+    required_metrics = (
+        "unpowered_head_peak_rail_v",
+        "unpowered_body_peak_rail_v",
+        "unpowered_head_injection_current_ma",
+        "unpowered_body_injection_current_ma",
+        "usb_to_boost_reverse_current_ma",
+        "boost_to_usb_reverse_current_ma",
+    )
+    out: dict[str, float] = {}
+    for name in required_metrics:
+        val = limits.get(name)
+        if type(val) not in (int, float) or not math.isfinite(val) or val <= 0:
+            return None
+        out[name] = float(val)
+    return out
+
+
+def _qualified_trial_gate(
+    gate: str, measurement: dict,
+    *, reviewed_off_domain_limits: dict[str, float] | None = None,
+) -> bool:
     """Format screen only; device, calibration and witness still need review."""
     specification = CRITICAL_TRIAL_GATES[gate]
     if measurement["sample_count"] < specification["minimum_samples"]:
@@ -505,6 +544,13 @@ def _qualified_trial_gate(gate: str, measurement: dict) -> bool:
                 or values["head_3v3_minimum_operating_v"]
                 > values["head_3v3_maximum_operating_v"]):
             return False
+        if reviewed_off_domain_limits is not None:
+            for obs in observations:
+                name = obs.get("name")
+                if name in reviewed_off_domain_limits:
+                    ceiling = reviewed_off_domain_limits[name]
+                    if obs["maximum"] > ceiling or obs["value"] > ceiling:
+                        return False
     if gate == "signed_pack_current_three_new_samples_and_chg_mismatch_trial":
         phase_count = sum(values[name] for name in (
             "fresh_charge_pack_samples", "fresh_discharge_pack_samples",
@@ -537,7 +583,10 @@ NONNEGATIVE_PHYSICAL_GATES = frozenset({
 })
 
 
-def _qualified_gate_measurement(gate: object, measurement: object) -> bool:
+def _qualified_gate_measurement(
+    gate: object, measurement: object,
+    *, reviewed_off_domain_limits: dict[str, float] | None = None,
+) -> bool:
     """Reject text-only or out-of-limit critical physical gate signoffs.
 
     Numeric evidence is necessary but NOT sufficient for physical approval:
@@ -574,7 +623,9 @@ def _qualified_gate_measurement(gate: object, measurement: object) -> bool:
         and (item.get("name"), item.get("unit")) == expected
     ]
     if trial_gate:
-        return _qualified_trial_gate(gate, measurement)
+        return _qualified_trial_gate(
+            gate, measurement, reviewed_off_domain_limits=reviewed_off_domain_limits,
+        )
     if len(matched) != 1:
         return False
     item = matched[0]
@@ -608,7 +659,8 @@ def _qualified_gate_measurement(gate: object, measurement: object) -> bool:
 
 
 def verified_scoped_record(receipt: dict, sha: str, lookup, *,
-                           require_git_blob: bool = False) -> bool:
+                           require_git_blob: bool = False,
+                           reviewed_off_domain_limits: dict | None = None) -> bool:
     """Require one matching record in a versioned docs/records/*.json file.
 
     The file must contain {"receipts": [record, ...]}, with an explicit
@@ -706,10 +758,30 @@ def verified_scoped_record(receipt: dict, sha: str, lookup, *,
         "reviewer", "tested_on", "device_revision",
     )
     measurement = record.get("measurement")
+    resolved_limits: dict[str, float] | None = None
+    if record.get("gate") == "xiao_usb_backfeed_diode_and_servo_brownout_trial":
+        ref = measurement.get("conditions", {}).get("off_domain_limits_reference")
+        if reviewed_off_domain_limits is not None:
+            resolved_limits = valid_off_domain_limit_set(
+                reviewed_off_domain_limits, expected_ref=ref,
+            )
+            if resolved_limits is None:
+                return False
+        elif isinstance(measurement.get("conditions"), dict) and (
+            "off_domain_limits" in measurement["conditions"]
+        ):
+            resolved_limits = valid_off_domain_limit_set(
+                measurement["conditions"]["off_domain_limits"], expected_ref=ref,
+            )
+            if resolved_limits is None:
+                return False
     return (record.get("result") == "pass"
             and all(record.get(key) == receipt.get(key) for key in fields)
             and isinstance(measurement, dict) and bool(measurement)
-            and _qualified_gate_measurement(record.get("gate"), measurement)
+            and _qualified_gate_measurement(
+                record.get("gate"), measurement,
+                reviewed_off_domain_limits=resolved_limits,
+            )
             and _same_json_measurement(measurement, receipt.get("measurement")))
 
 
@@ -839,8 +911,24 @@ def audit_release(evidence: dict, sha: str, lookup=None, *,
                 or not _qualified_gate_measurement(gate, receipt["measurement"])):
             errors.append(f"{scope}.{gate}: unpinned or generic signoff")
             continue
+        reviewed_limits = evidence.get("off_domain_limits")
+        if (gate == "xiao_usb_backfeed_diode_and_servo_brownout_trial"
+                and reviewed_limits is not None):
+            limit_ref = receipt.get("measurement", {}).get("conditions", {}).get(
+                "off_domain_limits_reference",
+            )
+            if valid_off_domain_limit_set(reviewed_limits, expected_ref=limit_ref) is None:
+                errors.append(f"{scope}.{gate}: off-domain limits reference/review mismatch")
+                continue
         try:
-            if not verified_scoped_record(receipt, sha, cached_lookup, require_git_blob=True):
+            if not verified_scoped_record(
+                receipt, sha, cached_lookup, require_git_blob=True,
+                reviewed_off_domain_limits=(
+                    reviewed_limits
+                    if gate == "xiao_usb_backfeed_diode_and_servo_brownout_trial"
+                    else None
+                ),
+            ):
                 errors.append(f"{scope}.{gate}: immutable scoped record absent or mismatched")
             elif not verified_procurement_review(receipt, cached_lookup):
                 errors.append(f"{scope}.{gate}: authorized reviewer approval missing or mismatched")

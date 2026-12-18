@@ -868,3 +868,87 @@ def test_a08_canonical_repo_remains_at_zero_measured_trials():
     assert ledger.validate_canonical_ledger(repo_root, check_trials.summarize) == 0
     with pytest.raises(ValueError, match="positive canonical ledger count"):
         ledger.require_recorded_physical_trials(repo_root, check_trials.summarize, 0)
+
+
+def test_archived_manifest_mismatch_and_print_recipe_binding(tmp_path):
+    """Verify #739 and #1105: archived firmware mismatch fails; print_receipt binds A5 parts."""
+    check_trials = _load_check_trials()
+    old_pass = _real_run_rows(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-rev1", calibration="jaw-cal-1",
+        trial_date="2026-11-20", key_successes=9, candy_successes=9,
+    )
+    current_pass = _real_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=9, candy_successes=10,
+    )
+    rows = old_pass + current_pass
+    bad_arch_manifest = _run_manifest(
+        run_id="run-a5-001", assembly_id="pet1-revA",
+        firmware="wroom-DIFFERENT", calibration="jaw-cal-1",
+        csv_sha256="a" * 64,
+    )
+    case_dir = tmp_path / "arch_fw_drift"
+    _write_multi_run_ledger(
+        case_dir, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector={
+            "schema_version": 1, "robot_id": "robot-01",
+            "run_id": "run-a5-002", "assembly_id": "pet1-revB",
+            "firmware": "wroom-rev2", "calibration": "jaw-cal-2",
+            "trials_csv_sha256": "<CURRENT_CSV_SHA>",
+            "manifest_path": "docs/records/runs/run-a5-002.json",
+            "archived_runs": [{
+                "run_id": "run-a5-001", "assembly_id": "pet1-revA",
+                "manifest_path": "docs/records/runs/run-a5-001.json",
+            }],
+        },
+        manifests={
+            "run-a5-001.json": bad_arch_manifest,
+            "run-a5-002.json": _run_manifest(
+                run_id="run-a5-002", assembly_id="pet1-revB",
+                firmware="wroom-rev2", calibration="jaw-cal-2",
+                csv_sha256="<CURRENT_CSV_SHA>", acceptance_state="bench_passed",
+            ),
+        },
+        summary={"robot_id": "robot-01"},
+    )
+    with pytest.raises(ValueError, match="Archived A5 manifest firmware disagrees"):
+        ledger.validate_canonical_ledger(case_dir, check_trials.summarize)
+
+    # #1105: require_print_receipt enforces exact installed gripper STL/slicer recipe.
+    good_print = {
+        part: {
+            "stl_sha256": "f" * 64,
+            "material": "PETG-CF",
+            "slicer_profile": "prusa-0.2mm-structural",
+            "print_orientation": "flat-xy-teeth-up",
+            "wall_infill_spec": "4_perimeters_40pct_gyroid",
+        }
+        for part in ("arm_rack", "pinion_gear", "servo_case")
+    }
+    valid_manifest = {
+        **_run_manifest(
+            run_id="run-a5-002", assembly_id="pet1-revB",
+            firmware="wroom-rev2", calibration="jaw-cal-2",
+            csv_sha256="b" * 64,
+        ),
+        "print_receipt": good_print,
+    }
+    res = check_trials.summarize(
+        rows, "robot-01", run_id="run-a5-002",
+        run_manifest=valid_manifest, require_print_receipt=True,
+    )
+    assert res["run_manifest_verified"] is True
+    assert "arm_rack" in res["run_manifest"]["print_receipt"]
+
+    with pytest.raises(ValueError, match="missing print_receipt"):
+        check_trials.summarize(
+            rows, "robot-01", run_id="run-a5-002",
+            run_manifest=_run_manifest(
+                run_id="run-a5-002", assembly_id="pet1-revB",
+                firmware="wroom-rev2", calibration="jaw-cal-2",
+                csv_sha256="b" * 64,
+            ),
+            require_print_receipt=True,
+        )

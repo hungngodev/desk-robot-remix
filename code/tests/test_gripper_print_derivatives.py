@@ -258,3 +258,38 @@ def test_gripper_builder_guides_link_repaired_derivatives_and_keep_holds():
         assert f"{link_prefix}arm_rack_repaired.stl" in text
         assert f"{link_prefix}servo_case_arm_repaired.stl" in text
         assert f"{link_prefix}README.md" in text
+
+
+def test_gripper_self_intersection_check_catches_closed_crossing_and_matches_exception(tmp_path):
+    """Verify #697: closed_mesh_edges passes crossing shells while self-intersection fails."""
+    efk = _export_kit()
+    assert efk.mesh_self_intersections(REMIX_DIR / "arm_rack_repaired.stl") == []
+    assert efk.mesh_self_intersections(REMIX_DIR / "servo_case_arm_repaired.stl") == [
+        (7607, 7647), (7607, 7648),
+    ]
+
+    def write_stl(dest: Path, tris: list[tuple[tuple[float, float, float], ...]]):
+        buf = bytearray(84 + 50 * len(tris))
+        buf[80:84] = len(tris).to_bytes(4, "little")
+        for idx, (a, b, c) in enumerate(tris):
+            off = 84 + 50 * idx + 12
+            struct.pack_into("<fffffffff", buf, off, *a, *b, *c)
+        dest.write_bytes(bytes(buf))
+
+    poly = [(0.0, 0.0), (10.0, 0.0), (8.0, 8.0), (12.0, 2.0), (7.0, 6.0), (0.0, 10.0)]
+    c_bot, c_top = (2.0, 5.0, 0.0), (2.0, 5.0, 5.0)
+    tris = []
+    n = len(poly)
+    for k in range(n):
+        x0, y0 = poly[k]
+        x1, y1 = poly[(k + 1) % n]
+        b0, b1 = (x0, y0, 0.0), (x1, y1, 0.0)
+        t0, t1 = (x0, y0, 5.0), (x1, y1, 5.0)
+        tris.append((c_bot, b1, b0))
+        tris.append((c_top, t0, t1))
+        tris.append((b0, b1, t1))
+        tris.append((b0, t1, t0))
+    bad_stl = tmp_path / "closed_self_crossing.stl"
+    write_stl(bad_stl, tris)
+    assert efk.closed_mesh_edges(bad_stl) > 0
+    assert efk.mesh_self_intersections(bad_stl) != []

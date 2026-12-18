@@ -728,3 +728,56 @@ def test_main_rejects_unsafe_output_parent_before_capture(tmp_path, monkeypatch)
         cal.main()
     assert exc.value.code == 2
     assert called is False
+
+
+def test_lighting_conditions_are_analyzed_separately_not_pooled():
+    """Verify #1101: good baseline cannot mask glare dropout or missing lighting."""
+    baseline = position_records()
+    for row in baseline:
+        row["ambient_condition"] = "baseline"
+
+    # Second condition has valid left/center but right-side optical dropout under window glare.
+    glare = []
+    seq = max(max(r["ir"]["left_seq"], r["ir"]["right_seq"]) for r in baseline) + 1
+    stamp = baseline[-1]["received_monotonic"] + 1.0
+    for label in ("left", "center", "right", "reflection_only"):
+        for _ in range(20):
+            lv = label in ("left", "center")
+            rv = False
+            glare.append({
+                "schema_version": 1, "label": label, "received_monotonic": stamp,
+                "ambient_condition": "daylight_glare",
+                "ir": {
+                    "robot_id": "robot-01", "valid": bool(lv or rv), "match": False,
+                    "age_ms": 10 if (lv or rv) else None, "code": 0xCB34ED12 if (lv and rv) else 0,
+                    "left_valid": lv, "left_age_ms": 10 if lv else 0xffffffff,
+                    "left_code": 0xCB34ED12 if lv else 0, "left_seq": seq,
+                    "right_valid": rv, "right_age_ms": 0xffffffff,
+                    "right_code": 0, "right_seq": seq,
+                    "motor_authorized": False, "charging_authorized": False,
+                    "physical_qualified": False,
+                },
+            })
+            seq += 1
+            stamp += 0.2
+
+    # Missing required glare condition fails even when baseline alone passes.
+    missing = cal.analyze(
+        baseline, "robot-01", expected_dock_id=4,
+        required_lighting_conditions=("baseline", "daylight_glare"),
+    )
+    assert missing["by_lighting_condition"]["baseline"]["candidate_differential_signal"] is True
+    assert missing["by_lighting_condition"]["daylight_glare"][
+        "candidate_differential_signal"
+    ] is False
+    assert missing["candidate_differential_signal"] is False
+    assert missing["physical_acceptance_pass"] is False
+
+    # Pooled rows across baseline + broken glare must still fail per-condition separation.
+    pooled = cal.analyze(baseline + glare, "robot-01", expected_dock_id=4)
+    assert pooled["by_lighting_condition"]["baseline"]["candidate_differential_signal"] is True
+    assert pooled["by_lighting_condition"]["daylight_glare"][
+        "candidate_differential_signal"
+    ] is False
+    assert pooled["candidate_differential_signal"] is False
+    assert pooled["physical_acceptance_pass"] is False

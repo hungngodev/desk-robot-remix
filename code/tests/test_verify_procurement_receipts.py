@@ -827,8 +827,15 @@ def test_purchase_ci_verifies_every_named_job_from_same_exact_run_attempt():
     run = {
         "id": 12345, "run_attempt": 2, "head_sha": SHA,
         "name": "Host verification", "event": "pull_request",
-        "head_branch": "impl/mac-hardware-safety-preflight-2026-11-10",
+        "head_branch": "fix/current-integration-pr",
         "head_repository": {"full_name": "hungngodev/desk-robot-remix"},
+        "pull_requests": [{
+            "url": "https://api.github.com/repos/hungngodev/desk-robot-remix/pulls/1113",
+            "head": {"sha": SHA, "ref": "fix/current-integration-pr",
+                     "repo": {"full_name": "hungngodev/desk-robot-remix"}},
+            "base": {"ref": "codex/initial-remix",
+                     "repo": {"full_name": "hungngodev/desk-robot-remix"}},
+        }],
         "path": ".github/workflows/host-verification.yml",
         "status": "completed", "conclusion": "success",
     }

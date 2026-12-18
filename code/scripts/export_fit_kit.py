@@ -245,6 +245,80 @@ def closed_mesh_edges(path: Path) -> int:
     return len(incidence)
 
 
+def _dot3(u: tuple[int, int, int], v: tuple[int, int, int]) -> int:
+    return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+
+def _cross3(u: tuple[int, int, int], v: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (
+        u[1] * v[2] - u[2] * v[1],
+        u[2] * v[0] - u[0] * v[2],
+        u[0] * v[1] - u[1] * v[0],
+    )
+
+
+def _sub3(a: tuple[int, int, int], b: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def _strict_seg_tri_hit(
+    p: tuple[int, int, int], q: tuple[int, int, int], tri: tuple[tuple[int, int, int], ...],
+) -> bool:
+    """Return True if open segment (p, q) strictly pierces the interior of tri on the lattice."""
+    a, b, c = tri
+    n = _cross3(_sub3(b, a), _sub3(c, a))
+    if not any(n):
+        return False
+    dp = _dot3(_sub3(p, a), n)
+    dq = _dot3(_sub3(q, a), n)
+    if (dp > 0 and dq > 0) or (dp < 0 and dq < 0) or dp == 0 or dq == 0:
+        return False
+    pq = _sub3(q, p)
+    s0 = _dot3(_cross3(pq, _sub3(b, p)), _sub3(a, p))
+    s1 = _dot3(_cross3(pq, _sub3(c, p)), _sub3(b, p))
+    s2 = _dot3(_cross3(pq, _sub3(a, p)), _sub3(c, p))
+    return (s0 > 0 and s1 > 0 and s2 > 0) or (s0 < 0 and s1 < 0 and s2 < 0)
+
+
+def mesh_self_intersections(path: Path) -> list[tuple[int, int]]:
+    """Return sorted zero-based triangle pairs with vertex-disjoint interior crossings."""
+    blob = path.read_bytes()
+    triangles = binary_stl_triangles(path)
+    tris: list[tuple[tuple[float, float, float], ...]] = []
+    lat: list[tuple[tuple[int, int, int], ...]] = []
+    aabbs: list[tuple[int, float, float, float, float, float, float]] = []
+    for index in range(triangles):
+        offset = 84 + 50 * index + 12
+        pts = tuple(unpack_from("<fff", blob, offset + 12 * corner) for corner in range(3))
+        tris.append(pts)
+        lat.append(tuple(tuple(int(ldexp(v, 149)) for v in p) for p in pts))
+        xs = tuple(p[0] for p in pts)
+        ys = tuple(p[1] for p in pts)
+        zs = tuple(p[2] for p in pts)
+        aabbs.append((index, min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)))
+    aabbs.sort(key=lambda item: item[1])
+    hits: list[tuple[int, int]] = []
+    for pos, (i, _x0, xi1, yi0, yi1, zi0, zi1) in enumerate(aabbs):
+        ti, li = set(tris[i]), lat[i]
+        for j, xj0, _xj1, yj0, yj1, zj0, zj1 in aabbs[pos + 1:]:
+            if xj0 > xi1:
+                break
+            if yi1 < yj0 or yj1 < yi0 or zi1 < zj0 or zj1 < zi0:
+                continue
+            if ti & set(tris[j]):
+                continue
+            lj = lat[j]
+            crossed = (
+                any(_strict_seg_tri_hit(li[k], li[(k + 1) % 3], lj) for k in range(3))
+                or any(_strict_seg_tri_hit(lj[k], lj[(k + 1) % 3], li) for k in range(3))
+            )
+            if crossed:
+                pair = (i, j) if i < j else (j, i)
+                hits.append(pair)
+    hits.sort()
+    return hits
+
+
 def reference_body_footprint_screen(root: Path, output: Path) -> dict:
     """Screen flat tray orientation against a source chassis outer footprint.
 

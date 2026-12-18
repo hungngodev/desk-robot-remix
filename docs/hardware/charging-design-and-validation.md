@@ -256,12 +256,17 @@ Use the same shell and run one command at a time, repositioning the robot
 before each labeled capture. The three positions share one log; run the
 `reflection_only` negative control separately against the same beacon check.
 
+Record both baseline indoor lighting and the worst expected installed
+ambient glare condition separately with `--ambient-condition` / `--light-source`
+and require every recorded condition to pass via `--require-lighting` so
+dark-room captures never mask daylight/glare dropouts:
+
 ```sh
 IR_DIR=$(mktemp -d "${HOME:?}/desk-robot-ir.XXXXXX")
-uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label left --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
-uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label center --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
-uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --label right --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
-uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --input "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --ambient-condition baseline --label left --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --ambient-condition baseline --label center --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --ambient-condition baseline --label right --samples 30 --out "${IR_DIR:?}/robot-01-ir.jsonl"
+uv run --no-sync python scripts/calibrate_terminal_ir.py --robot robot-01 --dock-id 1 --input "${IR_DIR:?}/robot-01-ir.jsonl" --require-lighting baseline --require-lighting daylight_glare
 ```
 
 Each saved IR record requires integer `schema_version: 1`. The writer stages and syncs a complete capture batch before replacing the private JSONL log. Older unversioned logs and truncated or corrupt records are rejected; retain them for historical review and capture a new trial rather than relabeling measurements as current evidence.

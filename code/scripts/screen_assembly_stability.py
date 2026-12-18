@@ -12,6 +12,7 @@ edges, gripper torque, docking, charger isolation or physical tip safety.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -90,9 +91,11 @@ def minimum_signed_edge_margin(point: tuple, hull: list[tuple]) -> float:
     return min(distances)
 
 
-def blank_template() -> dict:
+def blank_template(
+    *, robot_id: str | None = None, assembly_revision: str | None = None,
+) -> dict:
     """Never invent mass, track contacts or a lifted payload position."""
-    return {
+    template = {
         "units": UNIT_SYSTEM,
         "coordinate_frame": COORDINATE_FRAME,
         "required_static_edge_margin_mm": None,
@@ -107,6 +110,15 @@ def blank_template() -> dict:
             } for role in sorted(ROLES)],
         } for pose in sorted(REQUIRED_POSES)],
     }
+    if robot_id is not None or assembly_revision is not None:
+        return {
+            "units": UNIT_SYSTEM,
+            "coordinate_frame": COORDINATE_FRAME,
+            "robot_id": robot_id,
+            "assembly_revision": assembly_revision,
+            **{k: v for k, v in template.items() if k not in ("units", "coordinate_frame")},
+        }
+    return template
 
 
 def _require_positive_height(mass: float, center: tuple[float, ...]) -> None:
@@ -114,13 +126,48 @@ def _require_positive_height(mass: float, center: tuple[float, ...]) -> None:
         raise ValueError("Positive-mass component center must be above the support plane")
 
 
-def screen(measurement: object) -> dict:
-    if not isinstance(measurement, dict) or set(measurement) != {
+def _normalize_identity(value: object, label: str) -> str:
+    if type(value) is not str or not value.strip() or len(value.strip()) > 64:
+        raise ValueError(f"Expected non-empty {label} identity string")
+    return value.strip()
+
+
+def screen(
+    measurement: object,
+    *,
+    expected_robot_id: str | None = None,
+    expected_assembly_revision: str | None = None,
+    allow_unbound_historical: bool = True,
+    measurement_sha256: str | None = None,
+) -> dict:
+    legacy_keys = {
         "units", "coordinate_frame",
         "required_static_edge_margin_mm", "max_roll_deg",
         "max_pitch_deg", "poses",
-    }:
+    }
+    bound_keys = legacy_keys | {"robot_id", "assembly_revision"}
+    if not isinstance(measurement, dict) or set(measurement) not in (legacy_keys, bound_keys):
         raise ValueError("Full mass and footprint measurement record is required")
+    has_identity = "robot_id" in measurement or "assembly_revision" in measurement
+    robot_id = _normalize_identity(measurement["robot_id"], "robot_id") if has_identity else None
+    assembly_revision = (
+        _normalize_identity(measurement["assembly_revision"], "assembly_revision")
+        if has_identity else None
+    )
+    if expected_robot_id is not None:
+        exp_robot = _normalize_identity(expected_robot_id, "expected robot_id")
+        if robot_id is None:
+            raise ValueError("Measurement lacks robot_id for current-build verification")
+        if robot_id != exp_robot:
+            raise ValueError("Measurement robot_id does not match current target robot")
+    if expected_assembly_revision is not None:
+        exp_rev = _normalize_identity(expected_assembly_revision, "expected assembly_revision")
+        if assembly_revision is None:
+            raise ValueError("Measurement lacks assembly_revision for current-build verification")
+        if assembly_revision != exp_rev:
+            raise ValueError("Measurement assembly_revision does not match current assembly")
+    if not has_identity and not allow_unbound_historical:
+        raise ValueError("Unbound historical stability record rejected for current assembly")
     if (measurement["units"] != UNIT_SYSTEM
             or measurement["coordinate_frame"] != COORDINATE_FRAME):
         raise ValueError("Wrong chassis coordinate frame or mass/distance units")
@@ -252,7 +299,14 @@ def screen(measurement: object) -> dict:
             "worst_tilt_static_margin_mm": round(worst_margin, 3),
             "necessary_static_margin_on_paper": worst_margin >= margin,
         })
+    digest = measurement_sha256 or hashlib.sha256(
+        json.dumps(measurement, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     return {
+        "robot_id": robot_id,
+        "assembly_revision": assembly_revision,
+        "assembly_identity_bound": has_identity,
+        "measurement_sha256": digest,
         "required_pose_names": sorted(REQUIRED_POSES),
         "required_static_edge_margin_mm": margin,
         "poses": results,
@@ -275,10 +329,22 @@ def main() -> None:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--measurements", type=Path)
     group.add_argument("--template", action="store_true")
+    parser.add_argument("--robot", dest="robot_id", help="Expected or stamped robot ID")
+    parser.add_argument(
+        "--assembly-revision", dest="assembly_revision",
+        help="Expected or stamped measured CAD/hardware assembly revision",
+    )
+    parser.add_argument(
+        "--allow-historical-unbound", action="store_true",
+        help="Evaluate legacy records lacking robot_id/assembly_revision as unbound historical",
+    )
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.template:
-        artifact = json.dumps(blank_template(), indent=2) + "\n"
+        artifact = json.dumps(
+            blank_template(robot_id=args.robot_id, assembly_revision=args.assembly_revision),
+            indent=2,
+        ) + "\n"
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             with args.output.open("x", encoding="utf-8") as file:
@@ -288,12 +354,23 @@ def main() -> None:
         return
     if args.output is not None:
         parser.error("--output is allowed only with --template")
+    raw_bytes = args.measurements.read_bytes()
     record = json.loads(
-        args.measurements.read_text(encoding="utf-8"),
+        raw_bytes.decode("utf-8"),
         object_pairs_hook=_unique_keys,
         parse_constant=_reject_nonfinite_stability,
     )
-    print(json.dumps(screen(record), indent=2))
+    try:
+        report = screen(
+            record,
+            expected_robot_id=args.robot_id,
+            expected_assembly_revision=args.assembly_revision,
+            allow_unbound_historical=args.allow_historical_unbound,
+            measurement_sha256=hashlib.sha256(raw_bytes).hexdigest(),
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

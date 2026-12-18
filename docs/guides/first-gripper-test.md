@@ -81,7 +81,9 @@ qualification. For manifest-backed A5 evidence, also supply
 `--require-manifest`. Supply `--run-manifest PATH` unless a selector
 already provides the manifest. If supplied both ways, the contents must
 agree. The real run manifest must bind the CSV SHA-256, firmware,
-calibration, assembly, commit and named reviewer. The
+calibration, assembly, commit, named reviewer, and (with `--require-print-receipt`)
+the exact installed `print_receipt` for `arm_rack`, `pinion_gear`, and `servo_case`
+(`stl_sha256`, `material`, `slicer_profile`, `print_orientation`, and `wall_infill_spec`). The
 script reports `MANIFEST_VERIFIED_PENDING_SIGNOFF`, not completed physical
 signoff, even when the manifest and outcome score pass.
 
