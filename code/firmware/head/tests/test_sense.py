@@ -1780,7 +1780,6 @@ def test_sense_fault_face_overrides_idle_moods_and_recovers_once():
     # Motor safety is factual; a fault must not force scripted sadness.
     assert 'SetEmotion("sad")' not in fault
     renderer = (HEAD / "overlay/face_eye_display.hpp").read_text()
-    assert "if (!lock || status == local_status_) return;" in renderer
     assert 'OledDisplay::SetEmotion("neutral");' in renderer
     assert 'model_mood_active = false;' in fault
     # Recovery must force a neutral/local HSM face refresh even if its
@@ -2697,14 +2696,8 @@ def test_camera_stream_never_spends_sequence_on_invalid_provenance_headers():
     assert "++bridge->camera_sequence_" not in stream[:invalid]
 
 
-def test_local_eye_display_arbitrates_faults_subtitles_and_malformed_coordinates():
-    """Exercise renderer geometry and cross-thread arbitration with a lock-checking fake."""
-    source = (HEAD / "sense/desk_robot_sense.cc").read_text()
-    assert "board->local_eye_display_->SetLocalStatus(local_status);" in source
-    compiler = shutil.which("g++") or shutil.which("c++")
-    if compiler is None:
-        raise unittest.SkipTest("Native C++ compiler unavailable")
-    fake = r"""
+def _fake_oled_display():
+    return r"""
 #pragma once
 #include <algorithm>
 #include <cassert>
@@ -2712,6 +2705,7 @@ def test_local_eye_display_arbitrates_faults_subtitles_and_malformed_coordinates
 #include <vector>
 #include <mutex>
 inline std::recursive_mutex lvgl_mutex;
+inline thread_local bool deny_display_lock = false;
 inline thread_local int lock_depth = 0;
 struct lv_obj_t {
     bool hidden = false;
@@ -2778,12 +2772,17 @@ inline void lv_obj_set_style_bg_opa(lv_obj_t*, int, int) { assert(lock_depth > 0
 inline void lv_obj_set_scrollbar_mode(lv_obj_t*, int) { assert(lock_depth > 0); }
 class OledDisplay;
 class DisplayLockGuard {
+    const bool acquired_ = !deny_display_lock;
 public:
-    explicit DisplayLockGuard(OledDisplay*) { lvgl_mutex.lock(); ++lock_depth; }
-    ~DisplayLockGuard() { assert(lock_depth > 0); --lock_depth; lvgl_mutex.unlock(); }
+    explicit DisplayLockGuard(OledDisplay*) {
+        if (acquired_) { lvgl_mutex.lock(); ++lock_depth; }
+    }
+    ~DisplayLockGuard() {
+        if (acquired_) { assert(lock_depth > 0); --lock_depth; lvgl_mutex.unlock(); }
+    }
     DisplayLockGuard(const DisplayLockGuard&) = delete;
     DisplayLockGuard& operator=(const DisplayLockGuard&) = delete;
-    explicit operator bool() const { return true; }
+    explicit operator bool() const { return acquired_; }
 };
 class OledDisplay {
 public:
@@ -2866,6 +2865,16 @@ protected:
     lv_obj_t* low_battery_popup_ = nullptr;
 };
 """
+
+
+def test_local_eye_display_arbitrates_faults_subtitles_and_malformed_coordinates():
+    """Exercise renderer geometry and cross-thread arbitration with a lock-checking fake."""
+    source = (HEAD / "sense/desk_robot_sense.cc").read_text()
+    assert "board->local_eye_display_->SetLocalStatus(local_status);" in source
+    compiler = shutil.which("g++") or shutil.which("c++")
+    if compiler is None:
+        raise unittest.SkipTest("Native C++ compiler unavailable")
+    fake = _fake_oled_display()
     native = r"""
 #include "face_eye_display.hpp"
 #include "../sense/face_speech_envelope.hpp"
@@ -3616,7 +3625,10 @@ def test_sense_network_task_startup_failure_and_retry(tmp_path):
     )[1].split("\n    AudioCodec* GetAudioCodec()", 1)[0]
     source = tmp_path / "sense_startup.cpp"
     binary = tmp_path / "sense_startup"
+    (tmp_path / "display").mkdir()
+    (tmp_path / "display/oled_display.h").write_text(_fake_oled_display())
     source.write_text(r"""
+#include "face_eye_display.hpp"
 #include <cassert>
 #include <cstdint>
 #include <mutex>
@@ -3638,7 +3650,6 @@ int xTaskCreate(void (*)(void*), const char* name, int, void* context,
 struct WifiBoard { virtual void StartNetwork() {} };
 struct AudioCodec {};
 namespace desk_robot {
-enum class FaceStatus { kFaceUnavailable };
 struct Bridge {
     Bridge(void*, AudioCodec*) {}
     void Start() { ++starts; }
@@ -3651,14 +3662,7 @@ struct Face {
     void seed(uint32_t) { ++seeds; }
     void Seed(uint32_t) { ++seeds; }
 };
-struct Display {
-    int statuses = 0;
-    bool fault = false;
-    void SetLocalStatus(desk_robot::FaceStatus value) {
-        fault = value == desk_robot::FaceStatus::kFaceUnavailable;
-        ++statuses;
-    }
-};
+using Display = desk_robot::LocalEyeDisplay;
 struct BodyFaceStatus {};
 struct BodyFaceState {
     int invalidations = 0;
@@ -3681,25 +3685,62 @@ public:
     static void BodyPollTask(void*) {}
 """ + startup + r"""
 };
-int main() {
+int main(int, char** argv) {
     DeskRobotSenseBoard board;
-    board.StartNetwork();
-    assert(attempts == 2 && errors == 2 && starts == 1);
-    assert(!board.face_task_ && !board.body_poll_task_);
-    assert(!board.body_bridge_->face_available);
-    assert(board.screen.fault && board.screen.statuses == 1);
-    assert(board.body_face_state_.invalidations == 1);
+    const std::string_view first = argv[1];
+    if (first == "headless") board.local_eye_display_ = nullptr;
+    auto& display = board.screen;
+    if (first != "setup" && first != "early") display.SetupUI();
+    deny_display_lock = first != "immediate";
+    for (int i = 1; i <= 2; ++i) {
+        board.StartNetwork();
+        assert(attempts == 2 * i && errors == 2 * i && starts == 1);
+        assert(!board.face_task_ && !board.body_poll_task_);
+        assert(!board.body_bridge_->face_available);
+        assert(board.body_face_state_.invalidations == i);
+        if (deny_display_lock) assert(display.status_writes == 0);
+    }
+    deny_display_lock = false;
+    const bool unshown = first == "retry" || first == "headless";
+    if (!unshown) {
+        if (first == "early") display.SetStatus("Before setup");
+        if (first == "setup" || first == "early") display.SetupUI();
+        if (first == "chat") display.SetChatMessage("assistant", "hello");
+        if (first == "remove") display.RemoveChatMessage("assistant", "hello");
+        if (first == "notice") display.ShowNotification("hello");
+        if (first == "emotion") assert(!display.SetEmotion("happy"));
+        if (first == "status") display.SetStatus("Listening");
+        assert(display.Status() == "Face task unavailable" && display.StatusVisible());
+        assert(display.notification_text.empty() && display.status_writes == 1);
+        display.SetStatus("Connecting");
+        assert(!display.SetEmotion("happy"));
+    }
+    board.local_eye_display_ = &display;
     fail_face = false;
     board.StartNetwork();
     assert(board.face_task_ && !board.body_poll_task_);
     assert(board.body_bridge_->face_available);
-    assert(attempts == 4 && errors == 3 && starts == 1);
+    assert(attempts == 6 && errors == 5 && starts == 1);
+    // Startup succeeded but the new FaceTask has not yet reached its first render.
+    display.SetStatus("Online");
+    assert(display.Status() == (unshown ? "Online" : "Face task unavailable"));
+    display.SetLocalStatus(desk_robot::SelectFaceStatus(true, false, false));
+    assert(display.Status() == "Body safety stop");
+    const int fault_writes = display.status_writes;
+    display.SetLocalStatus(desk_robot::FaceStatus::kBodyFault);
+    assert(display.status_writes == fault_writes);
+    deny_display_lock = true;
+    display.SetLocalStatus(desk_robot::FaceStatus::kNormal);
+    deny_display_lock = false;
+    assert(display.Status() == "Body safety stop" && display.status_writes == fault_writes);
+    display.SetLocalStatus(desk_robot::FaceStatus::kNormal);
+    assert(display.Status() == "Online" && display.status_writes == fault_writes + 1);
     fail_poll = false;
     board.StartNetwork();
     assert(board.face_task_ && board.body_poll_task_);
-    assert(attempts == 5 && errors == 3 && starts == 1);
+    assert(attempts == 7 && errors == 5 && starts == 1);
     board.StartNetwork();
-    assert(attempts == 5 && errors == 3 && starts == 1);
+    assert(attempts == 7 && errors == 5 && starts == 1);
     assert(board.face_behavior_.seeds == 1 && board.eye_animator_.seeds == 1);
     board.local_eye_display_ = nullptr;
     board.StartNetwork();
@@ -3708,16 +3749,19 @@ int main() {
     board.local_eye_display_ = &board.screen;
     board.StartNetwork();
     assert(board.body_bridge_->face_available);
-    assert(attempts == 5 && errors == 3 && starts == 1);
+    assert(attempts == 7 && errors == 5 && starts == 1);
 }
 """)
     pie_flags = [] if sys.platform == "darwin" else ["-fno-pie", "-no-pie"]
     subprocess.run(
         [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
-         "-fsanitize=address,undefined", *pie_flags, str(source), "-o", str(binary)],
+         "-fsanitize=address,undefined", *pie_flags, "-I", str(tmp_path),
+         "-I", str(HEAD / "overlay"), str(source), "-o", str(binary)],
         check=True, capture_output=True, text=True, env=native_cpp_env(),
     )
-    subprocess.run([str(binary)], check=True, timeout=30, env=native_cpp_env())
+    for first in ("immediate", "status", "setup", "early", "chat", "remove",
+                  "notice", "emotion", "retry", "headless"):
+        subprocess.run([str(binary), first], check=True, timeout=30, env=native_cpp_env())
 
 
 def test_generated_audio_output_task_rejects_flushed_popped_task_before_reenable(

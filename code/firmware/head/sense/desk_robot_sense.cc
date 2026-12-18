@@ -721,6 +721,8 @@ public:
         });
         // Face rendering must keep running if a physical UART reply stalls.
         // The separate poll remains read-only on the same bridge/UART owner.
+        if (!face_task_ && local_eye_display_ != nullptr)
+            local_eye_display_->BeginFaceTaskStart();
         if (!face_task_ &&
             xTaskCreate(FaceTask, "stackchan_idle_face", 4096, this, 1, &face_task_) != pdPASS) {
             face_task_ = nullptr;

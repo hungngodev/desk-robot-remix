@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -29,6 +30,8 @@ public:
         if (local_status_ != FaceStatus::kNormal) {
             RememberNormalStatusLocked();
             ApplyPriorityLocked();
+        } else {
+            ReconcileStartupLocked();
         }
         if (eye_layer_ || width() != kPanelWidth || height() != kPanelHeight) return;
         eye_layer_ = lv_obj_create(lv_screen_active());
@@ -73,28 +76,30 @@ public:
         if (low_battery_popup_) lv_obj_move_foreground(low_battery_popup_);
     }
 
+    // Retire only an unsent failure before a new FaceTask can start. The
+    // task's first real status replaces any indication already on screen.
+    void BeginFaceTaskStart() { pending_unavailable_ = false; }
+
     // The pinned esp_lvgl_port 2.9.x lock is recursive. The priority change
     // and every upstream write are serialized by that same lock, not repaired
     // by a periodic status refresh. Keep the latest real upstream status for
     // recovery (including clock, connection and localized voice states).
     void SetLocalStatus(FaceStatus status) {
         DisplayLockGuard lock(this);
-        if (!lock || status == local_status_) return;
-        if (local_status_ == FaceStatus::kNormal) RememberNormalStatusLocked();
-        local_status_ = status;
-        if (status == FaceStatus::kNormal) {
-            if (normal_status_known_ && status_label_)
-                OledDisplay::SetStatus(normal_status_);
-            normal_status_known_ = false;
-        } else {
-            ApplyPriorityLocked();
+        if (!lock) {
+            // Unlike ordinary frames, failed task creation has no next tick.
+            if (status == FaceStatus::kFaceUnavailable) pending_unavailable_ = true;
+            return;
         }
+        pending_unavailable_ = false;
+        SetLocalStatusLocked(status);
     }
 
     void SetStatus(const char* status) override {
         if (!status) return;
         DisplayLockGuard lock(this);
         if (!lock) return;
+        ReconcileStartupLocked();
         if (local_status_ != FaceStatus::kNormal) {
             SaveNormalStatusLocked(status);
             return;
@@ -109,6 +114,7 @@ public:
         if (!notification || duration_ms <= 0 ||
             duration_ms > std::numeric_limits<int>::max() / 1000) return;
         DisplayLockGuard lock(this);
+        if (lock) ReconcileStartupLocked();
         if (!lock || local_status_ != FaceStatus::kNormal) return;
         const bool has_text = *notification != '\0';
         OledDisplay::ShowNotification(notification, duration_ms);
@@ -123,6 +129,7 @@ public:
     bool SetEmotion(const char* emotion) override {
         if (!emotion) return false;
         DisplayLockGuard lock(this);
+        if (lock) ReconcileStartupLocked();
         if (!lock || (FaceStatusBlocksExpression(local_status_) &&
                       std::strcmp(emotion, "neutral") != 0)) return false;
         return OledDisplay::SetEmotion(emotion);
@@ -134,6 +141,7 @@ public:
     void SetChatMessage(const char* role, const char* content) override {
         DisplayLockGuard lock(this);
         if (!lock) return;
+        ReconcileStartupLocked();
         const char* text = content ? content : "";
         if (*text) RenderEyesLocked({});
         OledDisplay::SetChatMessage(role, text);
@@ -144,6 +152,7 @@ public:
         if (!content) return;
         DisplayLockGuard lock(this);
         if (!lock) return;
+        ReconcileStartupLocked();
         OledDisplay::RemoveChatMessage(role, content);
     }
 
@@ -180,6 +189,24 @@ public:
     }
 
 private:
+    void ReconcileStartupLocked() {
+        if (pending_unavailable_.exchange(false) && local_status_ == FaceStatus::kNormal)
+            SetLocalStatusLocked(FaceStatus::kFaceUnavailable);
+    }
+
+    void SetLocalStatusLocked(FaceStatus status) {
+        if (status == local_status_) return;
+        if (local_status_ == FaceStatus::kNormal) RememberNormalStatusLocked();
+        local_status_ = status;
+        if (status == FaceStatus::kNormal) {
+            if (normal_status_known_ && status_label_)
+                OledDisplay::SetStatus(normal_status_);
+            normal_status_known_ = false;
+        } else {
+            ApplyPriorityLocked();
+        }
+    }
+
     void RememberNormalStatusLocked() {
         if (!normal_status_known_ && status_label_)
             SaveNormalStatusLocked(lv_label_get_text(status_label_));
@@ -262,6 +289,7 @@ private:
     EyeFrame last_{};
     bool frame_known_ = false;
     FaceStatus local_status_ = FaceStatus::kNormal;
+    std::atomic<bool> pending_unavailable_{false};
     // A bounded status shadow; Xiaozhi's actual label owns unbounded subtitles.
     char normal_status_[256] = {};
     bool normal_status_known_ = false;
