@@ -1,5 +1,6 @@
 """DRX-1451: reject invalid CLI evidence before publishing a calibration trial."""
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -15,6 +16,15 @@ def load_script(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def configure_camera_cli(monkeypatch, folder, target, columns=9):
+    monkeypatch.setattr(sys, "argv", [
+        "calibrate_dock_camera.py", "--images", str(folder), "--output", str(target),
+        "--robot-id", "robot-01", "--head-device-id", "head-01", "--columns", str(columns),
+        "--rows", "6", "--square-mm", "10", "--tag-side-mm", "60", "--marker-id", "2",
+        "--target-distance-mm", "200", "--camera-sensor-pid", "OV3660",
+    ])
 
 
 @pytest.mark.parametrize("columns,images,error", [
@@ -34,12 +44,7 @@ def test_camera_cli_rejects_invalid_counts_without_publication(
     target = tmp_path / "candidate.json"
     if existing:
         target.write_bytes(b"prior candidate\n")
-    monkeypatch.setattr(sys, "argv", [
-        "calibrate_dock_camera.py", "--images", str(folder), "--output", str(target),
-        "--robot-id", "robot-01", "--head-device-id", "head-01", "--columns", str(columns),
-        "--rows", "6", "--square-mm", "10", "--tag-side-mm", "60", "--marker-id", "2",
-        "--target-distance-mm", "200", "--camera-sensor-pid", "OV3660",
-    ])
+    configure_camera_cli(monkeypatch, folder, target, columns)
     with pytest.raises(SystemExit) as exc:
         camera.main()
     assert exc.value.code == 2
@@ -48,6 +53,67 @@ def test_camera_cli_rejects_invalid_counts_without_publication(
         assert target.read_bytes() == b"prior candidate\n"
     else:
         assert not target.exists()
+    assert not list(tmp_path.glob(".dock-candidate-*.tmp"))
+
+
+@pytest.mark.parametrize("missing,reason", [("folder", "I/O"), ("opencv", "vision extra")])
+def test_camera_cli_operational_errors(monkeypatch, tmp_path, capsys, missing, reason):
+    camera = load_script("calibrate_dock_camera")
+    target = tmp_path / "candidate.json"
+    configure_camera_cli(monkeypatch, tmp_path / "missing", target)
+    if missing == "opencv":
+        monkeypatch.setattr(camera, "_original_camera_jpegs", lambda folder: [])
+        monkeypatch.setitem(sys.modules, "cv2", None)
+    with pytest.raises(SystemExit) as exc:
+        camera.main()
+    receipt = capsys.readouterr()
+    assert exc.value.code == 1 and not receipt.out and reason in receipt.err
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("file", "I/O"), ("directory", "durability unconfirmed"),
+    ("existing", "already exists"), (None, None),
+])
+def test_camera_cli_publication_receipt(monkeypatch, tmp_path, capsys, failure, reason):
+    camera = load_script("calibrate_dock_camera")
+    target = tmp_path / "candidate.json"
+    configure_camera_cli(monkeypatch, tmp_path / "images", target)
+    candidate = {
+        "schema_version": 1, "measured": False, "physical_acceptance_pass": False,
+        "motor_authorized": False, "charging_authorized": False,
+        "camera_pid_runtime_verified": False,
+    }
+    monkeypatch.setattr(camera, "calibrate_images", lambda *a, **kw: candidate)
+    if failure == "existing":
+        target.write_bytes(b"prior candidate\n")
+    if failure in ("file", "directory"):
+        original_sync = camera.os.fsync
+
+        def fail_sync(fd):
+            directory = camera.stat.S_ISDIR(camera.os.fstat(fd).st_mode)
+            if directory == (failure == "directory"):
+                raise OSError("simulated sync failure")
+            original_sync(fd)
+
+        monkeypatch.setattr(camera.os, "fsync", fail_sync)
+
+    if failure:
+        with pytest.raises(SystemExit) as exc:
+            camera.main()
+        receipt = capsys.readouterr()
+        assert exc.value.code == 1 and not receipt.out and reason in receipt.err
+        assert ("published" in receipt.err) is (failure == "directory")
+    else:
+        camera.main()
+        receipt = capsys.readouterr()
+        assert not receipt.err and receipt.out == target.read_text(encoding="utf-8")
+    if failure == "existing":
+        assert target.read_bytes() == b"prior candidate\n"
+    elif failure == "file":
+        assert not target.exists()
+    else:
+        assert json.loads(target.read_text(encoding="utf-8")) == candidate
     assert not list(tmp_path.glob(".dock-candidate-*.tmp"))
 
 
