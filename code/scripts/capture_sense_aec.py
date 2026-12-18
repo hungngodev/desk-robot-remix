@@ -80,7 +80,8 @@ def _number(value, low: int, high: int, name: str) -> int:
 
 
 def _json_response(opener, url: str, token: str, *, method: str = "GET",
-                   boot: int | None = None, privacy_epoch: int | None = None) -> dict:
+                   boot: int | None = None, privacy_epoch: int | None = None,
+                   timeout: float = 2.0) -> dict:
     headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
     if boot is not None:
         headers["X-Desk-Audio-Boot"] = str(boot)
@@ -89,7 +90,7 @@ def _json_response(opener, url: str, token: str, *, method: str = "GET",
     request = urllib.request.Request(
         url, method=method, data=b"" if method == "POST" else None, headers=headers,
     )
-    with opener.open(request, timeout=2.0) as response:
+    with opener.open(request, timeout=timeout) as response:
         if response.status not in (200, 202):
             raise ValueError("Sense capture request not accepted")
         raw = response.read(8193)
@@ -164,8 +165,14 @@ def _wait_for_capture(opener, base: str, robot_id: str, token: str,
     """Wait for a complete, identity-bound capture within the original deadline."""
     end_by = clock() + 8.0
     previous = 0
-    while clock() < end_by:
-        data = _json_response(opener, base + "/api/audio.capture.status", token)
+    while (remaining := end_by - clock()) > 0:
+        data = _json_response(
+            opener, base + "/api/audio.capture.status", token, timeout=min(2.0, remaining),
+        )
+        # The socket timeout bounds individual operations, not the whole response.
+        remaining = end_by - clock()
+        if remaining <= 0:
+            break
         count = _number(data.get("frames"), 0, FRAMES, "frame count")
         if (data.get("robot_id") != robot_id
                 or _number(data.get("boot"), 0, 0xffffffff, "boot ID") != boot
@@ -188,7 +195,7 @@ def _wait_for_capture(opener, base: str, robot_id: str, token: str,
         if not data["active"] or count == FRAMES:
             raise RuntimeError("Sense PCM capture ended without complete result")
         previous = count
-        pause(0.1)
+        pause(min(0.1, remaining))
     raise RuntimeError("Timed out waiting for complete Sense PCM")
 
 

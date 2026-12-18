@@ -114,7 +114,7 @@ def test_private_aec_capture_requires_live_audio_activity(changed):
     with pytest.raises((RuntimeError, ValueError), match="activity|saturated"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
     if "initial_mic" in changed or "initial_speaker" in changed:
         # Refuse saturated counters before starting a private recording.
@@ -157,7 +157,7 @@ def test_postcapture_i2s_output_cannot_qualify_silent_recording():
     with pytest.raises(RuntimeError, match="in-window speaker activity"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
     assert [call[0].split("/")[-1] for call in http.calls] == [
         "audio.reference", "audio.capture.start", "audio.capture.status",
@@ -181,7 +181,7 @@ def test_authenticated_head_pcm_delivers_one_bounded_private_wav_pair(tmp_path):
     http.open = open_request
     raw, report = capture.capture_head(
         http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-        clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+        clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
     )
     assert len(raw) == capture.BYTES == 256000
     assert [path.split("/")[-1] for path, *_ in http.calls] == [
@@ -230,7 +230,7 @@ def test_capture_rejects_boot_privacy_switch_during_download(changes):
     with pytest.raises(RuntimeError, match="privacy or boot changed"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
     # The post-download privacy receipt runs before error cleanup aborts
     # this exact private capture generation.
@@ -259,7 +259,7 @@ def test_authenticated_capture_rejects_reboot_wrong_robot_and_short_payload():
         with pytest.raises((ValueError, RuntimeError)):
             capture.capture_head(
                 changed, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-                clock=iter([0.0, .1]).__next__, pause=lambda _: None,
+                clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
             )
 
 
@@ -283,7 +283,7 @@ def test_completed_pcm_rejects_generation_reset_after_raw_transfer(final_generat
     with pytest.raises((RuntimeError, ValueError), match="generation"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
     assert http.calls[-2][0].endswith("/api/audio.reference")
     assert http.calls[-1][0].endswith("/api/audio.capture.abort")
@@ -305,7 +305,7 @@ def test_full_pcm_payload_still_requires_continuous_device_sample_timestamps(las
     with pytest.raises(RuntimeError, match="capture timestamps inconsistent"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
     assert [req[0].split("/")[-1] for req in http.calls] == [
         "audio.reference", "audio.capture.start",
@@ -325,7 +325,7 @@ def test_capture_rejects_stale_or_invalid_generation(override):
     with pytest.raises((RuntimeError, ValueError), match="generation|inconsistent"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
 
 
@@ -354,7 +354,7 @@ def test_partial_pcm_failure_aborts_its_generation():
     with pytest.raises(ValueError, match="Incomplete or oversized"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
     assert aborted == [("POST", "17", "7", 2.0)]
 
@@ -380,7 +380,7 @@ def test_operator_keyboard_interrupt_aborts_same_private_capture():
     with pytest.raises(KeyboardInterrupt):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
     assert aborted == ["42"]
 
@@ -499,7 +499,7 @@ def test_mac_rejects_silent_pcm_even_when_head_counters_claim_activity(
     with pytest.raises(ValueError, match="all-zero microphone or reference"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
 
 
@@ -821,7 +821,8 @@ def test_capture_polls_until_ready_without_restarting():
     pauses = []
     raw, report = capture.capture_head(
         http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-        clock=iter([0.0, 0.1, 0.2, 0.3, 0.4]).__next__, pause=pauses.append,
+        clock=iter([0.0, 0.1, 0.1, 0.2, 0.2, 0.3, 0.3, 0.4, 0.4]).__next__,
+        pause=pauses.append,
     )
     assert len(raw) == capture.BYTES
     assert report["frames"] == capture.FRAMES
@@ -850,7 +851,7 @@ def test_capture_poll_rejects_inconsistent_progress(status, message):
     with pytest.raises(RuntimeError) as caught:
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1, 0.2]).__next__, pause=pauses.append,
+            clock=iter([0.0, 0.1, 0.1, 0.2, 0.2]).__next__, pause=pauses.append,
         )
     assert str(caught.value) == message
     assert pauses == [0.1]
@@ -860,8 +861,26 @@ def test_capture_poll_rejects_inconsistent_progress(status, message):
     ]
 
 
-def test_capture_deadline_aborts_confirmed_generation_and_preserves_timeout():
-    http = fake_read(ready=False, frames=100, start_generation="42", status_generation="42")
+def test_ready_just_before_deadline_only_limits_status_timeout():
+    http = fake_read()
+    _, report = capture.capture_head(
+        http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
+        clock=iter([0.0, 7.9, 7.999]).__next__, pause=pytest.fail,
+    )
+    assert report["frames"] == capture.FRAMES
+    assert [call[-1] for call in http.calls] == pytest.approx([2, 2, 0.1, 6, 2])
+
+
+@pytest.mark.parametrize(("ready", "arrival", "expected_pauses"), [
+    (True, 8.0, []), (True, 8.001, []), (False, 8.0, []), (False, 7.95, [0.05]),
+])
+def test_capture_deadline_aborts_confirmed_generation_and_preserves_timeout(
+    ready, arrival, expected_pauses,
+):
+    http = fake_read(
+        ready=ready, frames=capture.FRAMES if ready else 100,
+        start_generation="42", status_generation="42", raw_generation="42",
+    )
     original = http.open
     aborted = []
 
@@ -877,9 +896,10 @@ def test_capture_deadline_aborts_confirmed_generation_and_preserves_timeout():
     with pytest.raises(RuntimeError, match="^Timed out waiting for complete Sense PCM$"):
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 7.9, 8.0]).__next__, pause=pauses.append,
+            clock=iter([0.0, 7.9, arrival, 8.0]).__next__, pause=pauses.append,
         )
-    assert pauses == [0.1]
+    assert pauses == pytest.approx(expected_pauses)
+    assert http.calls[2][-1] == pytest.approx(0.1)
     assert aborted == [("42", "7")]
     assert [call[0].split("/")[-1] for call in http.calls] == [
         "audio.reference", "audio.capture.start", "audio.capture.status",
@@ -914,7 +934,7 @@ def test_capture_counter_validation_retains_phase_specific_errors(changed, messa
     with pytest.raises(ValueError) as caught:
         capture.capture_head(
             http, "http://192.168.1.23:8081", "robot-01", "x" * 32,
-            clock=iter([0.0, 0.1]).__next__, pause=lambda _: None,
+            clock=iter([0.0, 0.1, 0.1]).__next__, pause=lambda _: None,
         )
     assert str(caught.value) == message
     assert len(http.calls) == calls
