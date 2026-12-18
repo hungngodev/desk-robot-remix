@@ -164,34 +164,65 @@ async def test_capture_aborts_and_removes_partial_private_media(tmp_path, failur
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [True, False], ids=["before-prompt", "after-prompt"])
+@pytest.mark.parametrize(("fault", "error"), [
+    ("armed", RuntimeError), ("missing", RuntimeError), ("lost", TimeoutError),
+])
+async def test_capture_requires_confirmed_disarm_around_placement(
+    tmp_path, initial, fault, error,
+):
+    calls = []
+
+    class Head:
+        async def status(self):
+            calls.append("status")
+            if not initial and "prompt" not in calls:
+                return {"armed": False}
+            if fault == "lost":
+                raise TimeoutError("Synthetic status unavailable")
+            return {"armed": True} if fault == "armed" else {}
+
+        async def snapshot(self):
+            pytest.fail("Invalid status must not reach camera acquisition")
+
+    async def confirm(_index):
+        calls.append("prompt")
+
+    folder = tmp_path / "private"
+    with pytest.raises(error):
+        await capture_checkerboards(Head(), folder, count=12, prompt=confirm)
+    assert calls == (["status"] if initial else ["status", "prompt", "status"])
+    assert not folder.exists()
+
+
+@pytest.mark.asyncio
 async def test_arming_during_snapshot_discards_all_private_calibration_frames(
     tmp_path,
 ):
     """Source disarm must still hold after a slow camera snapshot."""
+    calls = []
 
     class Head(StableCameraIdentity):
         captured = 0
-        checks = 0
 
         async def status(self):
-            self.checks += 1
-            # Pre and post checks for each JPEG. Motion begins while
-            # snapshot number two is pending, after one frame was saved.
-            return {"armed": self.captured >= 2 and self.checks % 2 == 0}
+            calls.append("status")
+            return {"armed": self.captured >= 2}
 
         async def snapshot(self):
+            calls.append("snapshot")
             self.captured += 1
             return jpeg(color=(70 + self.captured * 10, 90, 110))
 
     async def confirm(_index):
-        pass
+        calls.append("prompt")
 
     head = Head()
     folder = tmp_path / "private"
     with pytest.raises(RuntimeError, match="during checkerboard capture"):
         await capture_checkerboards(head, folder, count=12, prompt=confirm)
     assert head.captured == 2
-    assert head.checks == 4
+    assert calls == ["status", "prompt", "status", "snapshot", "status"] * 2
     # A failed session cannot leave an earlier successful JPEG behind as
     # misleading calibration input.
     assert not folder.exists()
