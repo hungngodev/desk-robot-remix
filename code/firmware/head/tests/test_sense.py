@@ -4093,11 +4093,18 @@ def test_sense_headless_face_task_skips_lvgl_and_null_status(tmp_path):
 #include <cassert>
 #include <cstdint>
 #include <mutex>
+#include "face_speech_envelope.hpp"
 #define pdMS_TO_TICKS(x) (x)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 struct DoneLoop {};
 static int ticks = 0;
+static int frame_limit = 3;
+static desk_robot::SpeechLevelWindow level;
+static bool is_speaking = false;
+static bool render_available = true;
+static int samples = 0;
+static void (*on_lock)() = nullptr;
 static int lvgl_locks = 0;
 static int cue_drains = 0;
 static int toggle_calls = 0;
@@ -4105,9 +4112,13 @@ static uint64_t mock_time_us = 10000000ULL;
 static int64_t esp_timer_get_time() { return static_cast<int64_t>(mock_time_us); }
 static void vTaskDelay(int) {
     mock_time_us += 100000ULL;
-    if (++ticks >= 3) throw DoneLoop{};
+    if (++ticks >= frame_limit) throw DoneLoop{};
 }
-static bool lvgl_port_lock(int) { ++lvgl_locks; return true; }
+static bool lvgl_port_lock(int) {
+    ++lvgl_locks;
+    if (on_lock) on_lock();
+    return render_available;
+}
 static void lvgl_port_unlock() {}
 namespace stackchan::behavior {
 enum class EventType { kPersonDetected, kSpeakRequest, kSpeechFinished };
@@ -4129,10 +4140,8 @@ namespace desk_robot {
 enum class CosmeticMood { kNone, kHappy };
 enum class FaceStatus { kNormal, kFaceUnavailable };
 enum class FacePanelMode { kOff, kDim, kSoftDim, kBright };
-struct SpeechLevel {};
-struct FaceEyes { int mouth_height = 0; bool visible = true; };
+struct FaceEyes { inline static int mouth_height = 0; bool visible = true; };
 struct FaceMoodMorph { int Step(uint32_t, const char*, bool, bool = true) { return 0; } };
-struct FaceMouthAnimator { int Step(SpeechLevel, bool) { return 0; } };
 struct FaceEyeAnimator { FaceEyes Step(uint32_t, stackchan::behavior::Motion, bool, bool) { return {}; } };
 struct FacePanelFlushRecovery { void Retry(uint64_t) {} };
 struct LocalEyeDisplay {
@@ -4158,7 +4167,7 @@ enum DeviceState { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking
 enum AecMode { kAecOnDeviceSide };
 struct Application {
     static Application& GetInstance() { static Application app; return app; }
-    DeviceState GetDeviceState() { return kDeviceStateIdle; }
+    DeviceState GetDeviceState() { return is_speaking ? kDeviceStateSpeaking : kDeviceStateIdle; }
     uint32_t GetSenseAudioFailureEpoch() { return 0; }
     bool GetSenseAudioLinkUnavailable() { return false; }
     AecMode GetAecMode() { return kAecOnDeviceSide; }
@@ -4169,7 +4178,7 @@ struct WifiManager {
     bool IsConnected() { return true; }
 };
 struct SenseReferenceCodec {
-    desk_robot::SpeechLevel ReadSpeechLevel(int64_t) { return {}; }
+    desk_robot::SpeechLevel ReadSpeechLevel(int64_t now) { ++samples; return level.Read(now); }
 };
 class FaceRenderGuard {
 public:
@@ -4211,13 +4220,37 @@ int main() {
     assert(lvgl_locks == 0);
     assert(cue_drains == 3);
     assert(toggle_calls == 1);
+
+    frame_limit = 1;
+    auto frame = [&](int age_us, void (*change)()) {
+        ticks = 0;
+        desk_robot::FaceEyes::mouth_height = -1;
+        is_speaking = true;
+        board.body_face_state_.Publish({true, false, false, mock_time_us / 1000});
+        level.Publish(8192, 1, esp_timer_get_time() - age_us);
+        on_lock = change;
+        try { DeskRobotSenseBoard::FaceTask(&board); } catch (const DoneLoop&) {}
+        return desk_robot::FaceEyes::mouth_height;
+    };
+    assert(frame(0, nullptr) == -1 && samples == 0 && lvgl_locks == 0);
+    desk_robot::LocalEyeDisplay display;
+    board.local_eye_display_ = &display;
+    render_available = false;
+    assert(frame(0, nullptr) == -1 && samples == 0 && lvgl_locks == 1);
+    render_available = true;
+    assert(frame(200000, nullptr) == 3);
+    assert(frame(200000, [] { ++mock_time_us; }) == 1);
+    assert(frame(0, [] { level.Reset(); }) == 1);
+    assert(frame(0, [] { is_speaking = false; }) == 0);
+    assert(frame(0, nullptr) == 3);
 }
 """
     probe = tmp_path / "headless_face_task.cc"
     probe.write_text(harness)
     binary = tmp_path / "headless_face_task"
     subprocess.run(
-        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(probe), "-o", str(binary)],
+        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+         "-I", str(HEAD / "sense"), str(probe), "-o", str(binary)],
         check=True, capture_output=True, text=True, env=native_cpp_env(), timeout=60,
     )
     subprocess.run(
