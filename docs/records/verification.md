@@ -699,7 +699,8 @@ five-unit fleet **remain unverified physically**.
   PlatformIO also built the default `esp32_stepper` firmware.
 - The Sense overlay installed into a fresh build copy and
   `bash scripts/build_head.sh --board sense --help` loaded the installed
-  ESP-IDF and reached the upstream build tool.
+  ESP-IDF and reached the upstream build tool. Today `--help` shows wrapper
+  help only; use `bash scripts/build_head.sh --board sense -- --help` for that SDK check.
 - The fleet demo ran a simulated pickup and ten simulated conversation turns.
   The budget and trial checkers read their relocated inputs. The physical trial
   sheet still contains zero attempts.

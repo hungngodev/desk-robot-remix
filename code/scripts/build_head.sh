@@ -4,6 +4,7 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 board=cores3
 private=false
+show_help=false
 passthrough=()
 while (($#)); do
   case "$1" in
@@ -11,6 +12,8 @@ while (($#)); do
       if (($# < 2)); then echo "--board needs cores3, modular, sense or waveshare" >&2; exit 2; fi
       board="$2"; shift 2 ;;
     --private) private=true; shift ;;
+    -h|--help) show_help=true; shift ;;
+    --) shift; passthrough+=("$@"); break ;;
     *) passthrough+=("$1"); shift ;;
   esac
 done
@@ -21,6 +24,17 @@ case "$board" in
   waveshare) variant=desk-robot-waveshare-s3-cam; build_copy=xiaozhi-waveshare ;;
   *) echo "Unknown board: $board (choose cores3, modular, sense or waveshare)" >&2; exit 2 ;;
 esac
+if $show_help; then
+  printf '%s\n' \
+    'Usage: bash scripts/build_head.sh [--board BOARD] [--private] [--] [BUILD_ARGS...]' \
+    '  --board BOARD  cores3, modular, sense or waveshare (default: cores3).' \
+    '                 Use --board sense for the selected XIAO head.' \
+    '  --private      Use config.private.json for the selected board.' \
+    '  -h, --help     Show this help without build setup.' \
+    'Other arguments go to build.py. Use -- to end wrapper options.' \
+    'For upstream help after SDK and lock checks: bash scripts/build_head.sh --board sense -- --help'
+  exit 0
+fi
 build_root="firmware/head/build/$build_copy"
 if [[ ! -f "$build_root/scripts/build.py" ]]; then
   echo "Missing $board build copy; run firmware/head/install_overlay.py --board $board first." >&2
