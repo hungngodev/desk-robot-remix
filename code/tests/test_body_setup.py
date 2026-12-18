@@ -1,5 +1,7 @@
 """Guided setup uses the real USB framing and never arms an actuator."""
 import json
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 from desk_robot.body_setup import (
@@ -32,6 +34,9 @@ class SetupPort:
     def read_until(self, delimiter, size):
         if self.current == self.fail_command:
             return b"ERR calimucommit nvs_write_failed\n"
+        if self.current.startswith("calfloor "):
+            channel = int(self.current.split()[1])
+            return f"OK calfloor channel={channel}\n".encode("ascii")
         if self.current not in {"status", "aux"}:
             return ("OK " + self.current.split()[0] + "\n").encode()
         self.sample += 1
@@ -164,6 +169,11 @@ def test_guided_floor_lift_and_jaw_setup_with_measured_adc_baseline():
     floor_res = configure_floor(port, FloorSetupOptions(42, 62, 140, 900, 90))
     assert floor_res["saved"] is True
     assert floor_res["floor_mm"] == [42, 62]
+    assert port.writes == [
+        "disarm", "status", "calabort",
+        *(f"calfloor {channel} 42 62" for channel in range(4)),
+        "calfront 140 900", "calfresh 90", "calcommit",
+    ]
     lift_res = configure_lift(port, LiftLimits(72, 114))
     assert lift_res == {"stage": "lift", "saved": True, "min_deg": 72, "max_deg": 114}
     jaw_res = configure_jaw(port, JawLimits(65, 105, 1, 1500), pause=lambda _: None)
@@ -183,6 +193,24 @@ def test_guided_floor_lift_and_jaw_setup_with_measured_adc_baseline():
     assert port.writes[-3:] == [
         "caldirreset", "caldir 110 125 150 95", "caldircommit",
     ]
+
+
+@pytest.mark.parametrize("reply", [b"OK calfloor\n", b"OK calfloor channel=1\n"])
+def test_guided_floor_setup_requires_ack_for_the_requested_lane(monkeypatch, reply):
+    from desk_robot import body_setup
+
+    class UncorrelatedFloorPort(SetupPort):
+        def read_until(self, delimiter, size):
+            if self.current.startswith("calfloor "):
+                return reply
+            return super().read_until(delimiter, size)
+
+    port = UncorrelatedFloorPort()
+    ticks = count(step=0.1)
+    monkeypatch.setattr(body_setup, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    with pytest.raises(TimeoutError, match="Uncertain USB response"):
+        configure_floor(port)
+    assert port.writes == ["disarm", "status", "calabort", "calfloor 0 40 65"]
 
 
 def test_setup_cli_routes_stages_without_network_credentials(monkeypatch, capsys):
