@@ -1578,12 +1578,14 @@ async def test_group_human_barge_failed_head_stop_keeps_voice_and_aborts_mac(
 
 
 
+@pytest.mark.parametrize("kind", ["normal", "group"])
+@pytest.mark.parametrize("failure", [ModuleNotFoundError, ImportError, RuntimeError, OSError])
 async def test_missing_native_model_cannot_block_authenticated_physical_barge(
-    bridge, monkeypatch,
+    bridge, monkeypatch, caplog, kind, failure,
 ):
     """Human STOP and live VAD are independent of optional model install."""
     def missing_native():
-        raise ModuleNotFoundError("configured optional native model missing")
+        raise failure("private adapter detail")
 
     monkeypatch.setattr(bridge, "_native_adapter", missing_native)
     first = conn("mac-01")
@@ -1602,16 +1604,66 @@ async def test_missing_native_model_cannot_block_authenticated_physical_barge(
 
     first.websocket = Head()
     bridge.register(first)
-    assert not await bridge.interrupt_for_normal_voice(first, True)
-    assert await bridge.interrupt_for_normal_voice(first, True)
+    interrupt = bridge.interrupt_for_normal_voice
+    if kind == "group":
+        first.device_aec_measured = True
+        bridge.lease_ids = frozenset({first.device_id})
+        bridge.lease_until = time.monotonic() + 15
+        bridge.active_device_id = first.device_id
+        interrupt = bridge.interrupt_for_user_voice
+
+    previous = bridge.tool_turn_cancel_event(first.device_id)
+    assert not await interrupt(first, True)
+    assert await interrupt(first, True)
+    if kind == "group":
+        await bridge.lease_cleanup_task
+    else:
+        assert not first.client_is_speaking
+        current = bridge.tool_turn_cancel_event(first.device_id)
+        assert not await interrupt(first, True)
+        assert not current.is_set()
+    assert previous.is_set()
     assert frames == [{
         "type": "tts", "state": "stop", "flush": True,
         "session_id": "physical-stop-first",
     }]
     assert bridge.voice_event_cursor == 1
-    assert bridge.voice_event_history[-1]["kind"] == "normal"
-    assert not first.client_is_speaking
+    assert bridge.voice_event_history[-1]["kind"] == kind
     assert first.client_abort
+    assert failure.__name__ in caplog.text
+    assert "private adapter detail" not in caplog.text
+
+
+@pytest.mark.parametrize("available_on", [1, 2])
+async def test_barge_keeps_the_first_available_native_stop_owner(
+    bridge, monkeypatch, available_on,
+):
+    head = conn("mac-01")
+    head.client_is_speaking = True
+    head.client_listen_mode = "realtime"
+    head.clear_queues = head.clearSpeakStatus = lambda: None
+    bridge.register(head)
+    stops = []
+
+    async def urgent(owner):
+        stops.append(owner)
+
+    def lookup():
+        nonlocal available_on
+        available_on -= 1
+        if available_on != 0:
+            raise RuntimeError("adapter unavailable")
+        return SimpleNamespace(
+            send_external_urgent_stop=urgent,
+            preempt_others_for_human=lambda _: asyncio.sleep(0),
+            on_barge=lambda _: asyncio.sleep(0),
+        )
+
+    monkeypatch.setattr(bridge, "_native_adapter", lookup)
+    assert not await bridge.interrupt_for_normal_voice(head, True)
+    assert await bridge.interrupt_for_normal_voice(head, True)
+    assert stops == [head]
+    assert bridge.voice_event_cursor == 1
 
 
 

@@ -240,17 +240,34 @@ def _native_adapter():
         return None
 
 
+def _native_for_voice():
+    # Keep the second discovery opportunity on failure, but never discard
+    # a working adapter and its shared device send lock before STOP.
+    for attempt in range(2):
+        try:
+            return _native_adapter()
+        except Exception as exc:
+            if attempt:
+                _log_optional_failure("human_voice_adapter", exc)
+    return None
+
+
 def record_human_voice(conn, kind: str) -> bool:
     """Only a CURRENT authenticated Xiaozhi websocket can publish human VAD."""
+    return _record_voice_event(conn, kind)[0]
+
+
+def _record_voice_event(conn, kind: str) -> tuple[bool, object | None]:
+    """Return the adapter discovered for this event to its urgent STOP caller."""
     global voice_event_cursor, fleet_human_generation
     if kind not in ("normal", "group", "speech_start", "speech_end"):
         raise ValueError("Unknown interruption class")
     device = getattr(conn, "device_id", None)
     if connections.get(device) is not conn:
-        return False
+        return False, None
     robot_id = robot_for_device(device)
     if robot_id is None:
-        return False
+        return False, None
     if kind == "speech_end":
         # A short hangover prevents a queued peer from beginning on the
         # first VAD-negative window; it is not evidence of new speech.
@@ -270,25 +287,15 @@ def record_human_voice(conn, kind: str) -> bool:
                   else "xiaozhi_aec_vad",
         "voice_turn_generation": voice_turn_generation.get(device, 0),
     })
+    native = None
     if kind in ("speech_start", "normal", "group"):
-        try:
-            native = _native_adapter()
-        except Exception:
-            native = None
+        native = _native_for_voice()
         mark_fn = getattr(native, "mark_human_onset_for_preroll", None)
         if callable(mark_fn):
             try:
                 mark_fn(device)
             except Exception:
                 pass
-    if kind in ("speech_start", "normal", "group"):
-        try:
-            native = _native_adapter()
-        except ModuleNotFoundError:
-            # An explicitly selected but missing OPTIONAL model must never
-            # prevent the authenticated human VAD event or urgent head STOP.
-            # route_audio still rejects this misconfigured model separately.
-            native = None
         if native is not None:
             # Never block original AEC/VAD while silencing other native pets.
             # Synchronous test/diagnostic code has no running event loop.
@@ -298,7 +305,7 @@ def record_human_voice(conn, kind: str) -> bool:
                 pass
             else:
                 loop.create_task(native.preempt_others_for_human(device))
-    return True
+    return True, native
 
 
 
@@ -892,13 +899,12 @@ async def interrupt_for_normal_voice(conn, have_voice: bool) -> bool:
         interrupt_generation[device] = interrupt_generation.get(device, 0) + 1
         # Record real VAD before a possibly disconnected head STOP. A retry
         # must not manufacture a newer human intent or flush its first words.
-        if record_human_voice(conn, "normal"):
+        recorded, native = _record_voice_event(conn, "normal")
+        if recorded:
             _normal_barge_recorded.add(device)
+    else:
+        native = _native_for_voice()
     stop_generation = interrupt_generation.get(device, 0)
-    try:
-        native = _native_adapter()
-    except ModuleNotFoundError:
-        native = None  # Physical STOP never waits for optional inference.
     stop_sent = False
     try:
         await _send_urgent_flush_stop(conn, native)
@@ -1017,11 +1023,7 @@ async def interrupt_for_user_voice(conn, have_voice: bool) -> bool:
     # empty I2S DMA. This explicit stop extension is handled by Sense firmware.
     # The human VAD event and Mac sender-generation abort must survive a
     # stalled physical STOP, not disappear behind a head WebSocket timeout.
-    record_human_voice(conn, "group")
-    try:
-        native = _native_adapter()
-    except ModuleNotFoundError:
-        native = None
+    _, native = _record_voice_event(conn, "group")
     await _send_urgent_flush_stop(conn, native)
     return True
 
