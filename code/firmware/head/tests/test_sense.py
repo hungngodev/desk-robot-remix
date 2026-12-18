@@ -2416,7 +2416,7 @@ def test_sense_hsm_gaze_and_blink_reach_local_locked_oled_without_motor_motion()
     )[0]
     assert "const Action action = board->face_behavior_.update(obs);" in face
     assert "board->eye_animator_.Step(" in face
-    assert "now_ms, action.motion," in face
+    assert "now_ms, board->local_eye_display_->IdleMotionLocked(action.motion)," in face
     assert "face_available && !priority_active && !model_mood_active" in face
     assert "priority_active || !isAwake(board->face_behavior_.state())" in face
     assert "board->local_eye_display_->ShowEyes(eyes);" in face
@@ -2589,7 +2589,7 @@ def test_sense_builder_readme_matches_selected_local_expression_consumer():
     renderer = (HEAD / "overlay/face_eye_display.hpp").read_text()
     instructions = (HEAD / "sense/README.md").read_text()
     assert "const Action action = board->face_behavior_.update(obs);" in board
-    assert "now_ms, action.motion," in board
+    assert "now_ms, board->local_eye_display_->IdleMotionLocked(action.motion)," in board
     assert "board->local_eye_display_->ShowEyes(eyes);" in board
     assert "DisplayLockGuard lock(this);" in renderer
     assert "`overlay/face_eye_animator.hpp`" in instructions
@@ -3095,6 +3095,35 @@ int main() {
     upstream->RemoveChatMessage("assistant", "peak\ncaption");
     display.ShowEyes(peak_frame);
     assert(!layer->hidden && !mouth->hidden && mouth->h == 7);
+    using stackchan::behavior::Motion;
+    for (uint32_t start : {100U, 0xffffff80U}) {
+        desk_robot::FaceEyeAnimator animator;
+        auto tick = [&](uint32_t elapsed, Motion motion) {
+            DisplayLockGuard lock(&display);
+            display.ShowEyes(animator.Step(start + elapsed, display.IdleMotionLocked(motion), true));
+        };
+        tick(0, Motion::kNone);
+        upstream->SetChatMessage("assistant", "hint");
+        tick(100, Motion::kLookLeft);
+        upstream->SetChatMessage("assistant", "replacement");
+        upstream->RemoveChatMessage("assistant", "hint");
+        tick(200, Motion::kNod);
+        upstream->RemoveChatMessage("assistant", "replacement");
+        tick(300, Motion::kNone);
+        assert(layer->hidden);  // Neither hidden gesture may become visible after clear.
+        tick(400, Motion::kLookRight);
+        assert(!layer->hidden && pupil->x == 7);
+        upstream->SetChatMessage("assistant", "brief");
+        tick(500, Motion::kLookLeft);
+        upstream->RemoveChatMessage("assistant", "brief");
+        tick(600, Motion::kNone);
+        assert(!layer->hidden && pupil->x == 7);  // Continue the already visible gaze.
+        upstream->SetChatMessage("assistant", "rest");
+        tick(700, Motion::kLookFront);
+        upstream->RemoveChatMessage("assistant", "rest");
+        tick(800, Motion::kNone);
+        assert(layer->hidden);
+    }
     upstream->SetChatMessage("assistant", "first\nline");
     assert(layer->hidden && display.subtitle_text == "first line");
     display.ShowEyes({true, false, 3, 0, 14, 7});
@@ -4040,6 +4069,9 @@ struct FaceEyeAnimator { FaceEyes Step(uint32_t, stackchan::behavior::Motion, bo
 struct FacePanelFlushRecovery { void Retry(uint64_t) {} };
 struct LocalEyeDisplay {
     void SetLocalStatus(FaceStatus) {}
+    stackchan::behavior::Motion IdleMotionLocked(stackchan::behavior::Motion motion) const {
+        return motion;
+    }
     void ShowEyes(FaceEyes) {}
     template <typename Fn> void UpdateIdlePower(uint64_t, bool, bool, Fn) {}
 };

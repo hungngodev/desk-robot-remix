@@ -596,7 +596,7 @@ def test_face_source_register_matches_selected_hsm_and_lvgl_consumer():
     assert "MIT License" in upstream
     assert "const Action action = board->face_behavior_.update(obs);" in board
     assert "board->eye_animator_.Step(" in board
-    assert "now_ms, action.motion," in board
+    assert "now_ms, board->local_eye_display_->IdleMotionLocked(action.motion)," in board
     assert "board->local_eye_display_->ShowEyes(eyes);" in board
     assert "desk_robot::FaceEyeAnimator eye_animator_" in board
     assert "case Motion::kLookLeft:" in animator

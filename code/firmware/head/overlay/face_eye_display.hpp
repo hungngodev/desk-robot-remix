@@ -155,6 +155,14 @@ public:
         idle_power_.Update(now, can_rest && clear, sleeping, apply);
     }
 
+    // FaceTask holds the display lock. Drop hidden starts, not the current
+    // gaze or its return-to-center command.
+    stackchan::behavior::Motion IdleMotionLocked(stackchan::behavior::Motion motion) const {
+        using stackchan::behavior::Motion;
+        if (motion == Motion::kNone || motion == Motion::kLookFront) return motion;
+        return HasChatMessageLocked() ? Motion::kNone : motion;
+    }
+
     void ShowEyes(const EyeFrame& frame) {
         DisplayLockGuard lock(this);
         if (!lock) return;
