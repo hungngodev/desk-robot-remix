@@ -95,6 +95,14 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
         "robot-01", "ev_y_orch", "Went to the orchestra concert",
         kind="heard_human", source_robot="robot-01", witnessed=True, observed_at=y_lo + 3600,
     )
+    for event_id, summary in (
+        ("ev_t_orch", "Today I rehearsed with the orchestra"),
+        ("ev_t_please", "The song title was Please"),
+    ):
+        assert store.remember(
+            "robot-01", event_id, summary,
+            kind="heard_human", source_robot="robot-01", witnessed=True, observed_at=now,
+        )
     for i in range(6):
         store.remember(
             "robot-01", f"ev_t_{i}", f"Today activity number {i}",
@@ -107,9 +115,10 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
         memory=store, conversation=conv, multimodal=None, close=lambda: asyncio.sleep(0),
     )
     headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+    path = "/v1/pet/robot-01/voice-context"
     with TestClient(create_app(settings, runtime=runtime)) as client:
         resp = client.get(
-            "/v1/pet/robot-01/voice-context",
+            path,
             headers=headers, params={"query": "Do you remember yesterday?"},
         )
         assert resp.status_code == 200
@@ -142,6 +151,31 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
             params={"query": "Do you remember the orchestra?"},
         ).json()
         assert general["selected_core_fact"] == {"slot": "orchestra", "value": "String section"}
+
+        for question in (
+            "Do you remember yesterday, please?",
+            "What did I say about the orchestra yesterday, please?",
+        ):
+            route, payload = intents.native_readonly_request(question)
+            assert route == "voice-context" and payload == {"question": question}
+            result = client.get(path, headers=headers, params={"query": question}).json()
+            recollections = intents.native_grounded_fact(route, result)["recollections"]
+            assert [row["event_id"] for row in recollections] == ["ev_y_orch"]
+            assert recollections[0]["kind"] == "heard_human"
+            assert recollections[0]["source_robot"] == "robot-01"
+            assert result["selected_core_fact"] is None
+
+        for question in (
+            "Do you remember the song title Please, please?",
+            "What did I say about the orchestra yesterday please?",
+            "What did I say about the orchestra yesterday, please repeat it?",
+        ):
+            assert voice_recall_time_scope(question) == (None, question)
+        generic = client.get(
+            path, headers=headers,
+            params={"query": "Do you remember the song title Please, please?"},
+        ).json()
+        assert [record["event_id"] for record in generic["memories"]] == ["ev_t_please"]
 
 
 @pytest.mark.asyncio
