@@ -2,6 +2,8 @@
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "docs/cad/remixes/fusion_assembly_scaffold.py"
 
@@ -363,8 +365,9 @@ def _fake_adsk_modules():
     }, events, messages, imported_meshes
 
 
+@pytest.mark.parametrize("publish_after_check", [False, True])
 def test_fusion_run_verifies_attribution_and_optional_fit_before_creating_document(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, publish_after_check,
 ):
     import sys
 
@@ -390,7 +393,14 @@ def test_fusion_run_verifies_attribution_and_optional_fit_before_creating_docume
 
     def spy_verify_fit(repo):
         call_order.append("verify_optional_fit_references")
-        return orig_verify_fit(repo)
+        receipt = orig_verify_fit(repo)
+        if publish_after_check:
+            assert receipt is None
+            # The exporter publishes meshes one at a time, before its manifest.
+            first = tmp_path / "docs/cad/remixes/adapter_stls/head_bridge.stl"
+            first.parent.mkdir(parents=True)
+            first.write_bytes(b"first published candidate")
+        return receipt
 
     # Test canonical run() via module globals patched in-place.
     run_fn = scaffold_ns["run"]
