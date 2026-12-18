@@ -574,3 +574,17 @@ def test_changed_contact_carrier_cube_primitive_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="Missing or changed contact CAD primitive"):
         tool.contact_constants(changed)
 
+
+@pytest.mark.parametrize("change", ["scale([1,1,2]) ", "translate([0,0,4]) "])
+def test_transformed_contact_envelope_is_rejected(tmp_path, change):
+    tool = load()
+    raw = tool.CONTACT_CAD.read_text(encoding="utf-8")
+    prefix, gauge = raw.split("module dock_contact_recess_gauge() {")
+    changed = tmp_path / "transformed.scad"
+    changed.write_text(
+        prefix + "module dock_contact_recess_gauge() {"
+        + gauge.replace("difference()", change + "difference()", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Missing or changed contact CAD primitive"):
+        tool.contact_constants(changed)

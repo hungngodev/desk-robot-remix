@@ -251,9 +251,13 @@ def _require_contact_layout_primitives(text: str) -> None:
             "translate([-3,contact_carrier_w/2-3,0])cube([6,4,3]);"
         ),
     }
-    for label, snippet in primitives.items():
-        if compact.count(snippet) != 1:
-            raise ValueError(f"Missing or changed contact CAD primitive: {label}")
+    # A wrapper can move or scale the carrier while leaving each primitive intact.
+    module = "moduledock_contact_recess_gauge(){"
+    geometry = "".join(primitives.values()) + "}}"
+    if compact.count(module) != 1 or not re.match(
+        r"[^{}]*;" + re.escape(geometry), compact.partition(module)[2]
+    ):
+        raise ValueError("Missing or changed contact CAD primitive: gauge layout")
 
 
 def contact_constants(source: Path = CONTACT_CAD) -> dict:
