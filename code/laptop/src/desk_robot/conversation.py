@@ -1505,6 +1505,14 @@ class Conversation:
         caller_permission = permission_check
         # A STOP retires optional speech admitted before the speaker lease wait.
         stop_generation = self.stop_generation
+        group_changed = self.active_changed
+
+        def may_submit() -> bool:
+            # A group can take and release the floor during synthesis. A
+            # later owner displaces an unsent remark, not audio already submitted.
+            return not group_changed.is_set() and (
+                admission_check is None or admission_check()
+            )
 
         def permitted() -> bool:
             return (
@@ -1521,9 +1529,7 @@ class Conversation:
         async with self.session_lock:
             if self.speaker_stop_unconfirmed:
                 raise RuntimeError("Xiaozhi speaker STOP unconfirmed; recovery required")
-            if (self.active is not None and not self.active.done()) or (
-                permission_check is not None and not permission_check()
-            ):
+            if group_changed.is_set() or not permitted():
                 return False
             passive_budget = (
                 getattr(self.speaker, "supports_passive_speech_budget", False)
@@ -1546,9 +1552,7 @@ class Conversation:
                         raise RuntimeError("Xiaozhi speaker STOP unconfirmed; recovery required")
                     # A group can become active while either lease is awaited.
                     # Human/group speech must outrank a queued optional remark.
-                    if (self.active is not None and not self.active.done()) or (
-                        permission_check is not None and not permission_check()
-                    ):
+                    if group_changed.is_set() or not permitted():
                         return False
                     # A newer interaction can displace an unsent plan, not revoke audio in flight.
                     if admission_check is not None and not admission_check():
@@ -1563,7 +1567,7 @@ class Conversation:
                         if not await self._say_with_permission(
                             robot, text, permission_check,
                             transmission_started=mark_transmission,
-                            claim_deadline=claim_deadline, admission_check=admission_check,
+                            claim_deadline=claim_deadline, admission_check=may_submit,
                         ):
                             return False
                         # Simulated and alternate speakers may yield during say.

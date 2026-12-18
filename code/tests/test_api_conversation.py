@@ -3302,7 +3302,7 @@ def test_group_startup_cannot_outlive_stop(settings, tokens, monkeypatch, stop_p
 
 
 @asynccontextmanager
-async def _blocked_speaker(settings, monkeypatch, *, at_release=False):
+async def _blocked_speaker(settings, monkeypatch, *, block_at="speak"):
     import json as json_mod
 
     settings.mode = "hardware"
@@ -3322,6 +3322,9 @@ async def _blocked_speaker(settings, monkeypatch, *, at_release=False):
         path = request.url.path
         if path == "/v1/audio/speech":
             calls.append(("kokoro", {}))
+            if block_at == "synthesis":
+                speak_entered.set()
+                await speak_release.wait()
             return httpx.Response(200, content=b"RIFF" + b"\x00" * 64)
         payload = json_mod.loads(request.content or b"{}")
         calls.append((path, payload))
@@ -3335,12 +3338,13 @@ async def _blocked_speaker(settings, monkeypatch, *, at_release=False):
                     json={
                         "device_ids": sorted(payload["device_ids"]),
                         "enabled": True,
+                        "passive": payload.get("passive", False),
                         "expires_in_seconds": 305,
                         "lease_id": active_lease,
                     },
                 )
             assert payload["lease_id"] == active_lease
-            if at_release:
+            if block_at == "release":
                 speak_entered.set()
                 try:
                     await speak_release.wait()
@@ -3353,13 +3357,14 @@ async def _blocked_speaker(settings, monkeypatch, *, at_release=False):
                 json={
                     "device_ids": sorted(payload["device_ids"]),
                     "enabled": False,
+                    "passive": payload.get("passive", False),
                     "expires_in_seconds": 0,
                     "lease_id": payload["lease_id"],
                 },
             )
         if path == "/speak":
             assert active_lease == payload["lease_id"]
-            if not at_release:
+            if block_at == "speak":
                 speak_entered.set()
                 await speak_release.wait()
             return httpx.Response(
@@ -3386,6 +3391,46 @@ async def _blocked_speaker(settings, monkeypatch, *, at_release=False):
         conversation = Conversation(settings, SimulatedChat(), speaker)
         yield conversation, calls, speak_entered, speak_release
         assert active_lease is None
+
+
+@pytest.mark.parametrize("block_at,withdraw", [
+    ("synthesis", False), ("synthesis", True), ("speak", False),
+])
+async def test_new_group_displaces_only_unsent_proactive_speech(
+    settings, monkeypatch, block_at, withdraw,
+):
+    async with _blocked_speaker(settings, monkeypatch, block_at=block_at) as (
+        conversation, calls, entered, release,
+    ):
+        robot, peer = settings.robots
+        remark = asyncio.create_task(conversation.say_proactive(robot, "Earlier remark"))
+        group = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            changed = conversation.active_changed
+            group = asyncio.create_task(conversation.run([robot.id, peer.id], "New topic", 2))
+            await asyncio.wait_for(changed.wait(), timeout=3)
+            assert conversation.active is group
+            if withdraw:
+                group.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await group
+                assert conversation.active is None
+
+            release.set()
+            submitted = block_at == "speak"
+            assert await asyncio.wait_for(remark, timeout=3) is submitted
+            if not withdraw:
+                assert len(await asyncio.wait_for(group, timeout=3)) == 2
+            sent = [body["text"] for path, body in calls if path == "/speak"]
+            assert sent.count("Earlier remark") == int(submitted)
+            assert not any(path == "/interrupt" for path, _ in calls)
+        finally:
+            release.set()
+            pending = [task for task in (remark, group) if task and not task.done()]
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 @pytest.mark.parametrize("trigger", ["consent_revoked", "urgent_stop"])
@@ -3506,7 +3551,7 @@ async def test_group_completion_after_speaker_release(settings, monkeypatch, eve
     ids = ["robot-01", "robot-02"]
     permitted = True
     sent = []
-    async with _blocked_speaker(settings, monkeypatch, at_release=True) as (
+    async with _blocked_speaker(settings, monkeypatch, block_at="release") as (
         conversation, calls, entered, release,
     ):
         settings.fleet_social_autonomy_enabled = True
