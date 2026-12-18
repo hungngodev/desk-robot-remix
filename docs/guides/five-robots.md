@@ -209,9 +209,14 @@ Use the exact configured spelling for routing; the collision check does
 not create case-insensitive aliases.
 
 Set actual LAN addresses and unique Xiaozhi `device_id` values, then reference
-separately measured calibration files. Device identity collision checks trim
-outer whitespace and case-fold; MAC-shaped IDs in compact, colon-separated,
-or hyphen-separated form compare as the same twelve hexadecimal digits.
+separately measured calibration files. The Mac rejects whitespace anywhere
+in a configured ID, even inside quotes: use `device_id = "Head-A"`, not
+`device_id = " Head-A "`. The standalone Xiaozhi launcher does not validate
+the full Mac configuration.
+
+Only the collision comparison helper trims outer whitespace and case-folds.
+MAC-shaped IDs in compact, colon-separated, or hyphen-separated form compare
+as the same twelve hexadecimal digits.
 For example, `AABBCCDDEEFF` and `aa:bb:cc:dd:ee:ff` are duplicates.
 Non-MAC IDs retain their separators for comparison. This normalization is
 only for collision detection; preserve the actual device ID for wire routing.
