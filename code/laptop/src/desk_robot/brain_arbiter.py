@@ -488,9 +488,11 @@ class ProactiveBidTracker:
             return {}
         max_idle = self._idle_decay_interval_s * 5.0
         pets: list[dict[str, object]] = []
-        for (robot_id, category), streak in sorted(self._streaks.items())[:32]:
+        for (robot_id, category), streak in sorted(self._streaks.items()):
             if streak <= 0:
                 continue
+            if len(pets) == 32:
+                break
             until = self._blocked_until.get((robot_id, category), -math.inf)
             rem = max(0.0, until - mono_now) if math.isfinite(until) else 0.0
             last_pen = self._last_penalty_at.get((robot_id, category), mono_now)
