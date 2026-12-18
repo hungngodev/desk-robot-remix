@@ -50,8 +50,10 @@ trials at each distance must have positive onset-to-I2S-stop latency
 within 120 ms for that metric. It is not folded into
 `meets_proposed_gate`, and I2S stop alone does not prove audible silence.
 
-Run `python code/scripts/check_barge_in_trials.py /private/trials.jsonl`
-from the repository root with actual measured observations. Inspect
+After [setting up the locked Python environment](../../code/README.md),
+run `cd code` from the repository root, then
+`uv run --no-sync python scripts/check_barge_in_trials.py /absolute/private/trials.jsonl`
+with actual measured observations. Inspect
 `meets_proposed_gate` and the separate I2S metric; exit status zero
 alone is not a pass. The checker validates operator-supplied records,
 not their physical authenticity. Keep synchronized acoustic recordings
