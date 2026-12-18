@@ -1,5 +1,6 @@
 """Measured assembled center of mass is necessary for safe gripping and docking."""
 import importlib.util
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -204,6 +205,28 @@ def test_hull_margin_is_signed_and_does_not_qualify_outside_contact():
     ])
     assert tool.minimum_signed_edge_margin((0, 0), hull) == pytest.approx(10)
     assert tool.minimum_signed_edge_margin((12, 0), hull) < 0
+
+
+@pytest.mark.parametrize("mass_delta, x_delta, mismatch", [
+    (0.000012, 0, "mass"),
+    (0, 0.0008, "center"),
+    (0.000006, 0.0004, None),
+])
+def test_fixed_component_tolerances_are_independent_of_pose_order(mass_delta, x_delta, mismatch):
+    tool = load()
+    record = complete()
+    for pose, sign in zip(record["poses"], (0, -1, 1, 0), strict=True):
+        power = next(part for part in pose["components"] if part["id"] == "power_stack")
+        power["mass_g"] += sign * mass_delta
+        power["com_mm"] = [sign * x_delta, 0, 25]
+
+    for order in permutations(record["poses"]):
+        record["poses"] = list(order)
+        if mismatch:
+            with pytest.raises(ValueError, match=f"Fixed assembly role 'power_stack' {mismatch} changed"):
+                tool.screen(record)
+        else:
+            assert tool.screen(record)["necessary_stability_on_paper"]
 
 
 def test_cross_pose_fixed_component_mass_mismatch_fails_closed():
