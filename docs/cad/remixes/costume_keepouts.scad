@@ -7,6 +7,10 @@ function costume_interfaces() = [
     "camera", "tof0", "tof1", "tof2", "tof3", "tof4", "tof5", "tof6", "tof7",
     "pdm_mic", "speaker", "sense_vent", "wroom_vent", "amp_vent"
 ];
+function terminal_dock_costume_interfaces() = concat(
+    costume_interfaces(),
+    ["terminal_ir_left", "terminal_ir_right"]
+);
 function valid_point(p) = is_list(p) && len(p)==3 &&
     len([for(v=p) if(is_num(v) && v-v==0) v])==3;
 function valid_box(b) = is_list(b) && len(b)==2 &&
@@ -17,8 +21,12 @@ function separated(a,b) = len([for(i=[0:2])
 
 // keepouts: ordered [interface_name, [box, ...]] records; no default dimensions.
 // Supply all swept accessory envelopes, not just the nominal installed pose.
-module costume_keepout_guard(swept, keepouts) {
-    required=costume_interfaces();
+// Pass terminal_dock_fitted=true for costumes permitted during terminal docking
+// to enforce independent left/right TSOP38438 receiver/baffle aperture volumes.
+module costume_keepout_guard(swept, keepouts, terminal_dock_fitted=false) {
+    required = terminal_dock_fitted
+        ? terminal_dock_costume_interfaces()
+        : costume_interfaces();
     assert(is_list(swept) && len(swept)>0, "Missing costume swept envelopes");
     assert(is_list(keepouts) && len(keepouts)==len(required),
            "Missing or extra costume keepout interfaces");

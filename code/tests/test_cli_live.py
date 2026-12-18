@@ -102,8 +102,9 @@ async def test_local_ai_spoken_camera_checks():
 
     parser = _build_parser()
     status, doctor = (
-        parser.parse_args(shlex.split(line)[3:])
-        for line in section.splitlines() if line.lstrip().startswith("uv run desk-robot ")
+        parser.parse_args(shlex.split(line)[4:])
+        for line in section.splitlines()
+        if line.lstrip().startswith("uv run --no-sync desk-robot ")
     )
     assert status.action == "vision" and doctor.action == "doctor" and doctor.live and doctor.look
     assert status.config == doctor.config == Path("config/local.toml")

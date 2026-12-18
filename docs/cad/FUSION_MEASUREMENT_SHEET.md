@@ -7,6 +7,9 @@ These blank fields are **intentional** and are not permission to guess a fit.
 | --- | --- | --- |
 | Overall track outside width | | track_outer_width |
 | Main stepper motor shaft center spacing | | motor_center_spacing |
+| Reported-owned 5 V 28BYJ-48 body envelope, mounting ear/hole pitch and max fastener insertion depth | | stepper_body_l_w_d / stepper_mount_pitch / stepper_fastener_depth |
+| 28BYJ-48 shaft projection, flat chord and wheel hub mating engagement | | stepper_shaft_proj / stepper_flat_mm / wheel_hub_fit |
+| Populated ULN2003 driver height, header/connector overhang, wire exit envelope and independent fail-low motor-rail cutoff clearance | | driver_h_connector_envelope / motor_wire_exit / stepper_cutoff_clearance |
 | MG90S case length / width / body thickness | | servo_case_l / w / h |
 | MG90S horn shaft center and screw boss | | servo_horn_center |
 | Jaw pinion tooth count, measured pitch diameter, rack pitch, shaft-to-rack pitch line offset and engagement length | | jaw_pinion_teeth / pitch_d / rack_pitch / rack_offset / engagement |

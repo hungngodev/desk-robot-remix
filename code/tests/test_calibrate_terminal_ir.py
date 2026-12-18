@@ -703,3 +703,28 @@ def test_terminal_ir_rejects_unsupported_schema_before_publication(tmp_path, ver
     path.write_text(json.dumps(row) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="schema_version"):
         cal.load_trial_rows(path)
+
+
+def test_main_rejects_unsafe_output_parent_before_capture(tmp_path, monkeypatch):
+    public_dir = tmp_path / "public"
+    public_dir.mkdir(mode=0o755)
+    os.chmod(public_dir, 0o755)
+    called = False
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(cal, "capture", fail_if_called)
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "calibrate_terminal_ir.py", "--robot", "robot-01", "--label", "left",
+            "--out", str(public_dir / "robot-01-ir.jsonl"),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cal.main()
+    assert exc.value.code == 2
+    assert called is False

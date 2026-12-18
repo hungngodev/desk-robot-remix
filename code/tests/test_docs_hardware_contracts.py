@@ -633,3 +633,15 @@ def test_p01_active_docs_match_canonical_cap_prior_spend_and_selected_stock():
             plan,
             ledger,
         )
+
+
+def test_jaw_guide_states_strict_adc_range_and_power_gate_matches_bq24075():
+    jaw = (ROOT_1 / "docs/guides/jaw-calibration-helper.md").read_text(encoding="utf-8")
+    assert "`1` through `32766`" in jaw
+    assert "abort the trial" in jaw
+    assert "`+32767`" in jaw
+    power_gate = (ROOT_1 / "docs/hardware/one-robot-power-gate.md").read_text(encoding="utf-8")
+    assert "BQ24075" in power_gate
+    assert "buck-boost 5 V regulator" in power_gate
+    assert "Pololu #4082 S13V30F5" in power_gate
+    assert "uv run --no-sync python scripts/power_preflight.py" in power_gate

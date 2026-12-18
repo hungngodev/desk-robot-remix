@@ -117,10 +117,10 @@ Generate a true vector tag directly from the installed OpenCV AprilTag dictionar
 
 ```sh
 cd code
-uv sync --extra vision
-uv run --extra vision python scripts/generate_dock_tag.py --dock-id 1 --marker-id 12 \
+uv sync --extra dev --extra vision --python 3.11 --locked
+uv run --no-sync python scripts/generate_dock_tag.py --dock-id 1 --marker-id 12 \
   --output ../docs/cad/remixes/dock/tag_dock01_id12.svg
-uv run --extra vision python scripts/generate_dock_tag.py --dock-id 1 --marker-id 12 \
+uv run --no-sync python scripts/generate_dock_tag.py --dock-id 1 --marker-id 12 \
   --output ../docs/cad/remixes/dock/tag_dock01_id12.svg --verify
 cd ..
 ```

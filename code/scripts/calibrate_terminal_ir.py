@@ -148,11 +148,17 @@ def _replace_trial(folder_fd: int, name: str, contents: bytes) -> None:
             pass
 
 
+def preflight_trial_output(path: Path) -> None:
+    """Validate destination filename and private parent before network capture."""
+    if path.name == _TRIAL_LOCK or path.name.startswith(".terminal-ir-"):
+        raise ValueError("Reserved terminal IR trial filename")
+    os.close(_private_trial_parent_fd(path.parent))
+
+
 def append_trial_rows(path: Path, rows: list[dict], *, robot_id: str | None = None,
                       expected_dock_id: int | None = None) -> None:
     """Publish an entire capture batch atomically under a stable writer lock."""
-    if path.name == _TRIAL_LOCK or path.name.startswith(".terminal-ir-"):
-        raise ValueError("Reserved terminal IR trial filename")
+    preflight_trial_output(path)
     additions = "".join(
         json.dumps(_validated_trial_row(row), separators=(",", ":"), allow_nan=False) + "\n"
         for row in rows
@@ -460,6 +466,7 @@ def main() -> None:
     # The user must move an UNPOWERED robot to three stationary positions.
     # No motion, camera, battery or charging endpoint is ever requested.
     try:
+        preflight_trial_output(args.out)
         rows = asyncio.run(capture(
             args.api, os.environ.get(args.token_env, ""), args.robot,
             args.label, args.samples, args.interval, args.dock_id,

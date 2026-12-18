@@ -185,7 +185,7 @@ Deliverables:
 5. Calculate assembled center of gravity, anti-tip footprint, gripper front reach and camera view with raised payload. An attractive assembled PNG does not establish fit.
 6. Reconcile order cost delivered; require the actual variant price/quantity/shipping/tax and owned inventory before ordering. Continue only after fixing the cap conflict.
 
-**Exit:** final licensed mechanical assembly fits with small remixes and a *complete priced* prototype. If original combination cannot physically support the requirements, stop before manufacturing rather than build a disposable compromise.
+**Exit:** final licensed mechanical assembly fits with small remixes and a *complete priced* prototype, with all applicable measured dimensions recorded in [the Fusion measurement sheet](cad/FUSION_MEASUREMENT_SHEET.md) following [the Fusion assembly guide](cad/FUSION_ONE_ROBOT_ASSEMBLY.md) before fit release. If original combination cannot physically support the requirements, stop before manufacturing rather than build a disposable compromise.
 
 ## Stage 2: permanent wiring designed once
 
@@ -206,7 +206,7 @@ Deliverables:
 5. Edge test only over containment/catch with restrained speeds; vary surface, lighting, angle, forward/reverse/pivot, full sensor faults, audio and WiFi contention. Log minimum lead vs actual coast.
 6. Add touch, IMU and optional physical safety input adapters to the same event protocol **without** letting an accessory event call raw motors. The eventual social controller consumes the same contract.
 
-**Exit:** supported floor and swept motion envelope qualified. If not, **no physical roaming or pickup approach** despite green software tests.
+**Exit:** supported floor and swept motion envelope qualified, **and** an independent fail-low motor-rail cutoff is physically qualified (`DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0` keeps stepper coil energization blocked until cutoff qualification passes, even after optical/calibration/software tests). If not, **no physical roaming or pickup approach** despite green software tests.
 
 ## Stage 4: first build must already converse naturally
 

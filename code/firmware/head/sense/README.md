@@ -228,8 +228,13 @@ This verifies observable **software microphone gate behavior**, not network
 packet cutoff, physical speaker playback, or acoustic AEC quality. A real
 packet capture or Xiaozhi server transmit trace must separately demonstrate
 that no stale Opus packets can follow the physical mute beyond the measured
-in-flight send. Repeat the BOOT trial during a delayed WiFi connect, active
-speech, an optional private AEC capture, and a reconnect. Verify the second
+in-flight send. Because this 15-second bench checks an **active-input counter cycle**
+(requiring advancing unmuted PDM microphone reads before the BOOT mute press), test
+delayed initial Wi-Fi or channel connection separately using the pending-connection
+and packet-cutoff checks rather than expecting the active BOOT counter cycle to pass
+before initial connection succeeds; test a delayed reconnect only after a proven
+baseline read cycle. Also repeat the active BOOT trial during active speech, an
+optional private AEC capture, and a reconnect. Verify the second
 physical tap is required to unmute and that the first tap destroys the private
 PCM capture. Record actual hardware measurements before acceptance; no
 automatic voice restart is allowed after operator BOOT intervention this boot.
@@ -329,18 +334,18 @@ are required; never truncate the old16MB merged image.
 
 ## Build only
 
-From the repository root:
+First complete the canonical locked Python setup, pinned upstream restore (`scripts/restore_upstreams.py`), and ESP-IDF SDK setup documented in [the root setup guide](../../../README.md), [the build guide](../../../../docs/guides/build.md), and [local AI setup](../../../../docs/guides/local-ai.md) (`code/upstream/xiaozhi-esp32` and the pinned ESP-IDF environment must already exist before running the commands below). From the repository root:
 
 ```sh
 cd code
-python3 firmware/head/install_overlay.py --board sense --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense
+uv run --no-sync python firmware/head/install_overlay.py --board sense --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense
 bash scripts/build_head.sh --board sense
 ```
 
 An existing installed copy is checked with:
 
 ```sh
-python3 firmware/head/install_overlay.py --board sense --target firmware/head/build/xiaozhi-sense
+uv run --no-sync python firmware/head/install_overlay.py --board sense --target firmware/head/build/xiaozhi-sense
 ```
 
 The installer rejects drift and different-board overlays. It never edits the

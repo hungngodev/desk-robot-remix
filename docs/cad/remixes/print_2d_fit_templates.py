@@ -157,7 +157,10 @@ def values(root: Path, *, source_bytes: dict[str, bytes] | None = None) -> dict:
         "dock": (black, paper, pocket),
         "dock_guide": (outer_w, base_l, guide_run, rail_wall,
                        rail_margin, entry_flare, channel_w, flare_run),
-        "power": (pack_l, pack_w, tray_l, tray_w, tab_l, tab_w, tab_offset),
+        "power": (
+            candidate_length, candidate_width,
+            pack_l, pack_w, tray_l, tray_w, tab_l, tab_w, tab_offset,
+        ),
     }
 
 
@@ -235,21 +238,34 @@ def svg(name: str, dims: tuple[float, ...]) -> str:
         )
         title = "Passive dock base and solid flared rail footprints"
     elif name == "power":
-        pack_l, pack_w, tray_l, tray_w, tab_l, tab_w, tab_offset = dims
+        (
+            body_l, body_w,
+            cavity_l, cavity_w, tray_l, tray_w, tab_l, tab_w, tab_offset,
+        ) = dims
         full_l = tray_l + 2 * tab_l
         x, y = (A4_WIDTH_MM - full_l) / 2 + tab_l, 88
         if full_l > MAX_OUTLINE_WIDTH_MM or y + tray_w > 157:
             raise ValueError("Power outline exceeds A4 printable layout")
         # Show the exact nominal external tab silhouettes, not their holes.
-        # This footprint must agree with battery_boost_tray() in OpenSCAD.
+        # Draw the candidate protected pack body separately from the nominal
+        # tray interior cavity so changing tray width never mislabels the pack.
         features = (
             _rect(x, y, tray_l, tray_w, dash=True)
             + _rect(x-tab_l, y+tab_offset, tab_l, tab_w, dash=True)
             + _rect(x+tray_l, y+tray_w-tab_offset-tab_w, tab_l, tab_w, dash=True)
-            + _rect(x + (tray_l - pack_l) / 2,
-                    y + (tray_w - pack_w) / 2, pack_l, pack_w)
-            + _text(20, 169, f"Solid: nominal body envelope: {_num(pack_l)} x {_num(pack_w)} mm")
-            + _text(20, 176, f"Nominal tray body: {_num(tray_l)} x {_num(tray_w)} mm (dashed)")
+            + _rect(x + (tray_l - cavity_l) / 2,
+                    y + (tray_w - cavity_w) / 2, cavity_l, cavity_w, dash=True)
+            + _rect(x + (tray_l - body_l) / 2,
+                    y + (tray_w - body_w) / 2, body_l, body_w)
+            + _text(
+                20, 169,
+                f"Solid: nominal candidate pack body: {_num(body_l)} x {_num(body_w)} mm",
+            )
+            + _text(
+                20, 176,
+                f"Dashed tray: {_num(cavity_l)} x {_num(cavity_w)} mm cavity; "
+                f"{_num(tray_l)} x {_num(tray_w)} mm outer",
+            )
             + _text(20, 183, f"Overall span including tabs: {_num(full_l)} x {_num(tray_w)} mm")
             + _text(20, 190, "EXCLUDES leads, NTC, PCM overhang, charger, boost and fuses.")
             + _text(20, 197, "No mounting holes, complete pack fit or charging approved.")

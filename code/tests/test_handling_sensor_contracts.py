@@ -715,3 +715,15 @@ def test_optics_receipt_detaches_from_input_and_other_receipts():
     assert second['optics']['signal_97'][0] == 33
     first['optics']['valid_mask'] = 0
     assert second['optics']['valid_mask'] == 1
+
+
+def test_imu_guide_synthetic_row_shape_and_replay_policy():
+    text = GUIDE.read_text(encoding="utf-8")
+    raw_row = re.search(r"```json\n(.*?)\n```", text, re.DOTALL)
+    assert raw_row is not None
+    row = json.loads(raw_row.group(1))
+    assert row["request_elapsed_ms"] > 0
+    assert row["body"]["robot_id"] == "robot-01"
+    assert row["body"]["imu"]["valid"] is True
+    assert "discards isolated duplicate or backward/delayed conversions" in " ".join(text.split())
+    assert "synthetic illustrative format only" in " ".join(text.split())

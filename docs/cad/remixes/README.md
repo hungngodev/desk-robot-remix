@@ -10,8 +10,8 @@ Measure the servo mounting tabs, screw locations, horn hub and case height separ
 
 
 For a reproducible, provenance checked print rather than four disconnected
-bodies in a single STL, run `python3 code/scripts/export_fit_kit.py` from
-the repository root with OpenSCAD installed. It now exports four independent,
+bodies in a single STL, run `uv run --project code --no-sync python code/scripts/export_fit_kit.py` from
+the repository root (after the locked Python setup in [the code README](../../../code/README.md)) with OpenSCAD installed. It now exports four independent,
 connected `fit_stls/mg90s_fit_015.stl`, `mg90s_fit_030.stl`,
 `mg90s_fit_045.stl` and `mg90s_fit_060.stl` coupons, hashes their source
 and validates mesh topology. The historical four-cup layout remains selectable
