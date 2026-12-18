@@ -1156,10 +1156,7 @@ int main() {
                    text=True, timeout=15)
 
 
-def test_partial_room_profile_is_explicit_at_receipt_and_after_expiry():
-    from desk_robot.room_station import SENSORS, RoomStationDecoder, fresh_room_summary
-
-    decoder = RoomStationDecoder()
+def _fresh_station_frame():
     readings = {
         "scd40": {"valid": True, "sample_ms": 1000, "co2_ppm": 630,
                   "temp_c": 22, "humidity_pct": 40},
@@ -1171,13 +1168,42 @@ def test_partial_room_profile_is_explicit_at_receipt_and_after_expiry():
         "soil": {"valid": True, "sample_ms": 1000, "raw_adc": 2100},
         "amg8833": {"valid": True, "sample_ms": 1000, "pixels_c": [22] * 64},
     }
-    payload = {"v": 1, "station": "room-pod-01", "seq": 1,
-               "at_ms": 1000, "readings": readings}
+    return {"v": 1, "station": "room-pod-01", "seq": 1,
+            "at_ms": 1000, "readings": readings}
+
+
+def test_room_count_does_not_assume_optional_sensors_are_installed():
+    from desk_robot.room_station import RoomStationDecoder, fresh_room_summary
+
+    for count in (3, 4):
+        payload = _fresh_station_frame()
+        readings = payload["readings"]
+        readings["amg8833"] = {"valid": False}
+        if count == 3:
+            readings["soil"] = {"valid": False}
+        readings["bme688"]["sample_ms"] = 0  # Expires first.
+        room = RoomStationDecoder().accept(json.dumps(payload), now=10.0)
+        assert room.summary.startswith(f"Fresh room data ({count}/5 protocol slots): ")
+        assert "thermal" not in room.summary
+        assert ("soil" in room.summary) is (count == 4)
+        assert "BME688" in room.summary
+        assert fresh_room_summary(room, now=12.0) == room.summary
+        expired = fresh_room_summary(room, now=12.001)
+        assert expired.startswith(f"Fresh room data ({count - 1}/5 protocol slots): ")
+        assert "BME688" not in expired and "Radar no echo" in expired
+
+
+def test_room_slot_freshness_at_receipt_and_after_expiry():
+    from desk_robot.room_station import SENSORS, RoomStationDecoder, fresh_room_summary
+
+    decoder = RoomStationDecoder()
+    payload = _fresh_station_frame()
+    readings = payload["readings"]
     full = decoder.accept(json.dumps(payload), now=10.0)
     assert set(full.sensor_ages_ms) == set(SENSORS)
-    assert not full.summary.startswith("Partial room profile")
+    assert full.summary.startswith("SCD40 CO2")
     assert fresh_room_summary(full, now=13.001) == (
-        "Partial room profile (1/5 fresh sensors): SCD40 CO2 630 ppm, 22.0 C, 40% RH"
+        "Fresh room data (1/5 protocol slots): SCD40 CO2 630 ppm, 22.0 C, 40% RH"
     )
     assert fresh_room_summary(full, now=18.501) is None
 
@@ -1193,7 +1219,7 @@ def test_partial_room_profile_is_explicit_at_receipt_and_after_expiry():
     assert partial.readings["scd40"] == {"valid": False}
     assert partial.readings["soil"] == {"valid": False}
     assert partial.sensor_ages_ms == {"bme688": 0}
-    assert partial.summary.startswith("Partial room profile (1/5 fresh sensors): ")
+    assert partial.summary.startswith("Fresh room data (1/5 protocol slots): ")
     assert "BME688 23.0 C, 41% RH, 100001 Pa" in partial.summary
     assert "CO2" not in partial.summary
     assert "soil" not in partial.summary
