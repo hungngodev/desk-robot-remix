@@ -156,6 +156,8 @@ class DetectorPool:
         # A queued exchange must not submit private camera bytes after that fence.
         if self._closing:
             raise asyncio.CancelledError
+        if self._faulted:
+            raise DockDetectorBusy("AprilTag process retirement unconfirmed")
         if dock_time_remaining(time.monotonic() - captured_at) <= 0:
             raise TimeoutError("Stale AprilTag frame")
         process = self._ready.pop(0)
@@ -249,6 +251,8 @@ class DetectorPool:
             raise
         if self._closing or not 0 <= time.monotonic() - captured_at < FRAME_AGE_S:
             raise TimeoutError("Stale or retired AprilTag result")
+        if self._faulted:
+            raise DockDetectorBusy("AprilTag process retirement unconfirmed")
         return pose
 
     async def close(self) -> None:
