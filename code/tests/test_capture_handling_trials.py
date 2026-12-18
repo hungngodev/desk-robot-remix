@@ -65,20 +65,23 @@ async def test_main_validates_before_setup(monkeypatch, tmp_path, capsys, option
 
 @pytest.mark.parametrize("delay_s", [0.179, 0.181])
 async def test_capture_counts_http_duration_against_imu_age(monkeypatch, delay_s):
-    from types import SimpleNamespace
-
     ticks = iter((100.0, 100.0 + delay_s))
-    monkeypatch.setitem(
-        capture_phase.__globals__, "time",
-        SimpleNamespace(monotonic=lambda: next(ticks)),
-    )
+    monkeypatch.setitem(capture_phase.__globals__, "continuous_monotonic", ticks.__next__)
     if delay_s > 0.180:
         with pytest.raises(RuntimeError, match="invalid"):
             await read(FakeClient(), count=1)
     else:
         rows = await read(FakeClient(), count=1)
+        assert rows[0]["time_monotonic_s"] == 100.0 + delay_s
         assert rows[0]["request_elapsed_ms"] == pytest.approx(delay_s * 1000)
         assert rows[0]["body"]["imu"]["age_ms"] == 20
+
+
+async def test_capture_counts_host_sleep_during_a_request(monkeypatch):
+    ticks = iter((100.0, 160.05))
+    monkeypatch.setitem(capture_phase.__globals__, "continuous_monotonic", ticks.__next__)
+    with pytest.raises(RuntimeError, match="invalid"):
+        await read(FakeClient(), count=1)
 
 
 class FakeResponse:
@@ -417,13 +420,8 @@ async def test_capture_rejects_nonfinite_axes(axis, value):
 
 
 async def test_capture_rejects_reversed_host_receipts(monkeypatch):
-    from types import SimpleNamespace
-
     ticks = iter((100.0, 100.05, 99.9, 99.95))
-    monkeypatch.setitem(
-        capture_phase.__globals__, "time",
-        SimpleNamespace(monotonic=lambda: next(ticks)),
-    )
+    monkeypatch.setitem(capture_phase.__globals__, "continuous_monotonic", ticks.__next__)
     with pytest.raises(RuntimeError, match="Nonmonotonic source receipt"):
         await read(FakeClient())
 
