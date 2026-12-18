@@ -1,8 +1,11 @@
 """One optional pinned-upstream Xiaozhi streaming profile, no fake credentials."""
 import importlib.util
+import json
 import sys
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
@@ -55,6 +58,55 @@ def test_explicit_streamed_voice_reuses_real_xiaozhi_provider_type_ids():
     assert original["selected_module"]["ASR"] == "FunASR"
     assert original["selected_module"]["TTS"] == "CustomTTS"
     assert "HuoshanDoubleStreamTTSV2" not in original["TTS"]
+
+
+@pytest.mark.parametrize("silence", [800, 1200, None])
+async def test_manual_silence_is_local_to_the_pinned_recognition_task(monkeypatch, silence):
+    root = ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server"
+    path = "core/providers/asr/aliyunbl_stream.py"
+    spec = importlib.util.spec_from_file_location(
+        "streaming_installer", ROOT / "laptop/server/install_overlay.py"
+    )
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    source = installer.files(root).get(path, (root / path).read_text())
+    conn = SimpleNamespace(client_listen_mode="manual")
+    socket = AsyncMock()
+    connect = AsyncMock(side_effect=OSError)
+    monkeypatch.setitem(sys.modules, "websockets", SimpleNamespace(connect=connect))
+    monkeypatch.setitem(sys.modules, "config.logger", SimpleNamespace(setup_logging=Mock()))
+    monkeypatch.setitem(
+        sys.modules, "core.providers.asr.base", SimpleNamespace(ASRProviderBase=object)
+    )
+    monkeypatch.setitem(sys.modules, "core.providers.asr.dto.dto", SimpleNamespace(
+        InterfaceType=SimpleNamespace(STREAM="stream"),
+    ))
+    namespace = {"__name__": "streaming_asr"}
+    exec(compile(source, path, "exec"), namespace)
+    config = {} if silence is None else {"max_sentence_silence": silence}
+    asr = namespace["ASRProvider"](config, False)
+    asr._forward_results = AsyncMock()
+    with pytest.raises(OSError):
+        await asr._start_recognition(conn)
+    await asr._cleanup()
+
+    async def connected(*args, **kwargs):
+        # A mode switch during connection must affect only the next task.
+        conn.client_listen_mode = "auto" if conn.client_listen_mode == "manual" else "manual"
+        return socket
+
+    connect.side_effect = connected
+    for mode in ("auto", "manual", "manual", "auto", "realtime"):
+        conn.client_listen_mode = mode
+        await asr._start_recognition(conn)
+        await asr.forward_task
+        await asr._cleanup()
+    tasks = [json.loads(call.args[0]) for call in socket.send.await_args_list]
+    limits = [task["payload"]["parameters"]["max_sentence_silence"] for task in tasks
+              if task["header"]["action"] == "run-task"]
+    configured = 200 if silence is None else silence
+    assert limits == [configured, 6000, 6000, configured, configured]
+    assert asr.max_sentence_silence == configured
 
 
 @pytest.mark.parametrize("missing", [
