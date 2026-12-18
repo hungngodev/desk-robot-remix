@@ -5,6 +5,8 @@ import json
 import os
 import runpy
 import stat
+from contextlib import nullcontext
+from itertools import count
 from pathlib import Path
 
 import httpx
@@ -120,6 +122,31 @@ class FakeClient:
                 "acc": [0, 0, 16384], "gyro": [0, 0, 0],
             },
         })
+
+
+@pytest.mark.parametrize(("url_args", "expected_url"), [
+    ([], "http://127.0.0.1:8765"),
+    (["--url", "http://localhost:8008/"], "http://localhost:8008"),
+])
+async def test_main_uses_coordinator_url(monkeypatch, tmp_path, url_args, expected_url):
+    main = _capture_module["main"]
+    client = FakeClient()
+    monkeypatch.setitem(main.__globals__, "_operator_status_client", lambda: nullcontext(client))
+    monkeypatch.setitem(main.__globals__, "continuous_monotonic", count(100.0, 0.01).__next__)
+    monkeypatch.setitem(main.__globals__, "input", lambda _: "")
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "synthetic-operator-token")
+    output = tmp_path / "handling.jsonl"
+    monkeypatch.setattr("sys.argv", [
+        "capture", "--robot", "robot-01", "--firmware-commit", "fw",
+        "--mount-id", "mount", "--output", str(output), "--interval", "0.05", *url_args,
+    ])
+
+    await main()
+
+    assert len(output.read_text().splitlines()) == 16
+    assert [url for url, _, _ in client.calls] == [
+        f"{expected_url}/v1/robots/robot-01/status",
+    ] * 16
 
 
 async def read(client, *, count=2, previous_sample=None, previous_boot=None):
