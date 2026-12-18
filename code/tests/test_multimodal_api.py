@@ -1349,6 +1349,9 @@ def test_native_model_receives_continuous_visual_evidence_without_request_or_vad
         def __init__(self):
             self.subscriptions = 0
 
+        def native_delivery_epoch(self, robot_id):
+            return 0, 0
+
         async def native_live_frames(self, robot_id):
             assert robot_id == "robot-01"
             self.subscriptions += 1
@@ -1412,6 +1415,9 @@ def test_native_visual_stream_cannot_emit_frame_after_consent_revoke_during_sock
     from starlette.requests import Request
 
     class Video:
+        def native_delivery_epoch(self, robot_id):
+            return 0, 0
+
         async def native_live_frames(self, robot_id):
             assert robot_id == "robot-01"
             yield SimpleNamespace(

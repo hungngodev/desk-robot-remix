@@ -589,6 +589,7 @@ def register_native_omni_routes(
         async def events():
             last_sent = float("-inf")
             async for frame in visual.native_live_frames(robot_id):
+                delivery_epoch = visual.native_delivery_epoch(robot_id)
                 if await request.is_disconnected():
                     return
                 # A live frame can arrive just before the operator revokes
@@ -598,6 +599,8 @@ def register_native_omni_routes(
                         or not settings.voice_vision_tools_enabled
                         or settings.camera_consent_generation != camera_grant):
                     return
+                if delivery_epoch != visual.native_delivery_epoch(robot_id):
+                    continue
                 received_cont = getattr(frame, "received_continuous_at", None)
                 metadata = _native_frame_metadata(
                     frame.received_at,
