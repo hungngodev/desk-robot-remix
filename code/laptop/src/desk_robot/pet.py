@@ -2897,10 +2897,9 @@ class PetController:
         belly_seq = force.get("belly_seq")
         belly_age = force.get("belly_age_ms")
         belly_fresh = (
-            belly_age is None
-            or (type(belly_age) is int and type(request_elapsed_ms) in (int, float)
-                and 0 <= request_elapsed_ms < 500
-                and belly_age + request_elapsed_ms < 500)
+            type(request_elapsed_ms) in (int, float) and 0 <= request_elapsed_ms < 500
+            and (belly_age is None
+                 or (type(belly_age) is int and belly_age + request_elapsed_ms < 500))
         )
         if robot.squeeze_raw_threshold is not None and belly_valid and belly_fresh:
             # ADS1115 channel 0 is the belly FSR. Channel 1 is the jaw
