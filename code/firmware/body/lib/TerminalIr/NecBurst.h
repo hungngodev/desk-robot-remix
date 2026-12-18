@@ -144,6 +144,8 @@ class DualIrEvidence {
       side.code = 0;
       side.valid = false;
     }
+    quiet_empty_ms_[0] = quiet_empty_ms_[1] = 0U;
+    poll_clock_started_ = false;
   }
   // Called only after an actual valid independent RMT frame for that side.
   bool accept(unsigned side, std::uint32_t code, std::uint32_t now_ms,
@@ -170,7 +172,8 @@ class DualIrEvidence {
     // Reject duplicate or regressed receive times even if a future caller
     // bypasses the queue gate. Unsigned half-range ordering permits wrap.
     const std::uint32_t elapsed = now_ms - s.at_ms;
-    if (s.seq != 0U && (elapsed == 0U || elapsed >= 0x80000000U)) {
+    if (s.seq != 0U && watermark_active_[side] &&
+        (elapsed == 0U || elapsed >= 0x80000000U)) {
       invalidate();
       return false;
     }
@@ -179,6 +182,8 @@ class DualIrEvidence {
     s.at_ms = now_ms;
     s.receipt_window_ms = receipt_window_ms;
     s.valid = true;
+    watermark_active_[side] = true;
+    quiet_empty_ms_[side] = 0U;
     ++s.seq;
     if (s.seq == 0) ++s.seq;
     return true;
@@ -193,16 +198,35 @@ class DualIrEvidence {
       return;
     }
     DualIrEvidence next = *this;
+    const std::uint32_t poll_dt =
+        next.poll_clock_started_ ? (now_ms - next.last_poll_ms_) : 0U;
+    const bool timely_poll =
+        next.poll_clock_started_ && poll_dt > 0U && poll_dt <= 100U;
     // Retire expired sightings even during empty polls, before the 32-bit
     // clock can wrap all the way back to their original timestamps. Preserve
-    // acquisition watermarks and diagnostic sequences for replay rejection.
+    // acquisition watermarks and diagnostic sequences for replay rejection until
+    // sustained timely empty-queue polling proves inactivity.
     next.retire_expired(now_ms + receipt_window_ms);
     for (unsigned side = 0; side != 2; ++side) {
+      if (!valid[side] && !next.sides_[side].valid &&
+          next.watermark_active_[side]) {
+        if (timely_poll) {
+          next.quiet_empty_ms_[side] += poll_dt;
+          if (next.quiet_empty_ms_[side] >= kWatermarkLifetimeMs) {
+            next.watermark_active_[side] = false;
+            next.quiet_empty_ms_[side] = 0U;
+          }
+        } else {
+          next.quiet_empty_ms_[side] = 0U;
+        }
+      }
       if (valid[side] && !next.accept(side, codes[side], now_ms, receipt_window_ms)) {
         invalidate();
         return;
       }
     }
+    next.poll_clock_started_ = true;
+    next.last_poll_ms_ = now_ms;
     *this = next;
   }
   IrPairEvidence assess(std::uint32_t now_ms) const {
@@ -243,6 +267,11 @@ class DualIrEvidence {
       }
     }
   }
+  static constexpr std::uint32_t kWatermarkLifetimeMs = 60000U;
   IrSideEvidence sides_[2]{};
+  bool watermark_active_[2] = {false, false};
+  std::uint32_t quiet_empty_ms_[2] = {0, 0};
+  bool poll_clock_started_ = false;
+  std::uint32_t last_poll_ms_ = 0;
 };
 } // namespace desk_robot

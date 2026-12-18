@@ -58,19 +58,22 @@ static void check_frame_boundaries() {
       reject(bad.data(), bad.size());
     }
   }
-  for (const std::uint8_t length : {0, 1, 25, 255}) {
+  for (const std::uint8_t length : {std::uint8_t{0}, std::uint8_t{1},
+      static_cast<std::uint8_t>(desk_robot::kPn532MaxWire - 7U),
+      std::uint8_t{255}}) {
     auto bad = good;
     bad[4] = length;
     bad[5] = static_cast<std::uint8_t>(-length);
     reject(bad.data(), bad.size());
   }
   // Largest complete response that fits the actual bounded Wire read.
-  const auto maximum = response(0x4a, std::vector<std::uint8_t>(21, 0xa5));
+  const auto max_payload = desk_robot::kPn532MaxWire - 10U;
+  const auto maximum = response(0x4a, std::vector<std::uint8_t>(max_payload, 0xa5));
   CHECK(maximum.size() == desk_robot::kPn532MaxWire);
   CHECK(desk_robot::pn532_response(maximum.data(), maximum.size(), 0x4a, payload, size));
-  CHECK(size == 21 && payload[20] == 0xa5);
+  CHECK(size == max_payload && payload[max_payload - 1U] == 0xa5);
   reject(maximum.data(), maximum.size() - 1);
-  const auto oversized = response(0x4a, std::vector<std::uint8_t>(22, 0xa5));
+  const auto oversized = response(0x4a, std::vector<std::uint8_t>(max_payload + 1U, 0xa5));
   reject(oversized.data(), oversized.size());
   // A fresh complete frame must parse after truncation/corruption.
   CHECK(desk_robot::pn532_response(good.data(), good.size(), 0x4a, payload, size));
@@ -217,12 +220,24 @@ static void check_ats_and_wire_limit() {
     }
   }
   // Restore the final postamble truncated by response()'s fixed Wire buffer.
-  auto oversized = response(0x4a, std::vector<std::uint8_t>(22, 0xa5));
+  auto oversized = response(0x4a, std::vector<std::uint8_t>(desk_robot::kPn532MaxWire - 9U, 0xa5));
   oversized.push_back(0);
   CHECK(oversized.size() == desk_robot::kPn532MaxWire + 1);
   CHECK(!desk_robot::pn532_response(
       oversized.data(), oversized.size(), 0x4a, payload, size));
   CHECK(payload == nullptr && size == 0);
+  // #1156: 7-byte UID + 9-byte Type A ATS forms a 32-byte wire frame.
+  {
+    std::vector<std::uint8_t> ats_tag = {
+        1, 1, 4, 0, 0x20, 7, 1, 2, 3, 4, 5, 6, 7,
+        9, 0x78, 0x80, 0xb1, 0x02, 0x41, 0x54, 0x53, 0x39
+    };
+    const auto wire = response(0x4a, ats_tag);
+    CHECK(ats_tag.size() + 10U == 32U);
+    CHECK(desk_robot::pn532_response(wire.data(), wire.size(), 0x4a, payload, size));
+    CHECK(desk_robot::pn532_tag(payload, size, token, uid_size) == Pn532TagResult::Present);
+    CHECK(uid_size == 7U && token != 0U);
+  }
 }
 
 static void check_encoder_boundaries() {

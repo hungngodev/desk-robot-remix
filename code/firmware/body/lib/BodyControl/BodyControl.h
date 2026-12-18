@@ -265,6 +265,7 @@ class BodyControl {
   const WheelAngleCapture& wheel_angle_capture(bool right) const {
     return wheel_angles_[right ? 1 : 0];
   }
+  bool advance_wheel_acquisition_epoch(std::uint32_t new_epoch);
   // Boot-only measured skew; no UART command can qualify pairing. Wheel
   // travel and pose remain unavailable pending gear, yaw and geometry trials.
   bool configure_wheel_pair_skew(std::uint32_t measured_max_skew_ms);
@@ -297,6 +298,7 @@ class BodyControl {
   void set_boot_epoch(std::uint32_t epoch) {
     if (epoch != boot_epoch_) {
       boot_epoch_ = epoch;
+      wheel_acq_epoch_ = 1U;
       pose_seq_ = 0;
       pose_last_sample_us_ = 0;
       wheel_angles_[0].reset_for_boot();
@@ -415,6 +417,7 @@ class BodyControl {
   std::uint32_t terminal_ir_assessed_at_ms_ = 0;
   BerryReading imu_{};
   std::uint32_t boot_epoch_ = 0;
+  std::uint32_t wheel_acq_epoch_ = 1U;
   // Read-only unavailable pose replies carry a source clock, not odometry.
   // Never synthesize wheel travel from motor commands or emitted steps.
   std::uint32_t pose_seq_ = 0;

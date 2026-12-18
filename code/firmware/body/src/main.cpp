@@ -769,9 +769,12 @@ void setup() {
 #endif
   if (!tof.begin(body_pins::kSensorSda, body_pins::kSensorScl)) {
     cliff_guard.bus_fault();
-    Serial.println("ERR sensor_init check_mux_0x70_and_five_critical_vl53l0x_channels");
+    Serial.printf("ERR sensor_init boot_mask=0x%02x critical_mask=0x1f\n",
+                  static_cast<unsigned>(tof.boot_health_mask()));
   } else {
-    Serial.println("OK sensor_init five_critical_vl53l0x_channels_three_diagnostic");
+    Serial.printf("OK sensor_init boot_mask=0x%02x critical_mask=0x1f diagnostic_mask=0x%02x\n",
+                  static_cast<unsigned>(tof.boot_health_mask()),
+                  static_cast<unsigned>(tof.boot_health_mask() >> 5U));
   }
   // This is a required sensor for the selected physical robot core. No
   // optional board or stale sample is allowed to bypass the local arm gate.
@@ -837,6 +840,7 @@ void setup() {
   Serial.println(petting_present ? "INFO cap1188_read_only_available" :
                    "INFO cap1188_missing_or_wrong_id");
 #if DESK_ROBOT_ENABLE_PAW_RAW
+  paw_pulse.bind_wire(Wire);
   const bool paw_present = tof.clients_accessible() && paw_pulse.begin(Wire);
   if (paw_pulse.consume_mux_fault()) {
     tof.note_shared_mux_fault(cliff_guard);

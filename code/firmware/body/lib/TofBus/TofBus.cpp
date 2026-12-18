@@ -135,6 +135,35 @@ bool TofBus::recover_bus() {
   return pins_restored_ && bus_idle();
 }
 
+bool TofBus::start_channel(VL53L0X& sensor) {
+  if (!sensor.init() || sensor.timeoutOccurred() ||
+      !sensor.setMeasurementTimingBudget(33000))
+    return false;
+  // Pololu VL53L0X::startContinuous() does not check intermediate writeReg()
+  // failures; read stop_variable and verify every continuous-start write
+  // explicitly with checked I2C transactions.
+  std::uint8_t stop_variable = 0;
+  if (!write_byte(0x80, 0x01) || !bus_idle() ||
+      !write_byte(0xFF, 0x01) || !bus_idle() ||
+      !write_byte(0x00, 0x00) || !bus_idle() ||
+      !read_register(0x91, &stop_variable, 1) || !bus_idle() ||
+      !write_byte(0x00, 0x01) || !bus_idle() ||
+      !write_byte(0xFF, 0x00) || !bus_idle() ||
+      !write_byte(0x80, 0x00) || !bus_idle())
+    return false;
+  sensor.startContinuous();
+  if (sensor.last_status != 0 || sensor.timeoutOccurred())
+    return false;
+  return write_byte(0x80, 0x01) && bus_idle() &&
+         write_byte(0xFF, 0x01) && bus_idle() &&
+         write_byte(0x00, 0x00) && bus_idle() &&
+         write_byte(0x91, stop_variable) && bus_idle() &&
+         write_byte(0x00, 0x01) && bus_idle() &&
+         write_byte(0xFF, 0x00) && bus_idle() &&
+         write_byte(0x80, 0x00) && bus_idle() &&
+         write_byte(0x00, 0x02) && bus_idle();
+}
+
 bool TofBus::begin(int sda, int scl) {
   initialized_ = false;
   wire_started_ = false;
@@ -177,45 +206,21 @@ bool TofBus::begin(int sda, int scl) {
   // The final WROOM allocation has no mux-reset GPIO; both TCA9548A RESET
   // lines are hardware-tied high to 3.3 V.
   for (std::uint8_t channel = 0; channel < kRangeCount; ++channel) {
+    const bool diagnostic = channel >= kFloorAndFrontCount;
     // Separate object preserves each device's calibration/stop variable.
     VL53L0X& sensor = devices_[channel];
     sensor.setBus(&wire_);
     sensor.setTimeout(80);
     if (!select(channel)) return false;
-    if (!sensor.init() || sensor.timeoutOccurred() ||
-        !sensor.setMeasurementTimingBudget(33000)) {
-      if (!quiesce_range_mux()) recovery_quarantine_ = true;
-      return false;
-    }
-    // Pololu VL53L0X::startContinuous() does not check intermediate writeReg()
-    // failures; read stop_variable and verify every continuous-start write
-    // explicitly with checked I2C transactions.
-    std::uint8_t stop_variable = 0;
-    if (!write_byte(0x80, 0x01) || !bus_idle() ||
-        !write_byte(0xFF, 0x01) || !bus_idle() ||
-        !write_byte(0x00, 0x00) || !bus_idle() ||
-        !read_register(0x91, &stop_variable, 1) || !bus_idle() ||
-        !write_byte(0x00, 0x01) || !bus_idle() ||
-        !write_byte(0xFF, 0x00) || !bus_idle() ||
-        !write_byte(0x80, 0x00) || !bus_idle()) {
-      if (!quiesce_range_mux()) recovery_quarantine_ = true;
-      return false;
-    }
-    sensor.startContinuous();
-    if (sensor.last_status != 0 || sensor.timeoutOccurred()) {
-      if (!quiesce_range_mux()) recovery_quarantine_ = true;
-      return false;
-    }
-    if (!write_byte(0x80, 0x01) || !bus_idle() ||
-        !write_byte(0xFF, 0x01) || !bus_idle() ||
-        !write_byte(0x00, 0x00) || !bus_idle() ||
-        !write_byte(0x91, stop_variable) || !bus_idle() ||
-        !write_byte(0x00, 0x01) || !bus_idle() ||
-        !write_byte(0xFF, 0x00) || !bus_idle() ||
-        !write_byte(0x80, 0x00) || !bus_idle() ||
-        !write_byte(0x00, 0x02) || !bus_idle()) {
-      if (!quiesce_range_mux()) recovery_quarantine_ = true;
-      return false;
+    if (!start_channel(sensor)) {
+      if (!quiesce_range_mux() || !bus_idle()) {
+        recovery_quarantine_ = true;
+        return false;
+      }
+      // Optional side/rear CH5..7 omission is tolerated ONLY after verified
+      // mux quiescence and idle bus; required CH0..4 failures remain fatal.
+      if (!diagnostic) return false;
+      continue;
     }
     // Record startup evidence only after this isolated sensor is started.
     boot_health_mask_ |= static_cast<std::uint8_t>(1U << channel);
@@ -224,9 +229,11 @@ bool TofBus::begin(int sda, int scl) {
   // Verify both muxes are isolated before reporting startup ready.
   const bool optional_closed = quiesce_optional_mux();
   const bool range_closed = quiesce_range_mux();
-  if (!optional_closed || !range_closed) return false;
+  if (!optional_closed || !range_closed || !bus_idle()) return false;
   next_channel_ = 0;
-  initialized_ = boot_health_mask_ == kRequiredBootMask;
+  scan_.set_enabled_extra_mask(
+      static_cast<std::uint8_t>(boot_health_mask_ >> kFloorAndFrontCount));
+  initialized_ = (boot_health_mask_ & kCriticalBootMask) == kCriticalBootMask;
   return ready();
 }
 

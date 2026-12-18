@@ -83,8 +83,16 @@ void PulsePad::recover_configuration() {
       : configure_setting(recovery_step_ - 1);
   const bool closed = close();
   if (!closed) mux_fault_ = true;
-  if (!ok || !closed) recovery_step_ = 0;
-  else if (++recovery_step_ > kSettingCount) recovering_ = false;
+  if (!ok || !closed) {
+    recovery_step_ = 0;
+    if (!sample_.present) recovering_ = false;
+  } else if (++recovery_step_ > kSettingCount) {
+    recovering_ = false;
+    if (!sample_.present) {
+      sample_.present = true;
+      sample_.part_id = 0x15U;
+    }
+  }
   // The next normal poll must flush the FIFO before publishing new data.
   fifo_unsynced_ = true;
   fifo_synced_ = false;
@@ -111,6 +119,7 @@ bool PulsePad::begin(TwoWire& wire) {
     // present; an absent optional 0x71 mux on bench profiles is valid.
     if (mux_present_) mux_fault_ = true;
     if (!close() && mux_present_) mux_fault_ = true;
+    startup_retry_enabled_ = mux_present_;
     return false;
   }
   std::uint8_t part_id = 0;
@@ -132,10 +141,20 @@ bool PulsePad::begin(TwoWire& wire) {
   sample_.present = recognized && configured;
   sample_.part_id = sample_.present ? part_id : 0;
   fifo_synced_ = sample_.present;
+  startup_retry_enabled_ = !sample_.present && mux_present_;
   return sample_.present;
 }
 bool PulsePad::set_acquisition_enabled(bool enabled) {
-  if (!sample_.present || !wire_) return false;
+  if (!wire_ || (!sample_.present && !startup_retry_enabled_)) return false;
+  if (!sample_.present) {
+    sample_.valid = false;
+    fifo_unsynced_ = true;
+    fifo_synced_ = false;
+    recovering_ = false;
+    recovery_step_ = 0;
+    shutdown_ = !enabled;
+    return true;
+  }
   if (!enabled) {
     sample_.valid = false;
     fifo_unsynced_ = true;
@@ -166,7 +185,39 @@ bool PulsePad::set_acquisition_enabled(bool enabled) {
 }
 
 bool PulsePad::poll(std::uint32_t now_ms) {
-  if (!sample_.present || shutdown_ || (polled_ && now_ms - last_ms_ < 60U))
+  if (shutdown_ || !wire_) return false;
+  if (!sample_.present) {
+    if (!startup_retry_enabled_) return false;
+    const std::uint32_t cadence_ms = recovering_ ? 60U : 500U;
+    if (polled_ && now_ms - last_ms_ < cadence_ms) return false;
+    polled_ = true;
+    last_ms_ = now_ms;
+    if (!select()) {
+      if (mux_present_) {
+        mux_fault_ = true;
+        (void)close();
+      }
+      recovering_ = false;
+      recovery_step_ = 0;
+      return false;
+    }
+    if (!recovering_) {
+      std::uint8_t part = 0, status = 0;
+      const bool ok = read_reg(0xff, part) && part == 0x15U && read_reg(0x00, status);
+      const bool closed = close();
+      if (!closed) mux_fault_ = true;
+      if (!ok || !closed) return false;
+      recovering_ = true;
+      recovery_step_ = 1;
+      fifo_unsynced_ = true;
+      fifo_synced_ = false;
+      sample_.valid = false;
+      return false;
+    }
+    recover_configuration();
+    return false;
+  }
+  if (polled_ && now_ms - last_ms_ < 60U)
     return false;
   // The FIFO has no capture timestamps. After a stalled body poll, even
   // one to four buffered records may be old, despite no FIFO overflow.

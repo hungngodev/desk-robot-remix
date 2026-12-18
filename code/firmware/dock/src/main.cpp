@@ -27,7 +27,10 @@ constexpr uint8_t kAddress = 0x12;
 // enforced by code/firmware/body/lib/TerminalIr/NecBurst.h.
 // Distinct dock IDs are not, by themselves, authentication or docking permits.
 constexpr uint8_t kCommand = static_cast<uint8_t>(0x30 + DESK_ROBOT_DOCK_ID);
-constexpr uint32_t kQuietMs = 80;
+// Preserve >= 80 ms minimum quiet interval while staggering per-ID period
+// (80..112 ms) so neighboring docks do not stay locked in persistent overlap.
+constexpr uint32_t kQuietMs =
+    80U + static_cast<uint32_t>(DESK_ROBOT_DOCK_ID - 1) * 8U;
 uint32_t last_end_ms = 0;
 bool sent = false;
 }  // namespace
