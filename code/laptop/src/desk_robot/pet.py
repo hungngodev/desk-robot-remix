@@ -452,7 +452,7 @@ class PetState:
     paw_release_streak: int = 0
     last_ambient_seq: int | None = None
     ambient_baseline: tuple[int, int] | None = None
-    ambient_streak: int = 0
+    ambient_pending: tuple[bool, bool] = (False, False)
     last_bmp_seq: int | None = None
     bmp_baseline_pa: int | None = None
     bmp_streak: int = 0
@@ -1509,7 +1509,7 @@ class PetController:
         state.paw_contact_streak = state.paw_release_streak = 0
         state.last_ambient_seq = None
         state.ambient_baseline = None
-        state.ambient_streak = 0
+        state.ambient_pending = (False, False)
         state.last_bmp_seq = None
         state.bmp_baseline_pa = None
         state.bmp_streak = 0
@@ -2585,7 +2585,7 @@ class PetController:
                 state.paw_contact_streak = state.paw_release_streak = 0
                 state.last_ambient_seq = None
                 state.ambient_baseline = None
-                state.ambient_streak = 0
+                state.ambient_pending = (False, False)
                 state.last_bmp_seq = None
                 state.bmp_baseline_pa = None
                 state.bmp_streak = 0
@@ -2631,7 +2631,7 @@ class PetController:
                 state.paw_contact_streak = state.paw_release_streak = 0
                 state.last_ambient_seq = None
                 state.ambient_baseline = None
-                state.ambient_streak = 0
+                state.ambient_pending = (False, False)
                 state.last_bmp_seq = None
                 state.bmp_baseline_pa = None
                 state.bmp_streak = 0
@@ -2722,7 +2722,7 @@ class PetController:
             elif (advance is None or advance > 1000
                   or state.ambient_baseline is None):
                 state.ambient_baseline = current_ambient
-                state.ambient_streak = 0
+                state.ambient_pending = (False, False)
             else:
                 baseline_temp, baseline_rh = state.ambient_baseline
                 delta_t = abs(current_ambient[0] - baseline_temp)
@@ -2731,24 +2731,25 @@ class PetController:
                                 and delta_t >= robot.ambient_temp_change_centi)
                 changed_rh = (robot.ambient_humidity_change_centi is not None
                               and delta_rh >= robot.ambient_humidity_change_centi)
-                state.ambient_streak = (
-                    state.ambient_streak + 1 if changed_temp or changed_rh else 0
-                )
-                if state.ambient_streak >= 2:
+                pending_temp, pending_rh = state.ambient_pending
+                confirmed_temp = pending_temp and changed_temp
+                if confirmed_temp or (pending_rh and changed_rh):
                     description = (
                         "My SHT41 sensor detected a local temperature change"
-                        if changed_temp else
+                        if confirmed_temp else
                         "My SHT41 sensor detected a local humidity change"
                     )
                     changes.append(SceneChange("ambient_shift", description, 1.0))
                     state.ambient_baseline = current_ambient
-                    state.ambient_streak = 0
+                    state.ambient_pending = (False, False)
+                else:
+                    state.ambient_pending = changed_temp, changed_rh
             if advance != 0:
                 state.last_ambient_seq = ambient_seq
         else:
             state.last_ambient_seq = None
             state.ambient_baseline = None
-            state.ambient_streak = 0
+            state.ambient_pending = (False, False)
 
         # BMP280 changes describe this robot's immediate pressure probe,
         # not real weather prediction or an externally calibrated altitude.
