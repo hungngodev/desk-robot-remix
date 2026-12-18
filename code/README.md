@@ -9,9 +9,28 @@
 
 Run development commands from this folder. From the repository root, use
 `cd code`. Install the locked environment with
-`uv sync --extra dev --python 3.11 --locked`, then run the main suite with
-`uv run --no-sync pytest -q`.
+`uv sync --extra dev --python 3.11 --locked`, then run the local baseline with
+`uv run --no-sync pytest -q -ra`. The summary shows skip reasons; it does not
+make skipped tests fail.
 See the [firmware build guide](../docs/guides/build.md) for board-specific steps.
+
+## Host test coverage
+
+The baseline collects the same test directories as the **Python and head host
+tests** job in [Host verification](../.github/workflows/host-verification.yml),
+but the dev dependencies alone do not supply all its fixtures. For comparable
+coverage, follow that job’s lint and environment checks:
+
+- Use the [hash-pinned headless OpenCV wheels](requirements-ci-opencv.txt)
+  only on Linux x86-64. Confirm `cv2` imports and the installed package matches
+  the pin. The vision extra is not a substitute. On a Mac, use the Linux CI
+  result for that revision rather than installing these wheels.
+- Verify both Xiaozhi checkouts (server and device) at the commits in the
+  workflow. The host tests also need OpenSCAD, cJSON headers and pkg-config.
+
+From `code/`, run `uv run --no-sync pytest -q -ra tests firmware/head/tests`.
+Report missing fixtures and skipped checks. A skipped required test leaves
+that coverage unverified. Host results do not cover the firmware builds.
 
 Read the [handbook](../docs/README.md) for the build order, parts and
 [physical trial records](../docs/records/verification.md).
