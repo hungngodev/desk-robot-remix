@@ -1518,6 +1518,43 @@ def test_fitted_unit_correct_first_unit_passes_and_preserves_release_gates(recor
     )
 
 
+@pytest.mark.parametrize("gate", ["MEASURED", "QUALIFIED"])
+@pytest.mark.parametrize("failure", ["HTTPError", "URLError", "TimeoutError", "OSError"])
+def test_later_source_lookup_failure_is_not_a_record_mismatch(gate, failure):
+    from urllib.error import HTTPError
+
+    target = _first_unit_release_target()
+    row, record, path, review = _bound_procedure_bundle(90, gate=gate, release_target=target)
+    bundle = _make_bundle_lookup([(90, record, path, review, "json")])
+    later = "b" * 40
+    raw = base64.b64decode(bundle(f"/contents/{path}?ref={later}")["content"])
+    signoff = row["physical_measurement_receipt"]
+    signoff.update(
+        raw_data_url=signoff["raw_data_url"].replace(SHA, later),
+        source_sha=SHA, artifact_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    ledger = full_ledger_with(row)
+    ledger["release_target"] = target
+    ledger["procedures"][90]["gate"] = "invalid"
+
+    def unavailable(url):
+        if "/compare/" in url:
+            raise {
+                "HTTPError": HTTPError(url, 503, "offline", None, None),
+                "URLError": URLError("offline"),
+                "TimeoutError": TimeoutError("offline"),
+                "OSError": OSError("offline"),
+            }[failure]
+        return bundle(url)
+
+    assert not verify.source_unchanged_since_test(SHA, later, unavailable)
+    assert not verify.verified_procedure_record(row, SHA, unavailable, release_target=target)
+    assert verify.audit(ledger, unavailable) == [
+        f"procedure 90: physical lookup failed: {failure}",
+        "procedure 91: unknown gate 'invalid'",
+    ]
+
+
 @pytest.mark.parametrize("record_format", ["json", "csv"])
 @pytest.mark.parametrize("mismatch_mode", [
     "both_other_assembly",
