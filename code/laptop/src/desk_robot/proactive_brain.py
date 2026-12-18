@@ -9,12 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Mapping
 from typing import Any, Literal, TypedDict
 
 from .brain_context import memory_provenance_label
 from .json_strict import is_nonnegative_finite_number
-from .memory import FICTIONAL_MEMORY_KINDS, match_curated_fact
+from .memory import (
+    FICTIONAL_MEMORY_KINDS,
+    match_curated_fact,
+    voice_recall_time_scope,
+    yesterday_local_window,
+)
 from .object_targets import ObjectEvidence, valid_object_evidence
 
 
@@ -164,17 +170,20 @@ async def proactive_memory_recall_receipt(
     # Cancellation retires the caller, not a running SQLite worker. Only the
     # caller may start the next query, under the original deadline and grants.
     read = conversation._run_tracked_memory_read
+    time_scope, query = voice_recall_time_scope(clean_query or None)
+    kwargs = {"own_only": own_only, "limit": row_fetch_limit}
+    if time_scope == "yesterday":
+        kwargs["since"], kwargs["until"] = yesterday_local_window(time.time())
     async with asyncio.timeout_at(deadline):
-        core = await read(memory.core_facts, robot_id, limit=24 if clean_query else 6)
+        # A timeless preference cannot establish what happened on a calendar day.
+        core = []
+        if time_scope is None:
+            core = await read(memory.core_facts, robot_id, limit=24 if query else 6)
         require_current()
-        if clean_query:
-            episodes = await read(
-                memory.search, robot_id, clean_query, own_only=own_only, limit=row_fetch_limit,
-            )
+        if query is not None:
+            episodes = await read(memory.search, robot_id, query, **kwargs)
         else:
-            episodes = await read(
-                memory.recent, robot_id, own_only=own_only, limit=row_fetch_limit,
-            )
+            episodes = await read(memory.recent, robot_id, **kwargs)
         require_current()
     if hw and not (share_start and getattr(settings, "fleet_text_sharing_enabled", False)):
         episodes = [
@@ -187,7 +196,7 @@ async def proactive_memory_recall_receipt(
             ep for ep in episodes if getattr(ep, "event_id", None) != clean_exclude
         ]
     episodes = episodes[:3]
-    curated = match_curated_fact(core, clean_query or None)
+    curated = match_curated_fact(core, query)
     payload: dict[str, object] = {
         "matched": bool(episodes or curated is not None),
         "selected_core_fact": (

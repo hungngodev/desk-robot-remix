@@ -19,12 +19,13 @@ import pytest
 from desk_robot.api import create_app
 from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation, OllamaChat
-from desk_robot.memory import CoreFact, MemoryStore, match_curated_fact
+from desk_robot.memory import CoreFact, MemoryStore, match_curated_fact, yesterday_local_window
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.object_search import SearchViewpoint
 from desk_robot.object_targets import ObjectEvidence
 from desk_robot.pet import PetController
 from desk_robot.proactive_brain import (
+    execute_extended_proactive_tool,
     proactive_memory_recall_receipt,
     proactive_spatial_recall_receipt,
 )
@@ -802,6 +803,47 @@ async def test_only_targeted_recall_searches_older_curated_slots(settings, tmp_p
                 "episodes": [],
             }
             memory.core_facts.assert_called_with(robot, limit=limit)
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize(("query", "episodes", "curated"), [
+    ("Do you remember yesterday?", ["yesterday_start"], None),
+    ("Do you remember orchestra yesterday?", ["yesterday_start"], None),
+    ("Do you remember work yesterday?", [], None),
+    ("Do you remember favorite activity yesterday?", [], None),
+    ("Do you remember tennis?", [], {"slot": "favorite_activity", "value": "tennis"}),
+])
+async def test_proactive_recall_limits_yesterday_to_dated_episodes(
+    settings, tmp_path, monkeypatch, query, episodes, curated,
+):
+    now = time.time()
+    since, until = yesterday_local_window(now)
+    monkeypatch.setattr(
+        "desk_robot.proactive_brain.time", SimpleNamespace(time=lambda: now), raising=False,
+    )
+    robot = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [robot])
+    for event, summary, observed_at in (
+        ("before_yesterday", "Orchestra practice", since - 1),
+        ("yesterday_start", "Orchestra concert", since),
+        ("today_start", "Orchestra plans and office work", until),
+    ):
+        memory.remember(
+            robot, event, summary, kind="object", source_robot=robot,
+            witnessed=True, observed_at=observed_at,
+        )
+    memory.set_core_fact(robot, "favorite_activity", "tennis")
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {}, conversation, memory, SimulatedScene())
+    try:
+        receipt = await execute_extended_proactive_tool(
+            pet, robot, "memory_recall", query_hint=query,
+        )
+        recall = receipt["data"]["memory_recall"]
+        assert [event["event_id"] for event in recall["episodes"]] == episodes
+        assert recall["selected_core_fact"] == curated
+        assert recall["matched"] is bool(episodes or curated)
     finally:
         await pet.close()
 
