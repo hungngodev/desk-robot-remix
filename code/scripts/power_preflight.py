@@ -113,7 +113,7 @@ def screen_protected_pack(
     tray_length_mm: float,
     tray_width_mm: float,
     tray_height_mm: float,
-    wire_relief_mm: float = 8.0,
+    wire_relief_mm: float | None = None,
     side_clearance_mm: float = 1.0,
     pack_lead_axis: str | None = None,
     rated_peak_discharge_a: float | None = None,
@@ -139,6 +139,10 @@ def screen_protected_pack(
     if (supply["minimum_continuous_cell_input_a"] >
             supply["minimum_rated_cell_and_boost_input_a"]):
         raise ValueError("Continuous cell demand cannot exceed peak cell demand")
+    # Keep the standalone sizing estimate distinct from a measured exit.
+    routing_supplied = wire_relief_mm is not None and pack_lead_axis is not None
+    if wire_relief_mm is None:
+        wire_relief_mm = 8.0
     dimensions = (pack_length_mm, pack_width_mm, pack_thickness_mm,
                   tray_length_mm, tray_width_mm, tray_height_mm,
                   wire_relief_mm, side_clearance_mm)
@@ -204,6 +208,7 @@ def screen_protected_pack(
         False if not fits_flat or current_ok is False or interconnect_ok is False
         else True if ratings_complete and interconnect_complete else None)
     return {
+        "measured_pack_lead_relief_supplied": routing_supplied,
         "assembled_pack_fits_tray_on_paper": fits_flat,
         "current_ratings_complete": ratings_complete,
         "current_sufficient_on_paper": current_ok,
@@ -459,9 +464,9 @@ def _screen_undocked_stack(
     pack_mm: tuple[float, float, float], tray_mm: tuple[float, float, float],
     pack_peak_a: float | None, pack_sustained_a: float | None, pcm_trip_a: float | None,
     connector_a: float | None, wire_crimp_a: float | None,
-    pack_wire_relief_mm: float = 0.0,
-    pack_side_clearance_mm: float = 1.0,
-    pack_lead_axis: str = "length",
+    pack_wire_relief_mm: float | None,
+    pack_side_clearance_mm: float,
+    pack_lead_axis: str | None,
     converter_min_input_v: float = 2.9,
 ) -> tuple[dict, dict]:
     """Reuse the supply and protected-pack screens for the undocked path."""
@@ -504,7 +509,6 @@ def _stack_compatibility_checks(
     charge_temperature_sensor_connected: bool, charger_ts_fixed_resistor_removed: bool,
     charge_window_compatible: bool, ts_fault_checks: dict[str, bool], dock_motors_disarmed: bool,
     loaded_vin_qualified: bool,
-    pack_wire_relief_supplied: bool,
 ) -> dict[str, bool]:
     """Combine existing stage reports and independent protection gates."""
     shunt_checks = _pack_shunt_checks(
@@ -518,7 +522,7 @@ def _stack_compatibility_checks(
     return {
         **shunt_checks,
         "converter_loaded_min_input_within_regulator_rating": loaded_vin_qualified,
-        "measured_pack_lead_relief_supplied": pack_wire_relief_supplied,
+        "measured_pack_lead_relief_supplied": protected["measured_pack_lead_relief_supplied"],
         "charger_pgood_routed_on_paper": charger_pgood_routed_on_paper,
         "pack_path_fuse_covers_peak": _pack_fuse_covers_peak(
             pack_path_fuse_derated_hold_a,
@@ -531,6 +535,7 @@ def _stack_compatibility_checks(
         "regulator_current_and_pack_low_cell_budget": (
             undocked["candidate_electrically_sufficient_on_paper"] is True),
         "whole_protected_cell_pcm_cable_and_tray": (
+            protected["measured_pack_lead_relief_supplied"] and
             protected["candidate_usable_on_paper"] is True),
         "docked_idle_plus_cell_charge_in_same_1_5a_budget": (
             docked["candidate_docked_load_on_paper"] is True),
@@ -615,7 +620,7 @@ def screen_one_cell_power_stack(
     loaded_converter_min_input_v: float | None = None,
     pack_wire_relief_mm: float | None = None,
     pack_side_clearance_mm: float = 1.0,
-    pack_lead_axis: str = "length",
+    pack_lead_axis: str | None = None,
 ) -> dict:
     """Join existing 1S equations into ONE real purchase architecture screen.
 
@@ -628,6 +633,8 @@ def screen_one_cell_power_stack(
     The two TS fault flags require independent source-reviewed protection for
     the exact circuit; an unknown or missing flag fails the paper screen.
     The pack fuse rating is its derated hold current in the shared 1S path.
+    Provide measured wire relief and its exit axis in the pack's own frame.
+    Standalone sizing defaults cannot establish the integrated tray fit.
     Shunt inputs describe the exact Kelvin part and its derated board power.
     PGOOD evidence means the reviewed open-drain pin reaches the read-only
     MCP23017 input through a compatible 3.3V pullup, not that charging is proven.
@@ -651,7 +658,7 @@ def screen_one_cell_power_stack(
         pack_mm=pack_mm, tray_mm=tray_mm, pack_peak_a=pack_peak_a,
         pack_sustained_a=pack_sustained_a, pcm_trip_a=pcm_trip_a,
         connector_a=connector_a, wire_crimp_a=wire_crimp_a,
-        pack_wire_relief_mm=(0.0 if pack_wire_relief_mm is None else pack_wire_relief_mm),
+        pack_wire_relief_mm=pack_wire_relief_mm,
         pack_side_clearance_mm=pack_side_clearance_mm,
         pack_lead_axis=pack_lead_axis,
         converter_min_input_v=2.9)
@@ -703,7 +710,7 @@ def screen_one_cell_power_stack(
                 pack_mm=pack_mm, tray_mm=tray_mm, pack_peak_a=pack_peak_a,
                 pack_sustained_a=pack_sustained_a, pcm_trip_a=pcm_trip_a,
                 connector_a=connector_a, wire_crimp_a=wire_crimp_a,
-                pack_wire_relief_mm=(0.0 if pack_wire_relief_mm is None else pack_wire_relief_mm),
+                pack_wire_relief_mm=pack_wire_relief_mm,
                 pack_side_clearance_mm=pack_side_clearance_mm,
                 pack_lead_axis=pack_lead_axis,
                 converter_min_input_v=loaded_v_float)
@@ -720,8 +727,7 @@ def screen_one_cell_power_stack(
         charger_ts_fixed_resistor_removed=charger_ts_fixed_resistor_removed,
         charge_window_compatible=charge_window_compatible, ts_fault_checks=ts_fault_checks,
         dock_motors_disarmed=dock_motors_disarmed,
-        loaded_vin_qualified=loaded_vin_qualified,
-        pack_wire_relief_supplied=pack_wire_relief_mm is not None)
+        loaded_vin_qualified=loaded_vin_qualified)
     return _stack_report(
         undocked, protected, vpath, docked, gates, charger_variant=charger_variant,
         pack_path_fuse_derated_hold_a=pack_path_fuse_derated_hold_a,
@@ -897,12 +903,10 @@ def _screen_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
                 tray_length_mm=args.tray_length_mm,
                 tray_width_mm=args.tray_width_mm,
                 tray_height_mm=args.tray_height_mm,
-                wire_relief_mm=(8.0 if args.pack_wire_relief_mm is None
-                                else args.pack_wire_relief_mm),
+                wire_relief_mm=args.pack_wire_relief_mm,
                 side_clearance_mm=(1.0 if args.pack_side_clearance_mm is None
                                    else args.pack_side_clearance_mm),
-                pack_lead_axis=("length" if args.pack_lead_axis is None
-                                else args.pack_lead_axis),
+                pack_lead_axis=args.pack_lead_axis,
                 rated_peak_discharge_a=args.pack_peak_discharge_a,
                 rated_continuous_discharge_a=args.pack_continuous_discharge_a,
                 pcm_overcurrent_trip_a=args.pack_pcm_trip_a,

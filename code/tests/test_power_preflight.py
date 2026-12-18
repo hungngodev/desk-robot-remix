@@ -1054,14 +1054,17 @@ def test_pack_cli_standalone_clearance_must_not_skip_pack_screen(
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("extra,expected_fit", [
-    ([], True),
-    (["--pack-wire-relief-mm", "12"], False),
-    (["--pack-side-clearance-mm", "3"], False),
-    (["--pack-wire-relief-mm", "3", "--pack-side-clearance-mm", "1"], True),
+@pytest.mark.parametrize("extra,expected_fit,measured", [
+    ([], True, False),
+    (["--pack-wire-relief-mm", "12"], False, False),
+    (["--pack-lead-axis", "length"], True, False),
+    (["--pack-wire-relief-mm", "8", "--pack-lead-axis", "width"], False, True),
+    (["--pack-wire-relief-mm", "8", "--pack-lead-axis", "length"], True, True),
+    (["--pack-side-clearance-mm", "3"], False, False),
+    (["--pack-wire-relief-mm", "3", "--pack-side-clearance-mm", "1"], True, False),
 ])
 def test_pack_cli_clearances_reach_assembled_envelope(
-    monkeypatch, capsys, extra, expected_fit,
+    monkeypatch, capsys, extra, expected_fit, measured,
 ):
     import json
     import sys
@@ -1077,6 +1080,7 @@ def test_pack_cli_clearances_reach_assembled_envelope(
     runpy.run_path(str(script), run_name="__main__")
     report = json.loads(capsys.readouterr().out)["protected_pack_screen"]
     assert report["assembled_pack_fits_tray_on_paper"] is expected_fit
+    assert report["measured_pack_lead_relief_supplied"] is measured
     assert report["candidate_physically_qualified"] is False
 
 
@@ -1193,7 +1197,7 @@ def plausible_hypothetical_one_cell_stack():
         pack_shunt_milliohm=5, pack_shunt_rated_w=2, pack_shunt_derated_w=1,
         charger_pgood_routed_on_paper=True,
         loaded_converter_min_input_v=2.9,
-        pack_wire_relief_mm=8.0,
+        pack_wire_relief_mm=8.0, pack_lead_axis="length",
     )
 
 
@@ -1767,6 +1771,26 @@ def test_stack_loaded_converter_min_input_bound_and_series_loss():
     assert res_ok["minimum_1s_peak_a_including_margin"] > 4.0
     assert res_ok["all_power_stages_compatible_on_paper"] is True
     assert res_ok["qualified_1s_dock_safe_to_buy"] is False
+
+
+@pytest.mark.parametrize("loaded_vin", [2.9, 2.85])
+def test_integrated_rotated_pack_requires_a_known_lead_exit(loaded_vin):
+    cfg = plausible_hypothetical_one_cell_stack()
+    # Only the rotated pack with 8 mm relief along its 80 mm axis fits.
+    cfg.update(pack_mm=(30, 80, 9), tray_mm=(90, 34, 14), loaded_converter_min_input_v=loaded_vin)
+    cfg["pack_lead_axis"] = "width"
+    assert one_stack(**cfg)["all_power_stages_compatible_on_paper"] is True
+    cfg["pack_lead_axis"] = "length"
+    assert one_stack(**cfg)["all_power_stages_compatible_on_paper"] is False
+
+    cfg.pop("pack_lead_axis")
+    for options in (cfg, dict(cfg, pack_lead_axis=None)):
+        report = one_stack(**options)
+        assert report["checks"]["measured_pack_lead_relief_supplied"] is False
+        assert report["checks"]["whole_protected_cell_pcm_cable_and_tray"] is False
+        assert report["all_power_stages_compatible_on_paper"] is False
+        assert report["qualified_1s_dock_safe_to_buy"] is False
+        assert report["all_power_stages_physically_verified"] is False
 
 
 def test_integrated_pack_lead_relief_and_axis_rotation_fit():
