@@ -5,12 +5,14 @@ import sqlite3
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from desk_robot.attention import AttentionLedger
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
+from desk_robot.runtime import Runtime
 from desk_robot.simulator import SimulatedChat, SimulatedScene
 
 
@@ -47,6 +49,38 @@ def test_pickup_pause_putdown_keeps_previous_words_as_history(monkeypatch, edge,
     assert "the red mug" not in str(ledger.timeline("pet", 17, live_consent_generation=7))
     assert "and the blue cup" in str(ledger.timeline("pet", 17, live_consent_generation=7))
     assert not ledger.heard("pet", previous, "the red mug", 18, consent_generation=7)
+
+
+@pytest.mark.parametrize("heard,resume,sleep,shake,keep", [
+    (44, 131, 0, False, True),    # Handling at the 120s history limit.
+    (44, 132, 0, False, False),   # Two short gaps, but the handling is 121s old.
+    (12, 13, 89, False, True),    # Handling preceded ASR by exactly 90s.
+    (12, 13, 90, False, False),
+    (11, 13, 0, False, True),     # Simultaneous on both clocks.
+    (11, 13, 91, False, False),   # Awake clocks tie across a suspend.
+    (12, 13, 200, False, False),
+    (12, 13, 200, True, True),    # A new shake qualifies independently.
+])
+async def test_resumed_voice_needs_fresh_handling(monkeypatch, heard, resume, sleep, shake, keep):
+    clock = SimpleNamespace(monotonic=lambda: resume)
+    monkeypatch.setattr("desk_robot.runtime.time", clock)
+    monkeypatch.setattr("desk_robot.attention.time", clock)
+    monkeypatch.setattr("desk_robot.attention.continuous_monotonic", lambda: resume + sleep)
+    runtime = Runtime.__new__(Runtime)
+    runtime.settings = SimpleNamespace(robots=[SimpleNamespace(id="pet")])
+    runtime.pet = SimpleNamespace(interrupt=AsyncMock())
+    runtime.conversation = SimpleNamespace(stop=AsyncMock())
+    runtime.attention = ledger = AttentionLedger(["pet"])
+    ledger.begin_topic("pet", "conversation", 9, continuous_at=9)
+    ledger.human_started("pet", 10, continuous_at=10)
+    assert ledger.sensor("pet", "handling_tilt", 11, continuous_at=11)
+    event = "omni_" + "a" * 12 + "_" + "b" * 20
+    assert ledger.heard("pet", event, "green bowl", heard, continuous_at=heard + sleep)
+    if shake:
+        assert ledger.sensor("pet", "handling_shake", resume)
+
+    await runtime._on_voice_interrupt("pet", "speech_start")
+    assert ("green bowl" in str(ledger.timeline("pet", resume))) is keep
 
 
 def test_handling_history_expires_and_ordinary_voice_does_not_keep_old_words(monkeypatch):

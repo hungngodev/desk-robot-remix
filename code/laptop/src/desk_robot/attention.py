@@ -300,13 +300,20 @@ class AttentionLedger:
         state.interrupted_asr = None
         state.interrupted_asr_cont_at = None
         if (state.asr and state.last_heard_id is not None
+                and state.asr_cont_at is not None
                 and _within_window(
                     state.asr_at, state.asr_cont_at, at, cont_now, 90.0,
                 )
                 and any(
-                    max(state.voice_at, state.asr_at - 90) <= stamp <= at
+                    state.voice_at <= stamp <= at
                     and _is_handling_interrupt(kind, state.sensor_details.get(kind))
-                    for kind, stamp, _ in state.sensor_edges
+                    and (edge_cont := state.sensor_edge_cont_at.get((kind, stamp, gen))) is not None
+                    and _within_window(stamp, edge_cont, at, cont_now, 120.0)
+                    and (
+                        (stamp >= state.asr_at and edge_cont >= state.asr_cont_at)
+                        or _within_window(stamp, edge_cont, state.asr_at, state.asr_cont_at, 90.0)
+                    )
+                    for kind, stamp, gen in state.sensor_edges
                 )):
             state.interrupted_asr = (
                 state.last_heard_id, state.asr, state.asr_at, state.asr_consent_generation,
