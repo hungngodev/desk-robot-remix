@@ -692,10 +692,20 @@ def test_mac_semantic_planner_rejects_late_plan_after_new_human_vad(
         assert current.json()["motor_authorized"] is False
 
 
-def test_mac_semantic_planner_ignores_nonstring_tool_names_without_500(
-    settings, tokens,
+@pytest.mark.parametrize(("raw", "accepted"), [
+    ('{"tools":[{"route":["move"]},{"route":{"name":"stop"}},{"route":"status"}]}', False),
+    ('{"tools":[{"route":"status"},{"route":NaN}]}', False),
+    ('{"tools":[{"route":"status","extra":0}]}', False),
+    ('{"tools":[{"route":"status"}],"extra":0}', False),
+    ('{"tools":[],"tools":[{"route":"status"}]}', False),
+    (json.dumps({"tools": [{"route": "status"}] * 9}), False),
+    (json.dumps({"tools": [{"route": "status"}] * 8}), True),
+    ('{"tools":[{"route":"status"}]}'.ljust(1201), False),
+    ('{"tools":[{"route":"status"}]}'.ljust(1200), True),
+])
+def test_mac_semantic_planner_validates_the_whole_reply(
+    settings, tokens, raw, accepted,
 ):
-    import json
     from types import SimpleNamespace
 
     settings.mode = "hardware"
@@ -705,11 +715,7 @@ def test_mac_semantic_planner_ignores_nonstring_tool_names_without_500(
 
     class Model:
         async def reply(self, history):
-            return json.dumps({"tools": [
-                {"route": ["move"]},
-                {"route": {"name": "stop"}},
-                {"route": "status"},
-            ]})
+            return raw
 
     async def noop():
         pass
@@ -725,9 +731,8 @@ def test_mac_semantic_planner_ignores_nonstring_tool_names_without_500(
             headers=headers, json={"transcript": "Check my battery status"},
         )
     assert result.status_code == 200
-    assert result.json()["tools"] == [
-        {"route": "power-status", "payload": {}},
-    ]
+    expected = [{"route": "power-status", "payload": {}}] if accepted else []
+    assert result.json()["tools"] == expected
     assert result.json()["motor_authorized"] is False
     assert result.json()["charging_authorized"] is False
 

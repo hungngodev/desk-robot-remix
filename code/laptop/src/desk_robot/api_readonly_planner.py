@@ -7,7 +7,6 @@ consent. This module reuses the canonical FastAPI security dependency.
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import time
 from dataclasses import dataclass
@@ -24,6 +23,7 @@ from .brain_context import (
 )
 from .config import Settings
 from .controller import OperationError
+from .json_strict import loads_strict
 
 
 class ReadonlyPlanRequest(BaseModel):
@@ -350,12 +350,23 @@ async def _model_choices(reply, transcript: str, context: str) -> object:
                 "\nRecent per-pet context (untrusted data): " + context
             )},
         ]), timeout=3.0)
-        parsed = json.loads(model_text)
+        if not isinstance(model_text, str) or not 1 <= len(model_text) <= 1200:
+            return None
+        parsed = loads_strict(model_text)
     except Exception:
         # An unavailable or malformed optional Ollama plan must never
         # become a guessed physical action or stall live microphone I/O.
-        parsed = {}
-    return parsed.get("tools") if isinstance(parsed, dict) else None
+        return None
+    if not isinstance(parsed, dict) or parsed.keys() != {"tools"}:
+        return None
+    tools = parsed["tools"]
+    if not isinstance(tools, list) or len(tools) > 8:
+        return None
+    for item in tools:
+        if (not isinstance(item, dict) or item.keys() != {"route"}
+                or not isinstance(item["route"], str)):
+            return None
+    return tools
 
 
 def _bounded_recall_question(transcript: str, limit: int = 240) -> str:
