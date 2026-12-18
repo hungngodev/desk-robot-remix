@@ -1235,6 +1235,37 @@ def test_print_screen_rejects_bad_build_volume(printer):
         module().screen_print_bed_fit({"parts": []}, printer)
 
 
+@pytest.mark.parametrize("mode", [[], ["--verify"]])
+@pytest.mark.parametrize("value", ["0", "nan", "inf", "5001"])
+def test_invalid_build_volume_stops_before_dispatch(monkeypatch, capsys, mode, value):
+    src = module()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid dimensions must not start export or verification")
+
+    monkeypatch.setattr(src, "export_kit", unexpected)
+    monkeypatch.setattr(src, "verify_fit_kit", unexpected)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), *mode, "--build-volume-mm", "1", value, "5000"])
+    with pytest.raises(SystemExit) as exc:
+        src.main()
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert not out and "--build-volume-mm" in err and "Printer X/Y/Z" in err
+
+
+@pytest.mark.parametrize("mode", [[], ["--verify"]])
+def test_build_volume_cli_accepts_inclusive_limits(tmp_path, monkeypatch, capsys, mode):
+    src = module()
+    owner = "verify_fit_kit" if mode else "export_kit"
+    monkeypatch.setattr(src, owner, lambda *args, **kwargs: {"parts": []})
+    monkeypatch.setattr(sys, "argv", [
+        str(SCRIPT), "--repo", str(tmp_path), *mode, "--build-volume-mm", "1", "2.5", "5000",
+    ])
+    src.main()
+    screen = json.loads(capsys.readouterr().out)["print_bed_screen"]
+    assert screen["printer_xyz_mm"] == [1, 2.5, 5000]
+
+
 def test_print_screen_rejects_forged_or_missing_mesh_dimensions():
     screen = module().screen_print_bed_fit
     for dims in (None, [-1, 10, 10], [True, 10, 10],
