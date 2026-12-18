@@ -878,3 +878,23 @@ def test_quiet_recovery_after_second_interrupt():
     assert not wire.model_listen_current(listen)
     wire.append_audio(bytes(32), speech=False)
     assert wire.model_listen_current(listen)
+
+
+def test_model_listen_current_dedups_seq_and_rejects_invalid_seq():
+    wire = OmniDuplexWire()
+    wire.interrupt()
+    wire.append_audio(bytes(32000), speech=False)
+    assert wire.model_listen_current({"type": "response.listen", "epoch": 2})
+    assert wire.model_listen_current({"type": "response.listen", "epoch": 2, "seq": 0})
+    assert not wire.model_listen_current({"type": "response.listen", "epoch": 2, "seq": 0})
+    assert wire.model_listen_current({"type": "response.listen", "epoch": 2, "event_seq": 1})
+    assert not wire.model_listen_current(
+        {"type": "response.listen", "epoch": 2, "event_seq": 1},
+    )
+    for bad in (-1, "0", True, None):
+        assert not wire.model_listen_current(
+            {"type": "response.listen", "epoch": 2, "seq": bad},
+        )
+    wire.interrupt()
+    wire.append_audio(bytes(32000), speech=False)
+    assert wire.model_listen_current({"type": "response.listen", "epoch": 4, "seq": 0})

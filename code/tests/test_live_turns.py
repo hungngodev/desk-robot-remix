@@ -335,6 +335,23 @@ def test_cancelling_spontaneous_speech_after_generation_stops_queued_and_late_au
     assert value.pop_audio() is None
 
 
+def test_mark_playback_terminal_blocks_late_audio_while_draining():
+    value = connected(heartbeat_interval=1)
+    value.enable_proactivity(now=0)
+    offer(value, b"jpeg", captured_at=1)
+    request = value.poll_observation(now=1)
+    assert value.finish_observation(request.epoch)
+    assert value.queue_audio(request.epoch, b"\x01\x00")
+    assert not value.mark_playback_terminal(request.epoch + 1)
+    assert value.mark_playback_terminal(request.epoch)
+    assert not value.queue_audio(request.epoch, b"\x02\x00")
+    chunk = value.pop_audio()
+    assert chunk is not None and chunk.pcm == b"\x01\x00"
+    assert value.pop_audio() is None
+    value.interrupt()
+    assert value.epoch > request.epoch
+
+
 def test_old_completion_cannot_clear_busy_state_of_a_new_turn():
     value = connected(heartbeat_interval=1)
     old_epoch = value.epoch

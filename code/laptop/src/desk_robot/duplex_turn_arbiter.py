@@ -36,6 +36,7 @@ class _OverlapEntry:
     state: OverlapState
     started_at: float
     deadline_at: float
+    deadline_continuous_at: float | None = None
     committed: bool = False
 
 
@@ -53,6 +54,7 @@ class OverlapDecisionArbiter:
 
     def begin_overlap(
         self, key: OverlapKey, *, now: float, deadline_s: float | None = None,
+        now_continuous: float | None = None,
     ) -> OverlapState:
         """Register an active acoustic overlap without mutating current human goal."""
         if not _valid_stamp(now):
@@ -62,32 +64,59 @@ class OverlapDecisionArbiter:
             raise ValueError("Invalid overlap deadline window")
         existing = self._entries.get(key)
         if existing is not None:
-            self._expire_pending(existing, now=now)
+            self._expire_pending(existing, now=now, now_continuous=now_continuous)
             return existing.state
         while len(self._order) >= self.MAX_ENTRIES:
             oldest = self._order.popleft()
             self._entries.pop(oldest, None)
         self._entries[key] = _OverlapEntry(
             state="pending_overlap", started_at=now, deadline_at=now + window,
+            deadline_continuous_at=(
+                now_continuous + window if _valid_stamp(now_continuous) else None
+            ),
         )
         self._order.append(key)
         return "pending_overlap"
 
     @staticmethod
-    def _expire_pending(entry: _OverlapEntry, *, now: float, timed_out: bool = False) -> None:
-        if entry.state == "pending_overlap" and (timed_out or now >= entry.deadline_at):
+    def _expire_pending(
+        entry: _OverlapEntry, *, now: float, timed_out: bool = False,
+        now_continuous: float | None = None,
+    ) -> None:
+        cont_expired = (
+            _valid_stamp(now_continuous)
+            and _valid_stamp(entry.deadline_continuous_at)
+            and now_continuous >= entry.deadline_continuous_at
+        )
+        if (
+            entry.state == "pending_overlap"
+            and (timed_out or now >= entry.deadline_at or cont_expired)
+        ):
             # The decision is terminal, but only resolve() may report its
             # one human interrupt to the owner. Admission cannot consume it.
             entry.state = "interrupt"
 
-    def suppress_unsolicited_p3(self, robot_id: str, *, now: float) -> bool:
+    def suppress_unsolicited_p3(
+        self, robot_id: str, *, now: float, now_continuous: float | None = None,
+    ) -> bool:
         """Veto unresolved overlap until its owner receives the interrupt decision."""
         if not _valid_stamp(now):
             return True
         for key, entry in self._entries.items():
             if key.robot_id == robot_id and not entry.committed:
-                self._expire_pending(entry, now=now)
-                if entry.state != "backchannel" or now < entry.deadline_at:
+                self._expire_pending(entry, now=now, now_continuous=now_continuous)
+                cont_active = (
+                    _valid_stamp(now_continuous)
+                    and _valid_stamp(entry.deadline_continuous_at)
+                    and now_continuous < entry.deadline_continuous_at
+                )
+                cont_missing = (
+                    not _valid_stamp(now_continuous)
+                    or not _valid_stamp(entry.deadline_continuous_at)
+                )
+                if entry.state != "backchannel" or (
+                    now < entry.deadline_at and (cont_missing or cont_active)
+                ):
                     return True
         return False
 
@@ -103,6 +132,7 @@ class OverlapDecisionArbiter:
         connection_current: bool = True,
         timed_out: bool = False,
         classifier_failed: bool = False,
+        now_continuous: float | None = None,
     ) -> tuple[OverlapState, bool]:
         """Classify overlap; returns (decision, newly_committed_human_interrupt).
 
@@ -121,7 +151,9 @@ class OverlapDecisionArbiter:
             # Already committed once for this exact key: never double-commit.
             return entry.state, False
         if _valid_stamp(now):
-            self._expire_pending(entry, now=now, timed_out=timed_out)
+            self._expire_pending(
+                entry, now=now, timed_out=timed_out, now_continuous=now_continuous,
+            )
         if (not _valid_stamp(now) or safety_active or classifier_failed
                 or entry.state == "interrupt"):
             entry.state = "interrupt"
@@ -152,12 +184,14 @@ class OverlapDecisionArbiter:
         entry = self._entries.get(key)
         return entry.state if entry is not None else None
 
-    def is_expired_pending(self, key: OverlapKey, *, now: float) -> bool:
+    def is_expired_pending(
+        self, key: OverlapKey, *, now: float, now_continuous: float | None = None,
+    ) -> bool:
         """Return True when an uncommitted candidate has reached its deadline."""
         entry = self._entries.get(key)
         if entry is None or entry.committed or not _valid_stamp(now):
             return False
-        self._expire_pending(entry, now=now)
+        self._expire_pending(entry, now=now, now_continuous=now_continuous)
         return entry.state == "interrupt"
 
     def retire_key(self, key: OverlapKey) -> None:
@@ -312,6 +346,7 @@ class MicPreRollBuffer:
         self,
         now: float,
         *,
+        now_continuous: float | None = None,
         connection_id: str,
         robot_id: str,
         consent_epoch: int,
@@ -320,14 +355,22 @@ class MicPreRollBuffer:
         scope = (connection_id, robot_id, consent_epoch)
         if not _valid_stamp(now) or self._scope != scope or not self._onset_committed:
             return []
+
+        def fresh(frame: StagedPcmFrame) -> bool:
+            if not 0 <= now - frame.captured_at <= self.max_age_s:
+                return False
+            if _valid_stamp(now_continuous) and _valid_stamp(frame.captured_continuous_at):
+                return 0 <= now_continuous - frame.captured_continuous_at <= self.max_age_s
+            return True
+
         emitted: list[StagedPcmFrame] = []
         for frame in self._frozen_prefix:
-            if 0 <= now - frame.captured_at <= self.max_age_s:
+            if fresh(frame):
                 emitted.append(frame)
         self._frozen_prefix.clear()
         while self._live_fifo:
             frame = self._live_fifo.popleft()
-            if 0 <= now - frame.captured_at <= self.max_age_s:
+            if fresh(frame):
                 emitted.append(frame)
         return emitted
 

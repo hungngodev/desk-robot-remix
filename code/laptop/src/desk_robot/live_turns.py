@@ -129,6 +129,7 @@ class LiveTurns:
         self._last_observation: float | None = None
         self._pending_observation: int | None = None
         self._spontaneous_epoch: int | None = None
+        self._terminal_audio_epoch: int | None = None
 
     @property
     def epoch(self) -> int:
@@ -159,6 +160,7 @@ class LiveTurns:
         self._epoch += 1
         self._pending_observation = None
         self._spontaneous_epoch = None
+        self._terminal_audio_epoch = None
         return FlushPlayback(self._epoch, reason, discarded)
 
     def set_connected(self, connected: bool) -> FlushPlayback | None:
@@ -184,8 +186,15 @@ class LiveTurns:
         """Handle the Live API interrupted signal, retaining external busy state."""
         return self._invalidate("interrupted")
 
-    def queue_audio(self, epoch: int, pcm: bytes | bytearray | memoryview) -> bool:
+    def mark_playback_terminal(self, epoch: int) -> bool:
+        """Retire same-epoch audio admission after terminal playback while allowing drain."""
         if not self.is_current(epoch):
+            return False
+        self._terminal_audio_epoch = epoch
+        return True
+
+    def queue_audio(self, epoch: int, pcm: bytes | bytearray | memoryview) -> bool:
+        if not self.is_current(epoch) or self._terminal_audio_epoch == epoch:
             return False
         if not isinstance(pcm, (bytes, bytearray, memoryview)):
             raise TypeError("PCM must be a bytes-like buffer")

@@ -15,7 +15,9 @@ import asyncio
 import audioop
 import base64
 import hashlib
+import inspect
 import json
+import math
 import os
 import re
 import time
@@ -191,6 +193,7 @@ _last_passive_speech_started_at = float("-inf")
 _stop_latency_recorder = (
     StopLatencyRecorder() if StopLatencyRecorder is not None else None
 )
+_stop_trace_record_failures = 0
 _overlap_arbiter = (
     OverlapDecisionArbiter() if OverlapDecisionArbiter is not None else None
 )
@@ -216,7 +219,11 @@ def passive_speech_allowed(robot_id: str | None = None) -> bool:
     if (
         robot_id is not None
         and _overlap_arbiter is not None
-        and _overlap_arbiter.suppress_unsolicited_p3(robot_id, now=time.monotonic())
+        and _overlap_arbiter.suppress_unsolicited_p3(
+            robot_id,
+            now=time.monotonic(),
+            now_continuous=_preroll_continuous_time(),
+        )
     ):
         return False
     return (
@@ -413,7 +420,8 @@ def status(device: str) -> dict:
                 "stop_unconfirmed_deliveries": (
                     _stop_latency_recorder.unconfirmed_deliveries
                     if _stop_latency_recorder is not None else 0
-                )}
+                ),
+                "stop_trace_record_failures": _stop_trace_record_failures}
     committed_ms = (
         s._head_i2s_prefix.committed_ms
         if s._head_playback_current(s._generation) else 0
@@ -488,12 +496,25 @@ def status(device: str) -> dict:
             _stop_latency_recorder.unconfirmed_deliveries
             if _stop_latency_recorder is not None else 0
         ),
+        "stop_trace_record_failures": _stop_trace_record_failures,
         "last_error": s.last_error,
     }
 
 
 def _visual_prefix(target: str) -> str:
     return f"Prior completed user visual question: {target}. Current visual follow-up: "
+
+
+class _WakeupQueue(asyncio.Queue):
+    """Queue whose put_nowait signals waiters without polling queue.get()."""
+
+    def __init__(self, maxsize: int = 0) -> None:
+        super().__init__(maxsize=maxsize)
+        self.wakeup = asyncio.Event()
+
+    def put_nowait(self, item) -> None:
+        super().put_nowait(item)
+        self.wakeup.set()
 
 
 @dataclass
@@ -664,6 +685,7 @@ class NativeOmniSession:
         self._last_mic_received_at: float | None = None
         self._last_mic_forwarded_at: float | None = None
         self.model_chunks = 0
+        self._response_progress_at: float | None = None
         self._voice_timing = _VoiceStageTiming()
         self.head_packets = 0
         self.latest_jpeg: bytes | None = None
@@ -738,9 +760,7 @@ class NativeOmniSession:
         self._early_asr: dict | None = None
         self._accepted_audio_committed_at_us = 0
         self._server_input_turn_id: int | None = None
-        self._readonly_queue: asyncio.Queue[tuple[str, dict, int, int]] = (
-            asyncio.Queue(maxsize=3)
-        )
+        self._readonly_queue: _WakeupQueue = _WakeupQueue(maxsize=3)
         self._readonly_seen: set[str] = set()
         # Distinct upstream ASR item IDs can carry the SAME completed
         # question. One human turn gets one Mac request per spoken intent.
@@ -819,7 +839,14 @@ class NativeOmniSession:
         self.video_frames_skipped_duplicate = 0
         self.video_frames_skipped_stale = 0
 
-    def queue_mic(self, pcm: bytes, speech: bool) -> None:
+    def queue_mic(
+        self,
+        pcm: bytes,
+        speech: bool,
+        *,
+        captured_at: float | None = None,
+        captured_continuous_at: float | None = None,
+    ) -> None:
         """Return immediately to the upstream VAD/audio callback."""
         if self.closed:
             return
@@ -828,8 +855,29 @@ class NativeOmniSession:
             self.fail("Unexpected 16k PCM shape from Xiaozhi Opus decoder")
             return
         try:
-            received_at = time.monotonic()
-            received_continuous_at = continuous_monotonic()
+            if captured_at is not None:
+                if (
+                    type(captured_at) not in (int, float)
+                    or not math.isfinite(float(captured_at))
+                    or (
+                        captured_continuous_at is not None
+                        and (
+                            type(captured_continuous_at) not in (int, float)
+                            or not math.isfinite(float(captured_continuous_at))
+                        )
+                    )
+                ):
+                    self.fail("Native microphone receipt clock invalid")
+                    return
+                received_at = float(captured_at)
+                received_continuous_at = (
+                    float(captured_continuous_at)
+                    if captured_continuous_at is not None
+                    else continuous_monotonic()
+                )
+            else:
+                received_at = time.monotonic()
+                received_continuous_at = continuous_monotonic()
         except OSError:
             self.fail("Native microphone receipt clock unavailable")
             return
@@ -971,7 +1019,10 @@ class NativeOmniSession:
         import desk_robot_bridge as bridge
         if bridge.connections.get(self.device) is not self.conn:
             _overlap_arbiter.resolve(
-                key, now=time.monotonic(), connection_current=False,
+                key,
+                now=time.monotonic(),
+                now_continuous=_preroll_continuous_time(),
+                connection_current=False,
             )
             self._clear_overlap_state()
             return False
@@ -985,6 +1036,7 @@ class NativeOmniSession:
         decision, committed = _overlap_arbiter.resolve(
             key,
             now=time.monotonic(),
+            now_continuous=_preroll_continuous_time(),
             timed_out=True,
             robot_speaking=bool(getattr(self.conn, "client_is_speaking", False)),
         )
@@ -1018,7 +1070,9 @@ class NativeOmniSession:
                     and self._overlap_privacy_epoch == privacy_epoch
                     and (candidate_generation is None
                          or previous.candidate_generation == candidate_generation)):
-                prev_state = _overlap_arbiter.begin_overlap(previous, now=ts)
+                prev_state = _overlap_arbiter.begin_overlap(
+                    previous, now=ts, now_continuous=_preroll_continuous_time(),
+                )
                 if prev_state == "pending_overlap":
                     return "pending_overlap"
                 if prev_state == "interrupt":
@@ -1035,7 +1089,10 @@ class NativeOmniSession:
             output_generation=self._generation,
             candidate_generation=cand_gen,
         )
-        state = _overlap_arbiter.begin_overlap(key, now=ts, deadline_s=deadline_s)
+        state = _overlap_arbiter.begin_overlap(
+            key, now=ts, deadline_s=deadline_s,
+            now_continuous=_preroll_continuous_time(),
+        )
         self._active_overlap_key = key
         self._overlap_privacy_epoch = privacy_epoch
         if state == "pending_overlap":
@@ -2348,6 +2405,23 @@ class NativeOmniSession:
             self._readonly_seen.add(item)
         return queued
 
+    def check_response_stall(
+        self, now: float | None = None, *, timeout_s: float = 20.0,
+    ) -> bool:
+        """Retire a stalled model response even when WebSocket pings succeed."""
+        if (
+            self.closed
+            or self.wire.response_id is None
+            or self._response_progress_at is None
+        ):
+            return False
+        current = time.monotonic() if now is None else now
+        if current - self._response_progress_at < timeout_s:
+            return False
+        self._response_progress_at = None
+        self.fail("Native model response stalled")
+        return True
+
     def _tool_head_current(self) -> bool:
         return (
             isinstance(self._head_session_id, str)
@@ -2491,194 +2565,304 @@ class NativeOmniSession:
         # A rejected queue item must not become a model-visible observation.
         if reads is None:
             reads = _TurnReads()
-        positions = []
-        accepted = []
+        positions: dict[int, tuple[int, int]] = {}
         facts: dict[int, dict] = {}
-        for entry in entries:
+        rejected_routes: dict[int, str] = {}
+        pending_tasks: set[asyncio.Task] = set()
+        active_routes: dict[int, str] = {}
+        next_idx = 0
+
+        def admit_entry(entry: tuple) -> bool:
+            nonlocal next_idx
             route = entry[0]
             if (entry[2:] != (epoch, request_turn)
                     or not isinstance(route, str) or route not in batch_routes):
                 self.native_readonly_tools_dropped += 1
-                continue
-            positions.append(reads.position(entry))
-            if route == "look" and (reads.last_look is None or positions[-1] > reads.last_look[0]):
-                reads.last_look = positions[-1], entry[1]
+                return False
+            idx = next_idx
+            next_idx += 1
+            pos = reads.position(entry)
+            positions[idx] = pos
+            if route == "look" and (reads.last_look is None or pos > reads.last_look[0]):
+                reads.last_look = pos, entry[1]
             if (route == "voice-context" and self._mac_context_verified
                     and not self._memory_tools_enabled):
                 # Verified session has private voice memory disabled: emit a
                 # non-searching limitation fact instead of querying `/voice-context`
                 # and silently dropping the turn on HTTP 403.
-                facts[len(accepted)] = {
+                facts[idx] = {
                     "source": "private_opt_in_memory_disabled",
                     "available": False,
                     "reason": "voice_memory_disabled",
                     "memory_searched": False,
                     "physical_action_verified": False,
                 }
-                accepted.append(None)
-                continue
-            accepted.append(entry)
-        if not accepted:
+                return True
+            active_routes[idx] = route
+            pending_tasks.add(asyncio.create_task(invoke(idx, route, entry[1])))
+            return True
+
+        for entry in entries:
+            admit_entry(entry)
+        if not positions:
             return []
-        tasks = [
-            asyncio.create_task(invoke(index, entry[0], entry[1]))
-            for index, entry in enumerate(accepted)
-            if entry is not None
-        ]
-        if not tasks:
+        if not pending_tasks:
             if not current():
                 return []
             for index, fact in facts.items():
                 reads.outcomes[positions[index]] = fact
             return reads.facts()
-        rejected_routes: dict[int, str] = {}
+        watch_queue = getattr(reads, "_watch_queue", False)
+        carry_out = getattr(reads, "_carry_out", None)
+        wakeup_ev = getattr(self._readonly_queue, "wakeup", None)
+        waiter_task: asyncio.Task | None = None
+        queue_stopped = False
         try:
-            for completed in asyncio.as_completed(tasks):
-                try:
-                    index, route, result, failed, started_mono, started_cont = await completed
-                except asyncio.CancelledError:
-                    # An individual optional Mac HTTP may be cancelled or
-                    # disconnected without changing the human turn. Keep
-                    # independent completed tool results. A real barge
-                    # cancellation still propagates through the parent.
-                    if asyncio.current_task().cancelling():
-                        raise
-                    self.native_readonly_tools_dropped += 1
-                    continue
-                except Exception:
-                    self.native_readonly_tools_dropped += 1
-                    continue
-                if not current():
-                    continue
-                if failed:
-                    self.native_readonly_tools_dropped += 1
-                    # An authenticated current-turn Mac call timed out or
-                    # failed locally. Do not silently answer only the other
-                    # half of a compound question. No reading is invented.
-                    # A failed semantic planner is not itself an observation.
-                    if route != "plan-readonly":
+            while pending_tasks:
+                if (watch_queue and not queue_stopped and len(positions) < 3
+                        and "plan-readonly" not in active_routes.values()
+                        and current()):
+                    planned_children = {id(child) for child, _ in reads.planned.values()}
+                    while not self._readonly_queue.empty() and len(positions) < 3:
+                        item = self._readonly_queue.get_nowait()
+                        if item[2:] != (epoch, request_turn):
+                            if carry_out is not None:
+                                carry_out.append(item)
+                            queue_stopped = True
+                            break
+                        if id(item) in planned_children:
+                            if carry_out is not None:
+                                carry_out.append(item)
+                            queue_stopped = True
+                            break
+                        if item[0] == "look" and "look" in active_routes.values():
+                            if carry_out is not None:
+                                carry_out.append(item)
+                            queue_stopped = True
+                            break
+                        admit_entry(item)
+                    if wakeup_ev is not None and not queue_stopped and len(positions) < 3:
+                        wakeup_ev.clear()
+                        if not self._readonly_queue.empty():
+                            continue
+                        if waiter_task is None:
+                            waiter_task = asyncio.create_task(wakeup_ev.wait())
+                wait_set = set(pending_tasks)
+                if waiter_task is not None:
+                    wait_set.add(waiter_task)
+                done, _ = await asyncio.wait(
+                    wait_set, return_when=asyncio.FIRST_COMPLETED,
+                )
+                if waiter_task is not None and waiter_task in done:
+                    waiter_task = None
+                for completed in done:
+                    if not isinstance(completed, asyncio.Task) or completed not in pending_tasks:
+                        continue
+                    pending_tasks.remove(completed)
+                    try:
+                        index, route, result, failed, started_mono, started_cont = (
+                            completed.result()
+                        )
+                    except asyncio.CancelledError:
+                        # An individual optional Mac HTTP may be cancelled or
+                        # disconnected without changing the human turn. Keep
+                        # independent completed tool results. A real barge
+                        # cancellation still propagates through the parent.
+                        if asyncio.current_task().cancelling():
+                            raise
+                        self.native_readonly_tools_dropped += 1
+                        continue
+                    except Exception:
+                        self.native_readonly_tools_dropped += 1
+                        continue
+                    active_routes.pop(index, None)
+                    if not current():
+                        continue
+                    if failed:
+                        self.native_readonly_tools_dropped += 1
+                        # An authenticated current-turn Mac call timed out or
+                        # failed locally. Do not silently answer only the other
+                        # half of a compound question. No reading is invented.
+                        if route == "plan-readonly":
+                            facts[index] = {
+                                "source": "mac_semantic_planner_unavailable",
+                                "route": "plan-readonly",
+                                "available": False,
+                                "physical_action_verified": False,
+                            }
+                        else:
+                            facts[index] = {
+                                "source": "mac_tool_execution_unavailable",
+                                "route": route,
+                                "available": False,
+                                "physical_action_verified": False,
+                            }
+                        continue
+                    # The 24 s read budget includes laptop sleep even when the
+                    # scheduler or the fallback HTTP waiter completed on time.
+                    try:
+                        now_cont = continuous_monotonic()
+                        elapsed = elapsed_with_sleep(
+                            started_mono, started_cont,
+                            now_mono=time.monotonic(), now_cont=now_cont,
+                        ) if started_cont is not None and now_cont is not None else None
+                    except OSError:
+                        elapsed = None
+                    if (route == "look"
+                            and isinstance(result, dict)
+                            and result.get("robot_id") in (None, self.robot)
+                            and result.get("provider_unavailable") is True
+                            and elapsed is not None and elapsed < 24.0):
+                        self.native_readonly_tools_dropped += 1
                         facts[index] = {
-                            "source": "mac_tool_execution_unavailable",
-                            "route": route,
+                            "source": "mac_visual_observation_unavailable",
+                            "route": "look",
                             "available": False,
                             "physical_action_verified": False,
                         }
-                    continue
-                # The 24 s read budget includes laptop sleep even when the
-                # scheduler or the fallback HTTP waiter completed on time.
-                try:
-                    now_cont = continuous_monotonic()
-                    elapsed = elapsed_with_sleep(
-                        started_mono, started_cont,
-                        now_mono=time.monotonic(), now_cont=now_cont,
-                    ) if started_cont is not None and now_cont is not None else None
-                except OSError:
-                    elapsed = None
-                # Even an HTTP 200 is not trustworthy if it belongs to
-                # another pet or advertises physical action authority.
-                if (not isinstance(result, dict)
-                        or result.get("robot_id") != self.robot
-                        or ("motor_authorized" in result
-                            and result["motor_authorized"] is not False)
-                        or ("charging_authorized" in result
-                            and result["charging_authorized"] is not False)
-                        or result.get("error")
-                        or result.get("_desk_robot_turn_superseded")
-                        or elapsed is None or elapsed >= 24.0):
-                    self.native_readonly_tools_dropped += 1
-                    if route != "plan-readonly":
-                        rejected_routes[index] = route
-                    continue
-                if result.get("source") == (
-                    "existing_mac_ollama_readonly_route_selection"
-                ):
-                    # Planning is not a tool observation. Queue only the
-                    # Mac validated read-only route selections, then they
-                    # re-enter this SAME pinned HTTP executor with new turn
-                    # fences. Never present planner guesses as scene facts.
-                    intents = result.get("tools")
-                    if (not isinstance(intents, list) or len(intents) > 3
-                            or result.get("untrusted_model_selection") is not True
-                            or result.get("model_can_arm_motors") is not False
-                            or any(
-                                not isinstance(planned, dict)
-                                or not isinstance(planned.get("route"), str)
-                                or planned.get("route") not in allowed
-                                or not isinstance(planned.get("payload"), dict)
-                                or (planned["route"] == "voice-context"
-                                    and not _valid_intent_payload(
-                                        _INTENT_RULES["voice-context"], planned["payload"],
-                                    ))
-                                for planned in intents
-                            )
-                            or len({p["route"] for p in intents}) != len(intents)):
-                        # Never partially accept a malformed agent plan,
-                        # even if another layer already validates it.
-                        self.native_readonly_tools_dropped += 1
                         continue
-                    for subindex, planned in enumerate(intents):
-                        route, payload = planned["route"], planned["payload"]
-                        slot = route
-                        if route == "voice-context" and payload:
-                            slot += ":" + payload["question"].strip()
-                        key = (slot, "__semantic_planner__")
-                        if key in self._readonly_requests:
-                            continue
-                        try:
-                            child = (route, payload, epoch, request_turn)
-                            self._readonly_queue.put_nowait(child)
-                            reads.planned[slot] = child, (positions[index][0], subindex)
-                            self._readonly_requests.add(key)
-                        except asyncio.QueueFull:
+                    if (route == "plan-readonly"
+                            and isinstance(result, dict)
+                            and result.get("error")
+                            and not result.get("_desk_robot_turn_superseded")
+                            and result.get("robot_id") in (None, self.robot)
+                            and elapsed is not None and elapsed < 24.0):
+                        self.native_readonly_tools_dropped += 1
+                        facts[index] = {
+                            "source": "mac_semantic_planner_unavailable",
+                            "route": "plan-readonly",
+                            "available": False,
+                            "physical_action_verified": False,
+                        }
+                        continue
+                    # Even an HTTP 200 is not trustworthy if it belongs to
+                    # another pet or advertises physical action authority.
+                    if (not isinstance(result, dict)
+                            or result.get("robot_id") != self.robot
+                            or ("motor_authorized" in result
+                                and result["motor_authorized"] is not False)
+                            or ("charging_authorized" in result
+                                and result["charging_authorized"] is not False)
+                            or result.get("error")
+                            or result.get("_desk_robot_turn_superseded")
+                            or elapsed is None or elapsed >= 24.0):
+                        self.native_readonly_tools_dropped += 1
+                        if route != "plan-readonly":
+                            rejected_routes[index] = route
+                        continue
+                    if result.get("source") == (
+                        "existing_mac_ollama_readonly_route_selection"
+                    ):
+                        # Planning is not a tool observation. Queue only the
+                        # Mac validated read-only route selections, then they
+                        # re-enter this SAME pinned HTTP executor with new turn
+                        # fences. Never present planner guesses as scene facts.
+                        intents = result.get("tools")
+                        if (not isinstance(intents, list) or len(intents) > 3
+                                or result.get("untrusted_model_selection") is not True
+                                or result.get("model_can_arm_motors") is not False
+                                or any(
+                                    not isinstance(planned, dict)
+                                    or not isinstance(planned.get("route"), str)
+                                    or planned.get("route") not in allowed
+                                    or not isinstance(planned.get("payload"), dict)
+                                    or (planned["route"] == "voice-context"
+                                        and not _valid_intent_payload(
+                                            _INTENT_RULES["voice-context"],
+                                            planned["payload"],
+                                        ))
+                                    for planned in intents
+                                )
+                                or len({p["route"] for p in intents}) != len(intents)):
+                            # Never partially accept a malformed agent plan,
+                            # even if another layer already validates it.
                             self.native_readonly_tools_dropped += 1
-                            # The operator's spoken intent selected this
-                            # read-only route, but capacity prevented its
-                            # execution. Report an incomplete answer instead
-                            # of silently speaking the routes that did fit.
-                            self._readonly_capacity_exceeded = (
-                                epoch, request_turn,
-                            )
-                            self._readonly_requests.add(key)
-                    continue
-                # A successful authenticated Mac call is still a completed
-                # HTTP tool invocation even when a minimal response yields no
-                # safe fact for spoken grounding. Preserve the established
-                # completion and context wakeup semantics for callers.
-                self.native_readonly_tools_completed += 1
-                self._context_wakeup.set()
-                fact = native_grounded_fact(route, result)
-                if fact is not None:
-                    if route == "aux-status" and aux_check_excluding_power(self._tool_question):
-                        fact = strip_expired_fuel_from_fact(fact)
-                    facts[index] = fact
-                    fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
-                    if fuel_age_ms is not None and (route != "aux-status" or "fuel_gauge" in fact):
-                        samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
-                        samples[id(fact)] = fact, (fuel_age_ms / 1000.0, started_mono, started_cont)
-                    if route == "aux-status":
-                        bmp = fact.get("bmp280")
-                        if bmp is not None:
-                            # Subtract integer milliseconds before converting to the clock's units.
-                            remaining = (2000 - result["bmp280"]["age_ms"]) / 1000
-                            samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
-                            samples[id(bmp)] = bmp, (remaining, started_mono, started_cont)
-                        elif "bmp280" in result or re.search(
-                            r"\b(?:pressure|bmp280)\b", self._tool_question, re.I,
-                        ):
-                            fact["bmp280"] = {"available": False}
-                        nose = requested_nose_reading(self._tool_question, result)
-                        if nose is None:
                             continue
-                        fact["as5600_nose"] = nose
-                        if "raw" in nose:
-                            samples = self._turn_sample_times.setdefault((epoch, request_turn), {})
-                            samples[id(nose)] = (
-                                nose, (nose["source_age_ms"] / 1000, started_mono, started_cont),
+                        for subindex, planned in enumerate(intents):
+                            route, payload = planned["route"], planned["payload"]
+                            slot = route
+                            if route == "voice-context" and payload:
+                                slot += ":" + payload["question"].strip()
+                            key = (slot, "__semantic_planner__")
+                            if key in self._readonly_requests:
+                                continue
+                            try:
+                                child = (route, payload, epoch, request_turn)
+                                self._readonly_queue.put_nowait(child)
+                                reads.planned[slot] = child, (positions[index][0], subindex)
+                                self._readonly_requests.add(key)
+                            except asyncio.QueueFull:
+                                self.native_readonly_tools_dropped += 1
+                                # The operator's spoken intent selected this
+                                # read-only route, but capacity prevented its
+                                # execution. Report an incomplete answer instead
+                                # of silently speaking the routes that did fit.
+                                self._readonly_capacity_exceeded = (
+                                    epoch, request_turn,
+                                )
+                                self._readonly_requests.add(key)
+                        continue
+                    # A successful authenticated Mac call is still a completed
+                    # HTTP tool invocation even when a minimal response yields no
+                    # safe fact for spoken grounding. Preserve the established
+                    # completion and context wakeup semantics for callers.
+                    self.native_readonly_tools_completed += 1
+                    self._context_wakeup.set()
+                    fact = native_grounded_fact(route, result)
+                    if fact is not None:
+                        if route == "aux-status" and aux_check_excluding_power(
+                            self._tool_question
+                        ):
+                            fact = strip_expired_fuel_from_fact(fact)
+                        facts[index] = fact
+                        fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
+                        if fuel_age_ms is not None and (
+                            route != "aux-status" or "fuel_gauge" in fact
+                        ):
+                            samples = self._turn_sample_times.setdefault(
+                                (epoch, request_turn), {},
                             )
-                elif route != "plan-readonly":
-                    # Do not voice the unqualified payload. A valid sibling
-                    # fact may only accompany an explicit unavailable clause.
-                    rejected_routes[index] = route
+                            samples[id(fact)] = (
+                                fact,
+                                (fuel_age_ms / 1000.0, started_mono, started_cont),
+                            )
+                        if route == "aux-status":
+                            bmp = fact.get("bmp280")
+                            if bmp is not None:
+                                remaining = (2000 - result["bmp280"]["age_ms"]) / 1000
+                                samples = self._turn_sample_times.setdefault(
+                                    (epoch, request_turn), {},
+                                )
+                                samples[id(bmp)] = (
+                                    bmp, (remaining, started_mono, started_cont),
+                                )
+                            elif "bmp280" in result or re.search(
+                                r"\b(?:pressure|bmp280)\b", self._tool_question, re.I,
+                            ):
+                                fact["bmp280"] = {"available": False}
+                            nose = requested_nose_reading(self._tool_question, result)
+                            if nose is None:
+                                continue
+                            fact["as5600_nose"] = nose
+                            if "raw" in nose:
+                                samples = self._turn_sample_times.setdefault(
+                                    (epoch, request_turn), {},
+                                )
+                                samples[id(nose)] = (
+                                    nose,
+                                    (nose["source_age_ms"] / 1000, started_mono, started_cont),
+                                )
+                    elif route == "plan-readonly":
+                        facts[index] = {
+                            "source": "mac_semantic_planner_unavailable",
+                            "route": "plan-readonly",
+                            "available": False,
+                            "physical_action_verified": False,
+                        }
+                    else:
+                        # Do not voice the unqualified payload. A valid sibling
+                        # fact may only accompany an explicit unavailable clause.
+                        rejected_routes[index] = route
             if not current():
                 return []
             for index, route in rejected_routes.items():
@@ -2687,10 +2871,14 @@ class NativeOmniSession:
                 reads.outcomes[positions[index]] = fact
             return reads.facts()
         finally:
-            for task in tasks:
+            if waiter_task is not None and not waiter_task.done():
+                waiter_task.cancel()
+                await asyncio.gather(waiter_task, return_exceptions=True)
+            for task in pending_tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
 
     async def _readonly_tool_worker(self) -> None:
         """Coalesce related ASR clauses and semantic planner tools before speech.
@@ -2738,6 +2926,9 @@ class NativeOmniSession:
                         if item[0] == "look":
                             look_index = len(batch)
                         batch.append(item)
+                    reads._watch_queue = True
+                    carry_list: list[tuple] = []
+                    reads._carry_out = carry_list
                     pending = asyncio.create_task(self._run_readonly_batch(batch, reads=reads))
                     self._readonly_inflight = pending
                     try:
@@ -2754,6 +2945,13 @@ class NativeOmniSession:
                     finally:
                         if self._readonly_inflight is pending:
                             self._readonly_inflight = None
+                    if carry_list:
+                        candidate = carry_list[0]
+                        if candidate[2:] != (epoch, request_turn):
+                            carry = candidate
+                            break
+                        first = candidate
+                        continue
                     if (self.closed or epoch != self._generation
                             or request_turn != self._readonly_turn):
                         break
@@ -3107,6 +3305,7 @@ class NativeOmniSession:
                       and _overlap_arbiter.is_expired_pending(
                           self._active_overlap_key,
                           now=self._last_human_speech_at,
+                          now_continuous=_preroll_continuous_time(),
                       )):
                     await self._handle_overlap_deadline(self._active_overlap_key)
             jpeg, age, receipt = None, None, None
@@ -3207,7 +3406,7 @@ class NativeOmniSession:
     async def _receive_model(self) -> None:
         terminal_response: tuple[int, str] | None = None
         async for message in self._socket:
-            if self.closed:
+            if self.closed or self.check_response_stall():
                 break
             if message.type != aiohttp.WSMsgType.TEXT:
                 raise RuntimeError("Unexpected native omni media frame")
@@ -3242,6 +3441,7 @@ class NativeOmniSession:
             if (kind == "response.created" and self.wire.response_id is not None
                     and self.wire.response_id != previous_response
                     and self._tool_speech_turn is None):
+                self._response_progress_at = time.monotonic()
                 self._voice_timing.native_started = (
                     self.wire.response_id, self._generation, time.monotonic(),
                 )
@@ -3290,6 +3490,8 @@ class NativeOmniSession:
                 # Refresh the next model turn from the same Mac evidence
                 # owner. Never await tool/context HTTP in audio reception.
                 self._context_wakeup.set()
+            if kind == "response.done" and event.get("response_id") == self.wire.response_id:
+                self._response_progress_at = None
             if (self._tool_speech_turn ==
                     (self._generation, self._readonly_turn)
                     and kind in ("response.output_audio.delta", "response.done")):
@@ -3297,6 +3499,7 @@ class NativeOmniSession:
                 # its ungrounded competing answer to this same human turn.
                 continue
             if kind == "response.output_audio.delta" and pcm is not None:
+                self._response_progress_at = time.monotonic()
                 self.model_chunks += 1
                 try:
                     self._enqueue_outgoing_nowait(pcm.response_id, pcm.pcm24k)
@@ -3345,6 +3548,7 @@ class NativeOmniSession:
             decision, committed = _overlap_arbiter.resolve(
                 overlap_key,
                 now=time.monotonic(),
+                now_continuous=_preroll_continuous_time(),
                 transcript=heard,
                 robot_speaking=bool(
                     getattr(self.conn, "client_is_speaking", False)
@@ -3935,6 +4139,7 @@ class NativeOmniSession:
     def _invalidate_local_head(self) -> None:
         """Retire local output, tool and camera work on every onset."""
         self._clear_overlap_state(retire_active=True)
+        self._response_progress_at = None
         self._generation += 1
         self._policy_revision += 1
         self._clear_head_playback()
@@ -4624,7 +4829,7 @@ async def flush_head(
     session: NativeOmniSession, *, force: bool = False, retain_uncertain: bool = False,
 ) -> None:
     """Bound urgent XIAO STOP; preserve fleet ownership on uncertain delivery."""
-    global _output_owner, _output_owner_unverified
+    global _output_owner, _output_owner_unverified, _stop_trace_record_failures
     if not force and not session.conn.client_is_speaking:
         return
     import desk_robot_bridge as bridge
@@ -4693,7 +4898,7 @@ async def flush_head(
                     )
                 )
             except Exception:
-                pass
+                _stop_trace_record_failures += 1
 
 
 def preempt_others_for_human(source_device: str):
@@ -5014,13 +5219,26 @@ def route_audio(conn, pcm_frame: bytes, have_voice: bool) -> bool:
     if buf is not None:
         if buf.onset_committed and not getattr(conn, "microphone_privacy_muted", False):
             conn_id, robot_id, consent_epoch = _preroll_scope(conn, device)
+            try:
+                params = inspect.signature(session.queue_mic).parameters
+            except (TypeError, ValueError):
+                params = {}
             for staged in buf.drain_ordered(
                 time.monotonic(),
+                now_continuous=_preroll_continuous_time(),
                 connection_id=conn_id,
                 robot_id=robot_id,
                 consent_epoch=consent_epoch,
             ):
-                session.queue_mic(staged.pcm, staged.have_voice)
+                if "captured_at" in params:
+                    session.queue_mic(
+                        staged.pcm,
+                        staged.have_voice,
+                        captured_at=staged.captured_at,
+                        captured_continuous_at=staged.captured_continuous_at,
+                    )
+                else:
+                    session.queue_mic(staged.pcm, staged.have_voice)
         else:
             buf.clear("uncommitted_lease_release")
     session.queue_mic(pcm_frame, have_voice)

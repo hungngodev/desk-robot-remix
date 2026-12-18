@@ -1766,3 +1766,100 @@ async def test_native_overlap_external_speaker_two_robots_preroll_and_retired_ca
             scheduler1.await_retired("r1-t1"),
             scheduler2.await_retired("r2-t0"),
         )
+
+
+def test_proactive_bid_cancel_neutral_normalizes_reason_and_tracks_counts():
+    from desk_robot.brain_arbiter import ProactiveBidTracker
+
+    tracker = ProactiveBidTracker()
+    for bid_id in ("b1", "b2", "b3"):
+        tracker.record_bid(
+            bid_id=bid_id, robot_id="robot-01", category="scene", generation=1,
+            response_seeking=True, delivery_confirmed=True,
+            voice_monitored=True, user_present=True, issued_at=10.0,
+        )
+    assert tracker.cancel_neutral("b1", reason="intentional_silence") is True
+    assert tracker.cancel_neutral("b2", reason="revoked_fence") is True
+    assert tracker.cancel_neutral("b3", reason="free-form-text") is True
+    assert tracker.cancel_neutral("b1", reason="intentional_silence") is False
+    assert tracker.cancel_neutral("missing", reason="intentional_silence") is False
+    assert tracker.neutral_outcome_summary() == {
+        "counts": {"intentional_silence": 1, "revoked_fence": 1, "unknown": 1},
+        "last_reason": "unknown",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stop_trace_recorder_failures_increment_counters_without_blocking(monkeypatch):
+    native, bridge = _load_native(monkeypatch, bridge=_load_bridge(monkeypatch))
+    session, conn, sent = _make_overlap_test_session(native, bridge)
+
+    def broken_record(_trace):
+        raise RuntimeError("trace store down")
+
+    monkeypatch.setattr(native._stop_latency_recorder, "record", broken_record)
+    monkeypatch.setattr(bridge._bridge_stop_latency_recorder, "record", broken_record)
+    before_native = native._stop_trace_record_failures
+    before_bridge = bridge._bridge_stop_trace_record_failures
+
+    await native.flush_head(session, force=True)
+    await bridge._send_urgent_flush_stop(conn, native)
+
+    assert len(sent) >= 2
+    assert native._stop_trace_record_failures == before_native + 1
+    assert bridge._bridge_stop_trace_record_failures == before_bridge + 1
+    assert native.status("mac-01")["stop_trace_record_failures"] == before_native + 1
+
+
+def test_overlap_arbiter_expires_across_continuous_sleep_when_monotonic_freezes():
+    arbiter = OverlapDecisionArbiter(max_pending_s=0.45)
+    k1 = OverlapKey("conn-1", "robot-01", output_generation=1, candidate_generation=1)
+    assert arbiter.begin_overlap(k1, now=10.0, now_continuous=100.0) == "pending_overlap"
+    assert arbiter.resolve(
+        k1, now=10.1, now_continuous=100.1, transcript="uh-huh", robot_speaking=True,
+    ) == ("backchannel", False)
+    assert arbiter.suppress_unsolicited_p3("robot-01", now=10.2, now_continuous=100.4) is True
+    assert arbiter.suppress_unsolicited_p3("robot-01", now=10.2, now_continuous=120.0) is False
+
+    k2 = OverlapKey("conn-1", "robot-01", output_generation=1, candidate_generation=2)
+    assert arbiter.begin_overlap(k2, now=11.0, now_continuous=200.0) == "pending_overlap"
+    assert arbiter.is_expired_pending(k2, now=11.1, now_continuous=201.0) is True
+
+
+def test_preroll_expires_across_continuous_sleep_and_route_audio_forwards_stamps(monkeypatch):
+    buf = MicPreRollBuffer(max_age_s=1.5)
+    pcm = b"\x11" * 1920
+    assert buf.stage_frame(
+        pcm, have_voice=False, captured_at=10.0, captured_continuous_at=100.0,
+        seq=0, connection_id="c1", robot_id="robot-01", consent_epoch=1, now=10.1,
+    )
+    assert buf.commit_onset(
+        10.2, now_continuous=100.2, connection_id="c1", robot_id="robot-01", consent_epoch=1,
+    )
+    assert buf.drain_ordered(
+        10.3, now_continuous=102.0, connection_id="c1", robot_id="robot-01", consent_epoch=1,
+    ) == []
+
+    native, bridge = _load_native(monkeypatch, bridge=_load_bridge(monkeypatch))
+    monkeypatch.setenv("DESK_ROBOT_OMNI_ROBOTS", "robot-01")
+    session, conn, _ = _make_overlap_test_session(native, bridge)
+    mono, cont = [50.0], [500.0]
+    monkeypatch.setattr(native, "time", SimpleNamespace(
+        monotonic=lambda: mono[0], monotonic_ns=lambda: int(mono[0] * 1_000_000_000),
+    ))
+    monkeypatch.setattr(native, "continuous_monotonic", lambda: cont[0])
+    forwarded = []
+    monkeypatch.setattr(
+        session, "queue_mic",
+        lambda frame, voice, *, captured_at=None, captured_continuous_at=None: forwarded.append(
+            (frame, voice, captured_at, captured_continuous_at)
+        ) or True,
+    )
+    bridge.lease_ids = frozenset({"mac-02"})
+    bridge.lease_until = 50.2
+    assert native.route_audio(conn, pcm, True) is True
+    assert native.mark_human_onset_for_preroll("mac-01") is True
+    mono[0] = 50.3
+    cont[0] = 500.3
+    assert native.route_audio(conn, b"\x22" * 1920, True) is True
+    assert [(item[2], item[3]) for item in forwarded] == [(50.0, 500.0), (None, None)]
