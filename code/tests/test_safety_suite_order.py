@@ -1,9 +1,11 @@
 """Check the order harness with real pytest processes and synthetic suites."""
 
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,3 +91,39 @@ def test_safety_order_harness_does_not_mask_failed_permutations(
         f"{label}: pytest exit {code}"
         for label, code in zip(("baseline", "reverse", "seed=1461"), expected_codes, strict=True)
     ]
+
+
+@pytest.mark.parametrize(("fault", "failed_index", "diagnostic"), [
+    ("timeout", 0, "baseline: pytest timed out after 900s"),
+    ("launch", 1, "reverse: could not run pytest: fixture launch error"),
+])
+def test_safety_order_harness_reports_unattempted_orders(
+    tmp_path, monkeypatch, capsys, fault, failed_index, diagnostic,
+):
+    verify = runpy.run_path(str(SCRIPT))["verify"]
+    orders = (("baseline", ["a.py"]), ("reverse", ["b.py"]), ("seed=1461", ["c.py"]))
+    calls = []
+
+    def run(command, *, cwd, env, check, timeout):
+        assert (cwd, check, timeout) == (tmp_path, False, 900)
+        assert "PYTEST_ADDOPTS" not in env
+        calls.append(command[-1])
+        if len(calls) <= failed_index:
+            return subprocess.CompletedProcess(command, 4)
+        if fault == "timeout":
+            raise subprocess.TimeoutExpired(command, timeout)
+        raise OSError("fixture launch error")
+
+    monkeypatch.setitem(verify.__globals__, "suite_orders", lambda _: orders)
+    monkeypatch.setitem(verify.__globals__, "subprocess", SimpleNamespace(
+        run=run, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k ignored")
+    assert verify(tmp_path) == 1
+    assert calls == [files[0] for _, files in orders[:failed_index + 1]]
+    out, err = capsys.readouterr()
+    assert [line for line in out.splitlines() if ": pytest exit " in line] == (
+        ["baseline: pytest exit 4"] if failed_index else []
+    )
+    unattempted = ", ".join(label for label, _ in orders[failed_index + 1:])
+    assert err.splitlines() == [diagnostic, f"Unattempted test orders: {unattempted}"]
