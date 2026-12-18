@@ -440,7 +440,7 @@ def _recent_memory_context(
             else f"{chronology}; confidence {entry.confidence:.2f}"
         )
         phrase = (
-            f"{memory_provenance_label(entry)}: {_clean(entry.summary, limit=110)}"
+            f"{memory_provenance_label(entry)}: {evidence_excerpt(entry.summary, limit=110)}"
             f" ({metadata})"
         )
         cost = len(phrase) + (2 if memory_parts else 0)
