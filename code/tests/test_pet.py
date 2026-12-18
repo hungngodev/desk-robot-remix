@@ -7108,6 +7108,49 @@ async def test_hardware_social_safety_requires_current_ready_receipt(fleet, tmp_
         await pet.close()
 
 
+@pytest.mark.parametrize("lagging", ["robot-01", "robot-02"])
+async def test_social_invitation_needs_both_ready_reports_after_sleep(
+    fleet, tmp_path, monkeypatch, lagging,
+):
+    from unittest.mock import AsyncMock
+
+    clock = [1000.0, 5000.0]
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, localtime=time.localtime,
+    ))
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: clock[1])
+    fleet.mode = "hardware"
+    fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_social_autonomy_enabled = True
+    owner, peer = "robot-01", "robot-02"
+    heads = {
+        rid: SimpleNamespace(status=AsyncMock(return_value={
+            "robot_id": rid, "safety": {"required": True, "ready": True, "fault": "none"},
+        }))
+        for rid in (owner, peer)
+    }
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, heads, chat, memory, KeyScene(), touch_interval=0.5)
+    try:
+        for rid in heads:
+            pet.states[rid].enabled = True
+            await pet._touch_from_body(rid, pet.states[rid].generation)
+        clock[0] += 0.1
+        clock[1] += 3.0  # poll interval plus the body status timeout
+        current = peer if lagging == owner else owner
+        await pet._touch_from_body(current, pet.states[current].generation)
+        assert pet._social_peer(owner, "nfc_tag", clock[0]) == peer
+        clock[1] += 0.001
+        assert pet._social_peer(owner, "nfc_tag", clock[0]) is None
+        await pet._touch_from_body(lagging, pet.states[lagging].generation)
+        assert pet._social_peer(owner, "nfc_tag", clock[0]) == peer
+    finally:
+        for rid in heads:
+            pet.states[rid].enabled = False
+        await pet.close()
+
+
 @pytest.mark.parametrize("faulted_robot", ["robot-01", "robot-02"])
 async def test_social_peer_rejects_faulted_participants(fleet, tmp_path, faulted_robot):
     fleet.fleet_text_sharing_enabled = True
