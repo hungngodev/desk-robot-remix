@@ -287,6 +287,8 @@ def _match_aux_status(
     # status or a visual guess. The pinned WROOM aux adapter validates raw
     # SHT41, BMP280, contact, NFC and proximity fields before they become
     # model context. Questions about HOW a sensor works are not live reads.
+    if re.fullmatch(r"how humid is it (?:near|around) you(?: right now)?", polite):
+        return {}
     if (re.match(
             r"^(?:check|read|show|tell(?: me)?|what|how|is|are)\b", polite)
             and re.search(

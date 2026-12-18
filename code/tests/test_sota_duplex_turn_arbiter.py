@@ -1638,6 +1638,71 @@ async def test_native_overlap_reconnect_revoke_regrant_and_timer_retirement(monk
         await scheduler.await_retired("t_regrant")
 
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("words", "reading"), [
+    ("What is your humidity reading?", "valid"),
+    ("How humid is it near you?", "valid"),
+    ("Hey Pip, how humid is it around you right now?", "valid"),
+    ("How humid is it near you?", "invalid"),
+    ("How humid is it around you?", "unavailable"),
+    ("How humid is it right now?", None),
+    ("How humid is it outside?", None),
+    ("How humid is it in the terrarium?", None),
+    ("How humid will it be near you tomorrow?", None),
+    ("How humid was it near you yesterday?", None),
+    ("How humid should it be near you?", None),
+])
+async def test_local_humidity_question_uses_measured_aux_read(monkeypatch, words, reading):
+    native, bridge = _load_native(monkeypatch, bridge=_load_bridge(monkeypatch))
+    session, conn, _ = _make_overlap_test_session(native, bridge)
+    conn.client_is_speaking = False
+    session._robot_name, session._fleet_pet_names = "Pip", ("Pip", "Dot")
+    calls = []
+
+    async def call(owner, route, payload):
+        assert owner is conn
+        calls.append((route, payload))
+        if reading == "unavailable":
+            return {"robot_id": "robot-01", "available": False}
+        return {
+            "robot_id": "robot-01", "power": {},
+            "climate": {
+                "valid": reading == "valid", "temp_centi": 2210,
+                "rh_centi": 4825, "age_ms": 40,
+            },
+        }
+
+    monkeypatch.setitem(sys.modules, "plugins_func.functions.desk_robot_tools", SimpleNamespace(
+        call=call,
+    ))
+    await _drive_overlap_utterance(session)
+    session._socket = _model_socket(native, [
+        {"type": "input_audio_buffer.committed", "item_id": "humid", "event": {"turn_id": 0}},
+        {"type": "conversation.item.input_audio_transcription.completed",
+         "item_id": "humid", "transcript": words},
+    ])
+    await session._receive_model()
+
+    batch = []
+    while not session._readonly_queue.empty():
+        batch.append(session._readonly_queue.get_nowait())
+    facts = await session._run_readonly_batch(batch)
+    await asyncio.gather(*tuple(session._pending_cancels))
+    if reading is None:
+        assert not calls and not facts and session._tool_speech_turn is None
+        return
+
+    assert calls == [("aux-status", {})]
+    [fact] = facts
+    if reading == "valid":
+        assert fact["source"] == "validated_wroom_raw_aux_not_calibrated"
+        assert fact["physical_acceptance_verified"] is False
+        assert fact["sht41"] == {"temp_centi": 2210, "humidity_centi": 4825, "age_ms": 40}
+    else:
+        assert fact["available"] is False and "sht41" not in fact
+
+
 @pytest.mark.asyncio
 async def test_native_overlap_external_speaker_two_robots_preroll_and_retired_candidate(
     monkeypatch,
