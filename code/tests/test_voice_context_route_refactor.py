@@ -217,6 +217,15 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
             assert "uncertain transcription" in receipts[-1]
         dialogue = ask("What did we discuss?")
         assert "Tuesday" in dialogue and "exercise 5" in dialogue and "case" not in dialogue
+        assert "summary_source" not in json.loads(dialogue)[0]["recollections"][0]
+        edited = "Practice violin exercise five."
+        assert store.correct_episode(pet, "pet-5", edited)
+        corrected = ask("What did we discuss?")
+        assert "exercise 5" not in corrected
+        reply, human = json.loads(corrected)[0]["recollections"]
+        assert reply["event_id"] == "pet-5" and reply["summary"] == edited
+        assert reply["summary_source"] == "Operator edit, not verbatim speech"
+        assert "summary_source" not in human
         for question in ("What did I say about my passport?", "What did I say about the?",
                          "What did I tell you about?"):
             assert "no_matching_retained_human_statement" in ask(question)
