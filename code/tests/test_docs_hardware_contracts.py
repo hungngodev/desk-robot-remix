@@ -411,7 +411,8 @@ ROOT_3 = Path(__file__).resolve().parents[2]
 
 
 def test_modular_head_guide_reconciles_paid_sense_and_pending_physical_gate():
-    guide = (ROOT_3 / "docs/guides/modular-head.md").read_text(encoding="utf-8")
+    guide_path = ROOT_3 / "docs/guides/modular-head.md"
+    guide = guide_path.read_text(encoding="utf-8")
     bom = json.loads(
         (ROOT_3 / "docs/hardware/bom.json").read_text(encoding="utf-8")
     )
@@ -447,8 +448,19 @@ def test_modular_head_guide_reconciles_paid_sense_and_pending_physical_gate():
     assert "At the November 6 firmware snapshot" in guide
     assert "2,503,664 bytes" in guide
     assert "0x2f0000-byte OTA slot check" in guide
-    assert "not a compile report for the current PR head" in guide
-    assert "Recheck the exact current ESP-IDF" in guide
+    evidence = guide.split("At the November 6 firmware snapshot", 1)[1].split("\n## ", 1)[0]
+    evidence = " ".join(evidence.split())
+    targets = set(re.findall(r"\[[^]\n]+\]\(([^()\s]+)\)", evidence))
+    workflow = "../../.github/workflows/host-verification.yml"
+    history = "https://github.com/hungngodev/desk-robot-remix/actions/workflows/host-verification.yml"
+    assert {workflow, history} <= targets
+    assert (guide_path.parent / workflow).resolve(strict=True) == (
+        ROOT_3 / ".github/workflows/host-verification.yml"
+    )
+    assert "source SHA matches `git rev-parse HEAD`" in evidence
+    assert "all five required jobs succeeded" in evidence
+    assert "XIAO Sense ESP-IDF 6.1 firmware compile" in evidence
+    assert all(event in evidence for event in ("PR head SHA", "push", "manual"))
 
 
 def test_modular_head_guide_rejects_conclusive_aec_overclaim():
