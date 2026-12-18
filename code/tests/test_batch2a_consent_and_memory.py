@@ -13,7 +13,7 @@ from desk_robot.api import create_app
 from desk_robot.api_readonly_planner import _PlanContext, _revalidate_context
 from desk_robot.aux import validate_aux
 from desk_robot.config import RobotConfig, Settings
-from desk_robot.controller import Coordinator
+from desk_robot.controller import Coordinator, Job
 from desk_robot.conversation import Conversation
 from desk_robot.conversation_consent import GroupContextConsent
 from desk_robot.dock_runtime import load_real_dock_calibration
@@ -357,7 +357,9 @@ def test_tool_stop_preserves_fleet_latch_while_operator_stop_recovers(monkeypatc
     with TestClient(app) as client:
         coord = app.state.runtime.coordinator
         coord._fleet_motion_owner = "latched-job"
-        coord.jobs["latched-job"] = SimpleNamespace(id="latched-job", robot_id="robot-01")
+        coord.jobs["latched-job"] = Job(
+            "latched-job", "robot-01", "exploration", state="failed", _terminal_stop="unconfirmed",
+        )
         task = Mock(done=lambda: True)
         coord.tasks["latched-job"] = task
         coord._motion_children["latched-job"] = ()
