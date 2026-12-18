@@ -267,8 +267,43 @@ def test_private_side_capture_requires_real_preflight_identity(tmp_path):
     assert not output.exists()
 
 
+@pytest.mark.parametrize("option,value", [
+    ("--interval", "nan"), ("--interval", "inf"),
+    ("--interval", "0.049"), ("--interval", "2.001"),
+    ("--firmware-commit", " "), ("--firmware-commit", "x" * 129),
+    ("--mount-id", " "), ("--mount-id", "x" * 129),
+    ("--surface-condition", " "), ("--surface-condition", " " + "x" * 129 + " "),
+])
+async def test_side_capture_cli_rejects_before_setup(monkeypatch, tmp_path, capsys, option, value):
+    output = tmp_path / "side.jsonl"
+    options = {
+        "--robot": "robot-01", "--firmware-commit": "flash", "--mount-id": "mount",
+        "--output": str(output), option: value,
+    }
+    monkeypatch.setattr(sys, "argv", [
+        "capture_side_ranges.py", *(f"{k}={v}" for k, v in options.items()),
+    ])
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Invalid options reached capture setup")
+
+    main = capture["main"]
+    monkeypatch.setitem(main.__globals__, "preflight_private_output", unexpected)
+    monkeypatch.setitem(main.__globals__, "_operator_status_client", unexpected)
+    monkeypatch.setattr("builtins.input", unexpected)
+    with pytest.raises(SystemExit) as exc:
+        await main()
+    captured = capsys.readouterr()
+    assert exc.value.code == 2 and not captured.out
+    assert option in captured.err.splitlines()[-1]
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("interval,tag", [
+    (None, None), ("0.05", " x "), ("2", " " + "x" * 128 + " "),
+])
 async def test_side_capture_main_ignores_ambient_proxy_and_keeps_private_output(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, interval, tag,
 ):
     # Exercise the real operator CLI construction, without an actual robot.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
@@ -276,11 +311,14 @@ async def test_side_capture_main_ignores_ambient_proxy_and_keeps_private_output(
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "operator-private-demo-token")
     output = tmp_path / "side-physical-provenance.jsonl"
-    monkeypatch.setattr(sys, "argv", [
+    argv = [
         "capture_side_ranges.py", "--robot", "robot-01",
-        "--firmware-commit", "flash-sha", "--mount-id", "measured-mount",
+        "--firmware-commit", tag or "flash-sha", "--mount-id", tag or "measured-mount",
         "--output", str(output),
-    ])
+    ]
+    if interval is not None:
+        argv.extend(["--interval", interval, "--surface-condition", tag])
+    monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr("builtins.input", lambda _: "")
     recorded = {}
     main = capture["main"]
