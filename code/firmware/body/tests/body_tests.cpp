@@ -1432,6 +1432,75 @@ void body_control_heartbeat_lease_boundary() {
   }
 }
 
+void uart_resync_urgent_only_after_truncated_frame() {
+  auto sign_str = [](std::uint32_t tx_id, const std::string& payload) {
+    const std::string body_str = "@" + std::to_string(tx_id) + ":" + payload;
+    const std::uint8_t crc_val =
+        desk_robot::uart_crc8(body_str.data(), body_str.size());
+    char tail[8]{};
+    std::snprintf(tail, sizeof(tail), "*%02X\n", static_cast<unsigned>(crc_val));
+    return body_str + tail;
+  };
+  const std::string status_full = sign_str(1U, "status");
+  const std::string drive_full = sign_str(2U, "drive 20 20 100");
+  // Drop LF (and earlier bytes) including trailing CR, across normal & wrap starts.
+  for (const std::uint32_t base :
+       {100U, std::numeric_limits<std::uint32_t>::max() - 5U}) {
+    for (const std::string& truncated_src : {status_full, drive_full}) {
+      for (std::size_t cut = 1U; cut < truncated_src.size(); ++cut) {
+        for (const char* urgent : {"stop", "halt"}) {
+          BodyControl body;
+          LineReceiver head(false, true);
+          const std::string prefix = truncated_src.substr(0, cut);
+          const std::string full =
+              prefix + sign_str(9U, urgent);
+          auto replies = frame(body, head, full, base);
+          CHECK(replies.size() == 1U);
+          CHECK(replies[0] == (std::string("OK ") + urgent));
+          CHECK(head.last_tx_id() == 9U);
+          // Non-urgent framed command appended to a cut prefix MUST NOT dispatch.
+          const std::string bad_follow = prefix + sign_str(10U, "arm");
+          auto bad_replies = frame(body, head, bad_follow, base + 1U);
+          CHECK(bad_replies.size() == 1U);
+          CHECK(bad_replies[0] == "ERR input resync_urgent_only");
+          CHECK(!body.state().armed);
+        }
+      }
+    }
+    // Truncated prefix ending with CR immediately followed by framed STOP recovers.
+    {
+      BodyControl body;
+      LineReceiver head(false, true);
+      std::string prefix = status_full.substr(0, status_full.size() - 1U) + '\r';
+      auto replies = frame(body, head, prefix + sign_str(11U, "stop"), base);
+      CHECK(replies.size() == 1U && replies[0] == "OK stop");
+      CHECK(head.last_tx_id() == 11U);
+    }
+    // Timeout at 499/500/501 ms and overlong prefix still recover for STOP/HALT.
+    for (const std::uint32_t gap : {499U, 500U, 501U}) {
+      BodyControl body;
+      LineReceiver head(false, true);
+      char reply[desk_robot::kReplyCapacity]{};
+      CHECK(!head.feed('@', base, body, reply, sizeof(reply)));
+      CHECK(!head.feed('1', base, body, reply, sizeof(reply)));
+      const std::string urgent = sign_str(12U, "halt");
+      std::size_t done_count = 0U;
+      for (char ch : urgent) {
+        if (head.feed(ch, base + gap, body, reply, sizeof(reply))) ++done_count;
+      }
+      CHECK(done_count == 1U && std::string(reply) == "OK halt");
+      CHECK(head.last_tx_id() == 12U);
+    }
+    {
+      BodyControl body;
+      LineReceiver head(false, true);
+      std::string overlong = "@1:" + std::string(desk_robot::kMaxLineLength + 10U, 'x');
+      auto replies = frame(body, head, overlong + sign_str(13U, "stop"), base);
+      CHECK(replies.size() == 1U && replies[0] == "OK stop");
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1469,7 +1538,9 @@ int main(int argc, char** argv) {
       {"deterministic_stream_stress", deterministic_stream_stress},
       {"uart_frame_integrity_mutation_check", uart_frame_integrity_mutation_check},
       {"body_control_heartbeat_lease_boundary",
-       body_control_heartbeat_lease_boundary}};
+       body_control_heartbeat_lease_boundary},
+      {"uart_resync_urgent_only_after_truncated_frame",
+       uart_resync_urgent_only_after_truncated_frame}};
   int ran = 0;
   for (const auto& test : tests) {
     if (argc > 1 && std::strcmp(argv[1], test.first) != 0) continue;

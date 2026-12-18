@@ -600,6 +600,7 @@ class LineReceiver {
   std::uint32_t last_byte_ms_ = 0;
   std::uint32_t frame_started_ms_ = 0;
   bool frame_age_expired_ = false;
+  bool recovered_prefix_ = false;
 };
 
 }  // namespace desk_robot
