@@ -4065,28 +4065,35 @@ class PetController:
                             continue
                         # An observation that has expired while queued for
                         # another robot's VLM must never start inference.
-                        remaining = self.max_observation_age - (
-                            time.monotonic() - received
-                        )
-                        if remaining <= 0:
+                        age = PetController._observation_age_s(received, camera_cont)
+                        if age is None or age >= self.max_observation_age:
                             state.stale_camera_events += 1
                             continue
+                        remaining = self.max_observation_age - age
+
                         def admit_comparison(
                             admitted_received=received,
+                            admitted_continuous=camera_cont,
                             admitted_hub=hub_generation,
                             admitted_preemption=preemption_epoch,
                             grant_valid=current_camera_grant,
                         ) -> bool:
                             now = time.monotonic()
-                            return (
+                            if not (
                                 state.enabled and state.generation == generation
                                 and not self._closed and grant_valid()
                                 and admitted_preemption == self._vision_preemption_epoch
                                 and not self._direct_vision_requests
                                 and self._camera_generation_current(robot_id, admitted_hub)
                                 and not self._human_active_in_fleet(now)
-                                and 0 <= now - admitted_received <= self.max_observation_age
+                            ):
+                                return False
+                            elapsed = PetController._observation_age_s(
+                                admitted_received, admitted_continuous, now_monotonic=now,
                             )
+                            if elapsed is None or elapsed >= self.max_observation_age:
+                                raise TimeoutError("Proactive scene comparison expired")
+                            return True
 
                         async def bounded_comparison(
                             previous=previous, jpeg=jpeg, remaining=remaining,
