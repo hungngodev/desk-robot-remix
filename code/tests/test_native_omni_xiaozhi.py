@@ -1303,6 +1303,67 @@ async def test_native_passive_speech_budget_is_shared_across_pets(
     )
 
 
+@pytest.mark.parametrize("boundary", ["start", "packet"])
+@pytest.mark.parametrize("reply", ["passive", "direct", "tool", "unchanged", "budget"])
+async def test_native_passive_priority_at_send_lock(native, monkeypatch, boundary, reply):
+    module, bridge = native
+    bridge.robot_for_device = lambda device: device.replace("mac-", "robot-")
+    session = _fleet_read_session(native, "speaker")
+    peer = _fleet_read_session(native, "peer", "mac-02")
+    module._sessions.update({session.device: session, peer.device: peer})
+    writes = []
+
+    async def record(packet):
+        writes.append(json.loads(packet)["state"] if isinstance(packet, str) else packet)
+
+    session.conn.websocket.send = record
+    if reply == "tool":
+        session._tool_speech_turn = (0, 0)
+        session._tool_audio_response_id = "answer"
+    else:
+        session.wire.response_id = "answer"
+    if reply == "direct":
+        session._direct_reply_available = True
+        session._last_human_speech_at = time.monotonic()
+
+    async def start():
+        return await session._send_device_state("start", 0, response_id="answer")
+
+    if boundary == "packet":
+        assert await start()
+    lock = session._device_send_lock
+    waiting, acquire = asyncio.Event(), lock.acquire
+
+    async def observe():
+        waiting.set()
+        return await acquire()
+
+    async with lock:
+        monkeypatch.setattr(lock, "acquire", observe)
+        task = asyncio.create_task(
+            start() if boundary == "start" else
+            session._send_device_opus(b"token", 0, response_id="answer")
+        )
+        await asyncio.wait_for(waiting.wait(), timeout=1)
+        assert module._output_owner == session.device
+        if reply == "budget":
+            module._last_passive_speech_started_at = time.monotonic()
+        elif reply != "unchanged":
+            peer._tool_speech_turn = (0, 0)
+        budget = module._last_passive_speech_started_at
+
+    allowed = reply != "passive" and not (reply == "budget" and boundary == "start")
+    assert await task is allowed
+    if boundary == "start" and not allowed:
+        assert writes == []
+        assert module._last_passive_speech_started_at == budget
+    else:
+        assert await session._send_device_state("stop", 0)
+        expected = [b"token"] if boundary == "packet" and allowed else []
+        assert writes == ["start", *expected, "stop"]
+    assert module._output_owner is None
+
+
 @pytest.mark.parametrize("passive", [True, False])
 @pytest.mark.parametrize("boundary", ["begin", "start", "opus"])
 async def test_mac_passive_admission_respects_pending_peer_tool(
