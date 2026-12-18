@@ -470,7 +470,7 @@ class HttpHead:
                 raise
 
     async def pose_status(self) -> PoseReceipt:
-        """Read authenticated v1 odometry without giving it any motion permit.
+        """Read v1 or v2 pose diagnostics without granting motion.
 
         Body timestamps are not Mac timestamps. The fence compares sample
         duration against receipt duration and requires a separate map anchor.

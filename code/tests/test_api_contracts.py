@@ -602,6 +602,22 @@ def _continuous():
     return fence, receipt
 
 
+@pytest.mark.parametrize("version,component", [(1, "unavailable"), (2, "valid")])
+def test_pose_response_distinguishes_wire_and_route_versions(monkeypatch, version, component):
+    fence = PoseFence("robot-01")
+    for seq in (1, 2):
+        packet = _packet(seq, v=version)
+        if version == 1:
+            del packet["heading_quality"], packet["xy_quality"]
+        now = 100.0 + seq / 10
+        receipt = fence.observe(packet, now)
+        data = _read(monkeypatch, fence, receipt, now + 0.05)
+        assert data["schema_version"] == 1
+        assert data["pose"]["v"] == version
+        assert data["pose"]["heading_quality"] == data["pose"]["xy_quality"] == component
+        assert data["local_odometry_continuous"] is (version == 2 and seq == 2)
+
+
 def test_pose_age_is_local_not_body_clock(monkeypatch):
     fence, receipt = _continuous()
     data = _read(monkeypatch, fence, receipt, 100.15)
