@@ -14,9 +14,12 @@ public:
     static constexpr uint64_t kRetryMs = 1000;
     static constexpr uint64_t kFadeStepMs = 1000;
 
+    // A subtitle or notice may disappear between power polls.
+    void NoteActivity() { idle_since_.reset(); }
+
     template <typename Apply>
     void Update(uint64_t now, bool can_rest, bool sleeping, Apply apply) {
-        if (!can_rest || (idle_since_ && now < *idle_since_)) idle_since_.reset();
+        if (!can_rest || (idle_since_ && now < *idle_since_)) NoteActivity();
         if (can_rest && !idle_since_) idle_since_ = now;
         auto mode = FacePanelMode::kAwake;
         if (idle_since_ && now - *idle_since_ >= kDimAfterMs) {
