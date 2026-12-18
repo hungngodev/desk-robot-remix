@@ -304,8 +304,11 @@ def _validate_proximity(proximity: dict[str, Any]) -> None:
     if (not is_uint(proximity.get("raw"), 255)
             or not _bool(proximity.get("valid"))
             or ("saturated" in proximity and not _bool(proximity["saturated"]))
+            or ("seq" in proximity and not is_uint(proximity["seq"], 0xffffffff))
+            or ("age_ms" in proximity and not is_uint(proximity["age_ms"], 0xffffffff))
             or not is_uint(proximity.get("gesture"), 4)
             or not is_uint(proximity.get("gesture_events"), 0xffffffff)
+            or ("g_age_ms" in proximity and not is_uint(proximity["g_age_ms"], 0xffffffff))
             or ("boot_id" in proximity and not is_uint(proximity["boot_id"], 0xffffffff))
             or proximity.get("physically_qualified") is not False):
         raise ValueError("Invalid APDS9960 source")

@@ -392,6 +392,32 @@ void clock_rollover_matches_normal_clock() {
     CHECK(normal.rate_milli_steps_per_second() == wrapped.rate_milli_steps_per_second());
   }
 }
+
+void record_commit_enforces_post_gpio_spacing() {
+  StepperDrive drive;
+  const std::uint32_t base = 0xfffff000U;
+  const std::uint8_t first = drive.update(base, 40, true);
+  CHECK(first != 0 && drive.stepped_last_update());
+  drive.record_commit(base + 1500U); // simulate slow GPIO write completion
+  CHECK(!drive.stepped_last_update());
+  // Spin ramp up to steady speed; idle polls must NOT advance commit anchor.
+  std::uint32_t t = base + 2000U;
+  std::uint8_t cur = first;
+  for (int i = 0; i < 50; ++i) {
+    t += 10000U;
+    cur = drive.update(t, 40, true);
+    drive.record_commit(t + 500U);
+  }
+  // Confirm stepped_last_update stays false when interval has not elapsed.
+  const std::uint8_t held = drive.update(t + 1000U, 40, true);
+  CHECK(held == cur && !drive.stepped_last_update());
+  drive.record_commit(t + 1000U); // no-op when not stepped
+  // After steady interval minus prior commit shift, next step still waits full period from commit.
+  const auto period = 6250U;
+  CHECK(drive.update(t + 500U + period - 1U, 40, true) == held);
+  CHECK(drive.update(t + 500U + period, 40, true) != held);
+  CHECK(drive.stepped_last_update());
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -414,7 +440,8 @@ int main(int argc, char** argv) {
       {"microsecond_ramp_accumulates_without_rounding",
        microsecond_ramp_accumulates_without_rounding},
       {"telemetry_getters_preserve_drive_trace", telemetry_getters_preserve_drive_trace},
-      {"clock_rollover_matches_normal_clock", clock_rollover_matches_normal_clock}};
+      {"clock_rollover_matches_normal_clock", clock_rollover_matches_normal_clock},
+      {"record_commit_enforces_post_gpio_spacing", record_commit_enforces_post_gpio_spacing}};
   int ran = 0;
   for (const auto& test : tests) {
     if (argc > 1 && std::strcmp(argv[1], test.first) != 0) continue;

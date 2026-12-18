@@ -75,6 +75,14 @@ static void test_startup() {
   setup();
   CHECK(!ready && sensor.starts == 0 && Wire.ranges == 0);
   reset();
+  Wire.optional_probe_error = 5;
+  setup();
+  CHECK(!ready && Serial.last == "FAIL optional_mux_probe_or_bus");
+  reset();
+  Wire.optional_probe_error = 4;
+  setup();
+  CHECK(!ready && Serial.last == "FAIL optional_mux_probe_or_bus");
+  reset();
   Wire.optional_installed = true;
   Wire.extras = 1;
   setup();
@@ -96,16 +104,18 @@ static void test_optical_rejection() {
   CHECK(Serial.samples == 1 && Wire.results == 1 && Wire.clears == 1);
   Wire.interrupt_status = 0x18;
   next_poll();
-  CHECK(Serial.samples == 2 && Serial.valid == 0 && Wire.results == 1 && Wire.clears == 2);
+  CHECK(Serial.samples == 2 && Serial.valid == 0 && Serial.range_status == 255U &&
+        Wire.results == 1 && Wire.clears == 2);
   Wire.interrupt_status = 7;
   Wire.raw_status = 4;
   next_poll();
-  CHECK(Serial.samples == 3 && Serial.valid == 0 && ready);
+  CHECK(Serial.samples == 3 && Serial.valid == 0 && Serial.range_status == 4U && ready);
   Wire.interrupt_status = 7;
   Wire.raw_status = 11;
   Wire.signal = 31;
   next_poll();
-  CHECK(Serial.samples == 4 && Serial.valid == 0 && ready);
+  CHECK(Serial.samples == 4 && Serial.valid == 0 && Serial.range_status == 11U &&
+        Serial.signal_97 == 31U && ready);
   Wire.interrupt_status = 7;
   Wire.signal = 32;
   Wire.mm = 8190;

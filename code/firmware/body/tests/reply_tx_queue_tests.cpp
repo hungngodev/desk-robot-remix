@@ -391,5 +391,24 @@ int main() {
   }
   CHECK(framed_serial.sent == "OK stop\r\nstatus\r\n");
 
+  // Integrity-framed urgent STOP/HALT receipts retain distinct transaction IDs
+  // while allowing opposite emergency replacement under duplicate burst pressure.
+  desk_robot::ReplyTxQueue<256>integrity_urgent;
+  CHECK(integrity_urgent.enqueue_priority_line("@1:OK stop*1A",
+                                               desk_robot::UrgentReplyKind::Stop));
+  CHECK(integrity_urgent.enqueue_priority_line("@2:OK stop*2B",
+                                               desk_robot::UrgentReplyKind::Stop));
+  CHECK(integrity_urgent.enqueue_priority_line("@3:OK halt*3C",
+                                               desk_robot::UrgentReplyKind::Halt));
+  CHECK(!integrity_urgent.enqueue_priority_line("@4:OK stop*4D",
+                                                desk_robot::UrgentReplyKind::Stop));
+  CHECK(integrity_urgent.dropped() == 2);
+  FakeSerial int_serial;
+  while (integrity_urgent.pending()) {
+    int_serial.free = 128;
+    CHECK(integrity_urgent.drain(int_serial) > 0);
+  }
+  CHECK(int_serial.sent == "@1:OK stop*1A\r\n@3:OK halt*3C\r\n");
+
   std::cout << "PASS bounded independent WROOM UART reply queues with urgent stop receipts\n";
 }

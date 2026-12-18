@@ -629,10 +629,13 @@ static void check_ina226_math_overflow_rejection() {
   CHECK(wire.ina226_status_reads == status_reads + 1U);
   CHECK(wire.ina226_bus_reads == bus_reads);
   CHECK(wire.ina226_shunt_reads == shunt_reads);
+  const auto ovf_no_cvrf_now = sensors.readings().gauge;
+  CHECK(ovf_no_cvrf_now.monitor_fault == Ina226Fault::MathOverflow);
+  CHECK(!ovf_no_cvrf_now.monitor_valid && !ovf_no_cvrf_now.pack_current_valid);
+  CHECK(ovf_no_cvrf_now.monitor_sample_seq == baseline.monitor_sample_seq);
+  for (const auto fuel_limit = ms + 252U; ms < fuel_limit; ms += 12U)
+    sensors.poll(ms);
   const auto ovf_no_cvrf = sensors.readings().gauge;
-  CHECK(ovf_no_cvrf.monitor_fault == Ina226Fault::MathOverflow);
-  CHECK(!ovf_no_cvrf.monitor_valid && !ovf_no_cvrf.pack_current_valid);
-  CHECK(ovf_no_cvrf.monitor_sample_seq == baseline.monitor_sample_seq);
   CHECK(ovf_no_cvrf.fuel_valid && ovf_no_cvrf.fuel_sample_seq > fuel_seq);
 
   // Transport failure on Mask/Enable read must preserve last diagnostic and stay invalid.
@@ -641,10 +644,13 @@ static void check_ina226_math_overflow_rejection() {
   for (const auto limit = ms + 84U; ms < limit; ms += 12U) sensors.poll(ms);
   CHECK(wire.ina226_bus_reads == bus_reads);
   CHECK(wire.ina226_shunt_reads == shunt_reads);
+  const auto io_fail_now = sensors.readings().gauge;
+  CHECK(io_fail_now.monitor_fault == Ina226Fault::MathOverflow);
+  CHECK(!io_fail_now.monitor_valid && !io_fail_now.pack_current_valid);
+  CHECK(io_fail_now.monitor_sample_seq == baseline.monitor_sample_seq);
+  for (const auto fuel_limit = ms + 252U; ms < fuel_limit; ms += 12U)
+    sensors.poll(ms);
   const auto io_fail = sensors.readings().gauge;
-  CHECK(io_fail.monitor_fault == Ina226Fault::MathOverflow);
-  CHECK(!io_fail.monitor_valid && !io_fail.pack_current_valid);
-  CHECK(io_fail.monitor_sample_seq == baseline.monitor_sample_seq);
   CHECK(io_fail.fuel_valid && io_fail.fuel_sample_seq > fuel_seq);
 
   // Distinct clean 0x0008 conversion clears fault and advances sequence once.
@@ -1103,6 +1109,34 @@ static void check_max17048_rejected_payload_atomicity() {
   wire.fuel_soc_raw = 0x3400U;
   for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
   CHECK(g.fuel_valid && g.fuel_sample_seq > seq0 && g.cell_mv == 3680);
+
+  // #296: HIBRT disabled at boot; HibStat / mode-read failure rejects;
+  // rapid polls (< 250 ms) while valid do not mint new conversion seqs.
+  CHECK(wire.fuel_hibrt_raw == 0x0000U);
+  const auto seq1 = g.fuel_sample_seq;
+  const auto at1 = g.fuel_at_ms;
+  while (ms < at1 + 120U) {
+    sensors.poll(ms);
+    ms += 12U;
+  }
+  CHECK(g.fuel_valid && g.fuel_sample_seq == seq1 && g.fuel_at_ms == at1);
+  while (ms < at1 + 260U) {
+    sensors.poll(ms);
+    ms += 12U;
+  }
+  CHECK(g.fuel_valid && g.fuel_sample_seq > seq1 && g.fuel_at_ms >= at1 + 250U);
+
+  wire.fuel_mode_raw = 0x1000U; // HibStat set
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(!g.fuel_valid);
+  const auto hib_seq = g.fuel_sample_seq;
+  wire.fuel_mode_raw = 0x0000U;
+  wire.fail_fuel_mode_read = true;
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(!g.fuel_valid && g.fuel_sample_seq == hib_seq);
+  wire.fail_fuel_mode_read = false;
+  for (int i = 0; i < 7; ++i, ms += 12U) sensors.poll(ms);
+  CHECK(g.fuel_valid && g.fuel_sample_seq > hib_seq);
 }
 
 static void check_mcp_ipol_drift_and_reset() {

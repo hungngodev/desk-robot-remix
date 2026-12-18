@@ -33,7 +33,8 @@ struct Queue {
 };
 Queue queues[2];
 std::uint32_t now = 0, receive_cost = 0;
-int failed_start = -1;
+std::size_t last_install_bytes = 0;
+int failed_start = -1, failed_uninstall = -1;
 constexpr std::uint32_t kCode = 0xcb34ed12U;
 Packet packet(bool corrupt = false, std::uint32_t code = kCode) {
   Packet p{};
@@ -76,7 +77,9 @@ void check_matched(desk_robot::TerminalIr& ir, std::uint32_t expected_age) {
 void reset_fixture() {
   for (auto& q : queues) q = Queue{};
   now = receive_cost = 0;
+  last_install_bytes = 0;
   failed_start = -1;
+  failed_uninstall = -1;
 }
 // A regressed end clock can otherwise appear to be within the previous
 // poll's receipt window. Reject both candidates and require a clean drain.
@@ -286,8 +289,12 @@ void emit_mac_receipts(std::uint32_t code, unsigned side) {
 
 unsigned long millis() { return now; }
 esp_err_t rmt_config(const rmt_config_t*) { return ESP_OK; }
-esp_err_t rmt_driver_install(rmt_channel_t channel, std::size_t, int) {
-  queues[channel].installed = true;
+esp_err_t rmt_driver_install(rmt_channel_t channel, std::size_t bytes, int) {
+  auto& q = queues[channel];
+  CHECK(!q.installed);
+  CHECK(bytes >= 528U);
+  last_install_bytes = bytes;
+  q.installed = true;
   return ESP_OK;
 }
 esp_err_t rmt_get_ringbuf_handle(rmt_channel_t channel, RingbufHandle_t* handle) {
@@ -301,6 +308,7 @@ esp_err_t rmt_rx_stop(rmt_channel_t) { return ESP_OK; }
 esp_err_t rmt_driver_uninstall(rmt_channel_t channel) {
   auto& q = queues[channel];
   CHECK(!q.borrowed);
+  if (static_cast<int>(channel) == failed_uninstall) return 1;
   q.installed = false;
   q.pending.clear();
   return ESP_OK;
@@ -523,6 +531,25 @@ int main(int argc, char** argv) {
     pair(); poll(wrap, 0x12U); check_matched(wrap, 34);
     now = 0xb8U; check_matched(wrap, 200);
     now = 0xb9U; check_unmatched(wrap);
+    CHECK(last_install_bytes >= 1024U);
+    wrap.end();
+    CHECK(!queues[0].installed && !queues[1].installed);
+    {
+      desk_robot::TerminalIr scoped;
+      CHECK(scoped.begin(36, 39));
+      CHECK(queues[0].installed && queues[1].installed);
+    }
+    CHECK(!queues[0].installed && !queues[1].installed);
+    // Uninstall failure must keep ownership recorded so next begin/end retries safely.
+    {
+      desk_robot::TerminalIr stuck;
+      CHECK(stuck.begin(36, 39));
+      failed_uninstall = 1;
+      stuck.end();
+      CHECK(!queues[0].installed && queues[1].installed);
+      failed_uninstall = -1;
+    }
+    CHECK(!queues[0].installed && !queues[1].installed);
     std::cout << "PASS production RMT poll: queue cap, mixed arrivals, quarantine, "
                  "gap, drain cost, rollover, reset\n";
   } catch (const std::exception& e) {

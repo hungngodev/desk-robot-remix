@@ -430,7 +430,9 @@ void enforce_motor_heartbeat(bool advance) {
       (drive.left != 0 || drive.right != 0);
   if (advance) {
     // Only the full sensor loop can generate CPU heartbeat edges.
-    const bool pulse = motor_heartbeat.update(millis(), allow_heartbeat);
+    bool pulse = motor_heartbeat.update(millis(), allow_heartbeat);
+    if (pulse && !motor_heartbeat.check_authority(millis(), allow_heartbeat))
+      pulse = false;
     digitalWrite(body_pins::kDcHeartbeatPin, pulse ? HIGH : LOW);
   } else if (!motor_heartbeat.check_authority(millis(), allow_heartbeat)) {
     // UART/outputs must enforce a missed deadline or STOP without extending
@@ -494,11 +496,12 @@ void apply_outputs() {
   write_stepper(body_pins::kLeftStepperPins, 0);
   write_stepper(body_pins::kRightStepperPins, 0);
 #else
-  const std::uint32_t now_us = micros();
   write_stepper(body_pins::kLeftStepperPins,
-                left_stepper.update(now_us, state.left, state.armed));
+                left_stepper.update(micros(), state.left, state.armed));
+  left_stepper.record_commit(micros());
   write_stepper(body_pins::kRightStepperPins,
-                right_stepper.update(now_us, state.right, state.armed));
+                right_stepper.update(micros(), state.right, state.armed));
+  right_stepper.record_commit(micros());
 #endif
 #else
 #if DESK_ROBOT_FULL_SENSORS && !DESK_ROBOT_DC_HARDWARE_CUTOFF_QUALIFIED
@@ -679,11 +682,13 @@ void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
       // STOP/HALT already took effect before acknowledgement. Keep the
       // small final reply out of the normal status backlog without splicing
       // it into any JSON line that has begun transmitting.
-      const bool urgent_stop =
-          strcmp(reply, "OK halt") == 0 || strcmp(reply, "OK stop") == 0;
+      const auto urgent_kind =
+          strcmp(reply, "OK halt") == 0 ? desk_robot::UrgentReplyKind::Halt :
+          strcmp(reply, "OK stop") == 0 ? desk_robot::UrgentReplyKind::Stop :
+                                          desk_robot::UrgentReplyKind::None;
       if (receiver.finalize_reply(reply, sizeof(reply))) {
-        if (urgent_stop)
-          replies.enqueue_priority_line(reply);
+        if (urgent_kind != desk_robot::UrgentReplyKind::None)
+          replies.enqueue_priority_line(reply, urgent_kind);
         else
           replies.enqueue_line(reply);
       }
@@ -813,10 +818,13 @@ void setup() {
                       imu.gyro_address, imu.aux_address)) {
     Serial.println("WARN six_axis_sample_init_failed");
   }
-  Serial.printf("INFO imu_probe family=%u gyro_id=0x%02x aux_id=0x%02x unqualified",
-                static_cast<unsigned>(imu.family),
-                static_cast<unsigned>(imu.gyro_id),
-                static_cast<unsigned>(imu.aux_id));
+  Serial.printf(
+      "INFO imu_probe family=%u gyro_id=0x%02x gyro_addr=0x%02x aux_id=0x%02x aux_addr=0x%02x unqualified",
+      static_cast<unsigned>(imu.family),
+      static_cast<unsigned>(imu.gyro_id),
+      static_cast<unsigned>(imu.gyro_address),
+      static_cast<unsigned>(imu.aux_id),
+      static_cast<unsigned>(imu.aux_address));
   Serial.println();
   // Optional CAP1188 on mux 0x71 channel 0: prefer 0x29, accept 0x28
   // only after manufacturer and product ID checks on the isolated bus.

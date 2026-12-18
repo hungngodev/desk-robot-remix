@@ -36,9 +36,12 @@ class TwoWire {
   bool fail_dock_gpio = false;
   bool fail_fuel_register_read = false;
   bool fail_fuel_version_read = false;
+  bool fail_fuel_mode_read = false;
   std::uint16_t fuel_version = 0x0011U;
   std::uint16_t fuel_vcell_raw = 0xB400U;
   std::uint16_t fuel_soc_raw = 0x3200U;
+  std::uint16_t fuel_mode_raw = 0x0000U;
+  std::uint16_t fuel_hibrt_raw = 0x8030U;
   int fail_ina_read_register = -1;
   bool fail_sht_command = false;
   bool bmp_connected = false; // explicit opt-in; partial bus default omits BMP280
@@ -120,6 +123,7 @@ class TwoWire {
   bool fail_mcp_latch_readback = false;
   bool fail_mcp_direction_readback = false;
   bool fail_mcp_ipol_readback = false;
+  std::uint32_t mcp_olatb_delay_ms = 0;
   bool nfc_connected = false;
   bool nfc_tag_present = false;
   // One complete I2C ACK with a broken PN532 checksum, not a tag removal.
@@ -433,6 +437,7 @@ class TwoWire {
       register_pointers[pointer_key(current_address)] = register_address;
       if (current_address == 0x20 && outbound.size() == 2) {
         if (register_address == 0x15) {
+          if (mcp_olatb_delay_ms != 0U) fake_arduino_millis() += mcp_olatb_delay_ms;
           if ((mcp_olatb & 0x04U) == 0 && (outbound[1] & 0x04U) != 0)
             ++haptic_rising_edges;
           mcp_olatb = outbound[1];
@@ -467,6 +472,11 @@ class TwoWire {
         pending_sht = true;
       if (current_address == 0x48 && outbound.size() == 3 &&
           outbound[0] == 0x01) ads_config_high = outbound[1];
+      if (current_address == 0x36 && extras == 16 && outbound.size() == 3 &&
+          register_address == 0x0A) {
+        fuel_hibrt_raw = static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(outbound[1]) << 8) | outbound[2]);
+      }
       if (extras == 8 && bmp_connected && current_address == bmp_address &&
           outbound.size() == 2) {
         if (fail_bmp_config_write) return 4;
@@ -536,6 +546,8 @@ class TwoWire {
         register_address == fail_ina_read_register) return 0;
     if (fail_fuel_version_read && addr == 0x36 && extras == 16 &&
         register_address == 0x08) return 0;
+    if (fail_fuel_mode_read && addr == 0x36 && extras == 16 &&
+        register_address == 0x06) return 0;
     if (fail_fuel_register_read && addr == 0x36 && extras == 16 &&
         (register_address == 0x02 || register_address == 0x04)) return 0;
     if (addr == 0x70) {
@@ -634,6 +646,7 @@ class TwoWire {
       ++optional_gpio_reads;
       inbound = {static_cast<std::uint8_t>(optional_gpioB ^ mcp_ipolb)};
     } else if (addr == 0x20 && register_address == 0x15) {
+      if (mcp_olatb_delay_ms != 0U) fake_arduino_millis() += mcp_olatb_delay_ms;
       if (fail_mcp_latch_readback) return 0;
       inbound = {mcp_olatb};
     } else if (addr == 0x20 && register_address == 0x00) {
@@ -757,6 +770,12 @@ class TwoWire {
     else if (addr == 0x36 && extras == 16 && register_address == 0x08)
       inbound = {static_cast<std::uint8_t>(fuel_version >> 8),
                  static_cast<std::uint8_t>(fuel_version)};
+    else if (addr == 0x36 && extras == 16 && register_address == 0x06)
+      inbound = {static_cast<std::uint8_t>(fuel_mode_raw >> 8),
+                 static_cast<std::uint8_t>(fuel_mode_raw)};
+    else if (addr == 0x36 && extras == 16 && register_address == 0x0A)
+      inbound = {static_cast<std::uint8_t>(fuel_hibrt_raw >> 8),
+                 static_cast<std::uint8_t>(fuel_hibrt_raw)};
     else if (addr == 0x36 && extras == 16 && register_address == 0x02)
       inbound = {static_cast<std::uint8_t>(fuel_vcell_raw >> 8),
                  static_cast<std::uint8_t>(fuel_vcell_raw)};

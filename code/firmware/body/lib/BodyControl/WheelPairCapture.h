@@ -24,7 +24,8 @@ class WheelPairCapture {
     int left_delta = 0, right_delta = 0;
     std::uint32_t left_ms = 0, right_ms = 0;
     std::uint32_t left_seq = 0, right_seq = 0;
-    std::uint32_t skew_ms = 0, segment = 0, pair_seq = 0;
+    std::uint32_t skew_ms = 0, timing_uncertainty_ms = 0;
+    std::uint32_t segment = 0, pair_seq = 0;
   };
   bool configure(std::uint32_t measured_max_skew_ms) {
     // A real pair must be observed with a measured maximum latency skew.
@@ -68,8 +69,16 @@ class WheelPairCapture {
       return invalidate();
     if ((left_base || right_base) && (synchronized_ || left_new || right_new))
       return invalidate();
-    if (left_base) { baseline_[0] = true; baseline_ms_[0] = left.at_ms; }
-    if (right_base) { baseline_[1] = true; baseline_ms_[1] = right.at_ms; }
+    if (left_base) {
+      baseline_[0] = true;
+      baseline_ms_[0] = left.at_ms;
+      baseline_uncertainty_ms_[0] = left.acq_uncertainty_ms;
+    }
+    if (right_base) {
+      baseline_[1] = true;
+      baseline_ms_[1] = right.at_ms;
+      baseline_uncertainty_ms_[1] = right.acq_uncertainty_ms;
+    }
     if (!synchronized_) {
       if (left_new || right_new) return invalidate();
       // Baselines establish the start of each delta interval. Apply the
@@ -78,7 +87,9 @@ class WheelPairCapture {
         if (baseline_[i] && now_ms - baseline_ms_[i] > max_skew_ms_)
           return invalidate();
       if (!baseline_[0] || !baseline_[1]) return Result::Waiting;
-      if (skew(baseline_ms_[0], baseline_ms_[1]) > max_skew_ms_)
+      if (bounded_uncertainty(skew(baseline_ms_[0], baseline_ms_[1]),
+                              baseline_uncertainty_ms_[0],
+                              baseline_uncertainty_ms_[1]) > max_skew_ms_)
         return invalidate();
       if (!detail::advance_wheel_pair_counter(segment_)) return invalidate();
       synchronized_ = true;
@@ -87,18 +98,23 @@ class WheelPairCapture {
       if (pending_[0]) return invalidate(); // cannot silently skip ticks
       pending_[0] = true; pending_delta_[0] = left_delta;
       pending_ms_[0] = left.at_ms; pending_seq_[0] = left.sample_seq;
+      pending_uncertainty_ms_[0] = left.acq_uncertainty_ms;
     }
     if (right_new) {
       if (pending_[1]) return invalidate();
       pending_[1] = true; pending_delta_[1] = right_delta;
       pending_ms_[1] = right.at_ms; pending_seq_[1] = right.sample_seq;
+      pending_uncertainty_ms_[1] = right.acq_uncertainty_ms;
     }
     for (int i = 0; i < 2; ++i)
       if (pending_[i] && now_ms - pending_ms_[i] > max_skew_ms_)
         return invalidate();
     if (!pending_[0] || !pending_[1]) return Result::Waiting;
     const std::uint32_t delay = skew(pending_ms_[0], pending_ms_[1]);
-    if (delay > max_skew_ms_ || !detail::advance_wheel_pair_counter(pair_seq_))
+    const std::uint32_t total_uncertainty = bounded_uncertainty(
+        delay, pending_uncertainty_ms_[0], pending_uncertainty_ms_[1]);
+    if (delay > max_skew_ms_ || total_uncertainty > max_skew_ms_ ||
+        !detail::advance_wheel_pair_counter(pair_seq_))
       return invalidate();
     receipt_.valid = true;
     receipt_.left_delta = pending_delta_[0];
@@ -108,6 +124,7 @@ class WheelPairCapture {
     receipt_.left_seq = pending_seq_[0];
     receipt_.right_seq = pending_seq_[1];
     receipt_.skew_ms = delay;
+    receipt_.timing_uncertainty_ms = total_uncertainty;
     receipt_.segment = segment_;
     receipt_.pair_seq = pair_seq_;
     pending_[0] = pending_[1] = false;
@@ -120,6 +137,14 @@ class WheelPairCapture {
     const std::uint32_t ba = b - a;
     return ab < ba ? ab : ba; // bounded distance, including uint32 rollover
   }
+  static std::uint32_t bounded_uncertainty(std::uint32_t delay,
+                                           std::uint32_t u0,
+                                           std::uint32_t u1) {
+    const std::uint64_t sum =
+        static_cast<std::uint64_t>(delay) + u0 + u1;
+    return sum > 0xffffffffULL ? 0xffffffffU
+                               : static_cast<std::uint32_t>(sum);
+  }
   Result invalidate() {
     synchronized_ = false;
     baseline_[0] = baseline_[1] = false;
@@ -130,6 +155,7 @@ class WheelPairCapture {
   bool configured_ = false, synchronized_ = false;
   bool baseline_[2]{}, pending_[2]{};
   std::uint32_t max_skew_ms_ = 0, baseline_ms_[2]{};
+  std::uint32_t baseline_uncertainty_ms_[2]{}, pending_uncertainty_ms_[2]{};
   std::uint32_t pending_ms_[2]{}, pending_seq_[2]{};
   int pending_delta_[2]{};
   std::uint32_t segment_ = 0, pair_seq_ = 0;

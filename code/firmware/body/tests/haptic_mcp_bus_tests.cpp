@@ -529,6 +529,48 @@ int main() {
       CHECK(!s2.readings().haptic_busy);
     }
 
+    {
+      // #369: Post-I2C millis() across OLATB write/readback (including rollover)
+      // anchors completion, 250 ms pulse window, and 50 ms post-TurnOff tail.
+      TwoWire w3;
+      w3.dock_gpioA = 0x0C;
+      w3.optional_gpioB = 0x09;
+      w3.mcp_olatb_delay_ms = 20; // +20 ms write, +20 ms readback = +40 ms per action
+      fake_arduino_millis() = 0xffffffd0U;
+      desk_robot::AccessorySensors s3;
+      CHECK(s3.begin(w3));
+      CHECK(s3.request_haptic(fake_arduino_millis()));
+      std::uint32_t on_entry = 0;
+      for (int step = 0; step < 6 && w3.mcp_olatb == 0U; ++step) {
+        on_entry = fake_arduino_millis();
+        s3.poll(on_entry);
+        if (w3.mcp_olatb == 0U) fake_arduino_millis() += 12U;
+      }
+      // Poll entry was 0..48 after start; +40 ms I2C shifts completion forward.
+      const auto on_done = fake_arduino_millis();
+      CHECK(w3.mcp_olatb == 0x04U && on_done == on_entry + 40U);
+      CHECK(s3.haptic_busy(on_done) && s3.readings().haptic_busy);
+      // 16 ms after entry is only 16 - 40? TurnOff only after pulse window elapsed.
+      std::uint32_t off_entry = 0;
+      for (int step = 0; step < 10 && w3.mcp_olatb != 0U; ++step) {
+        fake_arduino_millis() += 12U;
+        off_entry = fake_arduino_millis();
+        s3.poll(off_entry);
+      }
+      const auto off_done = fake_arduino_millis();
+      CHECK(w3.mcp_olatb == 0x00U && off_done == off_entry + 40U);
+      CHECK(s3.haptic_busy(off_done + 49U));
+      // Busy clears only after both 250 ms from on_done and 50 ms from off_done.
+      const auto release_ms = (off_done - on_done >= 200U)
+          ? (off_done + 50U) : (on_done + 250U);
+      CHECK(s3.haptic_busy(release_ms - 1U));
+      CHECK(!s3.haptic_busy(release_ms));
+      fake_arduino_millis() = release_ms;
+      s3.poll(release_ms);
+      CHECK(!s3.readings().haptic_busy);
+      fake_arduino_millis() = 0;
+    }
+
     std::cout << "PASS guarded haptic register IO, dock-first, fault and mux\n";
   } catch (const std::exception& error) {
     std::cerr << "FAIL " << error.what() << '\n';

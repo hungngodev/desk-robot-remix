@@ -5,6 +5,8 @@
 #include <cstring>
 
 namespace desk_robot {
+enum class UrgentReplyKind : std::uint8_t { None = 0, Stop = 1, Halt = 2 };
+
 // Complete normal replies are buffered without heap allocation. A separate
 // pair of small urgent reply slots protects STOP/HALT acknowledgement from
 // saturated status JSON, without ever preempting a partially sent frame.
@@ -30,20 +32,23 @@ class ReplyTxQueue {
   // Called ONLY for a completed local STOP/HALT response, after the actuator
   // has already been stopped. The independent lane is not an emergency stop
   // implementation. Never truncate a prior partially transmitted JSON line.
-  bool enqueue_priority_line(const char* line) noexcept {
+  bool enqueue_priority_line(
+      const char* line,
+      UrgentReplyKind kind = UrgentReplyKind::None) noexcept {
     if (line == nullptr) return false;
     std::size_t length = 0;
     if (!bounded_line_length(line, kPriorityLineCapacity - 2, length)) {
       ++dropped_;
       return false;
     }
+    const UrgentReplyKind resolved_kind = resolve_urgent_kind(line, kind);
     std::size_t slot = (priority_start_ + priority_count_) % kPrioritySlots;
     if (priority_count_ == kPrioritySlots) {
       // Preserve the oldest receipt (possibly already on the wire). A
       // duplicate tail must not exclude the other emergency command.
       slot = (priority_start_ + kPrioritySlots - 1) % kPrioritySlots;
       ++dropped_;
-      if (!replaceable_duplicate(line, slot)) return false;
+      if (!replaceable_duplicate(resolved_kind, slot)) return false;
     } else {
       ++priority_count_;
     }
@@ -51,6 +56,7 @@ class ReplyTxQueue {
     priority_[slot][length] = '\r';
     priority_[slot][length + 1] = '\n';
     priority_lengths_[slot] = length + 2;
+    priority_kind_[slot] = resolved_kind;
     return true;
   }
 
@@ -76,6 +82,7 @@ class ReplyTxQueue {
       const std::size_t accepted = written <= allowed ? written : allowed;
       priority_offset_ += accepted;
       if (priority_offset_ == priority_lengths_[priority_start_]) {
+        priority_kind_[priority_start_] = UrgentReplyKind::None;
         priority_start_ = (priority_start_ + 1) % kPrioritySlots;
         --priority_count_;
         priority_offset_ = 0;
@@ -116,16 +123,21 @@ class ReplyTxQueue {
  private:
   static constexpr std::size_t kPrioritySlots = 2;
   static constexpr std::size_t kPriorityLineCapacity = 64;
-  bool replaceable_duplicate(const char* incoming, std::size_t tail) const noexcept {
-    const char* opposite = std::strcmp(incoming, "OK stop") == 0 ? "OK halt" :
-                           std::strcmp(incoming, "OK halt") == 0 ? "OK stop" : nullptr;
-    if (opposite == nullptr) return false;
-    const auto matches = [this, opposite](std::size_t slot) {
-      constexpr std::size_t length = sizeof("OK stop") - 1;
-      return priority_lengths_[slot] == length + 2 &&
-             std::memcmp(priority_[slot], opposite, length) == 0;
-    };
-    return matches(priority_start_) && matches(tail);
+  static UrgentReplyKind resolve_urgent_kind(const char* line,
+                                               UrgentReplyKind explicit_kind) noexcept {
+    if (explicit_kind != UrgentReplyKind::None) return explicit_kind;
+    if (std::strcmp(line, "OK stop") == 0) return UrgentReplyKind::Stop;
+    if (std::strcmp(line, "OK halt") == 0) return UrgentReplyKind::Halt;
+    return UrgentReplyKind::None;
+  }
+  bool replaceable_duplicate(UrgentReplyKind incoming_kind,
+                             std::size_t tail) const noexcept {
+    if (incoming_kind == UrgentReplyKind::None) return false;
+    const UrgentReplyKind opposite =
+        incoming_kind == UrgentReplyKind::Stop ? UrgentReplyKind::Halt
+                                               : UrgentReplyKind::Stop;
+    return priority_kind_[priority_start_] == opposite &&
+           priority_kind_[tail] == opposite;
   }
 
   // Reject an embedded frame delimiter before copying any bytes. The scan
@@ -151,6 +163,7 @@ class ReplyTxQueue {
   bool normal_line_partial_ = false;
   char priority_[kPrioritySlots][kPriorityLineCapacity]{};
   std::size_t priority_lengths_[kPrioritySlots]{};
+  UrgentReplyKind priority_kind_[kPrioritySlots]{};
   std::size_t priority_start_ = 0;
   std::size_t priority_count_ = 0;
   std::size_t priority_offset_ = 0;

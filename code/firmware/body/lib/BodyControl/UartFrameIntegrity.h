@@ -79,7 +79,9 @@ inline UartFrameStatus parse_uart_integrity_frame(
 inline bool wrap_uart_integrity_reply(char* reply, std::size_t capacity,
                                       std::uint32_t tx_id) {
   if (!reply || capacity == 0U || tx_id == 0U) return false;
-  const std::size_t inner_len = std::strlen(reply);
+  std::size_t inner_len = 0U;
+  while (inner_len < capacity && reply[inner_len] != '\0') ++inner_len;
+  if (inner_len == 0U || inner_len == capacity) return false;
   char header[16]{};
   const int header_len =
       std::snprintf(header, sizeof(header), "@%lu:",

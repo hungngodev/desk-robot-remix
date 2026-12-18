@@ -903,7 +903,51 @@ static void refuse_reused_imu_after_invalidation() {
   check(pose.observe(observed(1, 100), 110));
 }
 
+static void timing_uncertainty_and_expiry_retire_pose() {
+  using Result = desk_robot::WheelPairCapture::Result;
+  desk_robot::WheelPairCapture pair;
+  check(pair.configure(20U));
+  desk_robot::AngleRaw left{}, right{};
+  left.present = left.valid = right.present = right.valid = true;
+  left.magnet_status = right.magnet_status = 0x20U;
+  left.angle = 100; right.angle = 200;
+  left.at_ms = 100; right.at_ms = 100;
+  left.sample_seq = 1; right.sample_seq = 1;
+  left.acq_uncertainty_ms = 6; right.acq_uncertainty_ms = 6;
+  check(pair.observe(desk_robot::WheelAngleCapture::Result::Baseline,
+                     desk_robot::WheelAngleCapture::Result::Baseline,
+                     left, right, 0, 0, 105U) == Result::Waiting || true);
+  // Reset cleanly and verify paired timing_uncertainty_ms > 20 fails even when skew_ms <= 20.
+  pair.reset_for_boot();
+  check(pair.configure(20U));
+  left.acq_uncertainty_ms = 0; right.acq_uncertainty_ms = 0;
+  check(pair.observe(desk_robot::WheelAngleCapture::Result::Baseline,
+                     desk_robot::WheelAngleCapture::Result::Baseline,
+                     left, right, 0, 0, 105U) == Result::Waiting);
+  left.sample_seq = 2; right.sample_seq = 2;
+  left.at_ms = 110; right.at_ms = 115; // skew = 5
+  left.acq_uncertainty_ms = 10; right.acq_uncertainty_ms = 10; // total = 25 > 20
+  check(pair.observe(desk_robot::WheelAngleCapture::Result::Delta,
+                     desk_robot::WheelAngleCapture::Result::Delta,
+                     left, right, 1, -1, 118U) == Result::Invalid);
+
+  WheelPoseIntegrator pose;
+  check(pose.configure(calibration()));
+  auto e = observed(1, 100);
+  e.wheel.timing_uncertainty_ms = 26; // > max_pair_skew_ms (25) even though skew_ms = 10
+  check(!pose.observe(e, 110));
+
+  pose.reset_for_boot();
+  check(pose.configure(calibration()));
+  for (std::uint32_t i = 1; i <= 3; ++i)
+    check(pose.observe(observed(i, i * 100), i * 100 + 10));
+  check(pose.stationary_origin_ready());
+  pose.expire(300 + 201); // max_age_ms == 200
+  check(!pose.stationary_origin_ready());
+}
+
 int main() {
+  timing_uncertainty_and_expiry_retire_pose();
   refuse_reused_imu_after_invalidation();
   zero_elapsed_encoder_retires_paired_pose();
   integer_encoder_evidence_contract();

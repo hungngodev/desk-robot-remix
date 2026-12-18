@@ -344,7 +344,7 @@ RangeDiagnostic TofBus::extra_diagnostic(std::uint8_t index,
   result.age_ms = now_ms - sample.at_ms;
   // Optional side/rear readings are diagnostics, not indefinitely valid
   // evidence. Mirror the Mac 350 ms freshness acceptance, retaining raw mm.
-  result.valid = sample.valid && result.age_ms <= 350U;
+  result.valid = sample.valid && result.age_ms < kTofSideExpiryMs;
   result.distance_mm = sample.mm;
   return result;
 }
@@ -360,7 +360,8 @@ TofOpticalDiagnostic TofBus::optical_diagnostic(
   // read-only side/rear lanes use the existing 350ms Mac freshness policy.
   result.valid = raw.valid && (
       channel < kFloorAndFrontCount
-          ? result.age_ms < 200U : result.age_ms <= 350U);
+          ? result.age_ms < kTofCriticalExpiryMs
+          : result.age_ms < kTofSideExpiryMs);
   result.ambient_97 = raw.ambient_97;
   result.signal_97 = raw.signal_97;
   return result;
@@ -371,12 +372,13 @@ void TofBus::poll(CliffGuard& guard, std::uint32_t now_ms) {
   // Retire expired evidence while polling, so a full millis revolution
   // cannot make a cached conversion fresh again. Only acquisition renews it.
   for (auto& sample : extra_) {
-    if (sample.present && now_ms - sample.at_ms > 350U) sample.valid = false;
+    if (sample.present && now_ms - sample.at_ms >= kTofSideExpiryMs) sample.valid = false;
   }
   for (std::uint8_t lane = 0; lane < kRangeCount; ++lane) {
     auto& sample = optical_[lane];
     const auto age = now_ms - sample.at_ms;
-    if (sample.present && (lane < kFloorAndFrontCount ? age >= 200U : age > 350U))
+    if (sample.present &&
+        (lane < kFloorAndFrontCount ? age >= kTofCriticalExpiryMs : age >= kTofSideExpiryMs))
       sample.valid = false;
   }
   new_extra_channel_ = 255;
@@ -418,7 +420,8 @@ void TofBus::poll(CliffGuard& guard, std::uint32_t now_ms) {
   // Five mandatory floor/front opportunities precede any optional read.
   // Defer optional work after a slow sweep; the guard still enforces actual
   // sample freshness independently of the scheduler's admission heuristic.
-  const auto freshness_ms = guard.configured() ? guard.configuration().freshness_ms : 200U;
+  const auto freshness_ms =
+      guard.configured() ? guard.configuration().freshness_ms : kTofCriticalExpiryMs;
   const std::uint8_t channel = scan_.next(now_ms, freshness_ms);
   next_channel_ = channel;
   if (!select(channel)) {

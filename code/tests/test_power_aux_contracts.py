@@ -177,6 +177,14 @@ def test_optional_groups_are_checked_before_diagnostic_normalization(frame):
         assert result[group] is frame[group]
 
 
+@pytest.mark.parametrize("field", ["seq", "age_ms", "g_age_ms"])
+@pytest.mark.parametrize("bad_value", [True, None, -1, 2**32, "10", 1.5])
+def test_proximity_clocks_reject_bad_types_and_bounds(frame, field, bad_value):
+    frame["proximity"][field] = bad_value
+    with pytest.raises(ValueError, match="Invalid APDS9960 source"):
+        validate_aux(frame, "robot-01")
+
+
 # --- Merged from test_battery_warning.py ---
 
 @pytest.mark.parametrize(("now", "last", "expected"), [

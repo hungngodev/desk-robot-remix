@@ -23,8 +23,12 @@ struct Control {
 } control;
 bool pwm_ready = true;
 desk_robot::MotorHeartbeat motor_heartbeat;
-std::uint32_t now = 0;
-std::uint32_t millis() { return now; }
+std::uint32_t now = 0, post_call_advance = 0;
+std::uint32_t millis() {
+    const auto current = now;
+    now += post_call_advance;
+    return current;
+}
 int level = LOW;
 unsigned writes = 0, rises = 0;
 void digitalWrite(int pin, int value) {
@@ -36,7 +40,7 @@ void digitalWrite(int pin, int value) {
 }
 void reset(std::uint32_t start) {
     motor_heartbeat.reset(); control = Control{}; pwm_ready = true;
-    now = start; level = LOW; writes = rises = 0;
+    now = start; post_call_advance = 0; level = LOW; writes = rises = 0;
 }
 """
 
@@ -111,6 +115,14 @@ int main() {
         pwm_ready = false;
         enforce_motor_heartbeat(true);
         CHECK(level == LOW && rises == 1);
+
+        // #618: Preemption between update() and GPIO commit past 45 ms must
+        // suppress the stale HIGH edge and latch the watchdog trip.
+        reset(start);
+        post_call_advance = 45;
+        enforce_motor_heartbeat(true);
+        CHECK(level == LOW && rises == 0 && control.trips == 1);
+        post_call_advance = 0;
     }
 }
 """

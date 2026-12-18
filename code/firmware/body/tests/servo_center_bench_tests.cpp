@@ -125,6 +125,39 @@ static void test_live_loop() {
     loop();
   }
   CHECK(Serial.blocking_prints == 0);
+  // Missed deadline stall (e.g. loop stalled past 400 ms nominal window)
+  // detaches the active channel on the next loop without re-arming or reuse.
+  {
+    clock_ms = 0;
+    replies = {};
+    Serial = {};
+    gate = Gate{};
+    setup();
+    Serial.feed("CENTER LIFT\n");
+    for (int i = 0; i < 8; ++i) {
+      Serial.free = 32;
+      loop();
+    }
+    CHECK(attached_pin == body_pins::kLiftServo);
+    clock_ms = 900; // simulated CPU stall well past 400 ms nominal window
+    for (int i = 0; i < 8; ++i) {
+      Serial.free = 32;
+      loop();
+    }
+    CHECK(attached_pin == -1);
+    CHECK(Serial.sent.find("OK CENTER") != std::string::npos);
+    Serial.feed("CENTER LIFT\n");
+    Serial.free = 32;
+    loop();
+    CHECK(attached_pin == -1);
+    // Rollover stall across UINT32_MAX detaches cleanly and refuses reuse.
+    Gate rolled;
+    CHECK(rolled.request("CENTER GRIP", 0xffffff00U));
+    CHECK(rolled.should_detach(0x00000200U));
+    CHECK(rolled.complete(0x00000200U));
+    CHECK(rolled.active() == Gate::Channel::None);
+    CHECK(!rolled.request("CENTER GRIP", 0x00000201U));
+  }
 }
 
 static void test_extreme_pulse_requests() {

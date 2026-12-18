@@ -34,8 +34,10 @@ class WheelAngleCapture {
     if (!configured_) return Result::Unqualified;
     // millis() == 0 is a legitimate completed acquisition at uint32 wrap;
     // sample_seq != 0 distinguishes it from an uninitialized reading.
+    const std::uint32_t max_uncertainty = max_age_ < 25U ? max_age_ : 25U;
     if (!reading.present || !reading.valid || reading.magnet_status != 0x20 ||
         reading.angle > 4095 || reading.sample_seq == 0 ||
+        reading.acq_uncertainty_ms > max_uncertainty ||
         now_ms - reading.at_ms > max_age_) {
       // A fresh rejected conversion still fences its acquisition identity.
       // Failed bus reads keep the previous successful sequence; stale,

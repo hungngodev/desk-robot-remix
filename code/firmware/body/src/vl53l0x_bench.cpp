@@ -55,10 +55,13 @@ void fault(const char* message) {
   if (bus_idle()) (void)desk_robot::checked_mux_mask(Wire, kMux, 0, bus_idle);
 }
 
-void report(uint32_t now, uint16_t mm, bool valid) {
-  Serial.printf("t_ms=%lu range_mm=%u valid=%u timeout=%u\n",
-                static_cast<unsigned long>(now), static_cast<unsigned>(mm),
-                valid ? 1U : 0U, 0U);
+void report(uint32_t now, uint16_t mm, bool valid,
+            uint8_t range_status, uint16_t signal_97, uint16_t ambient_97) {
+  Serial.printf(
+      "t_ms=%lu range_mm=%u valid=%u timeout=%u range_status=%u signal_97=%u ambient_97=%u\n",
+      static_cast<unsigned long>(now), static_cast<unsigned>(mm),
+      valid ? 1U : 0U, 0U, static_cast<unsigned>(range_status),
+      static_cast<unsigned>(signal_97), static_cast<unsigned>(ambient_97));
 }
 }
 
@@ -79,7 +82,12 @@ void setup() {
     return;
   }
   Wire.beginTransmission(kOptionalMux);
-  optional_mux_present = Wire.endTransmission(true) == 0;
+  const uint8_t opt_probe = Wire.endTransmission(true);
+  if (!bus_idle() || (opt_probe != 0 && opt_probe != 2)) {
+    fault("FAIL optional_mux_probe_or_bus");
+    return;
+  }
+  optional_mux_present = opt_probe == 0;
   if (!select_sensor()) {
     fault("FAIL mux0x70_ch0_select_or_readback");
     return;
@@ -122,7 +130,7 @@ void loop() {
     return;
   }
   if ((status & 0x18U) != 0) {
-    report(now, 0, false);
+    report(now, 0, false, 255U, 0U, 0U);
     if (!desk_robot::write_tof_byte(Wire, 0x0B, 0x01) || !bus_idle())
       fault("FAIL ranging_io; sampling_latched_off");
     return;
@@ -136,6 +144,7 @@ void loop() {
     return;
   }
   const auto result = desk_robot::decode_tof_result(raw);
-  report(now, result.distance_mm, result.accepted);
+  report(now, result.distance_mm, result.accepted, result.range_status,
+         result.signal_97, result.ambient_97);
   // These are raw measurements, NOT sufficient evidence of safe cliff stops.
 }

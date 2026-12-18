@@ -446,8 +446,21 @@ static void paired_counter_exhaustion() {
   }
 }
 
+static void acq_uncertainty_rejected_over_bound() {
+  WheelAngleCapture wheel;
+  check(wheel.configure(4000, 100, 60));
+  auto ok = angle(100, 1U, 100U);
+  ok.acq_uncertainty_ms = 25U;
+  check(wheel.observe(ok, 100U) == Result::Baseline);
+  auto too_uncertain = angle(101, 2U, 110U);
+  too_uncertain.acq_uncertainty_ms = 26U;
+  check(wheel.observe(too_uncertain, 110U) == Result::Invalid);
+  check(!wheel.continuous());
+}
+
 int main() {
   paired_counter_exhaustion();
+  acq_uncertainty_rejected_over_bound();
   rejected_same_timestamp_identity();
   paired_baseline_freshness_and_recovery();
   fast_wrap_trajectories();

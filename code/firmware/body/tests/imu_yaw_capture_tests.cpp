@@ -332,4 +332,35 @@ int main() {
   rollover_and_drift_latch();
   invalid_acquisition_fences_replay();
   extreme_axes_and_stationary_bias();
+
+  // #304: Missed low-g event sequence jump breaks continuity, and stale expiry
+  // stays retired across a full 2^32 clock wrap.
+  {
+    ImuYawCapture seq_cap;
+    check(seq_cap.configure(calibration()));
+    auto first = sample(131, 100);
+    first.low_g_event_seq = 0;
+    check(seq_cap.observe(first, 100) == Result::Baseline);
+    auto next = sample(131, 200);
+    next.low_g_event_seq = 1;
+    check(seq_cap.observe(next, 200) == Result::Invalid);
+    check(!seq_cap.continuous() && seq_cap.yaw_urad() == 0);
+    // Retiring when stale prevents 2^32 aliasing from resurrecting continuity.
+    auto fresh_sample = sample(131, 300);
+    fresh_sample.low_g_event_seq = 1;
+    check(seq_cap.observe(fresh_sample, 300) == Result::Baseline);
+    seq_cap.expire_if_stale(451);
+    check(!seq_cap.continuous());
+    check(!seq_cap.fresh(300));
+  }
+  // #612: Nonzero max_rate_accel_raw_per_s adds intersample trapezoid bound.
+  {
+    ImuYawCapture accel_cap;
+    auto c = calibration();
+    c.max_rate_accel_raw_per_s = 10000;
+    check(accel_cap.configure(c));
+    check(accel_cap.observe(sample(131, 100), 100) == Result::Baseline);
+    check(accel_cap.observe(sample(131, 300), 300) == Result::Delta);
+    check(accel_cap.error_bound_urad() > 600);
+  }
 }

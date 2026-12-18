@@ -25,6 +25,7 @@ class ImuYawCapture {
     std::int16_t temp_min_raw = 0, temp_max_raw = 0;
     std::uint32_t max_gap_ms = 0, max_age_ms = 0;
     std::uint32_t max_yaw_error_urad = 0;
+    std::uint32_t max_rate_accel_raw_per_s = 0;
   };
 
   bool configure(const Calibration& c) {
@@ -40,7 +41,8 @@ class ImuYawCapture {
         c.temp_min_raw >= c.temp_max_raw ||
         c.max_gap_ms == 0 || c.max_gap_ms > 200 ||
         c.max_age_ms == 0 || c.max_age_ms > c.max_gap_ms ||
-        c.max_yaw_error_urad == 0 || c.max_yaw_error_urad > 3141593U)
+        c.max_yaw_error_urad == 0 || c.max_yaw_error_urad > 3141593U ||
+        c.max_rate_accel_raw_per_s > 1000000U)
       return false;
     calibration_ = c;
     configured_ = true;
@@ -93,6 +95,11 @@ class ImuYawCapture {
         invalidate();
         return Result::Invalid;
       }
+      if (continuous_ && r.low_g_event_seq != last_.low_g_event_seq) {
+        last_ = r; // missed low-g transition retires current yaw segment
+        invalidate();
+        return Result::Invalid;
+      }
     }
     // Cached identical IMU frames retain the last real delta, but are
     // never themselves new motion/zero-velocity evidence downstream.
@@ -137,7 +144,15 @@ class ImuYawCapture {
     const std::uint64_t scale_error =
         (absolute_delta * calibration_.scale_error_ppm + 999999ULL) /
         1000000ULL;
-    const std::uint64_t increment = bias_error + scale_error + 1ULL;
+    constexpr std::uint64_t kIntersampleDenom = 188640000000ULL;
+    const std::uint64_t dt_sq = static_cast<std::uint64_t>(dt_ms) * dt_ms;
+    const std::uint64_t intersample_error = calibration_.max_rate_accel_raw_per_s == 0U
+        ? 0ULL
+        : (static_cast<std::uint64_t>(calibration_.max_rate_accel_raw_per_s) *
+               dt_sq * static_cast<std::uint64_t>(kPiUrad) +
+           kIntersampleDenom - 1ULL) /
+              kIntersampleDenom;
+    const std::uint64_t increment = bias_error + scale_error + intersample_error + 1ULL;
     if (increment > calibration_.max_yaw_error_urad ||
         yaw_error_bound_urad_ >
             calibration_.max_yaw_error_urad - increment) {
@@ -167,6 +182,9 @@ class ImuYawCapture {
   std::uint32_t acquisition_ms() const { return last_.at_ms; }
   bool fresh(std::uint32_t now_ms) const {
     return continuous_ && now_ms - last_.at_ms <= calibration_.max_age_ms;
+  }
+  void expire_if_stale(std::uint32_t now_ms) {
+    if (continuous_ && !fresh(now_ms)) invalidate();
   }
   bool drift_latched() const { return drift_latched_; }
   std::int64_t yaw_urad() const { return continuous_ ? yaw_urad_ : 0; }

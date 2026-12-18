@@ -85,6 +85,8 @@ struct AngleRaw {
   std::uint16_t angle = 0;
   std::uint8_t magnet_status = 0;
   std::uint32_t at_ms = 0;
+  // Upper-bound acquisition clock jitter across the AS5600 read sequence.
+  std::uint32_t acq_uncertainty_ms = 0;
   // One identity per successful full AS5600 status AND angle acquisition.
   // This is measured magnet rotation only, not calibrated wheel travel.
   std::uint32_t sample_seq = 0;
@@ -122,12 +124,14 @@ constexpr bool as5600_raw_frame_valid(std::uint8_t status,
 // advancing acquisition identity or overwriting previously accepted values.
 inline void as5600_accept_frame(AngleRaw& sample, std::uint8_t status,
                                 std::uint16_t raw_angle,
-                                std::uint32_t now_ms, bool transport_valid) {
+                                std::uint32_t now_ms, bool transport_valid,
+                                std::uint32_t acq_uncertainty_ms = 0) {
   sample.valid = transport_valid && as5600_raw_frame_valid(status, raw_angle);
   if (!sample.valid) return;
   sample.magnet_status = status;
   sample.angle = raw_angle;
   sample.at_ms = now_ms;
+  sample.acq_uncertainty_ms = acq_uncertainty_ms;
   sample.sample_seq = next_nonzero_sensor_sequence(sample.sample_seq);
 }
 // Transport or CRC failure invalidates the live sample without advancing
@@ -206,8 +210,10 @@ struct ProximityRaw {
     return analog_saturated || apds_proximity_saturated(raw);
   }
   std::uint32_t at_ms = 0;
+  std::uint32_t sample_seq = 0;
   std::uint8_t gesture_direction = 0; // decoded candidate; not physically qualified
   std::uint32_t gesture_events = 0;
+  std::uint32_t gesture_at_ms = 0;
   bool gesture_decoder_available = false;
 };
 // MCP23017 GPIOA fixed source mapping. PGOOD and CHG are independent,
