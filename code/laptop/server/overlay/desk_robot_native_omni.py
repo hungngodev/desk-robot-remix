@@ -291,7 +291,8 @@ def owns_speech_floor(device: str) -> bool:
         return True
     wire = getattr(s, "wire", None)
     if wire is not None and (
-        getattr(wire, "response_id", None) is not None
+        # A completed response keeps its ID for playback accounting, not a speaker claim.
+        (wire.response_id is not None and wire.accept_output)
         or bool(getattr(wire, "_retiring_targets", None))
     ):
         return True
