@@ -242,15 +242,9 @@ private:
         while (true) {
             const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
             // Copy under a short independent lock, never held across UART or OLED I/O.
-            const auto body = board->body_face_state_.Read();
+            const auto body_before_render = board->body_face_state_.Read();
             const uint64_t uptime_ms =
                 static_cast<uint64_t>(esp_timer_get_time() / 1000);
-            const bool body_fresh = body.Fresh(uptime_ms);
-            // A stalled polling task cannot preserve an old healthy report.
-            const bool body_unhealthy = !body_fresh || body.fault;
-            // A dock-contact fault is still a mandatory local motor STOP.
-            // Distinguish only a fresh, coherent WROOM contact report.
-            const bool dock_lockout = body_fresh && body_unhealthy && body.dock_lockout;
             // Touch is a physical observation, not an unconditional mood.
             // The Mac may request a transient face cue through the existing
             // consented cosmetic route; WROOM independently owns local STOP.
@@ -258,7 +252,7 @@ private:
             // replay as a fresh sighting on recovery. The existing
             // Stackchan HSM owns optional idle expression, not motion.
             if (board->body_bridge_ && board->body_bridge_->TakePersonCue() &&
-                !body_unhealthy) {
+                body_before_render.Fresh(uptime_ms) && !body_before_render.fault) {
                 board->face_behavior_.pushEvent(
                     Event(EventType::kPersonDetected));
             }
@@ -331,10 +325,6 @@ private:
 #else
             const bool mic_privacy_on = false;
 #endif
-            const auto local_status = desk_robot::SelectFaceStatus(
-                body_unhealthy, dock_lockout, mic_privacy_on, voice_link_lost);
-            const bool priority_active = desk_robot::FaceStatusBlocksExpression(local_status);
-            if (priority_active || !face_available) model_mood_active = false;
             if (board->local_eye_display_ == nullptr) {
                 // OledDisplay owns lvgl_port_init(); skip LVGL lock if OLED setup fell back to NoDisplay.
                 if (board->body_bridge_) (void)board->body_bridge_->TakeCosmeticMoodCue();
@@ -345,6 +335,18 @@ private:
             }
             {
                 FaceRenderGuard render_lock;
+                // A body poll can commit or age out during lock acquisition.
+                // Read returns a copy; the body mutex is released before any OLED work.
+                const auto body = render_lock ? board->body_face_state_.Read() : body_before_render;
+                const uint64_t render_uptime_ms = render_lock ?
+                    static_cast<uint64_t>(esp_timer_get_time() / 1000) : uptime_ms;
+                const bool body_fresh = body.Fresh(render_uptime_ms);
+                const bool body_unhealthy = !body_fresh || body.fault;
+                const bool dock_lockout = body_fresh && body_unhealthy && body.dock_lockout;
+                const auto local_status = desk_robot::SelectFaceStatus(
+                    body_unhealthy, dock_lockout, mic_privacy_on, voice_link_lost);
+                const bool priority_active = desk_robot::FaceStatusBlocksExpression(local_status);
+                if (priority_active || !face_available) model_mood_active = false;
                 // Retain the newest unexpired cue during transient OLED lock
                 // contention. Drain suppressed cues even if the lock is busy,
                 // so safety, speech or link recovery cannot replay stale moods.
@@ -419,14 +421,14 @@ private:
                         const auto hsm_state = board->face_behavior_.state();
                         const bool sleeping = hsm_state == State::kSleeping;
                         board->local_eye_display_->UpdateIdlePower(
-                            uptime_ms, idle && !priority_active && !model_mood_active &&
+                            render_uptime_ms, idle && !priority_active && !model_mood_active &&
                                 (hsm_state == State::kIdle || sleeping), sleeping,
                             [board](desk_robot::FacePanelMode mode) {
                                 return board->ApplyFacePanelMode(mode);
                             });
                     }
                     // Repair a failed SSD1306 flush using the current, already arbitrated scene.
-                    board->panel_flush_recovery_.Retry(uptime_ms);
+                    board->panel_flush_recovery_.Retry(render_uptime_ms);
                     // Restore the current HSM mood after either local priority clears.
                     last_priority_active = priority_active;
                     last_face_available = face_available;
