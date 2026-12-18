@@ -3425,6 +3425,79 @@ async def test_cancel_resistant_snapshot_keeps_physical_read_owned_across_turns(
         await visual.close()
 
 
+async def test_question_during_speech_decode_keeps_before_and_after_frames():
+    rid = "robot-01"
+    head, scene = Head(), Vision()
+    visual = MultimodalOrchestrator(config(), {rid: head}, scene, asyncio.Lock())
+    decoding, claimed, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    prepare = visual._prepare_bounded
+
+    async def hold_decode(*args, **kwargs):
+        decoding.set()
+        await release.wait()
+        return await prepare(*args, **kwargs)
+
+    try:
+        before = await visual.capture(rid, source="proactive")
+        visual._prepare_bounded = hold_decode
+        visual.begin_direct_vision = claimed.set
+        visual.end_direct_vision = lambda: None
+        async with asyncio.timeout(2):
+            visual.voice_started(rid)
+            await decoding.wait()
+            question = asyncio.create_task(visual.look(rid, "What changed just now?"))
+            await claimed.wait()
+            release.set()
+            result = await question
+        assert result["frames_used"] == 2
+        assert scene.calls[0][1] == [before.jpeg, visual.hub.frames[rid][-1].jpeg]
+        assert head.captures == 3 and not head.commands
+        assert visual.hub.user_active(rid, time.monotonic())
+    finally:
+        release.set()
+        await visual.close()
+
+
+@pytest.mark.parametrize("replacement", ["none", "fresh", "regrant"])
+async def test_speech_reader_failure_discards_only_original_evidence(settings, replacement):
+    rid = settings.robots[0].id
+    settings.voice_vision_tools_enabled = True
+    head = Head()
+    visual = MultimodalOrchestrator(settings, {rid: head}, Vision(), asyncio.Lock())
+    reading, release = asyncio.Event(), asyncio.Event()
+
+    async def fail():
+        reading.set()
+        await release.wait()
+        raise OSError("Synthetic camera error")
+
+    head.snapshot = fail
+    try:
+        hub = visual.hub
+        hub.offer(rid, image(), time.monotonic(), source="proactive")
+        async with asyncio.timeout(2):
+            visual.voice_started(rid)
+            await reading.wait()
+            if replacement == "regrant":
+                settings.voice_vision_tools_enabled = False
+                settings.voice_vision_tools_enabled = True
+            if replacement != "none":
+                fresh = hub.offer(rid, image(square=True), time.monotonic(), source="speech")
+            generation = hub._generation[rid]
+            release.set()
+            await visual._capture_tasks[rid]
+        if replacement == "none":
+            assert hub._generation[rid] == generation + 1
+            assert not hub.frames[rid]
+        else:
+            assert hub._generation[rid] == generation
+            assert hub.frames[rid][-1] is fresh
+        assert hub.user_active(rid, time.monotonic())
+    finally:
+        release.set()
+        await visual.close()
+
+
 async def test_old_speech_frame_worker_cannot_outlive_new_voice_epoch():
     """A cancelled sampler that ignores cancellation cannot serve a new turn."""
     started, release = asyncio.Event(), asyncio.Event()
