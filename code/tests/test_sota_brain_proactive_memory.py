@@ -693,12 +693,15 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
     ("meeting_rule",), ("rest_rule",),
     ("meeting_rule", "rest_rule"), ("rest_rule", "meeting_rule"),
 ])
-def test_curated_preferences_keep_negation_in_voice_and_proactive_recall(settings, tokens, order):
+@pytest.mark.parametrize("meeting_preference", ["I do not", "The user doesn’t"])
+def test_curated_preferences_keep_negation_in_voice_and_proactive_recall(
+    settings, tokens, order, meeting_preference,
+):
     settings.voice_memory_tools_enabled = True
     robot = settings.robots[0].id
     base = f"/v1/pet/{robot}"
     facts = {
-        "meeting_rule": "I do not like jokes in meetings at work.",
+        "meeting_rule": f"{meeting_preference} like jokes in meetings at work.",
         "rest_rule": "I like jokes on breaks at work.",
     }
     operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
@@ -713,6 +716,7 @@ def test_curated_preferences_keep_negation_in_voice_and_proactive_recall(setting
             ("Do you remember when I do not like jokes at work?", "meeting_rule"),
             ("Do you remember when I like jokes at work?", "rest_rule"),
             ("Do you remember when I don’t like jokes at work?", "meeting_rule"),
+            ("Do you remember when the user doesn't like jokes at work?", "meeting_rule"),
             ("What do you remember about jokes in meetings?", "meeting_rule"),
             ("What do you remember about jokes on breaks?", "rest_rule"),
             ("What do you remember about bowling?", None),
