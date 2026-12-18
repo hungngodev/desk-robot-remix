@@ -3845,8 +3845,9 @@ async def test_wheel_scope_preserves_an_existing_servo_hold(settings):
 ])
 @pytest.mark.parametrize("joint_job", [False, True])
 async def test_hardware_job_selects_only_the_needed_actuator_scope(
-    settings, attachment, expected, joint_job,
+    settings, monkeypatch, attachment, expected, joint_job,
 ):
+    monkeypatch.setattr("desk_robot.simulator.time", SimpleNamespace(monotonic=lambda: 10.0))
     settings.mode = "hardware"
     head = HardwareStatusHead("robot-01")
     status_reader = head.status
