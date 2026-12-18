@@ -503,7 +503,7 @@ class ProactiveBidTracker:
                 "category": category[:40],
                 "streak": min(int(streak), 5),
                 "remaining_s": min(round(rem, 3), 1800.0),
-                "idle_elapsed_s": round(idle_elapsed, 3),
+                "idle_elapsed_s": idle_elapsed,
             })
         fleet_rem = (
             min(max(0.0, self._fleet_blocked_until - mono_now), 1800.0)
@@ -518,7 +518,7 @@ class ProactiveBidTracker:
             "exported_wall_at": float(wall_now),
             "fleet_streak": min(int(self._fleet_streak), 5),
             "fleet_remaining_s": round(fleet_rem, 3),
-            "fleet_idle_elapsed_s": round(fleet_idle, 3),
+            "fleet_idle_elapsed_s": fleet_idle,
             "pets": pets,
         }
 
