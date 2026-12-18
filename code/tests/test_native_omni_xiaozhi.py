@@ -2160,6 +2160,48 @@ async def test_native_output_refuses_external_mac_speaker_without_pcm_or_deliver
         module._external_speaker_connection = None
 
 
+@pytest.mark.parametrize("target", ["mac", "passive_peer", "direct_peer"])
+async def test_only_superseded_asr_releases_the_speech_floor(native, target):
+    module, bridge = native
+    bridge.robot_for_device = lambda device: device.replace("mac-", "robot-")
+    session = _fleet_read_session(native, "speaker")
+    peer = _fleet_read_session(native, "peer", "mac-02")
+    module._sessions.update({session.device: session, peer.device: peer})
+    session._schedule_remote_cancel = lambda events: None
+
+    async def claim():
+        if target == "mac":
+            return await module.begin_external_speech(session.conn)
+        return await module.claim_speaker(peer, passive=target == "passive_peer")
+
+    session._pending_audio_commits.append((0, 0))
+    session._bind_native_audio_commit({"item_id": "old", "event": {"turn_id": 1}})
+    session._input_generation += 1  # Authenticated speech can precede its PCM.
+    assert module.owns_speech_floor(session.device)
+    if target == "direct_peer":
+        assert await claim()
+        return
+    assert not await claim()
+
+    session._advance_human_turn()
+    session._pending_audio_commits.append((session._input_generation, session._readonly_turn, 1))
+    session._bind_native_audio_commit({"item_id": "old", "event": {"turn_id": 2}})
+    assert session._pending_audio_commits  # A duplicate ACK cannot consume the new turn.
+    assert not await claim()
+    session._bind_native_audio_commit({"item_id": "new", "event": {"turn_id": 2}})
+    assert not await claim()
+    await session._receive_asr({"item_id": "new", "transcript": "Good morning"})
+    assert session._last_human_transcript == "Good morning"
+    assert not module.owns_speech_floor(session.device)
+    assert await claim()
+    if target == "mac":
+        await module.end_external_speech(session.conn)
+    assert "old" in session._asr_item_turns
+    await session._receive_asr({"item_id": "old", "transcript": "Check your battery"})
+    assert session._readonly_queue.empty()
+    assert session._last_human_transcript != "Check your battery"
+
+
 async def test_proactive_mac_and_native_voice_share_one_interruptible_speaker_lease(
     native,
 ):

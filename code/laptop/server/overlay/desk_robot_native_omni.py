@@ -256,6 +256,15 @@ def active(device: str) -> bool:
     return s is not None and not s.closed
 
 
+def _asr_holds_floor(session: NativeOmniSession) -> bool:
+    # Keep old IDs for late and duplicate events. Input generation alone
+    # can advance before new speech reaches the native turn owner.
+    return any(
+        stamp[0] >= session._input_generation or stamp[1] >= session._readonly_turn
+        for stamp in session._asr_item_turns.values()
+    )
+
+
 def owns_speech_floor(device: str) -> bool:
     """Return True only while native omni owns or is stopping speech."""
     if _output_owner == device or _output_owner_unverified == device:
@@ -272,7 +281,7 @@ def owns_speech_floor(device: str) -> bool:
         getattr(s, "_user_was_talking", False)
         or getattr(s, "_tool_speech_turn", None) is not None
         or bool(getattr(s, "_pending_audio_commits", None))
-        or bool(getattr(s, "_asr_item_turns", None))
+        or _asr_holds_floor(s)
         or (readonly_q is not None and not readonly_q.empty())
         or (readonly_inflight is not None and not readonly_inflight.done())
         or (outgoing_q is not None and not outgoing_q.empty())
@@ -4391,7 +4400,7 @@ async def begin_external_speech(conn, *, passive: bool = False) -> bool:
                     and (session._user_was_talking
                          or session._tool_speech_turn is not None
                          or session._pending_audio_commits
-                         or session._asr_item_turns
+                         or _asr_holds_floor(session)
                          or not session._readonly_queue.empty()
                          or (session._readonly_inflight is not None
                              and not session._readonly_inflight.done())))):
@@ -4485,7 +4494,7 @@ def _peer_has_active_higher_priority_work(device: str) -> bool:
             or getattr(peer, "_direct_reply_active", False)
             or getattr(peer, "_tool_speech_turn", None) is not None
             or bool(getattr(peer, "_pending_audio_commits", None))
-            or bool(getattr(peer, "_asr_item_turns", None))
+            or _asr_holds_floor(peer)
             or (readonly_q is not None and not readonly_q.empty())
             or (readonly_inflight is not None and not readonly_inflight.done())
         ):
