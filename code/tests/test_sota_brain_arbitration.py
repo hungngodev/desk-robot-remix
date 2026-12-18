@@ -765,10 +765,11 @@ async def test_save_timing_preserves_fleet_history(fleet, tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("recovered_count", [31, 32])
+@pytest.mark.parametrize("recovery", ["engagement", "idle"])
 async def test_fleet_restart_preserves_live_backoff_after_recovered_pairs(
-    fleet, tmp_path, monkeypatch, recovered_count,
+    fleet, tmp_path, monkeypatch, recovered_count, recovery,
 ):
-    now = 20_000.0
+    now = 31_000.0  # Allow even a full fleet streak to decay before the live pair.
     monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
         monotonic=lambda: now, time=lambda: 10_000 + now,
     ))
@@ -786,8 +787,9 @@ async def test_fleet_restart_preserves_live_backoff_after_recovered_pairs(
         for index, (rid, category) in enumerate(earlier_pairs[:recovered_count]):
             stamp = 100.0 + 400.0 * index
             tracker.record_decline(rid, category, stamp)
-            assert tracker.record_engagement(rid, category)
-            assert tracker.streak(rid, category) == 0
+            if recovery == "engagement":
+                assert tracker.record_engagement(rid, category)
+                assert tracker.streak(rid, category) == 0
         owner = ids[-1]
         tracker.record_decline(owner, "person", now - 300)
         assert tracker.record_decline(owner, "person", now) == 240

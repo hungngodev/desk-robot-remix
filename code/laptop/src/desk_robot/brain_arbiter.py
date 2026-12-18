@@ -500,6 +500,9 @@ class ProactiveBidTracker:
                 min(max(0.0, mono_now - last_pen), max_idle)
                 if math.isfinite(last_pen) else 0.0
             )
+            # Unpolled pairs can still have a positive streak that import would clear.
+            if idle_elapsed // self._idle_decay_interval_s >= streak:
+                continue
             pets.append({
                 "robot_id": robot_id[:40],
                 "category": category[:40],
