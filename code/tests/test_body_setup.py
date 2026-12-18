@@ -115,6 +115,37 @@ def test_setup_cli_works_without_loading_network_credentials(settings, monkeypat
     assert json.loads(capsys.readouterr().out) == {"saved": True}
 
 
+@pytest.mark.parametrize("stage,error,diagnostic", [
+    ("imu", TimeoutError, "USB setup timed out; completion unconfirmed"),
+    ("floor", TimeoutError, "USB setup timed out; completion unconfirmed"),
+    ("imu", OSError, "Local file operation failed"),
+    (None, TimeoutError, "Local file operation failed"),
+])
+def test_cli_distinguishes_setup_timeout_from_file_errors(
+    stage, error, diagnostic, monkeypatch, capsys,
+):
+    from desk_robot import body_setup, cli
+
+    calls = []
+
+    def fail(source, **kwargs):
+        calls.append(source)
+        raise error("synthetic detail")
+
+    monkeypatch.setattr(body_setup, "run_imu_setup", fail)
+    monkeypatch.setattr(body_setup, "run_setup", fail)
+    monkeypatch.setattr(cli, "load_settings", fail)
+    args = ["setup", "--port", "inert", "--stage", stage] if stage else ["doctor"]
+    monkeypatch.setattr("sys.argv", ["desk-robot", *args])
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    assert len(calls) == 1
+    assert caught.value.code == 1 and caught.value.__context__ is None
+    output = capsys.readouterr()
+    assert not output.out and diagnostic in output.err
+    assert "synthetic detail" not in output.err
+
+
 @pytest.mark.parametrize("command", [
     "calimureset", "calimu 0 0 16384", "calimubounds 789 12288 20480", "calimucommit",
     "calfloor 0 40 65", "calfront 150 1000", "calfresh 100", "calcommit",
