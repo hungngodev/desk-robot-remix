@@ -29,6 +29,9 @@ def load_local_template(path: Path) -> dict:
         raise ValueError(
             "Invalid local configuration template: require local device authentication"
         )
+    port = server.setdefault("port", 8000)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("Invalid local configuration template: server.port must be 1 to 65535")
     # The pinned loader checks this URL before it merges local configuration.
     manager = data.get("manager-api", {})
     if not isinstance(manager, dict) or manager.get("url") not in (None, ""):
@@ -168,7 +171,7 @@ def main():
         data = load_local_template(ROOT / "config/xiaozhi.local.example.yaml")
     except ValueError as exc:
         p.error(str(exc))
-    data["server"]["websocket"] = f"ws://{address}:8000/xiaozhi/v1/"
+    data["server"]["websocket"] = f"ws://{address}:{data['server']['port']}/xiaozhi/v1/"
     data["server"]["auth_key"] = secrets.token_urlsafe(32)
     if args.streaming_profile:
         try:
