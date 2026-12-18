@@ -11908,6 +11908,69 @@ async def test_native_mixed_batch_rejects_stale_entry_before_dispatch(
     assert session.native_readonly_tools_completed == 0
 
 
+@pytest.mark.parametrize("route", ["status", "plan-readonly"])
+@pytest.mark.parametrize("change", ["new_turn", "new_source", "late_result"])
+async def test_native_read_rechecks_the_batch_owner(native, monkeypatch, route, change):
+    _, bridge = native
+    session = _fleet_read_session(native, "original")
+    bridge.voice_turn_generation = {session.device: 0}
+    calls = []
+
+    def replace_source():
+        bridge.voice_turn_generation[session.device] += 1
+
+    async def read(conn, route, payload):
+        calls.append(route)
+        if change == "late_result" and len(calls) == 1:
+            replace_source()
+        return {"robot_id": session.robot, "armed": False, "safety": {"fault": "none"}}
+
+    await _patch_plugins_tools(monkeypatch, read)
+    batch = asyncio.create_task(session._run_readonly_batch([(route, {}, 0, 0)]))
+    session._readonly_inflight = batch
+    # The batch queues its children behind this next ready callback.
+    if change == "new_turn":
+        asyncio.get_running_loop().call_soon(session._advance_human_turn)
+        with pytest.raises(asyncio.CancelledError):
+            await batch
+    else:
+        if change == "new_source":
+            asyncio.get_running_loop().call_soon(replace_source)
+        assert await batch == []
+
+    assert calls == ([route] if change == "late_result" else [])
+    assert not session._context_wakeup.is_set()
+    assert session.native_readonly_tools_completed == 0
+    if change != "late_result":
+        assert session._tool_call_seq == 0
+    facts = await session._run_readonly_batch([("status", {}, 0, session._readonly_turn)])
+    assert facts[0]["source"] == "wroom_status"
+    assert calls[-1] == "status"
+
+
+async def test_native_read_rechecks_source_after_scheduler_admission(native, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    _, bridge = native
+    session = _fleet_read_session(native, "original")
+    bridge.voice_turn_generation = {session.device: 0}
+    scheduler = session._tool_scheduler
+    admit = scheduler.admit
+
+    def switch_source(*args, **kwargs):
+        admitted = admit(*args, **kwargs)
+        bridge.voice_turn_generation[session.device] += 1
+        return admitted
+
+    read = AsyncMock()
+    await _patch_plugins_tools(monkeypatch, read)
+    monkeypatch.setattr(scheduler, "admit", switch_source)
+    assert await session._run_readonly_batch([("status", {}, 0, 0)]) == []
+    assert session._tool_call_seq == 1
+    read.assert_not_awaited()
+    assert not scheduler._active
+
+
 @pytest.mark.parametrize("existing_session", [False, True])
 @pytest.mark.parametrize("expiry_offset", [0.0, 1.0])
 async def test_native_defers_while_expired_mac_lease_still_transmits(
