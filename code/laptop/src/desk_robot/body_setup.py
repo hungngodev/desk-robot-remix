@@ -92,8 +92,11 @@ def _local_setup_ack(command: str) -> str:
         return f"OK {op}"
     if not values or not all(re.fullmatch(r"-?[0-9]{1,6}", x) for x in values):
         raise ValueError("Invalid local calibration arguments")
-    if not _valid_cal_args(op, [int(x) for x in values]):
+    args = [int(x) for x in values]
+    if not _valid_cal_args(op, args):
         raise ValueError("Local calibration arguments outside firmware bounds")
+    if op == "calfloor":
+        return f"OK calfloor channel={args[0]}"
     return f"OK {op}"
 
 
