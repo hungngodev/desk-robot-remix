@@ -128,6 +128,44 @@ def test_detector_warm_backoff_includes_exact_retry_boundary(monkeypatch):
     asyncio.run(scenario())
 
 
+async def test_prewarm_wait_can_end_while_the_pool_still_owns_startup(monkeypatch):
+    from desk_robot import dock_process
+
+    pool = dock_process.DetectorPool()
+    started, release = asyncio.Event(), asyncio.Event()
+    starts = 0
+
+    async def wait_for_start():
+        nonlocal starts
+        starts += 1
+        if starts == 2:
+            started.set()
+        await release.wait()
+
+    monkeypatch.setattr(pool, "_start_one", wait_for_start)
+    caller = asyncio.create_task(pool.prewarm())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        warming = pool._warming
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        monkeypatch.setattr(dock_process, "_START_S", 0.0)
+        await asyncio.wait_for(pool.prewarm(), timeout=1)
+        assert pool._warming is warming and not warming.done()
+        assert starts == 2 and not pool._ready
+
+        closing = asyncio.create_task(pool.close())
+        await asyncio.sleep(0)
+        assert pool._closing and not closing.done()
+    finally:
+        release.set()
+        await pool.close()
+    await closing
+    assert warming.done() and not warming.cancelled() and starts == 2
+
+
 class _DerivedInt(int):
     pass
 
