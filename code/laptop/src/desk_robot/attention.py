@@ -492,6 +492,12 @@ class AttentionLedger:
             state.sent_response_ids.append((bridge_session_id, response_id))
         return True
 
+    def end_touch_burst(self, robot_id: str) -> None:
+        """Keep the historical edge, but never combine two body boots."""
+        burst = self._state(robot_id).touch_burst
+        if burst is not None:
+            burst["closed"] = True
+
     def sensor(
         self, robot_id: str, kind: str, at: float, *, detail: str | None = None,
         continuous_at: float | None = None,
@@ -541,10 +547,13 @@ class AttentionLedger:
             return False
         if not reconciles_pending and state.sensor_edges and at < state.sensor_edges[-1][1]:
             return False
+        first_after_boot = False
         if kind in TOUCH_EVENT_KINDS:
             burst = state.touch_burst
+            first_after_boot = burst is not None and burst.get("closed", False)
             if (
                 burst is not None
+                and not first_after_boot
                 and burst["generation"] == state.generation
                 and 0 <= at - burst["first_at"] <= TOUCH_BURST_WINDOW_S
                 and at >= burst["last_at"]
@@ -575,6 +584,7 @@ class AttentionLedger:
             (edge for edge in state.sensor_edges if edge[0] == kind), None
         )
         if (previous is not None
+                and not first_after_boot
                 and previous[2] == state.generation
                 and state.sensor_details.get(kind) == detail
                 and at - previous[1] < 2.0
