@@ -284,9 +284,10 @@ def test_nonstandard_json_number_never_reaches_wiring_release(tmp_path, token):
         harness.read_wiring_plan(path)
 
 
-def test_wiring_manifest_cli_validates_before_replacing_output(tmp_path):
+@pytest.mark.parametrize("tof_problem", ["missing", "inconsistent"])
+def test_wiring_manifest_cli_validates_before_replacing_output(tmp_path, tof_problem):
     """Run the real CLI, not a mock of the parser or render function."""
-    for relative in (harness.PLAN, harness.BODY_PINS, harness.HEAD_PINS):
+    for relative in (harness.PLAN, harness.BODY_PINS, harness.HEAD_PINS, harness.TOF_BUS_HEADER):
         dest = tmp_path / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes((ROOT / relative).read_bytes())
@@ -325,6 +326,22 @@ def test_wiring_manifest_cli_validates_before_replacing_output(tmp_path):
     result = subprocess.run(command, capture_output=True, text=True, timeout=15)
     assert result.returncode != 0
     assert "Firmware body pin drift: lift_servo" in result.stderr
+    assert output.read_bytes() == expected
+
+    body_path.write_text(body, encoding="utf-8")
+    tof_path = tmp_path / harness.TOF_BUS_HEADER
+    if tof_problem == "missing":
+        tof_path.unlink()
+        error = str(tof_path)
+    else:
+        header = tof_path.read_text(encoding="utf-8")
+        drift = header.replace("kMuxAddress = 0x70;", "kMuxAddress = 0x72;")
+        assert drift != header
+        tof_path.write_text(drift, encoding="utf-8")
+        error = "Incorrect mux_ranges mux address"
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0
+    assert error in result.stderr
     assert output.read_bytes() == expected
 
 
