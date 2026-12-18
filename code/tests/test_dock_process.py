@@ -59,6 +59,33 @@ async def request(pool, jpeg=b"fresh"):
     return await pool.detect(jpeg, CAMERA, captured_at=time.monotonic())
 
 
+async def test_failed_start_is_distinct_from_warming_during_retry(pool, monkeypatch):
+    from types import SimpleNamespace
+
+    now = 100.0
+    starts = []
+
+    async def unavailable():
+        starts.append(now)
+        raise RuntimeError("unavailable test worker")
+
+    monkeypatch.setattr(pool, "_start_one", unavailable)
+    monkeypatch.setattr("desk_robot.dock_process.time", SimpleNamespace(monotonic=lambda: now))
+    try:
+        await pool.prewarm()
+        now = 100.999
+        with pytest.raises(DockDetectorBusy, match="startup failed"):
+            await pool.detect(b".", CAMERA, captured_at=now)
+        now = 101.0
+        with pytest.raises(DockDetectorBusy, match="warming"):
+            await pool.detect(b".", CAMERA, captured_at=now)
+        await pool.prewarm()
+        assert starts == [100.0, 100.0, 101.0, 101.0]
+        assert pool._sequence == 0
+    finally:
+        await pool.close()
+
+
 @pytest.mark.parametrize("failure", [
     b"hang", b"crash", b"malformed", b"oversized", b"duplicate", b"wrong-id",
     b"wrong-clock", b"nan", b"out-of-range", b"high-error",

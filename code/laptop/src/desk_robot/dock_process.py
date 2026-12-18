@@ -230,6 +230,8 @@ class DetectorPool:
             raise TimeoutError("Stale AprilTag frame")
         self._schedule_warm()
         if not self._ready:
+            if self._warming is not None and self._warming.done() and self._retry_at:
+                raise DockDetectorBusy("AprilTag startup failed; retry later with a fresh frame")
             raise DockDetectorBusy("AprilTag process warming; request a fresh frame")
         self._sequence += 1
         task = asyncio.create_task(self._request(jpeg, camera, captured_at, self._sequence))
