@@ -1,4 +1,5 @@
 import asyncio
+import configparser
 import json
 import shlex
 import shutil
@@ -80,6 +81,22 @@ def test_guide_identity_table_matches_hardware_examples():
         assert rows == [
             (robot["id"], robot["name"], robot["token_env"], robot["voice"]) for robot in robots
         ], example
+
+
+def test_hardware_template_uses_selected_station_soil_pin():
+    template = (ROOT / "config/fleet.hardware.example.toml").read_text(encoding="utf-8")
+    station = ROOT / "firmware/room_station"
+    profiles = configparser.ConfigParser(interpolation=None)
+    profiles.read(station / "platformio.ini")
+    guide = station / "README.md"
+    selected = guide.read_text(encoding="utf-8").split("## Legacy Feather wiring reference", 1)[0]
+    assert guide.relative_to(ROOT.parent).as_posix() in template
+    assert profiles["platformio"]["default_envs"] in template
+    for label in ("XIAO nRF52840", "A0 = D0 / P0.02"):
+        assert label in selected and label in template
+    assert "owned Feather" not in template and "D14" not in template
+    config = tomllib.loads(template)
+    assert config["room_station_enabled"] is config["room_station_context_enabled"] is False
 
 
 @pytest.mark.parametrize("ids", [

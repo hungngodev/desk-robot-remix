@@ -16,17 +16,19 @@ voice_memory_tools_enabled = false
 # robot's private SQLite memory. Never stores PCM/JPEG or implies speaker ID.
 # Requires voice_memory_tools_enabled=true and a model that emits ASR events.
 voice_transcript_memory_enabled = false
-# One shared room station over the existing owned Feather nRF52840 USB.
+# One shared Seeed XIAO nRF52840 room station over USB. For wiring and holds,
+# see code/firmware/room_station/README.md (Selected XIAO station wiring).
 # Never a new motor controller, never copies one pet memory to another.
 # Needs installed pyserial: pip install '.[room]' inside code.
 room_station_enabled = false
 room_station_context_enabled = false
 # Set to the actual inspected Mac /dev/cu.usbmodem* path when connected.
 # room_station_port = "/dev/cu.usbmodemVERIFIED"
-# Only AFTER connecting one electrically verified 3.3V analog capacitive
-# soil probe to the owned Feather A0 / D14 / nRF P0.04, enable the probe
-# in the explicit ROOM_SOIL_FITTED=1 firmware build and measure TWO actual
-# raw 12-bit references with this same probe in genuinely dry and wet media.
+# Soil is deferred and OFF in the default xiao_nrf52840_room_bench.
+# Use xiao_nrf52840_room_full (ROOM_SOIL_FITTED=1) only after verifying the
+# external 3.3 V probe supply, common ground and AOUT below 3.3 V on
+# A0 = D0 / P0.02. Measure TWO actual raw 12-bit references with the same
+# capacitive probe in genuinely dry and wet media.
 # Both fields must be specified together, must be 1..4094, and SEN0193 dry
 # ADC must exceed wet ADC by at least 100 counts.
 # No synthetic dry/wet numbers are supplied: do not copy sample thresholds.
