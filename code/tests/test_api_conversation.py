@@ -1449,6 +1449,51 @@ async def test_group_recall_deduplicates_events_not_descriptions(
     assert "Keys by the lamp" not in str(prompts[1])
 
 
+@pytest.mark.parametrize("length", [149, 150, 197])
+async def test_group_model_marks_clipped_topical_memory(settings, tmp_path, length):
+    import json
+
+    owner, peer = [robot.id for robot in settings.robots]
+    store = MemoryStore(tmp_path, [owner, peer])
+    statement = (
+        "The scarlet ribbon was approved for the showcase. I compared its color "
+        "under the studio lights after carefully changing the curtains behind the stage."
+    )
+    full = statement + " Correction: it is approved only for rehearsal."
+    summary = full[:length]
+    assert len(summary) == length
+    store.remember(owner, "ribbon", summary, kind="heard_human", source_robot=owner,
+                   witnessed=True, observed_at=100)
+    concise = "The spare ribbon is in the workroom."
+    store.remember(owner, "spare", concise, kind="heard_human", source_robot=owner,
+                   witnessed=True, observed_at=99)
+    for index in range(6):
+        store.remember(owner, f"pencil-{index}", f"Pencil on desk {index}", kind="object",
+                       source_robot=owner, witnessed=True, observed_at=101 + index)
+
+    prompts = []
+
+    async def reply(history):
+        prompts.append(history)
+        return "Let's compare notes."
+
+    group = Conversation(settings, SimpleNamespace(reply=reply), SimulatedSpeaker(), memory=store)
+    await group.run([owner, peer], "scarlet ribbon", 2)
+
+    evidence = prompts[0][2]
+    assert evidence["role"] == "user"
+    data = json.loads(evidence["content"][evidence["content"].index("{"):])
+    assert "scarlet ribbon" not in data["memory"]
+    related, secondary = data["topic_related"]
+    label = "I may have heard (uncertain transcription)"
+    assert related["provenance"] == label
+    assert secondary == {"provenance": label, "summary": concise}
+    assert len(related["summary"]) == min(length, 150)
+    assert related["summary"] == (summary if length <= 150 else statement[:149] + "…")
+    assert statement[:30] not in str(prompts[1])
+    assert store.get_episode(owner, "ribbon").summary == summary
+
+
 @pytest.mark.parametrize("older", [False, True])
 @pytest.mark.parametrize("current_name", ["Dot", "Chip", 'Mèo "Nhỏ"'])
 async def test_group_recall_names_only_the_current_reporter(fleet, tmp_path, current_name, older):

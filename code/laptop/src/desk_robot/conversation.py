@@ -1142,7 +1142,7 @@ class Conversation:
                                 ),
                                 "topic_related": [
                                     {"provenance": self._group_memory_label(item),
-                                     "summary": item.summary[:150]}
+                                     "summary": evidence_excerpt(item.summary, limit=150)}
                                     for item in matches
                                     if item.event_id not in recent_ids
                                 ],
