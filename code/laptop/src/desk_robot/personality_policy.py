@@ -66,8 +66,24 @@ _WORD_VOLTAGE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A valid-looking suffix is not a separate measurement. In normalized
+# speech, "1,048%" is one number, but "model 1, 48%" starts a new clause.
+_NUMBER_PREFIX_RE = re.compile(
+    r"(?:[+\-−]|\b(?:minus|negative|plus|positive|point|decimal)) ?$"
+    r"|\d[, /'’]$"
+    rf"|\b(?:{_WORD_NUM_PATTERN}|thousand|million|billion)(?:[- ]and)?[- ]$",
+    re.IGNORECASE,
+)
 
-def _parse_word_number(phrase: str) -> float | None:
+
+def _claim_number(match: re.Match[str]) -> float | None:
+    start = match.start(1)
+    if _NUMBER_PREFIX_RE.search(match.string, max(0, start - 32), start):
+        return None
+    phrase = match.group(1)
+    if not phrase[0].isalpha():
+        value = float(phrase.replace("−", "-"))
+        return value if math.isfinite(value) else None
     tokens = [part for part in re.split(r"[-\s]+", phrase.strip().lower()) if part]
     if tokens in (["hundred"], ["one", "hundred"]):
         return 100.0
@@ -191,16 +207,12 @@ def proactive_battery_claim_violates_receipt(
         return True
 
     voltage_claims: list[tuple[float, str]] = []
-    for match in _DIGIT_VOLTAGE_RE.finditer(normalized):
-        val = float(match.group(1).replace("−", "-"))
-        if not math.isfinite(val):
-            return True
-        voltage_claims.append((val, match.group(2).lower()))
-    for match in _WORD_VOLTAGE_RE.finditer(normalized):
-        parsed = _parse_word_number(match.group(1))
-        if parsed is None:
-            return True
-        voltage_claims.append((parsed, match.group(2).lower()))
+    for pattern in (_DIGIT_VOLTAGE_RE, _WORD_VOLTAGE_RE):
+        for match in pattern.finditer(normalized):
+            value = _claim_number(match)
+            if value is None:
+                return True
+            voltage_claims.append((value, match.group(2).lower()))
     for val, unit in voltage_claims:
         if expected_mv is None:
             return True
@@ -211,16 +223,12 @@ def proactive_battery_claim_violates_receipt(
             return True
 
     percent_claims: list[tuple[float, bool]] = []
-    for match in _DIGIT_PERCENT_RE.finditer(normalized):
-        val = float(match.group(1).replace("−", "-"))
-        if not math.isfinite(val):
-            return True
-        percent_claims.append((val, bool(match.group(2))))
-    for match in _WORD_PERCENT_RE.finditer(normalized):
-        parsed = _parse_word_number(match.group(1))
-        if parsed is None:
-            return True
-        percent_claims.append((parsed, bool(match.group(2))))
+    for pattern in (_DIGIT_PERCENT_RE, _WORD_PERCENT_RE):
+        for match in pattern.finditer(normalized):
+            value = _claim_number(match)
+            if value is None:
+                return True
+            percent_claims.append((value, bool(match.group(2))))
     for val, explicit_humidity in percent_claims:
         if not 0 <= val <= 100:
             return True
