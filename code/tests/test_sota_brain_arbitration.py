@@ -301,10 +301,11 @@ def test_proactive_bid_tracker_exponential_backoff_neutral_and_restart_validatio
 
 @pytest.mark.parametrize("field", [
     "exported_wall_at", "fleet_remaining_s", "remaining_s", "max_age_s",
+    "fleet_idle_elapsed_s", "idle_elapsed_s",
 ])
 @pytest.mark.parametrize("invalid", [
-    10**400, True, float("nan"), float("inf"), "1", None, -1,
-], ids=["unrepresentable", "boolean", "nan", "infinite", "string", "missing", "negative"])
+    10**400, True, math.nan, math.inf, -math.inf, "1", None, -1,
+], ids=["unrepresentable", "boolean", "nan", "inf", "-inf", "string", "null", "negative"])
 def test_backoff_restore_rejects_bad_numbers_without_mutating_state(field, invalid):
     tracker = ProactiveBidTracker()
     payload = {
@@ -318,10 +319,10 @@ def test_backoff_restore_rejects_bad_numbers_without_mutating_state(field, inval
     kwargs = {"wall_now": 50000.0, "mono_now": 200.0}
     if field == "max_age_s":
         kwargs[field] = invalid
-    elif field == "remaining_s":
+    elif field in ("remaining_s", "idle_elapsed_s"):
         payload["pets"].append({
             "robot_id": "robot-02", "category": "touch", "streak": 1,
-            "remaining_s": invalid,
+            field: invalid,
         })
     else:
         payload[field] = invalid
@@ -340,6 +341,33 @@ def test_backoff_restore_accepts_zero_age_limit_and_exact_duration_bound():
     assert tracker.import_metadata(payload, wall_now=50000, mono_now=200, max_age_s=0)
     assert tracker.blocked_reason("robot-01", "scene", 1999) is not None
     assert tracker.blocked_reason("robot-01", "scene", 2000) is None
+    assert not tracker.import_metadata(payload, wall_now=50001, mono_now=201, max_age_s=0)
+
+
+@pytest.mark.parametrize("interval", [3600, 900])
+@pytest.mark.parametrize("field", ["fleet_idle_elapsed_s", "idle_elapsed_s", "snapshot_age"])
+def test_restart_idle_limits_are_inclusive_and_independent(interval, field):
+    tracker = ProactiveBidTracker(idle_decay_interval_s=interval)
+    for _ in range(5):
+        tracker.record_decline("A", "scene", 0)
+        tracker.record_decline("B", "person", 0)
+    saved = tracker.export_metadata(wall_now=0, mono_now=0)
+    limit = interval * 5
+    for age, streak in ((math.nextafter(limit, 0), 1), (limit, 0),
+                        (math.nextafter(limit, math.inf), None)):
+        wall = age if field == "snapshot_age" else 0
+        if field != "snapshot_age":
+            target = saved if field == "fleet_idle_elapsed_s" else saved["pets"][1]
+            target[field] = age
+        if streak is None:
+            tracker.record_decline("C", "touch", 0)
+            before = tracker.export_metadata(wall_now=wall, mono_now=0)
+            assert not tracker.import_metadata(saved, wall_now=wall, mono_now=0)
+            assert tracker.export_metadata(wall_now=wall, mono_now=0) == before
+            continue
+        assert tracker.import_metadata(saved, wall_now=wall, mono_now=0)
+        assert tracker._fleet_streak == (5 if field == "idle_elapsed_s" else streak)
+        assert tracker.streak("B", "person") == (5 if field == "fleet_idle_elapsed_s" else streak)
 
 
 def test_pure_activity_local_veto_preserves_lazy_order_and_anchor():
@@ -682,6 +710,38 @@ def test_b02_proactive_bid_tracker_identity_scope_and_restart_idle_decay():
     assert restored.import_metadata(meta, wall_now=10_700.0, mono_now=50.0) is True
     assert restored.streak("robot-01", "scene") == 1
     assert restored.active_bid_for_robot("robot-01") is None
+    result = restored.export_metadata(wall_now=10_700, mono_now=50)
+    assert result["fleet_streak"] == 1
+    assert result["fleet_idle_elapsed_s"] == result["pets"][0]["idle_elapsed_s"] == 100
+
+
+@pytest.mark.parametrize("saved_at", [3000, 3001])
+async def test_save_timing_preserves_fleet_history(fleet, tmp_path, monkeypatch, saved_at):
+    now = saved_at
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: now, time=lambda: 10_000 + now,
+    ))
+    fleet.mode = "hardware"
+    fleet.memory_dir = tmp_path
+    pet = PetController(fleet, {}, None, None, None)
+    for stamp in (100, 300, 700, 1300, 2400):
+        pet.proactive_bids.record_decline("robot-01", "person", stamp)
+    pet._write_fleet_cooldowns_sync(*pet._build_fleet_cooldown_payload())
+
+    now = 6601
+    restarted = PetController(fleet, {}, None, None, None)
+    try:
+        for bids in (pet.proactive_bids, restarted.proactive_bids):
+            assert bids.blocked_reason("robot-01", "person", now) is None
+            assert bids.streak("robot-01", "person") == bids._fleet_streak == 4
+            wait = bids.record_decline("robot-01", "person", now)
+            assert wait == backoff_seconds(4)
+            before = math.nextafter(now + wait, 0)
+            assert bids.blocked_reason("robot-02", "scene", before) == "proactive_fleet_backoff"
+            assert bids.blocked_reason("robot-02", "scene", now + wait) is None
+    finally:
+        await restarted.close()
+        await pet.close()
 
 
 @pytest.mark.asyncio

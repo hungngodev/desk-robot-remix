@@ -232,6 +232,7 @@ class ProactiveBidTracker:
     """Tracks P3 response-seeking bid outcomes without false-positive penalties."""
 
     MAX_RECORDS = 128
+    _DEFAULT_MAX_AGE = object()
 
     def __init__(self, *, idle_decay_interval_s: float = 3600.0) -> None:
         if not is_finite_number(idle_decay_interval_s) or idle_decay_interval_s <= 0:
@@ -522,9 +523,13 @@ class ProactiveBidTracker:
         }
 
     def import_metadata(
-        self, payload: object, *, wall_now: float, mono_now: float, max_age_s: float = 3600.0,
+        self, payload: object, *, wall_now: float, mono_now: float,
+        max_age_s: object = _DEFAULT_MAX_AGE,
     ) -> bool:
-        """Restore bounded finite backoff metadata; reject corrupt/future/oversized input."""
+        """By default retain snapshots until even a full streak has decayed."""
+        max_idle = self._idle_decay_interval_s * 5.0
+        if max_age_s is self._DEFAULT_MAX_AGE:
+            max_age_s = max_idle
         if (
             not isinstance(payload, Mapping)
             or payload.get("version") != 1
@@ -539,7 +544,6 @@ class ProactiveBidTracker:
         age = wall_now - float(exported)
         if age < 0 or age > max_age_s:
             return False
-        max_idle = self._idle_decay_interval_s * 5.0
         fleet_streak = payload.get("fleet_streak", 0)
         fleet_rem = payload.get("fleet_remaining_s", 0.0)
         fleet_idle = payload.get("fleet_idle_elapsed_s", 0.0)
