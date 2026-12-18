@@ -1,6 +1,7 @@
 """Exact paper AprilTag 36h11 geometry and source provenance tests."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -25,6 +26,55 @@ def synthetic_bits(_marker):
          for x in range(8)]
         for y in range(8)
     ]
+
+
+@pytest.mark.parametrize("name,existing,marker,flags,reason", [
+    ("tag.txt", False, "12", [], ".svg"),
+    ("tag.svg", True, "12", ["--verify", "--overwrite"], "not allowed with"),
+    ("tag.svg", False, "12", ["--verify"], "tag.svg"),
+    ("tag.svg", False, "13", [], "requires marker 12"),
+    ("tag.svg", True, "12", ["--verify"], "stale SCAD"),
+    ("tag.svg", True, "12", [], "requires --overwrite"),
+])
+def test_dock_tag_cli_rejects_without_writing(
+    tmp_path, monkeypatch, capsys, name, existing, marker, flags, reason,
+):
+    module = source()
+    monkeypatch.setattr(module, "marker_bits", synthetic_bits)
+    output = tmp_path / name
+    if existing:
+        output.write_bytes(b"original")
+    monkeypatch.setattr(sys, "argv", [
+        SCRIPT.name, "--dock-id", "1", "--marker-id", marker, "--output", str(output), *flags,
+    ])
+    with pytest.raises(SystemExit) as failure:
+        module.main()
+    captured = capsys.readouterr()
+    assert failure.value.code == 2
+    assert not captured.out and reason in captured.err and "Traceback" not in captured.err
+    if existing:
+        assert output.read_bytes() == b"original"
+    else:
+        assert not output.exists()
+    assert not list(tmp_path.glob(".dock-tag-*.svg"))
+
+
+@pytest.mark.parametrize("real_vision", [False, True])
+def test_dock_tag_cli_generate_and_verify(tmp_path, monkeypatch, capsys, real_vision):
+    module = source()
+    if not real_vision:
+        monkeypatch.setattr(module, "marker_bits", synthetic_bits)
+    elif not hasattr(pytest.importorskip("cv2"), "aruco"):
+        pytest.skip("OpenCV aruco is an optional vision dependency")
+    output = tmp_path / "tag.svg"
+    for flags in ([], ["--verify"]):
+        monkeypatch.setattr(sys, "argv", [
+            SCRIPT.name, "--dock-id", "1", "--marker-id", "12", "--output", str(output), *flags,
+        ])
+        module.main()
+        captured = capsys.readouterr()
+        assert "SVG source geometry verified" in captured.out and not captured.err
+        assert output.read_text(encoding="utf-8") == module.build_svg(1, 12)
 
 
 def svg_rectangles(document):
