@@ -157,6 +157,59 @@ async def test_unknown_voice_source_cannot_interrupt_the_fleet():
     assert events == []
 
 
+@pytest.mark.parametrize("fault", ["clock", "state", "confirmation", "end", "end_state"])
+async def test_voice_accounting_failure_still_preempts_and_preserves_retry(fleet, monkeypatch, fault):
+    from unittest.mock import AsyncMock, Mock, call
+
+    from desk_robot.attention import AttentionLedger
+
+    robot = fleet.robots[0].id
+    runtime = _runtime_for_speaker_failure(
+        fleet, SimpleNamespace(stop=AsyncMock()), SimpleNamespace(interrupt=AsyncMock()),
+    )
+    runtime.attention = AttentionLedger([r.id for r in fleet.robots])
+    runtime.multimodal = SimpleNamespace(
+        prepare_human_turn=Mock(return_value=1), start_speech_frames=Mock(), voice_ended=Mock(),
+    )
+    runtime.coordinator = SimpleNamespace(
+        stop_active_exploration=AsyncMock(), set_voice_state=Mock(), schedule_deferred_dispatch=Mock(),
+    )
+    deferred = asyncio.get_running_loop().create_future()
+    runtime._voice_deferred_dispatch_task = deferred
+    report = runtime.coordinator.set_voice_state
+    ending = fault in {"end", "end_state"}
+    if ending:
+        await runtime._on_voice_interrupt(robot, "speech_start")
+    with monkeypatch.context() as m:
+        error = OSError("voice accounting")
+        if fault == "clock":
+            m.setattr("desk_robot.attention.continuous_monotonic", Mock(side_effect=error))
+        elif fault == "end":
+            m.setattr(runtime.attention, "human_ended", Mock(side_effect=error))
+        else:
+            m.setattr(report, "side_effect", [None, error] if fault == "confirmation" else error)
+        with pytest.raises(OSError, match="voice accounting"):
+            await runtime._on_voice_interrupt(robot, "speech_end" if ending else "speech_start")
+
+    assert deferred.cancelled()
+    assert runtime._voice_speech_active == (set() if ending else {robot})
+    assert runtime._voice_stop_unconfirmed == (fault in {"state", "confirmation"})
+    runtime.multimodal.prepare_human_turn.assert_called_once_with(robot, end_expected=True)
+    runtime.pet.interrupt.assert_has_awaits([call(r.id) for r in fleet.robots])
+    runtime.conversation.stop.assert_awaited_once()
+    runtime.coordinator.stop_active_exploration.assert_awaited_once()
+    runtime.coordinator.schedule_deferred_dispatch.assert_not_called()
+    if ending:
+        runtime.multimodal.voice_ended.assert_called_once_with(robot)
+    else:
+        if fault == "state":
+            report.assert_called_once()
+        await runtime._on_voice_interrupt(robot, "speech_start")
+    await runtime._on_voice_interrupt(robot, "speech_end")
+    assert not runtime._voice_stop_unconfirmed
+    runtime.coordinator.schedule_deferred_dispatch.assert_called_once()
+
+
 async def test_live_human_turn_fences_camera_before_slow_speaker_stop():
     """VAD fences old camera work and dispatches motion STOP during audio abort."""
     import asyncio
