@@ -28,10 +28,12 @@ MAX_CAMERA_GAP_S = 1.2
 
 # Match the authenticated device AEC diagnostic fields; transport progress
 # without consent and codec continuity is not a valid simultaneous A/V trial.
+# Only lifetime frame totals use the wider exact JSON integer range.
+AUDIO_PROGRESS_COUNTERS = ("microphone_frames_read", "speaker_frames_accepted")
 CONCURRENT_AUDIO_COUNTERS = (
     "reference_underflow_reads", "reference_overwrite_reads",
     "discarded_stale_writes", "short_output_writes",
-    "microphone_frames_read", "speaker_frames_accepted",
+    *AUDIO_PROGRESS_COUNTERS,
 )
 
 
@@ -394,7 +396,9 @@ class _BenchRun:
                 or sample.get("aec_physically_qualified") is not False
                 or any(
                     type(sample.get(key)) is not int
-                    or not 0 <= sample[key] <= 0xffffffff
+                    or not 0 <= sample[key] <= (
+                        (1 << 53) - 1 if key in AUDIO_PROGRESS_COUNTERS else 0xffffffff
+                    )
                     for key in CONCURRENT_AUDIO_COUNTERS
                 )):
             raise ValueError("Invalid concurrent Sense AEC receipt")

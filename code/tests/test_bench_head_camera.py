@@ -289,7 +289,8 @@ async def test_snapshot_camera_bench_rejects_reboot_without_hiding_status():
     assert result["assembly_ready"] is False
 
 
-async def test_real_mjpeg_bench_receives_continuous_frames_without_snapshot_http():
+@pytest.mark.parametrize("frame_base", [0, (1 << 32) - 321])
+async def test_real_mjpeg_bench_receives_continuous_frames_without_snapshot_http(frame_base):
     import time
 
     class StreamingHead:
@@ -303,8 +304,8 @@ async def test_real_mjpeg_bench_receives_continuous_frames_without_snapshot_http
             self.audio_calls += 1
             return {
                 "robot_id": "robot-01", "boot": 31337,
-                "microphone_frames_read": self.audio_calls * 160,
-                "speaker_frames_accepted": self.audio_calls * 320,
+                "microphone_frames_read": frame_base + self.audio_calls * 160,
+                "speaker_frames_accepted": frame_base + self.audio_calls * 320,
                 "reference_overwrite_reads": 0,
                 "discarded_stale_writes": 0,
                 "short_output_writes": 0,
@@ -434,6 +435,9 @@ async def test_camera_continuity_cannot_claim_simultaneous_speech_without_audio(
 
 @pytest.mark.parametrize("wrong_receipt", [
     {"robot_id": "robot-02"}, {"speaker_playback_verified": True},
+    {"microphone_frames_read": 1 << 53}, {"speaker_frames_accepted": 1 << 53},
+    {"microphone_frames_read": True}, {"speaker_frames_accepted": -1},
+    {"reference_underflow_reads": 1 << 32}, {"microphone_privacy_epoch": 1 << 32},
 ])
 async def test_foreign_or_fabricated_audio_receipt_cannot_join_camera_bench(
     wrong_receipt,
