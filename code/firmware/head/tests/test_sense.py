@@ -4168,7 +4168,7 @@ namespace stackchan::behavior {
 enum class EventType { kPersonDetected, kSpeakRequest, kSpeechFinished };
 enum class State { kIdle, kSleeping };
 struct Event { explicit Event(EventType, const char* = "") {} };
-struct Observation { uint32_t now_ms; };
+struct Observation { uint32_t now_ms; bool device_speaking; };
 enum class Motion { kNone };
 struct Action { Motion motion = Motion::kNone; bool set_mood = false; };
 struct HsmBehavior {
