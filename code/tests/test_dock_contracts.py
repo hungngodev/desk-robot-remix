@@ -767,3 +767,44 @@ async def test_pause_retires_dock_dispatch_across_environmental_recovery(tmp_pat
     finally:
         await pet.close()
         await coordinator.close()
+
+
+async def test_snapshot_for_dock_waits_past_pre_stop_stream_frame():
+    """#877: HttpHead.snapshot_for_dock(min_received_at=...) skips frames before the fence."""
+    import httpx
+    from desk_robot.config import RobotConfig
+    from desk_robot.transport import HttpHead
+
+    robot = RobotConfig(
+        id="robot-01", name="Pip", head_url="http://127.0.0.1:9", token_env="HEAD_TOKEN",
+    )
+    client = httpx.AsyncClient()
+    head = HttpHead(robot, client)
+    try:
+        head._stream_connected = True
+        head._stream_generation = 1
+        head._last_camera = (1234, 1, 100)
+        head._stream_version = 1
+        head._stream_latest = b"pre-stop-jpeg"
+        now = time.monotonic()
+        head._stream_received_at = now - 0.05
+
+        with pytest.raises(ValueError, match="minimum camera receipt timestamp"):
+            await head.snapshot_for_dock(min_received_at=float("nan"))
+
+        task = asyncio.create_task(head.snapshot_for_dock(min_received_at=now))
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        async with head._stream_condition:
+            head._stream_version = 2
+            head._stream_latest = b"post-stop-jpeg"
+            head._stream_received_at = time.monotonic()
+            head._last_camera = (1234, 2, 200)
+            head._stream_condition.notify_all()
+        jpeg, ts, cam, gen = await asyncio.wait_for(task, timeout=1.0)
+        assert jpeg == b"post-stop-jpeg"
+        assert ts >= now
+        assert cam == (1234, 2, 200)
+        assert gen == 1
+    finally:
+        await client.aclose()

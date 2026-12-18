@@ -23,7 +23,7 @@ def test_continuous_progress_preserves_existing_pulse_budget():
     assert not any(progress.observe(distance) for distance in range(500, 484, -1))
 
 
-def test_equal_range_stalls_and_one_ulp_closer_resets_exactly():
+def test_equal_range_and_subthreshold_drops_do_not_reset_stall():
     progress = DockApproachProgress()
     assert not progress.observe(500.0)
     assert progress.best_distance_mm == 500.0
@@ -32,14 +32,43 @@ def test_equal_range_stalls_and_one_ulp_closer_resets_exactly():
     assert progress.failed_attempts == 1
     assert not progress.observe(math.nextafter(500.0, math.inf))
     assert progress.failed_attempts == 2
+    # A one-ULP decrease must not reset the stall budget (#695).
     closer = math.nextafter(500.0, 0.0)
-    assert not progress.observe(closer)
-    assert progress.best_distance_mm == closer
+    assert progress.observe(closer) is True
+    assert progress.failed_attempts == 3
+    assert progress.best_distance_mm == 500.0
+
+
+def test_intermittent_ulp_record_lows_hold_well_before_16_observations():
+    progress = DockApproachProgress()
+    d = 500.0
+    holds = []
+    for _ in range(16):
+        holds.append(progress.observe(d))
+        d = math.nextafter(d, 0.0)
+    assert holds[:4] == [False, False, False, True]
+
+
+def test_meaningful_threshold_boundary_and_cumulative_progress():
+    progress = DockApproachProgress(min_improvement_mm=1.0)
+    assert not progress.observe(500.0)
+    # 0.4 + 0.4 = 0.8 mm < 1.0 mm -> 2 failed attempts, anchor stays at 500.0.
+    assert not progress.observe(499.6)
+    assert progress.failed_attempts == 1
+    assert progress.best_distance_mm == 500.0
+    assert not progress.observe(499.2)
+    assert progress.failed_attempts == 2
+    assert progress.best_distance_mm == 500.0
+    # Cumulative drop reaches exact 1.0 mm -> resets anchor and failure count.
+    assert not progress.observe(499.0)
     assert progress.failed_attempts == 0
-    for count in range(1, 4):
-        assert progress.observe(closer) is (count == 3)
-        assert progress.failed_attempts == count
-        assert progress.best_distance_mm == closer
+    assert progress.best_distance_mm == 499.0
+
+
+@pytest.mark.parametrize("bad", [0, -1, -0.1, math.nan, math.inf, -math.inf, True, "1"])
+def test_invalid_min_improvement_mm_rejected(bad):
+    with pytest.raises(ValueError, match="min_improvement_mm"):
+        DockApproachProgress(min_improvement_mm=bad)
 
 
 @pytest.mark.parametrize(

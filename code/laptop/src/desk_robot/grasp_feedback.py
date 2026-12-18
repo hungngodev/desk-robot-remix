@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .operations import OperationError
 from .operations import bounded_head_reply as _bounded_head_reply
+from .sleep_clock import continuous_monotonic
 
 if TYPE_CHECKING:
     from .calibration import Calibration
@@ -194,16 +197,75 @@ def fresh_jaw_sequence(new: int, previous: int) -> bool:
     return 0 < delta < 0x80000000
 
 
+@dataclass
+class GraspHoldLease:
+    """Mutable hold-expiry sidecar preserving the tactile receipt dict schema."""
+
+    robot_id: str = ""
+    boot_id: int = 0
+    jaw_seq: int = 0
+    expires_at: float | None = None
+    cont_expires_at: float | None = None
+
+    def clear(self) -> None:
+        self.robot_id = ""
+        self.boot_id = 0
+        self.jaw_seq = 0
+        self.expires_at = None
+        self.cont_expires_at = None
+
+    def bind(
+        self, *, robot_id: str, boot_id: int, jaw_seq: int,
+        expires_at: float, cont_expires_at: float,
+    ) -> None:
+        self.robot_id = robot_id
+        self.boot_id = boot_id
+        self.jaw_seq = jaw_seq
+        self.expires_at = expires_at
+        self.cont_expires_at = cont_expires_at
+
+
+def require_fresh_grasp_hold(
+    tactile: dict | None, hold_lease: GraspHoldLease | None = None,
+) -> None:
+    """Fail closed at lift dispatch if retained tactile hold expired."""
+    if tactile is None:
+        return
+    expires_at = hold_lease.expires_at if hold_lease is not None else None
+    cont_expires_at = hold_lease.cont_expires_at if hold_lease is not None else None
+    if (
+        tactile.get("grasped") is not True
+        or hold_lease is None
+        or hold_lease.boot_id != tactile.get("boot_id")
+        or hold_lease.jaw_seq != tactile.get("jaw_seq")
+        or type(expires_at) not in (int, float)
+        or type(cont_expires_at) not in (int, float)
+        or not math.isfinite(expires_at)
+        or not math.isfinite(cont_expires_at)
+        or time.monotonic() >= expires_at
+        or continuous_monotonic() >= cont_expires_at
+    ):
+        tactile["grasped"] = False
+        if hold_lease is not None:
+            hold_lease.clear()
+        raise OperationError("grasp_unverified: tactile hold expired before lift dispatch")
+
+
 async def verify_grasp_hold(
     head: "Head", calibration: "Calibration", tactile: dict, *, robot_id: str,
     require_current: Callable[[], None] | None = None,
+    hold_lease: GraspHoldLease | None = None,
 ) -> None:
     """Refresh same-boot tactile provenance; never retry a lost grasp or move a servo."""
     if tactile.get("grasped") is not True:
+        if hold_lease is not None:
+            hold_lease.clear()
         raise OperationError("grasp_unverified: no active tactile hold")
     # Invalid, expired, cancelled or contradictory evidence must not leave
     # an earlier successful grasp usable by a later phase of this job.
     tactile["grasped"] = False
+    if hold_lease is not None:
+        hold_lease.clear()
     if require_current is not None:
         require_current()
     baseline = tactile.get("baseline_raw")
@@ -217,10 +279,13 @@ async def verify_grasp_hold(
     ceiling = calibration.grip_force_limit_raw
     if threshold is None or ceiling is None:
         raise OperationError("grasp_unverified: missing force calibration")
+    expires_at = 0.0
+    cont_expires_at = 0.0
     try:
         async with asyncio.timeout(_JAW_FRESH_WAIT_S):
             for attempt in range(_JAW_MAX_POLLS):
                 started = time.monotonic()
+                cont_started = continuous_monotonic()
                 sample = await _bounded_head_reply(
                     head.aux_status(), seconds=_FORCE_READ_TIMEOUT_S,
                     timeout_message="ADS1115 hold read timed out",
@@ -235,8 +300,12 @@ async def verify_grasp_hold(
                         or group.get("jaw_valid") is not True
                         or type(boot) is not int or not 1 <= boot <= 0xffffffff
                         or boot != previous_boot
-                        or type(age) is not int
-                        or time.monotonic() >= started + (500 - age) / 1000):
+                        or type(age) is not int or not 0 <= age < 500):
+                    raise ValueError("Invalid jaw identity or acquisition age")
+                expires_at = started + (500 - age) / 1000
+                cont_expires_at = cont_started + (500 - age) / 1000
+                if (time.monotonic() >= expires_at
+                        or continuous_monotonic() >= cont_expires_at):
                     raise ValueError("Invalid jaw identity or acquisition age")
                 if fresh_jaw_sequence(seq, previous_seq):
                     break
@@ -253,13 +322,21 @@ async def verify_grasp_hold(
     if delta < threshold:
         raise OperationError("object_lost: jaw contact below threshold; hold unverified")
     tactile.update(grasped=True, jaw_seq=seq, contact_delta_raw=delta)
+    if hold_lease is not None:
+        hold_lease.bind(
+            robot_id=robot_id, boot_id=boot, jaw_seq=seq,
+            expires_at=expires_at, cont_expires_at=cont_expires_at,
+        )
 
 
 async def guarded_grasp(
     head: "Head", calibration: "Calibration",
     *, robot_id: str, health: Callable[[], Awaitable[dict]],
     send_command: Callable[[str], Awaitable[dict]] | None = None,
+    hold_lease: GraspHoldLease | None = None,
 ) -> dict:
+    if hold_lease is not None:
+        hold_lease.clear()
     send = head.command if send_command is None else send_command
     threshold = calibration.grip_force_delta_raw
     ceiling = calibration.grip_force_limit_raw
@@ -272,13 +349,15 @@ async def guarded_grasp(
     force_boot_id: int | None = None
     force_boot_changed = False
 
-    async def read_force() -> tuple[int, int, float]:
+    async def read_force() -> tuple[int, int, float, float, float]:
         nonlocal force_boot_seen, force_boot_id, force_boot_changed
         started = time.monotonic()
+        cont_started = continuous_monotonic()
         sample = await _bounded_head_reply(
             head.aux_status(), seconds=_FORCE_READ_TIMEOUT_S,
             timeout_message="ADS1115 jaw force read timed out",
         )
+        finished = time.monotonic()
         if not isinstance(sample, dict) or sample.get("robot_id") != robot_id:
             raise ValueError("Foreign or missing jaw sensor robot identity")
         # Fence a new or unknown WROOM epoch before decoding any jaw data.
@@ -313,11 +392,13 @@ async def guarded_grasp(
         # Charge the full AUX round trip against the acquisition lifetime.
         # Preserve this deadline across every later awaited health check.
         expires_at = started + (500 - age_ms) / 1000
-        if time.monotonic() >= expires_at:
+        cont_expires_at = cont_started + (500 - age_ms) / 1000
+        if finished >= expires_at or continuous_monotonic() >= cont_expires_at:
             raise ValueError("Missing or expired jaw ADC acquisition age")
+        acquired_upper_at = finished - age_ms / 1000.0
         force_boot_seen = True
         force_boot_id = observed_boot
-        return *observation, expires_at
+        return *observation, expires_at, cont_expires_at, acquired_upper_at
 
     async def confirmed_health(
         expected_target: int | None = None, *, settled: bool = False,
@@ -366,7 +447,9 @@ async def guarded_grasp(
                 raise OperationError("Gripper commanded closing target not confirmed")
         return status
 
-    async def read_new_jaw(previous_seq: int, failure: str) -> tuple[int, int, float]:
+    async def read_new_jaw(
+        previous_seq: int, failure: str, *, min_acquired_at: float | None = None,
+    ) -> tuple[int, int, float, float]:
         """Wait for one distinct same-boot conversion, not repeated cached ADC.
 
         Old/backward sequence values, invalid sample age, a changed boot or
@@ -374,23 +457,33 @@ async def guarded_grasp(
         A healthy but not-yet-updated ADS1115 may consume at most one bounded
         wait; no fresh result is synthesized from elapsed time.
         """
+        seen_seq = previous_seq
         async with asyncio.timeout(_JAW_FRESH_WAIT_S):
             for attempt in range(_JAW_MAX_POLLS):
-                measured, seq, expires_at = await read_force()
-                if fresh_jaw_sequence(seq, previous_seq):
-                    return measured, seq, expires_at
-                if seq != previous_seq or attempt == _JAW_MAX_POLLS - 1:
+                measured, seq, expires_at, cont_expires_at, acquired_upper_at = await read_force()
+                if fresh_jaw_sequence(seq, seen_seq):
+                    if min_acquired_at is None or acquired_upper_at >= min_acquired_at:
+                        return measured, seq, expires_at, cont_expires_at
+                    raw_delta = (measured - baseline) * calibration.grip_force_sign
+                    if raw_delta >= ceiling or raw_delta <= -threshold or raw_delta < threshold:
+                        return measured, seq, expires_at, cont_expires_at
+                    # Contact conversion predates the command or dwell boundary; wait for a
+                    # newer one without issuing an extra closing command.
+                    seen_seq = seq
+                elif seq != seen_seq:
+                    raise OperationError(failure)
+                if attempt == _JAW_MAX_POLLS - 1:
                     raise OperationError(failure)
                 await asyncio.sleep(_JAW_POLL_INTERVAL_S)
                 await confirmed_health()
         raise OperationError(failure)
 
     try:
-        baseline_a, seq_a, _ = await read_force()
+        baseline_a, seq_a, _, _, _ = await read_force()
         # A seven-lane mux can expose the same last completed conversion
         # after 180 ms. Poll for a new hardware ID before declaring a stall.
         await asyncio.sleep(0.18)
-        baseline_b, seq_b, jaw_expires_at = await read_new_jaw(
+        baseline_b, seq_b, jaw_expires_at, jaw_cont_expires_at = await read_new_jaw(
             seq_a, "No new ADS1115 jaw sample; jaw not moved",
         )
     except (KeyError, TypeError, ValueError, AttributeError,
@@ -409,9 +502,11 @@ async def guarded_grasp(
             calibration.grip_open, calibration.grip_closed, calibration.grip_step_deg
         )[1:]:
             await confirmed_health(previous_target)
-            if time.monotonic() >= jaw_expires_at:
+            if (time.monotonic() >= jaw_expires_at
+                    or continuous_monotonic() >= jaw_cont_expires_at):
                 raise OperationError("Jaw ADC evidence expired before closing dispatch")
             motion_attempted = True
+            close_dispatched_at = time.monotonic()
             reply = await _bounded_head_reply(
                 send(f"grip {angle}"), seconds=_GRIP_COMMAND_TIMEOUT_S,
                 timeout_message="Gripper servo command unconfirmed",
@@ -432,12 +527,17 @@ async def guarded_grasp(
             for confirmation in range(2):
                 if confirmation:
                     await confirmed_health(angle, settled=True)
-                    if time.monotonic() >= jaw_expires_at:
+                    if (time.monotonic() >= jaw_expires_at
+                            or continuous_monotonic() >= jaw_cont_expires_at):
                         raise OperationError("Jaw ADC evidence expired before contact dwell")
                     await asyncio.sleep(_CONTACT_DWELL_S)
+                    phase_bound = time.monotonic()
+                else:
+                    phase_bound = close_dispatched_at
                 try:
-                    measured, seq, jaw_expires_at = await read_new_jaw(
+                    measured, seq, jaw_expires_at, jaw_cont_expires_at = await read_new_jaw(
                         latest_seq, "No new jaw sample after servo movement",
+                        min_acquired_at=phase_bound,
                     )
                 except (KeyError, TypeError, ValueError, AttributeError,
                         TimeoutError) as exc:
@@ -460,8 +560,14 @@ async def guarded_grasp(
                     # Health or target may change during the final awaited AUX read.
                     contact_observed_twice = True
                     await confirmed_health(angle, settled=True)
-                    if time.monotonic() >= jaw_expires_at:
+                    if (time.monotonic() >= jaw_expires_at
+                            or continuous_monotonic() >= jaw_cont_expires_at):
                         raise OperationError("Jaw ADC evidence expired before contact confirmation")
+                    if hold_lease is not None:
+                        hold_lease.bind(
+                            robot_id=robot_id, boot_id=force_boot_id, jaw_seq=latest_seq,
+                            expires_at=jaw_expires_at, cont_expires_at=jaw_cont_expires_at,
+                        )
                     return {
                         "commanded_angle": angle, "contact_delta_raw": raw_delta,
                         "baseline_raw": baseline, "position_measured": False,

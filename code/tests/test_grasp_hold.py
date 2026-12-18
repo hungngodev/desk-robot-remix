@@ -177,3 +177,51 @@ async def test_hold_cannot_restore_grasp_after_job_revocation(revoke_after_read)
                        "jaw_seq": 4, "contact_delta_raw": 145}
     assert head.reads == int(revoke_after_read)
     assert head.commands == []
+
+
+@pytest.mark.asyncio
+async def test_hold_lease_blocks_expired_lift_dispatch_without_mutating_dict(monkeypatch):
+    """#704: GraspHoldLease tracks dual-clock expiry and blocks stale lift dispatch."""
+    from types import SimpleNamespace
+
+    from desk_robot.grasp_feedback import GraspHoldLease, require_fresh_grasp_hold
+    from desk_robot.operations import dispatch_job_command
+
+    mono = 50.0
+    cont = 100.0
+    monkeypatch.setattr("desk_robot.grasp_feedback.time", SimpleNamespace(monotonic=lambda: mono))
+    monkeypatch.setattr("desk_robot.grasp_feedback.continuous_monotonic", lambda: cont)
+
+    head = JawHead([(245, 5, {"jaw_age_ms": 100})])
+    tactile = {"grasped": True, "baseline_raw": 100, "boot_id": 5103,
+               "jaw_seq": 4, "contact_delta_raw": 145}
+    lease = GraspHoldLease()
+    await verify_grasp_hold(head, calibration(1), tactile, robot_id="robot-01", hold_lease=lease)
+    assert set(tactile.keys()) == {
+        "grasped", "baseline_raw", "boot_id", "jaw_seq", "contact_delta_raw",
+    }
+    assert lease.jaw_seq == 5 and lease.boot_id == 5103
+    require_fresh_grasp_hold(tactile, lease)
+
+    # Queued lift dispatch after continuous_monotonic expires must send 0 lift commands.
+    sent = []
+
+    class LiftHead:
+        supports_dispatch_check = True
+
+        async def command(self, cmd, *, dispatch_check=None):
+            nonlocal cont
+            cont += 0.5
+            if dispatch_check is not None:
+                dispatch_check()
+            sent.append(cmd)
+            return {"ok": True, "robot_id": "robot-01", "reply": "OK lift angle=90"}
+
+    with pytest.raises(OperationError, match="tactile hold expired before lift dispatch"):
+        await dispatch_job_command(
+            LiftHead(), "lift 90", lambda: None, robot_id="robot-01",
+            dispatch_check=lambda: require_fresh_grasp_hold(tactile, lease),
+        )
+    assert sent == []
+    assert tactile["grasped"] is False
+    assert lease.expires_at is None and lease.cont_expires_at is None

@@ -1954,3 +1954,119 @@ async def test_mismatched_dock_marker_beacon_pair_refuses_before_drive(settings,
         assert head.commands == []
     finally:
         await coordinator.close()
+
+
+async def test_dock_progress_tracks_chassis_forward_and_rejects_pre_stop_frame(
+    settings, monkeypatch,
+):
+    """#408, #695, #877: chassis-aligned range, noise floor, and post-STOP frame fencing."""
+    import math
+    import time
+
+    from desk_robot.controller import Job
+    from desk_robot.dock_vision import DockCameraCalibration, DockPose
+
+    settings.mode = "hardware"
+
+    class GuardedHead(DockFrameFixture):
+        def __init__(self, frame_times=None):
+            self.commands = []
+            self.frame_times = iter(frame_times) if frame_times is not None else None
+
+        async def status(self):
+            return {
+                "robot_id": "robot-01", "armed": True,
+                "safety": {"required": True, "ready": True, "fault": "none"},
+                "ranges": {"present_mask": 31, "valid_mask": 31,
+                           "mm": [50, 50, 50, 50, 600], "age_ms": [5, 5, 5, 5, 5]},
+                "imu": {"valid": True, "age_ms": 10},
+                "touch": {"active": False},
+                "side_ranges": {"present_mask": 7, "valid_mask": 7, "age_ms": [10, 10, 10],
+                                "mm": [600, 600, 600]},
+            }
+
+        async def snapshot(self):
+            raise AssertionError("Dock motion used stale generic snapshot")
+
+        async def snapshot_for_dock(self):
+            ts = next(self.frame_times) if self.frame_times is not None else time.monotonic()
+            return b"simulated marker image", ts() if callable(ts) else ts, (1234, 1, 1), 1
+
+        async def command(self, text):
+            from desk_robot.command_framing import expected_ack
+
+            self.commands.append(text)
+            return {"ok": True, "robot_id": "robot-01", "reply": expected_ack(text)}
+
+    # #408: With 20-degree mount yaw, raw optical z_mm shrinks while chassis forward z_mm stalls.
+    yaw_rad = math.radians(20.0)
+    laterals = iter([12.0, 4.0, -4.0, -12.0])
+    c20, s20 = math.cos(yaw_rad), math.sin(yaw_rad)
+
+    def fake_yaw_pose(jpeg, cal, *, captured_at):
+        lat = next(laterals)
+        # Exact inverse of chassis_pose with mount_yaw_deg=20:
+        # aligned.z_mm == 500.0 (stalled), aligned.x_mm == lat (within +-15mm deadband),
+        # while raw pose.z_mm strictly shrinks by ~2.74 mm each pulse.
+        cam_z = c20 * 500.0 + s20 * lat
+        cam_x = -s20 * 500.0 + c20 * lat
+        return DockPose(cam_x, 0.0, cam_z, 0.5, captured_at)
+
+    camera_yaw = DockCameraCalibration(
+        fx=410, fy=410, cx=320, cy=240, tag_side_mm=60, marker_id=1,
+        mount_lateral_offset_mm=0, mount_yaw_deg=20.0, mount_forward_offset_mm=0,
+    )
+    head_yaw = GuardedHead()
+    coord_yaw = Coordinator(settings, {"robot-01": head_yaw}, SimulationVision())
+    mock_dock_detector(monkeypatch, fake_yaw_pose)
+    try:
+        res_yaw = await coord_yaw._dock_approach(
+            Job("dock-yaw", "robot-01", "dock_approach"), camera_yaw, 200, 1, 1,
+        )
+        assert res_yaw["phase"] == "hold"
+        assert res_yaw.get("help_requested") is True
+        assert head_yaw.commands == ["drive 20 20 100", "stop"] * 3
+    finally:
+        await coord_yaw.close()
+
+    # #695: Sub-millimetre (< 1.0 mm) improvements hold after 3 pulses.
+    sub_mm = iter([500.0, 499.7, 499.4, 499.1])
+    camera_flat = DockCameraCalibration(
+        fx=410, fy=410, cx=320, cy=240, tag_side_mm=60, marker_id=1,
+        mount_lateral_offset_mm=0, mount_yaw_deg=0.0, mount_forward_offset_mm=0,
+    )
+    head_sub = GuardedHead()
+    coord_sub = Coordinator(settings, {"robot-01": head_sub}, SimulationVision())
+    mock_dock_detector(
+        monkeypatch,
+        lambda jpeg, cal, *, captured_at: DockPose(0.0, 0.0, next(sub_mm), 0.5, captured_at),
+    )
+    try:
+        res_sub = await coord_sub._dock_approach(
+            Job("dock-sub", "robot-01", "dock_approach"), camera_flat, 200, 1, 1,
+        )
+        assert res_sub["phase"] == "hold"
+        assert res_sub.get("help_requested") is True
+        assert head_sub.commands == ["drive 20 20 100", "stop"] * 3
+    finally:
+        await coord_sub.close()
+
+    # #877: A distinct frame received before previous pulse STOP (still < 200 ms old) is refused.
+    head_pre = GuardedHead(frame_times=[
+        lambda: time.monotonic(),
+        lambda: time.monotonic() - 0.08,
+    ])
+    coord_pre = Coordinator(settings, {"robot-01": head_pre}, SimulationVision())
+    mock_dock_detector(
+        monkeypatch,
+        lambda jpeg, cal, *, captured_at: DockPose(0.0, 0.0, 500.0, 0.5, captured_at),
+    )
+    try:
+        res_pre = await coord_pre._dock_approach(
+            Job("dock-pre", "robot-01", "dock_approach"), camera_flat, 200, 1, 1,
+        )
+        assert res_pre["phase"] == "hold"
+        assert "predates previous pulse STOP" in res_pre["reason"]
+        assert head_pre.commands == ["drive 20 20 100", "stop"]
+    finally:
+        await coord_pre.close()

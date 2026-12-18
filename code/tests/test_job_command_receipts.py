@@ -101,3 +101,61 @@ def test_command_receipts_cannot_forward_adapter_physical_claims(command):
     else:
         result = asyncio.run(dispatch_job_command(head, command, lambda: None, robot_id="robot-01"))
     assert result == reply
+
+
+@pytest.mark.parametrize("command", ["drive 20 20 100", "grip 90", "stop"])
+def test_replayed_correlated_ack_rejected_on_second_identical_command(command):
+    """#1064: request_id-capable adapters cannot reuse a prior ACK for an identical command."""
+    expected = expected_ack(command)
+
+    class ReplayRequestIdHead:
+        supports_request_id = True
+
+        def __init__(self, *, replay: bool):
+            self.replay = replay
+            self.first_id: str | None = None
+            self.calls = 0
+
+        async def command(self, _cmd, *, request_id=None):
+            self.calls += 1
+            if self.first_id is None:
+                self.first_id = request_id
+            echoed = self.first_id if self.replay else request_id
+            return {"ok": True, "robot_id": "robot-01", "reply": expected, "request_id": echoed}
+
+    # Positive control: two independently correlated identical commands pass.
+    good = ReplayRequestIdHead(replay=False)
+    for _ in range(2):
+        coro = (
+            _bounded_pulse_stop(good, "robot-01")
+            if command == "stop"
+            else dispatch_job_command(good, command, lambda: None, robot_id="robot-01")
+        )
+        assert asyncio.run(coro) == {"ok": True, "robot_id": "robot-01", "reply": expected}
+    assert good.calls == 2
+
+    # Faulty adapter replaying first receipt fails closed on the second invocation.
+    bad = ReplayRequestIdHead(replay=True)
+    first_coro = (
+        _bounded_pulse_stop(bad, "robot-01")
+        if command == "stop"
+        else dispatch_job_command(bad, command, lambda: None, robot_id="robot-01")
+    )
+    assert asyncio.run(first_coro) == {"ok": True, "robot_id": "robot-01", "reply": expected}
+    second_coro = (
+        _bounded_pulse_stop(bad, "robot-01")
+        if command == "stop"
+        else dispatch_job_command(bad, command, lambda: None, robot_id="robot-01")
+    )
+    with pytest.raises(OperationError, match="request_id"):
+        asyncio.run(second_coro)
+    assert bad.calls == 2
+
+
+def test_mismatched_request_id_rejected_even_without_capability_flag():
+    head = ReplyHead(
+        {"ok": True, "robot_id": "robot-01", "reply": "OK grip angle=90", "request_id": "stale-1"},
+        supports_dispatch_check=False,
+    )
+    with pytest.raises(OperationError, match="request_id"):
+        asyncio.run(dispatch_job_command(head, "grip 90", lambda: None, robot_id="robot-01"))
