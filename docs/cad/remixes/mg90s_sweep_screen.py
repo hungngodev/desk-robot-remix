@@ -9,6 +9,7 @@ an analytical rejection screen, never a physical qualification or servo limit.
 import argparse
 import json
 import sys
+from collections.abc import Mapping
 from math import ceil, cos, floor, radians, sin
 from pathlib import Path
 
@@ -42,6 +43,8 @@ def sweep_bounds(pivot, reach, start_deg, end_deg, z_span, margin):
 
 def overlapping_keepouts(sweep, keepouts):
     """Return every potential interference; touching also fails the screen."""
+    if not isinstance(keepouts, Mapping):
+        raise ValueError("keepouts_mm must be a mapping")
     if not REQUIRED_KEEPOUTS <= keepouts.keys():
         raise ValueError("All eight ToF keepouts and the battery cover are required")
     for lower, upper in [sweep, *keepouts.values()]:
