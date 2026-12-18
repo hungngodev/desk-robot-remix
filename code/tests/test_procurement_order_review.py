@@ -135,6 +135,22 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
                    for line in lines)
 
 
+def test_priced_lines_keep_listing_claims_and_sourcing_blockers():
+    source = plan()
+    amp = next(part for part in source["parts"] if part["id"] == "amp")["order_review"]
+    prices = []
+    for claim, blockers in (("Backordered", ["No confirmed ship date"]), ("Listed available", [])):
+        amp["quote"]["availability"] = claim
+        amp["sourcing_blockers"] = blockers
+        result = review(source)
+        line = next(row for row in result["priced_purchase_lines"] if row["id"] == "amp")
+        assert line["availability"] == claim
+        assert line["availability_is_listing_claim_only"] is True
+        assert line["sourcing_blockers"] == blockers
+        prices.append((line["line_price_cents"], result["listed_priced_partial_subtotal_usd"]))
+    assert prices[0] == prices[1]
+
+
 def test_unknown_pack_charger_and_shunt_carrier_are_genuine_sourcing_blockers():
     result = review()
     by_id = {row["id"]: row for row in
