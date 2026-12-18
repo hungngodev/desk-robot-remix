@@ -40,10 +40,11 @@ def test_dock_apriltag_block_restores_repo_root_before_seat_script():
     next_block = guide.index("```sh", tag_end + 4)
     next_end = guide.index("\n```", next_block + 5)
     seat_commands = guide[next_block + 5:next_end].strip()
-    assert "python3 code/scripts/screen_dock_seat_mechanics.py" in seat_commands
     assert "cd code" not in seat_commands
     seat_args = shlex.split(seat_commands.replace("\\\n", " "))
-    assert (ROOT / seat_args[seat_args.index("python3") + 1]).is_file()
+    assert seat_args[:6] == ["uv", "run", "--project", "code", "--no-sync", "python"]
+    assert seat_args[6] == "code/scripts/screen_dock_seat_mechanics.py"
+    assert (ROOT / seat_args[6]).is_file()
     if "--template-for-dock" in seat_args:
         dock_idx = int(seat_args[seat_args.index("--template-for-dock") + 1])
         assert 1 <= dock_idx <= 5
