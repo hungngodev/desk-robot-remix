@@ -6526,6 +6526,82 @@ async def test_shared_room_revoke_cannot_reuse_cached_room_fact_in_proactive_spe
         await pet.close()
 
 
+@pytest.mark.parametrize("event", [
+    "fresh", "disconnect", "reconnect", "new", "expired", "new_after_expiry", "queued", "clipped",
+])
+async def test_room_speech_keeps_the_original_fresh_measurements(fleet, tmp_path, monkeypatch, event):
+    from desk_robot import multimodal
+    from desk_robot.room_station import RoomObservation
+
+    fleet.mode = "hardware"
+    fleet.voice_vision_tools_enabled = event == "clipped"
+    fleet.room_station_context_enabled = True
+    ids = [robot.id for robot in fleet.robots]
+    rid = ids[0]
+    hub = CameraFrameHub(ids, room_settings=fleet)
+    now = time.monotonic()
+    clock = now
+    monkeypatch.setattr(multimodal, "time", SimpleNamespace(monotonic=lambda: clock))
+
+    def observe(seq):
+        hub.remember_room(RoomObservation(
+            seq=seq, at_ms=seq * 100, received_at=clock, summary="",
+            readings={
+                "scd40": {"valid": True, "co2_ppm": 620, "temp_c": 25, "humidity_pct": 40},
+                "soil": {"valid": True, "raw_adc": 1234},
+            }, sensor_ages_ms={"scd40": 0, "soil": 0},
+        ))
+
+    observe(1)
+    hub.notify(rid, "touch_tap", now)
+    if event == "clipped":
+        hub.remember_tool(rid, "robot_status", "Ready for a new request.", now)
+        hub.remember_tool(rid, "sensor_telemetry", "Climate and pressure. " * 5, now)
+    if event == "queued":
+        read = hub.interaction_timeline_with_room_stamp
+
+        def disconnect_before_model(*args, **kwargs):
+            result = read(*args, **kwargs)
+            asyncio.get_running_loop().call_soon(hub.invalidate_room)
+            return result
+
+        monkeypatch.setattr(hub, "interaction_timeline_with_room_stamp", disconnect_before_model)
+
+    prompts = []
+
+    async def decide(history, *, tools):
+        nonlocal clock
+        prompts.append(str(history))
+        # Soil expires just after 3 s, while CO2 is still current.
+        clock += 3.001 if event in {"expired", "new_after_expiry"} else 3
+        if event in {"disconnect", "reconnect", "clipped"}:
+            hub.invalidate_room()
+        if event in {"new", "new_after_expiry", "reconnect"}:
+            observe(2)
+        return {"action": "speak", "text": "I noticed a change.", "tool": "none", "mood": "none"}
+
+    memory = MemoryStore(tmp_path, ids)
+    speaker = PassiveBudgetSimulatedSpeaker()
+    chat = SimpleNamespace(proactive_decision=decide)
+    pet = PetController(fleet, {}, Conversation(fleet, chat, speaker, memory=memory),
+                        memory, KeyScene())
+    pet.multimodal = SimpleNamespace(hub=hub)
+    pet.set_voice_monitor_ready(True)
+    state = pet.states[rid]
+    state.enabled = True
+    try:
+        await pet._speak(rid, SceneChange("touch_tap", "Head tap", 1.0),
+                         state.generation, offered_at=now)
+        assert state.last_error is None
+        assert len(prompts) == int(event != "queued")
+        assert ("raw ADC 1234" in str(prompts)) == (event not in {"queued", "clipped"})
+        assert len(speaker.spoken) == state.spoken == int(event in {"fresh", "new", "clipped"})
+        assert not hub.spoken_history[rid] and memory.count(rid) == 0
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 @pytest.mark.parametrize("source", ["camera", "room"])
 async def test_proactive_model_regrant_cannot_speak_old_media_context(
     fleet, tmp_path, source,

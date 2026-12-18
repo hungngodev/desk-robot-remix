@@ -396,12 +396,32 @@ class CameraFrameHub:
             return None
         return room.received_at, epoch
 
+    def room_cue(self, stamp: tuple[float, int], summary: str) -> Callable[[], bool] | None:
+        """A newer sample cannot renew the evidence used in a pending reply."""
+        room = self._shared_room
+        grant = self._shared_room_grant
+        if room is None or self.admitted_room_stamp() != stamp:
+            return None
+
+        def current() -> bool:
+            latest = self.admitted_room_stamp()
+            now = time.monotonic()
+            return (
+                latest is not None and latest[1] == stamp[1]
+                and self._shared_room_grant == grant
+                and 0 <= now - room.received_at <= 12
+                and fresh_room_summary(room, now=now) == summary
+            )
+
+        return current
+
     def interaction_timeline_with_room_stamp(
         self, robot_id: str, now: float, *, limit: int = 10,
+        eligible: Callable[[dict], bool] | None = None,
     ) -> tuple[list[dict], tuple[float, int] | None]:
         """Atomically capture timeline cues together with the coherent room stamp."""
         stamp = self.admitted_room_stamp()
-        timeline = self.interaction_timeline(robot_id, now, limit=limit)
+        timeline = self.interaction_timeline(robot_id, now, limit=limit, eligible=eligible)
         post_stamp = self.admitted_room_stamp()
         if any(item.get("channel") == "room_station" for item in timeline):
             if stamp is None or post_stamp != stamp:
