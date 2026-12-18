@@ -450,9 +450,9 @@
     {
       "id": 33,
       "page": 37,
-      "title": "Establish the body build matrix",
+      "title": "Run the native body tests with CMake and CTest (WROOM matrix: procedure 83)",
       "phase": "05 Deterministic body firmware",
-      "source_owner": "code/firmware/body/platformio.ini",
+      "source_owner": "code/firmware/body/CMakeLists.txt",
       "verification_command": "cd code && python scripts/verify_system.py --suite body",
       "gate": "OPEN",
       "last_verified_sha": null,
@@ -489,7 +489,7 @@
     {
       "id": 36,
       "page": 40,
-      "title": "Confirm DRV8833 truth table",
+      "title": "Check the alternative DC driver truth table on a DRV8833 fixture",
       "phase": "05 Deterministic body firmware",
       "source_owner": "code/firmware/body/lib/BodyControl/BodyControl.cpp",
       "verification_command": "cd code && python scripts/verify_system.py --suite body",
@@ -502,7 +502,7 @@
     {
       "id": 37,
       "page": 41,
-      "title": "Qualify optional stepper mode independently",
+      "title": "Qualify the selected stepper on a 28BYJ-48/ULN2003 fixture (fitted unit: procedure 90)",
       "phase": "05 Deterministic body firmware",
       "source_owner": "code/firmware/body/platformio.ini",
       "verification_command": "cd code && python scripts/verify_system.py --suite body",
@@ -1200,13 +1200,14 @@
       "source_owner": "docs/hardware/full-feature-plan.json",
       "guide_links": [
         "docs/product-definition.md",
-        "docs/guides/one-complete-robot.md"
+        "docs/guides/one-complete-robot.md",
+        "docs/records/verification.md"
       ],
       "acceptance_targets": {
         "reanchors_within_20mm": ">=9/10",
         "stationary_key_and_candy_returns_from_moved_starts": ">=8/10",
         "false_arrivals_or_unsafe_commands": 0,
-        "physical_trial_gate": "OPEN pending real moved-start, false-detection, lost-pose, and STOP receipts"
+        "physical_trial_gate": "OPEN pending real moved-start, false-detection, lost-pose and STOP receipts, including independent cutoff and loaded stopping margin on the fitted stepper robot"
       },
       "verification_command": "cd code && python scripts/verify_system.py --suite all",
       "gate": "OPEN",

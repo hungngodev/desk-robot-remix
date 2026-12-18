@@ -101,6 +101,25 @@ def test_local_lint_covers_same_head_python_sources_as_ci(tmp_path):
     assert "firmware/head/*.py firmware/head/tests" in workflow
 
 
+def test_playbook_separates_native_body_checks_from_wroom_builds(tmp_path):
+    import json
+
+    ledger = ROOT / "docs/reviews/100_page_procedure_trace.json"
+    rows = {r["id"]: r for r in json.loads(ledger.read_text())["procedures"]}
+
+    def stages(procedure):
+        suite = rows[procedure]["verification_command"].split("--suite ")[1]
+        return {name for name, *_ in verify.steps(suite, tmp_path)}
+
+    assert rows[33]["source_owner"] == "code/firmware/body/CMakeLists.txt"
+    assert stages(33) == {"body-cmake", "body-compile", "body-ctest"}
+    wroom = {name for name, *_ in verify.steps("wroom", tmp_path)}
+    assert wroom and wroom <= stages(83)
+    assert "alternative DC" in rows[36]["title"]
+    assert "selected stepper" in rows[37]["title"]
+    assert "docs/records/verification.md" in rows[90]["guide_links"]
+
+
 def test_every_declared_platformio_environment_is_exercised(tmp_path):
     """New lab builds may not silently disappear from the release matrix."""
     stages = {name for name, *_ in verify.steps("all", tmp_path)}
