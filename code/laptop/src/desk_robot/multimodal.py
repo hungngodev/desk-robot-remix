@@ -2541,10 +2541,52 @@ class MultimodalOrchestrator:
                 received_cont = continuous_monotonic()
                 wall_clock = getattr(time, "time", None)
                 received_wall = wall_clock() if callable(wall_clock) else None
-                if self._closed:
+
+                priority = source in ("speech", "voice_question")
+
+                def require_current_snapshot() -> None:
+                    if self._closed:
+                        raise RuntimeError("Multimodal orchestrator closed")
+                    if (getattr(self.settings, "mode", "hardware") == "hardware"
+                            and not self._camera_grant_valid(robot_id, camera_grant)):
+                        # A short OFF/ON during JPEG I/O or Pillow remains revoked
+                        # for this request even when the current boolean is True.
+                        raise RuntimeError("Camera consent revoked for capture")
+                    if self._scheduled_camera_quiet(source):
+                        raise RuntimeError("Scheduled quiet hours block speculative camera capture")
+                    if (self._turn_epoch[robot_id] != turn
+                            or self._question_epoch[robot_id] != question):
+                        raise RuntimeError(
+                            "Camera capture superseded by newer conversation turn"
+                        )
+                    if not priority and self._any_human_active(time.monotonic()):
+                        raise RuntimeError(
+                            "Human speech preempts autonomous camera preprocessing"
+                        )
+                    if not _frame_is_fresh(
+                        received, time.monotonic(), 1.0,
+                        received_continuous_at=received_cont,
+                        now_continuous=continuous_monotonic(),
+                    ):
+                        raise RuntimeError("Camera snapshot expired during preprocessing")
+                    self._sync_camera_boot(robot_id)
+                    current_identity = getattr(self.heads[robot_id], "_last_camera", None)
+                    if (source_identity is not None and current_identity is not None
+                            and source_identity[0] != current_identity[0]):
+                        raise RuntimeError("Camera snapshot belongs to a retired boot")
+                    if generation != self.hub._generation[robot_id]:
+                        raise RuntimeError("Old camera generation discarded")
+                    if priority and received < self._voice_turn_at[robot_id]:
+                        raise RuntimeError("Camera snapshot predates current human turn")
+
+                # Speech bypasses the optional admission queue, not the turn
+                # and camera checks. Recheck every source after Pillow yields.
+                if priority:
+                    require_current_snapshot()
+                elif self._closed:
                     raise RuntimeError("Multimodal orchestrator closed")
                 prepared = await self._prepare_bounded(
-                    jpeg, priority=source in ("speech", "voice_question"),
+                    jpeg, priority=priority,
                     robot_id=robot_id, received=received,
                     admit=lambda: (
                         (getattr(self.settings, "mode", "hardware") != "hardware"
@@ -2556,52 +2598,7 @@ class MultimodalOrchestrator:
                         and not self._any_human_active(time.monotonic())
                     ),
                 )
-                if self._closed:
-                    raise RuntimeError("Multimodal orchestrator closed")
-                # Source JPEG reception is not the last priority boundary.
-                # A human can begin speaking while the CPU worker is
-                # decoding/resizing this JPEG, after the proactive network
-                # task has already disappeared from its cancellation map.
-                # Never publish obsolete low-priority sensor/idle images.
-                # A native speech JPEG is also an asynchronous tool result.
-                # Its API request is not owned by _capture_tasks, so cancelling
-                # that sampler on reconnect or a newer VAD is insufficient:
-                # old HTTP/decode work must never repopulate the emptied hub.
-                if (getattr(self.settings, "mode", "hardware") == "hardware"
-                        and not self._camera_grant_valid(robot_id, camera_grant)):
-                    # A short OFF/ON during JPEG I/O or Pillow remains revoked
-                    # for this request even when the current boolean is True.
-                    raise RuntimeError("Camera consent revoked for capture")
-                if self._scheduled_camera_quiet(source):
-                    raise RuntimeError("Scheduled quiet hours block speculative camera capture")
-                if (self._turn_epoch[robot_id] != turn
-                        or self._question_epoch[robot_id] != question):
-                    raise RuntimeError(
-                        "Camera capture superseded by newer conversation turn"
-                    )
-                if (source in ("proactive", "sensor")
-                        and self._any_human_active(time.monotonic())):
-                    raise RuntimeError(
-                        "Human speech preempts autonomous camera preprocessing"
-                    )
-                # Apply the same receipt-age limit as the continuous stream.
-                # A blocked JPEG worker must not revive a stale snapshot.
-                if not _frame_is_fresh(
-                    received, time.monotonic(), 1.0,
-                    received_continuous_at=received_cont,
-                    now_continuous=continuous_monotonic(),
-                ):
-                    raise RuntimeError("Camera snapshot expired during preprocessing")
-                self._sync_camera_boot(robot_id)
-                current_identity = getattr(self.heads[robot_id], "_last_camera", None)
-                if (source_identity is not None and current_identity is not None
-                        and source_identity[0] != current_identity[0]):
-                    raise RuntimeError("Camera snapshot belongs to a retired boot")
-                if generation != self.hub._generation[robot_id]:
-                    raise RuntimeError("Old camera generation discarded")
-                if (source in ("speech", "voice_question")
-                        and received < self._voice_turn_at[robot_id]):
-                    raise RuntimeError("Camera snapshot predates current human turn")
+                require_current_snapshot()
                 # The continuous reader may have admitted this exact frame
                 # during preprocessing. Reuse it without relabeling its source.
                 recent = self.hub.frames[robot_id]

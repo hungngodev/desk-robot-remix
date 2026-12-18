@@ -4628,6 +4628,55 @@ async def test_external_photo_preprocessing_cannot_publish_expired_receipt(monke
         await visual.close()
 
 
+@pytest.mark.parametrize("source", ["speech", "voice_question"])
+@pytest.mark.parametrize("change", ["turn", "question", "regrant", "boot", "expired"])
+async def test_obsolete_priority_snapshot_skips_jpeg_worker(settings, source, change):
+    from unittest.mock import patch
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    rid = settings.robots[0].id
+    head = Head()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def snapshot_receipt():
+        head.captures += 1
+        entered.set()
+        await release.wait()
+        age = 2 if change == "expired" and head.captures == 1 else 0
+        return image(), time.monotonic() - age, head._last_camera
+
+    head.snapshot_receipt = snapshot_receipt
+    head._last_camera = (7, 1, 1000)
+    service = MultimodalOrchestrator(settings, {rid: head}, Vision(), asyncio.Lock())
+    service.prepare_human_turn(rid, end_expected=True)
+    pool = service._preprocess_pool
+    task = asyncio.create_task(service.capture(rid, source=source))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        if change == "turn":
+            service.prepare_human_turn(rid, end_expected=True)
+        elif change == "question":
+            service._question_epoch[rid] += 1
+        elif change == "regrant":
+            settings.voice_vision_tools_enabled = False
+            settings.voice_vision_tools_enabled = True
+        elif change == "boot":
+            head._last_camera = (8, 1, 1000)
+        with patch.object(pool, "submit", wraps=pool.submit) as submit:
+            release.set()
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(task, timeout=1)
+            assert submit.call_count == 0
+            assert not service.hub.frames[rid]
+            fresh = await service.capture(rid, source=source)
+            assert fresh is service.hub.frames[rid][-1] and submit.call_count == 1
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await service.close()
+
+
 @pytest.mark.parametrize("transition", ["shutdown", "voice_turn", "voice_reset"])
 async def test_queued_native_capture_keeps_original_lifecycle(transition):
     """An HTTP capture waiting for a lock must not acquire a newer turn."""
