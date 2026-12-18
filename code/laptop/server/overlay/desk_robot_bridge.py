@@ -1419,7 +1419,9 @@ def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) ->
             raise RuntimeError("Passive fleet speech cooldown is active")
     # A deliberate physical touch bypasses the passive chatter
     # timer, never the authenticated human speech floor.
-    if human_speech_active():
+    # A gap in callbacks is not a speech end. Keep the open turn's input
+    # available to resume before granting optional speech on any pet.
+    if human_speech_active() or (passive and active_idle_speech_robots()):
         raise RuntimeError("A human turn owns the speech floor")
     # Expiry revokes permission, not the old sender's ownership of
     # the transmit/STOP critical section. Do not admit its successor

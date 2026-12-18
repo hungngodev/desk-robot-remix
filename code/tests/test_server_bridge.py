@@ -765,6 +765,51 @@ async def test_simultaneous_reactive_grants_admit_only_one_pet(bridge, monkeypat
     await session(body_request({"device_ids": [ids[winner]], "enabled": False}))
 
 
+@pytest.mark.parametrize("recipient", [0, 1])
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_passive_grant_waits_for_an_open_human_turn_to_end(
+    bridge, monkeypatch, recipient, reconnect,
+):
+    ids, handlers = fleet_handlers(bridge, monkeypatch)
+    now = 100.0
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(
+        monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9),
+    ))
+    head = bridge.connections[ids[0]]
+    head.client_listen_mode = "auto"
+    assert not bridge.observe_idle_human_voice(head, True)
+    assert bridge.observe_idle_human_voice(head, True)
+    generation = bridge.voice_turn_generation[head.device_id]
+    monkeypatch.setattr(bridge, "_native_adapter", lambda: SimpleNamespace(
+        active=lambda _: False, passive_speech_allowed=lambda: True, unregister=lambda _: None,
+    ))
+    grant = {"device_ids": [ids[recipient]], "enabled": True, "passive": True}
+    now += 2
+    assert not bridge.human_speech_active()
+    snapshot = await handlers["/events"](SimpleNamespace(query={"bootstrap": "1"}))
+    assert json.loads(snapshot.text)["active_human_robots"] == ["robot-01"]
+    with pytest.raises(RuntimeError, match="human turn"):
+        await handlers["/session"](body_request(grant))
+    assert not bridge.suppress_message(head, b"")
+    assert not bridge.observe_idle_human_voice(head, True)
+    assert bridge.human_speech_active() and bridge.voice_event_cursor == 1
+    assert bridge.voice_turn_generation[head.device_id] == generation
+
+    if reconnect:
+        bridge.unregister(head)
+        bridge.register(conn(head.device_id))
+        assert not bridge.observe_idle_human_voice(head, True)
+        assert bridge.suppress_message(head, b"")
+    else:
+        for _ in range(40):
+            bridge.observe_idle_human_voice(head, False, bytes(32 * 20))
+        assert bridge.voice_event_history[-1]["kind"] == "speech_end"
+        with pytest.raises(RuntimeError, match="human turn"):
+            await handlers["/session"](body_request(grant))
+        now += .151
+    assert (await handlers["/session"](body_request(grant))).status == 200
+
+
 async def test_passive_session_fails_closed_and_echoes_budget_capability(
     bridge, monkeypatch,
 ):
