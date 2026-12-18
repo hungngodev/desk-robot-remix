@@ -7,10 +7,14 @@ safety defaults. Never grants motor or charging rights directly.
 
 from __future__ import annotations
 
+import asyncio
 import math
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from typing import Callable
 
 from .config import Settings
 from .memory import MemoryStore
@@ -55,6 +59,9 @@ class RobotSpatialState:
     viewpoints: list[SearchViewpoint] = field(default_factory=list)
     observations: list[ObjectEvidence] = field(default_factory=list)
     search_attempts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    inspected_viewpoints: dict[tuple[str, str, str], set[tuple[tuple[int, int], int]]] = field(
+        default_factory=dict,
+    )
     anchored_cliff_borders: dict[tuple[str, str, int, int], set[tuple[int, int]]] = field(
         default_factory=dict,
     )
@@ -87,6 +94,151 @@ def _sighting_receipt_key(evidence: ObjectEvidence) -> tuple:
     )
 
 
+def _viewpoints_for_request(
+    state: RobotSpatialState, *, session_id: str, turn_id: str, target_key: str,
+) -> tuple[SearchViewpoint, ...]:
+    inspected = state.inspected_viewpoints.get((session_id, turn_id, target_key))
+    if not inspected:
+        return tuple(state.viewpoints)
+    return tuple(
+        replace(vp, inspected_in_request=True)
+        if (vp.cell, vp.heading) in inspected
+        else vp
+        for vp in state.viewpoints
+    )
+
+
+def _compute_navigation_plan(
+    *,
+    snapshot: GridSnapshot,
+    envelope: SafetyEnvelope,
+    observations: tuple[ObjectEvidence, ...],
+    viewpoints: tuple[SearchViewpoint, ...],
+    owner: ObjectOwner | None,
+    query: ObjectQuery | None,
+    robot_id: str,
+    origin_id: str,
+    epoch: int,
+    anchor_id: str,
+    session_id: str,
+    turn_id: str,
+    start: tuple[int, int],
+    heading: int,
+    goal: tuple[int, int] | None,
+    goal_heading: int | None,
+    current_us: int,
+    horizon_us: int,
+    clock_us: Callable[[], int],
+    request_current: Callable[[], bool],
+    hardware_mode: bool,
+    search_budget_reject: str | None,
+) -> tuple[RouteResult, ObjectTarget | None, ObjectSearchResult | None, tuple[bool, bool]]:
+    """Compute a bounded read-only route/search proposal from immutable inputs."""
+    target_res: ObjectTarget | None = None
+    search_res: ObjectSearchResult | None = None
+    chosen_goal = goal
+    clear_attempts = False
+    record_attempt = False
+
+    if query is not None and owner is not None:
+        target_res = resolve_object_target(query, owner, observations, now_us=current_us)
+        if chosen_goal is None:
+            if (
+                target_res.status == "current_sighting"
+                and target_res.confirmed_floor_mm is not None
+            ):
+                clear_attempts = True
+                cx, cy = target_res.confirmed_floor_mm
+                chosen_goal = (cx // CELL_MM, cy // CELL_MM)
+            elif viewpoints:
+                if hardware_mode:
+                    return (
+                        RouteResult("rejected", "camera_stationarity_unproven"),
+                        target_res,
+                        None,
+                        (clear_attempts, False),
+                    )
+                if search_budget_reject is not None:
+                    return (
+                        RouteResult("rejected", search_budget_reject),
+                        target_res,
+                        None,
+                        (clear_attempts, False),
+                    )
+                route_req = RouteRequest(
+                    robot_id=robot_id,
+                    origin_id=origin_id,
+                    epoch=epoch,
+                    anchor_id=anchor_id,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    start=start,
+                    heading=heading,
+                    goal=start,
+                    deadline_us=current_us + horizon_us,
+                    goal_heading=goal_heading,
+                )
+                search_res = propose_object_search(
+                    snapshot,
+                    route_req,
+                    envelope,
+                    query,
+                    owner,
+                    target_res,
+                    viewpoints,
+                    now_us=current_us,
+                    clock_us=clock_us,
+                    request_is_current=request_current,
+                )
+                if search_res.status == "viewpoint_proposal" and search_res.route is not None:
+                    record_attempt = True
+                    return search_res.route, target_res, search_res, (clear_attempts, True)
+                return (
+                    RouteResult("rejected", search_res.reason),
+                    target_res,
+                    search_res,
+                    (clear_attempts, False),
+                )
+            else:
+                return (
+                    RouteResult("rejected", target_res.reason),
+                    target_res,
+                    None,
+                    (clear_attempts, False),
+                )
+
+    if chosen_goal is None:
+        return (
+            RouteResult("rejected", "missing_goal_or_target"),
+            target_res,
+            search_res,
+            (clear_attempts, record_attempt),
+        )
+
+    route_req = RouteRequest(
+        robot_id=robot_id,
+        origin_id=origin_id,
+        epoch=epoch,
+        anchor_id=anchor_id,
+        session_id=session_id,
+        turn_id=turn_id,
+        start=start,
+        heading=heading,
+        goal=chosen_goal,
+        deadline_us=current_us + horizon_us,
+        goal_heading=goal_heading,
+    )
+    route_res = plan_route(
+        snapshot,
+        route_req,
+        envelope,
+        now_us=current_us,
+        clock_us=clock_us,
+        request_is_current=request_current,
+    )
+    return route_res, target_res, search_res, (clear_attempts, record_attempt)
+
+
 class SpatialRuntime:
     """Cohesive per-robot spatial coordinator shared across Runtime, API, and Controller."""
 
@@ -111,6 +263,23 @@ class SpatialRuntime:
             robot.id: RobotSpatialState(robot_id=robot.id, pose_fence=PoseFence(robot.id))
             for robot in settings.robots
         }
+        self._plan_executor: ThreadPoolExecutor | None = None
+        self._executor_lock = threading.Lock()
+
+    def _get_plan_executor(self) -> ThreadPoolExecutor:
+        with self._executor_lock:
+            if self._plan_executor is None:
+                self._plan_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="spatial-plan",
+                )
+            return self._plan_executor
+
+    def close(self) -> None:
+        with self._executor_lock:
+            executor = self._plan_executor
+            self._plan_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
     @staticmethod
     def now_us() -> int:
@@ -138,6 +307,7 @@ class SpatialRuntime:
             state.origin_id = f"reset-{state.epoch}"
         state.viewpoints.clear()
         state.search_attempts.clear()
+        state.inspected_viewpoints.clear()
 
     def bind_qualified_grid(
         self,
@@ -219,6 +389,7 @@ class SpatialRuntime:
         state.grid = grid
         state.viewpoints.clear()
         state.search_attempts.clear()
+        state.inspected_viewpoints.clear()
         return grid
 
     def observe_pose(
@@ -361,6 +532,66 @@ class SpatialRuntime:
             vp for vp in state.viewpoints if vp.viewpoint_id != viewpoint.viewpoint_id
         ][-31:]
         state.viewpoints.append(viewpoint)
+
+    def record_viewpoint_inspected(
+        self,
+        robot_id: str,
+        *,
+        label: str,
+        session_id: str,
+        turn_id: str,
+        viewpoint_id: str | None = None,
+        cell: tuple[int, int],
+        heading: int,
+        expected_epoch: int,
+        expected_origin_id: str,
+        expected_anchor_id: str,
+        expected_calibration_id: str,
+        expected_camera_boot: int,
+        expected_camera_grant: int,
+    ) -> bool:
+        """Mark one reached viewpoint pose inspected for the current request only."""
+        state = self.states.get(robot_id)
+        if state is None or state.grid is None or not state.grid.anchored:
+            return False
+        if (
+            not isinstance(label, str) or not label.strip()
+            or not isinstance(session_id, str) or not session_id
+            or not isinstance(turn_id, str) or not turn_id
+            or type(cell) is not tuple or len(cell) != 2
+            or any(type(axis) is not int for axis in cell)
+            or type(heading) is not int or heading not in range(4)
+        ):
+            return False
+        current_grant = getattr(self.settings, "camera_consent_generation", 0)
+        if (
+            state.epoch != expected_epoch
+            or state.origin_id != expected_origin_id
+            or state.anchor_id != expected_anchor_id
+            or state.calibration_id != expected_calibration_id
+            or state.camera_boot != expected_camera_boot
+            or current_grant != expected_camera_grant
+        ):
+            return False
+        if viewpoint_id is not None and not any(
+            vp.viewpoint_id == viewpoint_id
+            and vp.cell == cell
+            and vp.heading == heading
+            for vp in state.viewpoints
+        ):
+            return False
+        key = (session_id, turn_id, label.strip().lower())
+        seen = state.inspected_viewpoints.get(key)
+        if seen is None:
+            if len(state.inspected_viewpoints) >= 16:
+                oldest = next(iter(state.inspected_viewpoints))
+                state.inspected_viewpoints.pop(oldest, None)
+            seen = set()
+            state.inspected_viewpoints[key] = seen
+        if len(seen) >= 64 and (cell, heading) not in seen:
+            return False
+        seen.add((cell, heading))
+        return True
 
     def bind_floor_projection(
         self, robot_id: str, calibration: FloorProjectionCalibration,
@@ -655,11 +886,12 @@ class SpatialRuntime:
                 ))
             )
 
-        target_res: ObjectTarget | None = None
-        search_res: ObjectSearchResult | None = None
-        chosen_goal = goal
-        chosen_heading = goal_heading
-
+        target_key = label.strip().lower() if label is not None else ""
+        owner: ObjectOwner | None = None
+        query: ObjectQuery | None = None
+        search_budget_reject: str | None = None
+        prior_count = 0
+        viewpoints: tuple[SearchViewpoint, ...] = ()
         if label is not None:
             owner = self.make_owner(robot_id, session_id=session_id, turn_id=turn_id)
             query = ObjectQuery(
@@ -677,93 +909,199 @@ class SpatialRuntime:
                 created_us=current_us,
                 deadline_us=current_us + horizon_us,
             )
-            target_res = resolve_object_target(
-                query,
-                owner,
-                tuple(state.observations),
-                now_us=current_us,
+            viewpoints = _viewpoints_for_request(
+                state, session_id=session_id, turn_id=turn_id, target_key=target_key,
             )
-            if chosen_goal is None:
-                target_key = label.strip().lower()
-                if (
-                    target_res.status == "current_sighting"
-                    and target_res.confirmed_floor_mm is not None
-                ):
-                    state.search_attempts.pop(target_key, None)
-                    cx, cy = target_res.confirmed_floor_mm
-                    chosen_goal = (cx // CELL_MM, cy // CELL_MM)
-                elif state.viewpoints:
-                    if self.settings.mode == "hardware":
-                        return (
-                            RouteResult("rejected", "camera_stationarity_unproven"),
-                            target_res,
-                            None,
-                        )
-                    prior_count, reject_reason = self._check_search_attempt_budget(
-                        state,
-                        target_key,
-                        current_us,
-                        self.search_cooldown_us,
-                        self.max_search_attempts,
-                    )
-                    if reject_reason is not None:
-                        return RouteResult("rejected", reject_reason), target_res, None
-                    route_req = RouteRequest(
-                        robot_id=robot_id,
-                        origin_id=state.origin_id,
-                        epoch=state.epoch,
-                        anchor_id=state.anchor_id,
-                        session_id=session_id,
-                        turn_id=turn_id,
-                        start=start,
-                        heading=heading,
-                        goal=start,
-                        deadline_us=current_us + horizon_us,
-                        goal_heading=chosen_heading,
-                    )
-                    search_res = propose_object_search(
-                        snapshot,
-                        route_req,
-                        state.envelope,
-                        query,
-                        owner,
-                        target_res,
-                        tuple(state.viewpoints),
-                        now_us=current_us,
-                        clock_us=self.now_us,
-                        request_is_current=request_current,
-                    )
-                    if search_res.status == "viewpoint_proposal" and search_res.route is not None:
-                        state.search_attempts[target_key] = (prior_count + 1, current_us)
-                        return search_res.route, target_res, search_res
-                    return RouteResult("rejected", search_res.reason), target_res, search_res
-                else:
-                    return RouteResult("rejected", target_res.reason), target_res, None
+            prior_count, search_budget_reject = self._check_search_attempt_budget(
+                state,
+                target_key,
+                current_us,
+                self.search_cooldown_us,
+                self.max_search_attempts,
+            )
 
-        if chosen_goal is None:
-            return RouteResult("rejected", "missing_goal_or_target"), target_res, search_res
+        route_res, target_res, search_res, (clear_attempts, record_attempt) = (
+            _compute_navigation_plan(
+                snapshot=snapshot,
+                envelope=envelope,
+                observations=tuple(state.observations),
+                viewpoints=viewpoints,
+                owner=owner,
+                query=query,
+                robot_id=robot_id,
+                origin_id=state.origin_id,
+                epoch=epoch,
+                anchor_id=state.anchor_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                start=start,
+                heading=heading,
+                goal=goal,
+                goal_heading=goal_heading,
+                current_us=current_us,
+                horizon_us=horizon_us,
+                clock_us=self.now_us,
+                request_current=request_current,
+                hardware_mode=self.settings.mode == "hardware",
+                search_budget_reject=search_budget_reject,
+            )
+        )
+        if clear_attempts and request_current():
+            state.search_attempts.pop(target_key, None)
+        if record_attempt and request_current():
+            state.search_attempts[target_key] = (prior_count + 1, current_us)
+        return route_res, target_res, search_res
 
-        route_req = RouteRequest(
-            robot_id=robot_id,
-            origin_id=state.origin_id,
-            epoch=state.epoch,
-            anchor_id=state.anchor_id,
-            session_id=session_id,
-            turn_id=turn_id,
-            start=start,
-            heading=heading,
-            goal=chosen_goal,
-            deadline_us=current_us + horizon_us,
-            goal_heading=chosen_heading,
-        )
-        route_res = plan_route(
-            snapshot,
-            route_req,
-            state.envelope,
-            now_us=current_us,
-            clock_us=self.now_us,
-            request_is_current=request_current,
-        )
+    async def plan_navigation_async(
+        self,
+        robot_id: str,
+        *,
+        start: tuple[int, int] = (0, 0),
+        heading: int = 0,
+        goal: tuple[int, int] | None = None,
+        label: str | None = None,
+        goal_heading: int | None = None,
+        session_id: str = "operator-session",
+        turn_id: str = "operator-turn",
+        now_us: int | None = None,
+        horizon_us: int = 1_500_000,
+        extra_current: Callable[[], bool] | None = None,
+        timeout_s: float = 1.5,
+    ) -> tuple[RouteResult, ObjectTarget | None, ObjectSearchResult | None]:
+        """Run bounded planning off the event loop and fence queued preemptions."""
+        state = self.states[robot_id]
+        if state.grid is None or state.envelope is None:
+            return RouteResult("rejected", "unanchored_or_stale_map"), None, None
+        current_us = self.now_us() if now_us is None else now_us
+        if (type(current_us) is not int or current_us < 0
+                or type(horizon_us) is not int or horizon_us <= 0
+                or type(timeout_s) not in (int, float) or not 0.01 <= timeout_s <= 5.0):
+            return RouteResult("rejected", "invalid_budget"), None, None
+        grid = state.grid
+        envelope = state.envelope
+        epoch = state.epoch
+        origin_id = state.origin_id
+        anchor_id = state.anchor_id
+        camera_boot = state.camera_boot
+        camera_grant = self.settings.camera_consent_generation
+        snapshot: GridSnapshot = grid.to_route_snapshot(now_us=current_us)
+
+        def request_current() -> bool:
+            current = self.states[robot_id]
+            return (
+                current is state and current.epoch == epoch and current.grid is grid
+                and current.envelope == envelope and grid.epoch == epoch and grid.anchored
+                and current.origin_id == snapshot.origin_id
+                and current.anchor_id == snapshot.anchor_id
+                and current.calibration_id == snapshot.calibration_id
+                and current.camera_boot == camera_boot
+                and (self.settings.mode != "hardware" or (
+                    self.settings.voice_vision_tools_enabled
+                    and self.settings.camera_consent_generation == camera_grant
+                ))
+                and (extra_current is None or extra_current() is True)
+            )
+
+        if not request_current():
+            return RouteResult("rejected", "request_invalidated"), None, None
+
+        target_key = label.strip().lower() if label is not None else ""
+        owner: ObjectOwner | None = None
+        query: ObjectQuery | None = None
+        search_budget_reject: str | None = None
+        prior_count = 0
+        viewpoints: tuple[SearchViewpoint, ...] = ()
+        if label is not None:
+            owner = self.make_owner(robot_id, session_id=session_id, turn_id=turn_id)
+            query = ObjectQuery(
+                robot_id=robot_id,
+                label=label,
+                session_id=session_id,
+                turn_id=turn_id,
+                origin_id=origin_id,
+                epoch=epoch,
+                anchor_id=anchor_id,
+                calibration_id=state.calibration_id,
+                camera_boot=camera_boot,
+                host_boot_id=self.host_boot_id,
+                camera_grant=camera_grant,
+                created_us=current_us,
+                deadline_us=current_us + horizon_us,
+            )
+            viewpoints = _viewpoints_for_request(
+                state, session_id=session_id, turn_id=turn_id, target_key=target_key,
+            )
+            prior_count, search_budget_reject = self._check_search_attempt_budget(
+                state,
+                target_key,
+                current_us,
+                self.search_cooldown_us,
+                self.max_search_attempts,
+            )
+
+        observations = tuple(state.observations)
+        hardware_mode = self.settings.mode == "hardware"
+        cancel_event = threading.Event()
+        loop = asyncio.get_running_loop()
+        real_deadline = loop.time() + min(float(timeout_s), horizon_us / 1_000_000.0)
+        clock_us = self.now_us
+
+        def run_worker():
+            return _compute_navigation_plan(
+                snapshot=snapshot,
+                envelope=envelope,
+                observations=observations,
+                viewpoints=viewpoints,
+                owner=owner,
+                query=query,
+                robot_id=robot_id,
+                origin_id=origin_id,
+                epoch=epoch,
+                anchor_id=anchor_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                start=start,
+                heading=heading,
+                goal=goal,
+                goal_heading=goal_heading,
+                current_us=current_us,
+                horizon_us=horizon_us,
+                clock_us=clock_us,
+                request_current=lambda: not cancel_event.is_set(),
+                hardware_mode=hardware_mode,
+                search_budget_reject=search_budget_reject,
+            )
+
+        future = loop.run_in_executor(self._get_plan_executor(), run_worker)
+        try:
+            while not future.done():
+                if not request_current():
+                    cancel_event.set()
+                    future.cancel()
+                    return RouteResult("rejected", "request_invalidated"), None, None
+                remaining = real_deadline - loop.time()
+                if remaining <= 0:
+                    cancel_event.set()
+                    future.cancel()
+                    return RouteResult("rejected", "deadline_expired"), None, None
+                await asyncio.wait((future,), timeout=min(0.015, remaining))
+        except asyncio.CancelledError:
+            cancel_event.set()
+            future.cancel()
+            raise
+
+        # Yield once so any queued call_soon preemption (STOP/VAD/pickup/cliff)
+        # executes on the owner loop before consuming the worker proposal.
+        await asyncio.sleep(0)
+        if not request_current():
+            return RouteResult("rejected", "request_invalidated"), None, None
+        if loop.time() >= real_deadline:
+            return RouteResult("rejected", "deadline_expired"), None, None
+        route_res, target_res, search_res, (clear_attempts, record_attempt) = future.result()
+        if clear_attempts:
+            state.search_attempts.pop(target_key, None)
+        if record_attempt:
+            state.search_attempts[target_key] = (prior_count + 1, current_us)
         return route_res, target_res, search_res
 
     async def confirm_target_frame(
