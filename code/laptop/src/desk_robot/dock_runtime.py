@@ -396,12 +396,17 @@ async def observe_actual_dock(
                 robot.id, reason="Invalid measured camera to chassis transform",
                 source="dock_mount_geometry_invalid",
             )
+    assessed_at = time.monotonic()
     assessment = assess_dock(
-        assessed_pose, now=time.monotonic(), target_distance_mm=target
+        assessed_pose, now=assessed_at, target_distance_mm=target
     )
     if consent_denied():
         return _hold(robot.id, reason="Camera consent revoked",
                      source="camera_consent_revoked")
+    if pose is not None and not dock_age_is_fresh(
+        assessed_at - pose.captured_at, DOCK_OBSERVATION_MAX_AGE_S,
+    ):
+        pose = None
     return {
         "robot_id": robot.id, "phase": assessment.phase,
         "reason": assessment.reason,
