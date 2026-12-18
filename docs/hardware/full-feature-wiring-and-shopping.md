@@ -268,10 +268,13 @@ The preexisting USB `serial_bench.py --inspect` output now parses the **actual**
 
 ### Regenerating the body and head signal harness from live firmware
 
-The one-robot signal list is now generated directly from the machine-readable pin allocation and the actual WROOM `BodyPins.h` and XIAO `sense/config.h`. This avoids manual discrepancies in motor phases, UART crossing, OLED/I2S, PDM and both TCA9548A channel sets. From the repository root:
+The one-robot signal list is now generated directly from the machine-readable pin allocation and the actual WROOM `BodyPins.h` and XIAO `sense/config.h`. This avoids manual discrepancies in motor phases, UART crossing, OLED/I2S, PDM and both TCA9548A channel sets.
+
+After the [locked Python 3.11 setup](../../code/README.md), run this
+from the repository root:
 
 ```sh
-python3 code/scripts/emit_wiring_manifest.py --out docs/hardware/one-robot-signal-harness.generated.md
+uv run --project code --no-sync python code/scripts/emit_wiring_manifest.py --out docs/hardware/one-robot-signal-harness.generated.md
 ```
 
 The generator rejects conflicting pins, firmware map changes, duplicate addresses on one mux lane, missing 0x70/0x71 lanes and critical cliff order drift. Review `code/tests/test_assembly_harness.py` for executable source-contract tests. **This is a signal harness, not a completed electrical schematic.** No physical power supply, boost charger, protected battery, terminal IR decoder, RGB SD J3 solder change or untested carrier VCC is inferred or enabled by the generator. Do not connect power just because a generated line exists.

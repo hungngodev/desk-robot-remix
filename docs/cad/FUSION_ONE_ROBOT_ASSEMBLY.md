@@ -142,12 +142,13 @@ the original README files, including noncommercial and share alike restrictions.
    lens opening with the retired 10.5 mm pilot board, and the switched 25.0 x 12.0 mm CJVL53L0XV2 double-hole candidate still lacks measured mounting-ear pitch relative to the lens center. Design and verify a separate
    real PCB retainer after measuring the purchased carrier; do not treat
    eight imported aperture references as mounted cliff sensors.
-   Before screening any motion, use the same builder CLI to record each
+   After the [locked Python 3.11 setup](../../code/README.md), return to
+   the repository root. Before screening any motion, record each
    downward mux lane separately (0 through 3):
 
    ```sh
-   (set -C; python3 code/scripts/cliff_mount_preflight.py --floor-mount-template > robot01_floor_mounts.json)
-   python3 code/scripts/cliff_mount_preflight.py --floor-mount-measurements robot01_floor_mounts.json
+   (set -C; uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py --floor-mount-template > robot01_floor_mounts.json)
+   uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py --floor-mount-measurements robot01_floor_mounts.json
    ```
 
    Fill the blank record with the measured lens height, angle from downward
@@ -158,8 +159,8 @@ the original README files, including noncommercial and share alike restrictions.
    pivot command, separately use the planar cliff preflight:
 
    ```sh
-   (set -C; python3 code/scripts/cliff_mount_preflight.py --planar-template > robot01_cliff_motion.json)
-   python3 code/scripts/cliff_mount_preflight.py --planar-measurements robot01_cliff_motion.json
+   (set -C; uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py --planar-template > robot01_cliff_motion.json)
+   uv run --project code --no-sync python code/scripts/cliff_mount_preflight.py --planar-measurements robot01_cliff_motion.json
    ```
 
    Save the blank template as a new local JSON record, fill the measured body
@@ -337,10 +338,12 @@ support contacts for EACH of four poses: stowed empty, key grasp extended,
 candy grasp lifted, and stopped at the dock. The contact polygon may change
 when a track unloads or a dock guide carries weight, so a union of all
 contact points must never be reused as one optimistic footprint. Every pose
-also needs its own complete assembly mass groups. Generate a blank record with:
+also needs its own complete assembly mass groups. After the
+[locked Python 3.11 setup](../../code/README.md), run both commands from
+the repository root. Generate a blank record with:
 
 ```sh
-python3 code/scripts/screen_assembly_stability.py --template --output robot01_stability.json
+uv run --project code --no-sync python code/scripts/screen_assembly_stability.py --template --output robot01_stability.json
 ```
 
 After measuring which wheel, track, caster or dock guide contacts actually
@@ -349,7 +352,7 @@ maximum body roll and pitch and required static reserve, fill the
 `poses[].support_contacts_mm` and component blanks and run:
 
 ```sh
-python3 code/scripts/screen_assembly_stability.py --measurements robot01_stability.json
+uv run --project code --no-sync python code/scripts/screen_assembly_stability.py --measurements robot01_stability.json
 ```
 
 Require `necessary_stability_on_paper` to be true, not merely exit status
