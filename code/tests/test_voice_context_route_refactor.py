@@ -262,5 +262,19 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
         assert {(m["event_id"], m["source_robot"]) for m in shared} == {
             ("request", pet), ("reply", pet), ("shared", peer),
         }
+
+        for kind, source, topic, line in (
+            ("own_utterance", pet, "owning a car", "We own one."),
+            ("peer_utterance", peer, "peer feedback", "Peer feedback helped."),
+        ):
+            question = f"What did we discuss about {topic}?"
+            assert "no_matching_retained_memory" in ask(question)
+            assert store.remember(
+                pet, f"spoken-{kind}", line, kind=kind, source_robot=source,
+                witnessed=source == pet,
+            )
+            result = json.loads(ask(question))[0]
+            assert [m["summary"] for m in result["recollections"]] == [line]
+
         settings.voice_memory_tools_enabled = False
         assert client.get(path, params={"query": topical}).status_code == 403
