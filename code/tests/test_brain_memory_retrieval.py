@@ -811,10 +811,11 @@ def test_voice_recall_requires_independent_peer_sharing_consent(
 
 @pytest.mark.parametrize("query", [None, "silver key"])
 def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
-    settings, tokens, tmp_path, query,
+    settings, tokens, tmp_path, query, monkeypatch,
 ):
     """Peer reports must not use up the recall limit while sharing is off."""
     from functools import partial
+    from types import SimpleNamespace
 
     from desk_robot.multimodal import CameraFrameHub
     from desk_robot.proactive_brain import execute_extended_proactive_tool
@@ -901,6 +902,13 @@ def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
 
         settings.fleet_text_sharing_enabled = False
         assert [ep["event_id"] for ep in proactive_episodes()] == ["own_old_silver_key"]
+        # A missing or malformed grant cannot let peer rows consume the query limit.
+        with monkeypatch.context() as patch:
+            incomplete = SimpleNamespace(mode=settings.mode, voice_memory_tools_enabled=True)
+            patch.setattr(runtime.pet, "settings", incomplete)
+            assert [ep["event_id"] for ep in proactive_episodes()] == ["own_old_silver_key"]
+            incomplete.fleet_text_sharing_enabled = "false"
+            assert [ep["event_id"] for ep in proactive_episodes()] == ["own_old_silver_key"]
         assert memory.count("robot-02") == 7
 
 
