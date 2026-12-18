@@ -9542,6 +9542,92 @@ async def test_proactive_optional_tool_timeout_ignoring_cancel_does_not_block_sp
         await pet.close()
 
 
+@pytest.mark.parametrize("interrupt", ["look", "revoke"])
+async def test_comparison_keeps_one_model_slot_until_actual_exit(fleet, monkeypatch, interrupt):
+    from desk_robot import runtime
+    from desk_robot.simulator import SimulatedHead
+
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+    release, consumed = asyncio.Event(), asyncio.Event()
+    comparisons, answers = [], []
+    first, other, *_, direct = [r.id for r in fleet.robots]
+
+    class Scene:
+        async def compare(self, before, after):
+            comparisons.append(asyncio.current_task())
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await release.wait()
+                return SceneChange("key", "Late comparison", .99)
+
+        async def answer(self, question, frames):
+            answers.append(len(visual._model_admission.active()))
+            return "A white card"
+
+    def head(robot, *args, **kwargs):
+        device = SimulatedHead(robot.id)
+        device.snapshot = ChangingCamera().snapshot
+        device.status = device.aux_status = None
+        return device
+
+    # Exercise both production revocation listeners with only synthetic adapters.
+    monkeypatch.setattr(runtime, "HttpHead", head)
+    monkeypatch.setattr(runtime, "YoloWorldVision", lambda *a, **kw: object())
+    monkeypatch.setattr(runtime, "OllamaScene", lambda *a, **kw: Scene())
+    monkeypatch.setattr(runtime, "OllamaChat", lambda *a: GroundedChat())
+    monkeypatch.setattr(runtime, "KokoroHeadSpeaker", lambda *a, **kw: SimulatedSpeaker())
+    fleet.mode = "hardware"
+    fleet.voice_vision_tools_enabled = True
+    fleet.vision_model = "synthetic"
+    owner = runtime.Runtime(fleet)
+    visual = owner.multimodal
+
+    async def wait_for_frame(robot_id, after, *, timeout_s):
+        if robot_id == other:
+            consumed.set()
+        await asyncio.Event().wait()
+
+    def offer(robot_id):
+        owner.pet.start(robot_id)
+        now = time.monotonic()
+        for index, frame in enumerate((WHITE, RED, RED)):
+            visual.hub.offer(robot_id, frame, now - .1 + index * .01, source="sensor")
+
+    try:
+        owner.pet.set_voice_monitor_ready(True)
+        visual.stream_owns_camera = lambda robot_id: robot_id != direct
+        visual.wait_for_proactive_frame = wait_for_frame
+        offer(first)
+        await asyncio.wait_for(entered.wait(), 2)
+        if interrupt == "look":
+            await visual.look(direct, "What is there?")
+            assert answers == [2]
+            offer(other)
+            await asyncio.wait_for(consumed.wait(), 2)
+            assert owner.pet.states[other].gate.last_region_key
+            assert len(comparisons) == 1
+
+        fleet.voice_vision_tools_enabled = False
+        fleet.voice_vision_tools_enabled = True
+        await asyncio.wait_for(cancelled.wait(), 2)
+        with pytest.raises(RuntimeError, match="unfinished revoked call"):
+            await visual.look(direct, "What is there?")
+        assert comparisons[0].cancelling() == 1
+        assert answers == ([2] if interrupt == "look" else [])
+        release.set()
+        await asyncio.wait_for(comparisons[0], 1)
+        result = await visual.look(direct, "What is there now?")
+        assert result["answer"] == "A white card" and answers[-1] == 1
+        assert owner.memory.count(first) == 0
+        assert not owner.conversation.speaker.spoken
+    finally:
+        release.set()
+        await owner.close()
+
+
 @pytest.mark.parametrize("preemption", ["expiry", "human"])
 async def test_uncooperative_scene_releases_fleet_vision_lock(
     fleet, tmp_path, preemption,

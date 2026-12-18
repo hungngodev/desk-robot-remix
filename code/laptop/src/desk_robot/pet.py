@@ -120,6 +120,7 @@ from .side_ranging import SIDE_NAMES, SideRangeCalibration, SideRangeEvents
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .transport import Head, HeadError
 from .vision import OllamaScene, SceneChange, VisualChangeGate
+from .vision_admission import VisionCallAdmission
 
 _FLEET_COOLDOWN_WRITE_LOCK = Lock()
 _PET_SPEECH_ABORT_TIMEOUT_S = 2.5
@@ -621,6 +622,7 @@ class PetController:
         })
         self._scheduled_quiet = quiet_hours_active(getattr(settings, "pet_quiet_hours", None))
         self._vision_lock = asyncio.Lock()
+        self._vision_admission: VisionCallAdmission | None = None
         self._vision_inflight: asyncio.Task[SceneChange | None] | None = None
         # A queued background camera comparison does not yet have an
         # inference task to cancel. Generation fences queued VLM waiters too.
@@ -4139,8 +4141,19 @@ class PetController:
                                     )
                                 return await self.scene.compare(previous, jpeg)
 
+                            # A retired model call can outlive the shared lock.
+                            # Leave the second slot for a direct question.
+                            admission = self._vision_admission
+                            if admission is None:
+                                comparison = compare_current()
+                            elif admission.active():
+                                return None
+                            else:
+                                comparison = admission.start(
+                                    compare_current, cancel_owner=asyncio.current_task(),
+                                )
                             return await _bounded_head_reply(
-                                compare_current(), seconds=remaining,
+                                comparison, seconds=remaining,
                                 timeout_message="Proactive scene comparison expired",
                             )
 
