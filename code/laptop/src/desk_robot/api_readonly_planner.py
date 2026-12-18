@@ -152,8 +152,10 @@ def _visual_requested(utterance: str) -> bool:
         r"(?:hey [a-z]+ )?(?:actually )?(?:please )?"
         r"(?:(?:can|could|would|will) you (?:please )?)?"
         r"(?:(?:do not|don['’]?t|not|never) "
-        r"(?:look|inspect|take a look|use (?:your |the |a )?camera)|"
-        r"avoid (?:looking|inspecting|using (?:your |the |a )?camera))\b",
+        r"(?:look|inspect|take (?:a look|(?:a |any )?(?:photos?|pictures?))|"
+        r"use (?:your |the |a )?camera)|"
+        r"avoid (?:looking|inspecting|taking (?:a |any )?(?:photos?|pictures?)|"
+        r"using (?:your |the |a )?camera))\b",
         spoken,
     ):
         return False
