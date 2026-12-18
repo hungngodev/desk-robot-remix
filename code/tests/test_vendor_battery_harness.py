@@ -107,6 +107,54 @@ def test_pack_cli_reports_paper_eligibility_without_energizing_permission(
     assert result["complete_power_path_safe_to_buy"] is False
 
 
+@pytest.mark.parametrize(("selection", "diagnostic"), [
+    (["--expected-terminal-roles", "null"], "nonempty JSON object"),
+    (["--expected-terminal-roles", "[]"], "nonempty JSON object"),
+    (["--expected-terminal-roles", "{}"], "nonempty JSON object"),
+    (["--expected-terminal-roles", "{"], "valid JSON"),
+    (["--expected-terminal-roles", '{"1": "positive", "1": "positive"}'], "repeated field"),
+    (["--expected-terminal-roles", '{"1": "  "}'], "nonblank strings"),
+    (["--expected-terminal-roles", '{"  ": "positive"}'], "nonblank strings"),
+    (["--expected-terminal-roles", '{"1": false}'], "nonblank strings"),
+    (["--expected-terminal-roles", '{"1": "positive"}'], "together"),
+    (["--expected-connector", "TEST-3P"], "together"),
+    (["--expected-connector", " ", "--expected-terminal-roles", '{"1": "positive"}'], "together"),
+])
+def test_cli_rejects_invalid_harness_selection_before_sizing(monkeypatch, capsys, selection, diagnostic):
+    screen = module("screen_vendor_battery_harness")
+    monkeypatch.setattr(screen.runpy, "run_path", lambda _: pytest.fail("selection was not validated"))
+    monkeypatch.setattr("sys.argv", [
+        "screen_vendor_battery_harness.py", "--peak-5v-a", "1", "--continuous-5v-a", "0.6",
+        *selection,
+    ])
+
+    with pytest.raises(SystemExit) as error:
+        screen.main()
+
+    assert error.value.code == 2
+    stdout, stderr = capsys.readouterr()
+    assert stdout == ""
+    assert diagnostic in stderr
+
+
+def test_cli_omitted_harness_selection_remains_unconfirmed(complete_paper_pack, monkeypatch, capsys):
+    screen, model, pack, _demand, _selected = complete_paper_pack
+    monkeypatch.setattr(screen, "_PACKS", {model: pack})
+    monkeypatch.setattr("sys.argv", [
+        "screen_vendor_battery_harness.py", "--peak-5v-a", "1", "--continuous-5v-a", "0.6",
+        "--tray-length-mm", "90", "--tray-width-mm", "46", "--tray-height-mm", "25",
+    ])
+
+    screen.main()
+
+    result = json.loads(capsys.readouterr().out)["candidates"][0]
+    assert result["connector_matches_selected_harness_on_paper"] is None
+    assert result["pack_purchase_eligible_from_published_specs"] is False
+    assert result["physical_pack_and_power_path_qualified"] is False
+    assert result["checkout_and_budget_approved"] is False
+    assert result["complete_power_path_safe_to_buy"] is False
+
+
 def test_exact_ten_vendor_variants_and_unchanged_power_sizing_source():
     screen = module("screen_vendor_battery_harness")
     sizing = module("power_preflight")
