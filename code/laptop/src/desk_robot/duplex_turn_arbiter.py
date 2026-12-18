@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from typing import Literal
@@ -136,9 +137,13 @@ class OverlapDecisionArbiter:
             entry.state = "interrupt"
             entry.committed = True
             return "interrupt", True
-        if len(words) <= 2 and (stripped in _BACKCHANNEL_TOKENS or all(
-            w in _BACKCHANNEL_TOKENS for w in words
-        )):
+        # Accept one standalone Vietnamese acknowledgment, not a question or continuation.
+        vi_ack = unicodedata.normalize("NFC", cleaned.removesuffix(".")) == "ừ"
+        if vi_ack or (
+            len(words) <= 2 and (
+                stripped in _BACKCHANNEL_TOKENS or all(w in _BACKCHANNEL_TOKENS for w in words)
+            )
+        ):
             entry.state = "backchannel"
             # ASR may extend an acknowledgment into a correction. Only an
             # interruption retires this candidate and advances the human turn.

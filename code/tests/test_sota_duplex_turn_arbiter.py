@@ -934,6 +934,29 @@ def test_punctuation_does_not_resolve_overlap(token):
     assert arbiter.suppress_unsolicited_p3("robot-01", now=10.2)
 
 
+@pytest.mark.parametrize(("spoken", "now", "robot_speaking", "safety_active"), [
+    ("ừ?", 10.41, True, False),
+    ("ừ...", 10.41, True, False),
+    ("ừ,", 10.41, True, False),
+    ("Hey Pip, ừ", 10.41, True, False),
+    ("ừ, dừng lại", 10.41, True, False),
+    ("khoan đã", 10.41, True, False),
+    ("ừ", 10.45, True, False),
+    ("ừ", 10.41, False, False),
+    ("ừ", 10.41, True, True),
+])
+def test_vietnamese_acknowledgment_does_not_retire_an_interruption(
+    spoken, now, robot_speaking, safety_active,
+):
+    arbiter = OverlapDecisionArbiter()
+    key = OverlapKey("conn-1", "robot-01", output_generation=1, candidate_generation=1)
+    arbiter.begin_overlap(key, now=10.0)
+    assert arbiter.resolve(
+        key, now=now, transcript=spoken, robot_speaking=robot_speaking,
+        safety_active=safety_active,
+    ) == ("interrupt", True)
+
+
 def test_standalone_backchannel_settles_without_flipping_to_interrupt_on_expiry():
     arbiter = OverlapDecisionArbiter(max_pending_s=0.45)
     key = OverlapKey("connection", "robot-01", 1, 1)
@@ -1119,7 +1142,8 @@ async def _drive_overlap_utterance(session, *, frames=1):
 
 
 @pytest.mark.asyncio
-async def test_native_overlap_timely_backchannel_mm_hm_preserves_active_task(monkeypatch):
+@pytest.mark.parametrize("spoken", ["mm-hm", "Ừ.", "u\u031b\u0300"])
+async def test_native_overlap_timely_backchannel_preserves_active_task(monkeypatch, spoken):
     from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
 
     native, bridge = _load_native(monkeypatch)
@@ -1145,7 +1169,7 @@ async def test_native_overlap_timely_backchannel_mm_hm_preserves_active_task(mon
     inflight_task = asyncio.create_task(release.wait())
     session._readonly_inflight = inflight_task
     try:
-        await _drive_overlap_utterance(session)
+        await _drive_overlap_utterance(session, frames=4)
         assert session._active_overlap_key is not None
         assert session._overlap_timer is not None
         assert session._readonly_turn == 0
@@ -1153,15 +1177,15 @@ async def test_native_overlap_timely_backchannel_mm_hm_preserves_active_task(mon
         assert not inflight_task.cancelled()
         assert native.passive_speech_allowed("robot-01") is False
 
-        clock[0] = 10.2
+        clock[0] = 10.41  # 80 ms of speech, 300 ms of silence, then a short ASR delay.
         session._socket = _model_socket(native, [
             {"type": "input_audio_buffer.committed", "item_id": "bc1", "event": {"turn_id": 0}},
             {"type": "conversation.item.input_audio_transcription.completed",
-             "item_id": "bc1", "transcript": "mm-hm"},
+             "item_id": "bc1", "transcript": spoken},
         ])
         await session._receive_model()
 
-        # Timely "mm-hm" preserves active tool, turn, and speech; retires timer.
+        # A timely acknowledgment preserves the active tool, turn, and speech.
         assert session._overlap_timer is None
         assert session._readonly_turn == 0
         assert session._generation == 0
