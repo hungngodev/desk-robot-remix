@@ -1,10 +1,15 @@
 """Check head selection without importing Blender or touching saved CAD."""
 
+import argparse
 import ast
+import hashlib
+import json
 import re
 import struct
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +17,89 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "code/scripts/render_product_concept.py"
+
+
+def _capture(root, *args, background=True, fault=None):
+    """Exercise argument checks and the output loop without a Blender scene or CAD."""
+    tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+    assignments = {ast.unparse(node.targets[0]): i for i, node in enumerate(tree.body)
+                   if isinstance(node, ast.Assign)}
+    tree.body = (
+        tree.body[assignments["parser"]:assignments["scene"]]
+        + [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "file_record"]
+        + tree.body[assignments["views"]:]
+    )
+    scene = SimpleNamespace(render=SimpleNamespace())
+
+    def write(filepath):
+        path = Path(filepath)
+        assert path.parent.parent == root / "build/concepts"
+        mode = fault[1] if fault and fault[0] == path.name else None
+        if mode == "error":
+            raise OSError("synthetic output failure")
+        if mode != "missing":
+            path.write_bytes(b"" if mode == "empty" else path.name.encode())
+        return {"CANCELLED"} if mode == "cancel" else {"FINISHED"}
+
+    def noop(*args):
+        pass
+
+    ops = SimpleNamespace(
+        render=SimpleNamespace(render=lambda write_still: write(scene.render.filepath)),
+        wm=SimpleNamespace(save_as_mainfile=write),
+    )
+    scope = {
+        "ROOT": root, "__file__": str(SCRIPT), "sys": SimpleNamespace(argv=["--", *args]),
+        "Path": Path, "argparse": argparse, "hashlib": hashlib, "json": json,
+        "tempfile": tempfile, "date": date, "scene": scene, "ink": None, "muted": None,
+        "bpy": SimpleNamespace(app=SimpleNamespace(background=background, version_string="fake"),
+                               ops=ops),
+        "aim": noop, "caption": noop, "clear_text": noop, "sources": [],
+        "chassis_dims": [], "head_dims": [1, 2, 3],
+    }
+    exec(compile(tree, str(SCRIPT), "exec"), scope)
+
+
+def test_preview_runs_preserve_the_archive_and_each_other(tmp_path, capsys):
+    folders = set()
+    for args in ((), ("--head", "eva"), ("--head", "sparky")):
+        _capture(tmp_path, *args)
+        folder = Path(json.loads(capsys.readouterr().out)["output"])
+        assert folder not in folders
+        folders.add(folder)
+        report = json.loads((folder / "evidence.json").read_text())
+        assert report["head_case"] == (args[-1] if args else "sparky")
+        assert not report["physical_fit_verified"] and report["print_exports"] == []
+        entries = [*report["previews"], report["scene"]]
+        assert {Path(row["path"]).name for row in entries} == {
+            "proposed-robot.png", "side-layout.png", "front-layout.png",
+            "top-layout.png", "layout-study.blend",
+        }
+        for row in entries:
+            path = tmp_path / row["path"]
+            assert path.parent == folder
+            assert hashlib.sha256(path.read_bytes()).hexdigest() == row["sha256"]
+    assert not (tmp_path / "docs").exists()
+
+
+@pytest.mark.parametrize("name", ["side-layout.png", "layout-study.blend"])
+@pytest.mark.parametrize("mode, error", [
+    ("cancel", RuntimeError), ("missing", FileNotFoundError),
+    ("empty", ValueError), ("error", OSError),
+])
+def test_failed_capture_does_not_report_success(tmp_path, capsys, name, mode, error):
+    with pytest.raises(error):
+        _capture(tmp_path, fault=(name, mode))
+    assert not list(tmp_path.rglob("evidence.json"))
+    assert not capsys.readouterr().out
+
+
+def test_invalid_or_foreground_capture_writes_nothing(tmp_path):
+    with pytest.raises(SystemExit):
+        _capture(tmp_path, "--head", "unknown")
+    with pytest.raises(RuntimeError, match="background"):
+        _capture(tmp_path, background=False)
+    assert not list(tmp_path.iterdir())
 
 
 def _head_selection(*, optimize=-1):
