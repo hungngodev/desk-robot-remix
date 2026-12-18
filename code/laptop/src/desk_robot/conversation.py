@@ -9,6 +9,7 @@ import time
 import unicodedata
 import uuid
 from contextlib import asynccontextmanager
+from logging import getLogger
 from typing import Callable, Protocol
 
 from . import memory_worker
@@ -70,13 +71,93 @@ async def _bounded_speaker_abort(
         )
 
 
-def _retire_detached_task(task: asyncio.Task) -> None:
-    """Cancel an abandoned child task if needed and consume late exceptions."""
-    if not task.done():
-        task.cancel()
-    task.add_done_callback(
-        lambda done: None if done.cancelled() else done.exception()
-    )
+class _GroupReply:
+    """One provider task per reply; only pull again after the speaker returns."""
+
+    def __init__(self, stream_reply, history, owners: set[asyncio.Task]):
+        self._pull = asyncio.Event()
+        self._closing = False
+        self._late_segment = False
+        self.task = asyncio.create_task(self._read(stream_reply, history))
+        owners.add(self.task)
+
+        def retired(done):
+            owners.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        self.task.add_done_callback(retired)
+
+    async def _read(self, stream_reply, history):
+        source = iterator = None
+        await self._pull.wait()
+        if self._step.cancelled():
+            return
+        try:
+            source = stream_reply(history)
+            iterator = aiter(source)
+            while not self._step.cancelled():
+                self._pull.clear()
+                segment = await anext(iterator)
+                if self._step.cancelled():
+                    self._late_segment = True
+                    return
+                self._step.set_result((True, segment))
+                await self._pull.wait()
+        except (Exception, asyncio.CancelledError) as error:
+            if not self._step.done():
+                self._step.set_result((False, error))
+            elif isinstance(error, Exception) and not isinstance(error, StopAsyncIteration):
+                getLogger(__name__).warning("Retired group reply failed")
+            if not isinstance(error, StopAsyncIteration):
+                raise
+        finally:
+            self._closing = True
+            close = getattr(iterator, "aclose", None) or getattr(source, "aclose", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:
+                    getLogger(__name__).warning("Group reply stream close failed")
+                    raise RuntimeError("Group reply stream close failed") from None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        self._step = asyncio.get_running_loop().create_future()
+        self._pull.set()
+        try:
+            await asyncio.wait({self._step, self.task}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            if not self._step.cancel():
+                self._late_segment = self._step.result()[0]
+            raise
+        if self._step.done():
+            has_segment, result = self._step.result()
+            if has_segment:
+                return result
+            raise result
+        self.task.result()
+        raise StopAsyncIteration
+
+    async def _settle(self):
+        if not self.task.done():
+            await asyncio.wait({self.task}, timeout=_STREAM_CLOSE_TIMEOUT_S)
+        if not self.task.done():
+            getLogger(__name__).warning("Group reply cleanup still pending")
+
+    async def finish(self):
+        await self._settle()
+        if not self.task.done():
+            raise TimeoutError("Group reply cleanup pending")
+        self.task.result()
+
+    async def stop(self):
+        if not self._closing:
+            self.task.cancel()
+        await self._settle()
+        return self._late_segment
 
 
 class Chat(Protocol):
@@ -172,6 +253,7 @@ class Conversation:
             robot.id: 0 for robot in settings.robots
         }
         self._active_private_memory_ids: frozenset[str] = frozenset()
+        self._reply_owners: set[asyncio.Task] = set()
         self._unsettled_speaker_aborts: set[asyncio.Task] = set()
         self._in_flight_memory_reads: set[asyncio.Future] = set()
 
@@ -206,55 +288,6 @@ class Conversation:
         task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
         self._track_memory_read(task)
         return await asyncio.shield(task)
-
-    @staticmethod
-    async def _next_reply_segment(stream_iter) -> tuple[bool, object]:
-        """Advance a reply stream so cancellation cannot hang in __anext__ cleanup."""
-        async def _advance():
-            return await stream_iter.__anext__()
-
-        step = asyncio.create_task(_advance())
-        try:
-            await asyncio.wait({step})
-            return True, step.result()
-        except asyncio.CancelledError:
-            if not step.done():
-                step.cancel()
-                try:
-                    await asyncio.wait({step}, timeout=_STREAM_CLOSE_TIMEOUT_S)
-                except asyncio.CancelledError:
-                    pass
-            if step.done() and not step.cancelled():
-                if step.exception() is None:
-                    # Preserve cancellation-swallowing semantics so the caller's
-                    # explicit stop/consent fence converts late tokens into refusal.
-                    return True, step.result()
-            raise
-        except StopAsyncIteration:
-            return False, None
-        finally:
-            if not step.done():
-                _retire_detached_task(step)
-
-    @staticmethod
-    async def _close_reply_stream(reply_stream) -> None:
-        close_stream = getattr(reply_stream, "aclose", None)
-        if not callable(close_stream):
-            return
-
-        async def _run_close() -> None:
-            await close_stream()
-
-        close_task = asyncio.create_task(_run_close())
-        try:
-            done, _ = await asyncio.wait(
-                {close_task}, timeout=_STREAM_CLOSE_TIMEOUT_S,
-            )
-            if done and not close_task.cancelled():
-                close_task.exception()
-        finally:
-            if not close_task.done():
-                _retire_detached_task(close_task)
 
     @property
     def active(self) -> asyncio.Task | None:
@@ -944,6 +977,12 @@ class Conversation:
 
         if not consent_still_valid():
             raise RuntimeError("Group conversation consent revoked")
+        if callable(getattr(self.chat, "stream_reply", None)):
+            retiring = sum(not task.done() for task in self._reply_owners)
+            if retiring and origin == "autonomous_social":
+                return []  # Reserve one stream for an operator during cleanup.
+            if retiring >= 2:
+                raise RuntimeError("Group reply cleanup pending")
         turns = min(turns, self._group_budget.remaining(len(robots)))
         minimum_turns = 2 if origin == "autonomous_social" else 1
         if turns < minimum_turns:
@@ -1171,14 +1210,10 @@ class Conversation:
                                 if callable(stream_reply):
                                     # Speech and generation share the same Xiaozhi
                                     # session. No detached TTS tasks outlive it.
-                                    reply_stream = stream_reply(turn_history)
-                                    stream_iter = aiter(reply_stream)
-                                    while True:
-                                        has_segment, segment = await self._next_reply_segment(
-                                            stream_iter
-                                        )
-                                        if not has_segment:
-                                            break
+                                    reply_stream = _GroupReply(
+                                        stream_reply, turn_history, self._reply_owners,
+                                    )
+                                    async for segment in reply_stream:
                                         effective_timeout_deadline()
                                         if not consent_still_valid():
                                             raise RuntimeError(
@@ -1192,7 +1227,8 @@ class Conversation:
                                         if (origin == "autonomous_social"
                                                 and segment_sent is not None):
                                             segment_sent(robot.id)
-                                    reply_stream = None  # Exhausted normally.
+                                    exhausted, reply_stream = reply_stream, None
+                                    await exhausted.finish()
                                     if not completed_segments:
                                         # A successful HTTP stream with zero
                                         # spoken segments is not a completed
@@ -1277,7 +1313,7 @@ class Conversation:
                             transcript.append({"robot_id": robot.id, "text": text})
                             record["status"] = "waiting"
                             stamp_activity(record)
-                    except BaseException:
+                    except BaseException as error:
                         # Urgently stop the head first. Only completed sends,
                         # never the segment being cancelled or a guessed audio
                         # duration, can be saved as uncertain speech history.
@@ -1305,8 +1341,9 @@ class Conversation:
                         # A cancelled TTS await leaves the async generator suspended
                         # at its last yield. Close it after urgent head STOP, before
                         # releasing the session, rather than relying on GC finalization.
-                        await self._close_reply_stream(reply_stream)
-                        reply_stream = None
+                        late_segment = (
+                            reply_stream is not None and await reply_stream.stop()
+                        )
                         if (current_robot is not None and completed_segments
                                 and private_memory_current()
                                 and consent.room_generation is None
@@ -1347,11 +1384,10 @@ class Conversation:
                                 )
                             except Exception:
                                 pass  # Memory failures cannot mask audio abort.
+                        if (late_segment and isinstance(error, asyncio.CancelledError)
+                                and self.stop_generation != stop_generation):
+                            raise RuntimeError("Group conversation consent revoked") from error
                         raise
-                    finally:
-                        if reply_stream is not None:
-                            await self._close_reply_stream(reply_stream)
-                            reply_stream = None
             # Releasing the lease can suspend or swallow cancellation. Keep the
             # sent receipts, but only a still-owned group can publish completion.
             if owner.cancelling() > prior_cancellations:

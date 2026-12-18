@@ -169,6 +169,104 @@ async def test_streamed_peer_turn_uses_one_existing_speech_session(settings):
     assert speaker.sessions == 1
 
 
+@pytest.mark.parametrize("failure", [False, True])
+async def test_group_stream_advances_and_closes_the_iterator_in_one_task(settings, failure):
+    tasks, closed = [], []
+    speaker = SimulatedSpeaker()
+
+    class Stream:
+        def __aiter__(self):
+            tasks.append(asyncio.current_task())
+            return Iterator()
+
+    class Iterator:
+        first = True
+
+        async def __anext__(self):
+            tasks.append(asyncio.current_task())
+            if self.first:
+                self.first = False
+                return "First."
+            assert speaker.spoken == [("robot-01", "First.")]
+            if failure:
+                raise RuntimeError("provider failed")
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            closed.append(asyncio.current_task())
+            if failure:
+                raise RuntimeError("secondary close failure")
+
+    def stream_reply(history):
+        tasks.append(asyncio.current_task())
+        return Stream()
+
+    c = Conversation(settings, SimpleNamespace(stream_reply=stream_reply), speaker)
+    turn = c.run(["robot-01", "robot-02"], "play", 1)
+    if failure:
+        with pytest.raises(RuntimeError, match="provider failed"):
+            await turn
+    else:
+        assert await turn == [{"robot_id": "robot-01", "text": "First."}]
+    assert len(set(tasks)) == 1
+    assert closed == [tasks[0]]
+
+
+async def test_retired_group_streams_leave_room_for_an_operator(settings, monkeypatch):
+    monkeypatch.setattr("desk_robot.conversation._STREAM_CLOSE_TIMEOUT_S", 0.02)
+    settings.fleet_text_sharing_enabled = settings.fleet_social_autonomy_enabled = True
+    ids = ["robot-01", "robot-02"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    owners, cancelled, closed, invitations = [], [], [], []
+
+    class Chat:
+        async def stream_reply(self, history):
+            if release.is_set():
+                yield "Fresh."
+                return
+            owner = asyncio.current_task()
+            owners.append(owner)
+            try:
+                yield "First."
+                entered.set()
+                while not release.is_set():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        cancelled.append(asyncio.current_task())
+                yield "Late."
+            finally:
+                closed.append(asyncio.current_task())
+
+    c = Conversation(settings, Chat(), SimulatedSpeaker())
+
+    def invite():
+        return c.run(
+            ids, "play", 2, origin="autonomous_social", permission_check=lambda: True,
+            invitation_started=lambda: invitations.append(True),
+        )
+
+    try:
+        for i in range(2):
+            entered.clear()
+            turn = asyncio.create_task(invite() if i == 0 else c.run(ids, "operator", 1))
+            await asyncio.wait_for(entered.wait(), 1)
+            await asyncio.wait_for(c.stop(), 1)
+            assert turn.cancelled()
+            assert cancelled == owners
+            assert not await asyncio.wait_for(invite(), 1)
+        with pytest.raises(RuntimeError, match="cleanup pending"):
+            await asyncio.wait_for(c.run(ids, "another", 1), 1)
+        assert invitations == [True] and c._group_budget.remaining(2) == 4
+        assert not c.session_lock.locked() and not closed
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*owners, return_exceptions=True), 1)
+    assert set(closed) == set(owners) and len(closed) == 2
+    assert c.speaker.spoken == [("robot-01", "First.")] * 2
+    assert len(await invite()) == 2
+
+
 async def test_cancelled_streamed_voice_sends_urgent_real_head_abort(settings):
     in_speaker = asyncio.Event()
     events = []
