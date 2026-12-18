@@ -105,6 +105,14 @@ def save_private_trial_rows(output: Path, rows: list[dict]) -> None:
         os.close(directory_fd)
 
 
+def _validate_capture_inputs(sample_interval: float, firmware_commit: str, mount_id: str) -> None:
+    if not 0.05 <= sample_interval <= 2:
+        raise ValueError("Invalid read-only polling interval")
+    if not all(isinstance(x, str) and 1 <= len(x.strip()) <= 128
+               for x in (firmware_commit, mount_id)):
+        raise ValueError("Require actual firmware and IMU mount identities")
+
+
 async def capture_phase(
     client: httpx.AsyncClient, *, base_url: str, robot: str,
     token: str, label: str, count: int, sample_interval: float,
@@ -116,11 +124,7 @@ async def capture_phase(
     """Accept only newly acquired WROOM status and immobile wheel commands."""
     if label not in {"upright", "tilted", "shaking"} or not 1 <= count <= 100:
         raise ValueError("Invalid physical handling phase")
-    if not 0.05 <= sample_interval <= 2:
-        raise ValueError("Invalid read-only polling interval")
-    if not all(isinstance(x, str) and 1 <= len(x.strip()) <= 128
-               for x in (firmware_commit, mount_id)):
-        raise ValueError("Require actual firmware and IMU mount identities")
+    _validate_capture_inputs(sample_interval, firmware_commit, mount_id)
     endpoint = _safe_endpoint(base_url, robot)
     samples: list[dict] = []
     seen, boot, receipt = previous_sample, previous_boot, previous_receipt
@@ -194,6 +198,15 @@ async def main() -> None:
     parser.add_argument("--interval", type=float, default=0.18)
     args = parser.parse_args()
     _safe_endpoint(args.url, args.robot)
+    try:
+        _validate_capture_inputs(args.interval, args.firmware_commit, args.mount_id)
+        parent = args.output.parent.lstat()
+    except ValueError as exc:
+        parser.error(str(exc))
+    except OSError as exc:
+        parser.error(f"Cannot inspect handling trial output parent: {exc.strerror}")
+    if not stat.S_ISDIR(parent.st_mode):
+        parser.error("Handling trial output parent must be a directory, not a symlink")
     token = os.getenv(args.token_env, "")
     if len(token) < 24:
         raise ValueError("Operator bearer token not configured")
