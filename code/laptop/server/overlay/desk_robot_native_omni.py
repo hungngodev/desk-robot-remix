@@ -314,6 +314,13 @@ def clear_preroll_for_device(device: str, reason: str = "reset") -> None:
         buf.clear(reason)
 
 
+def _preroll_continuous_time() -> float | None:
+    try:
+        return continuous_monotonic()
+    except OSError:
+        return None
+
+
 def mark_human_onset_for_preroll(device: str) -> bool:
     """Freeze staged pre-roll at confirmed human onset for once-ordered flush."""
     import desk_robot_bridge as bridge
@@ -335,6 +342,7 @@ def mark_human_onset_for_preroll(device: str) -> bool:
     conn_id, robot_id, consent_epoch = _preroll_scope(conn, device)
     return buf.commit_onset(
         time.monotonic(),
+        now_continuous=None if buf.onset_committed else _preroll_continuous_time(),
         connection_id=conn_id,
         robot_id=robot_id,
         consent_epoch=consent_epoch,
@@ -361,6 +369,7 @@ def _stage_preroll_frame(
         pcm_frame,
         have_voice=have_voice,
         captured_at=now,
+        captured_continuous_at=_preroll_continuous_time(),
         seq=seq,
         connection_id=conn_id,
         robot_id=robot_id,
