@@ -12750,6 +12750,9 @@ async def test_native_omni_sessions_isolate_pets_and_keep_voice_identity_unquali
     ("actually wait", False),
     ("actually hold on", False),
     ("actually tell me more", True),
+    ("Khoan đã.", False),
+    ("Hey Pip, KHOAN ĐA\u0303!", False),
+    ("Khoan đã, nói tiếp đi.", True),
 ])
 async def test_native_late_overlap_correction_fences_previous_tools(
     native, monkeypatch, completed_tool, stale_final, spoken, reply_expected,

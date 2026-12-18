@@ -11,6 +11,7 @@ import math
 import re
 import sys
 import time
+import unicodedata
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import NamedTuple
@@ -136,6 +137,8 @@ def withdraws_readonly_request(
     if spoken is None:
         return False
     spoken = spoken.strip(" ?!.,;")
+    if unicodedata.normalize("NFC", spoken) == "khoan đã":
+        return True
     polite = re.sub(r"^(?:(?:can|could|would|will) you (?:please )?|please )", "", spoken)
     # Only an explicit final correction withdraws an earlier compound read.
     # Mere mentions of stop signs, quotations or waiting are ordinary data.
