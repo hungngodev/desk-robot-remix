@@ -436,7 +436,33 @@ def test_spatial_memory_read_fences_and_safe_errors(failure, status, settings):
 ])
 def test_invalid_navigation_input(field, value):
     with pytest.raises(ValidationError):
-        NavigateRequest.model_validate({field: value})
+        NavigateRequest.model_validate({"label": "key", field: value})
+
+
+@pytest.mark.parametrize("defer", [False, True])
+@pytest.mark.parametrize("payload", [
+    {}, {"label": None, "goal": None}, {"start": [0, 63], "heading": 3},
+])
+def test_targetless_navigation_stops_before_readiness(defer, payload):
+    async def unexpected_ready(_request):
+        pytest.fail("Targetless navigation reached motion readiness")
+
+    app = FastAPI()
+    register_spatial_pose_route(
+        app, operator=lambda: None, motion_ready=unexpected_ready,
+        coordinator=lambda: pytest.fail("Targetless navigation reached the coordinator"),
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/robots/robot-01/navigate", params={"defer_on_voice": defer}, json=payload,
+        )
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize("payload", [{"label": "key"}, {"label": "key", "goal": [0, 63]}])
+def test_navigation_accepts_label_with_or_without_goal(payload):
+    request = NavigateRequest.model_validate(payload)
+    assert request.model_dump(mode="json", exclude_none=True) == payload
 
 
 def test_navigation_request_is_an_immutable_snapshot():

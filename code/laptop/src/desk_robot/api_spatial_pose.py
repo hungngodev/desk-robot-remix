@@ -14,7 +14,7 @@ from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .operations import OperationError, bounded_head_reply
 from .spatial_pose import PoseFence, PoseReceipt
@@ -33,6 +33,12 @@ class NavigateRequest(BaseModel):
     goal_heading: GridHeading | None = None
     start: tuple[GridCoordinate, GridCoordinate] | None = None
     heading: GridHeading | None = None
+
+    @model_validator(mode="after")
+    def require_target(self):
+        if self.label is None and self.goal is None:
+            raise ValueError("Navigation requires a label or goal")
+        return self
 
 
 def _mac_age_ms(now: float, observed_at: float | None) -> float | None:
