@@ -17,6 +17,31 @@ def test_sliding_window_and_exact_decay_boundary():
     assert model.recent_repeats(2626) == {}
 
 
+def test_paired_window_rejects_bad_samples_without_refreshing():
+    window = HabituationWindow[str](window_s=10)
+    assert window.record("sound", 10, continuous_at=100)
+    assert window.record("sound", 11, continuous_at=101)
+    for bad in (True, math.nan, math.inf, -1, 100):
+        assert not window.record("sound", 12, continuous_at=bad)
+        assert window.refresh_if_repeated("sound", 12, continuous_at=bad)
+        assert window.recent_repeats(12, continuous_at=bad) == {"sound": 2}
+        assert not window.recent_repeats(21, continuous_at=bad)
+        assert not window.recent_repeats(10, continuous_at=bad)
+    assert not window.record("sound", 10, continuous_at=111)
+    assert window.recent_repeats(12, continuous_at=110) == {"sound": 2}
+    assert not window.refresh_if_repeated("sound", 12, continuous_at=111)
+
+
+def test_unpaired_timestamps_use_only_the_awake_interval():
+    window = HabituationWindow[str](window_s=10)
+    assert window.record("sound", 10, continuous_at=100)
+    assert window.record("sound", 11)
+    assert window.recent_repeats(12, continuous_at=1000) == {"sound": 2}
+    assert window.refresh_if_repeated("sound", 12, continuous_at=1000)
+    assert window.recent_repeats(13) == {"sound": 3}
+    assert not window.recent_repeats(13, continuous_at=1010)
+
+
 def test_novel_candidate_does_not_consume_admission():
     model = HabituationWindow[str](window_s=10)
     assert not model.refresh_if_repeated("mug", 1)

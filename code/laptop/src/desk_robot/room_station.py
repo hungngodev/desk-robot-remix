@@ -19,6 +19,7 @@ from typing import Callable
 
 from .json_strict import is_finite_number, make_nonfinite_rejector, make_unique_pairs_hook
 from .serial_device import is_local_serial_path, require_local_serial_device
+from .sleep_clock import continuous_monotonic, is_valid_clock_sample
 from .soil_calibration import SoilCalibration
 
 STATION = "room-pod-01"
@@ -429,41 +430,57 @@ class RoomSerialFeed:
             self.last_error = None
             if not running():
                 return
-            last_clock: float | None = None
+            last_clock: tuple[float, float] | None = None
 
-            def checked_now() -> float:
+            def checked_now() -> tuple[float, float]:
                 nonlocal last_clock
-                now = time.monotonic()
-                if not math.isfinite(now) or (last_clock is not None and now < last_clock):
+                now = time.monotonic(), continuous_monotonic()
+                if (not all(map(is_valid_clock_sample, now))
+                        or (last_clock is not None
+                            and (now[0] < last_clock[0] or now[1] < last_clock[1]))):
                     raise RuntimeError("Invalid or backwards Mac USB clock")
                 last_clock = now
                 return now
 
             # The Feather accepts repeated SYNC challenges. Re-issue one
             # after each report to exclude stale USB frames after a stall.
-            def request_sync() -> tuple[bytes, float]:
+            retrying_report = False
+
+            def request_sync(*, retry: bool = False) -> tuple[bytes, tuple[float, float]]:
+                nonlocal retrying_report
+                # A matching ACK alone is not progress. If re-sync still
+                # yields no accepted report, reopen with a new decoder epoch.
+                if retry and retrying_report:
+                    raise RuntimeError("Room station report missing after resync")
+                retrying_report = retry
                 nonce = secrets.token_hex(8).encode("ascii")
                 # Retire any partial command left in the powered Feather
                 # parser by an interrupted USB write. A stale ACK produced
                 # by that delimiter still cannot match the fresh nonce.
                 request = b"\nSYNC " + nonce + b"\n"
-                checked_now()
+                # The station may have queued its reply before write returns.
+                started = checked_now()
                 if port.write(request) != len(request):
                     raise RuntimeError("Room station SYNC write incomplete")
-                return (b"SYNC_ACK " + nonce + b"\n",
-                        checked_now() + USB_SYNC_TIMEOUT_S)
+                checked_now()
+                return b"SYNC_ACK " + nonce + b"\n", (
+                    started[0] + USB_SYNC_TIMEOUT_S, started[1] + USB_SYNC_TIMEOUT_S,
+                )
 
             expected, deadline = request_sync()
             synchronized = False
-            frame_deadline = 0.0
+
+            def expired(stamp: tuple[float, float]) -> bool:
+                return stamp[0] >= deadline[0] or stamp[1] >= deadline[1]
+
             decoder = RoomStationDecoder(soil_calibration=self.soil_calibration)
             discard_until_newline = False
             while running():
                 now = checked_now()
-                if not synchronized and now >= deadline:
+                if not synchronized and expired(now):
                     raise RuntimeError("Room station post-connect SYNC unacknowledged")
-                if synchronized and now >= frame_deadline:
-                    expected, deadline = request_sync()
+                if synchronized and expired(now):
+                    expected, deadline = request_sync(retry=True)
                     synchronized = False
                 # pySerial readline() inherits RawIOBase's per-read timeout.
                 # A steady byte trickle can hide the outer SYNC/stop deadline
@@ -475,7 +492,7 @@ class RoomSerialFeed:
                 if not running():
                     break
                 now = checked_now()
-                if not synchronized and now >= deadline:
+                if not synchronized and expired(now):
                     # A read may return an exact nonce ACK after the timeout.
                     # Never turn that overdue response into fresh USB evidence.
                     raise RuntimeError("Room station post-connect SYNC unacknowledged")
@@ -486,10 +503,10 @@ class RoomSerialFeed:
                 if synchronized and not discard_until_newline and not complete_line:
                     self.rejected += 1
                 discard_until_newline = not complete_line
-                if synchronized and now >= frame_deadline:
+                if synchronized and expired(now):
                     # An old line may finish arriving after a USB stall.
                     # Discard it rather than assigning a new host timestamp.
-                    expected, deadline = request_sync()
+                    expected, deadline = request_sync(retry=True)
                     synchronized = False
                     continue
                 if discard_frame:
@@ -501,10 +518,13 @@ class RoomSerialFeed:
                     # terminator while retaining the full unpredictable nonce.
                     if line == expected or line == expected[:-1] + b"\r\n":
                         synchronized = True
-                        frame_deadline = now + USB_POST_SYNC_FRAME_TIMEOUT_S
+                        deadline = (
+                            now[0] + USB_POST_SYNC_FRAME_TIMEOUT_S,
+                            now[1] + USB_POST_SYNC_FRAME_TIMEOUT_S,
+                        )
                     continue
                 try:
-                    evidence = decoder.accept(line, now=now)
+                    evidence = decoder.accept(line, now=now[0])
                 except ValueError:
                     self.rejected += 1
                     continue

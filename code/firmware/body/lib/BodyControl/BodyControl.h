@@ -168,6 +168,7 @@ class BodyControl {
   }
   bool paw_raw_consent() const { return paw_raw_consent_; }
   void tick(std::uint32_t now_ms);
+  void tick_without_servo_advance(std::uint32_t now_ms);
   // Called after output application, before publishing an accepted reply.
   void veto_unapplied_motion_ack(char* reply, std::size_t capacity) const;
   // Recheck live jaw feedback right before transitioning GPIO19 from unpowered to PWM.
@@ -397,7 +398,7 @@ class BodyControl {
     return state_.imu_family >= 1 && state_.imu_family <= 4 &&
            imu_.model == static_cast<BerryModel>(state_.imu_family) &&
            BerryImu::identify(state_.imu_gyro_id, state_.imu_aux_id) == imu_.model &&
-           imu_.valid && !imu_provenance_bad_ &&
+           imu_.valid && !imu_provenance_bad_ && !imu_expired_ &&
            mpu_accel_plausible && low_g_clear &&
            now_ms - imu_.at_ms <= 200U;
   }
@@ -530,7 +531,9 @@ class BodyControl {
   // Permit identical cached readings, never reordered or contradictory ones.
   bool imu_sample_seen_ = false;
   bool imu_provenance_bad_ = false;
+  bool imu_expired_ = false;
   std::uint32_t imu_last_at_ms_ = 0;
+  void tick_internal(std::uint32_t now_ms, bool advance_servos);
   bool dc_driver_fault_bad(std::uint32_t now_ms) const;
   bool dock_telemetry_bad(std::uint32_t now_ms) const;
   bool extra_candidates_[3]{};

@@ -46,9 +46,15 @@ inline bool bmp280_trim(const std::uint8_t* b, std::size_t size, Bmp280Trim& out
   out.p9 = bmp_s16(b[22], b[23]);
   return true;
 }
+// Bosch DS001 rev 1.26 section 1 / table 1 full-accuracy range (0..65 C and
+// 300..1100 hPa), distinct from diagnostic plausibility (-40..85 C, <=1200 hPa).
+constexpr bool bmp280_full_accuracy(int temp_centi, unsigned pressure_pa) {
+  return temp_centi >= 0 && temp_centi <= 6500 &&
+         pressure_pa >= 30000U && pressure_pa <= 110000U;
+}
 inline bool bmp280_compensate(const Bmp280Trim& d, std::uint32_t raw_t,
                              std::uint32_t raw_p, int& temp_centi,
-                             unsigned& pressure_pa) {
+                             unsigned& pressure_pa, bool& full_accuracy) {
   if (!d.t1 || !d.p1 || raw_t == 0x80000U || raw_p == 0x80000U ||
       raw_t > 0xfffffU || raw_p > 0xfffffU) return false;
   // Bosch DS001 rev 1.26 section 8.1, not the fixed-point formula.
@@ -76,15 +82,17 @@ inline bool bmp280_compensate(const Bmp280Trim& d, std::uint32_t raw_t,
   if (!std::isfinite(p) || !std::isfinite(celsius) ||
       p < 30000 || p > 120000 || celsius < -40 || celsius > 85)
     return false;
+  full_accuracy = celsius >= 0.0 && celsius <= 65.0 &&
+                  p >= 30000.0 && p <= 110000.0;
   temp_centi = static_cast<int>(std::round(celsius * 100));
   pressure_pa = static_cast<unsigned>(std::round(p));
   return true;
 }
-// Bosch DS001 rev 1.26 section 1 / table 1 full-accuracy range (0..65 C and
-// 300..1100 hPa), distinct from diagnostic plausibility (-40..85 C, <=1200 hPa).
-constexpr bool bmp280_full_accuracy(int temp_centi, unsigned pressure_pa) {
-  return temp_centi >= 0 && temp_centi <= 6500 &&
-         pressure_pa >= 30000U && pressure_pa <= 110000U;
+inline bool bmp280_compensate(const Bmp280Trim& d, std::uint32_t raw_t,
+                             std::uint32_t raw_p, int& temp_centi,
+                             unsigned& pressure_pa) {
+  bool ignored = false;
+  return bmp280_compensate(d, raw_t, raw_p, temp_centi, pressure_pa, ignored);
 }
 inline std::uint32_t bmp280_raw20(const std::uint8_t* b, std::size_t size) {
   // Use the existing disabled-conversion sentinel for an incomplete word.

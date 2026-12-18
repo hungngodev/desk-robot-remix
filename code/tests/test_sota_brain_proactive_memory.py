@@ -1262,3 +1262,46 @@ async def test_ollama_followup_uses_narrower_schema_each_round(
             assert pet.states[rid].last_initiative_suppression == "model_chose_silence"
         finally:
             await pet.close()
+
+
+@pytest.mark.asyncio
+async def test_1130_optional_aux_no_fresh_data_runs_second_pass_without_second_inspect(
+    settings, tmp_path,
+):
+    rid = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [rid])
+    calls: list[list[str]] = []
+
+    class _Chat(SimulatedChat):
+        async def proactive_decision(self, history, *, tools=()):
+            calls.append(list(tools))
+            if tools and "aux_status" in tools:
+                return {"action": "inspect", "tool": "aux_status", "text": "", "mood": "none"}
+            tool_msgs = [m for m in history if m["role"] == "tool"]
+            assert len(tool_msgs) == 1
+            receipt = json.loads(tool_msgs[0]["content"])
+            assert receipt["available"] is False
+            assert receipt["reason"] == "no_fresh_optional_evidence"
+            assert receipt["verified_motion"] is False
+            assert receipt["verified_charging"] is False
+            return {
+                "action": "speak", "tool": "none",
+                "text": "Your hand feels warm!", "mood": "happy",
+            }
+
+    class _Head(SimulatedHead):
+        async def aux_status(self):
+            return {"robot_id": rid}
+
+    conversation = Conversation(settings, _Chat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(settings, {rid: _Head(rid)}, conversation, memory, SimulatedScene())
+    try:
+        text = await pet._generate_proactive_line(
+            rid, SceneChange("touch_tap", "tap", 1.0),
+            SimpleNamespace(recent="", core="", interaction=""),
+            offered_at=time.monotonic(), model_context_permitted=lambda: True,
+        )
+        assert text == "Your hand feels warm!"
+        assert len(calls) == 2 and calls[1] == []
+    finally:
+        await pet.close()

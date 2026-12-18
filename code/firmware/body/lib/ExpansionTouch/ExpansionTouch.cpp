@@ -91,7 +91,11 @@ bool ExpansionTouch::begin(TwoWire& wire) {
   wire_->beginTransmission(kExpansionMux);
   present_ = wire_->endTransmission(true) == 0;
   if (!present_) return false;
-  if (!select()) { close(); return false; }
+  if (!select()) {
+    mux_fault_ = true;
+    close();
+    return false;
+  }
   // The range mux is positively verified OFF before address probes.
   // Use chip identity instead of an ACK; never talk to the ToF sensor
   // at 0x29 and misinterpret it as an 8-pad touch controller.
@@ -108,6 +112,7 @@ bool ExpansionTouch::begin(TwoWire& wire) {
   for (std::uint8_t step = 1; configured && step < kRecoverySteps; ++step)
     configured = configure_step(step);
   const bool closed = close();
+  if (!closed) mux_fault_ = true;
   verified_ = configured && closed;
   return verified_;
 }

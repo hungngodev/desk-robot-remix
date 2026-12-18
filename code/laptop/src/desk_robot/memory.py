@@ -92,7 +92,7 @@ _VOICE_RECALL_PREFIX = re.compile(
     r"^(?:(?:could|would|can) you\s+(?:please\s+)?|please\s+)*"
     r"(?:tell me what you remember|what do you remember|"
     r"do you (?:remember|recall)|(?P<human>what did i (?:tell|say)(?: you)?)|"
-    r"(?P<conversation>what did we (?:discuss|talk about))|have we (?:talked|discussed)|"
+    r"(?P<conversation>what did we (?:discuss|talk about)|have we (?:talked|discussed))|"
     r"remind me)\b(?:\s+(?:about|of))?\s*"
 )
 
@@ -109,8 +109,7 @@ def voice_recall_scope(query: str | None) -> tuple[str | None, str | None]:
         # no searchable terms must go through normal no-match handling.
         if not text[wrapper.end(wrapper.lastgroup):].strip(" ?!.,"):
             return wrapper.lastgroup, None
-        if wrapper.lastgroup == "human":
-            return "human", query
+        return wrapper.lastgroup, query
     return None, query
 
 
@@ -527,29 +526,31 @@ def match_curated_fact(core: list[CoreFact], query: str | None) -> CoreFact | No
     return best[1] if best is not None else None
 
 
-def _filter_heard_human_rows(rows: list[_SearchRow], expression: str) -> list[_SearchRow]:
-    """Exclude `heard_human` rows matched only via kind name or generated ASR prefix."""
-    if not any(len(row) >= 4 and row[3] == "heard_human" for row in rows):
-        return rows
-    candidates: list[tuple[int, str]] = []
+def _filter_speech_rows(
+    rows: list[_SearchRow], expression: str, speech_scope: str | None,
+) -> list[_SearchRow]:
+    """Require matches in spoken words, without changing the original BM25 scores."""
+    candidates: dict[int, str] = {}
     for idx, row in enumerate(rows):
-        if len(row) >= 5 and row[3] == "heard_human" and isinstance(row[4], str):
-            text = row[4]
-            if text.casefold().startswith(_HEARD_HUMAN_PREFIX):
-                text = text[len(_HEARD_HUMAN_PREFIX):]
-            candidates.append((idx, text))
+        if len(row) < 5 or not isinstance(row[4], str):
+            continue
+        if row[3] != "heard_human" and speech_scope != "conversation":
+            continue
+        text = row[4]
+        if row[3] == "heard_human" and text.casefold().startswith(_HEARD_HUMAN_PREFIX):
+            text = text[len(_HEARD_HUMAN_PREFIX):]
+        candidates[idx] = text
     if not candidates:
         return rows
-    matched_indices: set[int] = set()
     with sqlite3.connect(":memory:") as tmp:
         tmp.execute("CREATE VIRTUAL TABLE t USING fts5(summary, tokenize='porter unicode61')")
-        tmp.executemany("INSERT INTO t(rowid, summary) VALUES (?, ?)", candidates)
+        tmp.executemany("INSERT INTO t(rowid, summary) VALUES (?, ?)", candidates.items())
         matched_indices = {
             rowid for (rowid,) in tmp.execute("SELECT rowid FROM t WHERE t MATCH ?", (expression,))
         }
     return [
         row for idx, row in enumerate(rows)
-        if not (len(row) >= 4 and row[3] == "heard_human") or idx in matched_indices
+        if idx not in candidates or idx in matched_indices
     ]
 
 
@@ -1576,7 +1577,7 @@ class MemoryStore:
             raise ValueError("Unknown robot memory identity")
         if type(own_only) is not bool:
             raise ValueError("own_only must be a bool")
-        if speech_scope not in (None, "human"):
+        if speech_scope not in (None, "human", "conversation"):
             raise ValueError("Invalid speech scope")
         min_observed, before_observed = _validate_time_bounds(since, until)
         _validate_memory_text(query, 240, "Bounded memory question and limit required")
@@ -1596,9 +1597,11 @@ class MemoryStore:
                        WHERE memories_fts MATCH ? AND m.witnessed=1 AND m.source_robot=?
                        AND m.kind NOT IN (?,?,?)
                        AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
-                       AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
+                       AND (? IS NULL OR m.kind='heard_human'
+                            OR (? AND m.kind IN ('own_utterance','peer_utterance'))) LIMIT 250""",
                     (expression, robot_id, *PEER_MEMORY_KINDS,
-                     min_observed, before_observed, before_observed, speech_scope),
+                     min_observed, before_observed, before_observed, speech_scope,
+                     speech_scope == "conversation"),
                 ).fetchall()
             else:
                 rows = db.execute(
@@ -1609,10 +1612,12 @@ class MemoryStore:
                        JOIN memories AS m ON m.rowid = memories_fts.rowid
                        WHERE memories_fts MATCH ?
                        AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
-                       AND (? IS NULL OR m.kind='heard_human') LIMIT 250""",
-                    (expression, min_observed, before_observed, before_observed, speech_scope),
+                       AND (? IS NULL OR m.kind='heard_human'
+                            OR (? AND m.kind IN ('own_utterance','peer_utterance'))) LIMIT 250""",
+                    (expression, min_observed, before_observed, before_observed, speech_scope,
+                     speech_scope == "conversation"),
                 ).fetchall()
-        rows = _filter_heard_human_rows(rows, expression)
+        rows = _filter_speech_rows(rows, expression, speech_scope)
         return _rank_search_rows(
             robot_id, rows, now=time.time(), limit=limit, own_only=own_only, query=query,
         )

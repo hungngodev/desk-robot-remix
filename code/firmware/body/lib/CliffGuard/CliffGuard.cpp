@@ -74,6 +74,18 @@ CliffFault CliffGuard::sample_fault(std::size_t channel) const noexcept {
   return CliffFault::None;
 }
 
+bool CliffGuard::sample_would_fault(std::size_t channel, std::uint16_t distance_mm,
+                                      bool valid) const noexcept {
+  if (!configured_ || channel >= kCliffSensorCount) return true;
+  if (!valid || distance_mm == 0) return true;
+  if (channel < kFloorSensorCount) {
+    const auto& floor = config_.floor[channel];
+    return distance_mm < floor.min_mm || distance_mm > floor.max_mm;
+  }
+  return distance_mm <= config_.front_obstacle_mm ||
+         distance_mm > config_.front_max_mm;
+}
+
 bool CliffGuard::resolve_clock(std::uint32_t now_ms,
                                std::uint64_t& resolved_mono) noexcept {
   if (!clock_started_) {
