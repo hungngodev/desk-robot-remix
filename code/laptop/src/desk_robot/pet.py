@@ -4516,6 +4516,8 @@ class PetController:
             return
         robots = self.settings.robots
         now = time.monotonic()
+        offered_continuous_at = continuous_monotonic()
+        offered_turn_gen = self._fleet_human_turn_generation()
         self.sweep_proactive_bids(now)
         # Use a stable fleet index and skip locally unavailable pets. A quiet
         # or docked peer must not consume the only fleet reconsideration tick.
@@ -4585,7 +4587,9 @@ class PetController:
         self._speech_task = asyncio.create_task(
             self._speak(
                 robot_id, change, state.generation,
-                offered_at=now, camera_derived=False, receptivity_epoch=state.receptivity_epoch,
+                offered_at=now, offered_continuous_at=offered_continuous_at,
+                offered_turn_gen=offered_turn_gen, camera_derived=False,
+                receptivity_epoch=state.receptivity_epoch,
             )
         )
 

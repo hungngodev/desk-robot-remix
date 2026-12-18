@@ -406,6 +406,63 @@ async def test_activity_reconsideration_round_robins_enabled_pets_with_one_speak
 
 
 
+@pytest.mark.parametrize(("case", "decisions", "sent"), [
+    ("fresh", 1, 1),
+    ("no_model_budget", 0, 0),
+    ("ready_at_deadline", 1, 1),
+    ("expired_before_start", 0, 0),
+    ("peer_turn_before_start", 0, 0),
+    ("expired_during_model", 1, 0),
+])
+async def test_scheduled_offer_keeps_original_time_and_turn(
+    fleet, tmp_path, monkeypatch, case, decisions, sent,
+):
+    import desk_robot.multimodal as media
+
+    now, continuous = 1000.0, 2000.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
+    monkeypatch.setattr(media, "time", clock)
+    calls = 0
+
+    async def decide(history, *, tools):
+        nonlocal calls, continuous
+        calls += 1
+        if case == "expired_during_model":
+            continuous += 10.001
+        elif case == "ready_at_deadline":
+            continuous += 10
+        return {"action": "speak", "text": "Want a tiny desk break?", "tool": "none"}
+
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    speaker = SimulatedSpeaker()
+    chat = SimpleNamespace(proactive_decision=decide)
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene(), max_observation_age=10)
+    pet.multimodal = media.MultimodalOrchestrator(fleet, {}, KeyScene(), asyncio.Lock())
+    state = pet.states["robot-01"]
+    state.enabled = True
+    try:
+        pet._reconsider_activity()
+        if case == "peer_turn_before_start":
+            pet.multimodal.prepare_human_turn("robot-02", end_expected=True)
+            pet.multimodal.hub.speech_ended("robot-02", now)
+            now += 1
+            continuous += 1
+            assert not pet.multimodal.hub.spontaneous_floor_busy(now)
+        elif case == "expired_before_start":
+            continuous += 10.001
+        elif case == "no_model_budget":
+            continuous += 10
+        await pet._speech_task
+        assert state.last_error is None
+        assert (calls, len(speaker.spoken)) == (decisions, sent)
+        assert pet._speech_task is None
+    finally:
+        await pet.close()
+
+
 @pytest.mark.parametrize(("count", "blocked_ticks"), [(2, 1), (3, 2), (4, 3), (5, 3)])
 async def test_activity_cooldown_does_not_consume_fleet_rotation(
     fleet, tmp_path, monkeypatch, count, blocked_ticks,
