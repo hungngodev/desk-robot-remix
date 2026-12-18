@@ -509,6 +509,12 @@ async def test_operator_cli_waits_for_enter_without_holding_shutdown(tmp_path, a
             for index in range(1, view + 1):
                 prompt = await child.stderr.readuntil(b"press Enter: ")
                 assert f"view {index}/12" in prompt.decode()
+                if index == 1:
+                    warning, _ = prompt.split(b"Position measured board", 1)
+                    assert b"Stop the live robot runtime" in warning
+                    assert b"Keep actuator power isolated" in warning
+                    assert b"mechanically safe bench" in warning
+                    assert b"disarmed reading cannot verify isolation" in warning
                 if index < view or action == "complete":
                     child.stdin.write(b"\n")
             if action == "partial_eof" or (action == "interrupt" and view == 2):

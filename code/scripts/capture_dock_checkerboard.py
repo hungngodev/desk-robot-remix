@@ -207,6 +207,13 @@ async def main() -> None:
     robot = settings.robot(args.robot)
 
     async def wait_for_board(index: int) -> None:
+        if index == 1:
+            print(
+                "Stop the live robot runtime before handling the board. "
+                "Keep actuator power isolated or use a mechanically safe bench setup "
+                "throughout capture. A disarmed reading cannot verify isolation.",
+                file=sys.stderr,
+            )
         print(f"Position measured board for view {index}/{args.count}; press Enter: ",
               file=sys.stderr, end="", flush=True)
         fd = sys.stdin.fileno()
