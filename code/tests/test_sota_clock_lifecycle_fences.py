@@ -689,7 +689,8 @@ def test_cooldown_writer_only_publishes_complete_snapshots(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_belly_pressure_transition_edges_and_aux_paths(tmp_path):
+@pytest.mark.parametrize("age", [None, 0])
+async def test_belly_pressure_transition_edges_and_aux_paths(tmp_path, age):
     assert _belly_pressure_transition(500, 500, None) == (True, None)
     squeezed, ev = _belly_pressure_transition(500, 500, False)
     assert squeezed is True
@@ -728,17 +729,17 @@ async def test_belly_pressure_transition_edges_and_aux_paths(tmp_path):
         assert state.last_force_squeeze is True
         assert any(m.kind == "squeeze" for m in memory.recent("robot-01"))
 
-        # 2. Legacy no-sequence fallback path on an epochless robot also triggers on ==.
-        await pet._observe_aux(
-            "robot-02", 1, _aux_payload("robot-02", pressure=499, boot_id=None, belly_seq=None),
-        )
-        assert state2.last_force_squeeze is False
-        assert not any(m.kind == "squeeze" for m in memory.recent("robot-02"))
-        await pet._observe_aux(
-            "robot-02", 1, _aux_payload("robot-02", pressure=500, boot_id=None, belly_seq=None),
-        )
-        assert state2.last_force_squeeze is True
-        assert any(m.kind == "squeeze" for m in memory.recent("robot-02"))
+        # A legacy packet can omit its clock; it cannot erase time spent on the host request.
+        def legacy(pressure):
+            return _aux_payload(
+                "robot-02", pressure=pressure, boot_id=None, belly_seq=None, belly_age_ms=age,
+            )
+
+        for elapsed, expected in ((500, False), (499, True)):
+            await pet._observe_aux("robot-02", 1, legacy(499))
+            assert state2.last_force_squeeze is False
+            await pet._observe_aux("robot-02", 1, legacy(500), request_elapsed_ms=elapsed)
+            assert any(m.kind == "squeeze" for m in memory.recent("robot-02")) is expected
     finally:
         await pet.close()
 
