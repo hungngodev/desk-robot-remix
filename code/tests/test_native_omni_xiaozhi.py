@@ -3426,14 +3426,34 @@ async def test_native_named_question_routes_only_on_addressed_physical_head(
             assert session._fleet_pet_names == names
             sessions.append(session)
 
-    for turn, (transcript, target) in enumerate([
-        ("Hey Pip, check your battery", 0),
-        ("Hey Meo, check your battery", 3),
-        ("Hey Mèo, check your battery", 4),
-        ("Hey ME\u0300O, check your battery", 4),
-        ("How do I charge you? Hey Mèo, check your battery.", 4),
-        ("Hey Other, check your battery", None),
-        ("Hey Pip, look around. Hey Mèo, check your battery.", None),
+    power = (("power-status", {}),)
+    mug = ("look", {"question": "look at the mug"})
+    for turn, (transcript, target, expected, prefix) in enumerate([
+        ("Hey Pip, check your battery", 0, power, None),
+        ("Hey Meo, check your battery", 3, power, None),
+        ("Hey Mèo, check your battery", 4, power, None),
+        ("Hey ME\u0300O, check your battery", 4, power, None),
+        ("How do I charge you? Hey Mèo, check your battery.", 4, power, None),
+        ("Hey Other, check your battery", None, (), None),
+        ("Hey Pip, do you remember me saying hey there?", 0,
+         (("voice-context", {"question": "do you remember me saying hey there?"}),), None),
+        ("Hey Pip, look around. Hey Mèo, check your battery.", 0,
+         (("look", {"question": "Hey Pip, look around"}),), "Hey Pip, look around"),
+        ("Hey Pip, check your battery. Hey Dot, look at the mug", 0,
+         power, "Hey Pip, check your battery"),
+        ("Hey Dot, check your battery, and hey Pip, look at the mug", 1,
+         power, "Hey Dot, check your battery"),
+        ("Hey Pip, check your battery, then look at the mug", 0, (*power, mug), None),
+        ("Hey Pip, check your battery and hey Pip, look at the mug", 0, (*power, mug), None),
+        ("Hey Pip, is it visible, and hey Dot, what object is that?", None, (), None),
+        ("Hey Pip, check your battery, then hey Other, look at the mug", None, (), None),
+        ("Hey Pip, check your battery. Hey Dot, look at the mug. Never mind", None, (), None),
+        ("Hey Pip, check your battery. Never mind. Hey Dot, look at the mug", None, (), None),
+        ('Hey Pip, "check your battery and hey Dot, look at the mug"', None, (), None),
+        ('Hey Pip, check your battery,and hey Dot, look at the "mug"', 0,
+         power, "Hey Pip, check your battery"),
+        ("Hey Dot, check your battery;Hey Pip, what did I tell you?", 1,
+         power, "Hey Dot, check your battery"),
     ]):
         for i, session in enumerate(sessions):
             session._advance_human_turn()
@@ -3441,9 +3461,25 @@ async def test_native_named_question_routes_only_on_addressed_physical_head(
             session._pending_audio_commits.append((session._input_generation, session._readonly_turn))
             session._bind_native_audio_commit({"item_id": item, "event": {"turn_id": turn}})
             await session._receive_asr({"item_id": item, "transcript": transcript})
+            assert session._last_human_transcript == transcript
             if i == target:
-                assert session._readonly_queue.get_nowait()[0] == "power-status"
+                assert session._tool_question == (prefix or transcript)
+                for request in expected:
+                    assert session._readonly_queue.get_nowait()[:2] == request
             assert session._readonly_queue.empty()
+
+    # An unverified name must not turn an ordinary memory question into a command.
+    unknown = sessions[-1]
+    unknown._robot_name, unknown._fleet_pet_names = None, ()
+    for n, words in enumerate((
+        "Hey Pip, check your battery", "Hey robot, look around",
+        "Check your battery, and hey Dot, look at the mug",
+    )):
+        assert not unknown._queue_readonly_tool({"item_id": f"unknown-{n}", "transcript": words})
+    words = "Do you remember me saying hey there?"
+    assert unknown._queue_readonly_tool({"item_id": "mention", "transcript": words})
+    assert unknown._readonly_queue.get_nowait()[:2] == ("voice-context", {"question": words})
+    assert unknown._readonly_queue.empty()
 
     pip, dot = sessions[:2]
     request = {

@@ -2147,15 +2147,12 @@ class NativeOmniSession:
                 or not item.isascii() or item in self._readonly_seen):
             return False
         transcript = event.get("transcript")
-        # An addressed human question is not a broadcast to every camera.
-        # Never fall back to semantic planning for another pet's name.
-        if (isinstance(transcript, str)
-                and ((self._robot_name is None
-                      and re.search(r"(?:^\s*|[.!?]\s+)hey\s", transcript, re.I))
-                     or addressed_to_other_pet(
-                         transcript, robot_name=self._robot_name,
-                         fleet_names=self._fleet_pet_names,
-                     ))):
+        if (not isinstance(transcript, str) or not 3 <= len(transcript) <= 2400
+                or "\x00" in transcript):
+            return False
+        if self._robot_name is None and addressed_to_other_pet(
+            transcript, robot_name=None, fleet_names=None,
+        ):
             return False
         # A withdrawn turn must not fall through to visual anaphora or the planner.
         if withdraws_readonly_request(
@@ -2184,6 +2181,11 @@ class NativeOmniSession:
             self._readonly_capacity_exceeded = (
                 self._generation, self._readonly_turn,
             )
+        # A disputed span must never be reopened by visual follow-up or planning.
+        if not requests and addressed_to_other_pet(
+            transcript, robot_name=self._robot_name, fleet_names=self._fleet_pet_names,
+        ):
+            return False
         if not requests and self._live_transcript_enabled:
             # Follow a nearby visual object across questions without
             # inventing its location or pretending native MiniCPM consumed
