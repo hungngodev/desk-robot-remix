@@ -553,7 +553,20 @@ class MicFrame:
     pcm16k: bytes
     speech: bool
     received_at: float
+    received_continuous_at: float
     peer_turn: object | None = None
+
+    def queue_age(self) -> float | None:
+        try:
+            now = time.monotonic()
+            now_cont = continuous_monotonic()
+        except OSError:
+            return None
+        if self.received_continuous_at is None or now is None or now_cont is None:
+            return None
+        return elapsed_with_sleep(
+            self.received_at, self.received_continuous_at, now_mono=now, now_cont=now_cont,
+        )
 
 
 @dataclass(frozen=True)
@@ -807,7 +820,14 @@ class NativeOmniSession:
             return
         try:
             received_at = time.monotonic()
-            self.incoming.put_nowait(MicFrame(pcm, speech, received_at, self._peer_turn))
+            received_continuous_at = continuous_monotonic()
+        except OSError:
+            self.fail("Native microphone receipt clock unavailable")
+            return
+        try:
+            self.incoming.put_nowait(MicFrame(
+                pcm, speech, received_at, received_continuous_at, peer_turn=self._peer_turn,
+            ))
             self._last_mic_received_at = received_at
             self._peer_flush = None  # Even equal-clock PCM is a new input boundary.
         except asyncio.QueueFull:
@@ -3023,8 +3043,11 @@ class NativeOmniSession:
             # Keep capturing PCM, but do not advance this session's next turn
             # between wire.interrupt() and its two matching remote epoch steps.
             if self._peer_stops:
+                age = packet.queue_age()
+                if age is None or age > _MIC_QUEUE_MAX_AGE_S:
+                    self.fail("Native microphone packet expired in input queue")
+                    return
                 try:
-                    age = time.monotonic() - packet.received_at
                     async with asyncio.timeout(_MIC_QUEUE_MAX_AGE_S - age):
                         while self._peer_stops:
                             await asyncio.wait(self._peer_stops)
@@ -3036,7 +3059,8 @@ class NativeOmniSession:
             # If the realtime socket stalls, queued audio is historical,
             # not a new human voice turn. Do not replay it as fresh speech
             # to the duplex thinker after the connection recovers.
-            if not 0 <= time.monotonic() - packet.received_at <= _MIC_QUEUE_MAX_AGE_S:
+            age = packet.queue_age()
+            if age is None or age > _MIC_QUEUE_MAX_AGE_S:
                 self.fail("Native microphone packet expired in input queue")
                 return
             # Upstream vLLM-Omni rejects MiniCPM instruction edits after handshake.
