@@ -277,6 +277,81 @@ def test_missing_tool_returns_incomplete_not_success(monkeypatch, tmp_path):
     assert "FileNotFoundError" in result["error"]
 
 
+@pytest.mark.parametrize("platformio", ("locked", "older", "missing", "timeout", "unreadable"))
+def test_firmware_receipt_uses_installed_locked_platformio(monkeypatch, tmp_path, platformio):
+    import json
+    import shutil
+
+    locks = json.loads((ROOT / "code/toolchain-lock.json").read_text())
+    pinned = locks["body"]["platformio"]
+    executable = str(tmp_path / "installed pio")
+    probes = []
+    calls = []
+
+    def find_tool(name):
+        assert name == "pio"
+        probes.append(name)
+        return executable if platformio != "missing" else None
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        if argv[-1] == "--version":
+            assert argv == [executable, "--version"]
+            if platformio == "timeout":
+                raise verify.subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"])
+            output = {
+                "locked": f"PlatformIO Core, version {pinned}\n",
+                "older": "PlatformIO Core, version 0.0.0\n",
+                "unreadable": "unexpected version response\n",
+            }[platformio]
+            return SimpleNamespace(returncode=0, stdout=output, stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(shutil, "which", find_tool)
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    monkeypatch.setattr(verify, "required_upstream_fixture_errors", lambda: [])
+    monkeypatch.setattr(verify, "source_snapshot", lambda: {
+        "sha": "a" * 40, "tracked_clean": True, "root_tree_intact": True,
+    })
+    jobs = verify.steps("all", tmp_path)
+    report = tmp_path / "verification.json"
+    monkeypatch.setattr(verify.sys, "argv", [
+        "verify_system.py", "--suite", "all", "--report", str(report),
+    ])
+    good = platformio == "locked"
+    assert verify.main() == (0 if good else 1)
+    receipt = json.loads(report.read_text())
+    assert receipt["source_suite_pass"] is good
+    assert receipt["physical_hardware_verified"] is False
+    assert receipt["same_commit_clean_checkout"] is True
+    assert probes == ["pio"]
+    assert calls.count([executable, "--version"]) == (0 if platformio == "missing" else 1)
+    assert [item["name"] for item in receipt["stages"]] == [name for name, *_ in jobs]
+    pio_profiles = {
+        name: [executable, *argv[1:]]
+        for name, argv, _, _ in jobs if argv[0] == "pio"
+    }
+    assert len(pio_profiles) == 23
+    assert [argv for argv in calls if argv[0] in (executable, "pio") and argv[1] == "run"] == (
+        list(pio_profiles.values()) if good else []
+    )
+    expected_error = {
+        "older": f"requires PlatformIO Core {pinned}, found 0.0.0",
+        "missing": "FileNotFoundError",
+        "timeout": "TimeoutExpired",
+        "unreadable": "Unrecognized PlatformIO Core version",
+    }.get(platformio)
+    for item in receipt["stages"]:
+        if item["name"] not in pio_profiles:
+            assert item["pass"]
+            continue
+        if good:
+            assert item["pass"] and item["argv"] == pio_profiles[item["name"]]
+        else:
+            assert not item["pass"] and item["exit_code"] is None
+            assert expected_error in item["error"]
+
+
 def test_timeout_preserves_bounded_partial_compiler_logs(monkeypatch, tmp_path):
     def timed_out(*args, **kwargs):
         raise verify.subprocess.TimeoutExpired(
@@ -646,6 +721,9 @@ def test_independent_stages_continue_and_failed_dependencies_skip(
 ):
     import json
 
+    monkeypatch.setattr(verify, "_installed_platformio", lambda: (
+        str(tmp_path / "pio"), "6.1.18", dict.fromkeys(("wroom", "dock", "room"), "6.1.18"),
+    ))
     jobs = verify.steps("all", tmp_path)
     names = [name for name, *_ in jobs]
     calls = []
