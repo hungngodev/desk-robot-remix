@@ -226,6 +226,25 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
         assert reply["event_id"] == "pet-5" and reply["summary"] == edited
         assert reply["summary_source"] == "Operator edit, not verbatim speech"
         assert "summary_source" not in human
+
+        case_query = "Do you remember the case?"
+        (original,) = json.loads(ask(case_query))[0]["recollections"]
+        assert "summary_source" not in original
+        assert store.correct_episode(pet, "scene", "The case is near the lamp.")
+        assert store.remember(
+            pet, "peer-case", "A case in the hall.", kind="object",
+            source_robot=peer, witnessed=False,
+        )
+        assert store.correct_episode(pet, "peer-case", "The case is by the door.")
+        (own,) = json.loads(ask(case_query))[0]["recollections"]
+        assert own == {**original, "summary": "The case is near the lamp.",
+                       "summary_source": "Operator edit of a camera guess"}
+        settings.fleet_text_sharing_enabled = True
+        (report,) = json.loads(ask("Do you remember the door?"))[0]["recollections"]
+        assert report["source_robot"] == peer and report["witnessed"] is False
+        assert report["summary_source"] == own["summary_source"]
+        settings.fleet_text_sharing_enabled = False
+
         for question in ("What did I say about my passport?", "What did I say about the?",
                          "What did I tell you about?"):
             assert "no_matching_retained_human_statement" in ask(question)
