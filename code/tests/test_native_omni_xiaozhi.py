@@ -11971,6 +11971,59 @@ async def test_native_read_rechecks_source_after_scheduler_admission(native, mon
     assert not scheduler._active
 
 
+@pytest.mark.parametrize("change_after", ["plan-readonly", "status", "peer"])
+async def test_native_worker_keeps_the_voice_that_requested_the_plan(
+    native, monkeypatch, change_after,
+):
+    from unittest.mock import AsyncMock
+
+    _, bridge = native
+    session = _fleet_read_session(native, "original")
+    bridge.voice_turn_generation = {session.device: 0}
+    calls = []
+
+    async def read(conn, route, payload):
+        calls.append(route)
+        if route == "plan-readonly":
+            return {
+                "robot_id": session.robot,
+                "source": "existing_mac_ollama_readonly_route_selection",
+                "untrusted_model_selection": True, "model_can_arm_motors": False,
+                "tools": [{"route": "status", "payload": {}}],
+            }
+        return {"robot_id": session.robot, "armed": False, "safety": {"fault": "none"}}
+
+    await _patch_plugins_tools(monkeypatch, read)
+    batch = session._run_readonly_batch
+
+    async def finish(entries, *, reads):
+        facts = await batch(entries, reads=reads)
+        # Bridge VAD can lead the native microphone worker's turn advance.
+        if entries[0][0] == change_after:
+            bridge.voice_turn_generation[session.device] += 1
+        elif change_after == "peer":
+            bridge.voice_turn_generation["mac-02"] = 1
+        return facts
+
+    session._run_readonly_batch = finish
+    session._speak_tool_results = AsyncMock()
+    assert session._queue_readonly_tool({
+        "item_id": "plan", "transcript": "Could you tell me if the sensor is still okay?",
+    })
+    session._tool_speech_turn = (session._generation, session._readonly_turn)
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        async with asyncio.timeout(3):
+            while session._tool_speech_turn is not None:
+                await asyncio.sleep(0.005)
+        assert calls == (["plan-readonly"] if change_after == "plan-readonly"
+                         else ["plan-readonly", "status"])
+        assert session._speak_tool_results.await_count == (1 if change_after == "peer" else 0)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 @pytest.mark.parametrize("existing_session", [False, True])
 @pytest.mark.parametrize("expiry_offset", [0.0, 1.0])
 async def test_native_defers_while_expired_mac_lease_still_transmits(

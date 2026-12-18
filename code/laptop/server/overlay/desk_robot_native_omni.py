@@ -479,6 +479,7 @@ def _visual_prefix(target: str) -> str:
 class _TurnReads:
     """Speech order for one worker turn, independent of HTTP completion order."""
 
+    voice: int | None = None
     next_clause: int = 0
     planned: dict[str, tuple[tuple, tuple[int, int]]] = field(default_factory=dict)
     outcomes: dict[tuple[int, int], dict | str] = field(default_factory=dict)
@@ -2326,7 +2327,7 @@ class NativeOmniSession:
         if not entries:
             return []
         epoch, request_turn = entries[0][2:]
-        voice = self._voice_turn_generation()
+        voice = self._voice_turn_generation() if reads is None else reads.voice
 
         def current():
             return (
@@ -2647,7 +2648,7 @@ class NativeOmniSession:
                     or request_turn != self._readonly_turn
                     or not self.connected):
                 continue
-            reads = _TurnReads()
+            reads = _TurnReads(voice=self._voice_turn_generation())
             collected: list[dict] = []
             try:
                 while not self.closed:
@@ -2716,6 +2717,7 @@ class NativeOmniSession:
                     }]
                     self._readonly_capacity_exceeded = None
                 if (collected and self.connected and not self.closed
+                        and reads.voice is not None and reads.voice == self._voice_turn_generation()
                         and self._tool_speech_turn == (epoch, request_turn)
                         and self._tool_answer_started_turn != (epoch, request_turn)):
                     # Close collection before yielding to the sole synthesis task.
