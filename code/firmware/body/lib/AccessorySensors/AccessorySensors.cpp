@@ -130,7 +130,6 @@ bool AccessorySensors::read(std::uint8_t address, std::uint8_t reg,
     if (value < 0) return false;
     dest[i] = static_cast<std::uint8_t>(value);
   }
-  init_complete_ = true;
   return true;
 }
 bool AccessorySensors::read16(std::uint8_t address, std::uint8_t reg,
@@ -138,7 +137,6 @@ bool AccessorySensors::read16(std::uint8_t address, std::uint8_t reg,
   std::uint8_t bytes[2]{};
   if (!read(address, reg, bytes, 2)) return false;
   result = static_cast<std::uint16_t>((bytes[0] << 8) | bytes[1]);
-  init_complete_ = true;
   return true;
 }
 bool AccessorySensors::write8(std::uint8_t address, std::uint8_t reg,
@@ -202,23 +200,7 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
   // Validate APDS9960 manufacturer ID before enabling low-level proximity.
   if (!select_startup(1)) return false;
   {
-    std::uint8_t id = 0;
-    // SparkFun defaults, adjusted without the blocking readGesture loop.
-    // The device must report a recognized ID before enabling optical LEDs.
-    const bool recognized =
-        read(0x39, 0x92, &id, 1) && (id == 0xAB || id == 0x9C);
-    data_.proximity.present = recognized &&
-        write8(0x39, 0x80, 0x00) &&  // power off for configuration
-        write8(0x39, 0x83, 0xFF) &&  // minimal wait interval
-        write8(0x39, 0x8E, 0x89) &&  // proximity pulses
-        write8(0x39, 0xA0, 40) &&    // gesture entry threshold
-        write8(0x39, 0xA1, 30) &&    // gesture exit threshold
-        write8(0x39, 0xA2, 0x40) &&  // FIFO threshold config
-        write8(0x39, 0xA3, 0x20) &&  // 2x gesture gain, no extra LED boost
-        write8(0x39, 0xA6, 0x89) &&  // gesture pulse
-        write8(0x39, 0xAA, 0x00) &&  // all four directions enabled
-        write8(0x39, 0xAB, 0x01) &&  // gesture mode, no IRQ
-        write8(0x39, 0x80, 0x4D);    // PON + WEN + PEN + GEN
+    data_.proximity.present = configure_apds9960();
     data_.proximity.gesture_decoder_available = data_.proximity.present;
   }
   if (!close()) return false;
@@ -366,11 +348,49 @@ void AccessorySensors::gesture_fifo(std::uint32_t now_ms) {
                   records[i * 4 + 2], records[i * 4 + 3]);
 }
 
+bool AccessorySensors::configure_apds9960() {
+  std::uint8_t id = 0;
+  // SparkFun defaults, adjusted without the blocking readGesture loop.
+  // The device must report a recognized ID before enabling optical LEDs.
+  const bool recognized =
+      read(0x39, 0x92, &id, 1) && (id == 0xAB || id == 0x9C);
+  return recognized &&
+      write8(0x39, 0x80, 0x00) &&  // power off for configuration
+      write8(0x39, 0x83, 0xFF) &&  // minimal wait interval
+      write8(0x39, 0x8E, 0x89) &&  // proximity pulses
+      write8(0x39, 0xA0, 40) &&    // gesture entry threshold
+      write8(0x39, 0xA1, 30) &&    // gesture exit threshold
+      write8(0x39, 0xA2, 0x40) &&  // FIFO threshold config
+      write8(0x39, 0xA3, 0x25) &&  // 2x gain, 100 mA drive, GWTIME=5 (22.4 ms wait)
+      write8(0x39, 0xA6, 0x89) &&  // gesture pulse
+      write8(0x39, 0xAA, 0x00) &&  // all four directions enabled
+      write8(0x39, 0xAB, 0x01) &&  // gesture mode, no IRQ
+      write8(0x39, 0x80, 0x4D);    // PON + WEN + PEN + GEN
+}
+
 void AccessorySensors::gesture_proximity(std::uint32_t now_ms) {
   auto& p = data_.proximity;
   if (p.present) {
-    std::uint8_t status = 0, raw = 0;
+    constexpr std::uint8_t kExpectedEnableMask = 0x4DU;
+    std::uint8_t enable = 0, status = 0, raw = 0;
     p.valid = false;
+    // Detect peripheral-only brownout resets (ENABLE returning to 0x00 while
+    // the WROOM stayed powered) before interpreting STATUS/PDATA or gesture FIFO.
+    if (!read(0x39, 0x80, &enable, 1)) {
+      gesture_.invalidate();
+    } else if ((enable & kExpectedEnableMask) != kExpectedEnableMask) {
+      gesture_.invalidate();
+      apds_pgsat_pending_clear_ = false;
+      p.analog_saturated = false;
+      p.gesture_decoder_available = configure_apds9960();
+      if (p.gesture_decoder_available) {
+        std::uint8_t drain = 0;
+        (void)write_command(0x39, 0xE5);
+        (void)read(0x39, 0x9C, &drain, 1);
+      }
+      angle(0, now_ms);
+      return;
+    } else {
     // APDS9960 STATUS.PVALID is cleared by reading PDATA. STATUS.PGSAT latches
     // analog saturation across proximity/gesture cycles until PICLEAR (0xE5).
     const auto clear_and_retire = [&]() {
@@ -412,6 +432,7 @@ void AccessorySensors::gesture_proximity(std::uint32_t now_ms) {
     }
     // The gesture engine has its own GVALID and FIFO, even when PVALID is low.
     gesture_fifo(now_ms);
+    }
   }
   angle(0, now_ms);
 }
@@ -974,7 +995,6 @@ bool AccessorySensors::poll(std::uint32_t now_ms,
   haptic_.settle_motion_window(settle_ms, haptic_needs_low_);
   data_.haptic_busy = haptic_.motion_inhibited(settle_ms, haptic_needs_low_);
 #endif
-  init_complete_ = true;
   return true;
 }
 } // namespace desk_robot

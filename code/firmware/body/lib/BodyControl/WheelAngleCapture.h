@@ -32,6 +32,13 @@ class WheelAngleCapture {
   Result observe(const AngleRaw& reading, std::uint32_t now_ms) {
     delta_ = 0;
     if (!configured_) return Result::Unqualified;
+    // An epoch change rebases millis(), but AS5600 conversion sequences
+    // continue across the outage. Fence replays before even a rejected
+    // conversion can replace the last sequence with an older one.
+    if (!seen_ && last_seq_ != 0U) {
+      const std::uint32_t advance = reading.sample_seq - last_seq_;
+      if (advance == 0U || advance >= 0x80000000U) return Result::Invalid;
+    }
     // millis() == 0 is a legitimate completed acquisition at uint32 wrap;
     // sample_seq != 0 distinguishes it from an uninitialized reading.
     const std::uint32_t max_uncertainty = max_age_ < 25U ? max_age_ : 25U;
@@ -125,6 +132,17 @@ class WheelAngleCapture {
   }
 
   void reset_for_boot() { *this = WheelAngleCapture(); }
+  // Authoritative acquisition-generation transition after long outage
+  // (>= 2^31 ms). Rejects non-monotonic or zero epochs, clears the old modulo
+  // clock fence without resetting segment_, and demands a fresh baseline.
+  bool advance_acquisition_epoch(std::uint32_t new_epoch) {
+    if (!configured_ || new_epoch == 0U || new_epoch <= acq_epoch_) return false;
+    acq_epoch_ = new_epoch;
+    seen_ = false;
+    lose_continuity();
+    return true;
+  }
+  std::uint32_t acquisition_epoch() const { return acq_epoch_; }
   // Lost paired acquisition invalidates angular continuity but preserves
   // rate qualification and the source replay fence until a new baseline.
   void discard_continuity() { lose_continuity(); }
@@ -143,6 +161,7 @@ class WheelAngleCapture {
   bool seen_ = false;
   bool continuous_ = false;
   std::uint32_t max_rate_ = 0, max_gap_ = 0, max_age_ = 0;
+  std::uint32_t acq_epoch_ = 1U;
   std::uint32_t last_seq_ = 0, last_ms_ = 0, segment_ = 0;
   std::uint16_t last_angle_ = 0;
   std::int64_t ticks_ = 0;

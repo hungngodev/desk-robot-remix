@@ -612,6 +612,18 @@ void BodyControl::invalidate_pose_continuity() {
   }
 }
 
+bool BodyControl::advance_wheel_acquisition_epoch(std::uint32_t new_epoch) {
+  if (!wheel_capture_configured_ || new_epoch == 0U ||
+      new_epoch <= wheel_acq_epoch_)
+    return false;
+  invalidate_pose_continuity();
+  if (!wheel_angles_[0].advance_acquisition_epoch(new_epoch) ||
+      !wheel_angles_[1].advance_acquisition_epoch(new_epoch))
+    return false;
+  wheel_acq_epoch_ = new_epoch;
+  return true;
+}
+
 bool BodyControl::traction_safety_clear() const {
   if (state_.touch_blocked() || state_.bumper_raw || state_.bumper_active ||
       imu_provenance_bad_ || imu_attitude_latched_ || imu_low_g_latched_ ||

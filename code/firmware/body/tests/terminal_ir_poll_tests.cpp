@@ -550,6 +550,80 @@ int main(int argc, char** argv) {
       failed_uninstall = -1;
     }
     CHECK(!queues[0].installed && !queues[1].installed);
+    // #727: Half-range clock inactivity fail-closed vs sustained timely empty recovery.
+    {
+      // Negative control: without continuous timely empty polling, delta >= 2^31 must fail closed.
+      desk_robot::DualIrEvidence ev;
+      const std::uint32_t pair_codes[2] = {kCode, kCode};
+      const bool both_valid[2] = {true, true};
+      const bool empty[2] = {false, false};
+      ev.accept_batch(pair_codes, both_valid, 1000U, 10U);
+      CHECK(ev.assess(1010U).same_code && ev.assess(1010U).left_seq == 1U);
+      for (const std::uint32_t delta : {0x80000000U, 0x80000001U}) {
+        desk_robot::DualIrEvidence cold = ev;
+        cold.accept_batch(pair_codes, both_valid, 1000U + delta, 10U);
+        const auto res = cold.assess(1000U + delta);
+        CHECK(!res.left_fresh && !res.right_fresh && !res.same_code);
+        CHECK(res.left_seq == 1U && res.right_seq == 1U);
+        CHECK(!res.motor_authorized && !res.charging_authorized);
+      }
+      // Positive: continuous timely empty polling retires stale watermarks while preserving seq.
+      std::uint32_t t = 1000U;
+      for (unsigned i = 0; i < 650; ++i) {
+        t += 100U;
+        ev.accept_batch(pair_codes, empty, t, 5U);
+        if (i >= 2U) CHECK(!ev.assess(t).same_code);
+      }
+      for (const std::uint32_t delta :
+           {0x7fffffffU, 0x80000000U, 0x80000001U, 0xffffffffU}) {
+        desk_robot::DualIrEvidence recovered = ev;
+        const std::uint32_t ts = 1000U + delta;
+        recovered.accept_batch(pair_codes, both_valid, ts, 10U);
+        const auto res = recovered.assess(ts + 15U);
+        CHECK(res.left_fresh && res.right_fresh && res.same_code);
+        CHECK(res.left_seq == 2U && res.right_seq == 2U);
+        CHECK(!res.motor_authorized && !res.charging_authorized);
+      }
+      // One-sided stale watermark: side 0 stays active while side 1 retires cleanly.
+      desk_robot::DualIrEvidence one_sided;
+      const bool left_only[2] = {true, false};
+      one_sided.accept_batch(pair_codes, both_valid, 1000U, 5U);
+      std::uint32_t ts = 1000U;
+      for (unsigned i = 0; i < 610; ++i) {
+        ts += 100U;
+        one_sided.accept_batch(pair_codes, (i % 100U == 9U) ? left_only : empty, ts, 5U);
+      }
+      one_sided.accept_batch(pair_codes, both_valid, ts + 0x7fffffffU, 5U);
+      const auto one_res = one_sided.assess(ts + 0x7fffffffU + 10U);
+      CHECK(one_res.left_fresh && one_res.right_fresh && one_res.same_code);
+      CHECK(one_res.right_seq == 2U && !one_res.motor_authorized);
+      // Production TerminalIr full outage + quarantine drain recovery test at 0x80000000U.
+      reset_fixture();
+      desk_robot::TerminalIr prod;
+      CHECK(prod.begin(36, 39));
+      now = 1000U;
+      poll(prod, now);
+      pair();
+      now += 25U;
+      poll(prod, now);
+      check_matched(prod, 25U);
+      for (unsigned i = 0; i < 650; ++i) {
+        now += 100U;
+        poll(prod, now);
+      }
+      now += 0x80000000U;
+      poll(prod, now); // late-start poll quarantines queues
+      now += 25U;
+      poll(prod, now); // clean drain clears quarantine before next burst
+      pair();
+      now += 25U;
+      poll(prod, now);
+      const auto prod_res = prod.evidence(now);
+      CHECK(prod_res.left_fresh && prod_res.right_fresh && prod_res.same_code);
+      CHECK(prod_res.left_seq == 2U && prod_res.right_seq == 2U);
+      CHECK(!prod_res.motor_authorized && !prod_res.charging_authorized);
+      prod.end();
+    }
     std::cout << "PASS production RMT poll: queue cap, mixed arrivals, quarantine, "
                  "gap, drain cost, rollover, reset\n";
   } catch (const std::exception& e) {

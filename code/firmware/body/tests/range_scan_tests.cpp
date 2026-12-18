@@ -250,6 +250,17 @@ int main() {
     check_raw_range_word_domain();
     check_optical_word_domain();
     check_status_domain();
+    // #1119: Disabled diagnostic lanes are omitted cleanly without stalling critical sweeps.
+    {
+      desk_robot::RangeScanOrder partial(true);
+      partial.set_enabled_extra_mask(0x05U); // CH5 + CH7 only (CH6 omitted)
+      for (int c = 0; c < 5; ++c) CHECK(partial.next() == c);
+      CHECK(partial.next() == 5);
+      for (int c = 0; c < 5; ++c) CHECK(partial.next() == c);
+      CHECK(partial.next() == 7);
+      partial.set_enabled_extra_mask(0x00U); // No extra lanes fitted
+      for (int i = 0; i < 12; ++i) CHECK(partial.next() == i % 5);
+    }
     std::cout << "PASS all 5 critical ToF channels sampled before one optional direction\n";
     return 0;
   } catch (const std::exception& e) {

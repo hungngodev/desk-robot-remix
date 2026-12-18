@@ -1426,12 +1426,13 @@ int main() {
         bool& injected = failure == 0 ? VL53L0X::fail_init() :
                          failure == 1 ? VL53L0X::fail_timeout() :
                          failure == 2 ? VL53L0X::fail_timing_budget() :
-                                        VL53L0X::fail_start_status();
+                                        VL53L0X::fail_budget_status();
         injected = true;
         desk_robot::TofBus bus;
         CHECK(!bus.begin(21, 22));
         CHECK(!bus.ready());
         CHECK(bus.boot_health_mask() == 0 && Wire.ranges == 0);
+        CHECK(Wire.tof_start_masks.empty());
         injected = false;
         desk_robot::CliffGuard guard;
         CHECK(guard.configure(calibration()));
@@ -1444,6 +1445,17 @@ int main() {
         for (std::uint8_t lane = 0; lane < 5; ++lane)
           CHECK(!guard.diagnostic(lane, 50).present);
       }
+    }
+    {
+      // Exactly one acknowledged SYSRANGE_START per isolated sensor.
+      Wire = TwoWire{};
+      fake_i2c_lines() = FakeI2cLines{};
+      desk_robot::TofBus bus;
+      CHECK(bus.begin(21, 22));
+      const unsigned lanes = DESK_ROBOT_EXTRA_RANGERS ? 8U : 5U;
+      CHECK(Wire.tof_start_masks.size() == lanes);
+      for (unsigned lane = 0; lane < lanes; ++lane)
+        CHECK(Wire.tof_start_masks[lane] == (1U << lane));
     }
     {
       // Restarting the same instance must discard prior successful lane bits.
@@ -1463,7 +1475,7 @@ int main() {
       // Per-lane faults must not be hidden by a healthy shared mux or by
       // successful initialization of the preceding lanes.
       const auto saved_clock = fake_arduino_millis();
-      for (std::uint8_t lane = 0; lane < (DESK_ROBOT_EXTRA_RANGERS ? 8U : 5U); ++lane) {
+      for (std::uint8_t lane = 0; lane < 5U; ++lane) {
         const auto mask = static_cast<std::uint8_t>(1U << lane);
         for (auto fault : {&TwoWire::tof_missing_lanes, &TwoWire::tof_wrong_model_lanes,
                            &TwoWire::tof_spad_timeout_lanes, &TwoWire::tof_phase_timeout_lanes}) {
@@ -1508,6 +1520,60 @@ int main() {
         faulted(guard);
         CHECK(!guard.try_rearm(80));
       }
+#if DESK_ROBOT_EXTRA_RANGERS
+      // #1119: Missing or failed diagnostic CH5..7 with verified mux closure
+      // preserves all 5 critical CH0..4 rangers without scheduling absent lanes.
+      for (std::uint8_t lane = 5U; lane < 8U; ++lane) {
+        const auto mask = static_cast<std::uint8_t>(1U << lane);
+        for (auto fault : {&TwoWire::tof_missing_lanes, &TwoWire::tof_wrong_model_lanes,
+                           &TwoWire::tof_spad_timeout_lanes, &TwoWire::tof_phase_timeout_lanes}) {
+          Wire = TwoWire{};
+          fake_i2c_lines() = FakeI2cLines{};
+          fake_arduino_millis() = 0;
+          Wire.*fault = mask;
+          desk_robot::TofBus bus;
+          CHECK(bus.begin(21, 22));
+          CHECK(bus.ready());
+          CHECK(bus.boot_health_mask() == static_cast<unsigned>(0xffU ^ mask));
+          CHECK(Wire.ranges == 0);
+          desk_robot::CliffGuard guard;
+          CHECK(guard.configure(calibration()));
+          for (std::uint32_t now = 100; now < 130; ++now) bus.poll(guard, now);
+          CHECK(!bus.extra_diagnostic(lane - 5U, 130).present);
+          CHECK(!bus.optical_diagnostic(lane, 130).present);
+          for (std::uint8_t critical = 0; critical < 5; ++critical)
+            CHECK(guard.diagnostic(critical, 130).present);
+          CHECK(guard.try_rearm(130));
+          CHECK(guard.evaluate(130));
+        }
+        // If mux quiescence fails while skipping an empty CH5..7, fail closed.
+        Wire = TwoWire{};
+        fake_i2c_lines() = FakeI2cLines{};
+        Wire.tof_missing_lanes = mask;
+        Wire.range_mux_stuck = true;
+        desk_robot::TofBus stuck_bus;
+        CHECK(!stuck_bus.begin(21, 22));
+        CHECK(!stuck_bus.ready());
+        // Disappearing AFTER a healthy start still triggers a transport fault.
+        Wire = TwoWire{};
+        fake_i2c_lines() = FakeI2cLines{};
+        fake_arduino_millis() = 0;
+        desk_robot::TofBus live_bus;
+        desk_robot::CliffGuard live_guard;
+        ready(live_bus, live_guard);
+        Wire.tof_missing_lanes = mask;
+        for (std::uint32_t now = 60;
+             now < 90 && live_guard.fault() == desk_robot::CliffFault::None;
+             ++now) {
+          const auto before = Wire.tof_samples;
+          live_bus.poll(live_guard, now);
+          if (live_guard.fault() != desk_robot::CliffFault::None)
+            CHECK(Wire.tof_samples == before);
+        }
+        faulted(live_guard);
+        CHECK(!live_guard.try_rearm(90));
+      }
+#endif
       Wire = TwoWire{};
       fake_i2c_lines() = FakeI2cLines{};
       fake_arduino_millis() = saved_clock;
@@ -2161,6 +2227,7 @@ int main() {
         CHECK(!bus.begin(21, 22));
         CHECK(!bus.ready());
         CHECK(bus.boot_health_mask() == (fail_step <= 14 ? 0U : 1U));
+        CHECK(Wire.tof_start_masks.size() == (fail_step <= 14 ? 0U : 1U));
         CHECK(Wire.ranges == 0 && Wire.extras == 0 && !Wire.unsafe_parallel_mux);
       }
     }

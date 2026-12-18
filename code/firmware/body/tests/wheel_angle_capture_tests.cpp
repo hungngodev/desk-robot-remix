@@ -474,4 +474,39 @@ int main() {
   replay_and_reverse();
   gaps_and_magnets();
   source_rollover_and_reset();
+  // #788: Half-range acquisition outage fails closed until authoritative epoch advance.
+  for (std::uint32_t start : {100U, 0xfffffff0U}) {
+    for (std::uint32_t gap : {0x7fffffffU, 0x80000000U, 0x80000001U}) {
+      WheelAngleCapture wheel;
+      check(wheel.configure(4000, 100, 60));
+      check(wheel.observe(angle(100, 1U, start), start) == Result::Baseline);
+      check(!wheel.advance_acquisition_epoch(0U));
+      check(!wheel.advance_acquisition_epoch(1U));
+      const auto invalid = [&] {
+        auto bad = angle(100, 1U, start + 61U);
+        bad.valid = false;
+        return bad;
+      }();
+      check(wheel.observe(invalid, start + 61U) == Result::Invalid);
+      check(!wheel.continuous() && wheel.angular_counts() == 0);
+      const std::uint32_t after = start + gap;
+      const auto post = wheel.observe(angle(110, 2U, after), after);
+      if (gap == 0x7fffffffU) {
+        check(post == Result::Baseline && wheel.segment() == 2U);
+      } else {
+        check(post == Result::Invalid && !wheel.continuous());
+        check(wheel.advance_acquisition_epoch(2U));
+        check(!wheel.advance_acquisition_epoch(2U));
+        // A clock rebase cannot give an old conversion a new identity.
+        for (std::uint32_t seq : {1U, 0xffffffffU, 0x80000001U}) {
+          check(wheel.observe(angle(100, seq, after), after) == Result::Invalid);
+          check(!wheel.continuous() && wheel.segment() == 1U);
+        }
+        check(wheel.observe(angle(110, 2U, after), after) == Result::Baseline);
+        check(wheel.segment() == 2U && wheel.continuous());
+        check(wheel.observe(angle(115, 3U, after + 10U), after + 10U) == Result::Delta);
+        check(wheel.last_delta() == 5);
+      }
+    }
+  }
 }

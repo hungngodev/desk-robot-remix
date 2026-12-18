@@ -130,6 +130,7 @@ class AccessorySensors {
   bool write_command(std::uint8_t address, std::uint8_t command);
   void angle(std::uint8_t index, std::uint32_t now_ms);
   void gesture_proximity(std::uint32_t now_ms);
+  bool configure_apds9960();
   void gesture_fifo(std::uint32_t now_ms);
   void force(std::uint32_t now_ms);
   void climate(std::uint32_t now_ms);

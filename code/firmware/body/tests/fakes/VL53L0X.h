@@ -16,9 +16,10 @@ class VL53L0X {
   static bool& fail_init() { static bool flag = false; return flag; }
   static bool& fail_timeout() { static bool flag = false; return flag; }
   static bool& fail_timing_budget() { static bool flag = false; return flag; }
-  static bool& fail_start_status() { static bool flag = false; return flag; }
+  static bool& fail_budget_status() { static bool flag = false; return flag; }
   bool init(bool = true) {
     if (!bus_ || !bus_->connected(0x29)) return false;
+    last_status = 0;
     bus_->tof_init_timeouts.push_back(timeout_ms_);
     // Pololu 1.3.1 rejects a non-0xEE model ID before calibration.
     // SPAD discovery and reference phase calibration return false on expiry,
@@ -37,10 +38,17 @@ class VL53L0X {
     return timed_out;
   }
   bool setMeasurementTimingBudget(std::uint32_t us) {
+    // The driver's budget calculation can succeed even if the write fails.
+    last_status = fail_budget_status() ? 4 : 0;
     return us >= 20000U && !fail_timing_budget();
   }
   void startContinuous(std::uint32_t = 0) {
-    last_status = fail_start_status() ? 4 : 0;
+    // Pololu 1.3.1 also issues SYSRANGE_START in default continuous mode.
+    // Model its final transaction so duplicate starts are visible on the bus.
+    bus_->beginTransmission(0x29);
+    bus_->write(0x00);
+    bus_->write(0x02);
+    last_status = bus_->endTransmission();
   }
 
  private:

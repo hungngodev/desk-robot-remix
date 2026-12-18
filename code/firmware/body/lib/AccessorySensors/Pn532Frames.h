@@ -11,7 +11,8 @@ namespace desk_robot {
 // In production the WROOM adapter executes one transaction on each low-
 // priority mux-0x71 lane-5 slot, after all local cliff safety sampling.
 constexpr std::uint8_t kPn532Address = 0x24; // 7-bit I2C, datasheet 0x48/0x49
-constexpr std::size_t kPn532MaxWire = 31;     // safely below 32-byte Wire receive buffer
+// Within Arduino-ESP32's 128-byte Wire buffer; accommodates full UID + Type A ATS.
+constexpr std::size_t kPn532MaxWire = 64;
 
 inline std::size_t pn532_encode(
     std::uint8_t cmd, const std::uint8_t* body, std::size_t size,

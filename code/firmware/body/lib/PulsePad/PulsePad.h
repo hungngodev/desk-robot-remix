@@ -10,6 +10,14 @@ namespace desk_robot {
 // 250ms blocking convenience getIR() in our safety-critical loop.
 class PulsePad {
  public:
+  void bind_wire(TwoWire& wire) {
+    if (!wire_) {
+      wire_ = &wire;
+      last_ms_ = millis();
+      fifo_sync_ms_ = last_ms_;
+      startup_retry_enabled_ = true;
+    }
+  }
   bool begin(TwoWire& wire);
   // Maximum four red+IR FIFO records (24B) per call, 60ms polling cadence.
   // No access to motor pins, arm, safety guard, or lift servo.
@@ -43,6 +51,7 @@ class PulsePad {
   bool recovering_ = false;
   bool shutdown_ = false;
   bool mux_fault_ = false;
+  bool startup_retry_enabled_ = false;
   std::uint8_t recovery_step_ = 0;
   bool configure_setting(std::uint8_t step);
   void recover_configuration();

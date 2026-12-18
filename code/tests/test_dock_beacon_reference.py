@@ -146,10 +146,11 @@ int main() {
   loop();
   assert(IrSender.calls == 1 && writes == 2);
   const auto end = clock_ms;
-  clock_ms = end + 79U;  // wraps the fake 32-bit millis clock
+  const uint32_t quiet_ms = 80U + static_cast<uint32_t>(DESK_ROBOT_DOCK_ID - 1) * 8U;
+  clock_ms = end + quiet_ms - 1U;  // wraps the fake 32-bit millis clock
   loop();
   assert(IrSender.calls == 1);
-  clock_ms = end + 80U;
+  clock_ms = end + quiet_ms;
   loop();
   assert(IrSender.calls == 2 && writes == 3);
   clock_ms += 10000U;  // overdue: one burst, no catch-up train
@@ -166,3 +167,28 @@ int main() {
         check=True, capture_output=True, text=True,
     )
     subprocess.run([str(binary)], check=True, capture_output=True, text=True)
+
+
+def test_dock_pairs_recover_from_simultaneous_start_overlap():
+    """Verify #1176: per-ID quiet staggering breaks persistent frame overlap."""
+    source = BEACON.read_text()
+    assert "DESK_ROBOT_DOCK_ID - 1" in source
+    frame_ms = 68
+    quiets = {dock_id: 80 + (dock_id - 1) * 8 for dock_id in range(1, 6)}
+    assert all(q >= 80 for q in quiets.values())
+
+    def bursts(dock_id: int, horizon_ms: int = 5000):
+        t = 0
+        out = []
+        while t + frame_ms <= horizon_ms:
+            out.append((t, t + frame_ms))
+            t += frame_ms + quiets[dock_id]
+        return out
+
+    for id_a in range(1, 6):
+        for id_b in range(id_a + 1, 6):
+            ba = bursts(id_a)
+            bb = bursts(id_b)
+            clean_a = sum(1 for a0, a1 in ba if all(a1 <= b0 or b1 <= a0 for b0, b1 in bb))
+            clean_b = sum(1 for b0, b1 in bb if all(b1 <= a0 or a1 <= b0 for a0, a1 in ba))
+            assert clean_a >= 3 and clean_b >= 3

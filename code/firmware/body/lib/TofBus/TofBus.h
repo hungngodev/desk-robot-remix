@@ -53,7 +53,9 @@ class TofBus {
   // A stuck line first faults the guard; a later poll may clear the bus.
   // Any bus fault or invalid data immediately feeds the local CliffGuard.
   void poll(CliffGuard& guard, std::uint32_t now_ms);
-  bool ready() const { return initialized_ && boot_health_mask_ == kRequiredBootMask; }
+  bool ready() const {
+    return initialized_ && (boot_health_mask_ & kCriticalBootMask) == kCriticalBootMask;
+  }
   // Startup diagnostics only; fresh optical clearance and local rearm
   // remain separate requirements. A failed boot can expose a partial mask.
   std::uint8_t boot_health_mask() const { return boot_health_mask_; }
@@ -99,6 +101,8 @@ class TofBus {
   static constexpr std::uint8_t kSensorAddress = 0x29;
   static constexpr std::uint8_t kFloorAndFrontCount = 5;
   static constexpr std::uint8_t kRangeCount = 5 + (DESK_ROBOT_EXTRA_RANGERS ? 3 : 0);
+  static constexpr std::uint8_t kCriticalBootMask =
+      static_cast<std::uint8_t>((1U << kFloorAndFrontCount) - 1U);
   static constexpr std::uint8_t kRequiredBootMask =
       static_cast<std::uint8_t>((1U << kRangeCount) - 1U);
   static constexpr std::uint8_t kMaxSampleBytes = 12;
@@ -146,6 +150,7 @@ class TofBus {
   bool physical_bus_accessible() const {
     return wire_started_ && pins_restored_ && bus_idle();
   }
+  bool start_channel(VL53L0X& sensor);
   bool recover_bus();
   void failed(CliffGuard& guard);
 };

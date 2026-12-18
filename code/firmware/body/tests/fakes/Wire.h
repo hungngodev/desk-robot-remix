@@ -73,6 +73,7 @@ class TwoWire {
   // real read-to-clear PVALID behavior and a still-readable cached PDATA.
   bool apds_auto_ready = true;
   std::uint8_t apds_status = 0x02, apds_pdata = 42, apds_gesture_status = 0;
+  std::uint8_t apds_enable = 0x00, apds_gconf2 = 0x00;
   int fail_apds_read_register = -1;
   bool fail_apds_piclear_write = false;
   unsigned apds_pdata_reads = 0;
@@ -126,6 +127,7 @@ class TwoWire {
   std::uint32_t mcp_olatb_delay_ms = 0;
   bool nfc_connected = false;
   bool nfc_tag_present = false;
+  std::vector<std::uint8_t> nfc_tag_payload;
   // One complete I2C ACK with a broken PN532 checksum, not a tag removal.
   bool nfc_corrupt_scan_ack_once = false;
   unsigned nfc_corrupt_scan_acks = 0;
@@ -163,6 +165,7 @@ class TwoWire {
   bool accessory_devices_connected = true; // fitted mux, no downstream devices when false
   bool optional_mux_write_nack = false;
   bool optional_mux_read_nack = false;
+  int optional_mux_fail_after_writes = -1;
   bool range_mux_write_nack = false;
   bool range_mux_read_nack = false;
   bool range_mux_bad_readback = false;
@@ -185,6 +188,7 @@ class TwoWire {
   unsigned tof_register_stop_transmissions = 0;
   std::uint8_t tof_stop_variable = 0x55;
   unsigned tof_register_writes = 0;
+  std::vector<std::uint8_t> tof_start_masks;
   unsigned fail_tof_write_index = 0;
   std::uint8_t tof_raw_status = 11;
   std::uint16_t tof_force_mm = 0; // zero keeps per-lane nominal 45/300 mm
@@ -405,6 +409,8 @@ class TwoWire {
     } else if (current_address == 0x71) {
       if (outbound.empty()) return 0; // address-only TCA9548A probe
       if (outbound.size() != 1) return 4;
+      if (optional_mux_fail_after_writes == 0) return 4;
+      if (optional_mux_fail_after_writes > 0) --optional_mux_fail_after_writes;
       if (optional_mux_write_nack) return 4;
       if (!optional_mux_stuck) extras = outbound[0];
       if ((extras && ranges) || (outbound[0] & (outbound[0] - 1U)))
@@ -423,6 +429,8 @@ class TwoWire {
           fail_tof_write_index = 0U;
           return 2;
         }
+        if (outbound[0] == 0x00 && outbound[1] == 0x02)
+          tof_start_masks.push_back(ranges);
         if (outbound[0] == 0x91) tof_stop_variable = outbound[1];
         if (outbound[0] == 0x0B && outbound[1] == 0x01 && !tof_sticky_interrupt)
           tof_interrupt_cleared = true;
@@ -461,6 +469,10 @@ class TwoWire {
           pulse_fifo_read_pointer = outbound[1] & 31U;
         if (register_address == 0x05)
           pulse_fifo_overflow = outbound[1] & 31U;
+      }
+      if (current_address == 0x39 && outbound.size() == 2) {
+        if (outbound[0] == 0x80) apds_enable = outbound[1];
+        else if (outbound[0] == 0xA3) apds_gconf2 = outbound[1];
       }
       if (current_address == 0x39 && outbound.size() == 1 &&
           outbound[0] == 0xE5) {
@@ -617,11 +629,12 @@ class TwoWire {
         }
         nfc_phase = 2;
       } else if (nfc_phase == 2 && count >= 10) {
+        const std::vector<std::uint8_t> default_uid = {
+            1, 1, 4, 0, 8, 4, 0x12, 0x34, 0x56, 0x78};
         const std::vector<std::uint8_t> payload = nfc_command != 0x4a
             ? std::vector<std::uint8_t>{}
             : (nfc_tag_present
-               ? std::vector<std::uint8_t>{1, 1, 4, 0, 8, 4,
-                   0x12, 0x34, 0x56, 0x78}
+               ? (!nfc_tag_payload.empty() ? nfc_tag_payload : default_uid)
                : std::vector<std::uint8_t>{0});
         const auto len = static_cast<std::uint8_t>(2 + payload.size());
         inbound = {1, 0, 0, 0xff, len, static_cast<std::uint8_t>(-len),
@@ -737,7 +750,9 @@ class TwoWire {
         inbound.assign(count, static_cast<std::uint8_t>(pulse_fifo_fill));
       pulse_fifo_read_pointer =
           static_cast<std::uint8_t>((pulse_fifo_read_pointer + count / 6) & 31U);
-    } else if (addr == 0x39 && register_address == 0x92) inbound = {0xAB};
+    } else if (addr == 0x39 && register_address == 0x80) inbound = {apds_enable};
+    else if (addr == 0x39 && register_address == 0xA3) inbound = {apds_gconf2};
+    else if (addr == 0x39 && register_address == 0x92) inbound = {0xAB};
     else if (addr == 0x39 && register_address == 0x93) {
       if (apds_auto_ready) apds_status |= 0x02U;
       inbound = {apds_status};

@@ -185,8 +185,13 @@ static void check_empty_accessory_mux() {
     const auto before = wire.transactions;
     sensors.poll(ms);
     CHECK(!pulse.poll(ms) && !touch.poll(ms, zones));
-    // Only three verified mux operations: no absent-device polling.
-    CHECK(wire.transactions - before == 6U);
+    CHECK(!pulse.consume_mux_fault());
+    // When 0x71 is present and 0x57 is absent, PulsePad probes at >=500ms backoff.
+    if (wire.transactions - before > 6U) {
+      CHECK(wire.transactions - before == 14U);
+    } else {
+      CHECK(wire.transactions - before == 6U);
+    }
     CHECK(wire.ranges == 0 && wire.extras == 0 && !wire.unsafe_parallel_mux);
     const auto& a = sensors.readings();
     CHECK(!a.proximity.present && !a.proximity.valid && a.proximity.raw == 0U);
@@ -3303,6 +3308,118 @@ int main() {
     check_cap_noise_and_reset_integrity();
     check_pulse_fifo_dwell_budget();
     check_w3a_optional_i2c_regressions();
+
+    // #1177: Partial begin() failure after APDS ID read must keep init_complete() false.
+    {
+      TwoWire mux_fail_after_id;
+      mux_fail_after_id.optional_mux_fail_after_writes = 1; // allow select(1), fail close()
+      desk_robot::AccessorySensors partial_sensors;
+      CHECK(!partial_sensors.begin(mux_fail_after_id));
+      CHECK(partial_sensors.mux_present());
+      CHECK(mux_fail_after_id.apds_enable == 0x4DU);
+      CHECK(!partial_sensors.init_complete());
+      mux_fail_after_id.optional_mux_fail_after_writes = -1;
+      const auto after_partial = mux_fail_after_id.transactions;
+      CHECK(partial_sensors.poll(12U));
+      CHECK(mux_fail_after_id.transactions == after_partial);
+      // Verify healthy begin() leaves APDS GCONF2 = 0x25 (#1133).
+      TwoWire ok_wire;
+      desk_robot::AccessorySensors ok_sensors;
+      CHECK(ok_sensors.begin(ok_wire));
+      CHECK(ok_sensors.init_complete());
+      CHECK(ok_wire.apds_gconf2 == 0x25U);
+      CHECK(ok_wire.apds_enable == 0x4DU);
+    }
+
+    // #1147: APDS9960 peripheral-only brownout resets ENABLE to 0 and recovers cleanly.
+    {
+      TwoWire brownout_wire;
+      desk_robot::AccessorySensors brownout_sensors;
+      CHECK(brownout_sensors.begin(brownout_wire));
+      CHECK(brownout_wire.apds_enable == 0x4DU && brownout_wire.apds_gconf2 == 0x25U);
+      for (std::uint32_t ms = 0; ms < 120U; ms += 12U) brownout_sensors.poll(ms);
+      CHECK(brownout_sensors.readings().proximity.valid);
+      // Simulate peripheral-only brownout resetting APDS registers to defaults.
+      brownout_wire.apds_enable = 0x00U;
+      brownout_wire.apds_gconf2 = 0x00U;
+      brownout_wire.apds_status = 0x02U;
+      for (std::uint32_t ms = 120U; ms < 204U; ms += 12U) brownout_sensors.poll(ms);
+      // First lane-1 revisit detects ENABLE mismatch, reconfigures APDS without publishing stale PDATA.
+      CHECK(!brownout_sensors.readings().proximity.valid);
+      CHECK(brownout_wire.apds_enable == 0x4DU && brownout_wire.apds_gconf2 == 0x25U);
+      // Subsequent lane-1 revisit admits a genuinely new proximity reading.
+      brownout_wire.apds_status = 0x02U;
+      brownout_wire.apds_pdata = 91U;
+      for (std::uint32_t ms = 204U; ms < 300U; ms += 12U) brownout_sensors.poll(ms);
+      CHECK(brownout_sensors.readings().proximity.valid);
+      CHECK(brownout_sensors.readings().proximity.raw == 91U);
+    }
+
+    // #1156: AccessorySensors accepts 7-byte UID + 9-byte ATS (32-byte wire frame).
+    {
+      TwoWire ats_wire;
+      ats_wire.nfc_connected = true;
+      ats_wire.nfc_tag_present = true;
+      ats_wire.nfc_tag_payload = {
+          1, 1, 4, 0, 0x20, 7, 1, 2, 3, 4, 5, 6, 7,
+          9, 0x78, 0x80, 0xb1, 0x02, 0x41, 0x54, 0x53, 0x39
+      };
+      desk_robot::AccessorySensors ats_sensors;
+      CHECK(ats_sensors.begin(ats_wire));
+      ats_sensors.set_nfc_collection_enabled(true, 100U);
+      for (std::uint32_t ms = 100U; ms <= 2500U; ms += 12U)
+        CHECK(ats_sensors.poll(ms));
+      CHECK(ats_sensors.readings().nfc.present);
+      CHECK(ats_sensors.readings().nfc.tag_visible);
+      CHECK(ats_sensors.readings().nfc.uid_length == 7U);
+    }
+
+    // #1171: Transient MAX30102 startup NACK and initially unstarted bus recover under consent.
+    {
+      TwoWire recovery_wire;
+      recovery_wire.accessory_devices_connected = false;
+      desk_robot::PulsePad paw;
+      fake_arduino_millis() = 0U;
+      CHECK(!paw.begin(recovery_wire) && paw.mux_present());
+      CHECK(!paw.consume_mux_fault());
+      // Consent revoked mid-retry pauses probes cleanly.
+      CHECK(!paw.poll(100U));
+      CHECK(paw.set_acquisition_enabled(false));
+      const auto paused_tx = recovery_wire.transactions;
+      CHECK(!paw.poll(700U) && recovery_wire.transactions == paused_tx);
+      CHECK(paw.set_acquisition_enabled(true));
+      // Device connects before next probe window: staged recovery brings it online.
+      recovery_wire.accessory_devices_connected = true;
+      for (std::uint32_t ms = 700U; ms <= 1500U; ms += 60U) {
+        CHECK(!paw.poll(ms));
+        CHECK(!paw.consume_mux_fault());
+      }
+      CHECK(paw.sample().present && paw.sample().part_id == 0x15U);
+      recovery_wire.pulse_fifo_write_pointer = 1U;
+      CHECK(!paw.poll(1560U));  // FIFO flush cycle first
+      recovery_wire.pulse_fifo_write_pointer = 2U;
+      CHECK(paw.poll(1620U));
+      CHECK(paw.sample().valid && paw.sample().sample_seq == 1U);
+
+      // Initially inaccessible bus using bind_wire() only: recovers once bus appears.
+      TwoWire late_wire;
+      late_wire.optional_mux_installed = false;
+      desk_robot::PulsePad late_paw;
+      fake_arduino_millis() = 0U;
+      late_paw.bind_wire(late_wire);
+      CHECK(!late_paw.poll(600U));
+      CHECK(!late_paw.consume_mux_fault());
+      late_wire.optional_mux_installed = true;
+      for (std::uint32_t ms = 1200U; ms <= 2000U; ms += 60U) {
+        CHECK(!late_paw.poll(ms));
+        CHECK(!late_paw.consume_mux_fault());
+      }
+      CHECK(late_paw.sample().present && late_paw.sample().part_id == 0x15U);
+      late_wire.pulse_fifo_write_pointer = 1U;
+      CHECK(!late_paw.poll(2060U));
+      late_wire.pulse_fifo_write_pointer = 2U;
+      CHECK(late_paw.poll(2120U) && late_paw.sample().valid);
+    }
 
     std::cout << "PASS optional sensor register IO, MCP GPIOB, NFC and isolated mux slots\n";
   } catch (const std::exception& e) {
