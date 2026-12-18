@@ -112,6 +112,8 @@ def map_odom_transform(
 ) -> PlanarTransform:
     """Calculate map<-odom = map<-base * inverse(odom<-base).
 
+    Computes the relative rotation directly so valid inputs do not fail due to
+    an intermediate rotated inverse exceeding the square coordinate bound.
     Does not mutate either input or establish a qualified localization.
     """
     if (type(map_base) is not PlanarTransform
@@ -119,4 +121,6 @@ def map_odom_transform(
             or type(odom_base) is not PlanarTransform
             or (odom_base.parent, odom_base.child) != ("odom", "base_link")):
         raise FrameError("Expected map and odom poses of the same base frame")
-    return map_base.compose(odom_base.inverse())
+    yaw = wrap_yaw_rad(map_base.yaw_rad - odom_base.yaw_rad)
+    rx, ry = rotate_xy(odom_base.x_mm, odom_base.y_mm, yaw)
+    return PlanarTransform("map", "odom", map_base.x_mm - rx, map_base.y_mm - ry, yaw)

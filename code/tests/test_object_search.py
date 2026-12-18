@@ -474,6 +474,19 @@ def test_unsafe_viewpoint_is_not_counted_as_observed(first_inspected, remaining)
         ({"may_execute": True}, "unexpected_route_authority"),
         ({"cells": ()}, "invalid_route_receipt"),
         ({"cells": ((8, 7),)}, "invalid_route_receipt"),
+        ({"cells": ((9, 7),)}, "invalid_route_receipt"),
+        ({"cells": ((8, 7), (9, 7))}, "invalid_route_receipt"),
+        ({"cells": ((3, 7), (9, 7))}, "invalid_route_receipt"),
+        ({"cells": ((3, 7), (4.0, 7), (9, 7))}, "invalid_route_receipt"),
+        ({"cells": ((3, 7), (True, 7), (9, 7))}, "invalid_route_receipt"),
+        ({"cells": ((3, 7), None, (9, 7))}, "invalid_route_receipt"),
+        ({"cells": ((3, 7), (9.0, 7))}, "invalid_route_receipt"),
+        ({"cells": [(3, 7), (4, 7), (5, 7), (6, 7), (7, 7), (8, 7), (9, 7)]},
+         "invalid_route_receipt"),
+        ({"cells": ((3, 7), (2, 7), (3, 7), (4, 7), (5, 7), (6, 7), (7, 7), (8, 7), (9, 7))},
+         "invalid_route_receipt"),
+        ({"cells": ((3, 7), (3, 8), (4, 8), (5, 8), (6, 8), (7, 8), (8, 8), (9, 8), (9, 7))},
+         "invalid_route_receipt"),
         ({"final_heading": True}, "invalid_route_receipt"),
         ({"final_heading": 1}, "invalid_route_receipt"),
         ({"robot_id": "other"}, "invalid_route_receipt"),
@@ -514,6 +527,32 @@ def test_search_refuses_invalid_route_receipts_without_trying_next_view(
     assert result.status == "rejected" and result.reason == reason
     assert result.considered == 1 and result.route is None
     assert not result.may_execute and not result.arrived
+
+
+@pytest.mark.parametrize(
+    ("hint_mm", "expected_id"),
+    [
+        ((240, 140), "a-east"),
+        ((40, 140), "z-west"),
+    ],
+)
+def test_equal_priority_viewpoints_rank_by_target_hint_direction(hint_mm, expected_id):
+    grid, request, _, _, _, _, base_view = fixtures()
+    target = replace(fixtures()[5], search_hint_mm=hint_mm)
+    east = replace(base_view, viewpoint_id="a-east", cell=(7, 7), heading=0, priority=1)
+    west = replace(base_view, viewpoint_id="z-west", cell=(7, 7), heading=2, priority=1)
+    result = search(grid=grid, request=request, target=target, candidates=(east, west))
+    assert result.status == "viewpoint_proposal"
+    assert result.viewpoint_id == expected_id
+    assert result.route is not None and result.route.may_execute is False
+
+
+def test_stationary_single_cell_route_receipt_remains_valid():
+    _, request, _, _, _, _, base_view = fixtures()
+    here = replace(base_view, viewpoint_id="here", cell=request.start, heading=request.heading)
+    result = search(candidates=(here,))
+    assert result.status == "viewpoint_proposal"
+    assert result.route is not None and result.route.cells == (request.start,)
 
 
 def test_search_checks_liveness_before_accepting_route_receipt(monkeypatch):

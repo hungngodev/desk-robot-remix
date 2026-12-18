@@ -7,11 +7,13 @@ LiveTurns supplies the current turn/camera owner; Coordinator owns any motion ad
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Callable
 
 from .object_targets import MAX_SEARCH_HINT_AGE_US, ObjectOwner, ObjectQuery, ObjectTarget
 from .route_planner import (
+    _DIRECTIONS,
     GridSnapshot,
     RouteRequest,
     RouteResult,
@@ -135,7 +137,8 @@ def propose_object_search(
     if invalid is not None:
         return _refuse(invalid)
     return _search_candidates(
-        grid, route_request, envelope, object_query, _rank_viewpoints(viewpoints),
+        grid, route_request, envelope, object_query,
+        _rank_viewpoints(viewpoints, grid, target.search_hint_mm),
         clock, max_viewpoints, max_expansions_per_view,
     )
 
@@ -297,11 +300,41 @@ def _validate_viewpoints(
     return None
 
 
-def _rank_viewpoints(viewpoints: tuple[SearchViewpoint, ...]) -> list[SearchViewpoint]:
+def _hint_rank_key(
+    view: SearchViewpoint, grid: GridSnapshot, hint_mm: tuple[int, int] | None,
+) -> tuple[int, float, float]:
+    if hint_mm is None:
+        return (1, 0.0, 0.0)
+    vx = (view.cell[0] + 0.5) * grid.cell_mm
+    vy = (view.cell[1] + 0.5) * grid.cell_mm
+    dx = hint_mm[0] - vx
+    dy = hint_mm[1] - vy
+    dist2 = dx * dx + dy * dy
+    if dist2 == 0:
+        return (0, -1.0, 0.0)
+    ux, uy = _DIRECTIONS[view.heading]
+    dot = dx * ux + dy * uy
+    cos_angle = dot / math.hypot(dx, dy)
+    bucket = 0 if dot > 0 else (1 if dot == 0 else 2)
+    return (bucket, round(-cos_angle, 6), dist2)
+
+
+def _rank_viewpoints(
+    viewpoints: tuple[SearchViewpoint, ...],
+    grid: GridSnapshot | None = None,
+    search_hint_mm: tuple[int, int] | None = None,
+) -> list[SearchViewpoint]:
     # Different record IDs may represent the same fixed-camera pose.
     seen_poses = {(v.cell, v.heading) for v in viewpoints if v.inspected_in_request}
     candidates = []
-    for view in sorted(viewpoints, key=lambda v: (v.priority, v.viewpoint_id)):
+    if grid is not None and search_hint_mm is not None:
+        ordered = sorted(
+            viewpoints,
+            key=lambda v: (v.priority, _hint_rank_key(v, grid, search_hint_mm), v.viewpoint_id),
+        )
+    else:
+        ordered = sorted(viewpoints, key=lambda v: (v.priority, v.viewpoint_id))
+    for view in ordered:
         pose = (view.cell, view.heading)
         if not view.previously_reachable or pose in seen_poses:
             continue
@@ -335,13 +368,44 @@ def _route_to_viewpoint(
     )
 
 
+def _valid_route_cells(
+    cells: object, grid: GridSnapshot, start: tuple[int, int], goal: tuple[int, int],
+    start_heading: int, goal_heading: int,
+) -> bool:
+    if type(cells) is not tuple or not 1 <= len(cells) <= 4096:
+        return False
+    for cell in cells:
+        if (type(cell) is not tuple or len(cell) != 2
+                or type(cell[0]) is not int or type(cell[1]) is not int
+                or not 0 <= cell[0] < grid.width
+                or not 0 <= cell[1] < grid.height):
+            return False
+    if cells[0] != start or cells[-1] != goal:
+        return False
+    heading = start_heading
+    for prev_cell, next_cell in zip(cells, cells[1:], strict=False):
+        step = (next_cell[0] - prev_cell[0], next_cell[1] - prev_cell[1])
+        next_heading = None
+        for candidate in (heading, (heading + 1) % 4, (heading - 1) % 4):
+            if _DIRECTIONS[candidate] == step:
+                next_heading = candidate
+                break
+        if next_heading is None:
+            return False
+        heading = next_heading
+    return heading == goal_heading
+
+
 def _valid_route_receipt(
     proposal: RouteResult, view: SearchViewpoint, object_query: ObjectQuery,
     grid: GridSnapshot, route_request: RouteRequest,
 ) -> bool:
-    return not (not proposal.cells or proposal.cells[-1] != view.cell
-                or type(proposal.final_heading) is not int
+    return not (type(proposal.final_heading) is not int
                 or proposal.final_heading != view.heading
+                or not _valid_route_cells(
+                    proposal.cells, grid, route_request.start, view.cell,
+                    route_request.heading, view.heading,
+                )
                 or proposal.robot_id != object_query.robot_id
                 or proposal.origin_id != object_query.origin_id
                 or type(proposal.epoch) is not int

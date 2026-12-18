@@ -165,3 +165,93 @@ def test_spatial_runtime_reset_relocalizes_cliff_border_without_cup_occupancy(tm
     assert snap.anchored
     assert snap.support == ("unsafe", "unknown")
     assert reanchored.log_odds(*CUP) == 0.0
+
+
+@pytest.mark.parametrize("via_invalidate", [False, True])
+def test_last_cleared_anchored_cliff_border_stays_cleared_across_rebind(tmp_path, via_invalidate):
+    from types import SimpleNamespace
+
+    from desk_robot.memory import MemoryStore
+    from desk_robot.route_planner import SafetyEnvelope
+    from desk_robot.spatial_frames import PlanarTransform
+    from desk_robot.spatial_runtime import SpatialRuntime
+
+    robots = ["robot-01", "robot-02"]
+    settings = SimpleNamespace(robots=[SimpleNamespace(id=r) for r in robots])
+    runtime = SpatialRuntime(settings, MemoryStore(tmp_path, robots))
+    envelope = SafetyEnvelope(3, 2, 2, 15, True)
+    transform = PlanarTransform("map", "odom", 0, 0, 0)
+
+    def bind(rid, origin_id="odom-1", cal_id="cal-5"):
+        return runtime.bind_qualified_grid(
+            rid, body_boot=7, origin_id=origin_id, anchor_id="tag-4",
+            calibration_id=cal_id, camera_boot=21, width=2, height=1,
+            envelope=envelope, anchored=True, map_to_odom=transform,
+        )
+
+    grid = bind("robot-01")
+    other_grid = bind("robot-02")
+    now = 1_000_000
+    runtime.record_range_batch(
+        "robot-01",
+        RangeCellBatch(
+            "robot-01", 7, "odom-1", grid.epoch, "cal-5",
+            0, 1, 100_000, now, "floor_unsafe", (EDGE,), True,
+        ),
+        now_us=now,
+    )
+    runtime.record_range_batch(
+        "robot-02",
+        RangeCellBatch(
+            "robot-02", 7, "odom-1", other_grid.epoch, "cal-5",
+            0, 1, 100_000, now, "floor_unsafe", (EDGE,), True,
+        ),
+        now_us=now,
+    )
+    # Rebind once so runtime archive captures the non-empty border set.
+    grid = bind("robot-01")
+    assert grid.snapshot(now_us=now + 10_000).support == ("unsafe", "unknown")
+
+    # Clear the ONLY remembered cliff cell via newer qualified floor_supported.
+    clear_t = now + 20_000
+    runtime.record_range_batch(
+        "robot-01",
+        RangeCellBatch(
+            "robot-01", 7, "odom-1", grid.epoch, "cal-5",
+            1, 2, 120_000, clear_t, "floor_supported", (EDGE,), True,
+        ),
+        now_us=clear_t,
+    )
+    if via_invalidate:
+        runtime.invalidate_robot("robot-01", reason="pickup")
+    rebound = bind("robot-01")
+    snap = rebound.snapshot(now_us=clear_t + 10_000)
+    assert snap.support == ("unknown", "unknown")
+    # Unrelated robot keeps its remembered cliff border.
+    assert runtime.state("robot-02").grid.snapshot(now_us=clear_t + 10_000).support == (
+        "unsafe", "unknown",
+    )
+
+    # Partial clear: mark both cells unsafe, clear only EDGE, CUP stays unsafe.
+    rebound_t = clear_t + 30_000
+    runtime.record_range_batch(
+        "robot-01",
+        RangeCellBatch(
+            "robot-01", 7, "odom-1", rebound.epoch, "cal-5",
+            0, 3, 150_000, rebound_t, "floor_unsafe", (EDGE, CUP), True,
+        ),
+        now_us=rebound_t,
+    )
+    runtime.record_range_batch(
+        "robot-01",
+        RangeCellBatch(
+            "robot-01", 7, "odom-1", rebound.epoch, "cal-5",
+            1, 4, 160_000, rebound_t + 10_000, "floor_supported", (EDGE,), True,
+        ),
+        now_us=rebound_t + 10_000,
+    )
+    partial = bind("robot-01")
+    assert partial.snapshot(now_us=rebound_t + 20_000).support == ("unknown", "unsafe")
+    # Changed calibration does not inherit prior border.
+    diff_cal = bind("robot-01", cal_id="cal-6")
+    assert diff_cal.snapshot(now_us=rebound_t + 30_000).support == ("unknown", "unknown")

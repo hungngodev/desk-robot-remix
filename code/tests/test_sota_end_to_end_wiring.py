@@ -728,6 +728,36 @@ def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings,
     assert evidence.floor_mm == (213, 20)
     assert spatial.record_object_sighting("robot-01", evidence) is True
 
+    # Stale expected epoch / anchor / grant must reject valid bracket (#920).
+    bound_epoch = spatial.state("robot-01").epoch
+    with pytest.raises(ValueError, match="Spatial epoch changed"):
+        spatial.project_stationary_sighting(
+            "robot-01",
+            label="keys", confidence=0.92, u_px=320, v_px=240,
+            image_width=640, image_height=480, camera_sensor_pid="OV5640",
+            before=before, after=after, previous_camera=(17, 1, 100),
+            camera=(17, 2, 200), camera_received_at=t0 + 0.11, now=t0 + 0.28,
+            expected_epoch=bound_epoch - 1,
+        )
+    with pytest.raises(ValueError, match="Spatial anchor changed"):
+        spatial.project_stationary_sighting(
+            "robot-01",
+            label="keys", confidence=0.92, u_px=320, v_px=240,
+            image_width=640, image_height=480, camera_sensor_pid="OV5640",
+            before=before, after=after, previous_camera=(17, 1, 100),
+            camera=(17, 2, 200), camera_received_at=t0 + 0.11, now=t0 + 0.28,
+            expected_anchor_id="tag-old",
+        )
+    with pytest.raises(ValueError, match="Camera consent grant changed"):
+        spatial.project_stationary_sighting(
+            "robot-01",
+            label="keys", confidence=0.92, u_px=320, v_px=240,
+            image_width=640, image_height=480, camera_sensor_pid="OV5640",
+            before=before, after=after, previous_camera=(17, 1, 100),
+            camera=(17, 2, 200), camera_received_at=t0 + 0.11, now=t0 + 0.28,
+            expected_camera_grant=999,
+        )
+
     # Moving pose between bracket endpoints must fail closed.
     moved = fence.observe(
         {
@@ -793,6 +823,44 @@ def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings,
             camera=(17, 2, 200),
             camera_received_at=t0 + 0.11,
             now=t0 + 0.28,
+        )
+
+    # Rebind to origin "10", anchor "tag-2" with same camera boot & calibration:
+    # pose_fence invalidates so old origin-9 bracket cannot be stamped with origin 10 (#920).
+    rebind_before = fence.observe(
+        {
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid",
+            "body_boot": 5, "origin": 9, "head_boot": 17,
+            "seq": 4, "sample_us": 520_000,
+            "x_mm": 12, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+        },
+        t0 + 0.40,
+        request_started_at=t0 + 0.39,
+    )
+    rebind_after = fence.observe(
+        {
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid",
+            "body_boot": 5, "origin": 9, "head_boot": 17,
+            "seq": 5, "sample_us": 780_000,
+            "x_mm": 12, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+        },
+        t0 + 0.66,
+        request_started_at=t0 + 0.65,
+    )
+    spatial.bind_qualified_grid(
+        "robot-01", body_boot=5, origin_id="10", anchor_id="tag-2",
+        calibration_id="sample-cal-1", camera_boot=17, width=8, height=8,
+        envelope=env, ttl_us=5_000_000, anchored=True, map_to_odom=map_to_odom,
+    )
+    with pytest.raises((BracketError, ValueError)):
+        spatial.project_stationary_sighting(
+            "robot-01",
+            label="keys", confidence=0.92, u_px=320, v_px=240,
+            image_width=640, image_height=480, camera_sensor_pid="OV5640",
+            before=rebind_before, after=rebind_after, previous_camera=(17, 3, 300),
+            camera=(17, 4, 400), camera_received_at=t0 + 0.50, now=t0 + 0.66,
         )
 
 
