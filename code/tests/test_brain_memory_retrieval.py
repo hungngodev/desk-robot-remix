@@ -813,8 +813,11 @@ def test_voice_recall_requires_independent_peer_sharing_consent(
 def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
     settings, tokens, tmp_path, query,
 ):
-    """Unauthorized peer reports must not consume limit=6 before filtering."""
+    """Peer reports must not use up the recall limit while sharing is off."""
+    from functools import partial
+
     from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.proactive_brain import execute_extended_proactive_tool
 
     settings.memory_dir = tmp_path
     settings.voice_memory_tools_enabled = True
@@ -858,6 +861,13 @@ def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
             "robot-02", "silver key", limit=6, own_only=True,
         )] == ["own_old_silver_key"]
 
+        def proactive_episodes():
+            receipt = client.portal.call(partial(
+                execute_extended_proactive_tool, runtime.pet, "robot-02", "memory_recall",
+                query_hint=query or "",
+            ))
+            return receipt["data"]["memory_recall"]["episodes"]
+
         settings.fleet_text_sharing_enabled = False
         denied = client.get(url, headers=headers, params=params)
         assert denied.status_code == 200
@@ -871,6 +881,8 @@ def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
             for item in body["memories"]
         )
 
+        assert [ep["event_id"] for ep in proactive_episodes()] == ["own_old_silver_key"]
+
         settings.fleet_text_sharing_enabled = True
         allowed = client.get(url, headers=headers, params=params)
         assert allowed.status_code == 200
@@ -879,6 +891,17 @@ def test_voice_recall_own_firsthand_not_crowded_out_by_peer_reports(
             item["source_robot"] == "robot-01"
             for item in allowed.json()["memories"]
         )
+        proactive_allowed = proactive_episodes()
+        assert len(proactive_allowed) == 3
+        assert any(
+            ep["event_id"].startswith("peer_silver_") and ep["witnessed"] is False
+            and "robot-01" in ep["provenance"]
+            for ep in proactive_allowed
+        )
+
+        settings.fleet_text_sharing_enabled = False
+        assert [ep["event_id"] for ep in proactive_episodes()] == ["own_old_silver_key"]
+        assert memory.count("robot-02") == 7
 
 
 @pytest.mark.parametrize("regrant", [False, True])

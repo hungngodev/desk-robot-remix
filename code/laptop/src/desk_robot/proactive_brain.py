@@ -151,7 +151,7 @@ async def proactive_memory_recall_receipt(
     clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
     clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
     row_fetch_limit = 4 if clean_exclude else 3
-    own_only = hw and not share_start
+    own_only = not share_start
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
 
@@ -185,7 +185,7 @@ async def proactive_memory_recall_receipt(
         else:
             episodes = await read(memory.recent, robot_id, **kwargs)
         require_current()
-    if hw and not (share_start and getattr(settings, "fleet_text_sharing_enabled", False)):
+    if not (share_start and getattr(settings, "fleet_text_sharing_enabled", False)):
         episodes = [
             ep for ep in episodes
             if getattr(ep, "witnessed", False) is True
