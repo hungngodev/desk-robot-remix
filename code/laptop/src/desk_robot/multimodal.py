@@ -1463,6 +1463,11 @@ class CameraFrameHub:
         self.quiet_until[robot_id] = -math.inf
 
     def close(self) -> None:
+        listener = getattr(self, "_room_listener_ref", None)
+        if listener is not None:
+            listeners = self._room_settings._room_revocation_listeners
+            listeners[:] = [entry for entry in listeners if entry() is not listener]
+            self._room_listener_ref = None
         self.invalidate_room()
         for robot_id in self.robots:
             self.clear(robot_id)
