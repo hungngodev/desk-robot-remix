@@ -86,10 +86,13 @@ def loads_strict(
     nonfinite_prefix: str = "Non-finite JSON constant: ",
     parse_float: Callable[[str], Any] | None = None,
 ) -> Any:
-    """Parse JSON while rejecting duplicate keys and non-finite constants."""
+    """Reject duplicate keys and non-finite constants; keep default floats finite.
+
+    An explicit parse_float hook owns decimal conversion.
+    """
     return json.loads(
         raw,
         object_pairs_hook=make_unique_pairs_hook(duplicate_prefix),
         parse_constant=make_nonfinite_rejector(nonfinite_prefix),
-        parse_float=parse_float,
+        parse_float=make_finite_float_parser() if parse_float is None else parse_float,
     )
