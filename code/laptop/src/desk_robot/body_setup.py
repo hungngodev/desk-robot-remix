@@ -250,11 +250,13 @@ def configure_floor(port, options: FloorSetupOptions | None = None) -> dict:
 
 def configure_lift(port, limits: LiftLimits) -> dict:
     """Commit measured lift servo endstops to WROOM NVS."""
+    lift_command = f"callift {limits.min_deg} {limits.max_deg}"
+    _local_setup_ack(lift_command)  # Validate replacement before clearing saved limits.
     transact_serial(port, "disarm")
     _require_disarmed_detached(port)
     for command in (
         "calliftreset",
-        f"callift {limits.min_deg} {limits.max_deg}",
+        lift_command,
         "calliftcommit",
     ):
         transact_serial(port, command)
