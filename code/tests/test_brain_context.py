@@ -375,6 +375,39 @@ def test_compound_spoken_intent_preserves_both_requested_tool_results(
     assert len(output) <= 400
 
 
+@pytest.mark.parametrize(("join", "look"), [
+    (", ", "look at"), ("; ", "please look for"), (" and ", "look at"),
+])
+def test_status_then_look_discloses_over_budget_visual_receipt(join, look):
+    question = f"{look} the red mug beside my notebook"
+    timeline = [
+        {"channel": "human_transcript", "kind": "model_asr_completed",
+         "content": f"Check your battery{join}{question}"},
+        {"channel": "tool", "kind": "visual_look", "question": question,
+         "content": "The mug appears red next to the closed black notebook "
+                    "on the right side of the desk."},
+        {"channel": "tool", "kind": "robot_status",
+         "content": "WROOM fuel gauge unavailable; no verified charge or battery percentage"},
+    ]
+    result = compose_brain_context([], [], timeline).interaction
+    assert "WROOM fuel gauge unavailable" in result
+    assert "Some requested tool results did not fit" in result
+    assert len(result) <= 400
+
+
+@pytest.mark.parametrize("spoken", [
+    "Check your battery; look forward to lunch",
+    "Check your battery, do not look at the mug",
+    'Check your battery; "look at the mug"',
+    "Check your battery; Hey Dot, look at the mug",
+    "Hey Dot, check your battery; look at the mug",
+])
+def test_unrelated_visual_omission_does_not_qualify_status(spoken):
+    timeline = [{"channel": "human_transcript", "kind": "model_asr_completed",
+                 "content": spoken, "omitted_current_tool_kinds": ["visual_look"]}]
+    result = compose_brain_context([], [], timeline).interaction
+    assert "Some requested tool results did not fit" not in result
+
 
 @pytest.mark.parametrize("with_safety_fault", [False, True])
 def test_compound_grasp_and_battery_reveals_omitted_pickup_receipt(

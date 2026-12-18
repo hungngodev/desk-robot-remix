@@ -908,6 +908,9 @@ def _collect_timeline_cues(
     return cue_parts, heard_requests, omitted_current_tool_kinds
 
 
+_LOOK_REQUEST = r"look (?:at|around|for)"
+
+
 def _requested_visual_memory_tools(heard: str, requested_tools: set[str]) -> None:
     if re.search(
         r"(?:^(?:hey [a-z]+[, ]+|please )*|"
@@ -922,7 +925,7 @@ def _requested_visual_memory_tools(heard: str, requested_tools: set[str]) -> Non
     if re.match(
         r"^(?:hey [a-z]+[, ]+|please )*"
         r"(?:what (?:can|do) you see|what am i holding|"
-        r"look (?:at|around|for)|do you see|describe what you see|"
+        rf"{_LOOK_REQUEST}|do you see|describe what you see|"
         r"what (?:colou?r|shape|size) (?:is|are)|"
         r"does (?:the|this|that|my) (?:screen|display|label)\b|"
         r"(?:how many|count) .{1,65} (?:on (?:my|the) "
@@ -948,7 +951,7 @@ def _requested_status_tools(heard: str, requested_tools: set[str]) -> None:
         heard,
     ):
         requested_tools.add("pickup_status")
-    if re.match(
+    status = re.match(
         r"^(?:hey [a-z]+[, ]+|please )*"
         r"(?:check your battery|what(?: is|\x27s) your (?:battery|status)|"
         r"how much battery|how are your sensors|"
@@ -956,8 +959,14 @@ def _requested_status_tools(heard: str, requested_tools: set[str]) -> None:
         r"what is the battery percentage|are you armed|"
         r"is your motor faulted)",
         heard,
-    ):
+    )
+    if status:
         requested_tools.add("robot_status")
+        # The display context cannot resolve which named pet was addressed.
+        if "hey " not in status[0] and re.match(
+            rf"[,;] (?:please )?{_LOOK_REQUEST}\b", heard[status.end():],
+        ):
+            requested_tools.add("visual_look")
     if re.search(
         r"\b(?:temperature|humidity|pressure|climate|proximity|"
         r"nfc|sht41|bmp280|sensor readings|dock contacts|"
