@@ -60,6 +60,8 @@
 #define CAMERA_SCCB_I2C_PORT CONTROL_I2C_PORT
 #define XCLK_FREQ_HZ 20000000
 
+// Shared with the onboard TF/microSD socket (SD_CMD=43, SD_D0=44): keep the
+// card slot empty and SD initialization disabled whenever body UART is wired.
 #define ROBOT_UART_TX GPIO_NUM_43
 #define ROBOT_UART_RX GPIO_NUM_44
 

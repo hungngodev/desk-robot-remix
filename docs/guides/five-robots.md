@@ -4,9 +4,16 @@ The core retains the Mac brain, XIAO ESP32S3 Sense camera/PDM mic, owned
 SSD1306, amplifier/speaker, ESP32 WROOM32 body safety, two positional MG90S
 servos, lift/gripper, and regulated power. The selected eight VL53L0X layout has
 four downward cliff sensors, one forward obstacle sensor and three read-only
-side/rear sensors. The drivetrain profile must be physically qualified; the
-guarded DRV8833 option uses LOW/LOW coast, not active braking. Keep the physical
-HOLD and the canonical first-unit $300.00 delivered-cost cap
+side/rear sensors. The selected first-unit drivetrain uses two 5 V `28BYJ-48`
+steppers with `ULN2003` drivers (`esp32_full` in
+[the build guide](build.md#private-sense-build-and-isolated-usb-commissioning)),
+which remain held off behind an independent unqualified motor cutoff gate and
+physical HOLD (`DESK_ROBOT_STEPPER_HARDWARE_CUTOFF_QUALIFIED=0`). The alternative
+guarded `DRV8833` DC option (`esp32_dc_full`, using `LOW/LOW` coast rather than
+active braking with separate watchdog and `nFAULT` gates) is **not** selected
+for the current core, and DC coast wording is not evidence for stepper cutoff or
+stopping distance. Keep the physical HOLD and the canonical first-unit $300.00
+delivered-cost cap
 ([full-feature-plan.json](../hardware/full-feature-plan.json), raised from the
 historical $50 cap on 2026-11-30). Copy the first **physically
 validated** build four times. Hats and costumes are removable covers; keep lens, acoustic

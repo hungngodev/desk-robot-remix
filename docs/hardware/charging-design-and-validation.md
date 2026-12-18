@@ -23,11 +23,12 @@ neither `PGOOD` nor `CHG` is a pack-current sensor.
     -> correctly polarized, recessed, keyed contact pair
     -> input fuse, reverse/backfeed protection, transient protection
     -> measured charger IN (TI BQ24075 power-path candidate)
-             | -> protected matched 1S battery via BAT and NTC
+             | -> 5 mOhm Kelvin shunt -> protected matched 1S battery via BAT and NTC
              | -> system/load node OUT (battery-dependent, up to 5.6V)
                     -> selected peak-qualified 5V buck-boost converter
+                           -> protected regulated 5V logic rail (upstream of actuator cutoff)
+                                  -> measured quiet 3.3V regulator (Pololu #2873) for accessory sensors
                            -> regulated, separately fused 5V motors/servos/speaker/head
-                    -> measured quiet 3.3V regulator for accessory sensors
     -> PGOOD + CHG open-drain status via 3.3V MCP23017 inputs
     -> independent left/right normally closed seat-switch inputs
 ```
@@ -57,7 +58,9 @@ Primary manufacturer: https://www.ti.com/lit/ds/symlink/bq24074.pdf .
 The SparkFun PRT-13777 Battery Babysitter specifically uses **BQ24075**
 plus **BQ27441-G1A** (not BQ24074); SparkFun documents a 3.0..5.5V
 power-path output: https://learn.sparkfun.com/tutorials/battery-babysitter-hookup-guide/all .
-That board's I2C fuel gauge must not be duplicated by a separate MAX17048.
+That board's integrated `BQ27441-G1A` (`0x55`) is **not** supported by current
+full firmware (`AccessorySensors` requires `MAX17048` on mux `0x71` CH4 at `0x36`),
+so do not substitute `BQ27441` for `MAX17048` on the selected `BQ24075` path.
 Its published TS 10k bypass is not proof of actual external protected pack
 NTC monitoring. No board, pack or energized dock is selected by this
 comparison. A fail-closed software regulator-input screen is implemented
@@ -289,20 +292,20 @@ Record these *real measured values* at the lowest intended protected-cell voltag
 | Seated, motors disarmed, speech/camera active | unmeasured | unmeasured | unmeasured | unmeasured | unmeasured | unmeasured | unmeasured | |
 | Seated, motors disarmed, intended quiet charge mode | unmeasured | unmeasured | unmeasured | unmeasured | unmeasured | unmeasured | unmeasured | |
 
-**Candidate, not selection:** TI BQ24190 has a switch-mode NVDC power-path topology and selectable nominal input current limit steps up to 3 A, subject to the actual ILIM, adapter, board thermals, and datasheet. Its charger registers and watchdog require different integration from the current BQ24074 read-only status plan; it is not a pin-compatible swap. Compare only after measurement. Primary datasheet: https://www.ti.com/lit/ds/symlink/bq24190.pdf . If reusing status semantics, Zephyr's Apache 2.0 charger driver is the candidate reference: https://github.com/zephyrproject-rtos/zephyr/blob/main/drivers/charger/charger_bq24190.c . No charger IC, electrical schematic, board, battery or power path is hereby approved or verified.
+**Historical candidate comparison only (not selected over BQ24075):** TI BQ24190 has a switch-mode NVDC power-path topology and selectable nominal input current limit steps up to 3 A, subject to the actual ILIM, adapter, board thermals, and datasheet. Its charger registers and watchdog require different integration from the historical BQ24074 read-only status plan; it is not a pin-compatible swap. Compare only after measurement. Primary datasheet: https://www.ti.com/lit/ds/symlink/bq24190.pdf . If reusing status semantics, Zephyr's Apache 2.0 charger driver is the candidate reference: https://github.com/zephyrproject-rtos/zephyr/blob/main/drivers/charger/charger_bq24190.c . No charger IC, electrical schematic, board, battery or power path is hereby approved or verified.
 
-## November 12 research: switch-mode charger does not prove net charging
+## Historical November 12 research: switch-mode charger does not prove net charging
 
-TI [BQ24195](https://www.ti.com/product/BQ24195) is a switch-mode 1S power-path alternative to the existing linear [BQ24074](https://www.ti.com/product/BQ24074) candidate. The BQ24195 has programmable input current limits (up to 3 A), NTC and fault reporting, and battery supplement mode. Importantly, its own documentation states that after charge current falls to zero under excessive system load, the battery may **discharge to supplement the dock source**. Consequently neither PGOOD, a charger-present indication, nor the existence of a nominal charging state is evidence of positive signed battery current. This is an additional acceptance hazard, not a reason to switch the PCB without a measured power budget.
+TI [BQ24195](https://www.ti.com/product/BQ24195) is a historical switch-mode 1S power-path alternative to the legacy [BQ24074](https://www.ti.com/product/BQ24074) reference (both superseded by the frozen `BQ24075` architecture above). The BQ24195 has programmable input current limits (up to 3 A), NTC and fault reporting, and battery supplement mode. Importantly, its own documentation states that after charge current falls to zero under excessive system load, the battery may **discharge to supplement the dock source**. Consequently neither PGOOD, a charger-present indication, nor the existence of a nominal charging state is evidence of positive signed battery current. This is an additional acceptance hazard, not a reason to switch the PCB without a measured power budget.
 
-**Reuse decision:** keep the present WROOM read-only GPIOA dock interlock and Mac power-preflight ownership. Do not add an unreviewed I2C charger driver, substitute a BQ24195 module, or treat an upstream software driver as a certified charging design. The BQ24195 requires a different PCB, input-limit configuration, battery temperature circuit, board-level protection and power sequencing; an I2C status integration would also require an explicit existing bus owner and a reviewed driver license/version. TI datasheets are component specifications, not redistributable software licenses. Adafruit's [BQ24074 PCB design](https://github.com/adafruit/Adafruit-BQ24074-PCB) remains the existing open hardware reference, subject to its own repository license and exact board revision.
+**Reuse decision:** keep the present WROOM read-only GPIOA dock interlock and Mac power-preflight ownership. Do not add an unreviewed I2C charger driver, substitute a BQ24195 module, or treat an upstream software driver as a certified charging design. The BQ24195 requires a different PCB, input-limit configuration, battery temperature circuit, board-level protection and power sequencing; an I2C status integration would also require an explicit existing bus owner and a reviewed driver license/version. TI datasheets are component specifications, not redistributable software licenses. **Historical note:** Adafruit's [BQ24074 PCB design](https://github.com/adafruit/Adafruit-BQ24074-PCB) remains a non-selected open hardware reference alongside the frozen `BQ24075` candidate, subject to its own repository license and exact board revision.
 
 **Next independent electrical acceptance:** with a qualified protected 1S pack and a current-limited bench setup, measure signed pack current, dock input current, 5 V boost output, thermals and ripple simultaneously during camera/WiFi/audio peaks and a safe motor-disabled docked state. Repeat at low battery voltage, hot/cold NTC boundaries, unplug and brownout. A battery discharge reading while docked fails the claim of net charging even if PGOOD/CHG or I2C status appears favorable. Until measurements and a reviewed schematic exist, leave charging unqualified and the terminal contacts unpowered. This is source research only; no powered experiment or driver test was performed.
 
 
-## November 12 reusable charger alternative assessment: BQ24190, not an approved substitution
+## Historical November 12 reusable charger alternative assessment: BQ24190, not an approved substitution
 
-This comparison is a research gate, **not a wiring instruction or selection**. The existing BQ24074 design remains provisional and the contact supply must stay unpowered until independently qualified. A previous review conflated its 1.5 A programmable adapter input/charge limit with its separately specified OUT current. They are different ratings; neither proves sufficient delivered 5 V boost power or net battery charging under concurrent robot load.
+This historical comparison is a research gate, **not a wiring instruction or active selection**. The frozen source target above is `BQ24075` (superseding the older `BQ24074` baseline), and the contact supply must stay unpowered until independently qualified. A previous review conflated BQ24074's 1.5 A programmable adapter input/charge limit with its separately specified OUT current. They are different ratings; neither proves sufficient delivered 5 V boost power or net battery charging under concurrent robot load.
 
 | Candidate | Reusable upstream | Electrical and software implications | Decision |
 | --- | --- | --- | --- |
@@ -314,9 +317,9 @@ TI explains that BQ24190 dynamic power management first reduces charging current
 
 **Primary sources:** [TI BQ24074](https://www.ti.com/product/BQ24074), [TI BQ24190](https://www.ti.com/product/BQ24190), [Adafruit BQ24074 board guidance](https://learn.adafruit.com/adafruit-bq24074-universal-usb-dc-solar-charger-breakout), [Zephyr BQ24190 Apache-2.0 driver](https://github.com/zephyrproject-rtos/zephyr/blob/main/drivers/charger/charger_bq24190.c), [Linux GPL-2.0 reference driver](https://github.com/torvalds/linux/blob/master/drivers/power/supply/bq24190_charger.c). This assessment adds **no executable test**, electrical assembly or physical pass. Next source-level action: check the existing `power_preflight.py` inputs against the full measured current table before any candidate replacement.
 
-## November 12 instrumentation research: prove net pack current, not just dock status
+## Historical November 12 instrumentation research & opt-in shunt lab profiles (`esp32_full_shunt_lab`)
 
-The existing charging design already requires signed pack current. This review narrows the measurement implementation without choosing or wiring a charger. The [TI INA226](https://www.ti.com/product/INA226) is a bidirectional, single-channel 16-bit shunt monitor with 0 to 36 V common-mode range, configurable conversion/averaging and I2C telemetry. It can be evaluated for **measurement**, not charge authorization. Its register conversion cadence and shunt calibration must be logged alongside battery current polarity; a 5 V rail monitor cannot substitute for a pack-path measurement. A high-side shunt in a protected pack circuit changes impedance, heating and protection interactions, so location, resistor power, copper and safety must be reviewed by a qualified electrical reviewer before any wiring.
+The existing charging design already requires signed pack current. Current body firmware exposes this via opt-in `DESK_ROBOT_PACK_SHUNT_MOHM=5` profiles (`esp32_full_shunt_lab` for guarded steppers and `esp32_dc_integrated_lab` for experimental DC, both keeping `motor_cutoff=0` HOLD and exact Kelvin shunt/carrier qualification pending; default `esp32_full` and `esp32_dc_full` do not assert pack current). This review narrows the measurement implementation without choosing or wiring a charger. The [TI INA226](https://www.ti.com/product/INA226) is a bidirectional, single-channel 16-bit shunt monitor with 0 to 36 V common-mode range, configurable conversion/averaging and I2C telemetry. It can be evaluated for **measurement**, not charge authorization. Its register conversion cadence and shunt calibration must be logged alongside battery current polarity; a 5 V rail monitor cannot substitute for a pack-path measurement. A high-side shunt in a protected pack circuit changes impedance, heating and protection interactions, so location, resistor power, copper and safety must be reviewed by a qualified electrical reviewer before any wiring.
 
 | Reference | Reuse and license | Fit and limitation |
 | --- | --- | --- |
@@ -326,7 +329,7 @@ The existing charging design already requires signed pack current. This review n
 
 **Minimum evidence record per operating mode:** timestamp, charger input voltage/current, boosted 5 V voltage/current, battery terminal voltage and **signed battery current** (positive into pack, negative out of pack; normalize and record the calibrated instrument polarity to match the Mac dock evidence convention), ambient/charger/boost temperature, dock contact state, CHG/PGOOD state, and sensor acquisition freshness. Capture idle, camera/WiFi burst, full-duplex audio, stepper startup, servo loaded hold, low-pack-voltage and unplug/brownout. Report current measurement bandwidth and peak capture method: slow averaged I2C samples can miss servo inrush, so independently capture transient peaks with suitable instrumentation. Treat negative signed pack current while docked as battery supplement, not a charging success. Do not infer cell charge acceptance from voltage or GPIO alone.
 
-**Decision:** no new driver, charging enable, battery connection, or board selection is justified by this research. The existing power preflight and WROOM dock lockout remain the owners. Next integration step after real measurements is to record the calibrated shunt/polarity and worst-case transient data, then evaluate whether BQ24074 or a different protected power path can satisfy the complete robot's simultaneous loads. No tests or hardware trials were performed for this note.
+**Decision:** no new driver, charging enable, battery connection, or board selection is justified by this research. The existing power preflight, opt-in `esp32_full_shunt_lab`, and WROOM dock lockout remain the owners. Next integration step after real measurements is to record the calibrated shunt/polarity and worst-case transient data against the frozen `BQ24075` architecture and protected 1S circuit ([2026-11-17 circuit contract](2026-11-17-one-pet-protected-power-circuit.md)). No tests or hardware trials were performed for this note.
 
 ## 2026-12-04 Hardware & Cart Audit Decisions
 

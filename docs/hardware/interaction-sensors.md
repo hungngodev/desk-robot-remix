@@ -330,19 +330,12 @@ canceled movement. Local USB rearm requires two new upright conversions
 and healthy floor evidence, and still does not arm or resume old targets.
 
 **Default full firmware remains attitude-unqualified and motion-inert.**
-`code/firmware/body/src/main.cpp` calls
-`require_imu_attitude_guard(true)` for every full sensor build. It prints
-`WARN imu_attitude_unqualified wheels_locked` and rejects motion until the
-installed unit has measured calibration. Do not copy the host test values
-into production. For a physically measured assembly only, set
-`DESK_ROBOT_ATTITUDE_LIMITS_QUALIFIED=1` and provide all six required
-compile-time values: `DESK_ROBOT_UPRIGHT_ACCEL_X`,
-`DESK_ROBOT_UPRIGHT_ACCEL_Y`, `DESK_ROBOT_UPRIGHT_ACCEL_Z`,
-`DESK_ROBOT_UPRIGHT_PROJECTION_PERMILLE`,
-`DESK_ROBOT_ACCEL_MIN_NORM_RAW` and `DESK_ROBOT_ACCEL_MAX_NORM_RAW`.
-The boot guard validates a bounded raw norm and an upright projection of
-500 through 990 per mille; these are input sanity bounds and **not** a
-measured safe maximum tilt. Motor cutoff, power, charger, bumper, gripper
+`code/firmware/body/src/main.cpp` loads owner-bound IMU calibration from NVS
+on boot and prints `imu_setup_required` when uncalibrated, pointing to the
+local USB serial calibration sequence (`calimu`, `calimubounds`,
+`calimucommit` in [the IMU handling guide](../guides/imu-handling.md)).
+Writing NVS calibration requires fresh valid setup and invalidates prior
+calibration on write failure. Motor cutoff, power, charger, bumper, gripper
 and floor calibration gates still apply.
 
 For A11 qualification, disconnect drive power and record the exact MPU6050

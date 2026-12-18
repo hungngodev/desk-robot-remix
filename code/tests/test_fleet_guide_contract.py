@@ -143,3 +143,18 @@ def test_documented_device_id_collision_keys(device_id):
 def test_documented_non_mac_device_id_collision_keys():
     assert device_identity_key(" Sense-Pip ") == "sense-pip"
     assert device_identity_key("sensepip") != device_identity_key("sense-pip")
+
+
+def test_five_robots_guide_states_selected_stepper_profile_and_valid_links():
+    import re
+
+    from handbook_links import _assert_local_link
+
+    opening = GUIDE.read_text(encoding="utf-8").split("## ", 1)[0]
+    for token in ("28BYJ-48", "ULN2003", "esp32_full", "cutoff"):
+        assert token in opening
+    assert "not** selected" in opening or "not selected" in opening
+
+    for target in re.findall(r"\]\(([^)\n]+)\)", GUIDE.read_text(encoding="utf-8")):
+        if not target.startswith(("http://", "https://")):
+            _assert_local_link(GUIDE, target)
