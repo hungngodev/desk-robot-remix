@@ -81,7 +81,14 @@ def register_readonly_context_routes(
         if request.headers.get("x-desk-robot-tool-receipt") == "1" and owner is None:
             raise HTTPException(409, "Voice power tool turn identity unavailable")
         started = time.monotonic()
-        data = await coordinator().heads[robot_id].aux_status()
+        try:
+            data = await coordinator().heads[robot_id].aux_status()
+        except (HeadError, TimeoutError):
+            if owner is not None:
+                current_tool_context(
+                    owner, robot_id, "Voice power tool turn superseded during read"
+                )
+            raise
         elapsed_ms = (time.monotonic() - started) * 1000.0
         if owner is not None:
             # The result must still belong to BOTH the Mac cancellation

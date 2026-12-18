@@ -373,7 +373,11 @@ def _register_aux_route(
             return {"robot_id": robot_id, "available": False,
                     "reason": "No physical accessory telemetry adapter"}
         started_ns = monotonic_ns()
-        data = await getter()
+        try:
+            data = await getter()
+        except (HeadError, TimeoutError):
+            _require_current_voice_tool(request, robot_id, owner, current_tool_context)
+            raise
         elapsed_ms = (monotonic_ns() - started_ns) / 1_000_000
         _require_current_voice_tool(request, robot_id, owner, current_tool_context)
         _require_telemetry_identity(data, robot_id, "Auxiliary telemetry robot identity mismatch")
