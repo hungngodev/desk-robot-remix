@@ -887,11 +887,26 @@ def _documented_prior_spend_baseline(reference: dict | None = None) -> dict:
     }
 
 
+def _order_review_metadata(row: dict) -> dict:
+    metadata = row.get("order_review", {})
+    role = row.get("id", "plan")
+    if not isinstance(metadata, dict):
+        raise ValueError(f"{role}: order_review must be an object")
+    for field in ("selected_linked_decision", "cost_binding"):
+        if field in metadata and not isinstance(metadata[field], str):
+            raise ValueError(f"{role}: {field} must be a string")
+    for field in ("sourcing_blockers", "post_delivery_checks"):
+        items = metadata.get(field, [])
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            raise ValueError(f"{role}: {field} must be a list of strings")
+    return metadata
+
+
 def _order_review_source(selection: dict) -> dict:
     """Normalize published ordering evidence without manufacturing receipts."""
     source = copy.deepcopy(selection)
-    source["sourcing_blockers"] = list(source.get("sourcing_blockers", []))
-    source["post_delivery_checks"] = list(source.get("post_delivery_checks", []))
+    source.setdefault("sourcing_blockers", [])
+    source.setdefault("post_delivery_checks", [])
     source["listed_unit_price_usd"] = None
     exact = all(isinstance(source.get(key), str) and source[key].strip()
                 for key in ("vendor", "sku")) and _evidence_https_url(
@@ -907,6 +922,9 @@ def _order_review_source(selection: dict) -> dict:
         if not isinstance(quote, dict):
             raise ValueError("Ordering quote must be an object")
         if quote:
+            kind = quote.get("evidence_kind")
+            if kind is not None and not isinstance(kind, str):
+                raise ValueError("Ordering quote evidence_kind must be a string")
             raw_price = quote.get("unit_price_usd")
             value = (cents(raw_price, "ordering listing quote")
                      if raw_price is not None and raw_price != "" else None)
@@ -929,7 +947,7 @@ def _order_review_source(selection: dict) -> dict:
                 and observed_valid
                 and isinstance(quote.get("availability"), str)
                 and bool(quote["availability"].strip())
-                and quote.get("evidence_kind") in {
+                and kind in {
                     "manufacturer_listing",
                     "indexed_manufacturer_listing",
                     "seller_listing",
@@ -1052,12 +1070,16 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
     parent purchase; power/adapter/transistor children add only their component.
     Listing prices never enter the signed cost ledger.
     """
-    contract = plan.get("order_review", {})
+    contract = _order_review_metadata(plan)
     if (contract.get("scope") != "one_robot_one_dock_one_shared_station"
             or contract.get("selected_motor_variant") != "stepper"
             or contract.get("fuel_gauge_count") != 1
             or type(contract.get("budget_change_approved")) is not bool):
         raise ValueError("Missing approved first-unit ordering design")
+    if not isinstance(contract.get("reviewed_on"), str):
+        raise ValueError("Ordering plan requires a reviewed_on string")
+    if "post_delivery_checks" not in contract:
+        raise ValueError("Ordering plan requires post_delivery_checks")
     if report.get("fleet_robots") != 5 or report.get("room_stations") != 1:
         raise ValueError("Ordering review requires the canonical five-pet plan")
     linked_plan = {row["id"]: row for row in plan["linked_subassemblies"]}
@@ -1075,11 +1097,11 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
                         and part.get("purchase_status") == "conditional_optional")
             if optional:
                 target = 0
-            metadata = part.get("order_review", {})
+            metadata = _order_review_metadata(part)
             binding = metadata.get("selected_linked_decision")
             if binding is not None:
                 linked = linked_plan.get(binding, {})
-                metadata = linked.get("order_review", {})
+                metadata = _order_review_metadata(linked)
                 if (linked.get("parent_role") != ident
                         or metadata.get("cost_binding") != "parent"):
                     if not (optional and metadata.get("cost_binding") == "none"):
@@ -1120,7 +1142,7 @@ def first_robot_order_review(plan: dict, report: dict) -> dict:
     decisions = []
     for ident, (parent, fleet_units) in SUPPLEMENTAL_DECISIONS.items():
         detail = linked_plan[ident]
-        source = _order_review_source(detail.get("order_review", {}))
+        source = _order_review_source(_order_review_metadata(detail))
         binding = source.get("cost_binding")
         if binding not in {"parent", "additional_component", "none"}:
             raise ValueError("Unresolved linked ordering cost binding: " + ident)
@@ -3748,10 +3770,15 @@ def main() -> int:
         print(render_csv(report), end="")
     elif args.format == "markdown":
         print(render_markdown(report), end="")
-    elif args.format == "order-review-json":
-        print(json.dumps(first_robot_order_review(plan, report), indent=2))
-    elif args.format == "order-review-markdown":
-        print(render_first_robot_order_review(first_robot_order_review(plan, report)), end="")
+    elif args.format in ("order-review-json", "order-review-markdown"):
+        try:
+            review = first_robot_order_review(plan, report)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.format == "order-review-json":
+            print(json.dumps(review, indent=2))
+        else:
+            print(render_first_robot_order_review(review), end="")
     elif args.format == "first-robot-json":
         print(json.dumps(first_robot_projection(report), indent=2))
     elif args.format == "first-robot-markdown":
