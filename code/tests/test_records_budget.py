@@ -634,6 +634,32 @@ def test_actual_wroom_stepper_wiring_has_unique_boot_safe_pins():
     assert (one("kUartRx", pins), one("kUartTx", pins)) == (16, 17)
 
 
+@pytest.mark.parametrize(("raw", "reason"), [
+    (None, "full-feature-plan.json"),
+    ("{", "canonical plan JSON is invalid"),
+    ('{"target_robots":5,"target_robots":5}', "duplicate object key"),
+    ('{"target_robots":5}', "Missing part ledger"),
+])
+def test_default_budget_cli_rejects_invalid_plan(tmp_path, monkeypatch, capsys, raw, reason):
+    import runpy
+
+    script = ROOT / "scripts/check_budget.py"
+    monkeypatch.syspath_prepend(str(script.parent))
+    import procurement_release
+
+    plan = tmp_path / "full-feature-plan.json"
+    if raw is not None:
+        plan.write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(procurement_release, "PLAN", plan)
+    monkeypatch.setattr(sys, "argv", [str(script)])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(script), run_name="__main__")
+    assert exc.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert reason in err and "Traceback" not in err
+
+
 def test_default_budget_cli_uses_canonical_first_unit_not_historical_bom():
     import subprocess
     import sys
