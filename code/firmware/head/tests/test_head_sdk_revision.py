@@ -122,6 +122,33 @@ def test_head_build_uses_pinned_component_lock(head_build, existing_lock):
     assert local.read_bytes() == canonical.read_bytes()
 
 
+@pytest.mark.parametrize("change", ["rewrite", "remove"])
+@pytest.mark.parametrize("build_exit", [0, 7])
+def test_head_build_checks_component_lock_after_success(head_build, change, build_exit):
+    code, build, _ = head_build
+    local = build / "dependencies.lock"
+    mutation = (
+        "lock.write_text('resolved\\n')" if change == "rewrite" else "lock.unlink()"
+    )
+    (build / "scripts/build.py").write_text(
+        "from pathlib import Path\n"
+        "lock = Path(__file__).resolve().parents[1] / 'dependencies.lock'\n"
+        "print('BUILD_RAN')\n"
+        f"{mutation}\n"
+        f"raise SystemExit({build_exit})\n"
+    )
+
+    result = run_build(code)
+    assert "BUILD_RAN" in result.stdout
+    assert result.returncode == (build_exit or 1)
+    assert ("Build dependency lock changed" in result.stderr) == (build_exit == 0)
+    if change == "rewrite":
+        assert local.read_text() == "resolved\n"
+    else:
+        assert not local.exists()
+    assert (code / "firmware/head/dependencies.lock").read_text() == "locked\n"
+
+
 def test_head_build_rejects_changed_component_lock_without_overwriting(head_build):
     code, build, _ = head_build
     local = build / "dependencies.lock"

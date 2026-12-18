@@ -77,3 +77,8 @@ else
   fi
 fi
 python "$build_root/scripts/build.py" "${build_args[@]}" ${passthrough[@]+"${passthrough[@]}"}
+
+if ! cmp -s firmware/head/dependencies.lock "$build_root/dependencies.lock"; then
+  echo "Build dependency lock changed or went missing during the build; inspect it before using the output." >&2
+  exit 1
+fi
