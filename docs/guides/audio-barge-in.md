@@ -75,18 +75,27 @@ capture and synchronized device logs are still required for physical proof.
 
 Each human row also supplies measured monotonic timestamps, in order:
 `human_onset_ms`, `vad_arrival_ms`, `abort_dispatch_ms`,
-`head_queue_clear_ms`, `i2s_stop_ms`, `audible_stop_ms`. Use one common
-monotonic trial clock rebased before numeric conversion; its floating-point
-spacing must not exceed 0.001 ms. Reject an audible stop timestamp equal to
-speech onset: an interruption must have positive measured elapsed time.
-Clock alignment still requires synchronized external evidence. Record
+`head_queue_clear_ms`, `i2s_stop_ms`, `audible_stop_ms`. Align all human rows
+to one measured monotonic clock across the entire JSONL (all 40 attempts
+when testing both distances). Subtract the same origin before converting
+timestamps to milliseconds. Never reset it per attempt or distance, or add
+offsets to hide overlap. Floating-point spacing must not exceed 0.001 ms.
+Keep synchronized external evidence of clock alignment.
+
+Onsets must be unique and each audible stop must follow its onset. JSONL
+row order does not matter: sorted by onset, each attempt must start strictly
+after the previous audible stop, even across distances. Synthetic example
+(onset, stop in ms): `(0, 200)` then `(1000, 1200)` are separate; a second
+onset of `0` reuses the first, and `200` touches its stop. Both are rejected.
+
+Record
 `new_utterance_captured`, `new_intent_correct`,
 `utterance_beginning_intelligible`, and
 `obsolete_audio_never_resumed` as booleans. A claim of correct new intent
 requires actual retained speech at its start. The robot-only row records
 `duration_seconds` of at least 600, nonnegative integer
 `self_interruptions`, and the exact same `robot_id`, `firmware_commit`,
-`audio_config_id`, and `mic_speaker_placement_id` as the twenty human
+`audio_config_id`, and `mic_speaker_placement_id` as all human
 trials. A control from another robot or mounting configuration is invalid.
 The ten-minute `kind: robot_only` control must additionally report
 finite `robot_speech_seconds` covering the **first 600 seconds** of the
