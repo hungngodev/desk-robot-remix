@@ -87,14 +87,44 @@ def test_duplicate_summary_count_is_rejected(tmp_path):
         ledger.validate_canonical_ledger(tmp_path, zero_score)
 
 
-def test_check_trials_canonical_cli_uses_strict_ledger(tmp_path):
+@pytest.fixture
+def trial_cli(tmp_path):
     scripts = tmp_path / "code/scripts"
     scripts.mkdir(parents=True)
     for name in ("check_trials.py", "physical_trial_ledger.py"):
         shutil.copyfile(SCRIPT.parent / name, scripts / name)
+    return [sys.executable, str(scripts / "check_trials.py")]
+
+
+@pytest.mark.parametrize(("name", "contents", "detail"), [
+    ("private-marker.csv", None, "trial input"),
+    ("physical-trials.csv", b'notes\n"private-marker', "CSV"),
+    ("physical-trials.csv", b"wrong\n", "schema mismatch"),
+    ("physical-trials.csv", b"\xff", "UTF-8"),
+    ("manifest.json", b'{"private-marker":', "JSON"),
+    ("physical-current-run.json", b'{"private-marker":', "JSON"),
+    ("physical-current-run.json", b"{}", "selector"),
+    ("physical-current-run.json", b'{"private-marker":1,"private-marker":2}', "selector"),
+])
+def test_trial_cli_invalid_input_never_prints_a_score(tmp_path, trial_cli, name, contents, detail):
+    path = write_ledger(tmp_path).parents[1] / name
+    command = [*trial_cli, "--require-pass"]
+    if contents is None:
+        command.extend(["--file", str(path)])
+    else:
+        path.write_bytes(contents)
+    if name == "manifest.json":
+        command.extend(["--run-manifest", str(path)])
+    result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert detail in result.stderr
+    assert "Traceback" not in result.stderr and "private-marker" not in result.stderr
+
+
+def test_check_trials_canonical_cli_uses_strict_ledger(tmp_path, trial_cli):
     path = write_ledger(tmp_path)
-    command = [sys.executable, str(scripts / "check_trials.py")]
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    result = subprocess.run(trial_cli, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["physical_trial_count"] == 0
     csv_path = path.parents[1] / "physical-trials.csv"
@@ -102,8 +132,9 @@ def test_check_trials_canonical_cli_uses_strict_ledger(tmp_path):
     row["notes"] = "simulated trial"
     with csv_path.open("a", newline="", encoding="utf-8") as stream:
         csv.DictWriter(stream, fieldnames=ledger.COLUMNS).writerow(row)
-    result = subprocess.run(command, capture_output=True, text=True, check=False)
-    assert result.returncode != 0
+    result = subprocess.run(trial_cli, capture_output=True, text=True, check=False)
+    assert result.returncode == 2
+    assert not result.stdout and "Traceback" not in result.stderr
     assert "Nonphysical trial provenance: notes" in result.stderr
 
 
@@ -118,7 +149,8 @@ def test_external_fixture_cannot_bind_physical_manifest(tmp_path):
          str(path.parents[1] / "physical-trials.csv"), "--run-manifest", str(manifest)],
         capture_output=True, text=True, check=False,
     )
-    assert result.returncode != 0
+    assert result.returncode == 2
+    assert not result.stdout and "Traceback" not in result.stderr
     assert "Nonphysical trial provenance: notes" in result.stderr
 
 
@@ -696,11 +728,7 @@ def test_a08_canonical_ledger_rejects_stale_digest_mismatches_and_unarchived_run
         ledger.validate_canonical_ledger(dup_dir, check_trials.summarize)
 
 
-def test_a08_canonical_cli_cannot_bypass_physical_current_run_selector(tmp_path):
-    scripts = tmp_path / "code/scripts"
-    scripts.mkdir(parents=True)
-    for name in ("check_trials.py", "physical_trial_ledger.py"):
-        shutil.copyfile(SCRIPT.parent / name, scripts / name)
+def test_a08_canonical_cli_cannot_bypass_physical_current_run_selector(tmp_path, trial_cli):
     old_pass = _real_run_rows(
         run_id="run-a5-001", assembly_id="pet1-revA",
         firmware="wroom-rev1", calibration="jaw-cal-1",
@@ -728,10 +756,11 @@ def test_a08_canonical_cli_cannot_bypass_physical_current_run_selector(tmp_path)
     )
     # Default canonical run uses physical-current-run.json and FAILS --require-pass.
     res = subprocess.run(
-        [sys.executable, str(scripts / "check_trials.py"), "--robot", "robot-01", "--require-pass"],
+        [*trial_cli, "--robot", "robot-01", "--require-pass"],
         capture_output=True, text=True, check=False,
     )
-    assert res.returncode != 0
+    assert res.returncode == 1
+    assert res.stderr == "Physical trial target has not been met.\n"
     cli_report = json.loads(res.stdout)
     assert cli_report["physical_acceptance_pass"] is False
     # Exact CLI output matches validate_canonical_ledger verbatim.
@@ -743,12 +772,12 @@ def test_a08_canonical_cli_cannot_bypass_physical_current_run_selector(tmp_path)
     # Passing --run-id run-a5-001 against canonical CSV cannot bypass physical-current-run.json.
     bypass = subprocess.run(
         [
-            sys.executable, str(scripts / "check_trials.py"),
-            "--robot", "robot-01", "--run-id", "run-a5-001", "--require-pass",
+            *trial_cli, "--robot", "robot-01", "--run-id", "run-a5-001", "--require-pass",
         ],
         capture_output=True, text=True, check=False,
     )
-    assert bypass.returncode != 0
+    assert bypass.returncode == 2
+    assert not bypass.stdout and "Traceback" not in bypass.stderr
     assert "disagrees with current-run selector" in bypass.stderr
 
 
