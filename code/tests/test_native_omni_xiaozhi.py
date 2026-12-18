@@ -5006,13 +5006,13 @@ async def test_native_completed_head_audio_enqueues_only_source_labeled_sent_tex
     session._native_output_words["native_1"] = {
         "spoken": "Do you want to play a game?"
     }
-    session._native_audio_sent("native_1", 0)
+    session._native_audio_sent("native_1", 0, direct_reply=False)
     _, native_text, _ = session._spoken_queue.get_nowait()
     assert native_text == "Do you want to play a game?"
     assert len(session._tool_dialogue) == 2
     session._native_output_words["old_native"] = {"text": "obsolete"}
-    session._native_audio_sent("old_native", 1)
-    assert session._spoken_queue.empty()
+    session._native_audio_sent("old_native", 1, direct_reply=True)
+    assert session._spoken_queue.empty() and len(session._tool_dialogue) == 2
 
 
 @pytest.mark.parametrize("status", [200, 403])
@@ -6389,6 +6389,7 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
     packets = []
     async def state(name, gen, *, response_id=None):
         states.append(name)
+        session._direct_reply_active = name == "start"
     async def send_opus(chunk, gen, *, response_id=None):
         packets.append(chunk)
         return True
@@ -6448,6 +6449,90 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
         session.closed = True
         playing.cancel()
         await asyncio.gather(playing, return_exceptions=True)
+
+
+async def test_native_passive_audio_is_not_paired_with_last_human_question(native, monkeypatch):
+    module, bridge = native
+    bridge.active_idle_speech_robots = lambda: frozenset()
+    conn, sent = connection()
+    bridge.connections[conn.device_id] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = session._live_transcript_enabled = True
+    module._sessions[conn.device_id] = session
+    committed = asyncio.Event()
+
+    async def send(event):
+        if event["type"] == "input_audio_buffer.commit":
+            committed.set()
+
+    session._send = send
+    starts = []
+    original_state = session._send_device_state
+
+    async def state(name, generation, **kwargs):
+        accepted = await original_state(name, generation, **kwargs)
+        if name == "start":
+            starts.append((kwargs["response_id"], accepted, session._direct_reply_active))
+        return accepted
+
+    session._send_device_state = state
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: SimpleNamespace(encode=lambda *_: b"synthetic-opus"),
+        APPLICATION_AUDIO="audio",
+    ))
+
+    async def output(rid, words, count):
+        class ModelSocket:
+            async def __aiter__(self):
+                for event in [
+                    {"type": "response.created", "response_id": rid,
+                     "response": {"id": rid, "metadata": {"duplex_event": {"epoch": 0}}}},
+                    {"type": "response.output_audio_transcript.delta",
+                     "response_id": rid, "delta": words},
+                    {"type": "response.output_audio.delta", "response_id": rid,
+                     "format": "pcm16", "sample_rate_hz": 24000, "metadata": {"epoch": 0},
+                     "delta": base64.b64encode(bytes(4800)).decode()},
+                    {"type": "response.done", "response_id": rid},
+                ]:
+                    yield SimpleNamespace(
+                        type=module.aiohttp.WSMsgType.TEXT, data=json.dumps(event),
+                    )
+
+        session._socket = ModelSocket()
+        await session._receive_model()
+        async with asyncio.timeout(1):
+            while len(session._tool_dialogue) != count:
+                await asyncio.sleep(0)
+
+    mic = asyncio.create_task(session._send_mic())
+    player = asyncio.create_task(session._play())
+    try:
+        session.queue_mic(bytes(2560), True)
+        session.queue_mic(bytes(9600), False)
+        await asyncio.wait_for(committed.wait(), 1)
+        async with asyncio.timeout(1):
+            while session._user_was_talking:
+                await asyncio.sleep(0)
+        question = "Tell me a joke."
+        session._bind_native_audio_commit({"item_id": "human", "event": {"turn_id": 0}})
+        await session._receive_asr({"item_id": "human", "transcript": question})
+        await output("direct", "Here's a joke.", 1)
+        await output("passive", "I like how quiet it is now.", 2)
+        assert starts == [("direct", True, True), ("passive", True, False)]
+        assert sum(isinstance(packet, bytes) for packet in sent) >= 2
+        assert [entry[1:] for entry in session._tool_dialogue] == [
+            (question, "Here's a joke.", ""), ("", "I like how quiet it is now.", ""),
+        ]
+        context = session._tool_dialogue_context(module.time.monotonic())
+        assert context.count(question) == 1 and "I like how quiet it is now." in context
+        assert "playback unverified" in context
+    finally:
+        mic.cancel()
+        player.cancel()
+        await asyncio.gather(mic, player, return_exceptions=True)
 
 
 async def test_second_asr_clause_same_human_turn_survives_native_audio_fence(

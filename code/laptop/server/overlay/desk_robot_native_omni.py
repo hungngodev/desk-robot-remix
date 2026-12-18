@@ -1956,15 +1956,15 @@ class NativeOmniSession:
             dialogue = candidate
         return dialogue
 
-    def _native_audio_sent(self, response_id: str, generation: int) -> None:
+    def _native_audio_sent(self, response_id: str, generation: int, *, direct_reply: bool) -> None:
         data = self._native_output_words.pop(response_id, None)
         if self.closed or generation != self._generation:
             return
         spoken = (data.get("spoken") or data.get("text", "")) if data else ""
         text = " ".join(spoken[:280].split())
+        question = self._last_human_transcript[:180] if direct_reply and text else ""
         self._tool_dialogue.append((
-            time.monotonic(), self._last_human_transcript[:180] if text else "",
-            text if len(spoken) <= 280 else "", "",
+            time.monotonic(), question, text if len(spoken) <= 280 else "", "",
         ))
         if text:
             self._queue_sent_text(response_id, text[:200])
@@ -3547,6 +3547,8 @@ class NativeOmniSession:
                             )
                         sent_audio = delivered or sent_audio
                         fully_sent = fully_sent and delivered
+                    # The confirmed STOP clears the direct-reply latch.
+                    direct_reply = self._direct_reply_active
                     stop_sent = await self._send_device_state("stop", generation)
                     if (not self._audio_response_current(response_id, generation)
                             and generation == self._generation):
@@ -3563,7 +3565,9 @@ class NativeOmniSession:
                                 self._tool_audio_sent(current_response, generation)
                                 self.native_tool_audio_sent += 1
                             else:
-                                self._native_audio_sent(current_response, generation)
+                                self._native_audio_sent(
+                                    current_response, generation, direct_reply=direct_reply,
+                                )
                         else:
                             self._tool_reply_pending.pop(current_response, None)
                             self._native_output_words.pop(current_response, None)
