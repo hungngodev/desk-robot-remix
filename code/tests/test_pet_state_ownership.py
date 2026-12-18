@@ -356,6 +356,77 @@ def _cap_aux_packet(robot_id: str, boot_id: int) -> dict:
     return pkt
 
 
+async def test_proactive_aux_epoch_cap_applies_before_peripheral_selection(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from desk_robot.aux import validate_aux
+    from desk_robot.multimodal import CameraFrameHub
+
+    pet = _controller(tmp_path)
+    robot, peer = "robot-01", "robot-02"
+    pet.settings.mode = "hardware"
+    pet.settings.voice_vision_tools_enabled = True
+    hub = CameraFrameHub(list(pet.states))
+    pet.multimodal = SimpleNamespace(hub=hub)
+
+    def supply(boot, *, target=robot, climate=False, gesture=False, nfc=False):
+        packet = _cap_aux_packet(target, boot)
+        packet["proximity"]["valid"] = gesture
+        if climate:
+            packet["climate"].update(seq=1, age_ms=10)
+        if nfc:
+            packet["nfc"] = {"v": True, "t": 12, "e": 5, "s": 1}
+
+        async def read():
+            return validate_aux(packet, target)
+
+        pet.heads[target] = SimpleNamespace(aux_status=read)
+
+    try:
+        for boot in range(1, 129):
+            supply(boot, climate=True)
+            await pet._proactive_tool_receipt(robot, "aux_status")
+        supply(129, gesture=True)
+        assert "proximity" in (await pet._proactive_tool_receipt(robot, "aux_status"))["data"]
+        assert pet._proactive_aux_active_boot[robot] == 128
+        assert pet._proactive_aux_retired_boots[robot] == set(range(1, 128))
+
+        history = []
+
+        async def inspect():
+            return await pet._execute_proactive_inspect(
+                robot, pet.states[robot], "aux_status", history,
+                model_context_permitted=lambda: True,
+            )
+
+        supply(129, climate=True)
+        assert "sht41" in (await inspect())["data"]
+        prior = list(hub.tool_history[robot])
+        assert prior
+        history.clear()
+        for boot in (1, 128, 130):
+            for labels in (
+                {"gesture": True}, {"nfc": True},
+                {"gesture": True, "nfc": True, "climate": True},
+            ):
+                supply(boot, **labels)
+                await inspect()
+        for message in history:
+            if message["role"] == "tool":
+                assert json.loads(message["content"]).get("available") is False
+        assert list(hub.tool_history[robot]) == prior
+        assert pet._proactive_aux_cursors == {(robot, "climate"): (129, 1)}
+        assert pet._proactive_aux_retired_boots[robot] == set(range(1, 129))
+        supply(129, nfc=True)
+        assert (await inspect())["data"] == {"nfc": {"event_count": 5}}
+        supply(130, target=peer, climate=True)
+        assert "sht41" in (await pet._proactive_tool_receipt(peer, "aux_status"))["data"]
+        assert pet._proactive_aux_active_boot == {robot: 129, peer: 130}
+    finally:
+        await pet.close()
+
+
 async def test_pet_state_snapshots_are_immutable_and_feed_api_policy(
     tmp_path, monkeypatch,
 ):
