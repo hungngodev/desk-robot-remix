@@ -2400,7 +2400,13 @@ class PetController:
         # safety authority or mandatory speech response is introduced.
         attention = getattr(self, "attention", None)
         if attention is not None:
-            if detail is not None:
+            if kind in {"handling_tilt", "handling_shake"} and received_continuous_at is not None:
+                # The body batch may publish the edge after an awaited fault or write.
+                attention.sensor(
+                    robot_id, kind, received_at, detail=detail,
+                    continuous_at=received_continuous_at,
+                )
+            elif detail is not None:
                 try:
                     attention.sensor(robot_id, kind, received_at, detail=detail)
                 except TypeError:
