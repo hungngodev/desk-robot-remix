@@ -149,18 +149,18 @@ class SideRangeEvents:
         # Hardware conversion sequence can advance independently of Mac time.
         # A receive-clock rollback must discard prior near/far votes.
         if self.last_receive_at is not None and now < self.last_receive_at:
-            self._reset()
+            self.reset_votes()
             self.last_receive_at = now
             return []
         self.last_receive_at = now
         # Changing a measured threshold is not a physical object arrival.
         # Start a new baseline instead of interpreting the same range twice.
         if self.threshold_mm != near_mm:
-            self._reset()
+            self.reset_votes()
             self.threshold_mm = near_mm
         data = body.get("side_ranges") if isinstance(body, dict) else None
         if not isinstance(data, dict):
-            self._reset()
+            self.reset_votes()
             return []
         present, valid = data.get("present_mask"), data.get("valid_mask")
         distances, ages = data.get("mm"), data.get("age_ms")
@@ -174,7 +174,7 @@ class SideRangeEvents:
                     or imu["boot_id"] != boot_id):
                 # Hardware autonomy requires one consistent physical WROOM
                 # source for side ranging and the existing IMU status.
-                self._reset()
+                self.reset_votes()
                 return []
         if (type(present) is not int or type(valid) is not int
                 or not 0 <= present <= 7 or not 0 <= valid <= 7
@@ -192,7 +192,7 @@ class SideRangeEvents:
                            for t in sample_times)
                     or type(boot_id) is not int or not 1 <= boot_id <= 0xffffffff
                 ))):
-            self._reset()
+            self.reset_votes()
             return []
 
         # Current WROOM frames carry physical acquisition time and per-boot
@@ -211,10 +211,10 @@ class SideRangeEvents:
                     # by one small integer per actual distinct observed boot;
                     # only the explicit owner lifecycle can retire the tracker.
                     self.retired_boot_ids.add(self.active_boot_id)
-                self._reset(new_boot=True)
+                self.directions = [Direction() for _ in self.directions]
                 self.active_boot_id = boot_id
         elif self.active_boot_id is not None:
-            self._reset()
+            self.reset_votes()
             return []
 
         results: list[tuple[str, int]] = []
@@ -284,10 +284,8 @@ class SideRangeEvents:
                     results.append((name, distances[i]))
         return results
 
-    def _reset(self, *, new_boot: bool = False) -> None:
-        # Reset votes, not same-boot acquisition history. Only a new boot
-        # can start a different WROOM conversion clock.
+    def reset_votes(self) -> None:
+        """Discard proximity votes without restarting the WROOM acquisition clock."""
         self.directions = [
-            Direction(previous_sample_ms=None if new_boot else track.previous_sample_ms)
-            for track in self.directions
+            Direction(previous_sample_ms=track.previous_sample_ms) for track in self.directions
         ]

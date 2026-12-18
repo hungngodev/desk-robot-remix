@@ -3588,7 +3588,7 @@ class PetController:
         state = self.states[robot.id]
         path = getattr(robot, "side_calibration", None)
         if path is None:
-            state.side_events = SideRangeEvents()
+            state.side_events.reset_votes()
             return None
         try:
             raw_text = path.read_text(encoding="utf-8")
@@ -3599,6 +3599,7 @@ class PetController:
             else:
                 calibration = SideRangeCalibration.load(path)
                 self._side_calibrations[robot.id] = (path, digest, calibration)
+                state.side_events.reset_votes()
             calibration.verify_ready(
                 robot_id=robot.id,
                 head_device_id=getattr(robot, "device_id", None) or None,
@@ -3613,7 +3614,7 @@ class PetController:
                 )
         except (OSError, UnicodeError, ValueError) as exc:
             state.last_error = f"Side calibration rejected: {type(exc).__name__}"
-            state.side_events = SideRangeEvents()
+            state.side_events.reset_votes()
             return None
         return calibration.side_near_threshold_mm
 
