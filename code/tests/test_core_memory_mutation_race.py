@@ -16,7 +16,8 @@ from desk_robot.api_memory_routes import (
     register_memory_routes,
 )
 from desk_robot.memory import CoreMemoryMutationSuperseded, MemoryStore
-from fastapi import FastAPI
+from desk_robot.memory_worker import MemoryAdmissionController
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 
@@ -235,6 +236,52 @@ def test_cancelled_dispatched_memory_edit_still_retracts_prompt(
         assert store.get_episode("robot-02", event_id).summary == "peer episode"
 
     asyncio.run(run())
+
+
+async def test_rejected_edit_cannot_supersede_an_admitted_write(settings, tmp_path):
+    robot, slot = "robot-01", "favorite_color"
+    store = MemoryStore(tmp_path, [robot])
+    admission = MemoryAdmissionController(reserved_required_slots=1)
+    edit = _create_memory_mutation_runner(settings, admission_getter=lambda: admission)
+    entered, release = Event(), Event()
+    invalidated = []
+
+    def delayed_put(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return store.set_core_fact(*args, **kwargs)
+
+    def invalidate():
+        invalidated.append(True)
+
+    reserve = store.reserve_core_fact_mutation
+    first = asyncio.create_task(
+        edit(reserve, delayed_put, robot, slot, "red", invalidate=invalidate)
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        with pytest.raises(HTTPException) as rejected:
+            await asyncio.wait_for(
+                edit(reserve, store.forget_core_fact, robot, slot, invalidate=invalidate),
+                timeout=2,
+            )
+        assert rejected.value.status_code == 503
+        assert edit.has_pending(robot)
+        release.set()
+        assert await first
+        assert store.core_facts(robot)[0].value == "red"
+        assert invalidated == [True]
+
+        # Re-registering routes does not reset the controller's receipt cache.
+        next_edit = _create_memory_mutation_runner(settings, admission_getter=lambda: admission)
+        assert await next_edit(reserve, store.forget_core_fact, robot, slot, invalidate=invalidate)
+        assert not store.core_facts(robot)
+        assert invalidated == [True, True]
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        await admission.seal_and_drain()
+        admission.close()
 
 
 @pytest.mark.parametrize("creation_fails", [True, False])
