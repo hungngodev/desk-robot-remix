@@ -12746,8 +12746,13 @@ async def test_native_omni_sessions_isolate_pets_and_keep_voice_identity_unquali
 
 @pytest.mark.parametrize("completed_tool", [False, True])
 @pytest.mark.parametrize("stale_final", [False, True])
+@pytest.mark.parametrize(("spoken", "reply_expected"), [
+    ("actually wait", False),
+    ("actually hold on", False),
+    ("actually tell me more", True),
+])
 async def test_native_late_overlap_correction_fences_previous_tools(
-    native, monkeypatch, completed_tool, stale_final,
+    native, monkeypatch, completed_tool, stale_final, spoken, reply_expected,
 ):
     from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
 
@@ -12821,7 +12826,7 @@ async def test_native_late_overlap_correction_fences_previous_tools(
             {"type": "input_audio_buffer.committed", "item_id": "correction",
              "event": {"turn_id": 0}},
             {"type": "conversation.item.input_audio_transcription.completed",
-             "item_id": "correction", "transcript": "actually wait"},
+             "item_id": "correction", "transcript": spoken},
         ]
         events.append(events[-1])  # A duplicate final cannot consume the candidate twice.
 
@@ -12836,7 +12841,7 @@ async def test_native_late_overlap_correction_fences_previous_tools(
 
         session._socket = ModelSocket()
         await session._receive_model()
-        assert session._last_human_transcript == ("" if stale_final else "actually wait")
+        assert session._last_human_transcript == ("" if stale_final else spoken)
         assert module._overlap_arbiter.resolve(key, now=100.7) == (
             "backchannel" if stale_final else "interrupt", False,
         )
@@ -12845,6 +12850,7 @@ async def test_native_late_overlap_correction_fences_previous_tools(
             assert sent == []
         else:
             assert session._readonly_turn == 1
+            assert session._direct_reply_available is reply_expected
             assert await scheduler.await_retired("old")
             assert scheduler.result("old") is None or completed_tool
             assert not scheduler.can_publish_context(

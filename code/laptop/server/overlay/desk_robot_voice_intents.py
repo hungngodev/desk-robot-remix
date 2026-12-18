@@ -147,7 +147,7 @@ def withdraws_readonly_request(
         return True
     return re.fullmatch(
         r"(?:stop(?: (?:talking|speaking|singing|moving))?|hush|shush|be quiet|"
-        r"wait(?: a (?:second|minute|moment))?|hold on)(?:[, ]+please)?",
+        r"(?:actually )?(?:wait(?: a (?:second|minute|moment))?|hold on))(?:[, ]+please)?",
         polite,
     ) is not None
 
