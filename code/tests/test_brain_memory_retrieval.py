@@ -1037,3 +1037,56 @@ def test_search_isolates_malformed_persisted_sqlite_rows_and_preserves_provenanc
     assert by_id["valid_own"].witnessed is True
     assert by_id["valid_peer"].witnessed is False
     assert by_id["peer_claim_spoof"].witnessed is False
+
+
+@pytest.mark.parametrize("entrypoint", ["voice", "proactive"])
+def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entrypoint):
+    from functools import partial
+
+    from desk_robot.proactive_brain import execute_extended_proactive_tool
+
+    settings.voice_memory_tools_enabled = True
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings)) as client:
+        runtime = client.app.state.runtime
+        now = time.time()
+        samples = (
+            ("latest", "The silver lanyard was coiled next to the handle inside locker 1."),
+            ("older", "The silver lanyard was coiled next to the handle inside locker 11."),
+            ("repeat", "The silver lanyard is coiled next to the handle inside locker #1."),
+            ("bag", "The silver lanyard lay inside a blue bag."),
+            ("hook", "I put the silver lanyard on a hook."),
+            ("car", "The car once had a silver lanyard."),
+            ("pocket", "Someone has the silver lanyard in their pocket."),
+            ("table", "We photographed a silver lanyard on the table."),
+            ("studio", "A silver lanyard fell behind the heater in the studio."),
+        )
+        for index, (event_id, summary) in enumerate(samples):
+            assert runtime.memory.remember(
+                "robot-01", event_id, summary, kind="heard_human",
+                source_robot="robot-01", witnessed=True, observed_at=now - 20 - index,
+                confidence=.98 if index < 3 else .2,
+            )
+
+        def recall(query):
+            if entrypoint == "proactive":
+                receipt = client.portal.call(partial(
+                    execute_extended_proactive_tool, runtime.pet, "robot-01", "memory_recall",
+                    query_hint=query,
+                ))
+                return receipt["data"]["memory_recall"]["episodes"]
+            response = client.get(
+                "/v1/pet/robot-01/voice-context", headers=headers, params={"query": query},
+            )
+            assert response.status_code == 200
+            return response.json()["memories"]
+
+        assert [row["event_id"] for row in recall("locker 11")] == ["older"]
+        assert [row["event_id"] for row in recall("locker 1")] == ["latest", "repeat"]
+        assert recall("violin") == []
+
+        rows = recall("silver lanyard")
+        assert [row["event_id"] for row in rows[:2]] == ["latest", "older"]
+        assert rows[0]["observed_at"] > rows[1]["observed_at"]
+        assert len(rows) == (3 if entrypoint == "proactive" else 6)
+        assert "repeat" not in [row["event_id"] for row in rows]

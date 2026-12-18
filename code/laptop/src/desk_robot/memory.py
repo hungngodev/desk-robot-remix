@@ -415,12 +415,13 @@ def _diversify_ranked_memories(
     if len(ranked) <= limit:
         return [memory for _, memory in ranked]
     selected: list[Memory] = []
-    by_negation_count: dict[int, list[str]] = {}
+    by_evidence: dict[tuple[int, frozenset[tuple[str, str]]], list[str]] = {}
     deferred: list[Memory] = []
     for _, memory in ranked:
         norm = " ".join(unicodedata.normalize("NFC", memory.summary.casefold()).split())
-        # A short negation can reverse a report without lowering its similarity much.
-        comparable = by_negation_count.setdefault(len(_NEGATION.findall(norm)), [])
+        # Negation or a different numbered location can distinguish otherwise similar reports.
+        evidence = len(_NEGATION.findall(norm)), frozenset(_NUMBERED_LOCATOR.findall(norm))
+        comparable = by_evidence.setdefault(evidence, [])
         if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in comparable):
             deferred.append(memory)
             continue
