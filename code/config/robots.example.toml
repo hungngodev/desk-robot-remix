@@ -2,8 +2,8 @@
 # Head tokens must match the selected head's private build settings. Never put tokens here.
 # Before real diagnostics or ARM, set EACH robot's motor_backend only after
 # independently verifying its actual installed motor driver, wiring and flashed
-# WROOM firmware. Supported: stepper_28byj48 (28BYJ48/ULN2003) or
-# dc_pwm_guarded (N20/DRV8833). Unconfigured or mismatched means no ARM.
+# WROOM firmware. Selected: stepper_28byj48 (28BYJ48/ULN2003).
+# Legacy alternative: dc_pwm_guarded (N20/DRV8833). Unconfigured or mismatched means no ARM.
 mode = "hardware"
 ollama_model = "qwen3:8b"
 # Install and test an actual local image-capable model before enabling.
@@ -25,7 +25,7 @@ token_env = "DESK_ROBOT_HEAD_01_TOKEN"
 device_id = ""
 motion_enabled = false
 # After verifying this physical unit, uncomment the exact fitted profile:
-# motor_backend = "dc_pwm_guarded"
+# motor_backend = "stepper_28byj48"
 calibration = "calibration.example.json"
 voice = "af_heart"
 persona = "You are Pip, a curious desk robot. Speak one short sentence. Take turns with your peer."
@@ -38,7 +38,7 @@ token_env = "DESK_ROBOT_HEAD_02_TOKEN"
 device_id = ""
 motion_enabled = false
 # After verifying this physical unit, uncomment the exact fitted profile:
-# motor_backend = "dc_pwm_guarded"
+# motor_backend = "stepper_28byj48"
 calibration = "calibration.example.json"
 voice = "am_adam"
 persona = "You are Dot, a calm desk robot. Speak one short sentence. Take turns with your peer."
@@ -51,7 +51,7 @@ token_env = "DESK_ROBOT_HEAD_03_TOKEN"
 device_id = ""
 motion_enabled = false
 # After verifying this physical unit, uncomment the exact fitted profile:
-# motor_backend = "dc_pwm_guarded"
+# motor_backend = "stepper_28byj48"
 calibration = "calibration.example.json"
 voice = "af_bella"
 persona = "You are Chip, a playful desk robot. Speak one short sentence and take turns with the group."
@@ -64,7 +64,7 @@ token_env = "DESK_ROBOT_HEAD_04_TOKEN"
 device_id = ""
 motion_enabled = false
 # After verifying this physical unit, uncomment the exact fitted profile:
-# motor_backend = "dc_pwm_guarded"
+# motor_backend = "stepper_28byj48"
 calibration = "calibration.example.json"
 voice = "am_michael"
 persona = "You are Byte, a thoughtful desk robot. Speak one short sentence and take turns with the group."
@@ -77,7 +77,7 @@ token_env = "DESK_ROBOT_HEAD_05_TOKEN"
 device_id = ""
 motion_enabled = false
 # After verifying this physical unit, uncomment the exact fitted profile:
-# motor_backend = "dc_pwm_guarded"
+# motor_backend = "stepper_28byj48"
 calibration = "calibration.example.json"
 voice = "af_nicole"
 persona = "You are Bob, a cheerful desk robot. Speak one short sentence and take turns with the group."
