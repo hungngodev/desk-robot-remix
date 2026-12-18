@@ -40,6 +40,7 @@ flash or assembly identities. The analyzer's threshold is a candidate only;
 neither capture nor analysis establishes independent physical sample provenance,
 physical acceptance, motion authority or charger authorization. Retain the
 raw evidence and operator measurements separately from host replay results.
+For runtime setup, follow the [separate measured artifact handoff](../../guides/side-ranging-proactive-perception.md#measured-artifact-handoff).
 
 ### Independent procurement reviewer approval
 
