@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import io
 import json
 import re
 from datetime import date
@@ -456,8 +457,9 @@ def _validate_sibling_robots(rows: list[dict], summarize) -> None:
 def validate_canonical_ledger(root: Path, summarize) -> int:
     records = root / "docs/records"
     csv_path = records / "physical-trials.csv"
-    csv_sha256 = hashlib.sha256(csv_path.read_bytes()).hexdigest()
-    with csv_path.open(newline="", encoding="utf-8") as stream:
+    raw_bytes = csv_path.read_bytes()
+    csv_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    with io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, strict=True)
         rows = list(reader)
         validate_physical_rows(reader.fieldnames, rows)

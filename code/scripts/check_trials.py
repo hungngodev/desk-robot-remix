@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import io
 import json
 import math
 import re
@@ -407,7 +408,7 @@ def _score_inputs(args: argparse.Namespace, default_trials: Path) -> dict:
         and canonical_selector.exists()
     ):
         selector_path = canonical_selector
-    with args.file.open(newline="", encoding="utf-8") as stream:
+    with io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, strict=True)
         headers = reader.fieldnames
         # DictReader silently overwrites earlier values for repeated names.

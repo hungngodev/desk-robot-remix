@@ -3,6 +3,7 @@
 import csv
 import importlib.util
 import json
+import runpy
 import shutil
 import subprocess
 import sys
@@ -403,6 +404,51 @@ def _write_multi_run_ledger(
         json.dumps(summary), encoding="utf-8",
     )
     return csv_path, csv_sha
+
+
+@pytest.mark.parametrize("reader", ["cli", "ledger"])
+def test_trial_rows_come_from_the_hashed_csv(tmp_path, monkeypatch, capsys, reader):
+    run = dict(run_id="run-a5-001", assembly_id="pet1-revA")
+    setup = dict(**run, firmware="wroom-rev1", calibration="jaw-cal-1")
+    rows = _real_run_rows(
+        **setup, trial_date="2026-11-20", key_successes=0, candy_successes=0,
+        key_trials=range(1, 2), candy_trials=range(1, 2),
+    )
+    rows[0]["notes"] = "bàn, ghế\r\nkhông đổi"
+    summarize = _load_check_trials().summarize
+    expected = summarize(rows, "robot-01", **run)
+    expected["physical_trial_count"] = len(rows)
+    selector = dict(
+        **setup, schema_version=1, robot_id="robot-01", trials_csv_sha256="<CURRENT_CSV_SHA>",
+    )
+    path, _ = _write_multi_run_ledger(
+        tmp_path, rows=rows, headers=ledger.RUN_COLUMNS, selector=selector,
+        manifests={}, summary=expected,
+    )
+    replacement, _ = _write_multi_run_ledger(
+        tmp_path / "next", rows=rows[:1], headers=ledger.RUN_COLUMNS, selector=None,
+        manifests={}, summary={},
+    )
+    read_bytes = Path.read_bytes
+
+    def replace_after_read(file):
+        data = read_bytes(file)
+        if file == path:
+            replacement.replace(path)
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    if reader == "cli":
+        script = str(SCRIPT.parent / "check_trials.py")
+        current = path.parent / ledger.CURRENT_RUN_SELECTOR
+        monkeypatch.syspath_prepend(str(SCRIPT.parent))
+        args = [script, "--file", str(path), "--current-run", str(current)]
+        monkeypatch.setattr(sys, "argv", args)
+        runpy.run_path(script, run_name="__main__")
+        assert json.loads(capsys.readouterr().out) == expected
+    else:
+        assert ledger.validate_canonical_ledger(tmp_path, summarize) == len(rows)
+    assert not replacement.exists()
 
 
 def test_a08_canonical_ledger_passing_old_run_plus_failed_current_run_fails(tmp_path):
