@@ -14,16 +14,27 @@ SPEC.loader.exec_module(verify)
 
 
 @pytest.fixture
-def report_runner(monkeypatch, tmp_path):
+def calls():
+    return []
+
+
+@pytest.fixture
+def report_runner(monkeypatch, tmp_path, calls):
     stage = ("test-stage", ["true"], tmp_path, 1)
     monkeypatch.setattr(verify, "steps", lambda suite, build: [stage])
-    monkeypatch.setattr(verify, "source_snapshot", lambda: {
-        "sha": "a" * 40, "tracked_clean": True,
-        "root_tree_intact": True, "error": None,
-    })
+
+    def snapshot():
+        calls.append("snapshot")
+        return {
+            "sha": "a" * 40, "tracked_clean": True,
+            "root_tree_intact": True, "error": None,
+        }
+
+    monkeypatch.setattr(verify, "source_snapshot", snapshot)
 
     def run_report(report, before_write=lambda: None):
         def run_stage(*args):
+            calls.append("stage")
             before_write()
             return {
                 "name": "test-stage", "pass": True, "exit_code": 0,
@@ -40,7 +51,7 @@ def report_runner(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_report_rejects_redirected_parent(tmp_path, report_runner, nested):
+def test_report_rejects_redirected_parent(tmp_path, report_runner, calls, nested):
     target = tmp_path / "unselected"
     target.mkdir()
     parent = tmp_path / "reports"
@@ -49,20 +60,33 @@ def test_report_rejects_redirected_parent(tmp_path, report_runner, nested):
     with pytest.raises(SystemExit) as error:
         report_runner(report)
     assert error.value.code == 1
+    assert calls == []
     assert list(target.iterdir()) == []
 
 
-def test_report_rejects_dangling_parent(tmp_path, report_runner):
+def test_report_rejects_dangling_parent(tmp_path, report_runner, calls):
     target = tmp_path / "unselected"
     parent = tmp_path / "reports"
     parent.symlink_to(target, target_is_directory=True)
     with pytest.raises(SystemExit) as error:
         report_runner(parent / "child" / "receipt.json")
     assert error.value.code == 1
+    assert calls == []
     assert not target.exists()
 
 
-def test_report_rechecks_parent_after_stages(tmp_path, report_runner):
+@pytest.mark.parametrize(("as_parent", "status"), [(True, 1), (False, 2)])
+def test_report_rejects_regular_file_early(tmp_path, report_runner, calls, as_parent, status):
+    existing = tmp_path / "existing"
+    existing.write_text("keep")
+    with pytest.raises(SystemExit) as error:
+        report_runner(existing / "receipt.json" if as_parent else existing)
+    assert error.value.code == status
+    assert calls == []
+    assert existing.read_text() == "keep"
+
+
+def test_report_rechecks_parent_after_stages(tmp_path, report_runner, calls):
     target = tmp_path / "unselected"
     target.mkdir()
     parent = tmp_path / "reports"
@@ -75,22 +99,29 @@ def test_report_rechecks_parent_after_stages(tmp_path, report_runner):
     with pytest.raises(SystemExit) as error:
         report_runner(parent / "receipt.json", change_parent)
     assert error.value.code == 1
+    assert calls == ["snapshot", "stage", "snapshot"]
     assert list(target.iterdir()) == []
 
 
-def test_report_creates_real_nested_directories(tmp_path, report_runner):
+def test_report_creates_real_nested_directories(tmp_path, report_runner, calls):
     report = tmp_path / "reports" / "body" / "receipt.json"
-    assert report_runner(report) == 0
+
+    def check_deferred_creation():
+        assert not (tmp_path / "reports").exists()
+
+    assert report_runner(report, check_deferred_creation) == 0
+    assert calls == ["snapshot", "stage", "snapshot"]
     receipt = json.loads(report.read_text(encoding="utf-8"))
     assert receipt["source_suite_pass"] is True
     assert receipt["physical_hardware_verified"] is False
     assert receipt["assembly_ready"] is False
 
 
-def test_report_refuses_parent_traversal(tmp_path, report_runner):
+def test_report_refuses_parent_traversal(tmp_path, report_runner, calls):
     parent = tmp_path / "reports"
     parent.mkdir()
     with pytest.raises(SystemExit) as error:
         report_runner(parent / ".." / "receipt.json")
     assert error.value.code == 1
+    assert calls == []
     assert not (tmp_path / "receipt.json").exists()

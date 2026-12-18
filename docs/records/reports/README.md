@@ -11,8 +11,9 @@ landed quote or remaining purchasing allowance. doctor.json records an older
 environment, not today's credentials, dependencies, or robot connectivity.
 Build and simulation results do not qualify physical hardware.
 
-For new evidence, from code/ run the current verifier with an unused output
-path: `python scripts/verify_system.py --suite all --report /tmp/new-verification.json`.
+For new evidence, run the verifier from the checkout's real `code/` directory.
+Choose an unused path without symlinks or `..`, for example:
+`python scripts/verify_system.py --suite all --report ./new-verification.json`.
 Run `python scripts/check_budget.py` and `desk-robot doctor` in the configured
 environment. Use the verifier's exit status together with both checkout snapshots
 and stage results; a passing stage alone is not an exact-commit pass.
