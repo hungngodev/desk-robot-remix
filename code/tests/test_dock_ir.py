@@ -4,8 +4,11 @@ No NEC frame, no matter how convincing, independently authorizes a motor
 command or charger output.
 """
 
+from types import SimpleNamespace
+
 import httpx
 import pytest
+from desk_robot import sleep_clock, transport
 from desk_robot.config import RobotConfig, Settings
 from desk_robot.dock_ir import dock_beacon_code, validate_ir, validate_motion_ir
 from desk_robot.transport import HeadError, HttpHead
@@ -107,6 +110,39 @@ async def test_http_head_uses_existing_auth_and_get_only(monkeypatch):
         reading = await head.ir_status()
         assert reading == evidence()
     assert len(events) == 1
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize(("awake_ms", "continuous_ms", "fresh"), [
+    (9, 9, True), (10, 10, True), (11, 11, False), (20, 20, False),
+    (11, 0, False), (0, 11, False), (float("nan"), 0, False), (0, -1, False),
+])
+async def test_ir_read_charges_transport_time_without_rewriting_source_age(
+    settings, tokens, monkeypatch, side, awake_ms, continuous_ms, fresh,
+):
+    now = [0.0, 0.0]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(transport, "time", clock)
+    monkeypatch.setattr(sleep_clock, "time", clock)
+    monkeypatch.setattr(sleep_clock, "continuous_monotonic", lambda: now[1])
+    reading = evidence()
+    reading.update(left_age_ms=100, right_age_ms=100)
+    reading[f"{side}_age_ms"] = 190
+    calls = []
+
+    def reply(request):
+        calls.append((request.method, request.url.path))
+        now[:] = [awake_ms / 1000, continuous_ms / 1000]
+        return httpx.Response(200, json=reading)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        head = HttpHead(settings.robots[0], client)
+        if fresh:
+            assert await head.ir_status() == reading
+        else:
+            with pytest.raises(HeadError, match="Fresh NEC|Invalid NEC elapsed"):
+                await head.ir_status()
+    assert calls == [("GET", "/api/ir")]
 
 
 async def test_http_head_does_not_retry_or_accept_claimed_charging(monkeypatch):
