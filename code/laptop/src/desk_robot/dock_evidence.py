@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
 
+from . import sleep_clock
 from .aux import validate_aux
 from .operations import bounded_head_reply
 from .sensor_event_contract import is_finite_number
@@ -347,7 +348,7 @@ async def observe_dock_evidence(
     *,
     gap: float = 0.30,
     dwell_s: float | None = None,
-    clock: Callable[[], float] = monotonic,
+    clock: Callable[[], float] | None = None,
 ) -> dict:
     """Read three independently timed body updates, or confirm a >=2 s dwell.
 
@@ -355,12 +356,29 @@ async def observe_dock_evidence(
     HTTP polling delay alone cannot distinguish cached/replayed data.
     There is still no electrical ammeter or charger controller authorization.
     """
+    if clock is None:
+        clock = monotonic
     if dwell_s is not None:
         return await confirm_dock_charging_dwell(
             head, robot_id, dwell_s=dwell_s, gap=gap, clock=clock,
         )
     if not isinstance(robot_id, str) or not robot_id or not 0.25 <= gap <= 1.0:
         raise ValueError("Invalid dock evidence request")
+
+    def interval_since(previous: tuple[float, float] | None):
+        try:
+            awake, continuous = clock(), sleep_clock.continuous_monotonic()
+        except OSError:
+            return None, None
+        if not all(map(sleep_clock.is_valid_clock_sample, (awake, continuous))):
+            return None, None
+        if previous is None:
+            return (awake, continuous), 0.0
+        elapsed, _ = sleep_clock.validate_elapsed_with_sleep(
+            *previous, now_monotonic=awake, now_continuous=continuous,
+        )
+        return (awake, continuous), elapsed
+
     snapshots = []
     sample_sequences = []
     raw_pack_samples = []
@@ -369,13 +387,11 @@ async def observe_dock_evidence(
     for index in range(3):
         # Do not let a cancellation-ignoring alternate telemetry adapter
         # freeze the read-only dock evidence request indefinitely.
-        request_at = monotonic()
+        request_at, pause = interval_since(previous_received_at)
         # Individual fresh replies do not establish a continuous observation
         # after a suspended task. Permit the requested gap plus one existing
         # source freshness budget for scheduling delay, not an unbounded pause.
-        if (previous_received_at is not None
-                and request_at - previous_received_at
-                > gap + _DOCK_SAMPLE_MAX_AGE_MS / 1000.0):
+        if pause is None or pause > gap + _DOCK_SAMPLE_MAX_AGE_MS / 1000.0:
             return _result(robot_id, "dock_observation_window_expired", False)
         reply = await bounded_head_reply(
             head.aux_status(), seconds=_DOCK_READ_TIMEOUT_S,
@@ -383,8 +399,10 @@ async def observe_dock_evidence(
         )
         # The device's age was stamped before the HTTP response reached Mac.
         # Request latency is a conservative additional lower bound on age.
-        previous_received_at = monotonic()
-        request_ms = max(0.0, (previous_received_at - request_at) * 1000.0)
+        previous_received_at, elapsed = interval_since(request_at)
+        if elapsed is None:
+            return _result(robot_id, "dock_observation_window_expired", False)
+        request_ms = elapsed * 1000.0
         sample = validate_aux(reply, robot_id)
         dock = sample.get("dock")
         if dock is None or not dock["valid"] or not dock["present"]:
