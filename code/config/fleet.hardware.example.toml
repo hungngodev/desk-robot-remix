@@ -33,6 +33,9 @@ room_station_context_enabled = false
 # room_station_soil_dry_adc = MEASURED_DRY_INTEGER
 # room_station_soil_wet_adc = MEASURED_WET_INTEGER
 fleet_text_sharing_enabled = false
+# With sharing on, true copies eligible new observation text to all peers;
+# false allows only operator-selected copies. Sharing off blocks both.
+fleet_text_auto_fanout_enabled = true
 # Opt-in, measured five-pet interaction. Requires fleet_text_sharing_enabled=true.
 # Only two enabled, unmuted pets talk for two short turns about a witnessed
 # camera/gesture/toy event using the existing exclusive Xiaozhi speech owner.
