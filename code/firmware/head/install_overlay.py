@@ -2134,13 +2134,21 @@ def main() -> None:
             parser.error("--output requires --upstream and cannot combine with --target/--remove")
         if args.output.exists():
             parser.error("--output must not exist; use --target to check an installed overlay")
+        upstream = args.upstream.resolve()
+        # Do not create a build copy when the pin is unavailable in the local source.
+        if subprocess.run(
+            ["git", "-C", str(upstream), "cat-file", "-e", PIN + "^{commit}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": ""}, check=False,
+        ).returncode:
+            parser.error(f"Cannot read pinned Xiaozhi commit {PIN} in --upstream; restore it first")
         args.output.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             [
                 "git",
                 "clone",
                 "--no-hardlinks",
-                str(args.upstream.resolve()),
+                str(upstream),
                 str(args.output.resolve()),
             ],
             check=True,
