@@ -3,11 +3,13 @@
 Reuses the existing BodyControl UART protocol and pyserial. No default motor
 arming, no automatic calibration, no remote safety rearm and no retry of an
 uncertain actuator ACK. Reading status is not a physical qualification trial.
+USB port open failures exit with status 2 before any command is sent.
 """
 
 import argparse
 import json
 import statistics
+import termios
 import time
 
 import serial
@@ -350,7 +352,11 @@ def main():
         require_local_serial_device(args.port)
     except ValueError as exc:
         p.error(str(exc))
-    with serial.Serial(args.port, 115200, timeout=0.03, write_timeout=0.15) as port:
+    try:
+        session = serial.Serial(args.port, 115200, timeout=0.03, write_timeout=0.15)
+    except (OSError, termios.error):
+        p.error("Cannot open WROOM USB port; check the connection and permissions")
+    with session as port:
         # Opening USB may reset the dev board. Boot starts disarmed even if
         # a previous calibration was stored in NVS.
         time.sleep(2)

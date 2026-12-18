@@ -1,11 +1,16 @@
 """Exercise USB framing without a connected or armed robot."""
 import json
 import runpy
+import stat
 import sys
+import termios
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
 
 import pytest
+import serial
+from desk_robot import serial_device
 
 bench = runpy.run_path(str(
     Path(__file__).resolve().parents[1] / "scripts/serial_bench.py"
@@ -351,6 +356,35 @@ def test_invalid_cli_port_never_opens_serial(monkeypatch, port):
     with pytest.raises(SystemExit) as exc:
         _run_bench_cli(monkeypatch)
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("failure", [serial.SerialException, PermissionError, termios.error, None])
+def test_inspect_distinguishes_open_from_session_failure(monkeypatch, capsys, failure):
+    device = "/dev/cu.test"
+    node = Mock(return_value=SimpleNamespace(st_mode=stat.S_IFCHR))
+    monkeypatch.setattr(serial_device, "os", SimpleNamespace(lstat=node))
+    session = MagicMock()
+    error = failure("private detail") if failure else None
+    open_port = Mock(return_value=session, side_effect=error)
+    monkeypatch.setitem(cli_globals, "serial", SimpleNamespace(Serial=open_port))
+    monkeypatch.setattr(sys, "argv", ["serial_bench.py", "--port", device, "--inspect"])
+    if failure:
+        with pytest.raises(SystemExit) as exc:
+            _run_bench_cli(monkeypatch)
+        assert exc.value.code == 2
+        assert not session.mock_calls
+        output = capsys.readouterr()
+        assert "Cannot open WROOM USB port" in output.err and "private detail" not in output.err
+        assert not output.out
+    else:
+        monkeypatch.setitem(transact.__globals__, "time", SimpleNamespace(sleep=lambda _: None))
+        port = session.__enter__.return_value
+        port.reset_input_buffer.side_effect = serial.SerialException("lost")
+        with pytest.raises(serial.SerialException, match="lost"):
+            _run_bench_cli(monkeypatch)
+        session.__exit__.assert_called_once()
+    node.assert_called_once_with(device)
+    open_port.assert_called_once_with(device, 115200, timeout=0.03, write_timeout=0.15)
 
 
 def test_standalone_local_rearm_recovers_without_arm_or_motion(monkeypatch, capsys):
