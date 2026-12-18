@@ -4367,30 +4367,15 @@ class PetController:
                     and self.settings.camera_consent_generation
                         != camera_consent_generation)
                 or not self._camera_generation_current(robot_id, camera_generation)
-                or self._vision_preemption_epoch != preemption_epoch
                 or self._human_active_in_fleet(now)
                 or not fresh(now)):
-            return
-        reservation = reserve_face_cue(
-            now, last_cue_at=state.last_person_face_cue_at,
-            last_attempt_at=state.last_person_face_attempt_at,
-            cooldown_s=_PERSON_FACE_CUE_COOLDOWN_S, retry_s=_PERSON_FACE_ATTEMPT_INTERVAL_S,
-        )
-        if reservation is None:
             return
         cue = getattr(self.heads.get(robot_id), "face_event", None)
         if not callable(cue):
             return
-        state.last_person_face_attempt_at = reservation.at
-        state.last_person_face_cue_at = reservation.at
-        acknowledged = False
-        try:
-            await asyncio.wait_for(cue("person_detected"), timeout=_PERSON_FACE_REQUEST_TIMEOUT_S)
-            # A delayed OLED receipt must still belong to the same live
-            # visual and human-voice grant before consuming the cue budget.
-            # A device frame already rendered cannot be recalled from Mac.
-            confirmed_at = time.monotonic()
-            acknowledged = (
+
+        def current(confirmed_at: float) -> bool:
+            return (
                 self.settings.mode == "hardware"
                 and state.enabled and state.generation == generation
                 and not self.is_quiet(robot_id)
@@ -4404,14 +4389,40 @@ class PetController:
                 and not self._human_active_in_fleet(confirmed_at)
                 and fresh(confirmed_at)
             )
+
+        reservation = None
+
+        async def submit() -> None:
+            nonlocal reservation
+            # A direct look can preempt this cue before wait_for starts it.
+            if not current(time.monotonic()):
+                return
+            reservation = reserve_face_cue(
+                now, last_cue_at=state.last_person_face_cue_at,
+                last_attempt_at=state.last_person_face_attempt_at,
+                cooldown_s=_PERSON_FACE_CUE_COOLDOWN_S, retry_s=_PERSON_FACE_ATTEMPT_INTERVAL_S,
+            )
+            if reservation is not None:
+                state.last_person_face_attempt_at = reservation.at
+                state.last_person_face_cue_at = reservation.at
+                await cue("person_detected")
+
+        acknowledged = False
+        try:
+            await asyncio.wait_for(submit(), timeout=_PERSON_FACE_REQUEST_TIMEOUT_S)
+            # A delayed OLED receipt must still belong to the same live
+            # visual and human-voice grant before consuming the cue budget.
+            # A device frame already rendered cannot be recalled from Mac.
+            acknowledged = reservation is not None and current(time.monotonic())
         except (HeadError, TimeoutError, OSError) as error:
             state.last_error = f"Head cosmetic cue unavailable: {type(error).__name__}"
         finally:
             # An unacknowledged or cancelled HTTP send is not a real cue.
             # Only this attempt may restore its previous cooldown.
-            state.last_person_face_cue_at = reservation.settled_cue_at(
-                state.last_person_face_cue_at, acknowledged=acknowledged,
-            )
+            if reservation is not None:
+                state.last_person_face_cue_at = reservation.settled_cue_at(
+                    state.last_person_face_cue_at, acknowledged=acknowledged,
+                )
 
     async def _cue_decided_face(
         self, robot_id: str, mood: object, permitted: Callable[[], bool],
