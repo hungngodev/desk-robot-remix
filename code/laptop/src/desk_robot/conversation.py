@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import sqlite3
+import threading
 import time
 import unicodedata
 import uuid
@@ -1012,6 +1013,13 @@ class Conversation:
             except Exception:
                 self.attention_failures += 1
 
+        reads_retired = threading.Event()
+
+        def group_read(fn, *args, **kwargs):
+            # Check on the worker: a stopped group may have waited in the executor queue.
+            if not reads_retired.is_set():
+                return fn(*args, **kwargs)
+
         outcome = "failed"
         transcript = []
         current_robot = None
@@ -1043,7 +1051,9 @@ class Conversation:
             else:
                 async with asyncio.timeout(min(5.0, (remaining_budget_s()[0] or 0.0))):
                     personas = await asyncio.gather(*(
-                        self._run_tracked_memory_read(self._persona_with_memory, robot)
+                        self._run_tracked_memory_read(
+                            group_read, self._persona_with_memory, robot,
+                        )
                         for robot in robots
                     ))
             # Topic-specific memory is separate from the last six memories.
@@ -1055,7 +1065,7 @@ class Conversation:
                 async with asyncio.timeout(min(5.0, (remaining_budget_s()[0] or 0.0))):
                     topical = await asyncio.gather(*(
                         self._run_tracked_memory_read(
-                            self.memory.search, robot.id, topic[:240], limit=3,
+                            group_read, self.memory.search, robot.id, topic[:240], limit=3,
                         )
                         for robot in robots
                     ))
@@ -1368,6 +1378,7 @@ class Conversation:
             outcome = "interrupted"
             raise
         finally:
+            reads_retired.set()
             try:
                 for robot in robots:
                     record = self._group_activity.get(robot.id)

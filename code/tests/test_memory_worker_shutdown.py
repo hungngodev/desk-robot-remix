@@ -358,6 +358,45 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("method", ["recent", "search"])
+async def test_stopped_group_skips_queued_memory_reads(fleet, tmp_path, monkeypatch, method):
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+
+    ids = [robot.id for robot in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    read = getattr(memory, method)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    entered, release = asyncio.Event(), Event()
+    calls = []
+
+    def blocked_read(robot_id, *args, **kwargs):
+        calls.append(robot_id)
+        if not release.is_set():
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        return read(robot_id, *args, **kwargs)
+
+    monkeypatch.setattr(memory, method, blocked_read)
+    speaker = SimulatedSpeaker()
+    conv = Conversation(fleet, SimulatedChat(), speaker, memory=memory)
+    task = asyncio.create_task(conv.run(ids, "old", 1))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(conv.stop(), 1)
+        assert task.cancelled() and conv.has_pending_memory_reads()
+    finally:
+        release.set()
+        await conv.drain_memory_reads()
+
+    assert len(calls) == 1
+    assert not conv.histories and not speaker.spoken
+    assert len(await conv.run(ids, "fresh", 1)) == 1
+    assert sorted(calls[1:]) == sorted(ids)
+
+
 @pytest.mark.parametrize("stage", [
     "persona", "topical", "pet", "scheduled_pet", "inspect", "spatial",
 ])
