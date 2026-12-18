@@ -131,9 +131,17 @@ Revoke/regrant during those reads invalidates the outstanding read. The
 shared historical prompt labels the originating pet and includes observation
 age and confidence; a camera classification remains an unverified model guess.
 
-The top-level `memory_dir` setting defaults to `../data/private/memory`,
-relative to the configuration file's directory. With `code/config/local.toml`,
-the default files are `code/data/private/memory/robot-01.sqlite3` through
+Relative `memory_dir` paths start at the configuration file’s directory.
+The hardware examples do not all select the same folder:
+
+| Hardware template | Top-level `memory_dir` |
+| --- | --- |
+| `robots.example.toml` | `../data/private/pet-memory` |
+| `fleet.example.toml` | `../data/private/memory` (setting omitted; uses the default) |
+| `fleet.hardware.example.toml` | `../data/private/memory` |
+
+With `code/config/local.toml`, the default files are
+`code/data/private/memory/robot-01.sqlite3` through
 `robot-05.sqlite3`. The memory directory must be owner-only; database files
 are protected with mode 0600. Do not rename, swap or directly edit these files
 while the coordinator is running. Use the authenticated operator memory API.
@@ -188,8 +196,12 @@ a physical five-head acoustic trial. Pickup remains separately supervised.
 ## Identities and setup after one passes
 
 Start from `config/fleet.example.toml` for a new private `config/local.toml`.
-If `local.toml` already exists, merge the extra robot sections while preserving
-its real addresses and calibration paths. Do not overwrite an existing setup.
+If `local.toml` already exists, add only the extra robot sections. Keep the
+existing IDs, addresses, calibration paths and chosen `memory_dir`, including
+any custom path. Changing folders can make earlier memories appear missing
+without deleting them. If both folders contain histories or earlier demos
+may have used the same folder, stop and identify the intended store before
+starting the fleet. Do not overwrite the setup or combine histories.
 
 | Robot | Example name | Head token environment name | Native Kokoro voice |
 | --- | --- | --- | --- |

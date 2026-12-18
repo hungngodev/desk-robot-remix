@@ -73,6 +73,16 @@ def test_fleet_rejects_missing_robot_identity(fleet):
         type(fleet).model_validate(config)
 
 
+@pytest.mark.parametrize("example", [
+    "robots.example.toml", "fleet.example.toml", "fleet.hardware.example.toml",
+])
+def test_fleet_guide_matches_hardware_memory_paths(example):
+    config = ROOT / "config" / example
+    folder = load_settings(config).memory_dir.relative_to(config.parent).as_posix()
+    guide = (ROOT.parent / "docs/guides/five-robots.md").read_text(encoding="utf-8")
+    assert any(f"`{example}`" in line and f"`{folder}`" in line for line in guide.splitlines())
+
+
 def test_fleet_display_labels_do_not_select_private_memory(fleet, tmp_path):
     config = fleet.model_dump()
     config["robots"][0]["name"] = IDS[1]
