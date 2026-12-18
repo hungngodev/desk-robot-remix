@@ -279,6 +279,38 @@ async def test_repeat_suppression_survives_sqlite_operational_error(tmp_path):
         await pet.close()
 
 
+@pytest.mark.parametrize(("bad_field", "expected_group", "expected_social"), [
+    ("group_last_spoken_wall", float("-inf"), 90.0),
+    ("social_last_started_wall", 95.0, float("-inf")),
+])
+def test_invalid_cooldown_timestamp_keeps_other_cooldowns(
+    tmp_path, bad_field, expected_group, expected_social,
+):
+    settings = _make_settings(tmp_path, num_robots=1, sharing=False, social=False)
+    settings.mode = "hardware"
+    store = MemoryStore(settings.memory_dir, ["robot-01"])
+    conv = Conversation(settings, _StubChat(), SimulatedSpeaker(), memory=store)
+    wall = 1_750_000_000
+    snapshot = {
+        "group_last_spoken_wall": wall - 5,
+        "social_last_started_wall": wall - 10,
+        "proactive_bids": {
+            "version": 1, "exported_wall_at": wall, "fleet_streak": 1, "fleet_remaining_s": 45,
+        },
+    }
+    snapshot[bad_field] = 10**309
+    (settings.memory_dir / ".fleet_speech_cooldowns.json").write_text(
+        json.dumps(snapshot), encoding="utf-8",
+    )
+    with patch("desk_robot.pet.time", time=lambda: wall, monotonic=lambda: 100.0):
+        pet = PetController(settings, {}, conv, store, _StubScene())
+    assert pet._group_last_spoken == expected_group
+    assert pet._social_last_started == expected_social
+    bids = pet.proactive_bids
+    assert bids.blocked_reason("robot-01", "scene", 144.0) == "proactive_fleet_backoff"
+    assert bids.blocked_reason("robot-01", "scene", 145.0) is None
+
+
 def test_pre_reboot_persisted_cooldown_resumes_after_expiry(tmp_path):
     settings = _make_settings(tmp_path, num_robots=1, sharing=False, social=False)
     settings.mode = "hardware"

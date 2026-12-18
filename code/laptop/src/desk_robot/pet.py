@@ -928,8 +928,7 @@ class PetController:
         ):
             stamp = data.get(key)
             if (
-                type(stamp) in (int, float)
-                and math.isfinite(stamp)
+                is_finite_number(stamp)
                 and 0 <= wall_now - stamp <= cap
             ):
                 elapsed_since = wall_now - float(stamp)
