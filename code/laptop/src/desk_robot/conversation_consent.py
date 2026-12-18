@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from .brain_context import (
     UNTRACKED_VOICE_GENERATIONS,
+    compose_brain_context,
     is_camera_derived_timeline_item,
     live_asr_in_current_grant,
 )
@@ -37,6 +38,7 @@ class GroupContextConsent:
     _voice_generations_fn: Callable[[], Mapping[str, int] | None] | None = field(
         default=None, repr=False,
     )
+    _voice_sources: set[str] = field(default_factory=set, init=False, repr=False)
 
     @classmethod
     def capture(
@@ -115,7 +117,8 @@ class GroupContextConsent:
             return {
                 robot_id: generation
                 for robot_id, generation in voice_generations.items()
-                if live_gens.get(robot_id) == generation
+                if type(generation) is int and type(live_gens.get(robot_id)) is int
+                and live_gens.get(robot_id) == generation
             }
         return voice_generations
 
@@ -211,6 +214,32 @@ class GroupContextConsent:
             )
         ]
 
+    def render_interaction(self, timeline: list[dict], *, robot_id: str) -> str:
+        """Keep only voice dependencies that affect this group's bounded prompt."""
+        rows = tuple(timeline)
+        text = compose_brain_context((), (), rows).interaction
+        if (not text or self.settings.mode != "hardware"
+                or not isinstance(self.voice_turn_generations, Mapping)):
+            return text
+
+        def source(item: dict) -> str | None:
+            if type(item.get("voice_turn_generation")) is int:
+                if item.get("channel") == "human_transcript":
+                    return item.get("robot_id")
+                if is_camera_derived_timeline_item(item):
+                    return robot_id
+            return None
+
+        # The 400-character budget can drop a receipt or keep only its omission notice.
+        # Compare the same snapshot without that source, never poll the hub again.
+        for owner in {source(row) for row in rows}:
+            if owner is None or owner in self._voice_sources:
+                continue
+            other = tuple(row for row in rows if source(row) != owner)
+            if compose_brain_context((), (), other).interaction != text:
+                self._voice_sources.add(owner)
+        return text
+
     def revoked(
         self,
         *,
@@ -220,6 +249,11 @@ class GroupContextConsent:
         room_current: Callable[[], bool] | None = None,
     ) -> bool:
         """Use the same source predicate for speech admission and prompt cleanup."""
+        # A later peer can repeat an earlier reply, even with no new voice evidence.
+        if self._voice_sources:
+            current = self._effective_voice_generations()
+            if not isinstance(current, Mapping) or not self._voice_sources.issubset(current):
+                return True
         settings = self.settings
         room_stale = False
         if self.room_received_at is not None:
