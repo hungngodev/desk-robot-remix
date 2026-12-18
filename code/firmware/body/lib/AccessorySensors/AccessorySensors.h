@@ -87,6 +87,8 @@ class AccessorySensors {
   std::uint32_t last_ms_ = 0;
   bool started_ = false;
   bool monitor_reprime_ = false; // discard pre-transition INA226 CVRF
+  bool monitor_config_valid_ = false;
+  std::uint16_t monitor_config_ = 0;
 #if DESK_ROBOT_ENABLE_HAPTIC
   HapticPulse haptic_{};
   bool haptic_needs_low_ = false;

@@ -44,8 +44,10 @@ inline bool pn532_ack(const std::uint8_t* frame, std::size_t n) {
   return true;
 }
 
-// Buffer starts with PN532 I2C's READY byte. Reads may include trailing
-// zeros because Seeed's reader requests a fixed maximum buffer length.
+// Buffer starts with PN532 I2C's READY byte. NXP UM0701-02 §6.2.4 defines
+// readiness by bit 0 (bits 7:1 RFU), whereas this parser intentionally enforces
+// strict complete-octet corruption rejection (exact 0x01 for ready, 0x00 busy).
+// Reads may include trailing zeros because Seeed's reader requests a fixed max buffer length.
 inline bool pn532_response(
     const std::uint8_t* frame, std::size_t size, std::uint8_t command,
     const std::uint8_t*& payload, std::size_t& payload_size) {

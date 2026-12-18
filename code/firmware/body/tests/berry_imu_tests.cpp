@@ -138,6 +138,11 @@ int main() {
     CHECK(reply.find("\"aux_id\":73,\"valid\":false") != std::string::npos);
     CHECK(reply.find("\"temp_valid\":false") != std::string::npos);
     CHECK(!body.state().armed);
+    // #699: Replaying the exact expired reading across full 32-bit rollover
+    // must keep imu_fresh false and diagnostic validity false until a newer at_ms.
+    body.set_imu(reading);
+    CHECK(!body.imu_fresh(501));
+    CHECK(status(body, 501).find("\"aux_id\":73,\"valid\":false") != std::string::npos);
     reading.valid = false;
     reading.at_ms = 703;
     body.set_imu(reading);

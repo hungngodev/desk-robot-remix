@@ -2050,6 +2050,35 @@ int main() {
         Wire.range_mux_stuck = true;
         CHECK(bus.probe_imu().family == 0);
       }
+      {
+        // #668: Competing MPU address 0x69 timing out during probe_imu() must
+        // fail closed rather than selecting 0x68 as uniquely present.
+        Wire = TwoWire{};
+        configure_mpu(0x68);
+        desk_robot::TofBus bus;
+        desk_robot::CliffGuard guard;
+        ready(bus, guard);
+        Wire.next_stop_timeout_address = 0x69;
+        CHECK(bus.probe_imu().family == 0);
+
+        Wire = TwoWire{};
+        configure_mpu(0x68);
+        configure_mpu(0x69);
+        desk_robot::TofBus bus2;
+        desk_robot::CliffGuard guard2;
+        ready(bus2, guard2);
+        Wire.next_read_timeout_address = 0x69;
+        CHECK(bus2.probe_imu().family == 0);
+      }
+      {
+        // #675: Failed invalid-pin retry must clear prior boot diagnostics.
+        Wire = TwoWire{};
+        desk_robot::TofBus bus;
+        CHECK(bus.begin(21, 22));
+        CHECK(bus.ready() && bus.boot_health_mask() != 0U);
+        CHECK(!bus.begin(13, 22));
+        CHECK(!bus.ready() && bus.boot_health_mask() == 0U);
+      }
     }
     {
       // All prior accessory lanes crossed with every next optical lane.
@@ -2171,6 +2200,26 @@ int main() {
       CHECK(err_bus.last_channel() == 0);
       CHECK(err_guard.fault() == desk_robot::CliffFault::InvalidSample);
       CHECK(!err_guard.evaluate(millis()));
+    }
+    {
+      // #640: ACKed 0x0B=0x01 clear that leaves 0x13 ready bits asserted must
+      // fail closed without renewing CliffGuard, then recover once clear works.
+      Wire = TwoWire{};
+      fake_i2c_lines() = FakeI2cLines{};
+      desk_robot::TofBus bus;
+      desk_robot::CliffGuard guard;
+      ready(bus, guard);
+      std::uint32_t now = 60;
+#if DESK_ROBOT_EXTRA_RANGERS
+      bus.poll(guard, now++);
+#endif
+      Wire.tof_sticky_interrupt = true;
+      bus.poll(guard, now++);
+      CHECK(guard.fault() == desk_robot::CliffFault::BusFailure);
+      CHECK(!guard.evaluate(now));
+      Wire.tof_sticky_interrupt = false;
+      for (int i = 0; i < 12; ++i) bus.poll(guard, now + static_cast<std::uint32_t>(i));
+      CHECK(guard.try_rearm(now + 12));
     }
     std::cout << "PASS cheap VL53L0X TCA9548A selected-channel readback and fail-closed cliff paths\n";
     return 0;
