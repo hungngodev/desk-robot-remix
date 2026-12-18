@@ -116,7 +116,8 @@ class _Attention:
     interrupted_asr: tuple[str, str, float, int | None] | None = None
     # Short-lived candidate stashed across human_started() so handling status
     # arriving slightly after VAD onset can reconcile with the same fences.
-    pending_interrupted_asr: tuple[str, str, float, int | None, float] | None = None
+    # The interrupted fragment followed by VAD time and both continuous receipts.
+    pending_interrupted_asr: tuple[str, str, float, int | None, float, float, float] | None = None
     heard_ids: deque[str] = field(default_factory=lambda: deque(maxlen=24))
     sent_response_ids: deque[tuple[str | None, str]] = field(
         default_factory=lambda: deque(maxlen=32)
@@ -321,12 +322,13 @@ class AttentionLedger:
             state.interrupted_asr_cont_at = state.asr_cont_at
             state.pending_interrupted_asr = None
         elif (state.asr and state.last_heard_id is not None
+              and state.asr_cont_at is not None and cont_now is not None
               and _within_window(
                   state.asr_at, state.asr_cont_at, at, cont_now, 90.0,
               )):
             state.pending_interrupted_asr = (
                 state.last_heard_id, state.asr, state.asr_at,
-                state.asr_consent_generation, at,
+                state.asr_consent_generation, at, state.asr_cont_at, cont_now,
             )
         else:
             state.pending_interrupted_asr = None
@@ -505,14 +507,18 @@ class AttentionLedger:
             # An old queued callback cannot become fresh context for a new goal.
             return False
         pending = state.pending_interrupted_asr
-        reconciles_pending = (
-            pending is not None
-            and _is_handling_interrupt(kind, detail)
-            and state.interrupted_asr is None
-            and state.voice_at == pending[4]
-            and pending[2] <= at <= pending[4] + 5.0
-            and 0 <= at - pending[2] <= 90.0
-        )
+        reconciles_pending = False
+        if (pending is not None and state.interrupted_asr is None
+                and _is_handling_interrupt(kind, detail)):
+            _, _, asr_at, _, vad_at, asr_cont, vad_cont = pending
+            # An edge received before VAD can be processed just after it.
+            reconciles_pending = (
+                state.voice_at == vad_at
+                and cont_now is not None
+                and _within_window(asr_at, asr_cont, at, cont_now, 90.0)
+                and at <= vad_at + 5.0 and cont_now <= vad_cont + 5.0
+                and (at < vad_at or cont_now >= vad_cont)
+            )
         if (state.topic_state != "active"
                 and not reconciles_pending
                 and not _within_window(
@@ -598,8 +604,8 @@ class AttentionLedger:
         else:
             state.sensor_details.pop(kind, None)
         if reconciles_pending:
-            state.interrupted_asr = (pending[0], pending[1], pending[2], pending[3])
-            state.interrupted_asr_cont_at = state.asr_cont_at
+            state.interrupted_asr = pending[:4]
+            state.interrupted_asr_cont_at = pending[5]
             state.pending_interrupted_asr = None
         return True
 
