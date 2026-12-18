@@ -47,8 +47,10 @@ from .sensor_event_contract import (
     is_valid_fuel_measurement,
 )
 from .sleep_clock import (
+    continuous_clock_supported,
     continuous_monotonic,
     elapsed_with_sleep,
+    is_valid_clock_sample,
     validate_elapsed_with_sleep,
 )
 from .spatial_bracket import BracketError
@@ -201,12 +203,25 @@ class Job:
         return data
 
 
+def _deferred_clocks() -> tuple[float, float] | None:
+    if not continuous_clock_supported():
+        return None
+    try:
+        awake, continuous = time.monotonic(), continuous_monotonic()
+    except OSError:
+        return None
+    if not is_valid_clock_sample(awake) or not is_valid_clock_sample(continuous):
+        return None
+    return awake, continuous
+
+
 @dataclass
 class DeferredMotionRequest:
     id: str
     robot_id: str
     kind: str
-    expires_at: float
+    requested_at: tuple[float, float]
+    max_wait_seconds: float
     queue_generation: int
     submit_fn: Callable[[], Job] = field(repr=False)
     robot_generation: int = 0
@@ -215,6 +230,19 @@ class DeferredMotionRequest:
     state: str = "queued"  # queued, dispatched, discarded, expired, failed
     job_id: str | None = None
     error: str | None = None
+
+    def dispatch_sample(self) -> tuple[float, float] | None:
+        now = _deferred_clocks()
+        if now is not None:
+            elapsed, _ = validate_elapsed_with_sleep(
+                *self.requested_at, now_monotonic=now[0], now_continuous=now[1],
+                require_continuous=True,
+            )
+            if elapsed is not None and elapsed < self.max_wait_seconds:
+                return now
+        self.state = "expired"
+        self.error = "Deferred motion permit wait window expired"
+        return None
 
     def data(self) -> dict:
         return {
@@ -876,10 +904,19 @@ class Coordinator:
             self._voice_monitor_enforced and not self._voice_monitor_ready
         ):
             raise OperationError("Voice monitor unavailable; cannot defer motion")
-        self._require_live_permit(robot_id)
+        try:
+            self._require_live_permit(robot_id)
+        except OSError as exc:
+            self._retire_permit(robot_id)
+            raise OperationError("Deferred motion clock unavailable") from exc
         # Consume and retire the pre-speech permit immediately so it cannot
         # outlive the turn or bypass fresh preflight at speech_end dispatch.
         self._retire_permit(robot_id)
+        requested_at = _deferred_clocks()
+        if requested_at is None:
+            raise OperationError("Deferred motion clock unavailable")
+        if not is_finite_number(max_wait_seconds) or max_wait_seconds <= 0:
+            raise OperationError("Deferred motion wait must be finite and positive")
         if len(self._deferred_voice_queue) >= 16:
             raise OperationError("Deferred voice motion queue is full")
         if len(self._deferred_requests) >= 128:
@@ -891,7 +928,8 @@ class Coordinator:
             id=uuid.uuid4().hex,
             robot_id=robot_id,
             kind=kind,
-            expires_at=time.monotonic() + max_wait_seconds,
+            requested_at=requested_at,
+            max_wait_seconds=max_wait_seconds,
             queue_generation=self._deferred_voice_generation,
             robot_generation=self._deferred_robot_generation.get(robot_id, 0),
             motion_toggle_generation=getattr(robot, "motion_toggle_generation", 0),
@@ -960,10 +998,8 @@ class Coordinator:
                     self._stop_confirmations.blocked(req.robot_id)
                 ):
                     return None
-                if time.monotonic() > req.expires_at:
+                if req.dispatch_sample() is None:
                     self._deferred_voice_queue.popleft()
-                    req.state = "expired"
-                    req.error = "Deferred motion permit wait window expired"
                     continue
                 if (
                     not self.robot(req.robot_id).motion_enabled
@@ -1023,19 +1059,16 @@ class Coordinator:
                     req.state = "discarded"
                     req.error = "New human voice or monitor loss interrupted deferred dispatch"
                     return None
-                if time.monotonic() > req.expires_at:
-                    req.state = "expired"
-                    req.error = "Deferred motion permit wait window expired"
+                now = req.dispatch_sample()
+                if now is None:
                     continue
-                self.permits[req.robot_id] = time.monotonic() + 5.0
+                self.permits[req.robot_id] = now[0] + 5.0
                 if hasattr(self, "_permit_motion_generation"):
                     self._permit_motion_generation[req.robot_id] = (
                         req.motion_toggle_generation
                     )
                 if hasattr(self, "_permit_continuous_deadlines"):
-                    self._permit_continuous_deadlines[req.robot_id] = (
-                        continuous_monotonic() + 5.0
-                    )
+                    self._permit_continuous_deadlines[req.robot_id] = now[1] + 5.0
                 try:
                     job = req.submit_fn()
                 except asyncio.CancelledError:
