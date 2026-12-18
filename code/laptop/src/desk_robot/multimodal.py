@@ -1490,6 +1490,7 @@ class MultimodalOrchestrator:
         self._head_snapshot_tasks: dict[str, asyncio.Task] = {}
         self._last_sensor_request = {r.id: -math.inf for r in settings.robots}
         self._look_tasks: dict[str, asyncio.Task] = {}
+        self._look_sources: dict[str, int | None] = {}
         self._camera_locks = {
             robot.id: asyncio.Lock() for robot in settings.robots
         }
@@ -2730,6 +2731,16 @@ class MultimodalOrchestrator:
             raise RuntimeError("Another human turn owns the fleet visual floor")
         return camera_consent_generation
 
+    def retire_superseded_looks(self, generations: dict[str, int]) -> None:
+        """A signed turn may end before the Mac receives a speech event."""
+        for robot_id, task in self._look_tasks.items():
+            source = self._look_sources.get(robot_id)
+            if source is not None and generations.get(robot_id) != source:
+                # Keep this claim invalid even if the source number returns.
+                del self._look_sources[robot_id]
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+
     def _claim_look(self, robot_id: str) -> tuple:
         metrics = self._metrics[robot_id]
         metrics["visual_questions"] += 1
@@ -3019,11 +3030,13 @@ class MultimodalOrchestrator:
             raise RuntimeError("Visual question superseded by source voice turn")
         camera_consent_generation = self._validate_look(robot_id, question)
         metrics, turn, question_epoch, current, reserved, end = self._claim_look(robot_id)
+        self._look_sources[robot_id] = voice_turn_generation
 
         def current_turn() -> bool:
             return (not self._closed
                     and self._turn_epoch[robot_id] == turn
                     and self._question_epoch[robot_id] == question_epoch
+                    and self._look_sources.get(robot_id) == voice_turn_generation
                     and (turn_is_current is None or turn_is_current()))
 
         try:
@@ -3055,6 +3068,7 @@ class MultimodalOrchestrator:
         finally:
             if self._look_tasks.get(robot_id) is current:
                 self._look_tasks.pop(robot_id, None)
+                self._look_sources.pop(robot_id, None)
             if reserved:
                 end()
 

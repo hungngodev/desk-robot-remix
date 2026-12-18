@@ -492,7 +492,11 @@ class Runtime:
         )
         if generations is not None:
             previous = getattr(self, "_last_voice_turn_generations", {})
-            hub = getattr(getattr(self, "multimodal", None), "hub", None)
+            visual = getattr(self, "multimodal", None)
+            retire = getattr(visual, "retire_superseded_looks", None)
+            if callable(retire):
+                retire(generations)
+            hub = getattr(visual, "hub", None)
             if hub is not None:
                 # A missing or replaced Xiaozhi turn cannot lend its cached
                 # tool/ASR evidence to the next session. Keep peer context,
