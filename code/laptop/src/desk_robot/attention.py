@@ -139,6 +139,14 @@ class _Attention:
         default_factory=dict
     )
 
+    def remove_sensor_edge(self, edge: tuple[str, float, int]) -> None:
+        self.sensor_edges.remove(edge)
+        self.sensor_edge_cont_at.pop(edge, None)
+        self.sensor_details.pop(edge[0], None)
+        burst = self.touch_burst
+        if burst and edge == (burst["kind"], burst["last_at"], burst["generation"]):
+            self.touch_burst = None
+
 
 class AttentionLedger:
     """One in-memory state per pet, no raw media or model-derived motor intent.
@@ -237,6 +245,7 @@ class AttentionLedger:
         ]
         state.sensor_edges.clear()
         state.sensor_edges.extend(carry)
+        state.touch_burst = None
         state.sensor_edge_cont_at = {
             edge: state.sensor_edge_cont_at[edge]
             for edge in carry if edge in state.sensor_edge_cont_at
@@ -540,28 +549,28 @@ class AttentionLedger:
                 and 0 <= at - burst["first_at"] <= TOUCH_BURST_WINDOW_S
                 and at >= burst["last_at"]
             ):
-                old_kind, old_last = burst["kind"], burst["last_at"]
+                old_kind = burst["kind"]
+                representative = touch_burst_representative(old_kind, kind)
+                if representative != kind:
+                    detail = state.sensor_details.get(representative)
+                state.remove_sensor_edge((old_kind, burst["last_at"], state.generation))
+                if representative != old_kind:
+                    # An earlier burst may already own the promoted kind.
+                    prior = next(
+                        (edge for edge in state.sensor_edges if edge[0] == representative), None
+                    )
+                    if prior is not None:
+                        state.remove_sensor_edge(prior)
                 burst["counts"][kind] = burst["counts"].get(kind, 0) + 1
-                burst["kind"] = touch_burst_representative(old_kind, kind)
+                burst["kind"] = representative
                 burst["last_at"] = at
-                old_edge = (old_kind, old_last, state.generation)
-                if old_edge in state.sensor_edges:
-                    state.sensor_edges.remove(old_edge)
-                state.sensor_edge_cont_at.pop(old_edge, None)
-                new_edge = (burst["kind"], at, state.generation)
+                state.touch_burst = burst
+                new_edge = (representative, at, state.generation)
                 state.sensor_edges.append(new_edge)
                 state.sensor_edge_cont_at[new_edge] = cont_now
-                state.sensor_details.pop(old_kind, None)
                 if detail is not None:
-                    state.sensor_details[burst["kind"]] = detail
-                return burst["kind"] != old_kind
-            state.touch_burst = {
-                "kind": kind,
-                "counts": {kind: 1},
-                "first_at": at,
-                "last_at": at,
-                "generation": state.generation,
-            }
+                    state.sensor_details[representative] = detail
+                return representative != old_kind
         previous = next(
             (edge for edge in state.sensor_edges if edge[0] == kind), None
         )
@@ -577,17 +586,22 @@ class AttentionLedger:
         # Repeated low-value gestures must not evict the one meaningful
         # handling or local safety cue during a longer conversation.
         if previous is not None:
-            state.sensor_edges.remove(previous)
-            state.sensor_edge_cont_at.pop(previous, None)
+            state.remove_sensor_edge(previous)
         if len(state.sensor_edges) == state.sensor_edges.maxlen:
             protected = {"safety_fault", "handling_tilt", "handling_shake", "side_object"}
             victim = next(
                 (edge for edge in state.sensor_edges if edge[0] not in protected),
                 state.sensor_edges[0],
             )
-            state.sensor_edges.remove(victim)
-            state.sensor_edge_cont_at.pop(victim, None)
-            state.sensor_details.pop(victim[0], None)
+            state.remove_sensor_edge(victim)
+        if kind in TOUCH_EVENT_KINDS:
+            state.touch_burst = {
+                "kind": kind,
+                "counts": {kind: 1},
+                "first_at": at,
+                "last_at": at,
+                "generation": state.generation,
+            }
         edge = (kind, at, state.generation)
         if reconciles_pending and state.sensor_edges and at < state.sensor_edges[-1][1]:
             ordered = sorted([*state.sensor_edges, edge], key=lambda item: item[1])

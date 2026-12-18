@@ -197,6 +197,58 @@ def test_detail_storage_is_bounded_by_retained_edges(monkeypatch):
     assert ledger.timeline("peer", 40) == []
 
 
+def test_evicted_touch_cannot_displace_fault_or_leave_unbounded_clocks(monkeypatch):
+    monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 4000.0)
+    ledger = AttentionLedger(["pet"])
+    ledger.begin_topic("pet", "Observe desk", 1, continuous_at=101)
+    state = ledger._state("pet")
+    kinds = (
+        "touch_tap", "safety_fault", "handling_tilt", "handling_shake",
+        "side_object", "paw_contact", "ambient_shift", "touch_double",
+    )
+    for burst in range(1000):
+        for index, kind in enumerate(kinds):
+            at = 10 + burst * 3 + index / 100
+            ledger.sensor("pet", kind, at, detail=kind, continuous_at=at + 100)
+            assert set(state.sensor_edge_cont_at) == set(state.sensor_edges)
+            assert len(state.sensor_edges) == len({edge[0] for edge in state.sensor_edges}) <= 6
+            assert state.sensor_details == {edge[0]: edge[0] for edge in state.sensor_edges}
+        assert state.touch_burst["counts"] == {"touch_double": 1}
+        assert "safety_fault" in state.sensor_details
+    cue = ledger.timeline("pet", at, now_continuous=at + 100)
+    assert "safety_fault" in compose_brain_context([], [], cue).interaction
+    assert not cue[0]["motor_authorized"] and not cue[0]["physical_action_verified"]
+
+
+def test_touch_promotion_replaces_an_older_representative(monkeypatch):
+    monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 20.0)
+    ledger = AttentionLedger(["pet"])
+    gen = ledger.begin_topic("pet", "Observe desk", 1, continuous_at=101)
+    assert ledger.sensor("pet", "touch_hold", 2, detail="first", continuous_at=102)
+    assert ledger.sensor("pet", "touch_tap", 3, continuous_at=103)
+    assert ledger.sensor("pet", "touch_hold", 3.125, detail="second", continuous_at=103.125)
+    assert not ledger.sensor("pet", "touch_tap", 3.5, detail="tap", continuous_at=103.5)
+    state = ledger._state("pet")
+    assert list(state.sensor_edges) == [("touch_hold", 3.5, gen)]
+    assert state.sensor_edge_cont_at == {("touch_hold", 3.5, gen): 103.5}
+    assert state.sensor_details == {"touch_hold": "second"}
+    assert state.touch_burst["counts"] == {"touch_tap": 2, "touch_hold": 1}
+
+
+def test_debounced_touch_does_not_create_a_phantom_burst(monkeypatch):
+    monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 20.0)
+    ledger = AttentionLedger(["pet"])
+    gen = ledger.begin_topic("pet", "Observe desk", 1, continuous_at=101)
+    assert ledger.sensor("pet", "touch_tap", 2, continuous_at=102)
+    assert not ledger.sensor("pet", "touch_tap", 3, continuous_at=103)
+    assert not ledger.sensor("pet", "touch_tap", 3.1, continuous_at=103.1)
+    state = ledger._state("pet")
+    assert list(state.sensor_edges) == [("touch_tap", 2, gen)]
+    assert state.touch_burst["last_at"] == 2
+    ledger.begin_topic("pet", "New topic", 4, continuous_at=104)
+    assert state.touch_burst is None
+
+
 def test_topic_change_prunes_details_except_fresh_historical_evidence(monkeypatch):
     monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 300.0)
     ledger = AttentionLedger(["pet"])
