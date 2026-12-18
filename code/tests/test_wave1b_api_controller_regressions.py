@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -269,3 +270,90 @@ async def test_1305_deliberate_conversation_stop_returns_interrupted_json(fleet,
         assert ok.status_code == 200
         assert len(ok.json()["transcript"]) == 2
         assert ok.json()["physical_playback_verified"] is False
+
+
+@pytest.fixture
+async def group_client(fleet, tokens):
+    app = create_app(fleet)
+    op = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=op,
+        ) as client,
+    ):
+        yield client, app.state.runtime.pet
+
+
+@pytest.mark.parametrize("pause_at", ["decision", "send"])
+async def test_idle_group_stop_preserves_individual_remark_and_feedback(group_client, pause_at):
+    client, pet = group_client
+    robot = "robot-01"
+    pet.states[robot].enabled = True
+    owner = pet.conversation
+    say = owner.speaker.say
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(stage):
+        if pause_at == stage:
+            reached.set()
+            await release.wait()
+
+    async def decide(history, *, tools=None):
+        await pause("decision")
+        return {"action": "speak", "text": "Was that a clap?", "tool": "none"}
+
+    async def gated_say(*args, **kwargs):
+        await pause("send")
+        await say(*args, **kwargs)
+
+    owner.chat.proactive_decision = decide
+    owner.speaker.say = gated_say
+    event = await client.post(f"/v1/pet/{robot}/sound-event", json={"kind": "sound_clap"})
+    assert event.json()["admitted"]
+    speech = pet._speech_task
+    try:
+        await asyncio.wait_for(reached.wait(), 2)
+        assert owner.active is None
+        stopped = await client.post("/v1/conversation/stop")
+        assert stopped.json() == {"stopped": True}
+    finally:
+        release.set()
+    await asyncio.wait_for(speech, 2)
+    assert owner.speaker.spoken == [(robot, "Was that a clap?")]
+    assert pet.observe_human_response(robot, "Not now") == "decline"
+
+
+async def test_group_stop_cancels_autonomous_peers(group_client):
+    client, pet = group_client
+    reached = asyncio.Event()
+
+    async def pending_reply(history):
+        reached.set()
+        await asyncio.Future()
+
+    pet.conversation.chat.reply = pending_reply
+    peers = asyncio.create_task(pet.conversation.run(
+        ["robot-01", "robot-02"], "Say hello", 2, origin="autonomous_social",
+    ))
+    try:
+        await asyncio.wait_for(reached.wait(), 2)
+        assert (await client.post("/v1/conversation/stop")).status_code == 200
+        assert peers.cancelled()
+    finally:
+        peers.cancel()
+        await asyncio.gather(peers, return_exceptions=True)
+
+
+async def test_group_stop_without_active_owner_preserves_decoder_recovery(group_client, fleet):
+    client, pet = group_client
+    fleet.robots[0].device_id = "simulated-only"
+    owner = pet.conversation
+    owner.speaker.interrupt = AsyncMock(side_effect=[OSError("simulated failure"), None])
+    owner.speaker_stop_unconfirmed = True
+    with pytest.raises(RuntimeError, match="STOP unconfirmed"):
+        await client.post("/v1/conversation/stop")
+    assert owner.speaker_stop_unconfirmed
+    assert (await client.post("/v1/conversation/stop")).status_code == 200
+    assert owner.speaker.interrupt.await_count == 2
+    assert not owner.speaker_stop_unconfirmed

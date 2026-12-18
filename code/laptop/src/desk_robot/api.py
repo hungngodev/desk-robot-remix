@@ -921,7 +921,10 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
 
     @app.post("/v1/conversation/stop", dependencies=[Depends(authorize)])
     async def stop_conversation():
-        await app.state.runtime.conversation.stop()
+        owner = app.state.runtime.conversation
+        # An idle group STOP must not invalidate an unrelated pet's speech or feedback.
+        if group_request_active or owner.active is not None or owner.speaker_stop_unconfirmed:
+            await owner.stop()
         return {"stopped": True}
 
     return app
