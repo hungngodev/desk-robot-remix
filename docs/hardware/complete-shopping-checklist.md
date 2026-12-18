@@ -62,7 +62,7 @@ Other reported spares are not interchangeable with chosen modules: BerryIMU, MAX
 | pet or dock | Magnetic reed switch | 5 | 4 | HOLD | One owned; optional read-only MCP23017 GPIOB0 active-low reed input on mux 0x71 lane 5. WROOM GPIO36 is reserved exclusively for left terminal IR receiver. |  |  |
 | pet or dock | PIR thermal motion sensor | 5 | 4 | HOLD | One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. WROOM GPIO39 is reserved exclusively for right terminal IR receiver. |  |  |
 | pet or dock | BMP280 pressure and temperature module | 5 | 4 | HOLD | One photographed; do not mistake for humidity sensor |  |  |
-| pet or dock | SHT41 humidity and temperature module | 5 | 5 | HOLD | Breath reaction with condensation resistant mounting |  |  |
+| pet or dock | SHT41 humidity and temperature module | 5 | 5 | HOLD | Opt-in local temperature and humidity changes; deliberate breath interaction remains an unqualified expansion. |  |  |
 | pet or dock | PN532 I2C NFC reader module with IRQ/reset pins | 5 | 5 | HOLD | Select genuine 3.3V I2C PN532 breakout at 0x24; WROOM already has bounded read-only Seeed-derived SAM and tag polling. Current source polls without controlling reset/IRQ pins through MCP23017. Verify the exact carrier mode straps, startup/reset requirements, I2C readiness and mechanical antenna fit before physical qualification. |  |  |
 | pet or dock | MCP23017 16 channel I2C GPIO expander | 5 | 5 | HOLD | Generic MCP23017: https://www.microchip.com/en-us/product/MCP23017 |  |  |
 | pet or dock | 3V coin vibration motor | 5 | 4 | HOLD | One photographed; buy further units after count |  |  |

@@ -746,10 +746,10 @@
       "name": "SHT41 humidity and temperature module",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "Breath reaction with condensation resistant mounting",
+      "notes": "Opt-in local temperature and humidity changes; deliberate breath interaction remains an unqualified expansion.",
       "group": "pet",
       "order_review": {
-        "selection_summary": "7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 \u00d7 6.12 mm, fixed 0x44) for breath reaction with condensation-resistant mounting.",
+        "selection_summary": "7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 \u00d7 6.12 mm, fixed 0x44) for opt-in local temperature and humidity changes. Deliberate breath interaction remains an unqualified expansion.",
         "disposition": "selected",
         "vendor": "7Semi",
         "sku": "ES-13522",
@@ -761,10 +761,10 @@
         ],
         "published_compatibility": "Manufacturer manual specifies Sensirion SHT41, 1.08\u20133.6 V supply (3.3 V typical), fixed I2C address 0x44, 14.35 \u00d7 6.12 mm footprint, and a Qwiic connector compatible with SparkFun BOB-16784 on accessory lane 3.",
         "sourcing_blockers": [
-          "Confirm Qwiic/1.27 mm mating lead, condensation-resistant breath-port mounting, and Mumbai-to-destination shipping in the checkout quote."
+          "Confirm Qwiic/1.27 mm mating lead, mounting that protects the ambient probe from condensation, and Mumbai-to-destination shipping in the checkout quote."
         ],
         "post_delivery_checks": [
-          "Verify received SHT41 chip identity, onboard I2C pull-ups on accessory lane 3, 0x44 CRC reads, and breath/condensation recovery on the mounted shell."
+          "Verify received SHT41 chip identity, onboard I2C pull-ups on accessory lane 3, 0x44 CRC reads, and local temperature and humidity readings after mounting."
         ],
         "quote": {
           "unit_price_usd": "3.20",
