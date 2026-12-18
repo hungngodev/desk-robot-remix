@@ -36,7 +36,13 @@ card is used: GPIO38–40 are reused. Leave octal PSRAM GPIO35–37, native USB1
 debug UART43/44 and the onboard RGB LED48 alone. Head and body use 3.3 V logic
 and common ground. Use the properly regulated supply described in hardware docs.
 The speaker connects between MAX98357A **SPK+ and SPK−**; neither terminal is GND.
-Do not copy EVA's GPIO36/37 OLED wiring onto an N16R8 board.
+Verify `INMP441` (`3.3 V` VDD, `L/R` to `GND`) has an existing `100 kOhm` SD-to-GND
+pulldown and `100 nF` local bypass fitted if absent; verify the SH1106 OLED
+carrier is `3.3 V` supply/logic with SDA/SCL pullups strictly to `3.3 V`
+(inspect onboard resistors rather than blindly paralleling another pair). Power
+the amplifier from the regulated audio branch rather than the MCU `3.3 V` LDO,
+and confirm zero power-off backfeed, common ground, and safe `3.3 V` idle bus
+voltage before connecting the MCU. Do not copy EVA's GPIO36/37 OLED wiring onto an N16R8 board.
 
 The authenticated LAN API, UART protocol, boot-disarm and body watchdog behavior
 are the same as the CoreS3 reference. Configure a unique private ID/token; the

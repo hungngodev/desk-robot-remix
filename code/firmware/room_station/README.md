@@ -245,7 +245,7 @@ The report explicitly keeps those physical flags `false`.
    SCD40 and BME688 one module at a time. The selected XIAO bench/full profiles leave AMG8833 disabled. The thermal
    profiles below remain legacy Feather references. Add LD2410C at the
    exact 256000 baud on UART1 after confirming board supply and logic levels.
-3. Soil remains **OFF** in the safe default `xiao_nrf52840_room_bench`; the optional soil profile `xiao_nrf52840_room_full` now compiles the actual A0 ADC code with `ROOM_SOIL_FITTED=1`. Select the full build ONLY when the installed probe is fed from the 3.3V rail, its AOUT maximum is under 3.3V across its operating conditions, its ground is common and no 5V output reaches A0, and explicitly reflash it with `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>` after stopping on any failed port/upload check.
+3. Soil remains **OFF** in the safe default `xiao_nrf52840_room_bench`; the optional soil profile `xiao_nrf52840_room_full` now compiles the actual A0 ADC code with `ROOM_SOIL_FITTED=1`. Select the full build ONLY when the installed probe is fed from the 3.3V rail, its AOUT maximum is under 3.3V across its operating conditions, its ground is common and no 5V output reaches A0, and explicitly reflash it with `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>` (optional/deferred under Wave 1 `D351`) after stopping on any failed port/upload check.
    Reject saturated and unstable ADC readings; floating A0 can still look
    plausible, so software alone does not prove a connected probe.
 4. Measure the **same probe** in physically dry and wet reference media.
@@ -256,8 +256,11 @@ The report explicitly keeps those physical flags `false`.
    must exceed wet ADC by at least 100 counts. Reversed endpoints are rejected.
    See the [manufacturer example](https://wiki.dfrobot.com/sen0193/docs/18036)
    for the decreasing ADC response with moisture; measure the actual fitted probe.
-   Without both entries, the Mac says only `raw ADC`; with both entries
-   it computes a clearly labeled **relative** moisture percentage.
+   Entering dry/wet calibration endpoints alone yields only `raw ADC` because
+   firmware emits `moisture_valid: false` without independently qualified
+   probe-continuity evidence; the Mac computes a clearly labeled **relative**
+   moisture percentage only when both measured endpoints and qualified
+   `moisture_valid: true` are reported.
 5. Set the Mac's `room_station_port` to the real local `/dev/` serial
    device, and opt in separately to room context before sharing the
    observations among pets. The station never grants robot motion,
@@ -268,7 +271,9 @@ and test procedure. It is not a power schematic, a measured PCB revision,
 a verified dry/wet calibration, a completed physical station, or an approved
 five-pet purchasing order.
 
-The Feather nRF52840 Express [official analog pin reference](https://learn.adafruit.com/introducing-the-adafruit-nrf52840-feather/pinouts) uses a nominal 0 to 3.6 V SAADC measurement span with gain one sixth. **The measurement span is not permission to apply 5V to an I/O pin.** Use a 3.3V powered capacitive probe with a verified 0 to 3.3V analog output and common ground, away from water ingress at the PCB head. Once it is connected, use `feather_nrf52840_room_full` and verify dry/wet calibration. No newly purchased Adafruit board is required.
+### Legacy Feather analog reference (unselected)
+
+The Feather nRF52840 Express [official analog pin reference](https://learn.adafruit.com/introducing-the-adafruit-nrf52840-feather/pinouts) uses a nominal 0 to 3.6 V SAADC measurement span with gain one sixth. **The measurement span is not permission to apply 5V to an I/O pin.** This legacy reference target uses `feather_nrf52840_room_full` rather than the selected XIAO station, only with a 3.3V powered capacitive probe, verified 0 to 3.3V analog output, common ground, and measured dry/wet calibration. No newly purchased Adafruit board is required.
 
 ## AMG8833 source bounds and failure behavior
 

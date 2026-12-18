@@ -16,12 +16,28 @@ build guards and an exact-board reversible Kconfig whitelist addition. No new
 DSP codec, playback-reference buffer or second microphone is implemented here.
 
 - Onboard control/camera/audio bus: I2C1, SDA8/SCL7. Camera uses this existing bus.
-- Owned SSD1306: **separate I2C0 SDA1/SCL2** on the unused LCD connector,3.3V
-  logic and ground. No SPI LCD attached. OV5640 and OLED may both address0x3C;
-  do not join these buses. Check connector orientation/pin numbering physically.
-- Body UART1: TX43→WROOM RX16, RX44←WROOM TX17,1152008N1,3.3V/common ground.
-  GPIO43/44 appear on the board header. Application console is USB Serial/JTAG
-  only, no secondary UART console. Native USB19/20 remain untouched.
+- Owned SSD1306: **separate I2C0 `GPIO1` SDA / `GPIO2` SCL / verified `3.3 V` supply / `GND`**
+  on the unused LCD connector (four-wire I2C, no SPI LCD attached, never `5 V` logic).
+  Confirm carrier pullups go strictly to `3.3 V` (add one external pair such as
+  `4.7 kOhm` only if needed, sized to harness capacitance so SDA/SCL rise time stays
+  `<= 300 ns` at `400 kHz`, or select `100 kHz` in panel config). Test missing OLED,
+  stuck SDA/SCL, and independent rail sequencing without actuator power; optional OLED
+  failure must not disable camera, audio, or the body bridge. OV5640 and OLED may both
+  address `0x3C`; do not join I2C0 and I2C1. Check connector orientation/pin numbering physically.
+- Body UART1: TX43→WROOM RX16, RX44←WROOM TX17, 115200 8N1, 3.3 V / common ground
+  (verify either side off/reset does not back-power the other). **Keep the onboard
+  TF/microSD card slot empty and SD initialization disabled** whenever body UART is
+  connected (including vendor factory SD demos): upstream Waveshare BSP maps SD CMD/D0
+  to GPIO43/44. Application console is USB Serial/JTAG only, no secondary UART console;
+  native USB19/20 remain untouched.
+- Speaker header J5 (`PA_OUTL+` / `PA_OUTL-` from onboard `U8 NS4150B`, supplied by `VSYS`):
+  wire only a passive speaker of verified impedance and power rating differentially across J5's
+  two outputs, neither terminal grounded, with **no external MAX98357A/PAM8403** on this head
+  and no actuator load on its board rail. Vendor output is rated up to `3 W / 4 Ohm` at `5 V`;
+  do not assume the Sense `8 Ohm / 2 W` speaker is acoustically or mechanically qualified here.
+  Measure `VSYS` and `3.3 V` rails under Wi-Fi/camera and loud audio peaks using a differential
+  or isolated probe on J5 (never a grounded scope clip). Upstream AEC taps `ES8311` `OUTP`/`OUTN`
+  pre-PA, which is distinct from physical speaker playback verification.
 - ROM may still emit reset/programming bytes before app UART routing. Do not
   burn eFuses to silence it. Verify traces and body-disarmed behavior across
   power/reset/reflash; boot output must never authorize motion.

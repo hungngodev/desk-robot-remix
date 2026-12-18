@@ -38,7 +38,7 @@ The [Fusion assembly and measured source geometry](../cad/FUSION_ONE_ROBOT_ASSEM
 
 ## 3. Wiring starts unpowered and with independent safety
 
-Use [the generated exact signal harness](../hardware/one-robot-signal-harness.generated.md) and [full pin and electrical wiring plan](../hardware/full-feature-wiring-and-shopping.md), then [detailed wiring and stop behavior](../hardware/wiring.md). These remain the source for connector orientation. Do not connect an unknown breakout from a chip name alone.
+Use [the generated exact signal harness](../hardware/one-robot-signal-harness.generated.md) and [full pin and electrical wiring plan](../hardware/full-feature-wiring-and-shopping.md), then [detailed wiring and stop behavior](../hardware/wiring.md). These document **signal mapping only**: actual mating-face cavity order and connector polarity come from the selected carrier schematic and continuity measurements. Do not connect an unknown breakout from a chip name alone; in particular, Grove NFC (`113020006`) defaults to UART per Seeed and must be explicitly switched to I2C and mated via a verified 3.3 V signal adapter if connected to Qwiic (never assume a straight-through cable).
 
 ```text
 Mac, private memory and Xiaozhi tool ownership

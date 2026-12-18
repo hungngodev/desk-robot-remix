@@ -4,9 +4,11 @@
 power-path charger source reference, one dedicated buck/boost 5V rail from
 the charger's battery-dependent OUT, one independent protected 3.3V sensor
 rail, separate actuator and audio 5V distribution, and one high-side INA226
-current monitor with a physically matched five milliohm Kelvin shunt. Keep
-the built-in MAX17048 telemetry only if the chosen actual charger PCB does
-not instead include an integrated BQ27441. **THIS IS A POWER SCHEMATIC
+current monitor with a physically matched five milliohm Kelvin shunt. Keep the
+built-in **MAX17048 on mux `0x71` CH4 at `0x36`** as the required fuel monitor for
+all current full builds (`esp32_full`, `esp32_dc_full`); an integrated **BQ27441**
+(`0x55`) is an unsupported research reference only and cannot satisfy `AccessorySensors`
+or replace MAX17048 without an explicit driver/unit implementation. **THIS IS A POWER SCHEMATIC
 CONTRACT, NOT A FABRICATED OR TESTED PCB. NO LIVE LI-ION OR DOCK WIRING IS
 AUTHORIZED FROM THIS DOCUMENT.**
 

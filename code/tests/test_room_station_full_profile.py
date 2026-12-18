@@ -1235,3 +1235,15 @@ def test_room_slot_freshness_at_receipt_and_after_expiry():
     # Sub-millisecond negative deltas must fail closed before rounding to 0 ms.
     assert fresh_room_summary(full, now=full.received_at - 0.0004) is None
     assert fresh_room_summary(partial, now=partial.received_at - 0.0004) is None
+
+
+def test_selected_xiao_soil_guide_requires_continuity_and_avoids_feather_flash():
+    readme = (ROOT / "code/firmware/room_station/README.md").read_text(encoding="utf-8")
+    selected = readme.split("## Selected XIAO build and test sequence", 1)[1].split(
+        "### Legacy Feather analog reference", 1,
+    )[0]
+    assert "moisture_valid: false" in selected
+    assert "raw ADC" in selected
+    assert "D351" in selected
+    assert "feather_nrf52840_room_full" not in selected
+    assert "feather_nrf52840_room_full" in readme

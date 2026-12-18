@@ -14,9 +14,15 @@ that unchanged Verdure firmware is safe or compatible with this build.
 ## Body UART, 115200 baud, 8N1, 3.3 V logic
 
 Head TX GPIO2 -> body RX GPIO16; body TX GPIO17 -> head RX GPIO1. Common ground.
-These are the configured modular-head GPIOs and existing WROOM-32 UART2 pins.
-The previous CoreS3 reference used the same numbers on PORT.A. They are not
-the new head's display/camera pins; see [module pin allocation](modular-head.md).
+These pins apply to the selected XIAO ESP32S3 Sense head, modular Freenove head,
+and legacy CoreS3 PORT.A reference, where GPIO1/2 are not camera or display pins;
+see [module pin allocation](modular-head.md). On the optional fallback
+[Waveshare ESP32-S3-CAM head](../../code/firmware/head/waveshare/README.md), GPIO1/2
+are display I2C0 (`SDA`/`SCL`) and body UART1 moves to `TX GPIO43 -> WROOM RX GPIO16`
+and `WROOM TX GPIO17 -> RX GPIO44` (keep the TF/microSD slot empty so SD pins do not
+collide with GPIO43/44). In `code/firmware/head/overlay/robot_bridge.cc`, UART setup
+returns before initialization whenever private robot ID or token config is invalid,
+so bridge silence there means missing authentication config rather than swapped pins.
 Use a separate regulated supply for motors/servos, never GPIO power.
 
 Each command is one ASCII line, at most 95 characters, terminated by CRLF.

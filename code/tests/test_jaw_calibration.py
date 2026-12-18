@@ -390,3 +390,15 @@ async def test_invalid_jaw_sample_leaves_no_candidate(tmp_path, monkeypatch, adc
         await main()
     assert not (tmp_path / "grasp.jaw_candidate.json").exists()
     assert source.read_text(encoding="utf-8") == original
+
+
+def test_jaw_calibration_guide_documents_clearance_invalidation_and_review():
+    guide = (ROOT.parent / "docs/guides/jaw-calibration-helper.md").read_text(encoding="utf-8")
+    for token in (
+        "pickup_floor_clearance_mm",
+        "measured=false",
+        "(pickup-and-two-robots.md)",
+        "grip_step_deg",
+        "positive, finite lower bound",
+    ):
+        assert token in guide
