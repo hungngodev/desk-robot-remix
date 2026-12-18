@@ -84,6 +84,39 @@ def simulated_mac(*, wrong_head=False, old_frame=False,
     return httpx.MockTransport(respond), seen
 
 
+async def test_local_ai_spoken_camera_checks():
+    import shlex
+    from pathlib import Path
+
+    from desk_robot.cli import _build_parser, _request_live_read
+    from handbook_links import _assert_local_link
+
+    guide = Path(__file__).resolve().parents[2] / "docs/guides/local-ai.md"
+    section = guide.read_text(encoding="utf-8").partition("### Spoken camera questions")[2]
+    section = section.partition("\n##")[0]
+    setup = "multimodal-voice-video-orchestration.md#enable-on-the-actual-mac"
+    assert f"]({setup})" in section
+    _assert_local_link(guide, setup)
+    for role in ("vision_weights", "vision_model", "voice_vision_tools_enabled", "desk_robot_look"):
+        assert f"`{role}`" in section
+
+    parser = _build_parser()
+    status, doctor = (
+        parser.parse_args(shlex.split(line)[3:])
+        for line in section.splitlines() if line.lstrip().startswith("uv run desk-robot ")
+    )
+    assert status.action == "vision" and doctor.action == "doctor" and doctor.live and doctor.look
+    assert status.config == doctor.config == Path("config/local.toml")
+    assert status.url == doctor.url == "http://127.0.0.1:8765"
+    settings = configured()
+    transport, calls = simulated_mac()
+    async with httpx.AsyncClient(base_url=status.url, transport=transport) as client:
+        await _request_live_read(client, status, settings)
+        assert calls == [("GET", "/v1/pet/robot-01/vision-status")]
+        result = await inspect_live_media(settings, doctor.robot, look=doctor.look, client=client)
+        assert result["live_tool_tested"] is True
+
+
 async def test_live_doctor_exercises_camera_context_and_readonly_visual_tool():
     transport, calls = simulated_mac()
     async with httpx.AsyncClient(
