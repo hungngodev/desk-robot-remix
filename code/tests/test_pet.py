@@ -6861,6 +6861,94 @@ async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
         await pet.close()
 
 
+@pytest.mark.parametrize("stage", ["scheduled", "model", "lease", "sent", "touch"])
+async def test_direct_look_preempts_only_unsent_camera_remarks(fleet, tmp_path, stage):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold():
+        entered.set()
+        await release.wait()
+
+    class Chat(GroundedChat):
+        async def reply(self, history):
+            if stage == "model":
+                await hold()
+            return await super().reply(history)
+
+    class Speaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            if stage in {"lease", "touch"}:
+                await hold()
+            yield
+
+        async def say(self, robot, text, *, permission_check=None):
+            await super().say(robot, text, permission_check=permission_check)
+            if stage == "sent":
+                await hold()
+
+    speaker = Speaker()
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    try:
+        visual = stage != "touch"
+        event = (SceneChange("key", "A brass key appeared", 0.98) if visual
+                 else SceneChange("touch_tap", "A tap on my head", 1.0))
+        assert pet._consider_speech("robot-01", event, 1, camera_derived=visual)
+        task = pet._speech_task
+        if stage != "scheduled":
+            await asyncio.wait_for(entered.wait(), 2)
+        pet.begin_direct_vision()
+        pet.end_direct_vision()
+        release.set()
+        await asyncio.wait_for(task, 2)
+        assert len(speaker.spoken) == state.spoken == int(stage in {"sent", "touch"})
+        assert state.last_error is None
+    finally:
+        release.set()
+        state.enabled = False
+        await pet.close()
+
+
+async def test_direct_look_retires_deferred_camera_without_losing_replacement(fleet, tmp_path):
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat, speaker = GroundedChat(), SimulatedSpeaker()
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    floor = conversation.active = asyncio.create_task(asyncio.Event().wait())
+    old = SceneChange("key", "An old key appeared", 0.98)
+    fresh = SceneChange("candy", "A wrapped candy appeared", 0.98)
+    try:
+        pet._consider_speech("robot-01", old, 1, camera_derived=True)
+        waiter = state.deferred_speech_task
+        assert waiter is not None
+        await asyncio.sleep(0)  # Let the old waiter begin waiting on the occupied floor.
+        pet.begin_direct_vision()
+        pet._consider_speech("robot-01", old, 1, camera_derived=True)
+        assert state.deferred_speech_candidate is None
+        pet.end_direct_vision()
+        pet._consider_speech("robot-01", fresh, 1, camera_derived=True)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 2)
+        assert state.deferred_speech_candidate[0] is fresh
+        conversation.active = None
+        floor.cancel()
+        await asyncio.wait_for(state.deferred_speech_task, 2)
+        await wait_for(lambda: pet._speech_task is None)
+        assert len(chat.prompts) == len(speaker.spoken) == 1
+        assert fresh.description in json.dumps(chat.prompts)
+    finally:
+        floor.cancel()
+        await asyncio.gather(floor, return_exceptions=True)
+        state.enabled = False
+        await pet.close()
+
+
 async def test_camera_original_receipt_expires_inside_speaker_queue(
     fleet, tmp_path,
 ):
