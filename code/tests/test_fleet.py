@@ -23,11 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 IDS = [f"robot-{i:02}" for i in range(1, 6)]
 
 
-@pytest.fixture
-def fleet():
-    return load_settings(ROOT / "config/fleet.simulation.toml")
-
-
 def test_fleet_examples_keep_identical_core_and_hardware_disarmed(fleet):
     hardware = load_settings(ROOT / "config/fleet.example.toml")
     assert [r.id for r in hardware.robots] == [r.id for r in fleet.robots] == IDS
@@ -505,12 +500,10 @@ async def test_cli_group_request_uses_dynamic_default(fleet, tokens, monkeypatch
 def test_simulation_demo_cli(count, case, tmp_path, monkeypatch, capsys):
     source = "fleet.simulation.toml" if count == 5 else "simulation.toml"
     tables = (ROOT / "config" / source).read_text().split("[[robots]]")
-    config = tmp_path / "demo.toml"
-    config.write_text(
-        'memory_dir = "memory"\ntrials_file = "trials.csv"\n'
-        + "[[robots]]".join(tables[:count + 1])
-    )
-    shutil.copy(ROOT / "config/calibration.simulation.json", tmp_path)
+    config = tmp_path / "code/config/demo.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[[robots]]".join(tables[:count + 1]))
+    shutil.copy(ROOT / "config/calibration.simulation.json", config.parent)
     events = []
     run, close = Conversation.run, Runtime.close
     state = case if case in ("failed", "cancelled") else "succeeded"

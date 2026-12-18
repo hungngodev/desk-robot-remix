@@ -119,11 +119,10 @@ def test_simulation_fixture_diagnostic_and_pickup(
     tmp_path, monkeypatch, capsys, tokens, config_name, fixture, status, http,
 ):
     source = cli.ROOT / "config"
-    config = tmp_path / config_name
-    config.write_text(
-        'memory_dir = "memory"\ntrials_file = "trials.csv"\n' + (source / config_name).read_text()
-    )
-    path = tmp_path / "calibration.simulation.json"
+    config = tmp_path / "code/config" / config_name
+    config.parent.mkdir(parents=True)
+    config.write_bytes((source / config_name).read_bytes())
+    path = config.with_name("calibration.simulation.json")
     shipped = (source / path.name).read_text()
     if isinstance(fixture, dict):
         path.write_text(json.dumps(json.loads(shipped) | fixture) if fixture else shipped)
@@ -142,12 +141,12 @@ def test_simulation_fixture_diagnostic_and_pickup(
     elif fixture != "missing":
         path.write_text(fixture)
 
-    before = set(tmp_path.iterdir())
+    before = set(tmp_path.rglob("*"))
     monkeypatch.setattr(sys, "argv", ["desk-robot", "--config", str(config), "doctor"])
     cli.main()
     output = capsys.readouterr()
     assert not output.err and "private-marker" not in output.out and path.name not in output.out
-    assert set(tmp_path.iterdir()) == before  # No expiry state, lock or memory creation.
+    assert set(tmp_path.rglob("*")) == before  # No expiry state, lock or memory creation.
     robots = json.loads(output.out)["robots"]
     assert all(robot["calibration_file_present"] == path.is_file() for robot in robots)
 
