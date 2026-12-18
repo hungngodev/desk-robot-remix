@@ -845,3 +845,63 @@ async def test_native_omni_stale_live_context_cannot_restore_revoked_policy(monk
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         module._sessions.pop("mac-01", None)
+
+
+@pytest.mark.asyncio
+async def test_599_engagement_clears_metadata_only_cooldowns_across_restart(tmp_path):
+    fleet = load_settings(ROOT / "config/fleet.simulation.toml")
+    fleet.mode = "hardware"
+    fleet.vision_model = "test-vlm"
+    fleet.memory_dir = tmp_path
+    rid = fleet.robots[0].id
+    heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
+    memory = MemoryStore(tmp_path / "memory.sqlite3", [r.id for r in fleet.robots])
+    conv = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, heads, conv, memory, SimulatedScene())
+    pet.states[rid].enabled = True
+    pet.voice_monitor_ready = True
+    try:
+        bid = pet.proactive_bids.record_bid(
+            bid_id=f"{rid}:599-1", robot_id=rid, category="scene",
+            generation=pet.states[rid].generation,
+            response_seeking=True, delivery_confirmed=True,
+            voice_monitored=True, user_present=True, issued_at=100.0,
+        )
+        pet._bid_fences[bid.bid_id] = (False, 0, conv.stop_generation)
+        assert pet.observe_human_response(rid, "not now", now=101.0) == "decline"
+        assert pet._cooldown_persist_task is not None
+        await pet._cooldown_persist_task
+
+        bid2 = pet.proactive_bids.record_bid(
+            bid_id=f"{rid}:599-2", robot_id=rid, category="scene",
+            generation=pet.states[rid].generation,
+            response_seeking=True, delivery_confirmed=True,
+            voice_monitored=True, user_present=True, issued_at=300.0,
+        )
+        pet._bid_fences[bid2.bid_id] = (False, 0, conv.stop_generation)
+        reply = pet.observe_human_response(rid, "Thanks Pip, tell me more", now=301.0)
+        assert reply == "engagement"
+        if pet._cooldown_persist_task is not None:
+            await pet._cooldown_persist_task
+    finally:
+        await pet.close()
+
+    # Restart against the same directory: cleared streak must not revive from stale file.
+    pet2 = PetController(fleet, heads, conv, memory, SimulatedScene())
+    try:
+        assert pet2.proactive_bids.streak(rid, "scene") == 0
+        assert not pet2.proactive_bids.has_persisted_state()
+    finally:
+        await pet2.close()
+
+    # Corrupt bid metadata on restore must remain bounded without discarding valid group stamps.
+    (tmp_path / ".fleet_speech_cooldowns.json").write_text(
+        json.dumps({"group_last_spoken_wall": time.time() - 5.0, "proactive_bids": "bad"}),
+        encoding="utf-8",
+    )
+    pet3 = PetController(fleet, heads, conv, memory, SimulatedScene())
+    try:
+        assert math.isfinite(pet3._group_last_spoken)
+        assert not pet3.proactive_bids.has_persisted_state()
+    finally:
+        await pet3.close()

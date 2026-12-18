@@ -145,7 +145,7 @@ async def test_asymmetric_switch_or_changing_input_refuses_seated_claim(monkeypa
     (True, False, True, True, "asymmetric_seat_or_fault"),
     (True, True, False, False, "seated_but_unpowered"),
     (True, True, False, True, "charge_signal_without_input_fault"),
-    (True, True, True, False, "input_present_not_charging"),
+    (True, True, True, False, "input_present_chg_inactive"),
     (True, True, True, True, "charger_reports_active"),
 ])
 def test_independent_input_truth_table(left, right, good, charging, state):
@@ -852,7 +852,7 @@ async def test_pgood_alone_never_confirms_pack_charging(monkeypatch, seated, raw
     head = FakeHead(samples)
     report = await observe_dock_evidence(head, "robot-01")
     assert report["state"] == (
-        "input_present_not_charging" if seated else "charger_input_without_seat"
+        "input_present_chg_inactive" if seated else "charger_input_without_seat"
     )
     assert report["stable_three_samples"] is True
     assert report["raw_pack_samples_fresh"] is (raw_ma is not None)
@@ -889,7 +889,7 @@ async def test_full_gauge_taper_and_chg_deassertion_never_verify_completion(
         )
     head = FakeHead(samples)
     for state, direction, window in zip(
-        ("charger_reports_active", "input_present_not_charging"),
+        ("charger_reports_active", "input_present_chg_inactive"),
         ("into_pack_unqualified", "indeterminate"), windows, strict=True,
     ):
         report = await observe_dock_evidence(head, "robot-01")

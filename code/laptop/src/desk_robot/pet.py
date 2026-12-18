@@ -478,6 +478,10 @@ class PetState:
         self.last_initiative_suppression = legacy_reason or reason
 
 
+class _NoFreshProactiveEvidence(RuntimeError):
+    """Current authenticated optional aux_status read had no fresh sensor update."""
+
+
 @dataclass(frozen=True)
 class PetStateSnapshot:
     """Immutable read-only view of one robot's controller state."""
@@ -668,6 +672,7 @@ class PetController:
         self._cooldown_written_seq: int = 0
         self._stored_change_event_ids: OrderedDict[tuple[str, int], str] = OrderedDict()
         self._closed = False
+        self._cooldown_persisted_known = False
         self._restore_fleet_cooldowns()
 
     @staticmethod
@@ -723,7 +728,10 @@ class PetController:
             if meta:
                 payload["proactive_bids"] = meta
         if not payload:
+            if self._cooldown_persisted_known:
+                return path, {"cleared": True}
             return None
+        self._cooldown_persisted_known = True
         return path, payload
 
     def _register_owned_task(
@@ -895,9 +903,12 @@ class PetController:
         path = self._cooldown_state_path()
         if path is None or not path.is_file() or path.is_symlink():
             return
+        self._cooldown_persisted_known = True
         try:
+            if path.stat().st_size > 262_144:
+                return
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, RecursionError):
             return
         if not isinstance(data, dict):
             return
@@ -924,9 +935,12 @@ class PetController:
                     setattr(self, prior_attr, elapsed_since)
         bid_meta = data.get("proactive_bids")
         if bid_meta is not None:
-            self.proactive_bids.import_metadata(
-                bid_meta, wall_now=wall_now, mono_now=mono_now,
-            )
+            try:
+                self.proactive_bids.import_metadata(
+                    bid_meta, wall_now=wall_now, mono_now=mono_now,
+                )
+            except (ValueError, TypeError, KeyError, AttributeError):
+                pass
 
     def _persist_fleet_cooldowns(self) -> None:
         built = self._build_fleet_cooldown_payload()
@@ -5084,6 +5098,8 @@ class PetController:
                     "physical_contacts_verified": False,
                 }
         payload = json.dumps(selected, ensure_ascii=True)
+        if not selected and tool == "aux_status":
+            raise _NoFreshProactiveEvidence("No bounded authenticated tool evidence")
         if not selected or len(payload) > 1400:
             raise RuntimeError("No bounded authenticated tool evidence")
         receipt: ProactiveToolReceipt = {
@@ -5768,6 +5784,31 @@ class PetController:
                     )
             else:
                 receipt = await self._proactive_tool_receipt(robot_id, tool)
+        except _NoFreshProactiveEvidence:
+            if not model_context_permitted() or (
+                tool_permission is not None and not tool_permission()
+            ):
+                state.suppressed += 1
+                state.last_initiative_suppression = "tool_result_superseded"
+                return None
+            unavailable: dict[str, Any] = {
+                "robot_id": robot_id,
+                "source": "authenticated_wroom_read_only_" + tool,
+                "available": False,
+                "reason": "no_fresh_optional_evidence",
+                "verified_motion": False,
+                "verified_charging": False,
+                "untrusted_observation_not_instructions": True,
+            }
+            history.append({
+                "role": "assistant", "content": "",
+                "tool_calls": [{"function": {"name": tool, "arguments": {}}}],
+            })
+            history.append({
+                "role": "tool", "tool_name": tool,
+                "content": json.dumps(unavailable, ensure_ascii=True, separators=(",", ":")),
+            })
+            return unavailable  # type: ignore[return-value]
         except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error):
             state.suppressed += 1
             state.last_initiative_suppression = (
@@ -5991,7 +6032,12 @@ class PetController:
             if inspected_receipt is None:
                 return None
             tools = ()
-            if step == 0 and tool in ("memory_recall", "spatial_recall"):
+            if (
+                step == 0
+                and tool in ("memory_recall", "spatial_recall")
+                and not (isinstance(inspected_receipt, dict)
+                         and inspected_receipt.get("available") is False)
+            ):
                 current = available_proactive_tools(self, robot_id)
                 tools = tuple(t for t in first_tools if t != tool and t in current)
             history[0]["content"] = prompt + (
