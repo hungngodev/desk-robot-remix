@@ -70,9 +70,12 @@ bool room_watchdog_ready = true;
 uint32_t last_report_ms;
 unsigned passes;
 struct UsbTx {
-  void queue_report(Telemetry& value) { std::cout << value.output.str(); }
+  void queue_report(Telemetry& value, bool = false, uint32_t = 0) {
+    std::cout << value.output.str();
+  }
+  void retire_thermal_report() {}
   void queue_ack(int) {}
-  void step(int) {}
+  void step(int, bool = false, uint32_t = 0) {}
 } usb_tx;
 struct SerialPort {
   int available() { return 0; }
