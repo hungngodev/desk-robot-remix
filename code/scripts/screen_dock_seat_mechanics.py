@@ -25,12 +25,12 @@ ROOT = Path(__file__).resolve().parents[2]
 CAD = ROOT / "docs/cad/remixes/dock/dock_passive_fit.scad"
 CONTACT_CAD = ROOT / "docs/cad/remixes/remaining_fit_gauges.scad"
 PER_SWITCH_NUMERICS = (
-    "switch_body_width_mm", "switch_body_height_mm", "switch_center_z_mm",
-    "ir_emitter_center_z_mm", "operating_displacement_mm",
+    "switch_center_x_mm", "switch_body_width_mm", "switch_body_height_mm",
+    "switch_center_z_mm", "ir_emitter_center_z_mm", "operating_displacement_mm",
     "planned_stop_displacement_mm", "safe_total_displacement_mm",
     "required_travel_reserve_mm",
 )
-NUMERICS = ("seat_pair_spacing_mm",) + tuple(
+NUMERICS = tuple(
     f"{side}_{name}" for side in ("left", "right")
     for name in PER_SWITCH_NUMERICS
 ) + (
@@ -228,6 +228,34 @@ def dock_constants(source: Path = CAD) -> dict:
     }
 
 
+def _require_contact_layout_primitives(text: str) -> None:
+    """Reject changes to the unpowered contact gauge SCAD envelope primitives."""
+    active = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/', " ", text)
+    compact = re.sub(r"\s+", "", active)
+    primitives = {
+        "carrier body": (
+            "difference(){translate([-contact_carrier_l/2,-contact_carrier_w/2,0])"
+            "cube([contact_carrier_l,contact_carrier_w,contact_carrier_h]);"
+        ),
+        "recess pockets": (
+            "for(x=[-contact_centers_mm/2,contact_centers_mm/2])"
+            "translate([x,0,contact_carrier_h-contact_pocket_depth_mm])"
+            "cylinder(h=contact_pocket_depth_mm+1,d=contact_outer_d_mm+fit_xy);"
+        ),
+        "mounting bores": (
+            "for(x=[-contact_carrier_l/2+5,contact_carrier_l/2-5])"
+            "translate([x,0,contact_carrier_h/2])"
+            "cylinder(h=contact_carrier_h+1,d=m3_clearance,center=true);"
+        ),
+        "cable relief": (
+            "translate([-3,contact_carrier_w/2-3,0])cube([6,4,3]);"
+        ),
+    }
+    for label, snippet in primitives.items():
+        if compact.count(snippet) != 1:
+            raise ValueError(f"Missing or changed contact CAD primitive: {label}")
+
+
 def contact_constants(source: Path = CONTACT_CAD) -> dict:
     """Original NONCONDUCTIVE contact fit gauge, never a selected connector."""
     raw = source.read_bytes()
@@ -247,6 +275,7 @@ def contact_constants(source: Path = CONTACT_CAD) -> dict:
         "bolt_center_x_mm": "contact_carrier_l/2-5",
         "contact_center_x_mm": "contact_centers_mm/2",
     }, "contact")
+    _require_contact_layout_primitives(text)
     if not all(math.isfinite(v) and 0 < v <= 500 for v in values.values()):
         raise ValueError("Invalid unpowered contact carrier dimensions")
     if not values["contact_outer_d_mm"] < values["contact_centers_mm"] < (
@@ -309,8 +338,11 @@ def screen(measurements: dict, *, cad: Path = CAD,
     width = geometry["backstop_width_mm"]
     d = measurements
     margin = 2.0
-    cx_left = (width - d["seat_pair_spacing_mm"]) / 2
-    cx_right = (width + d["seat_pair_spacing_mm"]) / 2
+    cx_left = d["left_switch_center_x_mm"]
+    cx_right = d["right_switch_center_x_mm"]
+    if cx_left >= cx_right:
+        raise ValueError("Left switch center X must be strictly less than right switch center X")
+    pair_spacing = cx_right - cx_left
     switch_centers = [cx_left, cx_right]
     ir_centers = [
         (width - geometry["ir_pair_spacing_mm"]) / 2,
@@ -387,7 +419,7 @@ def screen(measurements: dict, *, cad: Path = CAD,
             "ir_emitter_aperture_inside_backstop": emitter_inside,
         })
     independent_separation = (
-        d["seat_pair_spacing_mm"]
+        pair_spacing
         - (d["left_switch_body_width_mm"]
            + d["right_switch_body_width_mm"]) / 2 >= 2 * margin
     )

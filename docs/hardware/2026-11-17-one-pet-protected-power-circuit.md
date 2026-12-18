@@ -93,10 +93,12 @@ element; protection remains a separate external requirement.
 ## Calculated electrical and mechanical acceptance
 
 Use `code/scripts/power_preflight.py::screen_one_cell_power_stack` as
-the single paper model for actual source current at **3.0V depleted cell**,
+the single paper model for actual source current at **3.0V depleted cell**
+(and qualified loaded minimum converter input / path series drop),
 separately derated output at the real worst converter input, exact entire
-protected pack and **lead/connector ampacity**, recharge load while the
-entire robot is docked with **motors disarmed**, 5.6V BQ24075 maximum
+protected pack and **lead/connector ampacity** with measured lead relief and
+exit axis, sustained docked load while the
+entire robot is docked with **motors disarmed and retained MG90S servo PWM channels holding their restrained pose** (plus active permitted audio/camera/Wi-Fi), 5.6V BQ24075 maximum
 docked OUT, TS NTC connected instead of fixed bypass, and full battery
 tray clearance. The result `all_power_stages_compatible_on_paper=true`
 can only mean the numbers supplied are mutually consistent. It always
@@ -107,7 +109,9 @@ For a fuse in the shared 1S pack path, supply
 `pack_path_fuse_derated_hold_a` from the exact manufacturer's hold-current
 rating at the maximum applicable enclosure temperature. Missing or insufficient
 ratings prevent a complete paper pass. The conservative screen compares
-against the margin-inclusive **pack-side peak**, not the 5V load current
+against the greater of the margin-inclusive **undocked pack-side discharge peak**
+and the **reserved docked pack charging current** (since both discharge and
+charge flow through the shared pack fuse), not the 5V load current
 or the fuse trip rating. Include simultaneous wheel stalls, servo loads,
 audio, camera, WiFi and any independent regulator input in the measured
 total demand (use equivalent 5V load if necessary). This is not a fuse

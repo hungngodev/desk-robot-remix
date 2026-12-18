@@ -115,6 +115,7 @@ def screen_protected_pack(
     tray_height_mm: float,
     wire_relief_mm: float = 8.0,
     side_clearance_mm: float = 1.0,
+    pack_lead_axis: str | None = None,
     rated_peak_discharge_a: float | None = None,
     rated_continuous_discharge_a: float | None = None,
     pcm_overcurrent_trip_a: float | None = None,
@@ -147,6 +148,8 @@ def screen_protected_pack(
         raise ValueError("Actual positive pack/tray dimensions and clearance required")
     if any(x > 1000 for x in dimensions[:6]):
         raise ValueError("Unrepresentable physical pack/tray envelope")
+    if pack_lead_axis is not None and pack_lead_axis not in ("length", "width"):
+        raise ValueError("Specify pack lead exit on 'length' or 'width' axis")
     ratings = (rated_peak_discharge_a, rated_continuous_discharge_a,
                pcm_overcurrent_trip_a)
     interconnect_ratings = (connector_continuous_a, wire_and_crimp_continuous_a)
@@ -162,15 +165,20 @@ def screen_protected_pack(
     ):
         if lower is not None and upper is not None and lower > upper:
             raise ValueError("Contradictory protected pack peak, continuous or PCM ratings")
+    if pack_lead_axis == "length":
+        eff_length, eff_width = pack_length_mm + wire_relief_mm, pack_width_mm
+    elif pack_lead_axis == "width":
+        eff_length, eff_width = pack_length_mm, pack_width_mm + wire_relief_mm
+    else:
+        eff_length = max(pack_length_mm, pack_width_mm) + wire_relief_mm
+        eff_width = min(pack_length_mm, pack_width_mm)
     fits_flat = (
         pack_thickness_mm + 2 * side_clearance_mm <= tray_height_mm
-        and any(
-            length + wire_relief_mm + 2 * side_clearance_mm <= tray_length_mm
-            and width + 2 * side_clearance_mm <= tray_width_mm
-            for length, width in (
-                (pack_length_mm, pack_width_mm),
-                (pack_width_mm, pack_length_mm),
-            )
+        and (
+            (eff_length + 2 * side_clearance_mm <= tray_length_mm
+             and eff_width + 2 * side_clearance_mm <= tray_width_mm)
+            or (eff_width + 2 * side_clearance_mm <= tray_length_mm
+                and eff_length + 2 * side_clearance_mm <= tray_width_mm)
         )
     )
     ratings_complete = all(v is not None for v in ratings)
@@ -283,14 +291,15 @@ def assess_docked_load(
     motors_confirmed_disarmed: bool = False,
     charger_variant: str | None = None,
 ) -> dict:
-    """Conservatively bound simultaneous idle system and 1S charge currents.
+    """Conservatively bound simultaneous docked sustained load and 1S charge currents.
 
     TI BQ24074 OUT is 4.3..4.5V docked; BQ24075 can be 5.4..5.6V.
     Neither is a fixed 5V motor rail. The charger 1.5A input rating is
-    NOT a 1.5A boosted system plus an
-    independent 1.5A charge budget. A separate boost supplies 5V.
-    This is a conservative input-current arithmetic gate, not a battery
-    charge measurement, thermal/NTC proof or enable signal.
+    NOT a 1.5A boosted system plus an independent 1.5A charge budget.
+    measured_idle_5v_a must represent the maximum sustained docked 5V system
+    load including retained MG90S servo PWM channels holding their restrained
+    pose alongside any active audio/camera/Wi-Fi, never a detached servo-off
+    bench idle unless that pose physically detaches servo PWM.
     """
     measured = (measured_idle_5v_a, requested_cell_charge_a, measured_sys_v,
                 measured_boost_efficiency, reserve)
@@ -450,7 +459,10 @@ def _screen_undocked_stack(
     pack_mm: tuple[float, float, float], tray_mm: tuple[float, float, float],
     pack_peak_a: float | None, pack_sustained_a: float | None, pcm_trip_a: float | None,
     connector_a: float | None, wire_crimp_a: float | None,
-    converter_min_input_v: float = 3.0,
+    pack_wire_relief_mm: float = 0.0,
+    pack_side_clearance_mm: float = 1.0,
+    pack_lead_axis: str = "length",
+    converter_min_input_v: float = 2.9,
 ) -> tuple[dict, dict]:
     """Reuse the supply and protected-pack screens for the undocked path."""
     # Source of truth: do not silently add a new third power-supply formula.
@@ -467,6 +479,9 @@ def _screen_undocked_stack(
         pack_thickness_mm=pack_mm[2],
         tray_length_mm=tray_mm[0], tray_width_mm=tray_mm[1],
         tray_height_mm=tray_mm[2],
+        wire_relief_mm=pack_wire_relief_mm,
+        side_clearance_mm=pack_side_clearance_mm,
+        pack_lead_axis=pack_lead_axis,
         rated_peak_discharge_a=pack_peak_a,
         rated_continuous_discharge_a=pack_sustained_a,
         pcm_overcurrent_trip_a=pcm_trip_a,
@@ -488,6 +503,8 @@ def _stack_compatibility_checks(
     pack_path_fuse_derated_hold_a: float | None, charger_pgood_routed_on_paper: bool,
     charge_temperature_sensor_connected: bool, charger_ts_fixed_resistor_removed: bool,
     charge_window_compatible: bool, ts_fault_checks: dict[str, bool], dock_motors_disarmed: bool,
+    loaded_vin_qualified: bool,
+    pack_wire_relief_supplied: bool,
 ) -> dict[str, bool]:
     """Combine existing stage reports and independent protection gates."""
     shunt_checks = _pack_shunt_checks(
@@ -500,10 +517,13 @@ def _stack_compatibility_checks(
     )
     return {
         **shunt_checks,
+        "converter_loaded_min_input_within_regulator_rating": loaded_vin_qualified,
+        "measured_pack_lead_relief_supplied": pack_wire_relief_supplied,
         "charger_pgood_routed_on_paper": charger_pgood_routed_on_paper,
         "pack_path_fuse_covers_peak": _pack_fuse_covers_peak(
             pack_path_fuse_derated_hold_a,
-            undocked["minimum_rated_cell_and_boost_input_a"]),
+            max(undocked["minimum_rated_cell_and_boost_input_a"],
+                docked["minimum_protected_pack_charge_rating_a"])),
         "charger_battery_discharge_path_covers_peak": (
             undocked["minimum_rated_cell_and_boost_input_a"] <= _CHARGER_PATH_MAX_A),
         "charger_out_to_regulated_5v_covers_3v_cell_and_dock": (
@@ -591,6 +611,11 @@ def screen_one_cell_power_stack(
     pack_shunt_rated_w: float | None = None,
     pack_shunt_derated_w: float | None = None,
     charger_pgood_routed_on_paper: bool = False,
+    pack_path_series_milliohm: float | None = None,
+    loaded_converter_min_input_v: float | None = None,
+    pack_wire_relief_mm: float | None = None,
+    pack_side_clearance_mm: float = 1.0,
+    pack_lead_axis: str = "length",
 ) -> dict:
     """Join existing 1S equations into ONE real purchase architecture screen.
 
@@ -626,6 +651,9 @@ def screen_one_cell_power_stack(
         pack_mm=pack_mm, tray_mm=tray_mm, pack_peak_a=pack_peak_a,
         pack_sustained_a=pack_sustained_a, pcm_trip_a=pcm_trip_a,
         connector_a=connector_a, wire_crimp_a=wire_crimp_a,
+        pack_wire_relief_mm=(0.0 if pack_wire_relief_mm is None else pack_wire_relief_mm),
+        pack_side_clearance_mm=pack_side_clearance_mm,
+        pack_lead_axis=pack_lead_axis,
         converter_min_input_v=2.9)
     vpath = screen_bq2407x_output_path(
         charger_variant,
@@ -643,6 +671,44 @@ def screen_one_cell_power_stack(
         protected_pack_max_charge_a=pack_charge_max_a,
         motors_confirmed_disarmed=dock_motors_disarmed,
         charger_variant=charger_variant)
+    if pack_path_series_milliohm is not None and (
+            not _finite_number(pack_path_series_milliohm) or pack_path_series_milliohm < 0):
+        raise ValueError("Pack path series resistance must be non-negative milliohms")
+    if loaded_converter_min_input_v is not None and (
+            not _finite_number(loaded_converter_min_input_v)
+            or not 0 < loaded_converter_min_input_v <= 3.0):
+        raise ValueError("Loaded converter minimum input must be positive and at most 3.0V")
+    loaded_vin_qualified = False
+    if pack_path_series_milliohm is not None or loaded_converter_min_input_v is not None:
+        effective_min_v = Fraction(str(vpath["battery_path_dropout_screen_input_v"]))
+        if pack_path_series_milliohm is not None:
+            peak_2v9 = Fraction(str(undocked["minimum_rated_cell_and_boost_input_a"]))
+            shunt_mohm = Fraction(
+                str(pack_shunt_milliohm if _finite_number(pack_shunt_milliohm) else 5)
+            )
+            effective_min_v -= peak_2v9 * (
+                shunt_mohm + Fraction(str(pack_path_series_milliohm))
+            ) / Fraction(1000)
+        if loaded_converter_min_input_v is not None:
+            effective_min_v = min(effective_min_v, Fraction(str(loaded_converter_min_input_v)))
+        loaded_v_float = float(effective_min_v)
+        loaded_vin_qualified = effective_min_v >= Fraction(str(boost_regulator_min_input_v))
+        if 2.0 <= loaded_v_float < 2.9:
+            undocked, protected = _screen_undocked_stack(
+                active_peak_5v_a=active_peak_5v_a, active_sustained_5v_a=active_sustained_5v_a,
+                boost_efficiency_low_cell=boost_efficiency_low_cell,
+                boost_input_max_a=boost_input_max_a,
+                boost_input_continuous_a=boost_input_continuous_a,
+                boost_output_at_3v_continuous_a=boost_output_at_3v_continuous_a,
+                pack_mm=pack_mm, tray_mm=tray_mm, pack_peak_a=pack_peak_a,
+                pack_sustained_a=pack_sustained_a, pcm_trip_a=pcm_trip_a,
+                connector_a=connector_a, wire_crimp_a=wire_crimp_a,
+                pack_wire_relief_mm=(0.0 if pack_wire_relief_mm is None else pack_wire_relief_mm),
+                pack_side_clearance_mm=pack_side_clearance_mm,
+                pack_lead_axis=pack_lead_axis,
+                converter_min_input_v=loaded_v_float)
+        elif loaded_v_float < 2.0:
+            loaded_vin_qualified = False
     gates = _stack_compatibility_checks(
         undocked, protected, vpath, docked,
         pack_shunt_milliohm=pack_shunt_milliohm, pack_shunt_rated_w=pack_shunt_rated_w,
@@ -653,7 +719,9 @@ def screen_one_cell_power_stack(
         charge_temperature_sensor_connected=charge_temperature_sensor_connected,
         charger_ts_fixed_resistor_removed=charger_ts_fixed_resistor_removed,
         charge_window_compatible=charge_window_compatible, ts_fault_checks=ts_fault_checks,
-        dock_motors_disarmed=dock_motors_disarmed)
+        dock_motors_disarmed=dock_motors_disarmed,
+        loaded_vin_qualified=loaded_vin_qualified,
+        pack_wire_relief_supplied=pack_wire_relief_mm is not None)
     return _stack_report(
         undocked, protected, vpath, docked, gates, charger_variant=charger_variant,
         pack_path_fuse_derated_hold_a=pack_path_fuse_derated_hold_a,
@@ -677,7 +745,10 @@ def main() -> None:
     parser.add_argument("--protected-cell-continuous-a", type=float)
     # Use the SAME existing source owner to size real low-motion dock loads.
     # No default numeric input is represented as a measured charger rating.
-    parser.add_argument("--dock-idle-5v-a", type=float)
+    parser.add_argument(
+        "--dock-idle-5v-a", type=float,
+        help="Sustained docked 5V load with retained MG90S servo hold + active rails",
+    )
     parser.add_argument("--dock-requested-charge-a", type=float)
     parser.add_argument("--dock-sys-v", type=float)
     # The source register considers BQ24075 while older comparison docs use
@@ -706,6 +777,7 @@ def main() -> None:
     parser.add_argument("--tray-width-mm", type=float)
     parser.add_argument("--tray-height-mm", type=float)
     parser.add_argument("--pack-wire-relief-mm", type=float)
+    parser.add_argument("--pack-lead-axis", choices=("length", "width"))
     parser.add_argument("--pack-side-clearance-mm", type=float)
     parser.add_argument("--pack-peak-discharge-a", type=float)
     parser.add_argument("--pack-continuous-discharge-a", type=float)
@@ -738,6 +810,7 @@ def _screen_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     pack_requested = (
         any(x is not None for x in pack_dimensions + pack_ratings)
         or args.pack_wire_relief_mm is not None
+        or args.pack_lead_axis is not None
         or args.pack_side_clearance_mm is not None
     )
     if pack_requested and any(x is None for x in pack_dimensions):
@@ -828,6 +901,8 @@ def _screen_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
                                 else args.pack_wire_relief_mm),
                 side_clearance_mm=(1.0 if args.pack_side_clearance_mm is None
                                    else args.pack_side_clearance_mm),
+                pack_lead_axis=("length" if args.pack_lead_axis is None
+                                else args.pack_lead_axis),
                 rated_peak_discharge_a=args.pack_peak_discharge_a,
                 rated_continuous_discharge_a=args.pack_continuous_discharge_a,
                 pcm_overcurrent_trip_a=args.pack_pcm_trip_a,
