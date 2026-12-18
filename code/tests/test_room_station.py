@@ -99,6 +99,37 @@ def test_measured_soil_calibration_flows_into_shared_room_observation():
     assert "relative soil moisture" not in no_soil.summary
 
 
+@pytest.mark.parametrize(("raw", "relative", "outside"), [
+    (1299, 100, "below wet calibration reference"),
+    (1300, 100, ""),
+    (1301, 100, ""),  # Rounds to 100 without clipping.
+    (2250, 50, ""),
+    (3199, 0, ""),  # Rounds to 0 without clipping.
+    (3200, 0, ""),
+    (3201, 0, "above dry calibration reference"),
+])
+def test_qualified_room_soil_cue_keeps_outside_reference_label(raw, relative, outside):
+    payload = frame()
+    for name in ("scd40", "bme688", "ld2410c", "amg8833"):
+        payload["readings"][name] = {"valid": False}
+    payload["readings"]["soil"] = {
+        "valid": True, "sample_ms": 1000, "raw_adc": raw, "moisture_valid": True,
+    }
+    hub = CameraFrameHub(["robot-01"])
+    hub.remember_room(accept(payload, decoder=RoomStationDecoder(SoilCalibration(3200, 1300))))
+    timeline = hub.interaction_timeline("robot-01", now=1.5)
+    assert len(timeline) == 1
+    summary = timeline[0]["content"]
+    cue = compose_brain_context([], [], timeline).interaction
+
+    assert f"relative soil moisture {relative}% from measured calibration" in summary
+    assert ("(clipped)" in summary) == bool(outside)
+    assert f"raw ADC {raw}" in cue
+    for note in ("below wet calibration reference", "above dry calibration reference"):
+        assert (note in summary) == (note in cue) == (note == outside)
+    assert hub.interaction_timeline("robot-01", now=4.001) == []
+
+
 @pytest.mark.parametrize("qualification", [None, False])
 def test_midrail_raw_sample_without_probe_continuity_cannot_claim_moisture(qualification):
     payload = frame()

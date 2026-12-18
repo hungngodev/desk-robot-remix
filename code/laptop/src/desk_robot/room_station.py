@@ -190,12 +190,24 @@ def _summary(readings: dict, calibration: SoilCalibration | None = None) -> str:
             bits.append("Radar no echo")
     soil = readings["soil"]
     if soil["valid"]:
-        bits.append(f"Station soil probe raw ADC {soil['raw_adc']}")
+        raw_adc = soil["raw_adc"]
+        bits.append(f"Station soil probe raw ADC {raw_adc}")
         # ADC acquisition and wet/dry calibration cannot prove the analog
         # probe remains connected. Legacy producers carry no such evidence.
         if calibration is not None and soil.get("moisture_valid") is True:
-            relative = calibration.percentage(soil["raw_adc"])
-            bits.append(f"Station relative soil moisture {relative}% from measured calibration")
+            relative = calibration.percentage(raw_adc)
+            outside = (
+                "above dry calibration reference" if raw_adc > calibration.dry_adc
+                else "below wet calibration reference" if raw_adc < calibration.wet_adc
+                else ""
+            )
+            if outside:
+                # Keep the range qualification even in a raw-only brain excerpt.
+                bits[-1] += f" ({outside})"
+            bits.append(
+                f"Station relative soil moisture {relative}% from measured calibration"
+                + (" (clipped)" if outside else "")
+            )
     thermal = readings["amg8833"]
     if thermal["valid"]:
         # Summarize only the observed range, not a person, bearing or heat
