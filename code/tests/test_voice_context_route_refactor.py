@@ -310,3 +310,44 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
 
         settings.voice_memory_tools_enabled = False
         assert client.get(path, params={"query": topical}).status_code == 403
+
+
+@pytest.mark.parametrize(("question", "expected"), [
+    ("office", "office"),
+    ("Do you remember office?", "office"),
+    ("Do you remember offshore?", "offshore"),
+    ("Do you remember Ofelia?", "ofelia"),
+    ("Do you remember aboutness?", "aboutness"),
+    ("Do you remember about office?", "office"),
+    ("Remind me of office?", "office"),
+    ("Do you remember about Ofelia?", "ofelia"),
+    ("Do you remember violin?", None),
+])
+def test_recall_wrappers_leave_initial_topic_words_intact(settings, tokens, question, expected):
+    from functools import partial
+
+    from desk_robot.api import create_app
+    from desk_robot.proactive_brain import execute_extended_proactive_tool
+
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings), headers=headers) as client:
+        runtime = client.app.state.runtime
+        for summary in ("Office", "Offshore", "Ofelia", "Aboutness"):
+            assert runtime.memory.remember(
+                robot, summary.lower(), summary,
+                kind="object", source_robot=robot, witnessed=True,
+            )
+        assert runtime.memory.set_core_fact(robot, "workplace", "Office")
+        response = client.get(f"/v1/pet/{robot}/voice-context", params={"query": question})
+        assert response.status_code == 200
+        receipt = client.portal.call(partial(
+            execute_extended_proactive_tool, runtime.pet, robot, "memory_recall",
+            query_hint=question,
+        ))
+        for data, key in ((response.json(), "memories"), (receipt["data"]["memory_recall"], "episodes")):
+            assert data["matched"] is (expected is not None)
+            assert [row["event_id"] for row in data[key]] == ([expected] if expected else [])
+            expected_core = {"slot": "workplace", "value": "Office"} if expected == "office" else None
+            assert data["selected_core_fact"] == expected_core

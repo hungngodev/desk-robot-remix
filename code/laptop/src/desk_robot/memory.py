@@ -93,7 +93,7 @@ _VOICE_RECALL_PREFIX = re.compile(
     r"(?:tell me what you remember|what do you remember|"
     r"do you (?:remember|recall)|(?P<human>what did i (?:tell|say)(?: you)?)|"
     r"(?P<conversation>what did we (?:discuss|talk about)|have we (?:talked|discussed))|"
-    r"remind me)\b(?:\s+(?:about|of))?\s*"
+    r"remind me)\b(?:\s+(?:about|of)\b)?\s*"
 )
 
 
