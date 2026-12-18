@@ -76,8 +76,10 @@ unreadable inputs exit 2 with a diagnostic on stderr and no score.
 A nonzero result is a hold; do not replace measured rows with simulated trials.
 A zero exit from `--require-pass` alone is only the outcome score, not physical
 qualification. For manifest-backed A5 evidence, also supply
-`--run-manifest PATH --require-manifest` with the real run manifest binding the
-CSV SHA-256, firmware, calibration, assembly, commit and named reviewer. The
+`--require-manifest`. Supply `--run-manifest PATH` unless a selector
+already provides the manifest. If supplied both ways, the contents must
+agree. The real run manifest must bind the CSV SHA-256, firmware,
+calibration, assembly, commit and named reviewer. The
 script reports `MANIFEST_VERIFIED_PENDING_SIGNOFF`, not completed physical
 signoff, even when the manifest and outcome score pass.
 
@@ -90,8 +92,15 @@ distinct `assembly_id`s across rebuilds are also accepted on the 15-column
 header. Designate the single commissioned current run explicitly in
 `docs/records/physical-current-run.json` (binding `schema_version`, `robot_id`,
 `run_id`, `assembly_id`, `firmware`, `calibration`, `trials_csv_sha256`,
-optional `manifest_path`, and `archived_runs`), or pass `--run-id`,
-`--assembly-id`, or `--current-run PATH` to `check_trials.py`. Scoring a
+optional `manifest_path`, and `archived_runs`). For `robot-01` and a path
+resolving to the canonical CSV, `check_trials.py` loads this selector when
+present unless `--current-run` was specified. With a selector, `--run-id`
+and `--assembly-id` must match it. A conflict fails; neither flag overrides
+the commissioned run.
+
+For a separate private `--file`, `--current-run PATH` supplies a selector
+checked against the robot and CSV digest. Without a selector file, choose
+a single run with `--run-id` or, if unique, `--assembly-id`. Scoring a
 multi-run CSV without an explicit selector fails closed; archived runs can never
 fill a missing or failed current run's 20-attempt denominator, conceal a failed
 current attempt, or count as signoff after a rebuild. Mixed assemblies or
