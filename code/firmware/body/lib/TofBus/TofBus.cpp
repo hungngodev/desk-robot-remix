@@ -136,12 +136,13 @@ bool TofBus::recover_bus() {
 }
 
 bool TofBus::start_channel(VL53L0X& sensor) {
-  if (!sensor.init() || sensor.timeoutOccurred() ||
-      !sensor.setMeasurementTimingBudget(33000))
+  if (!sensor.init() || sensor.timeoutOccurred() || sensor.last_status != 0 ||
+      !sensor.setMeasurementTimingBudget(33000) || sensor.last_status != 0 ||
+      !bus_idle())
     return false;
-  // Pololu VL53L0X::startContinuous() does not check intermediate writeReg()
-  // failures; read stop_variable and verify every continuous-start write
-  // explicitly with checked I2C transactions.
+  // Pololu 1.3.1 startContinuous() already writes SYSRANGE_START and only
+  // retains the final transaction status. Use its back-to-back sequence
+  // once, checking each transfer and restoring this lane's stop variable.
   std::uint8_t stop_variable = 0;
   if (!write_byte(0x80, 0x01) || !bus_idle() ||
       !write_byte(0xFF, 0x01) || !bus_idle() ||
@@ -150,9 +151,6 @@ bool TofBus::start_channel(VL53L0X& sensor) {
       !write_byte(0x00, 0x01) || !bus_idle() ||
       !write_byte(0xFF, 0x00) || !bus_idle() ||
       !write_byte(0x80, 0x00) || !bus_idle())
-    return false;
-  sensor.startContinuous();
-  if (sensor.last_status != 0 || sensor.timeoutOccurred())
     return false;
   return write_byte(0x80, 0x01) && bus_idle() &&
          write_byte(0xFF, 0x01) && bus_idle() &&

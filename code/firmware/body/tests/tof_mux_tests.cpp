@@ -1426,12 +1426,13 @@ int main() {
         bool& injected = failure == 0 ? VL53L0X::fail_init() :
                          failure == 1 ? VL53L0X::fail_timeout() :
                          failure == 2 ? VL53L0X::fail_timing_budget() :
-                                        VL53L0X::fail_start_status();
+                                        VL53L0X::fail_budget_status();
         injected = true;
         desk_robot::TofBus bus;
         CHECK(!bus.begin(21, 22));
         CHECK(!bus.ready());
         CHECK(bus.boot_health_mask() == 0 && Wire.ranges == 0);
+        CHECK(Wire.tof_start_masks.empty());
         injected = false;
         desk_robot::CliffGuard guard;
         CHECK(guard.configure(calibration()));
@@ -1444,6 +1445,17 @@ int main() {
         for (std::uint8_t lane = 0; lane < 5; ++lane)
           CHECK(!guard.diagnostic(lane, 50).present);
       }
+    }
+    {
+      // Exactly one acknowledged SYSRANGE_START per isolated sensor.
+      Wire = TwoWire{};
+      fake_i2c_lines() = FakeI2cLines{};
+      desk_robot::TofBus bus;
+      CHECK(bus.begin(21, 22));
+      const unsigned lanes = DESK_ROBOT_EXTRA_RANGERS ? 8U : 5U;
+      CHECK(Wire.tof_start_masks.size() == lanes);
+      for (unsigned lane = 0; lane < lanes; ++lane)
+        CHECK(Wire.tof_start_masks[lane] == (1U << lane));
     }
     {
       // Restarting the same instance must discard prior successful lane bits.
@@ -2215,6 +2227,7 @@ int main() {
         CHECK(!bus.begin(21, 22));
         CHECK(!bus.ready());
         CHECK(bus.boot_health_mask() == (fail_step <= 14 ? 0U : 1U));
+        CHECK(Wire.tof_start_masks.size() == (fail_step <= 14 ? 0U : 1U));
         CHECK(Wire.ranges == 0 && Wire.extras == 0 && !Wire.unsafe_parallel_mux);
       }
     }

@@ -731,7 +731,8 @@ def test_round2_safety_driver_preserves_all_eight_muxed_ready_checked_ranges():
     assert "kSensorAddress = 0x29" in header
     assert "read_register(0x13, &ready, 1)" in body
     assert "read_register(0x14, result, kMaxSampleBytes)" in body
-    assert "sensor.startContinuous()" in body
+    assert "sensor.startContinuous(" not in body
+    assert "write_byte(0x00, 0x02) && bus_idle()" in body
     assert "readRangeSingleMillimeters(" not in body
     assert "readRangeContinuousMillimeters(" not in body
     assert "guard.sample(channel, distance, accepted, now_ms)" in body

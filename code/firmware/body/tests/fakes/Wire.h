@@ -188,6 +188,7 @@ class TwoWire {
   unsigned tof_register_stop_transmissions = 0;
   std::uint8_t tof_stop_variable = 0x55;
   unsigned tof_register_writes = 0;
+  std::vector<std::uint8_t> tof_start_masks;
   unsigned fail_tof_write_index = 0;
   std::uint8_t tof_raw_status = 11;
   std::uint16_t tof_force_mm = 0; // zero keeps per-lane nominal 45/300 mm
@@ -428,6 +429,8 @@ class TwoWire {
           fail_tof_write_index = 0U;
           return 2;
         }
+        if (outbound[0] == 0x00 && outbound[1] == 0x02)
+          tof_start_masks.push_back(ranges);
         if (outbound[0] == 0x91) tof_stop_variable = outbound[1];
         if (outbound[0] == 0x0B && outbound[1] == 0x01 && !tof_sticky_interrupt)
           tof_interrupt_cleared = true;
