@@ -33,6 +33,17 @@
 #define ROOM_AMG_FITTED 0
 #endif
 
+// Pinned Seeed XIAO nRF52840 Uart.cpp maps baud > 250000..460800 to Baud460800,
+// so factory-default 256000 cannot be selected by requesting 256000 on Serial1.
+// Configure the LD2410C to 115200 8N1 (or another common UARTE rate) before use.
+#ifndef ROOM_RADAR_BAUD
+#define ROOM_RADAR_BAUD 115200UL
+#endif
+static_assert(ROOM_RADAR_BAUD == 9600UL || ROOM_RADAR_BAUD == 19200UL ||
+                  ROOM_RADAR_BAUD == 38400UL || ROOM_RADAR_BAUD == 57600UL ||
+                  ROOM_RADAR_BAUD == 115200UL || ROOM_RADAR_BAUD == 230400UL,
+              "ROOM_RADAR_BAUD must match a standard nRF52840 UARTE and LD2410C rate");
+
 namespace {
 // nRF52840 WDT: run during sleep and debugger halt; timeout is
 // (CRV + 1) / 32768 seconds. Feed only after the main loop returns
@@ -106,26 +117,67 @@ class RoomUsbTx {
     ack_[26] = '\r';
     ack_[27] = '\n';
     ack_pending_ = true;
-    if (sent_ == 0) pending_size_ = 0;
+    if (sent_ == 0) {
+      pending_size_ = 0;
+      pending_thermal_ = false;
+      pending_thermal_gen_ = 0;
+    }
   }
-  bool queue_report(const RoomUsbLine& line) {
+  void retire_thermal_report() {
+    if (!pending_size_ || !pending_thermal_) return;
+    if (sent_ > 0) resync_newline_ = true;
+    pending_size_ = sent_ = 0;
+    pending_thermal_ = false;
+    pending_thermal_gen_ = 0;
+    memset(pending_, 0, sizeof(pending_));
+  }
+  bool queue_report(const RoomUsbLine& line, bool contains_thermal = false,
+                    uint32_t consent_gen = 0) {
     if (pending_size_ || ack_pending_ || !line.valid()) return false;
     memcpy(pending_, line.data(), line.size());
     pending_size_ = line.size();
+    pending_thermal_ = contains_thermal;
+    pending_thermal_gen_ = contains_thermal ? consent_gen : 0;
     return true;
+  }
+  template <typename Port>
+  void step(Port& port, bool thermal_allowed, uint32_t consent_gen) {
+    if (pending_size_ && pending_thermal_ &&
+        (!thermal_allowed || consent_gen != pending_thermal_gen_)) {
+      retire_thermal_report();
+    }
+    step(port);
   }
   template <typename Port>
   void step(Port& port) {
     if (!port) {
       pending_size_ = sent_ = 0;
+      pending_thermal_ = false;
+      pending_thermal_gen_ = 0;
+      resync_newline_ = false;
       ack_pending_ = false;
       return;
     }
     if (!pending_size_) {
-      if (!ack_pending_) return;
-      memcpy(pending_, ack_, sizeof(ack_));
-      pending_size_ = sizeof(ack_);
-      ack_pending_ = false;
+      if (ack_pending_) {
+        memcpy(pending_, ack_, sizeof(ack_));
+        pending_size_ = sizeof(ack_);
+        pending_thermal_ = false;
+        pending_thermal_gen_ = 0;
+        resync_newline_ = false;
+        ack_pending_ = false;
+      } else {
+        return;
+      }
+    }
+    if (resync_newline_) {
+      if (port.availableForWrite() <= 0) return;
+      const uint8_t nl = '\n';
+      if (port.write(&nl, 1) == 1) {
+        port.flush();
+        resync_newline_ = false;
+      }
+      return;
     }
     const int capacity = port.availableForWrite();
     if (capacity <= 0) return;
@@ -138,13 +190,20 @@ class RoomUsbTx {
     const size_t written = port.write(pending_ + sent_, count);
     sent_ += written;
     if (written) port.flush();
-    if (sent_ == pending_size_) pending_size_ = sent_ = 0;
+    if (sent_ == pending_size_) {
+      pending_size_ = sent_ = 0;
+      pending_thermal_ = false;
+      pending_thermal_gen_ = 0;
+    }
   }
 
  private:
   uint8_t pending_[kMaxUsbLineBytes] = {};
   size_t pending_size_ = 0;
   size_t sent_ = 0;
+  bool pending_thermal_ = false;
+  uint32_t pending_thermal_gen_ = 0;
+  bool resync_newline_ = false;
   uint8_t ack_[28] = {};
   bool ack_pending_ = false;
 };
@@ -170,6 +229,10 @@ constexpr uint32_t kScdStaleMs = 8500;
 constexpr uint32_t kBmeStaleMs = 3000;
 constexpr uint32_t kRadarStaleMs = 3000;
 constexpr uint32_t kThermalStaleMs = 3000;
+// Panasonic AMG88xx datasheet typical cold-start output stabilization floor
+// (distinct from the 250 ms register/two-frame interface wait). Not a
+// guaranteed accuracy bound; physical carrier measurement is still required.
+constexpr uint32_t kAmgStabilizeMs = 15000;
 // 868hhEn (EXP-026): intra-scan abandonment threshold checked between
 // 16-byte chunk transfers, NOT a hard I2C transaction deadline on pinned
 // Adafruit nRF52 1.6.1 Wire (whose TX/RX/STOP loops wait synchronously).
@@ -179,7 +242,8 @@ constexpr uint8_t kBmePrimary = 0x77;
 constexpr uint8_t kBmeAlternate = 0x76;
 constexpr uint8_t kAmgAddress = 0x69;
 // Common 3.3V I2C bus: SCD40 = 0x62, BME688 = 0x77/0x76, AMG8833 = 0x69.
-// LD2410C uses a separate 256000baud 3.3V UART on Serial1; its power rail
+// LD2410C uses a separate 3.3V UART on Serial1 at ROOM_RADAR_BAUD (default
+// 115200 8N1 for pinned Seeed nRF52840 UARTE compatibility); its power rail
 // and TX/RX exact voltage/pin orientation require the carrier schematic.
 SensirionI2cScd4x scd;
 Adafruit_BME680 bme(&Wire);
@@ -300,6 +364,8 @@ bool bme_pending = false;
 uint32_t bme_last_start_ms = 0;
 desk_robot_room::BmeCompletedSample bme_completed;
 bool amg_started = false;
+bool amg_stabilized = false;
+uint32_t amg_ready_ms = 0;
 uint16_t co2_ppm = 0;
 float scd_temp = 0, scd_humidity = 0;
 uint32_t last_scd_ms = 0;
@@ -466,10 +532,14 @@ uint32_t soil_sample_ms = 0;
 #endif
 void soil_step() {
 #if ROOM_SOIL_FITTED
-  // Three actual ADC acquisitions; no moisture calibration is inferred.
-  soil_sample = desk_robot_room::read_soil_sample(
-      []() { return analogRead(A0); });
-  soil_sample_ms = millis();
+  // Three actual ADC acquisitions with a bounded burst duration and
+  // burst-start timestamp provenance; no moisture calibration is inferred.
+  const auto timed = desk_robot_room::read_timed_soil_sample(
+      []() { return analogRead(A0); }, []() { return millis(); },
+      desk_robot_room::kSoilBurstMaxMs);
+  soil_sample.valid = timed.valid;
+  soil_sample.raw_adc = timed.raw_adc;
+  soil_sample_ms = timed.sample_ms;
 #endif
 }
 void soil_observation(uint32_t now) {
@@ -497,7 +567,7 @@ void soil_observation(uint32_t now) {
 // register layout and the portable tested eight 16-byte read helper.
 // This stationary sensor never authorizes motor or charging commands.
 // Read only one 16-byte I2C chunk per loop iteration. The LD2410C
-// 256000-baud UART needs service between transfers; do not block it
+// UART (ROOM_RADAR_BAUD) needs service between transfers; do not block it
 // through eight sensor transactions inside one JSON report.
 void revoke_thermal_scan() {
   thermal_scan_active = false;
@@ -506,6 +576,8 @@ void revoke_thermal_scan() {
   thermal_next_chunk = 0;
   thermal_requested_ms = thermal_started_ms = thermal_sample_ms = 0;
   amg_started = false;
+  amg_stabilized = false;
+  amg_ready_ms = 0;
   amg_recovery.reset();
   memset(thermal, 0, sizeof(thermal));
   memset(thermal_staging, 0, sizeof(thermal_staging));
@@ -514,6 +586,10 @@ void thermal_step(uint32_t now) {
   if (!ROOM_AMG_FITTED || !thermal_consent.allowed() || !amg_started) {
     if (!thermal_consent.allowed()) revoke_thermal_scan();
     return;
+  }
+  if (!amg_stabilized) {
+    if (now - amg_ready_ms < kAmgStabilizeMs) return;
+    amg_stabilized = true;
   }
   if (!thermal_scan_active) {
     if (thermal_ever_requested && now - thermal_requested_ms < kReportMs)
@@ -540,6 +616,8 @@ void thermal_step(uint32_t now) {
     thermal_scan_active = false;
     thermal_valid = false;
     amg_started = false;
+    amg_stabilized = false;
+    amg_ready_ms = 0;
     return;
   }
   if (++thermal_next_chunk == AMG88xx_PIXEL_ARRAY_SIZE / 8U) {
@@ -601,7 +679,11 @@ void recover_sensors(uint32_t now) {
   }
   if (ROOM_AMG_FITTED && thermal_consent.allowed()) {
     const bool amg_transaction = amg_recovery.step(Wire, now);
-    if (amg_recovery.take_ready()) amg_started = true;
+    if (amg_recovery.take_ready()) {
+      amg_started = true;
+      amg_stabilized = false;
+      amg_ready_ms = now;
+    }
     if (amg_transaction) return;
   }
   // Exclude a disabled or unconsented optional peripheral from retry scheduling.
@@ -628,6 +710,8 @@ void recover_sensors(uint32_t now) {
     thermal_scan_active = false;
     thermal_valid = false;
     amg_started = false;
+    amg_stabilized = false;
+    amg_ready_ms = 0;
     amg_recovery.begin();
     thermal_ever_requested = false;
   }
@@ -649,7 +733,7 @@ void report(uint32_t now) {
   thermal_observation(now);
   telemetry.println(F("}}"));
   // No queue growth or sensor-loop wait when the laptop is not reading.
-  usb_tx.queue_report(telemetry);
+  usb_tx.queue_report(telemetry, thermal_valid, thermal_consent.generation());
 }
 }  // namespace
 
@@ -659,9 +743,9 @@ void setup() {
   Serial.begin(115200);
   Wire.begin();
   Wire.setClock(100000);
-  // Optional LD2410C streams on Serial1 at 256000 baud; missing hardware stays
-  // non-blocking so the shared climate and thermal station boots independently.
-  Serial1.begin(256000);  // LD2410C, different UART from USB CDC Serial
+  // Optional LD2410C streams on Serial1 at ROOM_RADAR_BAUD (115200 8N1 default);
+  // missing hardware stays non-blocking so the shared climate/thermal station boots independently.
+  Serial1.begin(ROOM_RADAR_BAUD);  // LD2410C, different UART from USB CDC Serial
 #if ROOM_SOIL_FITTED
   analogReadResolution(12);
 #endif
@@ -680,6 +764,7 @@ void loop() {
     }
     if (thermal_consent.consume(ch) && thermal_consent.take_revoked()) {
       revoke_thermal_scan();
+      usb_tx.retire_thermal_report();
     }
   }
   uint32_t now = millis();
@@ -690,7 +775,7 @@ void loop() {
   }
   recover_sensors(now);
   now = millis();
-  bme_step(now); // no heater-time sleep; preserve 256000 baud radar service
+  bme_step(now); // no heater-time sleep; preserve ROOM_RADAR_BAUD radar service
   now = millis();
   thermal_step(now); // one I2C chunk per loop, complete frame only
   // A completed scan can advance sample_ms during the transfer. Refresh
@@ -704,6 +789,6 @@ void loop() {
     now = millis();
     report(now);
   }
-  usb_tx.step(usb_port); // one FIFO-space-limited chunk; never wait for a reader
+  usb_tx.step(usb_port, thermal_consent.allowed(), thermal_consent.generation()); // one FIFO-space-limited chunk; never wait for a reader
   room_watchdog.completed_pass(*NRF_WDT);
 }
