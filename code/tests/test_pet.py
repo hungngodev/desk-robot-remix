@@ -12242,13 +12242,14 @@ async def test_deferred_speech_waits_on_owner_transition_without_polling(
         state.enabled = False
         await pet.close()
 
-@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("kind", ["touch", "touch_tap", "petting_zone", "magnet", "pir"])
 @pytest.mark.parametrize("reason", [
     "human_turn_superseded_event", "event_expired_before_admission",
 ])
-async def test_delayed_touch_keeps_receipt_and_turn(fleet, tmp_path, monkeypatch, typed, reason):
+async def test_delayed_body_offer_keeps_receipt_and_turn(fleet, tmp_path, monkeypatch, kind, reason):
     robot = "robot-01"
     counts = iter(range(3))
+    optional = kind in {"petting_zone", "magnet", "pir"}
     start = now = time.monotonic()
     continuous, turn = 1000.0, 0
     clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
@@ -12261,8 +12262,18 @@ async def test_delayed_touch_keeps_receipt_and_turn(fleet, tmp_path, monkeypatch
 
     async def status():
         count = next(counts)
+        if optional:
+            # A bumper in the same packet forces an awaited stop before publication.
+            cap = count if kind == "petting_zone" else 0
+            reed = count if kind == "magnet" else 0
+            pir = count if kind == "pir" else 0
+            return {"imu": {"boot_id": 11}, "extras": {
+                "mask": 7, "bumper": bool(count), "bumps": count,
+                "cap_ok": True, "cap": cap, "cap_events": cap,
+                "reed": bool(reed), "reed_count": reed, "pir": bool(pir), "pir_count": pir,
+            }}
         touch = {"count": count}
-        if typed:
+        if kind == "touch_tap":
             touch.update(tap_count=count, double_count=0, hold_count=0)
         return {"touch": touch}
 
@@ -12293,7 +12304,8 @@ async def test_delayed_touch_keeps_receipt_and_turn(fleet, tmp_path, monkeypatch
         await pet._touch_from_body(robot, 1)  # Establish counters.
         await pet._touch_from_body(robot, 1)
         assert stops == [(robot, 0)]
-        assert memory.count(robot) == 1
+        stored = [kind, "bumper"] if optional else [kind]
+        assert sorted(row.kind for row in memory.recent(robot)) == sorted(stored)
         assert state.last_initiative_suppression == reason
         assert not pet._admitted_event_kinds and pet._speech_task is None
         assert not speaker.spoken
@@ -12302,7 +12314,8 @@ async def test_delayed_touch_keeps_receipt_and_turn(fleet, tmp_path, monkeypatch
         continuous += 2
         await pet._touch_from_body(robot, 1)
         await wait_for(lambda: state.spoken == 1)
-        assert stops == [(robot, 0), (robot, 1)]
+        assert stops == [(robot, 0), (robot, len(stored))]
+        assert [key[1] for key in pet._admitted_event_kinds] == [kind]
         assert len(speaker.spoken) == 1
     finally:
         state.enabled = False
