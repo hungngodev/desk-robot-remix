@@ -220,6 +220,8 @@ def memory_provenance_label(entry: Memory) -> str:
     if entry.kind in PEER_MEMORY_KINDS and entry.source_robot == entry.robot_id:
         return "Unattributed peer report (not my observation)"
     if entry.kind == "peer_utterance":
+        if entry.witnessed is False and getattr(entry, "operator_edited", False) is True:
+            return f"{entry.source_robot}'s peer speech report, operator edit"
         # Peer conversation is relayed digitally by the Mac. Even an
         # inconsistent witnessed flag cannot convert it into direct hearing,
         # physical playback evidence, or this pet's own camera observation.
