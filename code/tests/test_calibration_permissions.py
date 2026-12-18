@@ -1,7 +1,12 @@
 import json
+from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from desk_robot.calibration import Calibration
+from desk_robot.cli import _doctor_calibration
+from desk_robot.config import load_settings
+from desk_robot.controller import Coordinator, OperationError
 
 
 def _payload():
@@ -27,6 +32,58 @@ def test_calibration_permissions_require_json_booleans(tmp_path, field, value):
     path.write_text(json.dumps(data))
     with pytest.raises(ValueError, match=field):
         Calibration.load(path)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("image_width", "200"),
+    ("image_width", 200.0),
+    ("image_height", "200"),
+    ("image_height", 200.0),
+    *((field, value) for field in (
+        "pixel_points", "ground_points_mm", "work_area_mm", "grip_ground_mm", "lifted_roi_px",
+    ) for value in (False, "0")),
+])
+def test_calibration_geometry_rejects_coerced_json_scalars(tmp_path, field, value):
+    data = _payload()
+    # Keep every test point otherwise geometrically admissible at x=0.
+    data["work_area_mm"][0] = 0
+    if field in ("pixel_points", "ground_points_mm"):
+        data[field][0][0] = value
+    elif isinstance(data[field], list):
+        data[field][0] = value
+    else:
+        data[field] = value
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match=field):
+        Calibration.load(path)
+
+
+@pytest.mark.parametrize("quoted_coordinate", [False, True])
+def test_simulation_doctor_and_pickup_use_strict_fixture_geometry(
+    tmp_path, monkeypatch, quoted_coordinate,
+):
+    settings = load_settings(Path(__file__).resolve().parents[1] / "config/simulation.toml")
+    robot = settings.robots[0]
+    path = tmp_path / "calibration.json"
+    geometry = {**_payload(), "simulation_only": True}
+    geometry["pixel_points"][0][0] = "0.25" if quoted_coordinate else 0.25
+    path.write_text(json.dumps(geometry))
+    robot.calibration = path
+
+    coordinator = Coordinator(settings, {}, None)
+    submit = Mock()
+    monkeypatch.setattr(coordinator, "_submit", submit)  # Never run a pickup job.
+    report = _doctor_calibration(robot, simulation=True)
+    if quoted_coordinate:
+        with pytest.raises(OperationError, match="Invalid pickup calibration file"):
+            coordinator.pickup(robot.id, "key")
+        submit.assert_not_called()
+        assert report["simulation_fixture_status"] == "invalid_schema"
+    else:
+        assert coordinator.pickup(robot.id, "key") is submit.return_value
+        submit.assert_called_once()
+        assert report["simulation_fixture_status"] == "valid"
 
 
 @pytest.mark.parametrize("measured", [True, False])
