@@ -2148,6 +2148,8 @@ def main() -> None:
         subprocess.run(["git", "checkout", "--detach", PIN], cwd=args.output, check=True)
         target = args.output
     elif args.target:
+        if args.upstream:
+            parser.error("--upstream requires --output")
         target = args.target
     else:
         parser.error("Specify --output with --upstream, or --target")

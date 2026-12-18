@@ -131,6 +131,17 @@ class ProtocolTests(unittest.TestCase):
 
 
 class BuildSelectionTests(unittest.TestCase):
+    def test_target_rejects_upstream_before_install_or_removal(self):
+        argv = ["install_overlay.py", "--target", "build", "--upstream", "source"]
+        with patch.object(overlay, "apply") as apply, patch.object(overlay, "remove") as remove:
+            for extra in ([], ["--remove"]):
+                with self.subTest(extra=extra), patch.object(sys, "argv", argv + extra), patch("sys.stderr"):
+                    with self.assertRaises(SystemExit) as error:
+                        overlay.main()
+                    self.assertEqual(error.exception.code, 2)
+            apply.assert_not_called()
+            remove.assert_not_called()
+
     def test_build_script_selects_distinct_board_copy_and_private_settings(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
