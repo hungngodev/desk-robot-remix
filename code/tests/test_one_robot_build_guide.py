@@ -452,37 +452,34 @@ def test_builder_safety_warnings_are_scoped_and_mutation_sensitive():
             _assert_builder_safety_markers(guide, " ".join(dc.split()).replace(marker, "", 1))
 
 
-def test_builder_status_and_stop_use_private_config_from_code(tmp_path, monkeypatch):
+@pytest.mark.parametrize("bash_flag", ["-c", "-ec"])
+@pytest.mark.parametrize(("status_rc", "stop_rc"), [(0, 0), (17, 0), (0, 23), (17, 23)])
+def test_builder_status_and_stop_use_private_config_from_code(
+    tmp_path, bash_flag, status_rc, stop_rc,
+):
     text = GUIDE.read_text(encoding="utf-8")
     blocks = re.findall(r"^\x60{3}sh\n(.*?)^\x60{3}\s*$", text, re.M | re.S)
     block = next(b for b in blocks if "# Read status and issue urgent full STOP" in b)
-    commands = block.split("# Operator-only quiet", 1)[0]
+    assert "# Operator-only quiet" not in block
     code = tmp_path / "code"
     code.mkdir()
     stub = tmp_path / "uv"
     log = tmp_path / "calls"
     stub.write_text(
         '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\n'
-        'case "$*" in *status*) if [ "${FAIL_STATUS:-0}" = "1" ]; then exit 17; fi;; esac\n'
+        'case "$6" in status) exit "$STATUS_RC";; stop) exit "$STOP_RC";; *) exit 2;; esac\n'
     )
     stub.chmod(0o755)
-    monkeypatch.setenv("LOG", str(log))
-    monkeypatch.setenv("PATH", str(tmp_path) + ":/usr/bin:/bin")
-    monkeypatch.delenv("FAIL_STATUS", raising=False)
     result = subprocess.run(
-        ["bash", "-e", "-c", commands], cwd=code, capture_output=True, text=True, check=False,
+        ["/bin/bash", bash_flag, block], cwd=code, capture_output=True, text=True, timeout=5,
+        env={
+            "LOG": str(log), "PATH": str(tmp_path),
+            "STATUS_RC": str(status_rc), "STOP_RC": str(stop_rc),
+        },
     )
-    assert result.returncode == 0, result.stderr
-    expected = [
+    assert result.returncode == (stop_rc or status_rc), result.stderr
+    assert ("STOP unverified" in result.stderr) == bool(stop_rc)
+    assert log.read_text().splitlines() == [
         "run --no-sync desk-robot --config config/local.toml status robot-01",
         "run --no-sync desk-robot --config config/local.toml stop robot-01",
     ]
-    assert log.read_text().splitlines() == expected
-
-    log.unlink()
-    monkeypatch.setenv("FAIL_STATUS", "1")
-    failed = subprocess.run(
-        ["bash", "-e", "-c", commands], cwd=code, capture_output=True, text=True, check=False,
-    )
-    assert failed.returncode == 1
-    assert log.read_text().splitlines() == expected
