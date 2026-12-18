@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import stat
 import threading
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -421,7 +422,7 @@ def _doctor_room_station(settings: Settings) -> dict[str, str]:
 
 
 def _doctor_calibration(robot: RobotConfig, *, simulation: bool) -> dict[str, object]:
-    """Check the fixture only. Pickup owns verify_ready and its durable expiry state."""
+    """Check declared fixture evidence; pickup owns durable expiry and admission."""
     path = robot.calibration
     if not simulation:
         return {"calibration_file_present": bool(path and path.is_file())}
@@ -443,6 +444,8 @@ def _doctor_calibration(robot: RobotConfig, *, simulation: bool) -> dict[str, ob
                 or fixture.head_device_id not in (None, robot.device_id)
             ):
                 status = "identity_mismatch"
+            elif fixture.expires_at is not None and datetime.now(UTC) >= fixture.expires_at:
+                status = "expired"
             else:
                 status = "valid"
     except FileNotFoundError:
