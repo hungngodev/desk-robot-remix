@@ -165,7 +165,11 @@ def main() -> None:
     os.environ["DESK_ROBOT_COORDINATOR_URL"] = coordinator_url
     server = ROOT / "laptop/server/build/xiaozhi/main/xiaozhi-server"
     local_config = server / "data/.config.yaml"
-    if not local_config.is_file():
+    try:
+        config_is_file = local_config.is_file()
+    except OSError:
+        p.error("Cannot check data/.config.yaml; check the server directory permissions")
+    if not config_is_file:
         p.error("Create data/.config.yaml using config/xiaozhi.local.example.yaml first")
     try:
         verified_xiaozhi_auth_config(local_config)
@@ -177,8 +181,11 @@ def main() -> None:
         )
     except ValueError as exc:
         p.error(str(exc))
+    try:
+        os.chdir(server)
+    except OSError:
+        p.error("Cannot enter the installed Xiaozhi server directory; check path and permissions")
     sys.path.insert(0, str(server))
-    os.chdir(server)
     runpy.run_path(str(server / "app.py"), run_name="__main__",
                    init_globals={"_desk_voice_characters": characters})
 
