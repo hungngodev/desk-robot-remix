@@ -2725,16 +2725,24 @@ bool LineReceiver::feed(char byte, std::uint32_t now_ms, BodyControl& control,
       } else if (status != UartFrameStatus::Ok) {
         format_reply(reply, capacity, "ERR input unframed");
       } else {
+        const char* payload = line_ + payload_offset;
+        const bool is_urgent =
+            (payload_length == 4U && std::memcmp(payload, "stop", 4U) == 0) ||
+            (payload_length == 4U && std::memcmp(payload, "halt", 4U) == 0);
         last_tx_id_ = tx_id;
-        const std::size_t inner_capacity =
-            capacity > kUartIntegrityMaxOverhead
-                ? capacity - kUartIntegrityMaxOverhead
-                : 0U;
-        if (inner_capacity == 0U && reply != nullptr && capacity > 0U) {
-          reply[0] = '\0';
+        if (recovered_prefix_ && !is_urgent) {
+          format_reply(reply, capacity, "ERR input resync_urgent_only");
+        } else {
+          const std::size_t inner_capacity =
+              capacity > kUartIntegrityMaxOverhead
+                  ? capacity - kUartIntegrityMaxOverhead
+                  : 0U;
+          if (inner_capacity == 0U && reply != nullptr && capacity > 0U) {
+            reply[0] = '\0';
+          }
+          control.execute(payload, payload_length, now_ms,
+                          reply, inner_capacity, local_safety_rearm_, sample_us);
         }
-        control.execute(line_ + payload_offset, payload_length, now_ms,
-                        reply, inner_capacity, local_safety_rearm_, sample_us);
       }
     } else {
       control.execute(line_, length_, now_ms, reply, capacity, local_safety_rearm_,
@@ -2747,7 +2755,24 @@ bool LineReceiver::feed(char byte, std::uint32_t now_ms, BodyControl& control,
     frame_started_ = false;
     frame_timed_out_ = false;
     frame_age_expired_ = false;
+    recovered_prefix_ = false;
     return true;
+  }
+  // On the framed head-request path, a fresh '@' during an unfinished line
+  // starts a recovery candidate restricted to urgent STOP/HALT so a truncated
+  // status/drive request cannot swallow the next emergency stop (#1124).
+  if (require_frame_integrity_ && frame_started_ && byte == '@') {
+    length_ = 0;
+    saw_cr_ = false;
+    invalid_ = false;
+    overlong_ = false;
+    frame_timed_out_ = false;
+    frame_age_expired_ = false;
+    frame_started_ms_ = now_ms;
+    last_byte_ms_ = now_ms;
+    recovered_prefix_ = true;
+    line_[length_++] = byte;
+    return false;
   }
   if (!frame_started_) frame_started_ms_ = now_ms;
   frame_started_ = true;
