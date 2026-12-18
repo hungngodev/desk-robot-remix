@@ -237,6 +237,15 @@ class VoiceEventListener:
             or len(set(active)) != len(active)
         ):
             raise ValueError("Invalid authenticated live VAD snapshot")
+        stale = data.get("stale_human_robots")
+        if stale is not None and (
+            not isinstance(stale, list)
+            or len(stale) > len(self.robot_ids)
+            or any(type(robot_id) is not str or robot_id not in self.robot_ids
+                   for robot_id in stale)
+            or len(set(stale)) != len(stale)
+        ):
+            raise ValueError("Invalid authenticated stale VAD snapshot")
         generations = data.get("voice_turn_generations")
         if self.require_turn_generations and generations is None:
             raise ValueError("Authenticated Xiaozhi turn generations required")

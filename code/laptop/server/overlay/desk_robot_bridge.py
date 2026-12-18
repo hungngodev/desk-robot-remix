@@ -50,8 +50,15 @@ _bridge_stop_trace_record_failures = 0
 connections = {}
 lease_ids: frozenset[str] = frozenset()
 lease_until = 0.0
+lease_until_cont = 0.0
 lease_stopping = False
 lease_passive = False
+# Bounded admission for authenticated /speak waiters before WAV decode.
+_MAX_PENDING_SPEAK_REQUESTS = 8
+_MAX_PENDING_SPEAK_BYTES = 32_000_000
+_pending_speak_requests = 0
+_pending_speak_bytes = 0
+_preempt_tasks: set[asyncio.Task] = set()
 # Human speech permanently supersedes the current coordinated grant, even
 # when its short VAD hangover expires before a queued encoder finishes.
 fleet_human_generation = 0
@@ -183,6 +190,18 @@ def active_idle_speech_robots() -> list[str]:
     )
 
 
+def stale_idle_speech_robots() -> list[str]:
+    """Connected heads whose open idle turn lacks fresh positive VAD/PCM."""
+    current = device_map()
+    now = time.monotonic()
+    return sorted(
+        robot_id for robot_id, device in current.items()
+        if device in idle_voice_emitted
+        and device in connections
+        and human_vad_until.get(device, 0.0) <= now
+    )
+
+
 def human_speech_active() -> bool:
     now = time.monotonic()
     return any(
@@ -260,6 +279,21 @@ def record_human_voice(conn, kind: str) -> bool:
     return _record_voice_event(conn, kind)[0]
 
 
+def _track_preempt_task(task: asyncio.Task) -> None:
+    """Own background preemption tasks and surface unexpected failures cleanly."""
+    _preempt_tasks.add(task)
+
+    def _done(completed: asyncio.Task) -> None:
+        _preempt_tasks.discard(completed)
+        if completed.cancelled():
+            return
+        exc = completed.exception()
+        if exc is not None:
+            _log_optional_failure("human_voice_preemption", exc)
+
+    task.add_done_callback(_done)
+
+
 def _record_voice_event(conn, kind: str) -> tuple[bool, object | None]:
     """Return the adapter discovered for this event to its urgent STOP caller."""
     global voice_event_cursor, fleet_human_generation
@@ -307,7 +341,7 @@ def _record_voice_event(conn, kind: str) -> tuple[bool, object | None]:
             except RuntimeError:
                 pass
             else:
-                loop.create_task(native.preempt_others_for_human(device))
+                _track_preempt_task(loop.create_task(native.preempt_others_for_human(device)))
     return True, native
 
 
@@ -681,7 +715,15 @@ def _revoke_connection(conn):
 
 
 def _lease_active() -> bool:
-    return bool(lease_ids) and (lease_stopping or time.monotonic() < lease_until)
+    if not lease_ids:
+        return False
+    if lease_stopping:
+        return True
+    if time.monotonic() >= lease_until:
+        return False
+    if lease_until_cont > 0.0 and continuous_monotonic() >= lease_until_cont:
+        return False
+    return True
 
 
 def _peer_playback_active() -> bool:
@@ -846,7 +888,7 @@ def _start_lease_cleanup() -> None:
     lease_stopping = True
 
     async def finish_stop():
-        global lease_ids, lease_until, lease_stopping, active_device_id
+        global lease_ids, lease_until, lease_until_cont, lease_stopping, active_device_id
         global lease_passive, lease_token, last_released_lease
         async with speaker_lock:
             # A delayed cleanup cannot erase a newer grant for the same devices.
@@ -855,6 +897,7 @@ def _start_lease_cleanup() -> None:
             if closing_token is not None:
                 last_released_lease = (closing_token, lease_ids, lease_passive)
             lease_until = 0
+            lease_until_cont = 0.0
             lease_ids = frozenset()
             lease_voice_turns.clear()
             lease_stopping = False
@@ -1223,8 +1266,10 @@ async def transmit(
         if leased and callable(control):
             await control(conn, generation, deliver, pre_send_check=current)
         else:
-            if not claim_allows_send():
-                raise RuntimeError("Speech claim deadline expired before TTS control send")
+            if not current():
+                raise RuntimeError(
+                    "Coordinated speech lease expired or interrupted before TTS control send"
+                )
             await deliver()
 
     def current() -> bool:
@@ -1400,7 +1445,8 @@ def _parse_session_request(body: object) -> tuple[bool, frozenset[str], bool, st
 
 def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) -> None:
     """Admit a coordinated speech lease when acoustic and native gates allow."""
-    global lease_ids, lease_until, lease_passive, lease_token, lease_human_generation
+    global lease_ids, lease_until, lease_until_cont
+    global lease_passive, lease_token, lease_human_generation
     global lease_voice_turns
     if last_released_lease is not None and token == last_released_lease[0]:
         raise RuntimeError("Previously released lease identity reused")
@@ -1431,7 +1477,7 @@ def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) ->
     # Expiry revokes permission, not the old sender's ownership of
     # the transmit/STOP critical section. Do not admit its successor
     # until that section has settled, even for a different device.
-    if lease_stopping or speaker_lock.locked() or time.monotonic() < lease_until:
+    if lease_stopping or speaker_lock.locked() or _lease_active():
         raise RuntimeError("A coordinated session is already active")
     for device in selected:
         conn = connections.get(device)
@@ -1449,7 +1495,9 @@ def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) ->
             ))
         ):
             raise RuntimeError("Wait for the current robot speech to finish")
-    lease_ids, lease_until = selected, time.monotonic() + 305
+    lease_ids = selected
+    lease_until = time.monotonic() + 305
+    lease_until_cont = continuous_monotonic() + 305
     lease_passive = passive
     lease_token = token
     lease_human_generation = fleet_human_generation
@@ -1515,6 +1563,7 @@ async def _handle_session(request):
 
 
 async def _handle_speak(request):
+    global _pending_speak_requests, _pending_speak_bytes
     body = await _read_speech_request(request)
     if type(body) is not dict:
         raise ValueError("Request body must be a JSON object")
@@ -1531,7 +1580,9 @@ async def _handle_speak(request):
         raise RuntimeError("Coordinated speech target disconnected after grant")
     if not isinstance(text, str) or not 1 <= len(text) <= 2000:
         raise ValueError("Speech text must be 1..2000 characters")
-    audio = wav_audio(body.get("wav_base64"))
+    raw_wav = body.get("wav_base64")
+    if not isinstance(raw_wav, str) or len(raw_wav) > 5_600_000:
+        raise ValueError("WAV payload exceeds limit")
     claim_grant = (
         validated_claim_grant(
             body["claim_grant"], device_id=device, lease_id=request_token,
@@ -1541,34 +1592,46 @@ async def _handle_speak(request):
     )
     if claim_grant is not None and not claim_grant_fresh(claim_grant):
         raise RuntimeError("Speech claim deadline expired before queue admission")
-    # Snapshot before the potentially long speaker queue and Opus encoding.
-    # Never clear a more recent interrupt by beginning an obsolete request.
-    generation = interrupt_generation.get(device, 0)
-    async with speaker_lock:
-        if (lease_stopping or not muted(device) or connections.get(device) is not connection
-                or coordinated_speech_preempted()
-                or request_token != lease_token
-                or generation != interrupt_generation.get(device, 0)
-                or (claim_grant is not None and not claim_grant_fresh(claim_grant))):
-            raise RuntimeError(
-                "Coordinated session stopped, interrupted, expired or robot disconnected"
-            )
+    encoded_bytes = len(raw_wav)
+    request_limit = max(_MAX_PENDING_SPEAK_REQUESTS, len(device_map()) + 2)
+    if (_pending_speak_requests >= request_limit
+            or _pending_speak_bytes + encoded_bytes > _MAX_PENDING_SPEAK_BYTES):
+        raise RuntimeError("Speech admission queue busy; retry shortly")
+    _pending_speak_requests += 1
+    _pending_speak_bytes += encoded_bytes
+    try:
+        audio = wav_audio(raw_wav)
+        # Snapshot before the potentially long speaker queue and Opus encoding.
+        # Never clear a more recent interrupt by beginning an obsolete request.
+        generation = interrupt_generation.get(device, 0)
         async with asyncio.timeout(40):
-            frames = await encode_opus_owned(audio)
-            if (lease_stopping or not muted(device) or connections.get(device) is not connection
-                    or coordinated_speech_preempted()
-                    or request_token != lease_token
-                    or generation != interrupt_generation.get(device, 0)
-                    or (claim_grant is not None and not claim_grant_fresh(claim_grant))):
-                raise RuntimeError(
-                    "Coordinated session stopped, interrupted, expired or robot disconnected"
-                )
-            transmit_kwargs: dict[str, object] = {}
-            if lease_passive:
-                transmit_kwargs["passive"] = True
-            if claim_grant is not None:
-                transmit_kwargs["claim_grant"] = claim_grant
-            await transmit(connection, text, frames, **transmit_kwargs)
+            async with speaker_lock:
+                if (lease_stopping or not muted(device) or connections.get(device) is not connection
+                        or coordinated_speech_preempted()
+                        or request_token != lease_token
+                        or generation != interrupt_generation.get(device, 0)
+                        or (claim_grant is not None and not claim_grant_fresh(claim_grant))):
+                    raise RuntimeError(
+                        "Coordinated session stopped, interrupted, expired or robot disconnected"
+                    )
+                frames = await encode_opus_owned(audio)
+                if (lease_stopping or not muted(device) or connections.get(device) is not connection
+                        or coordinated_speech_preempted()
+                        or request_token != lease_token
+                        or generation != interrupt_generation.get(device, 0)
+                        or (claim_grant is not None and not claim_grant_fresh(claim_grant))):
+                    raise RuntimeError(
+                        "Coordinated session stopped, interrupted, expired or robot disconnected"
+                    )
+                transmit_kwargs: dict[str, object] = {}
+                if lease_passive:
+                    transmit_kwargs["passive"] = True
+                if claim_grant is not None:
+                    transmit_kwargs["claim_grant"] = claim_grant
+                await transmit(connection, text, frames, **transmit_kwargs)
+    finally:
+        _pending_speak_requests -= 1
+        _pending_speak_bytes -= encoded_bytes
     return web.json_response({
         "device_id": device, "transmitted": True,
         "physical_playback_verified": False,
@@ -1688,6 +1751,7 @@ async def _handle_voice_events(request):
                 "cursor": voice_event_cursor, "events": [],
                 "reset": False, "lost": False,
                 "active_human_robots": active_idle_speech_robots(),
+                "stale_human_robots": stale_idle_speech_robots(),
                 "voice_turn_generations": current_voice_turn_generations(),
             },
             headers={
@@ -1701,6 +1765,7 @@ async def _handle_voice_events(request):
                 "cursor": voice_event_cursor, "events": [],
                 "reset": True, "lost": False,
                 "active_human_robots": active_idle_speech_robots(),
+                "stale_human_robots": stale_idle_speech_robots(),
                 "voice_turn_generations": current_voice_turn_generations(),
             },
             headers={
@@ -1720,6 +1785,7 @@ async def _handle_voice_events(request):
             "events": events,
             "reset": False, "lost": after < earliest - 1,
             "active_human_robots": active_idle_speech_robots(),
+            "stale_human_robots": stale_idle_speech_robots(),
             "voice_turn_generations": current_voice_turn_generations(),
         },
         headers={

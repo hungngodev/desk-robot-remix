@@ -2130,6 +2130,7 @@ async def test_real_xiaozhi_voice_events_are_authenticated_replayable_metadata(b
         assert await boot.json() == {
             "cursor": 2, "events": [], "lost": False, "reset": False,
             "active_human_robots": [],
+            "stale_human_robots": [],
             "voice_turn_generations": {},
         }
         result = await client.get("/events?after=0", headers=headers)
@@ -5991,3 +5992,124 @@ async def test_cancelled_group_stop_retires_exact_native_owner(bridge, monkeypat
     assert b.sent[1]["text"] == "Only mac-02"
     assert b.sent[-1]["state"] == "stop" and "flush" not in b.sent[-1]
     assert len(a.sent) == 4 and omni._last_passive_speech_started_at == started
+
+
+async def test_barge_in_flushes_head_even_when_native_hooks_fail(bridge, monkeypatch):
+    """Verify #392: adapter/preroll/preempt failures do not skip urgent head STOP."""
+    class BrokenPreemptNative:
+        def mark_human_onset_for_preroll(self, _device):
+            raise RuntimeError("preroll boom")
+
+        async def preempt_others_for_human(self, _device):
+            raise OSError("preempt boom")
+
+        async def on_barge(self, _conn):
+            raise RuntimeError("cleanup boom")
+
+    head, _peer, _session, _speak = _mac_pair(bridge, monkeypatch)
+    head.client_is_speaking = True
+    head.client_listen_mode = "realtime"
+    head.clear_queues = lambda: None
+
+    def fail_adapter():
+        raise RuntimeError("adapter")
+
+    # Normal barge with adapter raising RuntimeError still sends fallback urgent STOP.
+    monkeypatch.setattr(bridge, "_native_adapter", fail_adapter)
+    monkeypatch.setattr(bridge, "sustained_voice", lambda _d, have: bool(have))
+    assert await bridge.interrupt_for_normal_voice(head, True) is True
+    assert {"type": "tts", "state": "stop", "session_id": head.session_id, "flush": True} in (
+        head.sent
+    )
+
+    # Group barge with broken preroll + background preempt task logs error without crashing.
+    head.sent.clear()
+    head.client_is_speaking = True
+    bridge.lease_ids = frozenset({head.device_id})
+    bridge.lease_until = time.monotonic() + 30
+    bridge.active_device_id = head.device_id
+    monkeypatch.setattr(bridge, "duplex_available", lambda _c: True)
+    monkeypatch.setattr(bridge, "_native_adapter", lambda: BrokenPreemptNative())
+    assert await bridge.interrupt_for_user_voice(head, True) is True
+    await asyncio.sleep(0)
+    assert {"type": "tts", "state": "stop", "session_id": head.session_id, "flush": True} in (
+        head.sent
+    )
+
+
+async def test_coordinated_lease_expires_across_suspend_clock(bridge, monkeypatch):
+    """Verify #945: coordinated lease expires on continuous suspend clock boundaries."""
+    mono_now = [1000.0]
+    cont_now = [5000.0]
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: mono_now[0])
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: cont_now[0])
+    head, _peer, session, _speak = _mac_pair(bridge, monkeypatch)
+    grant = await session(body_request({
+        "device_ids": [head.device_id], "enabled": True,
+    }))
+    lease_id = json.loads(grant.text)["lease_id"]
+    assert bridge._lease_active() and bridge.muted(head.device_id)
+
+    # Sleep advances continuous clock while awake clock advances only 1s.
+    mono_now[0] = 1001.0
+    cont_now[0] = 5304.999
+    assert bridge._lease_active() and bridge.muted(head.device_id)
+    cont_now[0] = 5305.0
+    assert not bridge._lease_active() and not bridge.muted(head.device_id)
+
+    # Re-grant works once suspended lease expired without stale lock.
+    grant2 = await session(body_request({
+        "device_ids": [head.device_id], "enabled": True,
+    }))
+    assert json.loads(grant2.text)["lease_id"] != lease_id
+
+
+async def test_speak_admission_caps_waiters_before_wav_decode(bridge, monkeypatch):
+    """Verify #1030: /speak rejects waiters over capacity before decoding WAV."""
+    head, _peer, session, speak = _mac_pair(bridge, monkeypatch)
+    decode_calls = [0]
+    real_wav_audio = bridge.wav_audio
+
+    def counted_wav(raw):
+        decode_calls[0] += 1
+        return real_wav_audio(raw)
+
+    monkeypatch.setattr(bridge, "wav_audio", counted_wav)
+    lease = json.loads((await session(body_request({
+        "device_ids": [head.device_id], "enabled": True,
+    }))).text)["lease_id"]
+    limit = max(bridge._MAX_PENDING_SPEAK_REQUESTS, len(bridge.device_map()) + 2)
+    await bridge.speaker_lock.acquire()
+    tasks = [
+        asyncio.create_task(speak(head, lease_id=lease, text=f"Hi {i}"))
+        for i in range(limit)
+    ]
+    await asyncio.sleep(0)
+    assert decode_calls[0] == limit
+    with pytest.raises(RuntimeError, match="Speech admission queue busy"):
+        await speak(head, lease_id=lease, text="Overflow")
+    assert decode_calls[0] == limit
+    bridge.speaker_lock.release()
+    results = await asyncio.gather(*tasks)
+    assert all(json.loads(r.text)["device_id"] == head.device_id for r in results)
+    assert bridge._pending_speak_requests == 0 and bridge._pending_speak_bytes == 0
+
+
+async def test_events_snapshot_flags_stale_idle_vad_after_pcm_gap(bridge, monkeypatch):
+    """Verify #763: stale open idle turn reports in stale_human_robots cleanly."""
+    mono_now = [100.0]
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: mono_now[0])
+    head, _peer, _session, _speak = _mac_pair(bridge, monkeypatch)
+    head.client_listen_mode = "auto"
+    assert not bridge.observe_idle_human_voice(head, True)
+    mono_now[0] = 100.04
+    assert bridge.observe_idle_human_voice(head, True)
+    snap1 = json.loads((await bridge._handle_voice_events(SimpleNamespace(query={}))).text)
+    assert snap1["active_human_robots"] == ["robot-01"]
+    assert snap1["stale_human_robots"] == []
+
+    # Connected mic stalls past the 1s VAD lease without sending negative PCM.
+    mono_now[0] = 101.5
+    snap2 = json.loads((await bridge._handle_voice_events(SimpleNamespace(query={}))).text)
+    assert snap2["active_human_robots"] == ["robot-01"]
+    assert snap2["stale_human_robots"] == ["robot-01"]
