@@ -63,6 +63,32 @@ def _is_placeholder_label(value: str) -> bool:
 _finite_json_float = make_finite_float_parser("Nonfinite A5 run manifest number: ")
 
 
+def _validate_print_receipt(print_receipt: object) -> dict:
+    """Validate installed rack, pinion, and servo-case print recipe provenance."""
+    if not isinstance(print_receipt, dict):
+        raise ValueError("A5 print receipt must be a JSON object")
+    required_parts = ("arm_rack", "pinion_gear", "servo_case")
+    out = {}
+    for part in required_parts:
+        entry = print_receipt.get(part)
+        if not isinstance(entry, dict):
+            raise ValueError(f"A5 print receipt missing installed part: {part}")
+        digest = entry.get("stl_sha256")
+        if type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest.strip()) is None:
+            raise ValueError(f"A5 print receipt {part} stl_sha256 must be 64 hex chars")
+        normalized = {"stl_sha256": digest.strip()}
+        for field in ("material", "slicer_profile", "print_orientation", "wall_infill_spec"):
+            val = entry.get(field)
+            if (type(val) is not str or not val.strip()
+                    or _is_placeholder_label(val)):
+                raise ValueError(
+                    f"A5 print receipt {part} requires real {field}"
+                )
+            normalized[field] = val.strip()
+        out[part] = normalized
+    return out
+
+
 def _validate_run_manifest(
     manifest: dict,
     *,
@@ -72,6 +98,7 @@ def _validate_run_manifest(
     calibration: str,
     run_id: str | None = None,
     csv_sha256: str | None = None,
+    require_print_receipt: bool = False,
 ) -> dict:
     """Bind scored CSV trials to an immutable commit, calibration, and reviewer record."""
     if not isinstance(manifest, dict):
@@ -119,7 +146,13 @@ def _validate_run_manifest(
         elapsed = manifest["elapsed_ms"]
         if type(elapsed) not in (int, float) or not 0 <= elapsed <= 86_400_000:
             raise ValueError("A5 run manifest elapsed_ms must be finite and nonnegative")
-    return {
+    print_receipt = manifest.get("print_receipt")
+    validated_print = None
+    if require_print_receipt and print_receipt is None:
+        raise ValueError("A5 run manifest missing print_receipt for installed gripper parts")
+    if print_receipt is not None:
+        validated_print = _validate_print_receipt(print_receipt)
+    summary = {
         "run_id": manifest_run_id,
         "commit_sha": manifest["commit_sha"].strip(),
         "calibration_sha": manifest["calibration_sha"].strip(),
@@ -127,6 +160,9 @@ def _validate_run_manifest(
         "objective_evidence_path": manifest["objective_evidence_path"].strip(),
         "acceptance_state": manifest["acceptance_state"].strip(),
     }
+    if validated_print is not None:
+        summary["print_receipt"] = validated_print
+    return summary
 
 
 def _scope_robot_rows(
@@ -181,6 +217,7 @@ def summarize(
     assembly_id=None,
     run_manifest=None,
     csv_sha256=None,
+    require_print_receipt=False,
 ):
     # Match RobotConfig.id. A blank or misspelled source label must never
     # certify a physical gripper as a configured robot or silently discard
@@ -335,6 +372,7 @@ def summarize(
             calibration=calibration,
             run_id=scored_run_id,
             csv_sha256=csv_sha256,
+            require_print_receipt=require_print_receipt,
         )
         manifest_verified = True
 
@@ -449,6 +487,13 @@ def _score_inputs(args: argparse.Namespace, default_trials: Path) -> dict:
                 explicit_manifest=manifest_data,
                 require_manifest=args.require_manifest,
             )
+            if args.require_print_receipt and (
+                not result.get("run_manifest")
+                or "print_receipt" not in result["run_manifest"]
+            ):
+                raise ValueError(
+                    "A5 run manifest missing print_receipt for installed gripper parts"
+                )
         else:
             if args.require_manifest and manifest_data is None:
                 raise ValueError("Qualified A5 evidence requires --run-manifest")
@@ -459,6 +504,7 @@ def _score_inputs(args: argparse.Namespace, default_trials: Path) -> dict:
                 assembly_id=args.assembly_id,
                 run_manifest=manifest_data,
                 csv_sha256=csv_digest,
+                require_print_receipt=args.require_print_receipt,
             )
             if canonical:
                 if result["placeholder_identities"]:
@@ -481,6 +527,7 @@ if __name__ == "__main__":
     p.add_argument("--run-manifest", type=Path, default=None)
     p.add_argument("--require-pass", action="store_true")
     p.add_argument("--require-manifest", action="store_true")
+    p.add_argument("--require-print-receipt", action="store_true")
     args = p.parse_args()
     try:
         result = _score_inputs(args, default_trials)

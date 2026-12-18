@@ -57,7 +57,9 @@ FIXTURE_PROCEDURE_IDS = frozenset({
     10, 11, 13, 14, 17, 27, 36, 37, 66, 67, 73, 75, 76, 77, 78, 79, 80,
     87, 92, 95,
 })
-FLEET_PROCEDURE_IDS = frozenset({64, 93, 94})
+FIVE_ROBOT_FLEET_PROCEDURE_IDS = frozenset({64, 94})
+REPEATABILITY_FLEET_PROCEDURE_IDS = frozenset({93})
+FLEET_PROCEDURE_IDS = FIVE_ROBOT_FLEET_PROCEDURE_IDS | REPEATABILITY_FLEET_PROCEDURE_IDS
 FIRMWARE_IMAGE_PROCEDURE_IDS = frozenset({
     18, 19, 22, 23, 24, 26, 28, 29, 30, 31, 32, 35, 38, 42, 43, 44, 45,
     46, 47, 61, 70, 71, 88, 90, 91,
@@ -182,6 +184,36 @@ def github_json(url: str, token: str | None = None) -> dict:
     return data
 
 
+def _valid_pull_request_run(run: dict, sha: str) -> bool:
+    head_branch = run.get("head_branch")
+    if (type(head_branch) is not str or not head_branch
+            or head_branch in {"main", "master", "codex/initial-remix"}):
+        return False
+    prs = run.get("pull_requests")
+    if not isinstance(prs, list) or not prs:
+        return False
+    expected_prefix = f"https://api.github.com/repos/{REPO}/pulls/"
+    for pr in prs:
+        if not isinstance(pr, dict):
+            continue
+        pr_url = pr.get("url")
+        base, head = pr.get("base"), pr.get("head")
+        if not (isinstance(base, dict) and isinstance(head, dict)):
+            continue
+        base_repo, head_repo = base.get("repo"), head.get("repo")
+        if (isinstance(pr_url, str) and pr_url.startswith(expected_prefix)
+                and base.get("ref") == "codex/initial-remix"
+                and (base_repo is None or (
+                    isinstance(base_repo, dict) and base_repo.get("full_name") == REPO
+                ))
+                and (head_repo is None or (
+                    isinstance(head_repo, dict) and head_repo.get("full_name") == REPO
+                ))
+                and head.get("sha") == sha):
+            return True
+    return False
+
+
 def verified_actions_run(url: str, sha: str, lookup=github_json) -> bool:
     if (type(url) is not str or type(sha) is not str or not SHA.fullmatch(sha)):
         return False
@@ -206,7 +238,7 @@ def verified_actions_run(url: str, sha: str, lookup=github_json) -> bool:
             and run.get("head_sha") == sha
             and run.get("name") == "Host verification"
             and run.get("event") == "pull_request"
-            and run.get("head_branch") == "impl/mac-hardware-safety-preflight-2026-11-10"
+            and _valid_pull_request_run(run, sha)
             and isinstance(head_repo, dict)
             and head_repo.get("full_name") == REPO
             and run.get("status") == "completed"
@@ -527,8 +559,16 @@ def _optional_record_field(record: dict, key: str, *, from_csv: bool) -> object:
     return value
 
 
+def _min_fleet_robots_for_procedure(procedure_id: int | None) -> int:
+    if procedure_id in FIVE_ROBOT_FLEET_PROCEDURE_IDS:
+        return 5
+    if procedure_id in REPEATABILITY_FLEET_PROCEDURE_IDS:
+        return 4
+    return 2
+
+
 def _parse_fleet_ids(
-    value: object, *, from_csv: bool, pattern: re.Pattern[str],
+    value: object, *, from_csv: bool, pattern: re.Pattern[str], min_items: int = 2,
 ) -> tuple[str, ...] | None:
     if from_csv:
         if type(value) is not str or not value:
@@ -538,7 +578,7 @@ def _parse_fleet_ids(
         if type(value) is not list:
             return None
         items = value
-    if len(items) < 2 or any(not _valid_identity_token(item, pattern) for item in items):
+    if len(items) < min_items or any(not _valid_identity_token(item, pattern) for item in items):
         return None
     if len(set(items)) != len(items):
         return None
@@ -705,7 +745,7 @@ def _valid_fixture_signoff(receipt: dict) -> bool:
     return _valid_paired_build_fields(receipt)
 
 
-def _valid_fleet_signoff(receipt: dict) -> bool:
+def _valid_fleet_signoff(receipt: dict, procedure_id: int | None = None) -> bool:
     if any(
         receipt.get(key) not in (None, "")
         for key in ("robot_id", "assembly_id", "fixture_id")
@@ -713,15 +753,16 @@ def _valid_fleet_signoff(receipt: dict) -> bool:
         return False
     if not _valid_identity_token(receipt.get("fleet_id"), BUILD_ID_TOKEN):
         return False
+    min_robots = _min_fleet_robots_for_procedure(procedure_id)
     robots = _parse_fleet_ids(
-        receipt.get("robot_ids"), from_csv=False, pattern=ROBOT_ID_TOKEN,
+        receipt.get("robot_ids"), from_csv=False, pattern=ROBOT_ID_TOKEN, min_items=min_robots,
     )
     if robots is None:
         return False
     assemblies = receipt.get("assembly_ids")
     if assemblies is not None:
         parsed_assemblies = _parse_fleet_ids(
-            assemblies, from_csv=False, pattern=BUILD_ID_TOKEN,
+            assemblies, from_csv=False, pattern=BUILD_ID_TOKEN, min_items=min_robots,
         )
         if parsed_assemblies is None or len(parsed_assemblies) != len(robots):
             return False
@@ -1058,7 +1099,7 @@ def valid_physical_signoff(
             receipt, procedure_id, release_target,
         )
     if procedure_id in FLEET_PROCEDURE_IDS:
-        return scope == "fleet" and _valid_fleet_signoff(receipt)
+        return scope == "fleet" and _valid_fleet_signoff(receipt, procedure_id)
     if procedure_id in FIXTURE_PROCEDURE_IDS:
         if scope == "fixture":
             return _valid_fixture_signoff(receipt)
@@ -1077,7 +1118,7 @@ def valid_physical_signoff(
     if scope == "fixture":
         return _valid_fixture_signoff(receipt)
     if scope == "fleet":
-        return _valid_fleet_signoff(receipt)
+        return _valid_fleet_signoff(receipt, procedure_id)
     return False
 
 
@@ -1223,18 +1264,53 @@ def audit(ledger: dict, lookup=github_json) -> list[str]:
     return errors
 
 
+def reconcile_release_target_and_current_run(
+    ledger: dict, current_run_score: dict | None,
+) -> list[str]:
+    """Ensure commissioned playbook release_target matches canonical A5 current-run selector."""
+    target = ledger.get("release_target")
+    if target is None or current_run_score is None:
+        return []
+    mismatches: list[str] = []
+    if not valid_release_target(target):
+        return ["incomplete procedure ledger: invalid release_target"]
+    for t_key, s_key in (
+        ("robot_id", "robot_id"),
+        ("assembly_id", "assembly_id"),
+        ("run_id", "run_id"),
+        ("firmware_profile", "firmware"),
+        ("calibration_id", "calibration"),
+    ):
+        s_val = current_run_score.get(s_key)
+        t_val = target.get(t_key)
+        if s_val is not None and t_val is not None and s_val != t_val:
+            mismatches.append(
+                f"release_target {t_key}={t_val!r} disagrees with "
+                f"canonical physical run {s_key}={s_val!r}"
+            )
+    return mismatches
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ledger", type=Path, default=LEDGER)
     args = parser.parse_args()
     try:
         ledger = parse_ledger(args.ledger.read_text(encoding="utf-8"))
+        selector_score = None
         if args.ledger.resolve() == LEDGER.resolve():
             from check_trials import summarize
-            from physical_trial_ledger import validate_canonical_ledger
+            from physical_trial_ledger import (
+                CURRENT_RUN_SELECTOR,
+                load_current_run_selector,
+                validate_canonical_ledger,
+            )
 
             validate_canonical_ledger(ROOT, summarize)
-        errors = audit(ledger)
+            selector_path = ROOT / "docs/records" / CURRENT_RUN_SELECTOR
+            if selector_path.exists():
+                selector_score = load_current_run_selector(selector_path, root=ROOT)
+        errors = reconcile_release_target_and_current_run(ledger, selector_score) + audit(ledger)
     except (OSError, ValueError, TypeError, KeyError, csv.Error) as exc:
         print(f"INCOMPLETE: invalid playbook ledger: {exc}", file=sys.stderr)
         return 1

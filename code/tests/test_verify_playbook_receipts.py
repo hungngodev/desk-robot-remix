@@ -46,8 +46,15 @@ def lookup(url):
                 "path": ".github/workflows/host-verification.yml",
                 "head_sha": SHA, "name": "Host verification",
                 "event": "pull_request",
-                "head_branch": "impl/mac-hardware-safety-preflight-2026-11-10",
+                "head_branch": "fix/current-integration-pr",
                 "head_repository": {"full_name": "hungngodev/desk-robot-remix"},
+                "pull_requests": [{
+                    "url": "https://api.github.com/repos/hungngodev/desk-robot-remix/pulls/1113",
+                    "head": {"sha": SHA, "ref": "fix/current-integration-pr",
+                             "repo": {"full_name": "hungngodev/desk-robot-remix"}},
+                    "base": {"ref": "codex/initial-remix",
+                             "repo": {"full_name": "hungngodev/desk-robot-remix"}},
+                }],
                 "status": "completed", "conclusion": "success"}
     if url.endswith("/actions/runs/42/jobs?per_page=100"):
         jobs = [
@@ -2119,4 +2126,68 @@ def test_fitted_unit_later_evidence_commit_binds_build_identity_in_real_git(tmp_
     # Changing target calibration invalidates the same immutable Git record.
     recalibrated = {**target, "calibration_sha256": CAL_DIGEST_B}
     assert not verify.verified_procedure_record(row, source, git_lookup, release_target=recalibrated)
+
+
+def test_pr_actions_run_rejects_missing_wrong_base_wrong_repo_or_sha_mismatch():
+    """Verify #1139: accept current integration PRs targeting codex/initial-remix cleanly."""
+    canonical = lookup("https://api.github.com/repos/hungngodev/desk-robot-remix/actions/runs/42")
+    assert verify.verified_actions_run(RUN, SHA, lookup)
+
+    # Another legitimate PR branch targeting codex/initial-remix succeeds.
+    other_pr = json.loads(json.dumps(canonical))
+    other_pr["head_branch"] = "feat/runtime-imu-setup"
+    assert verify.verified_actions_run(RUN, SHA, lambda _u: other_pr)
+
+    # Reject missing PR association, wrong base branch, wrong repo, or mismatched head SHA.
+    for mutator in (
+        lambda r: r.update(pull_requests=[]),
+        lambda r: r["pull_requests"][0]["base"].update(ref="main"),
+        lambda r: r["pull_requests"][0]["base"]["repo"].update(full_name="someone/fork"),
+        lambda r: r["pull_requests"][0]["head"].update(sha="b" * 40),
+    ):
+        bad = json.loads(json.dumps(canonical))
+        mutator(bad)
+        assert not verify.verified_actions_run(RUN, SHA, lambda _u, d=bad: d)
+
+
+def test_five_robot_fleet_procedures_reject_under_five_distinct_robots():
+    """Verify #830: procedures 64 and 94 require at least 5 distinct robots; 93 requires 4+."""
+    for proc_id in (64, 94):
+        short_signoff = {
+            "evidence_scope": "fleet",
+            "fleet_id": "fleet-2026-12",
+            "robot_ids": ["robot-01", "robot-02", "robot-03", "robot-04"],
+            "result": "pass",
+            "operator": "bench_owner_a",
+            "device_revision": "rev-1",
+        }
+        assert not verify.valid_physical_signoff(short_signoff, procedure_id=proc_id)
+        five = {**short_signoff, "robot_ids": [f"robot-0{i}" for i in range(1, 6)]}
+        assert verify.valid_physical_signoff(five, procedure_id=proc_id)
+    four_repeat = {
+        "evidence_scope": "fleet",
+        "fleet_id": "fleet-2026-12",
+        "robot_ids": ["robot-01", "robot-02", "robot-03", "robot-04"],
+        "result": "pass",
+        "operator": "bench_owner_a",
+        "device_revision": "rev-1",
+    }
+    assert verify.valid_physical_signoff(four_repeat, procedure_id=93)
+
+
+def test_reconcile_release_target_and_current_run_selector():
+    """Verify #731: mismatched assembly/run/firmware/calibration against release_target fails."""
+    target = _first_unit_release_target()
+    matching = {
+        "robot_id": target["robot_id"],
+        "assembly_id": target["assembly_id"],
+        "run_id": target["run_id"],
+        "firmware": target["firmware_profile"],
+        "calibration": target["calibration_id"],
+    }
+    ledger = {"release_target": target}
+    assert verify.reconcile_release_target_and_current_run(ledger, matching) == []
+    drifted = {**matching, "assembly_id": "robot-01-assy-999"}
+    errs = verify.reconcile_release_target_and_current_run(ledger, drifted)
+    assert len(errs) == 1 and "assembly_id" in errs[0]
 

@@ -77,7 +77,13 @@
         ],
         "mounting_flange_vertices_checked": 3713,
         "mounting_flange_max_deviation_mm": 8e-06,
-        "source_bounding_box_preserved": true
+        "source_bounding_box_preserved": true,
+        "residual_self_intersection_exception": {
+          "pairs_zero_based": [[7607, 7647], [7607, 7648]],
+          "max_crossing_offset_mm": 2e-05,
+          "slicer_verified": false,
+          "notes": "Microscopic 0.000004-0.000015 mm non-shared-vertex triangle crossings near (5.6333, 3.5555, -210.7256) mm retained pending slicer check so exact servo pocket and mounting datums stay bit-identical."
+        }
       },
       "changes": "Removed internal baffle partitions, isolated fin faces, one pinched 3.4 mm fillet spike needle, and zero-area binary32 sliver; closed nine boundary holes while decomposing pinched vertex fans; oriented normals outward and verified closed manifold vertex links without altering servo pocket or flange mounting coordinates."
     }

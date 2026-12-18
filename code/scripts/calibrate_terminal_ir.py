@@ -283,26 +283,42 @@ def _receiver_advances(reading: dict, sequences: tuple[int, int],
     return advances
 
 
-def analyze(rows: list[dict], robot_id: str, *, min_per_position: int = 20,
-            expected_dock_id: int | None = None) -> dict:
-    if not robot_id or not 10 <= min_per_position <= 500:
-        raise ValueError("Invalid robot ID or minimum real sample count")
+def _outage_max_seconds(samples: list[dict], key: str) -> float:
+    """Maximum elapsed monotonic gap between consecutive valid fresh detections."""
+    if not samples:
+        return 0.0
+    last_good = float(samples[0]["stamp"])
+    worst = 0.0
+    started = False
+    for sample in samples:
+        stamp = float(sample["stamp"])
+        if sample[key]:
+            if started:
+                worst = max(worst, stamp - last_good)
+            last_good = stamp
+            started = True
+        elif started:
+            worst = max(worst, stamp - last_good)
+    return round(worst, 3)
+
+
+def _summarize_ir_subset(
+    rows: list[dict], continuity_results: list[tuple[dict, tuple[bool, bool], dict]],
+    min_per_position: int,
+) -> dict:
     data: dict[str, list[dict]] = {name: [] for name in POSITION_LABELS}
     reflection_valid: list[bool] = []
-    continuity = _TrialContinuity(robot_id, expected_dock_id)
-    for row in rows:
-        reading, advances = continuity.observe(row)
+    for row, advances, reading in continuity_results:
         left_new = reading["left_valid"] and advances[0]
         right_new = reading["right_valid"] and advances[1]
         if row["label"] == REFLECTION_LABEL:
-            # Any decoded signal with the direct path blocked is ambiguous,
-            # even if only one side sees it or its sequence is cached.
             reflection_valid.append(reading["left_valid"] or reading["right_valid"])
             continue
         data[row["label"]].append({
             "left_new": left_new,
             "right_new": right_new,
             "pair_new": left_new and right_new and reading["match"],
+            "stamp": row["received_monotonic"],
         })
     if any(len(samples) < min_per_position for samples in data.values()):
         raise ValueError("Need independently labeled real observations for all 3 positions")
@@ -320,11 +336,10 @@ def analyze(rows: list[dict], robot_id: str, *, min_per_position: int = 20,
             "left_fresh_fraction": round(left_fresh / length, 3),
             "right_fresh_fraction": round(right_fresh / length, 3),
             "both_matching_fraction": round(pair_fresh / length, 3),
+            "longest_left_outage_s": _outage_max_seconds(readings, "left_new"),
+            "longest_right_outage_s": _outage_max_seconds(readings, "right_new"),
         }
-    left = summary["left"]
-    center = summary["center"]
-    right = summary["right"]
-    # The minimum is independent optical acquisitions, not HTTP polls.
+    left, center, right = summary["left"], summary["center"], summary["right"]
     enough_fresh = (
         left["left_fresh_count"] >= min_per_position
         and center["both_matching_count"] >= min_per_position
@@ -338,6 +353,101 @@ def analyze(rows: list[dict], robot_id: str, *, min_per_position: int = 20,
         and center["left_fresh_fraction"] >= .50
         and center["right_fresh_fraction"] >= .50
     )
+    reflection_clear = (
+        separates and len(reflection_valid) >= min_per_position
+        and not any(reflection_valid)
+    )
+    return {
+        "positions": summary,
+        "observations_total": len(rows),
+        "independent_fresh_minimum_met": enough_fresh,
+        "candidate_differential_signal": separates,
+        "reflection_control_records": len(reflection_valid),
+        "reflection_control_valid_records": sum(reflection_valid),
+        "candidate_reflection_control_clear": reflection_clear,
+    }
+
+
+def _empty_condition_summary() -> dict:
+    return {
+        "positions": {},
+        "observations_total": 0,
+        "independent_fresh_minimum_met": False,
+        "candidate_differential_signal": False,
+        "reflection_control_records": 0,
+        "reflection_control_valid_records": 0,
+        "candidate_reflection_control_clear": False,
+    }
+
+
+def analyze(
+    rows: list[dict], robot_id: str, *, min_per_position: int = 20,
+    expected_dock_id: int | None = None,
+    required_lighting_conditions: tuple[str, ...] | list[str] | None = None,
+) -> dict:
+    if not robot_id or not 10 <= min_per_position <= 500:
+        raise ValueError("Invalid robot ID or minimum real sample count")
+    continuity = _TrialContinuity(robot_id, expected_dock_id)
+    parsed_items: list[tuple[dict, tuple[bool, bool], dict]] = []
+    conditions: dict[str, list[tuple[dict, tuple[bool, bool], dict]]] = {}
+    for row in rows:
+        reading, advances = continuity.observe(row)
+        item = (row, advances, reading)
+        parsed_items.append(item)
+        ambient = row.get("ambient_condition")
+        if ambient is not None:
+            if type(ambient) is not str or not ambient.strip() or len(ambient.strip()) > 64:
+                raise ValueError("Invalid ambient_condition label in terminal IR record")
+            conditions.setdefault(ambient.strip(), []).append(item)
+    if required_lighting_conditions is not None:
+        required = tuple(
+            c.strip() for c in required_lighting_conditions
+            if isinstance(c, str) and c.strip()
+        )
+        if len(required) != len(required_lighting_conditions) or not required:
+            raise ValueError("Invalid required_lighting_conditions list")
+    else:
+        required = ()
+
+    by_lighting: dict[str, dict] = {}
+    for cond_name, subset in conditions.items():
+        try:
+            by_lighting[cond_name] = _summarize_ir_subset(
+                [x[0] for x in subset], subset, min_per_position,
+            )
+        except ValueError:
+            entry = _empty_condition_summary()
+            entry["observations_total"] = len(subset)
+            by_lighting[cond_name] = entry
+    for req_cond in required:
+        if req_cond not in by_lighting:
+            by_lighting[req_cond] = _empty_condition_summary()
+
+    if len(by_lighting) > 1 or required:
+        primary = next(iter(by_lighting.values()))
+        enough_fresh = bool(by_lighting) and all(
+            v["independent_fresh_minimum_met"] for v in by_lighting.values()
+        )
+        separates = bool(by_lighting) and all(
+            v["candidate_differential_signal"] for v in by_lighting.values()
+        )
+        reflection_clear = bool(by_lighting) and all(
+            v["candidate_reflection_control_clear"] for v in by_lighting.values()
+        )
+        summary = primary["positions"]
+        reflection_total = sum(v["reflection_control_records"] for v in by_lighting.values())
+        reflection_valid_total = sum(
+            v["reflection_control_valid_records"] for v in by_lighting.values()
+        )
+    else:
+        overall = _summarize_ir_subset(rows, parsed_items, min_per_position)
+        summary = overall["positions"]
+        enough_fresh = overall["independent_fresh_minimum_met"]
+        separates = overall["candidate_differential_signal"]
+        reflection_total = overall["reflection_control_records"]
+        reflection_valid_total = overall["reflection_control_valid_records"]
+        reflection_clear = overall["candidate_reflection_control_clear"]
+
     assigned_dock = (
         expected_dock_id
         if expected_dock_id is not None
@@ -356,15 +466,13 @@ def analyze(rows: list[dict], robot_id: str, *, min_per_position: int = 20,
         "assigned_dock_id": assigned_dock,
         "dock_id_assigned": expected_dock_id is not None,
         "positions": summary,
+        "by_lighting_condition": by_lighting,
         "observations_total": len(rows),
         "independent_fresh_minimum_met": enough_fresh,
         "candidate_differential_signal": separates,
-        "reflection_control_records": len(reflection_valid),
-        "reflection_control_valid_records": sum(reflection_valid),
-        "candidate_reflection_control_clear": (
-            separates and len(reflection_valid) >= min_per_position
-            and not any(reflection_valid)
-        ),
+        "reflection_control_records": reflection_total,
+        "reflection_control_valid_records": reflection_valid_total,
+        "candidate_reflection_control_clear": reflection_clear,
         "multipath_rejection_physically_verified": False,
         "requires_human_optical_baffle_and_receiver_trial": True,
         "absolute_bearing_calibrated": False,
@@ -382,7 +490,9 @@ def analyze(rows: list[dict], robot_id: str, *, min_per_position: int = 20,
 
 async def capture(base_url: str, token: str, robot_id: str,
                   label: str, count: int, interval_s: float,
-                  expected_dock_id: int | None = None) -> list[dict]:
+                  expected_dock_id: int | None = None,
+                  *, ambient_condition: str | None = None,
+                  light_source: str | None = None) -> list[dict]:
     if (label not in LABELS or not 20 <= count <= 500
             or not .05 <= interval_s <= 2
             or not token or len(token) < 24):
@@ -428,6 +538,10 @@ async def capture(base_url: str, token: str, robot_id: str,
                 "label": label, "received_monotonic": received_at,
                 "ir": reading,
             }
+            if ambient_condition:
+                row["ambient_condition"] = ambient_condition.strip()
+            if light_source:
+                row["light_source"] = light_source.strip()
             continuity.observe(row)
             rows.append(row)
             if i + 1 != count:
@@ -443,6 +557,18 @@ def main() -> None:
     parser.add_argument("--input", type=Path, help="Read previously labeled JSONL")
     parser.add_argument("--out", type=Path, help="Append new labeled JSONL evidence")
     parser.add_argument("--label", choices=LABELS)
+    parser.add_argument(
+        "--ambient-condition",
+        help="Lighting condition label (e.g. baseline, daylight_glare)",
+    )
+    parser.add_argument(
+        "--light-source",
+        help="Light source and direction note for the capture condition",
+    )
+    parser.add_argument(
+        "--require-lighting", action="append", default=[],
+        help="Required ambient condition(s) that must each pass independently",
+    )
     parser.add_argument("--api", default="http://127.0.0.1:8765")
     parser.add_argument("--token-env", default="DESK_ROBOT_OPERATOR_TOKEN")
     parser.add_argument("--samples", type=int, default=30)
@@ -457,6 +583,7 @@ def main() -> None:
             rows = load_trial_rows(args.input)
             print(json.dumps(analyze(
                 rows, args.robot, expected_dock_id=args.dock_id,
+                required_lighting_conditions=args.require_lighting or None,
             ), indent=2))
         except ValueError as exc:
             parser.error(str(exc))
@@ -470,6 +597,8 @@ def main() -> None:
         rows = asyncio.run(capture(
             args.api, os.environ.get(args.token_env, ""), args.robot,
             args.label, args.samples, args.interval, args.dock_id,
+            ambient_condition=args.ambient_condition,
+            light_source=args.light_source,
         ))
         append_trial_rows(
             args.out, rows, robot_id=args.robot, expected_dock_id=args.dock_id,

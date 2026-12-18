@@ -230,3 +230,39 @@ def test_xiao_receipt_requires_explicit_sd_isolation(receipt_verifier, key, valu
     else:
         evidence["conditions"][key] = value
     assert not receipt_verifier._qualified_gate_measurement(POWER_GATE, evidence)
+
+
+def test_xiao_off_domain_ceilings_must_match_independently_reviewed_limit_set(
+    receipt_verifier,
+):
+    """Verify #528: inflating measurement.maximum cannot bypass reviewed off-domain ceilings."""
+    evidence = _synthetic_power_measurement()
+    reviewed = {
+        "reference": "synthetic_off_domain_limits_reference",
+        "reviewer": "hardware_owner_a",
+        "ceilings": {
+            "unpowered_head_peak_rail_v": 0.15,
+            "unpowered_body_peak_rail_v": 0.15,
+            "unpowered_head_injection_current_ma": 0.15,
+            "unpowered_body_injection_current_ma": 0.15,
+            "usb_to_boost_reverse_current_ma": 0.15,
+            "boost_to_usb_reverse_current_ma": 0.15,
+        },
+    }
+    resolved = receipt_verifier.valid_off_domain_limit_set(
+        reviewed, expected_ref="synthetic_off_domain_limits_reference",
+    )
+    assert resolved is not None
+    assert receipt_verifier._qualified_gate_measurement(
+        POWER_GATE, evidence, reviewed_off_domain_limits=resolved,
+    )
+
+    # Row inflates usb_to_boost_reverse_current_ma value/maximum above reviewed 0.15 mA.
+    inflated = _synthetic_power_measurement()
+    next(
+        q for q in inflated["quantities"] if q["name"] == "usb_to_boost_reverse_current_ma"
+    ).update(value=0.25, maximum=0.30)
+    assert receipt_verifier._qualified_gate_measurement(POWER_GATE, inflated)
+    assert not receipt_verifier._qualified_gate_measurement(
+        POWER_GATE, inflated, reviewed_off_domain_limits=resolved,
+    )

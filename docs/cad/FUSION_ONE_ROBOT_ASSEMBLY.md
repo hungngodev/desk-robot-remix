@@ -362,17 +362,20 @@ also needs its own complete assembly mass groups. After the
 the repository root. Generate a blank record with:
 
 ```sh
-uv run --project code --no-sync python code/scripts/screen_assembly_stability.py --template --output robot01_stability.json
+uv run --project code --no-sync python code/scripts/screen_assembly_stability.py --template --robot robot-01 --assembly-revision rev-1 --output robot01_stability.json
 ```
 
 After measuring which wheel, track, caster or dock guide contacts actually
 carry load in EACH pose, along with its heavy component masses/centers,
 maximum body roll and pitch and required static reserve, fill the
-`poses[].support_contacts_mm` and component blanks and run:
+`poses[].support_contacts_mm` and component blanks and verify against the current assembly revision:
 
 ```sh
-uv run --project code --no-sync python code/scripts/screen_assembly_stability.py --measurements robot01_stability.json
+uv run --project code --no-sync python code/scripts/screen_assembly_stability.py --measurements robot01_stability.json --robot robot-01 --assembly-revision rev-1
 ```
+
+Legacy records without `robot_id` and `assembly_revision` require
+`--allow-historical-unbound` and remain explicitly marked `assembly_identity_bound: false`.
 
 Require `necessary_stability_on_paper` to be true, not merely exit status
 zero. A negative result is a stop before loaded or moving trials.

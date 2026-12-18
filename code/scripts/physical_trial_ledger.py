@@ -195,6 +195,7 @@ def load_current_run_selector(
             raise ValueError(f"Duplicate archived run_id: {entry['run_id']}")
         seen_archived_run_ids.add(entry["run_id"])
         arch_manifest_rel = entry.get("manifest_path")
+        arch_manifest = None
         if arch_manifest_rel is not None:
             arch_file = _resolve_confined_file(
                 root, arch_manifest_rel, f"archived manifest_path ({entry['run_id']})",
@@ -219,6 +220,7 @@ def load_current_run_selector(
             "run_id": entry["run_id"],
             "assembly_id": entry["assembly_id"],
             "manifest_path": arch_manifest_rel,
+            "manifest": arch_manifest,
         })
 
     return {
@@ -419,14 +421,20 @@ def score_selected_current_run(
         )
         if arch_score.get("placeholder_identities"):
             raise ValueError("Archived physical trial contains placeholder identities")
-        if (
-            has_run_id
-            and arch_score["assembly_id"] is not None
-            and arch_score["assembly_id"] != archived_by_run_id[arch_key]["assembly_id"]
-        ):
-            raise ValueError(
-                f"Archived A5 run {arch_key} assembly_id disagrees with trial CSV"
-            )
+        if has_run_id and arch_score["assembly_id"] is not None:
+            arch_entry = archived_by_run_id[arch_key]
+            if arch_score["assembly_id"] != arch_entry["assembly_id"]:
+                raise ValueError(
+                    f"Archived A5 run {arch_key} assembly_id disagrees with trial CSV"
+                )
+            arch_manifest = arch_entry.get("manifest")
+            if isinstance(arch_manifest, dict):
+                for key in ("firmware", "calibration"):
+                    m_val = arch_manifest.get(key)
+                    if not isinstance(m_val, str) or m_val.strip() != arch_score[key]:
+                        raise ValueError(
+                            f"Archived A5 manifest {key} disagrees with historical trial CSV"
+                        )
         arch_latest = _max_trial_date(arch_rows)
         if current_latest is not None and arch_latest is not None:
             if arch_latest > current_latest:
