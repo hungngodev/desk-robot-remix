@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -204,9 +205,31 @@ async def main() -> None:
     robot = settings.robot(args.robot)
 
     async def wait_for_board(index: int) -> None:
-        await asyncio.to_thread(
-            input, f"Position measured board for view {index}/{args.count}; press Enter: "
-        )
+        print(f"Position measured board for view {index}/{args.count}; press Enter: ",
+              file=sys.stderr, end="", flush=True)
+        fd = sys.stdin.fileno()
+        loop = asyncio.get_running_loop()
+        blocking = os.get_blocking(fd)
+        os.set_blocking(fd, False)
+        try:
+            while True:
+                try:
+                    char = os.read(fd, 1)
+                except BlockingIOError:
+                    ready = asyncio.Event()
+                    loop.add_reader(fd, ready.set)
+                    try:
+                        await ready.wait()
+                    finally:
+                        loop.remove_reader(fd)
+                    continue
+                if not char:
+                    raise EOFError("Placement not confirmed")
+                if char == b"\n":
+                    return
+                await asyncio.sleep(0)  # A continuously readable partial line is cancellable.
+        finally:
+            os.set_blocking(fd, blocking)
 
     # Device bearer traffic must bypass ambient HTTP(S)/ALL_PROXY settings.
     async with httpx.AsyncClient(trust_env=False) as client:

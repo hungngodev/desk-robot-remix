@@ -415,6 +415,94 @@ async def test_operator_cli_disables_ambient_proxy_for_device_bearer(
     assert '"calibration_approved": false' in capsys.readouterr().out
 
 
+def _run_operator_cli_with_fake_head():
+    import asyncio
+    import os
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    class Head(StableCameraIdentity):
+        images = 0
+        camera_permission_needs_revoke = False
+
+        async def status(self):
+            return {"armed": False}
+
+        async def snapshot(self):
+            self.images += 1
+            self.camera_permission_needs_revoke = True
+            return jpeg(color=(60 + self.images * 12, 110, 120))
+
+        def retire_camera_permission(self):
+            fd = sys.stdin.fileno()
+            assert os.get_blocking(fd)
+            assert not asyncio.get_running_loop().remove_reader(fd)
+            print(f"retired:{self.images}", file=sys.stderr)
+
+        async def revoke_camera_permission(self, *, force):
+            assert force
+            print("revoked", file=sys.stderr)
+
+    settings = SimpleNamespace(
+        mode="hardware", voice_vision_tools_enabled=True,
+        camera_consent_generation=0, robot=lambda name: name,
+    )
+    sys.modules["desk_robot.config"] = SimpleNamespace(load_settings=lambda _: settings)
+    sys.modules["desk_robot.transport"] = SimpleNamespace(HttpHead=lambda *a, **kw: Head())
+    sys.modules["httpx"] = SimpleNamespace(AsyncClient=lambda **kw: nullcontext())
+    asyncio.run(capture_module().main())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("action", "view"), [
+    ("complete", 12), ("interrupt", 1), ("interrupt", 2), ("eof", 2), ("partial_eof", 2),
+])
+async def test_operator_cli_waits_for_enter_without_holding_shutdown(tmp_path, action, view):
+    import asyncio
+    import json
+    import signal
+    import sys
+    from asyncio.subprocess import PIPE
+
+    folder = tmp_path.resolve() / "images"
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c",
+        "import test_capture_dock_checkerboard as t; t._run_operator_cli_with_fake_head()",
+        "--config", "unused", "--robot", "robot-01", "--images", str(folder),
+        "--count", "12", "--consent-to-save-private-jpegs",
+        cwd=Path(__file__).parent, stdin=PIPE, stdout=PIPE, stderr=PIPE,
+    )
+    try:
+        async with asyncio.timeout(6):
+            for index in range(1, view + 1):
+                prompt = await child.stderr.readuntil(b"press Enter: ")
+                assert f"view {index}/12" in prompt.decode()
+                if index < view or action == "complete":
+                    child.stdin.write(b"\n")
+            if action == "partial_eof" or (action == "interrupt" and view == 2):
+                child.stdin.write(b"unfinished")
+                await child.stdin.drain()
+            if action == "interrupt":
+                child.send_signal(signal.SIGINT)  # Leave stdin open through process exit.
+            elif action.endswith("eof"):
+                child.stdin.close()
+            code = await child.wait()
+            out, err = await child.stdout.read(), await child.stderr.read()
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()
+
+    captures = view if action == "complete" else view - 1
+    assert err.startswith(f"retired:{captures}\n".encode())
+    assert (b"revoked\n" in err) == (captures > 0)
+    if action == "complete":
+        assert code == 0 and json.loads(out)["images"] == 12
+    else:
+        assert code != 0 and not out and not folder.exists()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pids", [("OV2640",), ("OV5640", "OV3660")])
 async def test_capture_rejects_unsupported_or_changed_camera_pid(tmp_path, pids):
