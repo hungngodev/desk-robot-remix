@@ -8567,6 +8567,69 @@ async def test_failed_or_cancelled_face_post_does_not_consume_mood_cooldown(flee
     assert head.calls[-1] == "mood:neutral"
 
 
+@pytest.mark.parametrize(("sleep_elapsed", "sent"), [
+    (9.999, True), (10.0, True), (10.001, False), (15.0, False),
+])
+async def test_model_face_send_rechecks_original_observation_at_handoff(
+    fleet, monkeypatch, tokens, sleep_elapsed, sent,
+):
+    from desk_robot import pet as pet_module
+    from desk_robot.transport import HttpHead
+
+    fleet.mode = "hardware"
+    robot = fleet.robots[0]
+    continuous = 1000.0
+    requests = []
+
+    class SilentChat:
+        async def proactive_decision(self, history, *, tools=None):
+            return {"action": "silence", "text": "", "tool": "none", "mood": "thinking"}
+
+    def face_post(request):
+        assert request.url.path == "/api/face"
+        requests.append((json.loads(request.content)["event"], continuous))
+        return httpx.Response(200, json={
+            "ok": True, "robot_id": robot.id, "reply": "mood cue queued",
+        })
+
+    def resume():
+        nonlocal continuous
+        continuous += sleep_elapsed
+
+    wait_for = asyncio.wait_for
+
+    async def handoff(awaitable, timeout):
+        if timeout == pet_module._MODEL_FACE_REQUEST_TIMEOUT_S:
+            # Use the actual wait_for child scheduling; wake before it runs.
+            asyncio.get_running_loop().call_soon(resume)
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(pet_module, "time", SimpleNamespace(
+        monotonic=lambda: 100.0, time=time.time,
+    ))
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: continuous)
+    monkeypatch.setattr(asyncio, "wait_for", handoff)
+    memory = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, SilentChat(), SimulatedSpeaker(), memory=memory)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(face_post)) as client:
+        pet = PetController(
+            fleet, {robot.id: HttpHead(robot, client)}, conversation, memory, KeyScene(),
+        )
+        state = pet.states[robot.id]
+        state.enabled = pet.voice_monitor_ready = True
+        try:
+            assert await pet.observe_sound_event(robot.id, "sound_clap")
+            await pet._speech_task
+            assert continuous == 1000.0 + sleep_elapsed
+            assert requests == ([("mood:thinking", continuous)] if sent else [])
+            expect = 100.0 if sent else float("-inf")
+            assert state.last_model_face_attempt_at == state.last_model_face_cue_at == expect
+            assert not conversation.speaker.spoken
+        finally:
+            await pet.close()
+            conversation.memory_admission.close()
+
+
 async def test_model_face_receipt_after_permission_revocation_restores_cooldown(
     fleet,
 ):
