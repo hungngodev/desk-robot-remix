@@ -2,7 +2,9 @@
 
 import importlib.util
 from datetime import date
+from itertools import chain, repeat
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -53,6 +55,30 @@ def _evidence():
                        "acquisition_kind": "paid_order", "order_reference": "prior",
                        "inspection_receipt_url": "https://supplier.example/inspection"}],
     }
+
+
+@pytest.mark.parametrize("scope", ["first_robot", "fleet", "evaluation"])
+@pytest.mark.parametrize("stock_day", [6, 7])
+def test_all_sellers_use_one_accounting_date(scope, stock_day):
+    ev = _evidence()
+    ev["scope"] = scope
+    for line in ev["lines"]:
+        line.update(quoted_at="2026-12-06", stock_checked_at="2026-12-06")
+    ev["lines"][0].update(
+        quoted_at="2026-11-29", stock_checked_at=date(2026, 12, stock_day).isoformat(),
+    )
+    # Midnight between quote-age and stock checks used to combine two days.
+    with patch.object(mod, "date", wraps=date) as calendar:
+        calendar.today.side_effect = chain([date(2026, 12, 6)] * 2, repeat(date(2026, 12, 7)))
+        result = mod.account_landed_cost(ev, REQUIRED, CATEGORIES, expected_scope=scope)
+    if stock_day == 7 and scope != "evaluation":
+        assert "quote 0: stock_checked_at cannot be in the future" in result["errors"]
+        assert result["payable_now_cents"] is None
+        assert result["prototype_cumulative_cents"] is None
+    else:
+        assert result["errors"] == []
+    calendar.today.assert_called_once_with()
+    assert not result["landed_price_is_a_verified_supplier_checkout"]
 
 
 @pytest.mark.parametrize("tax, cumulative, remaining, within", [

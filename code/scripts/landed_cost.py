@@ -102,7 +102,7 @@ def _nonempty(value: object, label: str) -> str:
     return value.strip()
 
 
-def _quote_date(value: object) -> date:
+def _quote_date(value: object, today: date) -> date:
     """Only a real, canonical ISO calendar date can date a supplier quote."""
     if not isinstance(value, str):
         raise ValueError("quote date must be a YYYY-MM-DD calendar date")
@@ -114,7 +114,7 @@ def _quote_date(value: object) -> date:
         raise ValueError("quote date must be a YYYY-MM-DD calendar date")
     # A future-dated seller quote cannot be a completed historical checkout
     # receipt, even if its format and monetary arithmetic are valid.
-    if parsed > date.today():
+    if parsed > today:
         raise ValueError("supplier quote date cannot be in the future")
     return parsed
 
@@ -126,7 +126,9 @@ CURRENT_QUOTE_MAX_AGE_DAYS = 7
 MAX_VALIDITY_DAYS = 30
 
 
-def _seller_date(value: object, label: str, *, allow_future: bool = False) -> date:
+def _seller_date(
+    value: object, label: str, today: date, *, allow_future: bool = False,
+) -> date:
     if type(value) is not str:
         raise ValueError(f"{label} must be a canonical ISO calendar date")
     try:
@@ -135,7 +137,7 @@ def _seller_date(value: object, label: str, *, allow_future: bool = False) -> da
         raise ValueError(f"{label} must be a canonical ISO calendar date") from exc
     if parsed.isoformat() != value:
         raise ValueError(f"{label} must be a canonical ISO calendar date")
-    if not allow_future and parsed > date.today():
+    if not allow_future and parsed > today:
         raise ValueError(f"{label} cannot be in the future")
     return parsed
 
@@ -152,22 +154,21 @@ def _validate_stock_availability(line: dict) -> str:
     return raw.strip()
 
 
-def _current_checkout_quote(line: dict, quoted: date) -> None:
+def _current_checkout_quote(line: dict, quoted: date, today: date) -> None:
     """Bound claimed checkout freshness; release still needs verified receipts.
 
     Dates and HTTPS links do not independently authenticate seller stock,
     physical fit or the immutable signed release gate.
     """
     _validate_stock_availability(line)
-    today = date.today()
-    checked = _seller_date(line.get("stock_checked_at"), "stock_checked_at")
+    checked = _seller_date(line.get("stock_checked_at"), "stock_checked_at", today)
     if checked < quoted or (today - checked).days > CURRENT_QUOTE_MAX_AGE_DAYS:
         raise ValueError("stock check predates supplier quote or is stale")
 
     expiry = None
     if "quote_valid_through" in line:
         expiry = _seller_date(line["quote_valid_through"],
-                              "quote_valid_through", allow_future=True)
+                              "quote_valid_through", today, allow_future=True)
         if expiry < quoted or (expiry - quoted).days > MAX_VALIDITY_DAYS:
             raise ValueError("seller quote exceeds 30-day validity window")
         if expiry < today:
@@ -176,7 +177,7 @@ def _current_checkout_quote(line: dict, quoted: date) -> None:
     reconfirmed = None
     if "price_reconfirmed_at" in line or "price_reconfirmation_url" in line:
         reconfirmed = _seller_date(line.get("price_reconfirmed_at"),
-                                   "price_reconfirmed_at")
+                                   "price_reconfirmed_at", today)
         if (not _url(line.get("price_reconfirmation_url"))
                 or reconfirmed < quoted or checked < reconfirmed
                 or (today - reconfirmed).days > CURRENT_QUOTE_MAX_AGE_DAYS):
@@ -197,7 +198,7 @@ class _QuoteTotals(NamedTuple):
 
 def _parse_quote(
     line: dict, required_roles: dict[str, int], role_categories: dict[str, str],
-    buckets: dict[str, int], expected_scope: str,
+    buckets: dict[str, int], expected_scope: str, today: date,
 ) -> tuple[str, str, str, str, int, int, str, int]:
     role = _nonempty(line.get("role_key"), "role_key")
     if role not in required_roles or required_roles[role] == 0:
@@ -205,11 +206,11 @@ def _parse_quote(
     seller = _nonempty(line.get("seller"), "seller")
     sku = _nonempty(line.get("sku"), "sku")
     quote_ref = _nonempty(line.get("quote_reference"), "quote_reference")
-    quoted = _quote_date(line.get("quoted_at"))
+    quoted = _quote_date(line.get("quoted_at"), today)
     if not _url(line.get("stock_evidence_url")):
         raise ValueError("missing HTTPS stock evidence")
     if expected_scope in {"first_robot", "fleet"}:
-        _current_checkout_quote(line, quoted)
+        _current_checkout_quote(line, quoted, today)
     elif expected_scope == "pilot_samples":
         _validate_stock_availability(line)
     packages = positive_count(line.get("quantity_packages"), "packages")
@@ -225,7 +226,7 @@ def _parse_quote(
 
 def _collect_quotes(
     evidence: dict, required_roles: dict[str, int], role_categories: dict[str, str],
-    expected_scope: str, errors: list[str],
+    expected_scope: str, errors: list[str], today: date,
 ) -> _QuoteTotals:
     buckets = {"robot": 0, "dock": 0, "station": 0}
     supplied = defaultdict(int)
@@ -246,7 +247,7 @@ def _collect_quotes(
             continue
         try:
             role, seller, sku, quote_ref, packages, units, category, price = _parse_quote(
-                line, required_roles, role_categories, buckets, expected_scope
+                line, required_roles, role_categories, buckets, expected_scope, today
             )
             total = packages * price
             claim = (role, seller, sku, quote_ref)
@@ -658,12 +659,15 @@ def account_landed_cost(
     role allocation must cover inspected AND still-in-flight units together;
     a paid total alone proves no item.
     """
+    today = date.today()
     if not isinstance(evidence, dict):
         evidence = {}
     errors = _validate_accounting_request(
         evidence, required_roles, role_categories, expected_scope, cap_cents
     )
-    quotes = _collect_quotes(evidence, required_roles, role_categories, expected_scope, errors)
+    quotes = _collect_quotes(
+        evidence, required_roles, role_categories, expected_scope, errors, today
+    )
     paid_orders, paid_order_allocations = _collect_paid_orders(evidence, errors)
     allocated, inspected_from_paid_order, installation_stock = _collect_inventory(
         evidence, required_roles, paid_orders, paid_order_allocations, errors
