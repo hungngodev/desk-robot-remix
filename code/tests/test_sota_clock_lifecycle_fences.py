@@ -17,6 +17,7 @@ import pytest
 from desk_robot import controller as controller_mod
 from desk_robot import conversation as conversation_mod
 from desk_robot import multimodal as multimodal_mod
+from desk_robot import operations as operations_mod
 from desk_robot import pet as pet_mod
 from desk_robot import sleep_clock
 from desk_robot.attention import AttentionLedger
@@ -408,17 +409,24 @@ async def test_multimodal_hub_and_look_budget_expire_after_sleep(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_pet_proactive_model_and_tts_gate_expire_after_sleep(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("elapsed", "wake_in_room_check"), [
+    (-0.001, False), (9.999, False), (10.0, False), (10.001, False), (math.nan, False),
+    (10.0, True),
+])
+async def test_pet_proactive_model_and_tts_gate_expire_after_sleep(
+    tmp_path, monkeypatch, elapsed, wake_in_room_check,
+):
     mono_now = 100.0
     cont_now = 100.0
     monkeypatch.setattr(pet_mod.time, "monotonic", lambda: mono_now)
     monkeypatch.setattr(pet_mod, "continuous_monotonic", lambda: cont_now)
+    monkeypatch.setattr(operations_mod, "continuous_monotonic", lambda: cont_now)
 
     fleet = load_settings(ROOT / "config/fleet.simulation.toml")
     heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
     memory = MemoryStore(tmp_path, list(heads))
     conv = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=memory)
-    pet = PetController(fleet, heads, conv, memory, SimulatedScene())
+    pet = PetController(fleet, heads, conv, memory, SimulatedScene(), max_observation_age=10.0)
     robot_id = "robot-01"
     state = pet.states[robot_id]
     state.enabled = True
@@ -445,7 +453,10 @@ async def test_pet_proactive_model_and_tts_gate_expire_after_sleep(tmp_path, mon
         )
         assert gate() is True
 
+        starts = []
+
         async def ok_call():
+            starts.append(cont_now)
             return "noted"
 
         assert (
@@ -454,6 +465,28 @@ async def test_pet_proactive_model_and_tts_gate_expire_after_sleep(tmp_path, mon
             )
             == "noted"
         )
+
+        resumed_at = 100.0 + elapsed
+
+        def wake():
+            nonlocal cont_now
+            cont_now = resumed_at
+
+        def room_current():
+            # Recomputing an otherwise current room cue can exhaust the event budget.
+            wake()
+            return True
+
+        if not wake_in_room_check:
+            # The real bounded call yields to the loop before its provider child starts.
+            asyncio.get_running_loop().call_soon(wake)
+        result = await pet._timely_proactive_model(
+            ok_call, offered_at=100.0, offered_continuous_at=100.0,
+            room_current=room_current if wake_in_room_check else None,
+        )
+        fresh = 0 <= elapsed < pet.max_observation_age
+        assert starts == ([100.0, resumed_at] if fresh else [100.0])
+        assert result == ("noted" if fresh else None)
 
         # Simulate suspend beyond max_observation_age while time.monotonic stays at 100.5.
         mono_now = 100.5
