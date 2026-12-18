@@ -3714,7 +3714,8 @@ class NativeOmniSession:
                 elif (passive_start
                       and (response_id is None or response_id != self._tool_audio_response_id)
                       and (not passive_speech_allowed(self.robot)
-                           or _peer_has_active_higher_priority_work(self.device))):
+                           or _peer_has_active_higher_priority_work(self.device)
+                           or bridge.active_idle_speech_robots())):
                     refused_after_claim = True
                 else:
                     if state == "start":

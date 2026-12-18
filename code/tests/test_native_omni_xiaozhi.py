@@ -82,6 +82,7 @@ def native(monkeypatch):
         lease_stopping=False, lease_ids=frozenset(), lease_until=0.0,
         speaker_lock=asyncio.Lock(),
         human_speech_active=lambda: False,
+        active_idle_speech_robots=lambda: [],
     )
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", fake_bridge)
     # Match the pinned installer layout: the pure read-only intent parser
@@ -1304,7 +1305,7 @@ async def test_native_passive_speech_budget_is_shared_across_pets(
 
 
 @pytest.mark.parametrize("boundary", ["start", "packet"])
-@pytest.mark.parametrize("reply", ["passive", "direct", "tool", "unchanged", "budget"])
+@pytest.mark.parametrize("reply", ["passive", "direct", "tool", "unchanged", "budget", "open_turn"])
 async def test_native_passive_priority_at_send_lock(native, monkeypatch, boundary, reply):
     module, bridge = native
     bridge.robot_for_device = lambda device: device.replace("mac-", "robot-")
@@ -1348,11 +1349,13 @@ async def test_native_passive_priority_at_send_lock(native, monkeypatch, boundar
         assert module._output_owner == session.device
         if reply == "budget":
             module._last_passive_speech_started_at = time.monotonic()
+        elif reply == "open_turn":
+            bridge.active_idle_speech_robots = lambda: [peer.robot]
         elif reply != "unchanged":
             peer._tool_speech_turn = (0, 0)
         budget = module._last_passive_speech_started_at
 
-    allowed = reply != "passive" and not (reply == "budget" and boundary == "start")
+    allowed = reply != "passive" and not (reply in {"budget", "open_turn"} and boundary == "start")
     assert await task is allowed
     if boundary == "start" and not allowed:
         assert writes == []
