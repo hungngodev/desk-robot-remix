@@ -22,7 +22,9 @@ def example():
         "dock_id": 1,
         "cad_source_sha256": source["source_sha256"],
         "contact_cad_source_sha256": tool.contact_constants()["source_sha256"],
-        "seat_pair_spacing_mm": 98,
+        # Synthetic left/right switch center X coordinates in mm (not assumed centered).
+        "left_switch_center_x_mm": 14,
+        "right_switch_center_x_mm": 112,
         # Synthetic candidate floor location, NOT an actual pogo contact.
         "contact_center_y_mm": 110,
         "robot_underside_z_at_stop_mm": 15,
@@ -72,7 +74,7 @@ def test_source_cad_fixture_trial_cannot_approve_physical_dock():
 
 
 @pytest.mark.parametrize("field,value", [
-    ("seat_pair_spacing_mm", 55),
+    ("right_switch_center_x_mm", 70),
     ("left_switch_body_width_mm", 30),
     ("right_switch_center_z_mm", 89),
     ("left_ir_emitter_center_z_mm", 24),
@@ -102,7 +104,7 @@ def test_interference_or_overtravel_is_rejected_on_paper(field, value):
     ("left_switch_body_width_mm", float("nan")),
     ("right_switch_center_z_mm", -1),
     ("left_switch_center_z_mm", float("inf")),
-    ("seat_pair_spacing_mm", None),
+    ("left_switch_center_x_mm", None),
     ("contact_center_y_mm", 10**1000),
     ("required_contact_top_gap_mm", False),
 ])
@@ -532,3 +534,57 @@ def test_changed_derived_geometry_is_not_silently_recomputed(
     with pytest.raises(ValueError, match="Missing or changed"):
         getattr(tool, parser)(changed)
 
+
+def test_offset_switch_pair_cannot_masquerade_as_centered_and_legacy_spacing_rejected():
+    """Verify #1045: shifted pair fails left backstop web; spacing-only input is rejected."""
+    tool = load()
+    centered = example()
+    assert tool.screen(centered)["source_only_layout_possible"] is True
+
+    # Shift both switches 8 mm left with identical 98 mm spacing: X=6,104 -> left body starts at 1.
+    shifted = example()
+    shifted["left_switch_center_x_mm"] = 6
+    shifted["right_switch_center_x_mm"] = 104
+    res = tool.screen(shifted)
+    assert res["source_only_layout_possible"] is False
+    assert res["switches"][0]["within_backstop_with_2mm_web"] is False
+    assert res["charging_authorized"] is False
+    assert res["physical_dock_seating_qualified"] is False
+
+    # Legacy spacing-only schema cannot assume centered switches.
+    legacy = example()
+    legacy.pop("left_switch_center_x_mm")
+    legacy.pop("right_switch_center_x_mm")
+    legacy["seat_pair_spacing_mm"] = 98
+    with pytest.raises(ValueError, match="missing or unexpected"):
+        tool.screen(legacy)
+
+
+def test_changed_contact_carrier_cube_primitive_is_rejected(tmp_path):
+    """Verify #1189: modifying contact carrier cube geometry without altering constants fails."""
+    tool = load()
+    raw = tool.CONTACT_CAD.read_text(encoding="utf-8")
+    target = "cube([contact_carrier_l, contact_carrier_w, contact_carrier_h]);"
+    assert raw.count(target) == 1
+    changed = tmp_path / "tall_carrier.scad"
+    changed.write_text(
+        raw.replace(target, "cube([contact_carrier_l, contact_carrier_w, contact_carrier_h+4]);"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Missing or changed contact CAD primitive"):
+        tool.contact_constants(changed)
+
+
+@pytest.mark.parametrize("change", ["scale([1,1,2]) ", "translate([0,0,4]) "])
+def test_transformed_contact_envelope_is_rejected(tmp_path, change):
+    tool = load()
+    raw = tool.CONTACT_CAD.read_text(encoding="utf-8")
+    prefix, gauge = raw.split("module dock_contact_recess_gauge() {")
+    changed = tmp_path / "transformed.scad"
+    changed.write_text(
+        prefix + "module dock_contact_recess_gauge() {"
+        + gauge.replace("difference()", change + "difference()", 1),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Missing or changed contact CAD primitive"):
+        tool.contact_constants(changed)

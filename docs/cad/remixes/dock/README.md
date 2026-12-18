@@ -192,9 +192,11 @@ existing record, and the validator rejects the blank form. With the completed
 user-supplied JSON, run
 `uv run --project code --no-sync python code/scripts/screen_dock_seat_mechanics.py --measurements dock01_measurements.json`
 from the repository root. The JSON must include `dock_id` (1 through 5),
-`cad_source_sha256` of this exact SCAD file, `seat_pair_spacing_mm`,
+`cad_source_sha256` of this exact SCAD file,
 and **separately for left and right**, each key prefixed `left_` and
-`right_`: `switch_body_width_mm`, `switch_body_height_mm`,
+`right_`: `switch_center_x_mm` (measured independently from the dock
+reference so paired offsets are not silently assumed centered),
+`switch_body_width_mm`, `switch_body_height_mm`,
 `switch_center_z_mm`, `ir_emitter_center_z_mm`,
 `operating_displacement_mm`, `planned_stop_displacement_mm`,
 `safe_total_displacement_mm`, and `required_travel_reserve_mm`.

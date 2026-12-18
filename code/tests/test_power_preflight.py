@@ -1054,14 +1054,17 @@ def test_pack_cli_standalone_clearance_must_not_skip_pack_screen(
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("extra,expected_fit", [
-    ([], True),
-    (["--pack-wire-relief-mm", "12"], False),
-    (["--pack-side-clearance-mm", "3"], False),
-    (["--pack-wire-relief-mm", "3", "--pack-side-clearance-mm", "1"], True),
+@pytest.mark.parametrize("extra,expected_fit,measured", [
+    ([], True, False),
+    (["--pack-wire-relief-mm", "12"], False, False),
+    (["--pack-lead-axis", "length"], True, False),
+    (["--pack-wire-relief-mm", "8", "--pack-lead-axis", "width"], False, True),
+    (["--pack-wire-relief-mm", "8", "--pack-lead-axis", "length"], True, True),
+    (["--pack-side-clearance-mm", "3"], False, False),
+    (["--pack-wire-relief-mm", "3", "--pack-side-clearance-mm", "1"], True, False),
 ])
 def test_pack_cli_clearances_reach_assembled_envelope(
-    monkeypatch, capsys, extra, expected_fit,
+    monkeypatch, capsys, extra, expected_fit, measured,
 ):
     import json
     import sys
@@ -1077,6 +1080,7 @@ def test_pack_cli_clearances_reach_assembled_envelope(
     runpy.run_path(str(script), run_name="__main__")
     report = json.loads(capsys.readouterr().out)["protected_pack_screen"]
     assert report["assembled_pack_fits_tray_on_paper"] is expected_fit
+    assert report["measured_pack_lead_relief_supplied"] is measured
     assert report["candidate_physically_qualified"] is False
 
 
@@ -1192,6 +1196,8 @@ def plausible_hypothetical_one_cell_stack():
         pack_path_fuse_derated_hold_a=8,
         pack_shunt_milliohm=5, pack_shunt_rated_w=2, pack_shunt_derated_w=1,
         charger_pgood_routed_on_paper=True,
+        loaded_converter_min_input_v=2.9,
+        pack_wire_relief_mm=8.0, pack_lead_axis="length",
     )
 
 
@@ -1717,3 +1723,111 @@ def test_stack_accepts_list_envelopes_and_retains_report_contract():
     assert result["all_power_stages_compatible_on_paper"] is True
     assert result["all_power_stages_physically_verified"] is False
     assert result["qualified_1s_dock_safe_to_buy"] is False
+
+
+@pytest.mark.parametrize("hold_a, expected", [
+    (0.264, False), (0.5, False), (1.199, False), (1.2, True), (1.201, True),
+])
+def test_stack_pack_fuse_covers_charge_dominant_current(hold_a, expected):
+    """Verify #976: shared pack fuse is screened against max(discharge, charge)."""
+    cfg = plausible_hypothetical_one_cell_stack()
+    cfg.update(
+        active_peak_5v_a=0.1, active_sustained_5v_a=0.1,
+        dock_idle_5v_a=0.1, charge_request_a=1.0, pack_charge_max_a=1.3,
+        pack_path_fuse_derated_hold_a=hold_a,
+    )
+    result = one_stack(**cfg)
+    assert result["minimum_1s_peak_a_including_margin"] == 0.264
+    assert result["docked"]["minimum_protected_pack_charge_rating_a"] == 1.2
+    assert result["checks"]["pack_path_fuse_covers_peak"] is expected
+    assert result["all_power_stages_compatible_on_paper"] is expected
+    assert result["qualified_1s_dock_safe_to_buy"] is False
+
+
+def test_stack_loaded_converter_min_input_bound_and_series_loss():
+    """Verify #525: unknown or under-voltage converter input holds; valid low-input sizes up."""
+    base = plausible_hypothetical_one_cell_stack()
+    base.update(active_peak_5v_a=1.5)
+
+    # Absent loss/VIN evidence holds closed.
+    missing = dict(base)
+    missing.pop("loaded_converter_min_input_v")
+    res_missing = one_stack(**missing)
+    assert res_missing["checks"]["converter_loaded_min_input_within_regulator_rating"] is False
+    assert res_missing["all_power_stages_compatible_on_paper"] is False
+
+    # 25 mOhm extra series drop at 3.956 A + 5 mOhm shunt -> 2.78132 V < 2.8 V limit.
+    undervolt = dict(base, pack_path_series_milliohm=25)
+    undervolt.pop("loaded_converter_min_input_v")
+    res_low = one_stack(**undervolt)
+    assert res_low["checks"]["converter_loaded_min_input_within_regulator_rating"] is False
+    assert res_low["all_power_stages_compatible_on_paper"] is False
+
+    # 10 mOhm extra series drop -> 2.84066 V >= 2.8 V, re-sizing peak > 3.956 A cleanly.
+    ok_low = dict(base, pack_path_series_milliohm=10)
+    ok_low.pop("loaded_converter_min_input_v")
+    res_ok = one_stack(**ok_low)
+    assert res_ok["checks"]["converter_loaded_min_input_within_regulator_rating"] is True
+    assert res_ok["minimum_1s_peak_a_including_margin"] > 4.0
+    assert res_ok["all_power_stages_compatible_on_paper"] is True
+    assert res_ok["qualified_1s_dock_safe_to_buy"] is False
+
+
+@pytest.mark.parametrize("loaded_vin", [2.9, 2.85])
+def test_integrated_rotated_pack_requires_a_known_lead_exit(loaded_vin):
+    cfg = plausible_hypothetical_one_cell_stack()
+    # Only the rotated pack with 8 mm relief along its 80 mm axis fits.
+    cfg.update(pack_mm=(30, 80, 9), tray_mm=(90, 34, 14), loaded_converter_min_input_v=loaded_vin)
+    cfg["pack_lead_axis"] = "width"
+    assert one_stack(**cfg)["all_power_stages_compatible_on_paper"] is True
+    cfg["pack_lead_axis"] = "length"
+    assert one_stack(**cfg)["all_power_stages_compatible_on_paper"] is False
+
+    cfg.pop("pack_lead_axis")
+    for options in (cfg, dict(cfg, pack_lead_axis=None)):
+        report = one_stack(**options)
+        assert report["checks"]["measured_pack_lead_relief_supplied"] is False
+        assert report["checks"]["whole_protected_cell_pcm_cable_and_tray"] is False
+        assert report["all_power_stages_compatible_on_paper"] is False
+        assert report["qualified_1s_dock_safe_to_buy"] is False
+        assert report["all_power_stages_physically_verified"] is False
+
+
+def test_integrated_pack_lead_relief_and_axis_rotation_fit():
+    """Verify #533: measured lead relief & exit axis pass through to integrated stack fit."""
+    cfg = plausible_hypothetical_one_cell_stack()
+    cfg.update(pack_mm=(80, 30, 9), tray_mm=(90, 34, 14), pack_lead_axis="length")
+    cfg["pack_wire_relief_mm"] = 8.0
+    assert one_stack(**cfg)["all_power_stages_compatible_on_paper"] is True
+
+    cfg["pack_wire_relief_mm"] = 12.0
+    res_tight = one_stack(**cfg)
+    assert res_tight["battery_and_harness"]["assembled_pack_fits_tray_on_paper"] is False
+    assert res_tight["all_power_stages_compatible_on_paper"] is False
+
+    # Lead on width axis with 12 mm relief cannot fit either tray orientation (42 > 34).
+    rotated_bad = plausible_hypothetical_one_cell_stack()
+    rotated_bad.update(
+        pack_mm=(80, 30, 9), tray_mm=(90, 34, 14),
+        pack_wire_relief_mm=12.0, pack_lead_axis="width",
+    )
+    assert one_stack(**rotated_bad)["battery_and_harness"][
+        "assembled_pack_fits_tray_on_paper"
+    ] is False
+
+    # Unknown lead relief in integrated stack holds closed.
+    unknown_relief = plausible_hypothetical_one_cell_stack()
+    unknown_relief.pop("pack_wire_relief_mm")
+    assert one_stack(**unknown_relief)["checks"]["measured_pack_lead_relief_supplied"] is False
+    assert one_stack(**unknown_relief)["all_power_stages_compatible_on_paper"] is False
+
+
+def test_docked_retained_servo_holding_load_must_fit_charger_budget():
+    """Verify #1160: retained MG90S servo holding load counts in docked 5V budget."""
+    ratings = _qualified_dock_ratings()
+    ratings.update(charger_variant="BQ24075", measured_sys_v=5.5, charger_input_limit_a=1.5)
+    dock_report = docked(
+        measured_idle_5v_a=0.85, requested_cell_charge_a=0.4, **ratings,
+    )
+    assert dock_report["candidate_docked_load_on_paper"] is False
+    assert dock_report["candidate_physically_qualified"] is False
