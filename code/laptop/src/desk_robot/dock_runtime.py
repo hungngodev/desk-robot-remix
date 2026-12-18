@@ -164,7 +164,22 @@ def unpack_dock_frame(observation) -> tuple[bytes, float]:
     return observation[0], received_at
 
 
-async def verify_selected_dock_frame(head, observation) -> None:
+def _camera_metadata_read(consent_valid, read, *args):
+    if consent_valid is None:
+        return read(*args)
+
+    async def read_if_current():
+        # Passive observations can lose their grant before this child starts.
+        if not consent_valid():
+            raise PermissionError("Camera consent revoked")
+        return await read(*args)
+
+    return read_if_current()
+
+
+async def verify_selected_dock_frame(
+    head, observation, *, consent_valid: Callable[[], bool] | None = None,
+) -> None:
     """Reject stream replacement after an awaited dock vision or body call."""
     if isinstance(observation, tuple) and len(observation) == 4:
         verify = getattr(head, "dock_receipt_current", None)
@@ -179,7 +194,7 @@ async def verify_selected_dock_frame(head, observation) -> None:
         if remaining <= 0:
             raise ValueError("Invalid or stale dock camera receipt")
         verdict = await _bounded_head_reply(
-            verify(observation), seconds=remaining,
+            _camera_metadata_read(consent_valid, verify, observation), seconds=remaining,
             timeout_message="Dock frame source verification timed out",
         )
         # HttpHead has an exception-based, None-on-success contract. A
@@ -280,13 +295,16 @@ async def observe_actual_dock(
             source="head_snapshot_invalid",
         )
     try:
+        args = (observation,) if isinstance(observation, tuple) and len(observation) == 4 else ()
         observed_pid = await _bounded_head_reply(
-            (read_identity(observation) if isinstance(observation, tuple)
-             and len(observation) == 4 else read_identity()), seconds=remaining,
+            _camera_metadata_read(consent_valid, read_identity, *args), seconds=remaining,
             timeout_message="Dock camera live sensor identity timeout",
         )
     except Exception as exc:
         # Cancellation propagates; asyncio.CancelledError is BaseException.
+        if isinstance(exc, PermissionError) and consent_denied():
+            return _hold(robot.id, reason="Camera consent revoked",
+                         source="camera_consent_revoked")
         return _hold(
             robot.id,
             reason=f"Dock camera live identity unavailable: {type(exc).__name__}",
@@ -334,8 +352,11 @@ async def observe_actual_dock(
                      source="camera_consent_revoked")
     # The native detector can finish after a same-PID stream reconnect.
     try:
-        await verify_selected_dock_frame(head, observation)
+        await verify_selected_dock_frame(head, observation, consent_valid=consent_valid)
     except Exception as exc:
+        if isinstance(exc, PermissionError) and consent_denied():
+            return _hold(robot.id, reason="Camera consent revoked",
+                         source="camera_consent_revoked")
         return _hold(
             robot.id, reason=f"Dock frame source changed: {type(exc).__name__}",
             source="head_snapshot_invalid",
