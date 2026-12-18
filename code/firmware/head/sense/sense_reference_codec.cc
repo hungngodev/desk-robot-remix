@@ -87,6 +87,7 @@ void IRAM_ATTR SenseReferenceCodec::RecordRxQueueOverflowFromIsr(
             break;
         }
     }
+    rx_overflow_pending_.store(true, std::memory_order_release);
 }
 
 bool IRAM_ATTR SenseReferenceCodec::OnRxQueueOverflowIsr(
@@ -264,15 +265,19 @@ int SenseReferenceCodec::Read(int16_t* dest, int samples) {
         std::lock_guard<std::mutex> lock(reference_mutex_);
         const uint32_t current_rx_overflows =
             rx_queue_overflows_.load(std::memory_order_acquire);
-        if (current_rx_overflows != observed_rx_queue_overflows_) {
+        const bool overflow_pending =
+            rx_overflow_pending_.exchange(false, std::memory_order_acq_rel);
+        if (current_rx_overflows != observed_rx_queue_overflows_ ||
+            overflow_pending) {
             observed_rx_queue_overflows_ = current_rx_overflows;
             reference_integrity_failed_ = true;
             rx_overflow_detected = true;
         }
         // Only successful, complete microphone reads advance actual input
         // activity. Counting attempted reads would fake an active PDM stream.
+        const uint64_t mic_room = ((1ULL << 53) - 1ULL) - microphone_frames_read_;
         microphone_frames_read_ += std::min(
-            static_cast<uint32_t>(frames), UINT32_MAX - microphone_frames_read_);
+            static_cast<uint64_t>(frames), mic_room);
         FillSilenceLocked(capture_end_us);
         reference_ready = ReadReferenceLocked(
             reference_frame_.data(), frames, capture_end_us);
@@ -378,9 +383,9 @@ int SenseReferenceCodec::Write(const int16_t* data, int samples) {
         // Accepted into I2S does not establish audible playback or DMA
         // drain. It is only a required software activity signal for A2.
         if (accepted > 0) {
+            const uint64_t spk_room = ((1ULL << 53) - 1ULL) - speaker_frames_accepted_;
             speaker_frames_accepted_ += std::min(
-                static_cast<uint32_t>(accepted),
-                UINT32_MAX - speaker_frames_accepted_);
+                static_cast<uint64_t>(accepted), spk_room);
         }
         // The pinned AudioCodec::OutputData discards Write's return value.
         // Never let a timed-out/partial Sense TX masquerade as complete
@@ -434,6 +439,7 @@ void SenseReferenceCodec::ClearReference() {
 SenseReferenceCodec::ReferenceDiagnostics
 SenseReferenceCodec::GetReferenceDiagnostics() {
     std::lock_guard<std::mutex> lock(reference_mutex_);
+    const int64_t sample_time_us = esp_timer_get_time();
     const uint32_t rx_ovf =
         rx_queue_overflows_.load(std::memory_order_acquire);
     const uint32_t rx_ovf_bytes =
@@ -445,7 +451,7 @@ SenseReferenceCodec::GetReferenceDiagnostics() {
         microphone_privacy_muted_.load(std::memory_order_acquire),
         microphone_privacy_epoch_.load(std::memory_order_acquire),
         reference_integrity_failed_ || rx_ovf != 0U,
-        rx_ovf, rx_ovf_bytes};
+        rx_ovf, rx_ovf_bytes, sample_time_us};
 }
 
 void SenseReferenceCodec::EnableOutput(bool enable) {

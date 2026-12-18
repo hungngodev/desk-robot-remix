@@ -642,6 +642,7 @@ async def test_bench_head_audio_coverage_and_barge_strict_zero_gate(monkeypatch)
                 "short_output_writes": 0,
                 "microphone_frames_read": 100 + idx * 22400,
                 "speaker_frames_accepted": 200 + idx * 44800,
+                "sample_time_us": ns_times[0] // 1000,
                 "reference_integrity_failed": False,
                 "microphone_privacy_muted": False,
                 "microphone_privacy_epoch": 1,

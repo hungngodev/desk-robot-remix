@@ -11,6 +11,7 @@ public:
     // Reset only the sample baseline. Keep the counter watermark and retired
     // boot identities across UART failures so stale replies cannot replay touches.
     void Reset() { baselined_ = false; }
+    bool Exhausted() const { return epoch_exhausted_; }
 
     bool AcceptBoot(std::uint32_t boot_id) {
         boot_accepted_ = false;

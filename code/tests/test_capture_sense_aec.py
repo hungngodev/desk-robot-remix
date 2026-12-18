@@ -106,8 +106,8 @@ def fake_read(*, raw=None, boot=7, robot="robot-01", raw_boot=None,
     {"final_mic": 64099},    # Nominal WAV length is not device read evidence.
     {"final_mic": 99},       # Counter regression/reboot during the trial.
     {"final_speaker": 199},
-    {"initial_mic": 0xffffffff},
-    {"initial_speaker": 0xffffffff},
+    {"initial_mic": 0x1fffffffffffff},
+    {"initial_speaker": 0x1fffffffffffff},
 ])
 def test_private_aec_capture_requires_live_audio_activity(changed):
     http = fake_read(**changed)

@@ -174,9 +174,10 @@ int main() {
     if (edge->AcceptBoot(1) || edge->Observe(12) != 0) return 40;
     if (!edge->AcceptBoot(9) || edge->Observe(12) != 1) return 41;
     // Ninth reboot would evict the earliest retired identity in a ring.
-    if (edge->AcceptBoot(10) || edge->Observe(13) != 0) return 42;
+    if (edge->Exhausted()) return 42;
+    if (edge->AcceptBoot(10) || !edge->Exhausted() || edge->Observe(13) != 0) return 42;
     edge->Reset();
-    if (edge->AcceptBoot(1) || edge->AcceptBoot(9) ||
+    if (!edge->Exhausted() || edge->AcceptBoot(1) || edge->AcceptBoot(9) ||
         edge->AcceptBoot(10) || edge->Observe(14) != 0) return 43;
   }
   desk_robot::RealTouchEdges new_session;
@@ -208,6 +209,8 @@ def test_bridge_checks_matching_per_boot_status_before_face_events():
     assert 'auto imu_boot = get(imu, "boot_id");' in text
     assert 'auto side_boot = get(side_ranges, "boot_id");' in text
     assert 'imu_boot->valuedouble != side_boot->valuedouble' in text
+    assert "head_touch_edges_.Exhausted()" in text
+    assert "body_cap_edges_.Exhausted()" in text
     assert "head_touch_edges_.AcceptBoot(" in text
     assert "body_cap_edges_.AcceptBoot(body_boot_id)" in text
     assert "head_touch_edges_.Observe(current)" in text

@@ -268,7 +268,11 @@ inline bool ParseCommand(std::string_view line, bool operator_control, Command& 
     } else if (v == "stop" || v == "halt" || v == "status" || v == "aux" || v == "ir" || v == "optics" || v == "pose" || v == "ping") {
         if (!a.empty()) return reject();
     } else return reject();
-    parsed.wire = std::string(line);
+    parsed.wire = parsed.verb;
+    for (const int arg : parsed.args) {
+        parsed.wire.push_back(' ');
+        parsed.wire += std::to_string(arg);
+    }
     result = std::move(parsed);
     return true;
 }

@@ -1113,8 +1113,8 @@ int main() {
         )[0]
         self.assertIn("uint32_t short_output_writes;", header)
         self.assertIn("uint32_t short_output_writes_ = 0;", header)
-        self.assertIn("uint32_t microphone_frames_read_ = 0;", header)
-        self.assertIn("uint32_t speaker_frames_accepted_ = 0;", header)
+        self.assertIn("uint64_t microphone_frames_read_ = 0;", header)
+        self.assertIn("uint64_t speaker_frames_accepted_ = 0;", header)
         self.assertIn("microphone_frames_read_ += std::min(", code)
         self.assertIn("speaker_frames_accepted_ += std::min(", writer)
         self.assertIn("if (accepted != samples)", writer)

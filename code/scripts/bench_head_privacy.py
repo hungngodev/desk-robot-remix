@@ -95,7 +95,7 @@ def _valid(sample: dict, robot_id: str) -> bool:
         and type(sample.get("boot")) is int
         and 0 <= sample["boot"] <= 0xffffffff
         and type(sample.get("microphone_frames_read")) is int
-        and 0 <= sample["microphone_frames_read"] <= 0xffffffff
+        and 0 <= sample["microphone_frames_read"] <= 0x1fffffffffffff
         and type(sample.get("microphone_privacy_muted")) is bool
         and type(sample.get("microphone_privacy_epoch")) is int
         and 0 <= sample["microphone_privacy_epoch"] <= 0xffffffff
