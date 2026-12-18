@@ -566,12 +566,7 @@ Reply Bridge::ReadBodyReply(const Command& command,
             std::uint32_t rx_tx_id = 0U;
             std::string_view inner_view;
             if (!ParseIntegrityFrame(line, rx_tx_id, inner_view) || rx_tx_id != expected_tx_id) {
-                if (line == "ERR input line_too_long" || line == "ERR input invalid_ascii" ||
-                    line == "ERR input bad_checksum" || line == "ERR input unframed") {
-                    if (MatchingError(line, command))
-                        return {command.verb == "pose" ? 503 : 400, false, line};
-                }
-                line.clear();  // EVT, startup output, corrupted frame, or stale tx_id reply.
+                line.clear();  // EVT, startup output, anonymous ERR diagnostics, or stale tx_id reply.
                 continue;
             }
             const std::string decoded(inner_view);
@@ -641,12 +636,12 @@ BodyInteraction Bridge::PollInteraction() {
     auto imu = cJSON_GetObjectItemCaseSensitive(json.get(), "imu");
     auto boot = cJSON_GetObjectItemCaseSensitive(imu, "boot_id");
     if (!cJSON_IsNumber(boot) || !std::isfinite(boot->valuedouble) ||
-        boot->valuedouble < 1 || boot->valuedouble > 4294967295.0 ||
-        !head_touch_edges_.AcceptBoot(
-            static_cast<std::uint32_t>(boot->valuedouble)))
+        boot->valuedouble < 1 || boot->valuedouble > 4294967295.0)
         return observation;
     const auto body_boot_id = static_cast<std::uint32_t>(boot->valuedouble);
-    observation.touch_events = head_touch_edges_.Observe(current);
+    const bool touch_boot_ok = head_touch_edges_.AcceptBoot(body_boot_id);
+    if (!touch_boot_ok && !head_touch_edges_.Exhausted()) return observation;
+    observation.touch_events = touch_boot_ok ? head_touch_edges_.Observe(current) : 0;
 
     // CAP1188 is optional and never replaces the dedicated WROOM touch stop.
     // Explicit device-valid flag, range-checked zone mask and bounded counter
@@ -665,9 +660,11 @@ BodyInteraction Bridge::PollInteraction() {
         std::floor(cap_events->valuedouble) == cap_events->valuedouble &&
         cap_events->valuedouble >= 0 && cap_events->valuedouble <= 4294967295.0) {
         // The optional CAP1188 count shares the same WROOM boot identity.
-        if (!body_cap_edges_.AcceptBoot(body_boot_id)) return observation;
-        observation.cap_touch_events = body_cap_edges_.Observe(
-            static_cast<std::uint32_t>(cap_events->valuedouble), 8);
+        const bool cap_boot_ok = body_cap_edges_.AcceptBoot(body_boot_id);
+        if (!cap_boot_ok && !body_cap_edges_.Exhausted()) return observation;
+        observation.cap_touch_events = cap_boot_ok
+            ? body_cap_edges_.Observe(static_cast<std::uint32_t>(cap_events->valuedouble), 8)
+            : 0;
     } else {
         body_cap_edges_.Reset();
     }
@@ -762,8 +759,10 @@ void Bridge::BodyReadTask(void* context) {
 void Bridge::StopTask(void* context) {
     auto* req = static_cast<httpd_req_t*>(context);
     auto* bridge = static_cast<Bridge*>(req->user_ctx);
-    const auto reply = bridge->Transact("halt", true);
-    bridge->Json(req, reply.status, Envelope(reply.ok, reply.text));
+    {
+        const auto reply = bridge->Transact("halt", true);
+        bridge->Json(req, reply.status, Envelope(reply.ok, reply.text));
+    }
     httpd_req_async_handler_complete(req);
     bridge->stop_worker_busy_.store(false, std::memory_order_release);
     vTaskDelete(nullptr);
@@ -1262,6 +1261,10 @@ esp_err_t Bridge::Handle(httpd_req_t* req) {
                                 d.rx_queue_overflow_bytes);
         cJSON_AddNumberToObject(result.get(), "microphone_frames_read", d.microphone_frames_read);
         cJSON_AddNumberToObject(result.get(), "speaker_frames_accepted", d.speaker_frames_accepted);
+        if (d.sample_time_us >= 0) {
+            cJSON_AddNumberToObject(result.get(), "sample_time_us",
+                                    static_cast<double>(d.sample_time_us));
+        }
         cJSON_AddBoolToObject(result.get(), "microphone_privacy_muted", d.microphone_privacy_muted);
         cJSON_AddNumberToObject(result.get(), "microphone_privacy_epoch", d.microphone_privacy_epoch);
         // Report the actual flashed AEC offset, not the bench command-line

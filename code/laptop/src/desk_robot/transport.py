@@ -515,9 +515,11 @@ class HttpHead:
         progress. A head cannot self-certify acoustic qualification.
         """
         data = _response_object(await self._request("GET", "/api/audio.reference"))
-        counters = (
+        uint32_counters = (
             "reference_underflow_reads", "reference_overwrite_reads",
             "discarded_stale_writes", "short_output_writes",
+        )
+        progress_counters = (
             "microphone_frames_read", "speaker_frames_accepted",
         )
         optional_counters = (
@@ -528,7 +530,14 @@ class HttpHead:
                 or not 0 <= data["boot"] <= 0xffffffff
                 or any(type(data.get(key)) is not int
                        or not 0 <= data[key] <= 0xffffffff
-                       for key in counters)
+                       for key in uint32_counters)
+                or any(type(data.get(key)) is not int
+                       or not 0 <= data[key] <= 0x1fffffffffffff
+                       for key in progress_counters)
+                or ("sample_time_us" in data and (
+                    type(data["sample_time_us"]) is not int
+                    or not 0 <= data["sample_time_us"] <= 0x1fffffffffffff
+                ))
                 or any(key in data and (
                     type(data.get(key)) is not int
                     or not 0 <= data[key] <= 0xffffffff

@@ -668,3 +668,10 @@ int main() {{
                         [str(binary)], check=True, capture_output=True,
                         env=native_cpp_env(), timeout=10,
                     )
+
+    def test_waveshare_rgb565_uses_single_framebuffer(self):
+        source = (HEAD / "waveshare/desk_robot_waveshare.cc").read_text()
+        init = source.split("void InitializeCamera()", 1)[1].split("Esp32Camera(", 1)[0]
+        self.assertIn("PIXFORMAT_RGB565", init)
+        self.assertIn("config.fb_count = 1;", init)
+        self.assertNotIn("config.fb_count = 2;", init)

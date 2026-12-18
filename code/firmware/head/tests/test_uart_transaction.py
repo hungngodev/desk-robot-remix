@@ -369,6 +369,19 @@ int main() {
         rx = "OK ping\r\n" + corrupted;
         auto fourth = corr.Transact("ping", true);
         assert(!fourth.ok && fourth.status == 504);
+
+        // #1173: delayed anonymous input error must not abort correlated ping ACK.
+        reset();
+        const std::uint32_t fifth_id = corr.next_tx_id_;
+        rx = "ERR input bad_checksum\r\n" + framed_rx(fifth_id, "OK ping");
+        auto fifth = corr.Transact("ping", true);
+        assert(fifth.ok && fifth.status == 200 && fifth.text == "OK ping");
+
+        // Anonymous input error alone remains an uncertain timeout.
+        reset();
+        rx = "ERR input unframed\r\n";
+        auto sixth = corr.Transact("ping", true);
+        assert(!sixth.ok && sixth.status == 504);
     }
     for (const std::string poll : {"status", "aux", "optics", "ir", "pose"}) {
         for (const std::string verb : {"stop", "halt"}) {

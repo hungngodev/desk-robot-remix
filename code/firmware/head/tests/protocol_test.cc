@@ -282,7 +282,7 @@ int main() {
         const std::string wire = std::string("drive ") + std::string(87, '0') + " 0";
         assert(ParseCommand(wire, true, c));
         assert(ParseCommand(c.wire, true, c));
-        assert(c.wire == wire && c.args == std::vector<int>({0, 0}));
+        assert(c.wire == "drive 0 0" && c.args == std::vector<int>({0, 0}));
         assert(ParseCommand("stop", false, c));
         assert(ParseCommand(c.verb, false, c));
         assert(c.wire == "stop" && c.args.empty());
@@ -339,7 +339,13 @@ int main() {
     const auto command_at_limit = std::string("drive ") + std::string(87, '0') + " 0";
     assert(command_at_limit.size() == 95);
     assert(ParseCommand(command_at_limit, true, c));
-    assert(c.wire == command_at_limit && c.args == std::vector<int>({0, 0}));
+    assert(c.wire == "drive 0 0" && c.args == std::vector<int>({0, 0}));
+    const auto padded_lift = std::string("lift ") + std::string(88, '0') + "90";
+    assert(padded_lift.size() == 95);
+    assert(ParseCommand(padded_lift, true, c));
+    assert(c.wire == "lift 90");
+    assert(FormatIntegrityFrame(1U, c.wire).size() <= 95);
+    assert(FormatIntegrityFrame(4294967295U, c.wire).size() <= 95);
     const auto command_over_limit = std::string("drive ") + std::string(88, '0') + " 0";
     assert(command_over_limit.size() == 96);
     assert(!ParseCommand(command_over_limit, true, c));
@@ -358,7 +364,13 @@ int main() {
                 assert(parsed.verb.empty() && parsed.args.empty() && parsed.wire.empty());
                 continue;
             }
-            assert(parsed.wire == input && input.size() <= 95);
+            std::string canonical = parsed.verb;
+            for (const int arg : parsed.args) {
+                canonical.push_back(' ');
+                canonical += std::to_string(arg);
+            }
+            assert(parsed.wire == canonical && input.size() <= 95);
+            assert(FormatIntegrityFrame(4294967295U, parsed.wire).size() <= 95);
             for (unsigned char ch : input) assert(ch >= 32 && ch <= 126);
             const auto& verb = parsed.verb;
             const auto& args = parsed.args;

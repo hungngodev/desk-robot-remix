@@ -99,6 +99,8 @@ COUNTERS = (
 )
 
 
+MAX_EXACT_JSON_INT = 0x1FFFFFFFFFFFFF
+PROGRESS_COUNTERS = frozenset({"microphone_frames_read", "speaker_frames_accepted"})
 SAMPLE_RATES_HZ = {"microphone_frames_read": 16000, "speaker_frames_accepted": 32000}
 NANOSECONDS_PER_SECOND = 1_000_000_000
 
@@ -143,6 +145,10 @@ async def measure(head, robot_id: str, *, seconds: float,
     first: dict | None = None
     last: dict | None = None
     first_receipt_ns = last_receipt_ns = 0
+    first_sample_us: int | None = None
+    last_sample_us: int | None = None
+    previous_sample_us: int | None = None
+    missing_sample_time = False
     max_poll_gap_ns = 0
     gap_count = 0
     gap_threshold_ns = round(max(poll_period_s * 3.0, 0.5) * NANOSECONDS_PER_SECOND)
@@ -165,8 +171,14 @@ async def measure(head, robot_id: str, *, seconds: float,
                     or type(sample.get("boot")) is not int
                     or not 0 <= sample["boot"] <= 0xffffffff
                     or any(type(sample.get(key)) is not int
-                           or not 0 <= sample[key] <= 0xffffffff
+                           or not 0 <= sample[key] <= (
+                               MAX_EXACT_JSON_INT if key in PROGRESS_COUNTERS else 0xffffffff
+                           )
                            for key in COUNTERS)
+                    or ("sample_time_us" in sample and (
+                        type(sample["sample_time_us"]) is not int
+                        or not 0 <= sample["sample_time_us"] <= MAX_EXACT_JSON_INT
+                    ))
                     or type(sample.get("reference_integrity_failed")) is not bool
                     or type(sample.get("microphone_privacy_muted")) is not bool
                     or type(sample.get("microphone_privacy_epoch")) is not int
@@ -174,25 +186,35 @@ async def measure(head, robot_id: str, *, seconds: float,
                     or sample.get("speaker_playback_verified") is not False
                     or sample.get("aec_physically_qualified") is not False):
                 raise ValueError("Untrusted robot AEC reference receipt")
+            sample_us = sample.get("sample_time_us")
             if previous is not None and (
                 sample["boot"] != previous["boot"]
                 or sample["microphone_privacy_epoch"] < previous["microphone_privacy_epoch"]
                 or any(sample[key] < previous[key] for key in COUNTERS)
+                or (sample_us is not None
+                    and (previous_sample_us is None or sample_us <= previous_sample_us))
+                or (sample_us is None and previous_sample_us is not None)
                 or (previous["reference_integrity_failed"]
                     and not sample["reference_integrity_failed"])
             ):
                 counter_regressions += 1
                 raise ValueError("Sense AEC counter reset or identity continuity lost")
             previous = sample
+            previous_sample_us = sample_us
             received += 1
             if first is None:
                 first = sample
                 first_receipt_ns = receipt_ns
+                first_sample_us = sample_us
             else:
                 gap_ns = receipt_ns - last_receipt_ns
                 max_poll_gap_ns = max(max_poll_gap_ns, gap_ns)
                 if gap_ns > gap_threshold_ns:
                     gap_count += 1
+            if sample_us is None:
+                missing_sample_time = True
+            else:
+                last_sample_us = sample_us
             last = sample
             last_receipt_ns = receipt_ns
             integrity_failure_seen |= sample["reference_integrity_failed"]
@@ -210,15 +232,25 @@ async def measure(head, robot_id: str, *, seconds: float,
         if first is not None and last is not None else None
     )
     span_ns = last_receipt_ns - first_receipt_ns
-    rate_report = _sample_rate_report(deltas, span_ns)
+    source_rate_available = (
+        not missing_sample_time
+        and first_sample_us is not None
+        and last_sample_us is not None
+        and last_sample_us > first_sample_us
+    )
+    rate_report = _sample_rate_report(
+        deltas if source_rate_available else None,
+        (last_sample_us - first_sample_us) * 1000 if source_rate_available else 0,
+    )
     allowance_s = max(poll_period_s * 3.0, min(0.5, seconds * 0.5))
     expected_span_ns = round(max(0.0, seconds - allowance_s) * NANOSECONDS_PER_SECOND)
     return {
         "robot_id": robot_id,
         **rate_report,
+        "source_rate_available": source_rate_available,
         "head_boot": first["boot"] if first is not None else None,
         "elapsed_s": round(time.monotonic() - started, 3),
-        "first_receipt_span_s": round(rate_report["counter_interval_s"], 3),
+        "first_receipt_span_s": round(span_ns / NANOSECONDS_PER_SECOND, 3),
         "max_poll_gap_s": round(max_poll_gap_ns / NANOSECONDS_PER_SECOND, 3),
         "gap_count": gap_count,
         "coverage_complete": (

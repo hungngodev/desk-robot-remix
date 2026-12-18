@@ -107,11 +107,11 @@ def _json_response(opener, url: str, token: str, *, method: str = "GET",
 
 def _activity_counts(data: dict, phase: str) -> tuple[int, int]:
     mic = _number(
-        data.get("microphone_frames_read"), 0, 0xffffffff,
+        data.get("microphone_frames_read"), 0, 0x1fffffffffffff,
         f"{phase} microphone frame count",
     )
     speaker = _number(
-        data.get("speaker_frames_accepted"), 0, 0xffffffff,
+        data.get("speaker_frames_accepted"), 0, 0x1fffffffffffff,
         f"{phase} speaker frame count",
     )
     return mic, speaker
@@ -134,8 +134,8 @@ def _capture_preflight(opener, base: str, robot_id: str, token: str) -> tuple[in
     # Count only actual successful PDM reads and accepted I2S frames.
     # These are activity witnesses, never acoustic speaker playback proof.
     initial_mic_frames, initial_speaker_frames = _activity_counts(pre, "initial")
-    if (initial_mic_frames > 0xffffffff - FRAMES
-            or initial_speaker_frames == 0xffffffff):
+    if (initial_mic_frames > 0x1fffffffffffff - FRAMES
+            or initial_speaker_frames == 0x1fffffffffffff):
         raise ValueError("Sense activity counters saturated before trial")
     # A genuine bench build statically enforces zero delay. Verify the live
     # flashed head too; older/misconfigured diagnostics must not masquerade as

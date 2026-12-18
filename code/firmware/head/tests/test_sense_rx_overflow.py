@@ -90,14 +90,16 @@ public:
         uint32_t discarded_stale_writes;
         uint32_t short_output_writes;
         uint32_t short_input_reads;
-        uint32_t microphone_frames_read;
-        uint32_t speaker_frames_accepted;
+        uint64_t microphone_frames_read;
+        uint64_t speaker_frames_accepted;
         bool microphone_privacy_muted;
         uint32_t microphone_privacy_epoch;
         bool integrity_failed;
         uint32_t rx_queue_overflows;
         uint32_t rx_queue_overflow_bytes;
+        int64_t sample_time_us = 0;
     };
+    static constexpr uint64_t kMaxExactJsonCount = (1ULL << 53) - 1ULL;
     ReferenceDiagnostics GetReferenceDiagnostics();
     void RecordRxQueueOverflowFromIsr(size_t dropped_bytes) noexcept;
     int Read(int16_t* dest, int samples);
@@ -114,10 +116,11 @@ public:
     uint32_t stale_publish_discards_ = 0;
     uint32_t short_output_writes_ = 0;
     uint32_t short_input_reads_ = 0;
-    uint32_t microphone_frames_read_ = 0;
-    uint32_t speaker_frames_accepted_ = 0;
+    uint64_t microphone_frames_read_ = 0;
+    uint64_t speaker_frames_accepted_ = 0;
     uint32_t consecutive_missing_reference_reads_ = 0;
     std::atomic<uint32_t> rx_queue_overflows_{0};
+    std::atomic<bool> rx_overflow_pending_{false};
     std::atomic<uint32_t> rx_queue_overflow_bytes_{0};
     std::atomic<bool> bench_contention_fault_{false};
     uint32_t observed_rx_queue_overflows_ = 0;
@@ -167,6 +170,14 @@ int main() {
     assert(codec.reference_integrity_failed_);
     assert(codec.bench_window_.invalidated);
     assert(!codec.bench_window_.offering);
+
+    // #845: saturation at UINT32_MAX must still propagate new ISR overflows to Read().
+    codec.bench_window_.invalidated = false;
+    codec.observed_rx_queue_overflows_ = UINT32_MAX;
+    codec.rx_queue_overflows_.store(UINT32_MAX, std::memory_order_release);
+    codec.RecordRxQueueOverflowFromIsr(128);
+    assert(codec.Read(out.data(), static_cast<int>(out.size())) == 64);
+    assert(codec.bench_window_.invalidated);
     return 0;
 }
 """,

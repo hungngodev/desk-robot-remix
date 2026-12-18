@@ -425,3 +425,13 @@ int main() {
         timeout=60,
     )
     subprocess.run([str(binary)], check=True, timeout=10)
+
+
+def test_stop_task_destroys_reply_before_vtask_delete():
+    text = (Path(__file__).resolve().parents[1] / "overlay/robot_bridge.cc").read_text()
+    stop_task = text.split("void Bridge::StopTask(", 1)[1].split("void Bridge::CommandTask(", 1)[0]
+    inner_end = stop_task.index("httpd_req_async_handler_complete(req);")
+    assert "{\n" in stop_task[:inner_end]
+    assert "}\n" in stop_task[:inner_end]
+    assert "reply.text" in stop_task[:inner_end]
+    assert stop_task.index("bridge->Json(") < stop_task.index("httpd_req_async_handler_complete(req);")

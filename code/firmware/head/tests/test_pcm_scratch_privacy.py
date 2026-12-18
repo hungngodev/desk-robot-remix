@@ -47,10 +47,12 @@ struct SenseReferenceCodec : NoAudioCodecSimplexPdm {
     std::atomic<uint32_t> microphone_privacy_epoch_{0};
     std::mutex input_read_mutex_, reference_mutex_;
     std::array<int16_t, kMaxReadFrames> microphone_frame_{}, reference_frame_{};
-    uint32_t microphone_frames_read_ = 0, reference_overwrite_reads_ = 0;
+    uint64_t microphone_frames_read_ = 0;
+    uint32_t reference_overwrite_reads_ = 0;
     uint32_t consecutive_missing_reference_reads_ = 0;
     uint32_t short_input_reads_ = 0;
     std::atomic<uint32_t> rx_queue_overflows_{0};
+    std::atomic<bool> rx_overflow_pending_{false};
     uint32_t observed_rx_queue_overflows_ = 0;
     bool reference_integrity_failed_ = false;
     bool revoke_on_reference = false;

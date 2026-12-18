@@ -106,6 +106,7 @@ def _sample(n: int, *, robot_id: str = "robot-01", failure=False,
         "short_output_writes": 0,
         "microphone_frames_read": n * 16000,
         "speaker_frames_accepted": n * 32000,
+        "sample_time_us": n * 1_000_000,
         "microphone_privacy_muted": False,
         "microphone_privacy_epoch": 0,
         "reference_integrity_failed": failure,
@@ -534,7 +535,12 @@ async def test_audio_cli_requires_coverage_even_with_healthy_counters(
 
     async def sample():
         mic = round(now_ns * 16_000 / 1_000_000_000)
-        return dict(_sample(0), microphone_frames_read=mic, speaker_frames_accepted=2 * mic)
+        return dict(
+            _sample(0),
+            microphone_frames_read=mic,
+            speaker_frames_accepted=2 * mic,
+            sample_time_us=now_ns // 1000,
+        )
 
     head.audio_reference_status = sample
     monkeypatch.setattr(bench, "time", SimpleNamespace(
@@ -548,7 +554,9 @@ async def test_audio_cli_requires_coverage_even_with_healthy_counters(
     report = json.loads((tmp_path / "audio.json").read_text())
     assert report == json.loads(capsys.readouterr().out)
     assert report["reference_software_integrity_observed"] is True
-    assert report["counter_interval_s"] == span_ns / 1_000_000_000
+    assert report["counter_interval_s"] == pytest.approx(
+        span_ns / 1_000_000_000, abs=1e-6,
+    )
     assert report["first_receipt_span_s"] == round(span_ns / 1_000_000_000, 3)
     assert report["gap_count"] == gaps
     assert report["coverage_complete"] is complete
@@ -611,3 +619,73 @@ async def test_audio_bench_rejects_missing_counter_between_healthy_receipts(miss
     assert report["counter_rate_within_tolerance"] is True
     assert report["reference_software_integrity_observed"] is False
     assert report["actual_speaker_playback_verified"] is False
+
+
+async def test_audio_bench_uses_source_sample_time_across_http_jitter(monkeypatch):
+    receipt_times = count(0, 1_060_000_000)
+    monkeypatch.setattr(bench, "time", SimpleNamespace(
+        monotonic=time.monotonic, monotonic_ns=lambda: next(receipt_times),
+    ))
+
+    class Head:
+        def __init__(self):
+            self.calls = 0
+
+        async def audio_reference_status(self):
+            self.calls += 1
+            return _sample(min(self.calls, 2))
+
+    report = await bench.measure(Head(), "robot-01", seconds=0.11, poll_period_s=0.05)
+    assert report["source_rate_available"] is True
+    assert report["counter_interval_s"] == 1.0
+    assert report["counter_rate_within_tolerance"] is True
+
+
+async def test_audio_bench_rejects_non_increasing_sample_time_us():
+    class Head:
+        def __init__(self):
+            self.calls = 0
+
+        async def audio_reference_status(self):
+            self.calls += 1
+            return dict(_sample(self.calls), sample_time_us=1_000_000)
+
+    report = await bench.measure(Head(), "robot-01", seconds=0.11, poll_period_s=0.05)
+    assert report["counter_regressions"] >= 1
+    assert report["probe_errors"] >= 1
+    assert report["reference_software_integrity_observed"] is False
+
+
+async def test_audio_bench_accepts_64bit_progress_and_rejects_missing_sample_time():
+    base = 0x1_0000_0000
+
+    class HighCountHead:
+        def __init__(self):
+            self.calls = 0
+
+        async def audio_reference_status(self):
+            self.calls += 1
+            return dict(
+                _sample(self.calls),
+                microphone_frames_read=base + self.calls * 16000,
+                speaker_frames_accepted=2 * base + self.calls * 32000,
+            )
+
+    high = await bench.measure(HighCountHead(), "robot-01", seconds=0.11, poll_period_s=0.05)
+    assert high["probe_errors"] == 0
+    assert high["counter_rate_within_tolerance"] is True
+
+    class LegacyHead:
+        def __init__(self):
+            self.calls = 0
+
+        async def audio_reference_status(self):
+            self.calls += 1
+            s = _sample(self.calls)
+            del s["sample_time_us"]
+            return s
+
+    legacy = await bench.measure(LegacyHead(), "robot-01", seconds=0.11, poll_period_s=0.05)
+    assert legacy["source_rate_available"] is False
+    assert legacy["counter_rate_within_tolerance"] is False
+    assert legacy["reference_software_integrity_observed"] is False

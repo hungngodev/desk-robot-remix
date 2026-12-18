@@ -363,9 +363,10 @@ struct SenseReferenceCodec {
     std::atomic<uint32_t> microphone_privacy_epoch_{7};
     std::atomic<uint64_t> bench_capture_generation_{0};
     std::atomic<uint32_t> rx_queue_overflows_{0};
+    std::atomic<bool> rx_overflow_pending_{false};
     std::atomic<bool> bench_contention_fault_{false};
     uint32_t observed_rx_queue_overflows_ = 0;
-    uint32_t microphone_frames_read_ = 0;
+    uint64_t microphone_frames_read_ = 0;
     uint32_t short_input_reads_ = 0;
     bool reference_integrity_failed_ = false;
     std::mutex input_read_mutex_, reference_mutex_, bench_mutex_;

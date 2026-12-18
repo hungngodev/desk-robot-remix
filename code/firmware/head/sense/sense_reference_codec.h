@@ -55,20 +55,24 @@ public:
     // Read-only integrity counters for A2 diagnostics, not an acoustic pass.
     // Counters persist across speech cancellation. A physical qualification
     // requires an independently measured echo/double-talk trial.
+    // Exact JSON integer ceiling (2^53 - 1) for 64-bit progress counters.
+    static constexpr uint64_t kMaxExactJsonCount = (1ULL << 53) - 1ULL;
+
     struct ReferenceDiagnostics {
         uint32_t underflow_reads;
         uint32_t overwrite_reads;
         uint32_t discarded_stale_writes;
         uint32_t short_output_writes;
         uint32_t short_input_reads;
-        uint32_t microphone_frames_read;
-        uint32_t speaker_frames_accepted;
+        uint64_t microphone_frames_read;
+        uint64_t speaker_frames_accepted;
         // BOOT privacy is measured at the real PDM owner, not a GUI guess.
         bool microphone_privacy_muted;
         uint32_t microphone_privacy_epoch;
         bool integrity_failed;
         uint32_t rx_queue_overflows;
         uint32_t rx_queue_overflow_bytes;
+        int64_t sample_time_us = 0;
     };
     ReferenceDiagnostics GetReferenceDiagnostics();
 
@@ -192,11 +196,12 @@ private:
     uint32_t short_input_reads_ = 0;
     std::atomic<uint32_t> rx_queue_overflows_{0};
     std::atomic<uint32_t> rx_queue_overflow_bytes_{0};
+    std::atomic<bool> rx_overflow_pending_{false};
     uint32_t observed_rx_queue_overflows_ = 0;
     // Driver read/write progress, not proof of microphone acoustic quality
     // or speaker playback. Persist across cancellation for a live bench.
-    uint32_t microphone_frames_read_ = 0;
-    uint32_t speaker_frames_accepted_ = 0;
+    uint64_t microphone_frames_read_ = 0;
+    uint64_t speaker_frames_accepted_ = 0;
     // Silence-only reference on startup/reset is expected briefly. Count
     // missing windows and latch prolonged underflow for diagnostic polling.
     uint32_t missing_reference_reads_ = 0;
