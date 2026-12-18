@@ -1175,7 +1175,8 @@ async def test_mac_tts_bridge_orders_controls_with_native_device_lock(
     async def end(_, *, stop_confirmed=True):
         operations.append(("lease", "end", stop_confirmed))
 
-    async def send_control(current, generation, send, *, terminal=False):
+    async def send_control(current, generation, send, *, terminal=False, pre_send_check=None):
+        assert pre_send_check is None if terminal else pre_send_check()
         operations.append(("native_lock", "stop" if terminal else "active"))
         if interrupt_start and not terminal:
             bridge.interrupt_generation[current.device_id] += 1
@@ -1183,7 +1184,8 @@ async def test_mac_tts_bridge_orders_controls_with_native_device_lock(
             raise RuntimeError("Authenticated VAD invalidated queued START")
         await send()
 
-    async def send_opus(current, packet, generation):
+    async def send_opus(current, packet, generation, *, pre_send_check):
+        assert pre_send_check()
         operations.append(("opus", packet))
 
     monkeypatch.setattr(bridge, "_native_adapter", lambda: SimpleNamespace(
@@ -5274,6 +5276,59 @@ async def test_b03_speak_claim_grant_validation_and_queue_encode_expiry(
             assert delivered == []
         finally:
             encode_release.set()
+
+
+@pytest.mark.parametrize("sent_before_wait", [0, 1, 2, 3])
+@pytest.mark.parametrize("measured", [False, True])
+async def test_coordinated_lease_expires_under_native_send_lock(
+    bridge, monkeypatch, sent_before_wait, measured,
+):
+    omni = _load_real_native_omni_for_bridge(monkeypatch)
+    now = 500.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(bridge, "time", clock)
+    monkeypatch.setattr(omni, "time", clock)
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: now)
+    sent = []
+
+    async def control(_conn, state, text=None):
+        sent.append(state)
+
+    async def send(packet):
+        sent.append(packet if isinstance(packet, bytes) else json.loads(packet)["state"])
+
+    monkeypatch.setitem(sys.modules, "core.handle.sendAudioHandle",
+                        SimpleNamespace(send_tts_message=control))
+    head = conn("mac-01")
+    head.conn_from_mqtt_gateway = False
+    head.websocket = SimpleNamespace(send=send)
+    head.clearSpeakStatus = lambda: None
+    bridge.register(head)
+    bridge._grant_session_lease(frozenset({head.device_id}), False, "a" * 32)
+    now = bridge.lease_until - 0.1
+    grant = _make_claim_grant(
+        bridge, device_id=head.device_id, lease_id=bridge.lease_token,
+        started_mono=now, started_cont=now,
+    ) if measured else None
+    lock = omni._external_device_send_lock(head)
+    acquire = lock.acquire
+
+    def expire():
+        nonlocal now
+        now = bridge.lease_until
+        lock.release()
+
+    async def contend():
+        if len(sent) == sent_before_wait and now < bridge.lease_until:
+            await acquire()
+            asyncio.get_running_loop().call_soon(expire)
+        return await acquire()
+
+    monkeypatch.setattr(lock, "acquire", contend)
+    with pytest.raises(RuntimeError, match="expired"):
+        await bridge.transmit(head, "Hello", [b"one", b"two"], claim_grant=grant)
+    assert sent == ["start", "sentence_start", b"one", b"two"][:sent_before_wait] + ["stop"]
+    assert omni._external_speaker_owner is None
 
 
 @pytest.mark.parametrize("stage", [

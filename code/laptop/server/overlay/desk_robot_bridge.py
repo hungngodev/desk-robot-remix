@@ -1201,16 +1201,7 @@ async def transmit(
             else:
                 await send_tts_message(conn, state, content)
         if leased and callable(control):
-            await control(
-                conn,
-                generation,
-                deliver,
-                **(
-                    {"pre_send_check": claim_allows_send}
-                    if validated_claim is not None
-                    else {}
-                ),
-            )
+            await control(conn, generation, deliver, pre_send_check=current)
         else:
             if not claim_allows_send():
                 raise RuntimeError("Speech claim deadline expired before TTS control send")
@@ -1248,16 +1239,7 @@ async def transmit(
             send_native = getattr(native, "send_external_opus", None)
             packet_started = time.monotonic()
             if leased and callable(send_native):
-                await send_native(
-                    conn,
-                    packet,
-                    generation,
-                    **(
-                        {"pre_send_check": claim_allows_send}
-                        if validated_claim is not None
-                        else {}
-                    ),
-                )
+                await send_native(conn, packet, generation, pre_send_check=current)
             else:
                 async with _fallback_device_send_lock(conn.device_id):
                     if not current():
