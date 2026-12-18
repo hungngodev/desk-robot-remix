@@ -357,7 +357,8 @@ foreach(scenario
     guarded_reboot_fault_matrix
     deterministic_stream_stress
     uart_frame_integrity_mutation_check
-    body_control_heartbeat_lease_boundary)
+    body_control_heartbeat_lease_boundary
+    uart_resync_urgent_only_after_truncated_frame)
   body_add_test(${scenario} body_tests ${scenario})
 endforeach()
 
