@@ -292,6 +292,40 @@ def test_legacy_budget_rejects_untrusted_release_like_inputs(field, value):
         module("check_budget").budget(data, 0, 0)
 
 
+@pytest.mark.parametrize("flag", ["--shipping", "--tax"])
+@pytest.mark.parametrize("value, message", [
+    ("nope", "expected a decimal amount"), ("1e", "expected a decimal amount"),
+    ("", "expected a decimal amount"), ("NaN", "finite non-negative"),
+    ("-1", "finite non-negative"), ("0.001", "exact USD cents"),
+])
+def test_legacy_budget_cli_rejects_bad_fee_text(tmp_path, flag, value, message):
+    import subprocess
+
+    path = tmp_path / "historical.json"
+    path.write_text(json.dumps(historical_quoted_budget()), encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_budget.py"), "--bom", str(path), flag, value],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 2 and not result.stdout
+    assert message in result.stderr and "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--shipping", "nope", "--shipping", "1"], "--shipping: expected a decimal amount"),
+    (["--tax", "1.00"], "only valid with an explicit --bom"),
+])
+def test_budget_cli_rejects_fee_overrides_before_loading_plan(args, message):
+    import subprocess
+
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_budget.py"), *args],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 2 and not result.stdout
+    assert message in result.stderr and "Traceback" not in result.stderr
+
+
 def test_legacy_budget_valid_math_still_cannot_authorize_purchase_cli(tmp_path):
     import subprocess
     import sys
@@ -305,7 +339,7 @@ def test_legacy_budget_valid_math_still_cannot_authorize_purchase_cli(tmp_path):
     path.write_text(json.dumps(data), encoding="utf-8")
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts/check_budget.py"),
-         "--bom", str(path), "--shipping", "5", "--tax", "2",
+         "--bom", str(path), "--shipping", "5.000", "--tax", "2.00",
          "--require-ready"],
         capture_output=True, text=True, timeout=15,
     )
