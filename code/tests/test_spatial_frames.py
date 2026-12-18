@@ -118,6 +118,22 @@ def test_direct_receipt_rejects_invalid_frame_identity(field, bad):
         odom_base_transform(replace(receipt, **{field: bad}))
 
 
+@pytest.mark.parametrize("coord", [100, 900_000])
+def test_map_odom_identical_turned_inputs_avoid_inverse_overflow_and_drift(coord):
+    yaw = math.pi / 4
+    map_base = PlanarTransform("map", "base_link", coord, coord, yaw)
+    odom_base = PlanarTransform("odom", "base_link", coord, coord, yaw)
+    correction = map_odom_transform(map_base, odom_base)
+    assert (correction.x_mm, correction.y_mm, correction.yaw_rad) == (0.0, 0.0, 0.0)
+
+
+def test_map_odom_rejects_out_of_bounds_final_correction():
+    map_base = PlanarTransform("map", "base_link", 900_000, 900_000, math.pi / 4)
+    odom_base = PlanarTransform("odom", "base_link", -900_000, -900_000, -math.pi / 4)
+    with pytest.raises(FrameError):
+        map_odom_transform(map_base, odom_base)
+
+
 def test_direct_receipt_rejects_non_string_quality_without_comparison():
     class UnexpectedQuality:
         def __ne__(self, other):

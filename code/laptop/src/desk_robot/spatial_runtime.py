@@ -62,6 +62,31 @@ class RobotSpatialState:
     invalidated_reason: str | None = "unanchored"
 
 
+def _sync_anchored_cliff_borders(state: RobotSpatialState, grid: SpatialGrid) -> None:
+    """Sync anchored cliff border updates and deletions (empty sets) to runtime archive."""
+    for key, cells in grid._anchored_cliff_borders.items():
+        if cells:
+            state.anchored_cliff_borders[key] = set(cells)
+        else:
+            state.anchored_cliff_borders.pop(key, None)
+
+
+def _sighting_receipt_key(evidence: ObjectEvidence) -> tuple:
+    return (
+        evidence.source,
+        evidence.label.strip().lower(),
+        evidence.origin_id,
+        evidence.epoch,
+        evidence.anchor_id,
+        evidence.calibration_id,
+        evidence.camera_boot,
+        evidence.camera_grant,
+        evidence.frame_seq,
+        evidence.receipt_us,
+        evidence.floor_mm,
+    )
+
+
 class SpatialRuntime:
     """Cohesive per-robot spatial coordinator shared across Runtime, API, and Controller."""
 
@@ -105,9 +130,7 @@ class SpatialRuntime:
         state.last_navigation_pose = None
         state.map_to_odom = None
         if state.grid is not None:
-            for key, cells in state.grid._anchored_cliff_borders.items():
-                if cells:
-                    state.anchored_cliff_borders[key] = set(cells)
+            _sync_anchored_cliff_borders(state, state.grid)
             state.grid.invalidate_origin(state.body_boot, f"reset-{state.epoch}")
             state.grid.epoch = state.epoch
             state.origin_id = state.grid.origin_id
@@ -144,9 +167,15 @@ class SpatialRuntime:
             raise ValueError("Invalid map-to-odom localization transform")
         previous_grid = state.grid
         if previous_grid is not None:
-            for key, cells in previous_grid._anchored_cliff_borders.items():
-                if cells:
-                    state.anchored_cliff_borders[key] = set(cells)
+            _sync_anchored_cliff_borders(state, previous_grid)
+            if (
+                body_boot != state.body_boot
+                or origin_id != state.origin_id
+                or anchor_id != state.anchor_id
+                or calibration_id != state.calibration_id
+                or camera_boot != state.camera_boot
+            ):
+                state.pose_fence.invalidate("map_rebound")
             # A map-to-odom correction on an uninterrupted origin means prior cells
             # in that frame used an unverified transform; drop that frame's cache.
             if (
@@ -370,6 +399,9 @@ class SpatialRuntime:
         max_optical_lag_s: float = 0.10,
         max_body_lag_s: float = 0.15,
         seen_at_wall_s: float | None = None,
+        expected_epoch: int | None = None,
+        expected_anchor_id: str | None = None,
+        expected_camera_grant: int | None = None,
     ) -> tuple[StationaryBracket, ProjectedFloorPoint, ObjectEvidence]:
         """Validate a stationary capture bracket and project a pixel into anchored map mm."""
         state = self.states[robot_id]
@@ -406,6 +438,25 @@ class SpatialRuntime:
             max_optical_lag_s=max_optical_lag_s,
             max_body_lag_s=max_body_lag_s,
         )
+        if (
+            bracket.robot_id != robot_id
+            or (state.body_boot > 0 and bracket.body_boot != state.body_boot)
+            or str(bracket.origin) != state.origin_id
+            or bracket.camera_identity[0] != state.camera_boot
+            or camera[0] != state.camera_boot
+        ):
+            raise ValueError("Stationary bracket identity differs from bound map")
+        if calibration.calibration_id != state.calibration_id:
+            raise ValueError("Floor projection calibration differs from bound map")
+        if expected_epoch is not None and state.epoch != expected_epoch:
+            raise ValueError("Spatial epoch changed before projection")
+        if expected_anchor_id is not None and state.anchor_id != expected_anchor_id:
+            raise ValueError("Spatial anchor changed before projection")
+        if (
+            expected_camera_grant is not None
+            and getattr(self.settings, "camera_consent_generation", 0) != expected_camera_grant
+        ):
+            raise ValueError("Camera consent grant changed before projection")
         projected = calibration.project(
             u_px,
             v_px,
@@ -454,6 +505,13 @@ class SpatialRuntime:
     ) -> bool:
         """Record volatile object observation and optionally attach to episodic SQLite row."""
         state = self.states[robot_id]
+        if (
+            not isinstance(evidence, ObjectEvidence)
+            or evidence.source not in ("camera_seen", "camera_not_seen", "user_reported")
+            or not isinstance(evidence.label, str)
+            or not evidence.label.strip()
+        ):
+            raise ValueError("Invalid object evidence")
         if evidence.robot_id != robot_id:
             raise ValueError("Object evidence robot identity mismatch")
         if (
@@ -472,10 +530,42 @@ class SpatialRuntime:
             if evidence.host_boot_id is not None:
                 return False
             evidence = replace(evidence, host_boot_id=self.host_boot_id, reported_us=self.now_us())
+        else:
+            current_grant = getattr(self.settings, "camera_consent_generation", 0)
+            has_identity = any(
+                val is not None
+                for val in (
+                    evidence.origin_id,
+                    evidence.anchor_id,
+                    evidence.calibration_id,
+                    evidence.camera_boot,
+                    evidence.host_boot_id,
+                    evidence.camera_grant,
+                )
+            ) or evidence.epoch is not None
+            owner_matches = (
+                evidence.origin_id == state.origin_id
+                and evidence.epoch == state.epoch
+                and evidence.anchor_id == state.anchor_id
+                and evidence.calibration_id == state.calibration_id
+                and evidence.camera_boot == state.camera_boot
+                and evidence.host_boot_id == self.host_boot_id
+                and evidence.camera_grant == current_grant
+            )
+            if has_identity and not owner_matches:
+                return False
+            key = _sighting_receipt_key(evidence)
+            if any(
+                existing.source != "user_reported" and _sighting_receipt_key(existing) == key
+                for existing in state.observations
+            ):
+                return False
         state.observations.append(evidence)
         if len(state.observations) > 64:
             state.observations = state.observations[-64:]
-        if evidence.source == "camera_seen":
+        if evidence.source == "camera_seen" and (
+            state.grid is not None and owner_matches
+        ):
             state.search_attempts.pop(evidence.label.strip().lower(), None)
         if event_id is not None and spatial_evidence is not None:
             return self.spatial_memory.attach(robot_id, event_id, spatial_evidence)

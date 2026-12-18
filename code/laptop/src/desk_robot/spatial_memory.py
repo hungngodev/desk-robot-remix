@@ -104,13 +104,18 @@ def _validate(e: SpatialEvidence) -> None:
 
 
 def _validate_anchored(
-    e: SpatialEvidence, receipt: QualifiedAnchorReceipt | None = None,
+    e: SpatialEvidence,
+    receipt: QualifiedAnchorReceipt | None = None,
+    *,
+    require_receipt: bool = False,
 ) -> None:
     _validate_common(e)
     if (type(e.frame) is not str or e.frame != "map"
             or type(e.anchor_id) is not str or not _TOKEN.fullmatch(e.anchor_id)):
         raise ValueError("Anchored spatial evidence requires map frame and valid anchor_id")
     if receipt is None:
+        if require_receipt:
+            raise ValueError("Qualified stationary anchor receipt required")
         return
     if (type(receipt) is not QualifiedAnchorReceipt
             or receipt.stationary_verified is not True
@@ -225,7 +230,7 @@ class SpatialMemory:
         Delayed callbacks from a superseded body boot or origin are rejected
         without modifying existing durable sightings.
         """
-        _validate_anchored(evidence, anchor_receipt)
+        _validate_anchored(evidence, anchor_receipt, require_receipt=True)
         if current_origin is not None:
             _validate_origin_tuple(current_origin)
             if current_origin != (evidence.body_boot, evidence.origin_id):

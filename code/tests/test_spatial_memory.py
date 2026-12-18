@@ -679,3 +679,116 @@ def test_anchored_landmark_lifecycle_expiry_reanchor_delayed_callback_and_restar
     odom_after = restarted.last_seen("robot-01", "flat_key", now=reval_when + 1.0)
     assert odom_after is not None and odom_after.event_id == "ev-odom"
     assert odom_after.status == "pending_localization"
+
+
+@pytest.mark.parametrize("bad_receipt", [None, object(), "not-a-receipt"])
+def test_attach_anchored_rejects_missing_or_wrong_receipt_type(tmp_path, bad_receipt):
+    from desk_robot.spatial_memory import QualifiedAnchorReceipt
+
+    root = tmp_path / "memory"
+    db = MemoryStore(root, ["robot-01"])
+    spatial = SpatialMemory(db)
+    when = 1000.0
+    assert remember(db, "robot-01", "ev-none", when, identity=(11, 5, 910_000))
+    ev = SpatialEvidence(
+        object_key="flat_key", observed_at=when, body_boot=7, origin_id="odom-1",
+        pose_seq=10, pose_sample_us=900_000, camera_boot=11, camera_seq=5,
+        camera_complete_us=910_000, calibration_id="cal-a",
+        x_mm=100, y_mm=20, yaw_mrad=0, uncertainty_mm=10,
+        frame="map", anchor_id="tag-desk-a",
+    )
+    with pytest.raises(ValueError, match="Qualified stationary anchor receipt required"):
+        spatial.attach_anchored("robot-01", "ev-none", ev, bad_receipt)
+    assert spatial.last_anchored_seen(
+        "robot-01", "flat_key", now=when + 0.125,
+        current_origin=(7, "odom-1"), current_anchor_id="tag-desk-a",
+    ) is None
+    good = QualifiedAnchorReceipt(
+        anchor_id="tag-desk-a", body_boot=7, origin_id="odom-1", camera_boot=11,
+        calibration_id="cal-a", pose_seq=10, camera_seq=5, stationary_verified=True,
+    )
+    assert spatial.attach_anchored("robot-01", "ev-none", ev, good) is True
+
+
+@pytest.mark.parametrize("override", [
+    {"anchor_id": "tag-other"},
+    {"body_boot": 99},
+    {"origin_id": "odom-other"},
+    {"camera_boot": 99},
+    {"calibration_id": "cal-other"},
+    {"pose_seq": 99},
+    {"camera_seq": 99},
+    {"stationary_verified": 1},
+])
+def test_attach_anchored_rejects_single_field_receipt_mismatches(tmp_path, override):
+    from desk_robot.spatial_memory import QualifiedAnchorReceipt
+
+    root = tmp_path / "memory"
+    db = MemoryStore(root, ["robot-01"])
+    spatial = SpatialMemory(db)
+    when = 1000.0
+    assert remember(db, "robot-01", "ev-mismatch", when, identity=(11, 5, 910_000))
+    ev = SpatialEvidence(
+        object_key="flat_key", observed_at=when, body_boot=7, origin_id="odom-1",
+        pose_seq=10, pose_sample_us=900_000, camera_boot=11, camera_seq=5,
+        camera_complete_us=910_000, calibration_id="cal-a",
+        x_mm=100, y_mm=20, yaw_mrad=0, uncertainty_mm=10,
+        frame="map", anchor_id="tag-desk-a",
+    )
+    base_receipt = QualifiedAnchorReceipt(
+        anchor_id="tag-desk-a", body_boot=7, origin_id="odom-1", camera_boot=11,
+        calibration_id="cal-a", pose_seq=10, camera_seq=5, stationary_verified=True,
+    )
+    with pytest.raises(ValueError, match="Qualified stationary anchor receipt required"):
+        spatial.attach_anchored("robot-01", "ev-mismatch", ev, replace(base_receipt, **override))
+    assert spatial.last_anchored_seen(
+        "robot-01", "flat_key", now=when + 0.125,
+        current_origin=(7, "odom-1"), current_anchor_id="tag-desk-a",
+    ) is None
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "camera", "origin", "expected"),
+    [
+        (0.0, (11, 5, 910_000), (7, "odom-1"), "live"),
+        (0.25, (11, 5, 910_000), (7, "odom-1"), "live"),
+        (60.0, None, (7, "odom-1"), "historical"),
+        (60.125, None, (7, "odom-1"), "stale"),
+        (-0.125, (11, 5, 910_000), (7, "odom-1"), "stale"),
+        (0.125, (12, 5, 910_000), (7, "odom-1"), "historical"),
+        (0.125, (11, 6, 910_000), (7, "odom-1"), "historical"),
+        (0.125, (11, 5, 910_001), (7, "odom-1"), "historical"),
+        (65.0, None, (8, "odom-2"), "invalid_origin"),
+    ],
+)
+def test_anchored_freshness_and_camera_identity_boundaries(
+    tmp_path, elapsed, camera, origin, expected,
+):
+    from desk_robot.spatial_memory import QualifiedAnchorReceipt
+
+    root = tmp_path / "memory"
+    db = MemoryStore(root, ["robot-01"])
+    spatial = SpatialMemory(db)
+    when = 1024.0
+    assert remember(db, "robot-01", "ev-bound", when, identity=(11, 5, 910_000))
+    ev = SpatialEvidence(
+        object_key="flat_key", observed_at=when, body_boot=7, origin_id="odom-1",
+        pose_seq=10, pose_sample_us=900_000, camera_boot=11, camera_seq=5,
+        camera_complete_us=910_000, calibration_id="cal-a",
+        x_mm=100, y_mm=20, yaw_mrad=0, uncertainty_mm=10,
+        frame="map", anchor_id="tag-desk-a",
+    )
+    receipt = QualifiedAnchorReceipt(
+        anchor_id="tag-desk-a", body_boot=7, origin_id="odom-1", camera_boot=11,
+        calibration_id="cal-a", pose_seq=10, camera_seq=5, stationary_verified=True,
+    )
+    assert spatial.attach_anchored("robot-01", "ev-bound", ev, receipt) is True
+    got = spatial.last_anchored_seen(
+        "robot-01", "flat_key", now=when + elapsed,
+        current_origin=origin, current_anchor_id="tag-desk-a",
+        current_camera=camera, landmark_ttl_s=60.0, live_age_s=0.25,
+    )
+    assert got is not None
+    assert got.status == expected
+    assert got.event_id == "ev-bound"
+    assert got.age_s == (elapsed if elapsed >= 0 else None)

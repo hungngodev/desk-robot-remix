@@ -2014,3 +2014,145 @@ async def test_unverified_traction_loss_invalidates_spatial_runtime_and_blocks_n
             rt.coordinator.navigate("robot-01", goal=(5, 2), start=(2, 2), heading=0)
     finally:
         await rt.close()
+
+
+async def test_retired_and_duplicate_sightings_do_not_reset_cooldown_or_evict(
+    settings, tmp_path, monkeypatch,
+):
+    """#848: stale-epoch or replayed sightings never clear cooldown or evict unique records."""
+    from dataclasses import replace
+
+    from desk_robot.runtime import Runtime
+
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    rt = Runtime(settings)
+    head = SpatialHead("robot-01")
+    try:
+        base_us = rt.spatial.now_us()
+        clock = [base_us]
+        monkeypatch.setattr(rt.spatial, "now_us", lambda: clock[0])
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        st = rt.spatial.state("robot-01")
+        old_origin, old_epoch, old_anchor, old_cal, old_boot = (
+            st.origin_id, st.epoch, st.anchor_id, st.calibration_id, st.camera_boot,
+        )
+        # Rebind after pickup so the old epoch is retired.
+        rt.spatial.invalidate_robot("robot-01", reason="pickup")
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        st = rt.spatial.state("robot-01")
+        assert st.epoch > old_epoch
+
+        rt.spatial.register_viewpoint(
+            "robot-01",
+            SearchViewpoint(
+                robot_id="robot-01", origin_id=st.origin_id, epoch=st.epoch,
+                anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                viewpoint_id="vp-keys", cell=(4, 2), heading=0, priority=1,
+                previously_reachable=True, inspected_in_request=False,
+            ),
+        )
+        wallet = ObjectEvidence(
+            robot_id="robot-01", label="wallet", source="camera_seen",
+            seen_at_wall_s=time.time() - 4.0, receipt_us=base_us - 3_000_000,
+            captured_us=base_us - 3_000_000, origin_id=st.origin_id, epoch=st.epoch,
+            anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+            camera_boot=st.camera_boot, host_boot_id=rt.spatial.host_boot_id,
+            camera_grant=settings.camera_consent_generation, frame_seq=10,
+            floor_mm=(160, 80), projection_qualified=True, confidence=0.9,
+        )
+        keys_cur = replace(wallet, label="keys", frame_seq=11)
+        assert rt.spatial.record_object_sighting("robot-01", wallet) is True
+        assert rt.spatial.record_object_sighting("robot-01", keys_cur) is True
+        # Contradictory same-frame negative for same label is still accepted as distinct.
+        keys_neg = replace(keys_cur, source="camera_not_seen")
+        assert rt.spatial.record_object_sighting("robot-01", keys_neg) is True
+
+        # Replay duplicate 70 times: must not evict wallet.
+        for _ in range(70):
+            assert rt.spatial.record_object_sighting("robot-01", keys_cur) is False
+        assert any(obs.label == "wallet" for obs in st.observations)
+
+        # Exhaust search budget (3 attempts -> cooldown).
+        for idx in range(3):
+            clock[0] = base_us + idx * 100_000
+            route, _, _ = rt.spatial.plan_navigation(
+                "robot-01", start=(2, 2), heading=0, label="keys", now_us=clock[0],
+            )
+            assert route.status == "planned"
+        clock[0] = base_us + 500_000
+        blocked, _, _ = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="keys", now_us=clock[0],
+        )
+        assert blocked.reason == "search_cooldown_active"
+
+        # Late retired-epoch positive must NOT clear cooldown or enter cache.
+        stale = replace(
+            keys_cur, origin_id=old_origin, epoch=old_epoch,
+            anchor_id=old_anchor, calibration_id=old_cal,
+            camera_boot=old_boot, frame_seq=99,
+        )
+        assert rt.spatial.record_object_sighting("robot-01", stale) is False
+        still_blocked, _, _ = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="keys", now_us=clock[0],
+        )
+        assert still_blocked.reason == "search_cooldown_active"
+
+        # Fresh current-epoch positive DOES clear cooldown.
+        fresh = replace(keys_cur, frame_seq=12, receipt_us=base_us + 400_000)
+        assert rt.spatial.record_object_sighting("robot-01", fresh) is True
+        assert "keys" not in st.search_attempts
+    finally:
+        await rt.close()
+
+
+async def test_target_conditioned_viewpoint_ranking_in_spatial_runtime(
+    settings, tmp_path, monkeypatch,
+):
+    """#710: shared candidate list selects east view for east hint and west view for west hint."""
+    from desk_robot.runtime import Runtime
+
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    rt = Runtime(settings)
+    head = SpatialHead("robot-01")
+    try:
+        base_us = rt.spatial.now_us()
+        monkeypatch.setattr(rt.spatial, "now_us", lambda: base_us)
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        st = rt.spatial.state("robot-01")
+        for vid, heading in (("a-east", 0), ("z-west", 2)):
+            rt.spatial.register_viewpoint(
+                "robot-01",
+                SearchViewpoint(
+                    robot_id="robot-01", origin_id=st.origin_id, epoch=st.epoch,
+                    anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                    viewpoint_id=vid, cell=(4, 2), heading=heading, priority=1,
+                    previously_reachable=True, inspected_in_request=False,
+                ),
+            )
+        for seq, label, floor_mm in ((1, "key", (240, 50)), (2, "candy", (10, 50))):
+            assert rt.spatial.record_object_sighting(
+                "robot-01",
+                ObjectEvidence(
+                    robot_id="robot-01", label=label, source="camera_seen",
+                    seen_at_wall_s=time.time() - 4.0,
+                    receipt_us=base_us - 3_000_000, captured_us=base_us - 3_000_000,
+                    origin_id=st.origin_id, epoch=st.epoch,
+                    anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                    camera_boot=st.camera_boot, host_boot_id=rt.spatial.host_boot_id,
+                    camera_grant=settings.camera_consent_generation,
+                    frame_seq=seq, floor_mm=floor_mm,
+                    projection_qualified=True, confidence=0.9,
+                ),
+            )
+        _, _, key_search = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="key", now_us=base_us,
+        )
+        _, _, candy_search = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="candy", now_us=base_us,
+        )
+        assert key_search is not None and key_search.viewpoint_id == "a-east"
+        assert candy_search is not None and candy_search.viewpoint_id == "z-west"
+    finally:
+        await rt.close()
