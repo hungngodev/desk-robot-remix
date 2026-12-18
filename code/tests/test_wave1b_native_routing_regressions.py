@@ -210,7 +210,7 @@ def test_addressed_prefix_stripping_recall_and_visual_followups(intents_mod, nat
     session._robot_name = "Pip"
     session._fleet_pet_names = ("Pip", "Dot")
     session._tool_dialogue = deque(
-        [(time.monotonic(), "Look at the mug", "I see a mug.")], maxlen=4,
+        [(time.monotonic(), "Look at the mug", "I see a mug.", "Look at the mug")], maxlen=4,
     )
     assert session._queue_readonly_tool({
         "item_id": "followup-1",

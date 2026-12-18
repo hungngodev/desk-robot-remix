@@ -1929,7 +1929,7 @@ async def test_native_audio_refused_by_mac_speaker_never_sends_stop_or_records_h
     conn.client_is_speaking = True  # This belongs to the Mac lease, not native.
     session._tool_audio_response_id = "tool_unclaimed"
     session._tool_reply_pending["tool_unclaimed"] = (
-        0, "Where is my key?", "I can see a key.",
+        0, "Where is my key?", "I can see a key.", "",
     )
 
     class Encoder:
@@ -4771,13 +4771,13 @@ async def test_native_completed_head_audio_enqueues_only_source_labeled_sent_tex
     )
     session._live_transcript_enabled = True
     session._tool_reply_pending["tool_1"] = (
-        0, "What can you see?", "I can see a mug",
+        0, "What can you see?", "I can see a mug", "",
     )
     assert session._spoken_queue.empty()
     session._tool_audio_sent("tool_1", 1)  # Unsent old generation
     assert session._spoken_queue.empty()
     session._tool_reply_pending["tool_2"] = (
-        0, "What can you see?", "I can see a mug",
+        0, "What can you see?", "I can see a mug", "",
     )
     session._tool_audio_sent("tool_2", 0)  # Caller does this after STOP
     event_id, text, stamp_us = session._spoken_queue.get_nowait()
@@ -5396,14 +5396,14 @@ def test_native_turn_cleanup_preserves_dialogue_but_clears_old_tool_claims(
         conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
         model="openbmb/MiniCPM-o-4_5", token="p" * 32,
     )
-    prior = (module.time.monotonic(), "What is on the desk?", "A mug.")
+    prior = (module.time.monotonic(), "What is on the desk?", "A mug.", "")
     session._tool_dialogue.append(prior)
     session._readonly_requests.add(("look", "What is on the desk?"))
     session._readonly_queue.put_nowait(("look", {}, 0, 0))
     session._tool_speech_turn = (0, 0)
     session._tool_answer_started_turn = (0, 0)
     session._tool_audio_response_id = "tool_previous"
-    session._tool_reply_pending["tool_previous"] = (0, "Q", "A")
+    session._tool_reply_pending["tool_previous"] = (0, "Q", "A", "")
     session._native_output_words["native_previous"] = {"spoken": "A mug."}
     session._last_human_transcript = "What is on the desk?"
     session._tool_question = "What is on the desk?"
@@ -5451,7 +5451,7 @@ async def test_native_tool_worker_releases_speaker_if_no_audio_was_queued(
         return [{"source": "authenticated_xiao_camera_and_local_vlm",
                  "observed": "blue mug"}] if facts else []
 
-    async def say(http, transcript, results, epoch, turn):
+    async def say(http, transcript, results, epoch, turn, *, visual_target):
         assert results and transcript == "Look at the mug"
         if audio_enqueued:
             session._tool_audio_response_id = "tool_actual_audio"
@@ -5501,7 +5501,7 @@ async def test_stale_response_done_does_not_split_new_grounded_tool_speech(
     session._tool_speech_turn = (0, 0)
     session._tool_audio_response_id = "tool_new"
     session._tool_reply_pending["tool_new"] = (
-        0, "What color is the mug?", "The mug appears blue.",
+        0, "What color is the mug?", "The mug appears blue.", "",
     )
 
     class Encoder:
@@ -5571,7 +5571,7 @@ async def test_native_tts_start_stop_without_opus_never_writes_spoken_history(
     session._tool_speech_turn = (0, 0)
     session._tool_audio_response_id = "tool_no_audio"
     session._tool_reply_pending["tool_no_audio"] = (
-        0, "What is there?", "I can see a mug",
+        0, "What is there?", "I can see a mug", "",
     )
 
     class Encoder:
@@ -5641,7 +5641,7 @@ async def test_native_response_replacement_retires_dequeued_pcm(
     if owner == "tool":
         session._tool_audio_response_id = "old"
         session._tool_speech_turn = (0, 0)
-        session._tool_reply_pending["old"] = (0, "Tell me something", "Original answer")
+        session._tool_reply_pending["old"] = (0, "Tell me something", "Original answer", "")
 
     class Encoder:
         def __init__(self, *args):
@@ -5794,7 +5794,7 @@ async def test_new_native_response_stops_old_decoder_before_next_start(
     session._tool_speech_turn = (0, 0)
     session._tool_audio_response_id = "tool_next"
     session._tool_reply_pending["tool_next"] = (
-        0, "What is on the desk?", "A blue mug appears on the desk.",
+        0, "What is on the desk?", "A blue mug appears on the desk.", "",
     )
 
     class Encoder:
@@ -5859,7 +5859,7 @@ async def test_new_native_response_refuses_start_when_prior_stop_failed(
     session.wire.response_id = "native_prior"
     session._tool_audio_response_id = "tool_next"
     session._tool_reply_pending["tool_next"] = (
-        0, "What color is it?", "Probably blue.",
+        0, "What color is it?", "Probably blue.", "",
     )
 
     class Encoder:
@@ -5986,7 +5986,7 @@ async def test_native_tool_dialogue_only_remembers_sent_uninterrupted_audio(
     ))
     session._tool_audio_response_id = "tool_verified_send"
     session._tool_reply_pending["tool_verified_send"] = (
-        0, "Where is the blue mug?", "I think it is beside the key.",
+        0, "Where is the blue mug?", "I think it is beside the key.", "Where is the blue mug?",
     )
     sent_states = []
     opus_sent = []
@@ -6008,6 +6008,7 @@ async def test_native_tool_dialogue_only_remembers_sent_uninterrupted_audio(
                 await asyncio.sleep(.005)
         assert sent_states == [("start", 0), ("stop", 0)]
         assert opus_sent
+        assert session._tool_dialogue[-1][3] == "Where is the blue mug?"
         assert "Where is the blue mug?" in session._tool_dialogue_context(
             module.time.monotonic()
         )
@@ -6021,33 +6022,16 @@ async def test_native_tool_dialogue_only_remembers_sent_uninterrupted_audio(
 
     # A pending reply interrupted before its TTS STOP cannot become history.
     session._tool_reply_pending["tool_interrupted"] = (
-        0, "What happened?", "I saw something.",
+        0, "What happened?", "I saw something.", "",
     )
     session._generation += 1
     session._tool_audio_sent("tool_interrupted", 0)
     assert len(session._tool_dialogue) == 1
 
 
-@pytest.mark.parametrize(("length", "sent", "barge"), [
-    (133, True, False), (137, True, False), (137, True, True), (137, False, False),
-    (200, True, False), (201, True, False), (280, True, False), (281, True, False),
-])
-async def test_previous_answer_is_whole_in_next_tool_request(
-    native_sensor_speech, monkeypatch, length, sent, barge,
-):
-    from unittest.mock import AsyncMock, Mock
+async def _play_queued_tool(session, monkeypatch, *, sent):
+    from unittest.mock import AsyncMock
 
-    make_session, make_http, clock, _ = native_sensor_speech
-    session = make_session()
-    answer = (
-        "The red key ring looks like it's sitting on the far left side of the oak desk "
-        "beside the blue notebook, just above the drawer labeled 12."
-    )
-    answer = answer.replace("far ", "") if length == 133 else answer.rjust(length, "X")
-    question = "Look at my desk and read the drawer number under the red key ring."
-    facts = [{"source": "local_camera_model_guess", "interpretation_not_proof": answer}]
-    await session._speak_tool_results(make_http(answer), question, facts, 0, 0)
-    assert not session.outgoing.empty() and not session._tool_dialogue
     monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
         Encoder=lambda *_: SimpleNamespace(encode=lambda *_: b"opus"), APPLICATION_AUDIO="audio",
     ))
@@ -6062,6 +6046,29 @@ async def test_previous_answer_is_whole_in_next_tool_request(
         await asyncio.gather(player, return_exceptions=True)
     session._send_device_opus.assert_awaited()
     assert session.native_tool_audio_sent == int(sent)
+
+
+@pytest.mark.parametrize(("length", "sent", "barge"), [
+    (133, True, False), (137, True, False), (137, True, True), (137, False, False),
+    (200, True, False), (201, True, False), (280, True, False), (281, True, False),
+])
+async def test_previous_answer_is_whole_in_next_tool_request(
+    native_sensor_speech, monkeypatch, length, sent, barge,
+):
+    from unittest.mock import Mock
+
+    make_session, make_http, clock, _ = native_sensor_speech
+    session = make_session()
+    answer = (
+        "The red key ring looks like it's sitting on the far left side of the oak desk "
+        "beside the blue notebook, just above the drawer labeled 12."
+    )
+    answer = answer.replace("far ", "") if length == 133 else answer.rjust(length, "X")
+    question = "Look at my desk and read the drawer number under the red key ring."
+    facts = [{"source": "local_camera_model_guess", "interpretation_not_proof": answer}]
+    await session._speak_tool_results(make_http(answer), question, facts, 0, 0)
+    assert not session.outgoing.empty() and not session._tool_dialogue
+    await _play_queued_tool(session, monkeypatch, sent=sent)
     if barge:
         await session._invalidate_head_first()
     else:
@@ -6092,22 +6099,22 @@ def test_previous_exchanges_fit_as_complete_fields(native_sensor_speech):
     now = clock[0]
     history = session._tool_dialogue
     question = "Look again. What does the drawer label say?"
-    history.append((now, "Earlier?", "First"))
-    history.append((now, question, "Drawer 12"))
+    history.append((now, "Earlier?", "First", ""))
+    history.append((now, question, "Drawer 12", ""))
     extra = 490 - len(session._tool_dialogue_context(now))
-    history[0] = (now, "Earlier?", "First" + "X" * extra)
+    history[0] = (now, "Earlier?", "First" + "X" * extra, "")
     both = session._tool_dialogue_context(now)
     assert len(both) == 490 and both.index("First") < both.index("Drawer 12")
-    history[-1] = (now, question, "Drawer 123")
+    history[-1] = (now, question, "Drawer 123", "")
     current = session._tool_dialogue_context(now)
     assert "Earlier?" not in current and question in current and current.endswith("Drawer 123")
-    history[-1] = (now, "Q" * 180, "A" * 278 + "12")
+    history[-1] = (now, "Q" * 180, "A" * 278 + "12", "")
     answer_only = session._tool_dialogue_context(now)
     assert "Earlier?" not in answer_only and "Q" not in answer_only
     assert "playback unverified" in answer_only and answer_only.endswith(history[-1][2])
 
 
-@pytest.mark.parametrize("spoken", ["Hello from the robot.", "A" * 278 + "12", "A" * 279 + "12"])
+@pytest.mark.parametrize("spoken", ["", "Hello from the robot.", "A" * 278 + "12", "A" * 279 + "12"])
 async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
     native, monkeypatch, spoken,
 ):
@@ -6121,6 +6128,8 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
     )
     session.connected = True
     session._last_human_transcript = "Tell me something interesting"
+    session._live_transcript_enabled = True
+    session._tool_dialogue.append((module.time.monotonic(), "Look at it", "", "Look at it"))
     class Encoder:
         def __init__(self, rate, ch, mode):
             assert (rate, ch, mode) == (16000, 1, "audio")
@@ -6149,12 +6158,16 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
         {"type": "response.output_audio_transcript.delta",
          "response_id": "native_1", "delta": spoken[:-1]},
         {"type": "response.output_audio_transcript.delta",
-         "response_id": "native_1", "delta": spoken[-1]},
+         "response_id": "native_1", "delta": spoken[-1:]},
         {"type": "response.output_audio.delta", "response_id": "native_1",
          "format": "pcm16", "sample_rate_hz": 24000,
          "delta": pcm, "metadata": {"epoch": 0}},
         {"type": "response.done", "response_id": "native_1"},
     ]
+    if not spoken:
+        events = [event for event in events if event["type"] not in {
+            "response.output_text.delta", "response.output_audio_transcript.delta",
+        }]
     class ModelSocket:
         def __aiter__(self):
             async def incoming():
@@ -6166,17 +6179,20 @@ async def test_native_duplex_speech_text_enters_dialogue_only_after_opus_stop(
             return incoming()
     session._socket = ModelSocket()
     await session._receive_model()
-    assert not session._tool_dialogue
+    assert len(session._tool_dialogue) == 1
     playing = asyncio.create_task(session._play())
     try:
         async with asyncio.timeout(1):
-            while not session._tool_dialogue:
+            while len(session._tool_dialogue) == 1:
                 await asyncio.sleep(.005)
+        assert not session._queue_readonly_tool({
+            "item_id": "new", "transcript": "What about the other one?",
+        })
         assert states == ["start", "stop"]
         assert packets
         message = session._tool_dialogue_context(module.time.monotonic())
-        assert "Tell me something interesting" in message
-        if len(spoken) <= 280:
+        assert ("Tell me something interesting" in message) is bool(spoken)
+        if 0 < len(spoken) <= 280:
             assert message.endswith(spoken)
         else:
             assert "no matching spoken transcript" in message and "AAA" not in message
@@ -6246,7 +6262,7 @@ async def test_native_sensor_exclusion_in_answer(
     session._robot_name = "Pip"
     if followup:
         session._tool_reply_pending["tool_prior"] = (
-            0, "Check your battery.", "I can't read the battery.",
+            0, "Check your battery.", "I can't read the battery.", "",
         )
         session._tool_audio_sent("tool_prior", 0)
         session._advance_human_turn()
@@ -6428,7 +6444,7 @@ async def test_new_human_tool_turn_cancels_stalled_old_model_speech_http(
             next_tool.set()
         return [{"source": "mac_readonly", "route": entries[0][0]}]
 
-    async def fake_speech(http, question, facts, epoch, request_turn):
+    async def fake_speech(http, question, facts, epoch, request_turn, *, visual_target):
         if (epoch, request_turn) == (0, 0):
             entered_chat.set()
             try:
@@ -6524,6 +6540,8 @@ async def test_failed_tool_speech_releases_native_floor_without_duplicate(
         ("Look at the mug on my desk", 5, "What about that?", True),
         ("Look at the mug on my desk", 5, "Can you drive over there?", False),
         ("Look at the mug on my desk", 60, "What about the one beside it?", False),
+        ("Look at the mug in " + "X" * 78 + "drawer 12", 5, "And the other one?", True),
+        ("Look at the mug in " + "X" * 170 + "drawer 12", 5, "And the other one?", False),
         ("Check your battery", 5, "What about the one beside it?", False),
         ("", 0, "What about the one beside it?", False),
     ],
@@ -6544,7 +6562,7 @@ def test_native_visual_followup_uses_only_prior_real_sent_visual_question(
     if previous_question:
         session._tool_dialogue.append((
             module.time.monotonic() - seconds_old,
-            previous_question, "",  # valid audio sent, no returned text
+            previous_question, "", previous_question if previous_question.startswith("Look") else "",
         ))
     event = {
         "item_id": "fresh_second_turn",
@@ -6555,12 +6573,92 @@ def test_native_visual_followup_uses_only_prior_real_sent_visual_question(
         route, payload, epoch, turn = session._readonly_queue.get_nowait()
         assert route == "look"
         assert "Prior completed user visual question:" in payload["question"]
-        assert "Look at the mug" in payload["question"]
+        assert previous_question in payload["question"]
         assert followup in payload["question"]
         assert epoch == session._generation and turn == session._readonly_turn
         assert len(payload["question"]) <= 280
     else:
         assert session._readonly_queue.empty()
+
+
+@pytest.mark.parametrize("questions,answer,target", [
+    (["Check the battery and look at the key"], "A key.", "key"),
+    (["Look at the key and check the battery"], "A key.", "key"),
+    (["Look at the key"], "A key.", "key"),
+    (["Look at the key"], "I can't tell from my camera right now.", None),
+    (["Check the battery and look at the key"], "", None),
+    (["What did I tell you about my two dogs?"], "", None),
+    (["And the other one?"], "Another mug.", "mug"),
+    (["And the other one?", "Look at the key"], "A key.", None),
+    (["Look at the key", "And the other one?"], "A key.", None),
+])
+async def test_visual_followup_uses_the_last_sent_grounded_look(
+    native, native_sensor_speech, monkeypatch, questions, answer, target,
+):
+    from contextlib import asynccontextmanager
+
+    module, _ = native
+    make_session, make_http, clock, _ = native_sensor_speech
+    session = make_session()
+    session._live_transcript_enabled = session._memory_tools_enabled = True
+    session._tool_dialogue.append((clock[0] - 1, "Look at the mug", "A mug.", "Look at the mug"))
+    for i, question in enumerate(questions):
+        session._asr_item_turns[str(i)] = (0, 0)
+        await session._receive_asr({"item_id": str(i), "transcript": question})
+    looks = []
+
+    async def read(conn, route, payload):
+        if route == "look":
+            looks.append(payload["question"])
+            return {"robot_id": "robot-01", "source": "authenticated_xiao_camera_and_local_vlm",
+                    "answer": answer}
+        if route == "voice-context":
+            return {"robot_id": "robot-01", "private_memory_generation": 7, "matched": True,
+                    "memories": [{"summary": "You have two dogs."}]}
+        assert route == "power-status"
+        return {"robot_id": "robot-01", "source": "wroom_aux_fuel_gauge_raw_unqualified",
+                "gauge_available": False}
+
+    async def scene(info):
+        info.update(memory_tools_enabled=True, private_memory_generation=7)
+
+    queued = asyncio.Event()
+
+    @asynccontextmanager
+    async def chat():
+        yield make_http("All right.", scene=scene)
+        queued.set()
+
+    await _patch_plugins_tools(monkeypatch, read)
+    monkeypatch.setattr(module.aiohttp, "ClientSession", chat)
+    worker = asyncio.create_task(session._readonly_tool_worker())
+    try:
+        await asyncio.wait_for(queued.wait(), 2)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    assert len(session._tool_dialogue) == 1 and not session.outgoing.empty()
+    await _play_queued_tool(session, monkeypatch, sent=True)
+    assert len(session._tool_dialogue) == 2
+    if len(questions) > 1:
+        assert len(looks) == 1 and "mug" in looks[0] and "key" in looks[0]
+
+    session._advance_human_turn()
+    followup = "What about the other one?"
+    event = {"item_id": "next", "transcript": followup}
+    assert session._queue_readonly_tool(event) is bool(target)
+    if target:
+        route, payload, *_ = session._readonly_queue.get_nowait()
+        assert route == "look" and session._readonly_queue.empty()
+        prompt = payload["question"].casefold()
+        assert target in prompt and followup.casefold() in prompt
+        assert "battery" not in prompt and ("mug" in prompt) == (target == "mug")
+        assert prompt.count("prior completed") == 1
+    else:
+        assert session._readonly_queue.empty()
+        assert session._queue_readonly_tool({
+            "item_id": "new", "transcript": "Look at the key again",
+        })
 
 
 def test_audio_only_tool_reply_retains_question_without_faking_spoken_words(native):
@@ -6572,7 +6670,7 @@ def test_audio_only_tool_reply_retains_question_without_faking_spoken_words(nati
         model="openbmb/MiniCPM-o-4_5", token="p" * 32,
     )
     session._tool_reply_pending["tool_audio_only"] = (
-        0, "Look at the blue mug", "",
+        0, "Look at the blue mug", "", "Look at the blue mug",
     )
     session._tool_audio_sent("tool_audio_only", 0)
     context = session._tool_dialogue_context(module.time.monotonic())
@@ -6746,7 +6844,7 @@ async def test_native_worker_freezes_reads_before_preparing_the_only_reply(
         assert calls == ["look"] and len(prompts) == 1
         assert session.native_tool_audio_queued == 1 and session.native_tool_speech_errors == 0
         assert list(session._tool_reply_pending.values()) == [
-            (0, "Look at my desk", "Possibly a blue cup"),
+            (0, "Look at my desk", "Possibly a blue cup", "Look at my desk"),
         ]
         session._advance_human_turn()
         assert late("next", "Check your battery")
@@ -10775,7 +10873,7 @@ async def test_native_readonly_queue_overflow_speaks_limitation_not_partial_answ
         assert len(entries) == 3
         return [{"source": "legitimate_first_tool", "available": True}]
 
-    async def fake_speak(http, question, facts, epoch, request_turn):
+    async def fake_speak(http, question, facts, epoch, request_turn, *, visual_target):
         spoken.extend(facts)
         finished.set()
 
@@ -11117,9 +11215,9 @@ async def test_native_private_revision_fences_unrelated_tool_dialogue(
     session._private_memory_generation = 12
     session._tool_speech_turn = (0, 1)
     session._tool_dialogue.append(
-        (module.time.monotonic(), "My secret?", "The secret is red.")
+        (module.time.monotonic(), "My secret?", "The secret is red.", "")
     )
-    session._tool_reply_pending["old"] = (0, "secret", "red")
+    session._tool_reply_pending["old"] = (0, "secret", "red", "")
     session._native_output_words["old"] = {"spoken": "red"}
 
     class Reply:
@@ -11179,7 +11277,7 @@ async def test_native_periodic_context_retires_model_on_private_edit(
     session._memory_tools_enabled = True
     session._private_memory_generation = 23
     session._tool_dialogue.append(
-        (module.time.monotonic(), "Recall?", "Private deleted preference")
+        (module.time.monotonic(), "Recall?", "Private deleted preference", "")
     )
 
     class Reply:
@@ -11908,7 +12006,7 @@ def test_native_withdrawal_cannot_fall_through_to_readonly_planner(native, spoke
     )
     session._live_transcript_enabled = True
     session._tool_dialogue.append((
-        module.time.monotonic(), "Look at the mug on my desk", "",
+        module.time.monotonic(), "Look at the mug on my desk", "", "Look at the mug on my desk",
     ))
     assert not session._queue_readonly_tool({
         "item_id": "withdrawn_read", "transcript": spoken,
@@ -12924,7 +13022,7 @@ async def test_native_battery_at_final_scene_check(
                     "stale_reading_discarded": True} in facts
             assert "78.5" not in json.dumps(facts) and "3980" not in json.dumps(facts)
         assert session.native_tool_audio_queued == 1 and session.native_tool_speech_errors == 0
-        assert list(session._tool_reply_pending.values()) == [(1, question, reply)]
+        assert list(session._tool_reply_pending.values()) == [(1, question, reply, "")]
     finally:
         resume.set()
         worker.cancel()
