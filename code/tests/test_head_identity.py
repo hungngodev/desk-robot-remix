@@ -20,6 +20,12 @@ def test_all_five_heads_resolve_distinct_credentials():
         HEAD_CONFIG.robot_token_env(config, "robot-06")
 
 
+def test_private_fleet_selects_the_configured_credential_name(tmp_path):
+    private = tmp_path / "local.toml"
+    private.write_text('[[robots]]\nid="robot-01"\ntoken_env="CUSTOM_HEAD_TOKEN"\n')
+    assert HEAD_CONFIG.robot_token_env(private, "robot-01") == "CUSTOM_HEAD_TOKEN"
+
+
 def test_shared_or_malformed_credential_names_are_rejected(tmp_path):
     config = tmp_path / "robots.toml"
     config.write_text(

@@ -232,6 +232,12 @@ def test_head_preparation_must_succeed_before_build(tmp_path, guide, boards):
         assert calls[-1] == f"scripts/build_head.sh --board {board}{suffix}"
         if private:
             steps = ([] if board == "sense" else ["run"]) + ["firmware/head/private_config.py"]
+            for call in calls[:-1]:
+                args = shlex.split(call)
+                assert args.count("--config") == 1
+                assert args[args.index("--config") + 1] == "config/local.toml"
+                if args[0] == "run":
+                    assert args.index("--config") < args.index("secrets")
         else:
             steps = ["scripts/restore_upstreams.py", "firmware/head/install_overlay.py"]
         assert [call.split()[0] for call in calls[:-1]] == steps

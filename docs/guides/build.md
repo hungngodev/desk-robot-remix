@@ -453,18 +453,19 @@ CLI, pass it before the subcommand for both credential creation and subsequent
 commands. Relative paths supplied explicitly are relative to the invoking shell;
 repository-owned build assets remain anchored to the source tree.
 
-For private local-server settings, after generating `config/local.env`:
+Complete [local AI setup](local-ai.md) first. Use the Mac's private
+`config/local.toml` to add missing credentials and configure the head:
 
 ```sh
-uv run desk-robot --config config/fleet.example.toml secrets --add-missing &&
-python3 firmware/head/private_config.py --board modular --robot robot-01 --server-ip MAC_LAN_IP &&
+uv run desk-robot --config config/local.toml secrets --add-missing &&
+python3 firmware/head/private_config.py --board modular --config config/local.toml --robot robot-01 --server-ip MAC_LAN_IP &&
 bash scripts/build_head.sh --board modular --private
 ```
 
 Replace `MAC_LAN_IP` with the Mac's reachable IPv4 address. Select robot-01
-through robot-05 from the same fleet configuration used by the Mac; pass
-`--config config/local.toml` once real identities are configured. Keep private settings/binaries in the ignored build
-directory. Real wake-word, audio, camera, OLED address/orientation and UART must
+through robot-05 from the same fleet configuration used by the Mac. Keep
+private settings and binaries in the ignored build directory.
+Real wake-word, audio, camera, OLED address/orientation and UART must
 still be tested. The default SH1106 UI shows emotion symbols/text; smooth moving
 eyes are a later animation adapter.
 
@@ -492,11 +493,12 @@ files; preserve any local edits first. Upstream clones remain separate.
 
 The verification build has an empty bridge token, so movement/HTTP controls are
 disabled. It is a compile check, not ready-to-use personalized firmware.
-For a real head, prepare private settings after generating `config/local.env`:
+For a real head, complete [local AI setup](local-ai.md) first. Use the Mac's
+private `config/local.toml` to add missing credentials and configure the head:
 
 ```sh
-uv run desk-robot --config config/fleet.example.toml secrets --add-missing &&
-python3 firmware/head/private_config.py --board cores3 --robot robot-01 --server-ip MAC_LAN_IP &&
+uv run desk-robot --config config/local.toml secrets --add-missing &&
+python3 firmware/head/private_config.py --board cores3 --config config/local.toml --robot robot-01 --server-ip MAC_LAN_IP &&
 bash scripts/build_head.sh --board cores3 --private
 ```
 
