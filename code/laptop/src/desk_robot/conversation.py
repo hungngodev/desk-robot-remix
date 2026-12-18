@@ -476,7 +476,9 @@ class Conversation:
             )
             if age is not None and age <= 30:
                 message = history[index]
-                if message["role"] == "assistant" and " ".join(message["content"].split()) == text:
+                if message["role"] == "assistant" and unicodedata.normalize(
+                    "NFC", " ".join(message["content"].split())
+                ) == unicodedata.normalize("NFC", text):
                     return True
         return False
 

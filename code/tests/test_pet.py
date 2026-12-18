@@ -7047,6 +7047,7 @@ async def test_proactive_source_prompt_does_not_claim_sensor_is_camera(fleet, tm
 @pytest.mark.parametrize("case", [
     "first", "second", "tap", "peer", "different", "exact_boundary", "expired", "sleep",
     "eof_first", "eof_second", "delete", "sharing_revoked", "camera_revoked", "room", "unsent", "requested",
+    "vi_nfd_candidate", "vi_nfd_history", "vi_different_accent",
 ])
 async def test_optional_tap_after_own_group_line_without_private_retrieval(
     settings, tokens, monkeypatch, case,
@@ -7063,6 +7064,14 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
     candidate = b if rid == ids[1] or case == "peer" else a
     if case == "different":
         candidate = "Want to play a guessing game now?"
+    elif case.startswith("vi_"):
+        a = candidate = "Mình đến Huế với bà nhé?"
+        if case == "vi_nfd_candidate":
+            candidate = unicodedata.normalize("NFD", a)
+        elif case == "vi_nfd_history":
+            a = unicodedata.normalize("NFD", a)
+        else:
+            candidate = a.replace("bà", "ba")
     replies = iter([a, b, a, b])
     decisions = []
 
@@ -7153,6 +7162,8 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
                 0 if case == "unsent" else 2 if case == "requested" else 1
             )
             assert not any(hub.spoken_history.values())
+            if case == "vi_nfd_history":
+                assert {"role": "assistant", "content": a} in group.histories[rid]
             if case == "room":
                 assert not group.histories
             if case == "delete":
@@ -7167,12 +7178,17 @@ async def test_optional_tap_after_own_group_line_without_private_retrieval(
                 settings.voice_vision_tools_enabled = True
 
         before = list(group.speaker.spoken)
-        elapsed = 30.0 if case == "exact_boundary" else 30.001 if case == "expired" else 12.3
+        elapsed = 30.0 if case in {"exact_boundary", "vi_nfd_candidate"} else (
+            30.001 if case == "expired" else 12.3
+        )
         now += elapsed
         continuous += 30.001 if case == "sleep" else elapsed
         await touch(2 if case == "tap" else 1)
         assert len(decisions) == (2 if case == "tap" else 1)
-        if case in {"first", "second", "tap", "exact_boundary", "requested", "eof_second"}:
+        if case in {
+            "first", "second", "tap", "exact_boundary", "requested", "eof_second",
+            "vi_nfd_candidate", "vi_nfd_history",
+        }:
             assert group.speaker.spoken == before
             assert state.last_initiative_suppression == "repetitive_spontaneous_reply"
         else:
