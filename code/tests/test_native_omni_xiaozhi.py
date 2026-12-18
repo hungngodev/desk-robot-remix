@@ -6093,6 +6093,36 @@ async def test_previous_answer_is_whole_in_next_tool_request(
         assert not session._tool_dialogue_context(clock[0] + 45.01)
 
 
+@pytest.mark.parametrize("length", [180, 181])
+async def test_sent_visual_question_never_quotes_drawer_12_as_1(
+    native_sensor_speech, monkeypatch, length,
+):
+    make_session, make_http, clock, _ = native_sensor_speech
+    session = make_session()
+    session._live_transcript_enabled = True
+    mug = "Look at the mug " + "M" * 130
+    session._tool_dialogue.append((clock[0] - 1, mug, "A mug.", mug))
+    question = "Look at " + "X" * (length - 18) + " drawer 12"
+    answer = "A green key."
+    facts = [{"source": "local_camera_model_guess", "interpretation_not_proof": answer}]
+    await session._speak_tool_results(
+        make_http(answer), question, facts, 0, 0, visual_target=question,
+    )
+    await _play_queued_tool(session, monkeypatch, sent=True)
+    context = session._tool_dialogue_context(clock[0])
+    assert context.endswith("My earlier audio was sent (playback unverified): " + answer)
+    assert "mug" not in context
+    if length == 180:
+        assert question in context
+    else:
+        assert "Earlier user question" not in context
+
+    session._advance_human_turn()
+    assert session._queue_readonly_tool({"item_id": "next", "transcript": "And the other one?"})
+    route, payload, *_ = session._readonly_queue.get_nowait()
+    assert route == "look" and question in payload["question"] and session._readonly_queue.empty()
+
+
 def test_previous_exchanges_fit_as_complete_fields(native_sensor_speech):
     make_session, _, clock, _ = native_sensor_speech
     session = make_session()

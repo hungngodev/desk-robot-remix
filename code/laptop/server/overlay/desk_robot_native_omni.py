@@ -1894,20 +1894,20 @@ class NativeOmniSession:
     def _tool_dialogue_context(self, now: float) -> str:
         """Only genuinely transmitted previous output from this session."""
         items = [
-            (question, said)
-            for timestamp, question, said, _ in self._tool_dialogue
+            (question, said, target)
+            for timestamp, question, said, target in self._tool_dialogue
             if 0 <= now - timestamp <= 45
         ]
         dialogue = ""
-        for question, said in reversed(items[-2:]):
+        for question, said, target in reversed(items[-2:]):
             reply = (
                 f"My earlier audio was sent (playback unverified): {said}"
                 if said else "Audio was sent, but no matching spoken transcript was returned."
             )
             pair = f"Earlier user question (model ASR): {question}\n{reply}" if question else reply
             candidate = f"{pair}\n{dialogue}" if dialogue else pair
-            if len(candidate) > 490:
-                # Replies are bounded to 280. Never turn drawer 12 into drawer 1.
+            if (target and not question) or len(candidate) > 490:
+                # Never substitute an older question for an omitted visual one.
                 return dialogue or reply
             dialogue = candidate
         return dialogue
@@ -2112,7 +2112,7 @@ class NativeOmniSession:
             # returns valid audio but omits a text choice. Never fabricate
             # a spoken transcript from a WAV payload.
             self._tool_reply_pending[response_id] = (
-                epoch, transcript[:180],
+                epoch, "" if visual_target and len(transcript) > 180 else transcript[:180],
                 " ".join(generated_text.split())
                 if 1 <= len(generated_text) <= 280 else "",
                 visual_target,
