@@ -37,22 +37,10 @@ def tools(monkeypatch):
     return module, head
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route,payload", [("status", None), ("stop", None),
-                                           ("pickup", {"target": "key"})])
-@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400", "-1e400", "1.25"])
-async def test_tool_receipt_requires_finite_json(tools, monkeypatch, route, payload, number):
+async def _call_with_receipt(tools, monkeypatch, route, payload, body):
     module, head = tools
     original = httpx.AsyncClient
     calls = []
-    receipt = {"robot_id": "robot-01"}
-    if route == "stop":
-        receipt.update(ok=True, reply="OK halt")
-    elif route == "pickup":
-        receipt.update(id="job-01", kind="pickup", state="succeeded")
-    # A nested number must remain finite even inside a real route receipt.
-    receipt["result" if route == "pickup" else "observations"] = {"value": "NUMBER"}
-    body = json.dumps(receipt).replace('"NUMBER"', number)
 
     def handler(request):
         calls.append(request)
@@ -64,10 +52,47 @@ async def test_tool_receipt_requires_finite_json(tools, monkeypatch, route, payl
     monkeypatch.setattr(module.httpx, "AsyncClient", client_factory)
     result = await module.call(head, route, payload)
     assert len(calls) == 1
+    return result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route,payload", [("status", None), ("stop", None),
+                                           ("pickup", {"target": "key"})])
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400", "-1e400", "1.25"])
+async def test_tool_receipt_requires_finite_json(tools, monkeypatch, route, payload, number):
+    receipt = {"robot_id": "robot-01"}
+    if route == "stop":
+        receipt.update(ok=True, reply="OK halt")
+    elif route == "pickup":
+        receipt.update(id="job-01", kind="pickup", state="succeeded")
+    # A nested number must remain finite even inside a real route receipt.
+    receipt["result" if route == "pickup" else "observations"] = {"value": "NUMBER"}
+    body = json.dumps(receipt).replace('"NUMBER"', number)
+    result = await _call_with_receipt(tools, monkeypatch, route, payload, body)
     if number == "1.25":
         assert result == json.loads(body)
     else:
         assert result == {"error": "Malformed robot Mac tool response", "retried": False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    '"label":"blue","label":"green"',
+    '"label":"green","label":"blue"',
+    '"label":"blue","label":"blue"',
+    r'"label":"blue","labe\u006c":"green"',
+    '"observations":[{"label":"blue","label":"green"}]',
+])
+async def test_tool_receipt_rejects_repeated_fields(tools, monkeypatch, fields):
+    body = '{"robot_id":"robot-01",' + fields + '}'
+    result = await _call_with_receipt(tools, monkeypatch, "status", None, body)
+    assert result == {"error": "Malformed robot Mac tool response", "retried": False}
+
+
+@pytest.mark.asyncio
+async def test_tool_receipt_allows_matching_fields_in_separate_objects(tools, monkeypatch):
+    body = '{"robot_id":"robot-01","observations":[{"label":"blue"},{"label":"green"}]}'
+    assert await _call_with_receipt(tools, monkeypatch, "status", None, body) == json.loads(body)
 
 
 @pytest.mark.asyncio

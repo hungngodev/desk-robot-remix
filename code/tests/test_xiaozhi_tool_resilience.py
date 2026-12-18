@@ -1118,7 +1118,7 @@ def test_terminal_pickup_receipt_keeps_progress_not_raw_diagnostics(bridge_tools
     job = Job("one", "robot-01", "pickup", state="failed",
               error=reason + suffix, events=[progress, reason])
     payload = {"available": True, **job.data()}
-    response = SimpleNamespace(status_code=200, json=lambda: payload)
+    response = httpx.Response(200, json=payload)
     result = bridge_tools._format_receipt(response, "latest-pickup", "robot-01", True)
     legacy = bridge_tools.voice_turn_response(result).result
     assert legacy["state"] == "failed"

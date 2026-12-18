@@ -11,6 +11,8 @@ import types
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -74,21 +76,6 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
     bridge.connections["mac-01"] = connection
     captured = []
 
-    class Response:
-        status_code = 200
-
-        def __init__(self, *, stopped=False):
-            self.stopped = stopped
-
-        def json(self):
-            if self.stopped:
-                return {"robot_id": "robot-01", "ok": True, "reply": "OK halt"}
-            return {
-                "robot_id": "robot-01",
-                "motor_authorized": False,
-                "charging_authorized": False,
-            }
-
     class Client:
         def __init__(self, *, base_url, timeout, trust_env, headers):
             assert base_url == "http://127.0.0.1:8765"
@@ -104,11 +91,17 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
 
         async def get(self, path, *, headers, **_kwargs):
             captured.append(("GET", path, {**self.base_headers, **headers}))
-            return Response()
+            return httpx.Response(200, json={
+                "robot_id": "robot-01",
+                "motor_authorized": False,
+                "charging_authorized": False,
+            })
 
         async def post(self, path, *, headers, **_kwargs):
             captured.append(("POST", path, {**self.base_headers, **headers}))
-            return Response(stopped=True)
+            return httpx.Response(
+                200, json={"robot_id": "robot-01", "ok": True, "reply": "OK halt"}
+            )
 
     monkeypatch.setattr(module.httpx, "AsyncClient", Client)
 

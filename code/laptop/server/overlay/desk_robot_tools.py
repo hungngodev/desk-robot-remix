@@ -15,6 +15,11 @@ from desk_robot_bridge import connections, robot_for_device
 from plugins_func.register import Action, ActionResponse, ToolType, register_function
 
 try:
+    from desk_robot_json_strict import unique_json_pairs
+except ModuleNotFoundError:
+    from desk_robot.json_strict import unique_json_pairs
+
+try:
     from desk_robot_omni_wire import coordinator_base_url
 except ModuleNotFoundError:
     from desk_robot.realtime_omni_protocol import coordinator_base_url
@@ -358,7 +363,7 @@ def _format_receipt(response, route, robot, readonly):
             and len(raw_text.encode("utf-8", errors="ignore")) > _MAX_TOOL_RESPONSE_BYTES):
         return {"error": "Robot Mac tool response exceeds size limit", "retried": False}
     try:
-        result = response.json()
+        result = response.json(object_pairs_hook=unique_json_pairs)
         # Python's decoder accepts NaN/Infinity and overflowing exponents.
         # Never forward nonfinite values, even nested in otherwise valid receipts.
         json.dumps(result, allow_nan=False)
