@@ -1043,6 +1043,29 @@ def test_critical_product_trial_requires_actual_metric_scope_and_counts(gate):
         )
 
 
+@pytest.mark.parametrize("gate", [
+    "xiao_usb_backfeed_diode_and_servo_brownout_trial",
+    "signed_pack_current_three_new_samples_and_chg_mismatch_trial",
+    "battery_pack_ntc_to_charger_ts_thermal_fault_trial",
+])
+def test_missing_extra_phase_value_keeps_other_receipt_diagnostics(gate):
+    row = receipt("system", gate)
+    measurement = row["measurement"]
+    extra = {"name": "extra", "unit": "V", "value": 1, "minimum": 0, "maximum": 2}
+    measurement["quantities"].append(extra)
+    assert release._qualified_gate_measurement(gate, measurement)
+
+    del extra["value"]
+    assert not release._qualified_gate_measurement(gate, measurement)
+    later = "battery_pack_actual_length_and_enclosure_clearance"
+    errors = release.audit_release(
+        {"system": {gate: row, later: {}}}, SHA,
+        lambda _: pytest.fail("invalid receipts need no lookup"),
+    )
+    for invalid in (gate, later):
+        assert f"system.{invalid}: unpinned or generic signoff" in errors
+
+
 @pytest.mark.parametrize("gate,metric", [
     ("sense_speaker_mic_double_talk", "audible_stops_within_500ms_50cm"),
     ("sense_speaker_mic_double_talk", "audible_stops_within_500ms_100cm"),

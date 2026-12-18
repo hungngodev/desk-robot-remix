@@ -465,6 +465,13 @@ def _qualified_trial_gate(gate: str, measurement: dict) -> bool:
     observations = measurement["quantities"]
     if len(observations) < len(specification["quantities"]):
         return False
+    if gate in (
+        "xiao_usb_backfeed_diode_and_servo_brownout_trial",
+        "signed_pack_current_three_new_samples_and_chg_mismatch_trial",
+        "battery_pack_ntc_to_charger_ts_thermal_fault_trial",
+    ) and any("value" not in item for item in observations):
+        return False
+    values = {}
     for name, unit, lower, upper, integer_only in specification["quantities"]:
         matches = [item for item in observations if item.get("name") == name]
         if len(matches) != 1 or matches[0].get("unit") != unit:
@@ -484,8 +491,8 @@ def _qualified_trial_gate(gate: str, measurement: dict) -> bool:
                 or value < lower or (upper is not None and value > upper)
                 or (name in POSITIVE_CLEARANCE_METRICS and value <= 0)):
             return False
+        values[name] = value
     if gate == "xiao_usb_backfeed_diode_and_servo_brownout_trial":
-        values = {item["name"]: item["value"] for item in observations}
         phase_count = sum(values[name] for name in (
             "usb_attach_trials", "usb_detach_trials",
             "cold_start_trials", "loaded_servo_start_trials",
@@ -499,7 +506,6 @@ def _qualified_trial_gate(gate: str, measurement: dict) -> bool:
                 > values["head_3v3_maximum_operating_v"]):
             return False
     if gate == "signed_pack_current_three_new_samples_and_chg_mismatch_trial":
-        values = {item["name"]: item["value"] for item in observations}
         phase_count = sum(values[name] for name in (
             "fresh_charge_pack_samples", "fresh_discharge_pack_samples",
             "fresh_chg_conflict_pack_samples",
@@ -510,7 +516,6 @@ def _qualified_trial_gate(gate: str, measurement: dict) -> bool:
                 > measurement["sample_count"]):
             return False
     if gate == "battery_pack_ntc_to_charger_ts_thermal_fault_trial":
-        values = {item["name"]: item["value"] for item in observations}
         fault_count = sum(values[name] for name in (
             "ts_open_suspends_charge_trials", "ts_short_suspends_charge_trials",
             "cold_ntc_suspends_charge_trials", "hot_ntc_suspends_charge_trials",
