@@ -586,3 +586,95 @@ def test_detector_map_calibration_fence_independent_of_other_identities(changed,
     assert _frame_valid(
         frame, query, owner, now_us=1_000_000, fresh_us=250_000,
     ) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["pre", "post"])
+async def test_slow_provenance_verify_runs_off_loop_and_respects_deadline(phase):
+    """#708: pre/post weights verification does not block the event loop and enforces deadline."""
+    import threading
+    import time
+
+    sha = "a" * 64
+    release = threading.Event()
+    entered = threading.Event()
+
+    class SlowVerifyDetector:
+        def __init__(self):
+            self.verifies = 0
+            self.detects = 0
+
+        def verify_weights_identity(self) -> str:
+            self.verifies += 1
+            should_block = (phase == "pre" and self.verifies == 1) or (
+                phase == "post" and self.verifies == 2
+            )
+            if should_block:
+                entered.set()
+                release.wait(timeout=0.5)
+            return sha
+
+        async def detect(self, _jpeg, _label):
+            self.detects += 1
+            return [Detection("key", 0.95, (4, 4, 14, 14))]
+
+    detector = SlowVerifyDetector()
+    ticks = 0
+    stop_tick = asyncio.Event()
+
+    async def heartbeat():
+        nonlocal ticks
+        while not stop_tick.is_set():
+            ticks += 1
+            await asyncio.sleep(0.005)
+
+    hb = asyncio.create_task(heartbeat())
+    try:
+        result = await inspect(
+            detector, qualified_model_sha256=sha, timeout_s=0.04,
+        )
+    finally:
+        release.set()
+        stop_tick.set()
+        await hb
+    assert entered.is_set()
+    assert ticks >= 2  # Event loop stayed responsive during slow verification.
+    assert result.reason == "inference_timeout"
+    assert result.evidence is None
+    if phase == "pre":
+        assert detector.detects == 0
+    time.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_yolo_verify_weights_async_serializes_with_single_worker_slot(tmp_path):
+    """#708: concurrent verify_weights_async calls fail closed on the single native slot."""
+    import hashlib
+    import threading
+
+    from desk_robot.vision import YoloWorldVision
+
+    weights = tmp_path / "model.pt"
+    weights.write_bytes(b"weights-data")
+    digest = hashlib.sha256(b"weights-data").hexdigest()
+    vision = YoloWorldVision(weights, expected_sha256=digest)
+    entered = threading.Event()
+    release = threading.Event()
+    orig_verify = vision.verify_weights_identity
+
+    def blocking_verify():
+        entered.set()
+        release.wait(timeout=1.0)
+        return orig_verify()
+
+    vision.verify_weights_identity = blocking_verify  # type: ignore[method-assign]
+    try:
+        first = asyncio.create_task(vision.verify_weights_async())
+        await asyncio.to_thread(entered.wait, 1.0)
+        with pytest.raises(RuntimeError, match="busy"):
+            await vision.verify_weights_async()
+        release.set()
+        assert await first == digest
+    finally:
+        release.set()
+        await vision.close()

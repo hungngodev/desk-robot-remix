@@ -189,36 +189,6 @@ async def detect_object_frame(
         return reject("invalid_detection_request")
     if model_qualified is not True:
         return reject("detector_not_qualified")
-    expected_sha256: str | None = (
-        qualified_model_sha256.lower() if qualified_model_sha256 is not None else None
-    )
-    resolved_asset_identity = model_asset_identity or getattr(
-        detector, "runtime_asset_identity", None
-    )
-    verify_weights = getattr(detector, "verify_weights_identity", None)
-    requires_provenance = (
-        isinstance(detector, YoloWorldVision)
-        or qualified_model_sha256 is not None
-        or callable(verify_weights)
-    )
-    verified_sha256: str | None = None
-    if requires_provenance:
-        if not callable(verify_weights) or expected_sha256 is None:
-            return reject("detector_provenance_unverified")
-        try:
-            verified_sha256 = verify_weights()
-        except Exception:
-            return reject("detector_provenance_unverified")
-        if (not _valid_sha256_hex(verified_sha256)
-                or verified_sha256.lower() != expected_sha256):
-            return reject("detector_provenance_unverified")
-        verified_sha256 = verified_sha256.lower()
-        if (
-            model_asset_identity is not None
-            and getattr(detector, "runtime_asset_identity", None)
-            not in (None, model_asset_identity)
-        ):
-            return reject("detector_provenance_unverified")
     if query.cancelled:
         return reject("cancelled")
     if (type(query.created_us) is not int or type(query.deadline_us) is not int
@@ -254,6 +224,7 @@ async def detect_object_frame(
         return reject(reason)
     loop = asyncio.get_running_loop()
     real_deadline = loop.time() + timeout_s
+
     async def wait_current(task: asyncio.Task) -> str | None:
         # Cancel the obsolete waiter, not the shielded native decoder or
         # the running YOLO worker. Both retain their own admission slots.
@@ -274,6 +245,57 @@ async def detect_object_frame(
         finally:
             if not task.done():
                 task.cancel()
+
+    expected_sha256: str | None = (
+        qualified_model_sha256.lower() if qualified_model_sha256 is not None else None
+    )
+    resolved_asset_identity = model_asset_identity or getattr(
+        detector, "runtime_asset_identity", None
+    )
+    verify_weights = getattr(detector, "verify_weights_identity", None)
+    verify_weights_async = getattr(detector, "verify_weights_async", None)
+    requires_provenance = (
+        isinstance(detector, YoloWorldVision)
+        or qualified_model_sha256 is not None
+        or callable(verify_weights)
+    )
+
+    async def _verify_weights_bounded() -> tuple[str | None, str | None]:
+        if not callable(verify_weights) or expected_sha256 is None:
+            return None, "detector_provenance_unverified"
+        if callable(verify_weights_async):
+            verify_task = asyncio.create_task(verify_weights_async())
+        else:
+            verify_task = asyncio.create_task(asyncio.to_thread(verify_weights))
+        v_reason = await wait_current(verify_task)
+        if v_reason:
+            return None, v_reason
+        if verify_task.cancelled():
+            return None, "detector_provenance_unverified"
+        try:
+            sha = verify_task.result()
+        except Exception:
+            return None, "detector_provenance_unverified"
+        if not _valid_sha256_hex(sha) or sha.lower() != expected_sha256:
+            return None, "detector_provenance_unverified"
+        if loop.time() >= real_deadline:
+            return None, "inference_timeout"
+        post_live = live()
+        if post_live:
+            return None, post_live
+        return sha.lower(), None
+
+    verified_sha256: str | None = None
+    if requires_provenance:
+        verified_sha256, v_err = await _verify_weights_bounded()
+        if v_err is not None:
+            return reject(v_err)
+        if (
+            model_asset_identity is not None
+            and getattr(detector, "runtime_asset_identity", None)
+            not in (None, model_asset_identity)
+        ):
+            return reject("detector_provenance_unverified")
 
     validation = asyncio.create_task(
         validated_camera_sizes((frame.jpeg,), max_bytes=4_000_000),
@@ -328,13 +350,14 @@ async def detect_object_frame(
                 model_asset_identity=resolved_asset_identity,
             )
         if requires_provenance:
-            try:
-                post_sha = verify_weights()
-            except Exception:
-                return reject("detector_provenance_unverified")
-            if (not _valid_sha256_hex(post_sha)
-                    or post_sha.lower() != expected_sha256):
-                return reject("detector_provenance_unverified")
+            _, post_err = await _verify_weights_bounded()
+            if post_err is not None:
+                return reject(post_err)
+        if loop.time() >= real_deadline:
+            return reject("inference_timeout")
+        reason = live()
+        if reason:
+            return reject(reason)
         # Source receipt remains the original Mac-frame receipt, NOT the time
         # a delayed model finished. Guide50 must separately project to floor.
         evidence = ObjectEvidence(

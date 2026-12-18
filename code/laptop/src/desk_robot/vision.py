@@ -124,27 +124,54 @@ class YoloWorldVision:
         # cancelled coroutine drops its asyncio lock.
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="desk-yolo")
         self._inference_slot = threading.BoundedSemaphore(1)
+        self._weights_lock = threading.Lock()
         self._closed = False
         self._inflight: Future | None = None
 
     def verify_weights_identity(self) -> str:
         """Compute and verify the local YOLO-World weights SHA-256 digest."""
-        if self.weights is None or not self.weights.is_file():
-            raise RuntimeError(
-                "Install vision extra and explicitly download/set local YOLO-World weights"
-            )
-        digest, stat_id = _sha256_file(self.weights)
-        if self.expected_sha256 is not None and digest != self.expected_sha256:
-            raise RuntimeError("YOLO-World weights SHA-256 mismatch")
-        if (self._verified_weights_stat is not None
-                and stat_id != self._verified_weights_stat):
-            raise RuntimeError("YOLO-World weights file changed after qualification")
-        if (self.verified_weights_sha256 is not None
-                and digest != self.verified_weights_sha256):
-            raise RuntimeError("YOLO-World weights digest changed after qualification")
-        self.verified_weights_sha256 = digest
-        self._verified_weights_stat = stat_id
-        return digest
+        with self._weights_lock:
+            if self.weights is None or not self.weights.is_file():
+                raise RuntimeError(
+                    "Install vision extra and explicitly download/set local YOLO-World weights"
+                )
+            digest, stat_id = _sha256_file(self.weights)
+            if self.expected_sha256 is not None and digest != self.expected_sha256:
+                raise RuntimeError("YOLO-World weights SHA-256 mismatch")
+            if (self._verified_weights_stat is not None
+                    and stat_id != self._verified_weights_stat):
+                raise RuntimeError("YOLO-World weights file changed after qualification")
+            if (self.verified_weights_sha256 is not None
+                    and digest != self.verified_weights_sha256):
+                raise RuntimeError("YOLO-World weights digest changed after qualification")
+            self.verified_weights_sha256 = digest
+            self._verified_weights_stat = stat_id
+            return digest
+
+    async def verify_weights_async(self) -> str:
+        """Verify weights on the single bounded native worker without blocking the loop."""
+        if self._closed:
+            raise RuntimeError("YOLO detector is closed")
+        if not self._inference_slot.acquire(blocking=False):
+            raise RuntimeError("YOLO detector still busy")
+        try:
+            work = self._worker.submit(self.verify_weights_identity)
+            self._inflight = work
+        except BaseException:
+            self._inference_slot.release()
+            raise
+
+        def worker_finished(done) -> None:
+            try:
+                if not done.cancelled():
+                    done.exception()
+            finally:
+                if self._inflight is done:
+                    self._inflight = None
+                self._inference_slot.release()
+
+        work.add_done_callback(worker_finished)
+        return await asyncio.wrap_future(work)
 
     async def close(self) -> None:
         """Retire submissions and wait for actual native inference termination.
