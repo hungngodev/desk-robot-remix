@@ -490,7 +490,7 @@ def test_modular_priority_table_is_concise_and_single_table():
     assert text.count("| Priority / Module |") == 1
     assert "full-feature-plan.json" in text
     assert "first-robot-order-review.md" in text
-    for token in ("$300.00", "$233.87", "$13.67", "HOLD"):
+    for token in ("$300.00", "$233.35", "$13.67", "HOLD"):
         assert token in text
 
     no_code = re.sub(r"`[^`\n]+`", "", text)
