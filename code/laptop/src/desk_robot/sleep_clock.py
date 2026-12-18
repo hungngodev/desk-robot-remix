@@ -56,7 +56,10 @@ def validate_elapsed_with_sleep(
     """
     if not is_valid_clock_sample(start_monotonic):
         return None, "invalid_monotonic_clock"
-    mono_now = time.monotonic() if now_monotonic is None else now_monotonic
+    try:
+        mono_now = time.monotonic() if now_monotonic is None else now_monotonic
+    except OSError:
+        return None, "invalid_monotonic_clock"
     if not is_valid_clock_sample(mono_now):
         return None, "invalid_monotonic_clock"
     try:
@@ -75,9 +78,10 @@ def validate_elapsed_with_sleep(
     if start_continuous is not None:
         if not is_valid_clock_sample(start_continuous):
             return None, "invalid_continuous_clock"
-        cont_now = (
-            continuous_monotonic() if now_continuous is None else now_continuous
-        )
+        try:
+            cont_now = continuous_monotonic() if now_continuous is None else now_continuous
+        except OSError:
+            return None, "suspend_clock_unavailable"
         if not is_valid_clock_sample(cont_now):
             return None, "invalid_continuous_clock"
         try:
