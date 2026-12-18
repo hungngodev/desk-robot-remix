@@ -181,6 +181,8 @@ _T = TypeVar("_T")
 
 @dataclass
 class _BodyBatch:
+    received_continuous_at: float | None = None
+    offered_turn_gen: int | None = None
     publications: list[Callable[[], Awaitable[object]]] = field(default_factory=list)
     cleanup_errors: list[Exception] = field(default_factory=list)
 
@@ -2458,9 +2460,14 @@ class PetController:
         state = self.states[robot_id]
         if (offer_speech and (batch is None or not batch.cleanup_errors)
                 and state.enabled and state.generation == generation):
-            self._consider_speech(
-                robot_id, change, generation, received_at=received_at,
-            )
+            if batch is not None and change.kind in TOUCH_EVENT_KINDS:
+                self._consider_speech(
+                    robot_id, change, generation, received_at=received_at,
+                    received_continuous_at=batch.received_continuous_at,
+                    offered_turn_gen=batch.offered_turn_gen,
+                )
+            else:
+                self._consider_speech(robot_id, change, generation, received_at=received_at)
 
 
     async def _poll_aux(self, robot_id: str, generation: int) -> None:
@@ -3126,6 +3133,9 @@ class PetController:
         if not state.enabled or state.generation != generation or self._closed:
             return
         turn_gen = PetController._fleet_human_turn_generation(self)
+        if batch is not None:
+            # This first observer samples the fleet turn before any packet cleanup awaits.
+            batch.offered_turn_gen = turn_gen
         admission_s = PetController._observation_age_s(received_at, received_continuous_at)
         if admission_s is None:
             state.handling_gate._revoke_pose_keep_acquisition()
@@ -3643,7 +3653,7 @@ class PetController:
         if not isinstance(body, dict):
             return
         # Collect urgent effects for this receipt before optional storage.
-        batch = _BodyBatch()
+        batch = _BodyBatch(received_continuous_at=received_cont)
         await self._observe_imu(
             robot_id, generation, body, received_at=received_at,
             request_elapsed_ms=_body_request_elapsed_ms(),

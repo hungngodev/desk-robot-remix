@@ -12242,6 +12242,73 @@ async def test_deferred_speech_waits_on_owner_transition_without_polling(
         state.enabled = False
         await pet.close()
 
+@pytest.mark.parametrize("typed", [False, True])
+@pytest.mark.parametrize("reason", [
+    "human_turn_superseded_event", "event_expired_before_admission",
+])
+async def test_delayed_touch_keeps_receipt_and_turn(fleet, tmp_path, monkeypatch, typed, reason):
+    robot = "robot-01"
+    counts = iter(range(3))
+    start = now = time.monotonic()
+    continuous, turn = 1000.0, 0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.multimodal.time", clock)
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    speaker = SimulatedSpeaker()
+    stops = []
+
+    async def status():
+        count = next(counts)
+        touch = {"count": count}
+        if typed:
+            touch.update(tap_count=count, double_count=0, hold_count=0)
+        return {"touch": touch}
+
+    async def stop(robot_id):
+        nonlocal continuous, turn
+        stops.append((robot_id, memory.count(robot_id)))
+        if len(stops) == 1:
+            await asyncio.sleep(0)
+            if reason == "human_turn_superseded_event":
+                turn += 1  # A new turn at exactly the contact timestamp.
+            else:
+                continuous += 60
+
+    pet = PetController(
+        fleet, {robot: SimpleNamespace(status=status)},
+        Conversation(fleet, GroundedChat(), speaker, memory=memory), memory, KeyScene(),
+        speech_cooldown=0, interaction_cooldown=0, on_local_fault=stop,
+    )
+    pet.multimodal = SimpleNamespace(
+        hub=CameraFrameHub([r.id for r in fleet.robots]),
+        latest_fleet_human_turn_generation=lambda: turn,
+        latest_fleet_human_turn_at=lambda: start if turn else -math.inf,
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states[robot]
+    state.enabled, state.generation = True, 1
+    try:
+        await pet._touch_from_body(robot, 1)  # Establish counters.
+        await pet._touch_from_body(robot, 1)
+        assert stops == [(robot, 0)]
+        assert memory.count(robot) == 1
+        assert state.last_initiative_suppression == reason
+        assert not pet._admitted_event_kinds and pet._speech_task is None
+        assert not speaker.spoken
+
+        now += 2
+        continuous += 2
+        await pet._touch_from_body(robot, 1)
+        await wait_for(lambda: state.spoken == 1)
+        assert stops == [(robot, 0), (robot, 1)]
+        assert len(speaker.spoken) == 1
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 @pytest.mark.parametrize("human_robot", [None, "robot-01", "robot-02"])
 @pytest.mark.parametrize("gesture", ["tap", "hold"])
 async def test_firmware_touch_preserves_human_floor(fleet, tmp_path, human_robot, gesture):
