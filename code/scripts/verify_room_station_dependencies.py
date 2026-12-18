@@ -65,7 +65,7 @@ def verify_xiao_toolchain(core_directory, target):
     return core
 
 
-def install_transitives(environments, lock):
+def install_transitives(environments, lock, *, core_dir=None):
     """Install the audited registry versions before recursive dependency resolution."""
     versions = lock['transitive_libraries']
     owners = lock['transitive_registry_owners']
@@ -79,7 +79,9 @@ def install_transitives(environments, lock):
         command.extend(['-e', environment])
     for name, version in versions.items():
         command.extend(['-l', f'{owners[name]}/{name}@{version}'])
-    subprocess.run(command, check=True)
+    env = (None if core_dir is None
+           else {**os.environ, 'PLATFORMIO_CORE_DIR': str(core_dir)})
+    subprocess.run(command, check=True, env=env)
 
 
 def verify_inventory(directory, lock):
@@ -130,26 +132,29 @@ def main():
                       help='After the build, also check adapted drivers against each selected core')
     parser.add_argument(
         '--core-dir', type=Path,
-        default=Path(os.environ.get('PLATFORMIO_CORE_DIR', Path.home() / '.platformio')),
+        help='PlatformIO Core directory for preinstall and verification',
     )
     parser.add_argument('environment', nargs='+')
     args = parser.parse_args()
     lock = json.loads((CODE / 'toolchain-lock.json').read_text())['room_station']
     if args.install_transitives:
-        install_transitives(args.environment, lock)
+        install_transitives(args.environment, lock, core_dir=args.core_dir)
         return
+    core_dir = args.core_dir or Path(
+        os.environ.get('PLATFORMIO_CORE_DIR', Path.home() / '.platformio'),
+    )
     for environment in args.environment:
         directory = CODE / 'firmware/room_station/.pio/libdeps' / environment
         verify_inventory(directory, lock)
         print(f'Room station library inventory verified: {environment}')
     xiao_core = None
     if any(environment.startswith('xiao_nrf52840_room_') for environment in args.environment):
-        xiao_core = verify_xiao_toolchain(args.core_dir, lock['xiao_nrf52840'])
+        xiao_core = verify_xiao_toolchain(core_dir, lock['xiao_nrf52840'])
         print('XIAO source pins, compiler/CMSIS and board/peripheral definitions verified')
     if args.verify_adapted_drivers:
         for environment in args.environment:
             core = (xiao_core if environment.startswith('xiao_nrf52840_room_') else
-                    args.core_dir / 'packages/framework-arduinoadafruitnrf52')
+                    core_dir / 'packages/framework-arduinoadafruitnrf52')
             subprocess.run([
                 sys.executable, str(CODE / 'firmware/room_station/verify_adapted_drivers.py'),
                 '--framework', str(core), '--environment', environment,
