@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -514,6 +515,20 @@ def test_standalone_ledger_cli_rejects_invalid_json_before_audit(tmp_path, extra
     assert "INCOMPLETE: invalid playbook ledger" in result.stderr
     assert "No procedures promoted" not in result.stdout
     assert "Verified GitHub metadata" not in result.stdout
+
+
+def test_ledger_cli_reports_decoder_depth_failure_only(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "ledger.json"
+    path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["verify_playbook_receipts.py", "--ledger", str(path)])
+    with patch.object(_POLICY.json, "loads", side_effect=RecursionError):
+        assert _POLICY.main() == 1
+    out, err = capsys.readouterr()
+    assert not out and "INCOMPLETE: invalid playbook ledger" in err
+    assert "Traceback" not in err
+
+    with patch.object(_POLICY, "audit", side_effect=RecursionError), pytest.raises(RecursionError):
+        _POLICY.main()
 
 
 def test_standalone_ledger_cli_accepts_complete_open_ledger(tmp_path):
