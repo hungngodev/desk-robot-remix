@@ -1580,9 +1580,13 @@ async def test_tool_transport_failure_cannot_request_speech_for_obsolete_turn(
     assert result["retried"] is False
     if invalidation == "current":
         assert response.action == bridge_tools.Action.REQLLM
-        assert response.result == {
-            "error": "Robot Mac connection unavailable", "retried": False,
-        }
+        if route in {"pickup", "stop"}:
+            assert response.result["outcome"] == "unconfirmed"
+            assert "Do not retry automatically" in response.result["error"]
+        else:
+            assert response.result == {
+                "error": "Robot Mac connection unavailable", "retried": False,
+            }
     else:
         assert response.action == bridge_tools.Action.NONE
         assert response.result is None

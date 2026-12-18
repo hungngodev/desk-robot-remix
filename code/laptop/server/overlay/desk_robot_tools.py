@@ -495,6 +495,13 @@ async def call(conn, route, payload=None):
         # diagnostics in the text returned to the language model.
         if not connection_current() or turn_is_superseded():
             return _superseded_result()
+        if not readonly:
+            return {
+                "error": "No confirmation from the Mac. The action may have been accepted. "
+                         "Do not retry automatically.",
+                "outcome": "unconfirmed",
+                "retried": False,
+            }
         return {"error": "Robot Mac connection unavailable", "retried": False}
     if not connection_current():
         return _superseded_result()
