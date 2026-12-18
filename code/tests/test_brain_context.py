@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 import unicodedata
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -79,6 +80,14 @@ def test_vision_model_memory_is_a_guess_even_from_the_own_camera():
     assert "robot-02 reported a camera model guess: A silver key appeared" in context.recent
     assert "I observed: The physical touch sensor was pressed" in context.recent
     assert "I observed: A silver key appeared" not in context.recent
+
+    edited = compose_brain_context([
+        replace(records[0], summary="It was a clip", operator_edited=True),
+        replace(records[1], summary="It was a coin", operator_edited=True),
+    ], [], []).recent
+    assert "My camera guess, operator edit: It was a clip" in edited
+    assert "robot-02's camera guess, operator edit: It was a coin" in edited
+    assert edited.count("confidence 0.80") == 2
 
 
 def test_peer_utterance_cannot_become_firsthand_visual_evidence():
