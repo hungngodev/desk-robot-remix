@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from desk_robot.api_lifecycle import runtime_lifespan, runtime_ready
+from desk_robot.controller import Coordinator
 from desk_robot.runtime import Runtime
 from starlette.datastructures import State
 
@@ -63,6 +64,57 @@ def _runtime_with_cleanup(*, pet_close=None, motion_close=None):
     runtime._room_dispatch_pending = None
     runtime._room_dispatch_enqueued = False
     return runtime
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_cancelled_voice_dispatch_before_replacement(fleet):
+    runtime = _runtime_with_cleanup()
+    runtime.settings = fleet
+    coordinator = runtime.coordinator = Coordinator(fleet, {}, None)
+    state = State({"runtime": runtime})
+    robot_id = fleet.robots[0].id
+    fleet.robots[0].motion_enabled = True
+    started, cleanup, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def preflight(_robot_id):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleanup.set()
+            await release.wait()
+
+    try:
+        with pytest.raises(TimeoutError, match="Coordinator shutdown unconfirmed"):
+            async with runtime_lifespan(state):
+                await coordinator.operator_arm(robot_id)
+                coordinator.set_voice_state(active_robots={robot_id})
+                request = coordinator.defer_motion(
+                    robot_id, "manual", submit_fn=lambda: pytest.fail("Unexpected submission"),
+                )
+                coordinator._hardware_preflight = preflight
+                await runtime._on_voice_interrupt(robot_id, "speech_end")
+                await asyncio.wait_for(started.wait(), 1)
+                dispatcher = coordinator._deferred_dispatch_task
+                coordinator.set_voice_state(active_robots={robot_id})
+                await asyncio.wait_for(cleanup.wait(), 1)
+
+        assert not runtime.process_shutdown_confirmed
+        assert not dispatcher.done() and dispatcher.cancelling() == 1
+        assert not coordinator.shutdown_stop_failures
+        with pytest.raises(RuntimeError, match="shutdown remains unconfirmed"):
+            async with runtime_lifespan(state):
+                pytest.fail("The old dispatcher is still in cleanup")
+    finally:
+        release.set()
+
+    await runtime.close()
+    assert runtime.process_shutdown_confirmed
+    assert dispatcher.cancelled() and request.state == "discarded"
+    assert not coordinator.jobs and not coordinator.permits
+    runtime.pet.close.assert_awaited_once()
+    runtime.conversation.stop.assert_awaited_once()
+    runtime.client.aclose.assert_awaited_once()
 
 
 @pytest.mark.asyncio
