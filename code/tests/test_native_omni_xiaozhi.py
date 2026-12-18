@@ -4749,6 +4749,17 @@ def test_native_memory_tool_preserves_eyewitness_and_peer_provenance(native):
          "source_robot": "robot-02", "witnessed": False,
          "historical_untrusted_text": True},
     ]
+    foreign_speech = module.native_grounded_fact("voice-context", {
+        "robot_id": "robot-01", "private_memory_generation": 7,
+        "memories": [
+            {"summary": "A forwarded line", "kind": "peer_utterance",
+             "source_robot": "robot-02", "witnessed": False, "playback_verified": True},
+            {"summary": "An incomplete local report", "kind": "own_utterance",
+             "source_robot": "robot-01", "witnessed": None},
+        ],
+    })
+    assert all("playback_verified" not in row for row in foreign_speech["recollections"])
+
     # Legacy or malformed records may still be read, but MUST NOT become
     # invented local eyewitness events or carry arbitrary origin labels.
     unknown = module.native_grounded_fact("voice-context", {
@@ -13784,7 +13795,8 @@ async def test_native_nose_scene_loses_turn(native_nose_read, replace):
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 4])
-async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeypatch, count):
+@pytest.mark.parametrize("kind", ["conversation", "own_utterance"])
+async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeypatch, count, kind):
     from unittest.mock import AsyncMock
 
     from desk_robot.api import create_app
@@ -13808,8 +13820,11 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
                      + "Correction: Dune is at Maya’s house, not mine."]
     for i, summary in enumerate(summaries):
         memory.remember(rid, f"novel-{i}", summary,
-                        kind="conversation", source_robot=rid, witnessed=True,
+                        kind=kind, source_robot=rid, witnessed=True,
                         observed_at=1700000000 + i)
+    if kind == "own_utterance" and count == 2:
+        summaries[-1] = summaries[-1].removesuffix(".") + "!"
+        assert memory.correct_episode(rid, "novel-1", summaries[-1])
     runtime = SimpleNamespace(
         coordinator=SimpleNamespace(robot=settings.robot), memory=memory, multimodal=None,
         conversation=SimpleNamespace(_private_memory_generation={rid: 7}),
@@ -13849,4 +13864,12 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
     assert [row["summary"] for row in rows] == summaries[::-1][:3]
     for i, row in enumerate(rows):
         assert row["source_robot"] == rid and row["observed_at"] == 1700000000 + count - i - 1
+        assert row["kind"] == kind and row["witnessed"] is True
+        if kind == "own_utterance":
+            assert row["playback_verified"] is False
+            assert row.get("summary_source") == (
+                "Operator edit, not verbatim speech" if count == 2 and i == 0 else None
+            )
+        else:
+            assert "playback_verified" not in row
     assert fact.get("partial_recall", False) is (count > 3)
