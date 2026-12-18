@@ -769,10 +769,12 @@ void setup() {
 #endif
   if (!tof.begin(body_pins::kSensorSda, body_pins::kSensorScl)) {
     cliff_guard.bus_fault();
-    Serial.printf("ERR sensor_init boot_mask=0x%02x critical_mask=0x1f\n",
+    Serial.printf("ERR sensor_init check_mux_0x70_and_five_critical_vl53l0x_channels "
+                  "boot_mask=0x%02x critical_mask=0x1f\n",
                   static_cast<unsigned>(tof.boot_health_mask()));
   } else {
-    Serial.printf("OK sensor_init boot_mask=0x%02x critical_mask=0x1f diagnostic_mask=0x%02x\n",
+    Serial.printf("OK sensor_init five_critical_vl53l0x_channels_three_diagnostic "
+                  "boot_mask=0x%02x critical_mask=0x1f diagnostic_mask=0x%02x\n",
                   static_cast<unsigned>(tof.boot_health_mask()),
                   static_cast<unsigned>(tof.boot_health_mask() >> 5U));
   }
