@@ -38,7 +38,9 @@ from desk_robot_omni_http_protocol import (
     read_tool_completion,
 )
 from desk_robot_voice_intents import (
+    _INTENT_RULES,
     _advice_only_request,
+    _valid_intent_payload,
     _with_aux_availability,
     addressed_to_other_pet,
     append_prompt_data,
@@ -499,10 +501,12 @@ class _TurnReads:
         return prior if prior and question.startswith(_visual_prefix(prior)) else question
 
     def position(self, entry: tuple) -> tuple[int, int]:
-        child = self.planned.get(entry[0])
-        if child is not None and child[0] is entry:
-            del self.planned[entry[0]]
-            return child[1]
+        # A route can have several sibling questions. Each queued child
+        # keeps its own clause position, even if its planner finished last.
+        for slot, (child, position) in self.planned.items():
+            if child is entry:
+                del self.planned[slot]
+                return position
         self.next_clause += 1
         return self.next_clause, 0
 
@@ -2551,6 +2555,10 @@ class NativeOmniSession:
                                 or not isinstance(planned.get("route"), str)
                                 or planned.get("route") not in allowed
                                 or not isinstance(planned.get("payload"), dict)
+                                or (planned["route"] == "voice-context"
+                                    and not _valid_intent_payload(
+                                        _INTENT_RULES["voice-context"], planned["payload"],
+                                    ))
                                 for planned in intents
                             )
                             or len({p["route"] for p in intents}) != len(intents)):
@@ -2560,13 +2568,16 @@ class NativeOmniSession:
                         continue
                     for subindex, planned in enumerate(intents):
                         route, payload = planned["route"], planned["payload"]
-                        key = (route, "__semantic_planner__")
+                        slot = route
+                        if route == "voice-context" and payload:
+                            slot += ":" + payload["question"].strip()
+                        key = (slot, "__semantic_planner__")
                         if key in self._readonly_requests:
                             continue
                         try:
                             child = (route, payload, epoch, request_turn)
                             self._readonly_queue.put_nowait(child)
-                            reads.planned[route] = child, (positions[index][0], subindex)
+                            reads.planned[slot] = child, (positions[index][0], subindex)
                             self._readonly_requests.add(key)
                         except asyncio.QueueFull:
                             self.native_readonly_tools_dropped += 1
