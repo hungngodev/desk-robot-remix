@@ -441,10 +441,50 @@ def test_cli_rejects_nonfinite_power_telemetry_and_ratings(monkeypatch, capsys, 
             # Explicit flag=value tests the numeric safety validator itself.
             f"{flag}={value}"]
     monkeypatch.setattr(sys, "argv", argv)
-    with pytest.raises(ValueError):
+    with pytest.raises(SystemExit) as error:
         runpy.run_path(str(script), run_name="__main__")
-    assert capsys.readouterr().out == ""
+    assert error.value.code == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "finite" in output.err and "Traceback" not in output.err
 
+
+_DOCK_INPUTS = (
+    "--dock-idle-5v-a 0.5 --dock-requested-charge-a 0.25 --dock-boost-efficiency 0.85 "
+    "--dock-charger-variant BQ24074 --dock-regulator-topology boost_only "
+    "--dock-regulator-min-input-v 2.8 "
+)
+_PACK_INPUTS = (
+    "--peak-5v-a 3 --continuous-5v-a 1.8 --pack-width-mm 30 --pack-thickness-mm 7.4 "
+    "--tray-length-mm 68 --tray-width-mm 35 --tray-height-mm 14 "
+)
+
+
+@pytest.mark.parametrize(("args", "detail"), [
+    ("--peak-5v-a nan --continuous-5v-a 1.8", "finite"),
+    ("--peak-5v-a 1 --continuous-5v-a 2", "Peak/continuous"),
+    ("--peak-5v-a 3 --continuous-5v-a 1.8 --boost-max-input-a 1 --boost-continuous-input-a 2",
+     "Continuous boost input rating"),
+    (_DOCK_INPUTS + "--dock-sys-v -1 --dock-regulator-max-input-v 5", "SYS"),
+    (_DOCK_INPUTS + "--dock-sys-v 4.4 --dock-regulator-max-input-v 5 "
+                    "--dock-charger-input-limit-a 2",
+     "charger input limit"),
+    (_DOCK_INPUTS + "--dock-sys-v 4.4 --dock-regulator-max-input-v 2", "Regulator input"),
+    (_PACK_INPUTS + "--pack-length-mm 0", "pack/tray dimensions"),
+    (_PACK_INPUTS + "--pack-length-mm 55 --pack-peak-discharge-a 1 --pack-continuous-discharge-a 3",
+     "Contradictory protected pack"),
+])
+def test_power_cli_reports_invalid_inputs_without_a_traceback(args, detail):
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / "scripts/power_preflight.py"
+    result = subprocess.run(
+        [sys.executable, str(script), *args.split()], capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 2
+    assert not result.stdout
+    assert detail in result.stderr and "Traceback" not in result.stderr
 
 
 @pytest.mark.parametrize("field", [

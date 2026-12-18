@@ -724,6 +724,14 @@ def main() -> None:
     parser.add_argument("--pack-wire-crimp-continuous-a", type=float,
                         help="Actual terminated leads and crimp current rating")
     args = parser.parse_args()
+    try:
+        result = _screen_inputs(args, parser)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, indent=2))
+
+
+def _screen_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict:
     pack_dimensions = (
         args.pack_length_mm, args.pack_width_mm, args.pack_thickness_mm,
         args.tray_length_mm, args.tray_width_mm, args.tray_height_mm,
@@ -835,7 +843,7 @@ def main() -> None:
                 connector_continuous_a=args.pack_connector_continuous_a,
                 wire_and_crimp_continuous_a=args.pack_wire_crimp_continuous_a,
             )
-    print(json.dumps(result, indent=2))
+    return result
 
 
 if __name__ == "__main__":
