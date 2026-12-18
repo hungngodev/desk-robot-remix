@@ -7258,6 +7258,55 @@ async def test_sensor_social_dialogue_rechecks_live_permission_after_model_await
         await pet.close()
 
 
+@pytest.mark.parametrize("participant", ["robot-01", "robot-02"])
+@pytest.mark.parametrize("loss", [
+    {},
+    {"safety": {"required": True, "ready": False, "fault": "none"}},
+    {"safety": {"required": True, "ready": True, "fault": "not_required"}},
+])
+async def test_hardware_social_recovery_does_not_revive_pending_reply(fleet, participant, loss):
+    fleet.mode = "hardware"
+    fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_social_autonomy_enabled = True
+    ids = ["robot-01", "robot-02"]
+    ready = {"safety": {"required": True, "ready": True, "fault": "none"}}
+
+    class RecoveringChat(GroundedChat):
+        async def reply(self, history):
+            if not self.prompts:
+                await pet._observe_body_safety(participant, 12, loss)
+                assert not pet._social_safety_clear(participant)
+            await pet._observe_body_safety(participant, 12, ready)
+            return await super().reply(history)
+
+    memory = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    chat, speaker = RecoveringChat(), SimulatedSpeaker()
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    pet.set_voice_monitor_ready(True)
+    budget = conversation._group_budget
+    before = budget.remaining(2)
+    try:
+        for rid in ids:
+            pet.states[rid].enabled, pet.states[rid].generation = True, 12
+            await pet._observe_body_safety(rid, 12, ready)
+        tag = SceneChange("nfc_tag", "A tag appeared at my reader", 1.0)
+        assert pet._consider_speech(ids[0], tag, 12)
+        await asyncio.wait_for(pet._speech_task, timeout=2)
+        assert len(chat.prompts) == 1 and not speaker.spoken
+        assert budget.remaining(2) == before
+        assert all(memory.count(rid) == 0 for rid in ids)
+
+        # A new invitation after the ordinary interval may use the recovered pair.
+        pet._social_last_started -= fleet.fleet_social_min_interval_seconds + 1
+        assert pet._consider_speech(ids[1], tag, 12)
+        await asyncio.wait_for(pet._speech_task, timeout=2)
+        assert [rid for rid, _ in speaker.spoken] == ids[::-1]
+        assert budget.remaining(2) == before - 2
+    finally:
+        await pet.close()
+
+
 @pytest.mark.parametrize("invalid", [
     {},
     {"safety": {"required": True, "ready": False, "fault": "none"}},
