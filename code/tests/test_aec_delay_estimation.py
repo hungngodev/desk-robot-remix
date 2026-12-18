@@ -331,9 +331,8 @@ def test_misaligned_board_wavs_cannot_emit_delay_candidate(tmp_path, fault):
     assert not result.stdout
 
 
-def test_capture_receipt_binds_same_length_wavs(tmp_path):
-    import json
-
+@pytest.fixture
+def paired_capture(tmp_path):
     capture = runpy.run_path(str(
         Path(__file__).resolve().parents[1] / "scripts/capture_sense_aec.py"
     ))
@@ -350,10 +349,15 @@ def test_capture_receipt_binds_same_length_wavs(tmp_path):
     directory = tmp_path / "capture"
     capture["save_wavs"](directory, raw, metadata)
     read = source["read_wav"]
+    return (directory / "capture.json", read(directory / "speaker_reference.wav"),
+            read(directory / "microphone.wav"))
+
+
+def test_capture_receipt_binds_same_length_wavs(paired_capture):
+    import json
+
+    receipt, (ref, rate), (received, mic_rate) = paired_capture
     validate = source["validate_capture_report"]
-    ref, rate = read(directory / "speaker_reference.wav")
-    received, mic_rate = read(directory / "microphone.wav")
-    receipt = directory / "capture.json"
     validate(receipt, ref, rate, received, mic_rate)
     assert estimate_delay(ref, received)["sample_lag"] == 1120
     with pytest.raises(ValueError, match="digest mismatch"):
@@ -369,6 +373,47 @@ def test_capture_receipt_binds_same_length_wavs(tmp_path):
     receipt.write_text('{"frames": 64000, "frames": 64000}')
     with pytest.raises(ValueError, match="Duplicate"):
         validate(receipt, ref, rate, received, mic_rate)
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity", "1e500"])
+def test_nonfinite_capture_metadata_rejected_by_validator_and_cli(paired_capture, token):
+    import json
+    import subprocess
+    import sys
+
+    receipt, speaker, mic = paired_capture
+    saved = json.loads(receipt.read_text())
+    raw = json.dumps({**saved, "boot": "TOKEN"}).replace('"TOKEN"', token)
+    receipt.write_text(raw)
+    with pytest.raises(ValueError, match="Non-finite Sense capture report") as error:
+        source["validate_capture_report"](receipt, *speaker, *mic)
+
+    result = subprocess.run([
+        sys.executable, source["__file__"],
+        "--speaker", str(receipt.parent / "speaker_reference.wav"),
+        "--microphone", str(receipt.parent / "microphone.wav"),
+        "--capture-report", str(receipt),
+    ], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2
+    assert not result.stdout
+    assert json.loads(result.stderr) == {
+        "error": "invalid_aec_capture",
+        "message": str(error.value),
+        "aec_physically_verified": False,
+        "natural_barge_in_verified": False,
+    }
+
+
+def test_capture_receipt_decoder_depth_error(paired_capture, monkeypatch):
+    import json
+
+    def fail_decode(*args, **kwargs):
+        raise RecursionError("decoder")
+
+    monkeypatch.setattr(json, "loads", fail_decode)
+    receipt, speaker, mic = paired_capture
+    with pytest.raises(ValueError, match="Sense capture report nesting too deep"):
+        source["validate_capture_report"](receipt, *speaker, *mic)
 
 
 @pytest.fixture(scope="module")
