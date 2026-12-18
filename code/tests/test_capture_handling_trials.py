@@ -426,6 +426,90 @@ async def test_capture_rejects_reversed_host_receipts(monkeypatch):
         await read(FakeClient())
 
 
+@pytest.mark.parametrize(("timeline", "reason"), [
+    ("ordinary", None),
+    ("exact-wrap", None),
+    ("jump", "WROOM acquisition clock outpaced host receipt time"),
+    ("small-jumps", "WROOM acquisition clock outpaced host receipt time"),
+    ("wide-wrap", "No repeated, reversed or stale IMU conversions"),
+])
+async def test_capture_success_requires_analyzable_chronology(
+    timeline, reason, monkeypatch, tmp_path, capsys,
+):
+    from types import SimpleNamespace
+
+    fixtures = runpy.run_path(str(Path(__file__).with_name("test_calibrate_handling.py")))
+    rows = fixtures["trials"]()
+    for index, row in enumerate(rows):
+        row["body"]["robot_id"] = "robot-01"
+        imu = row["body"]["imu"]
+        if timeline == "exact-wrap":
+            imu["sample_ms"] = (0xffffffff + (index - 7) * 100) & 0xffffffff
+        elif timeline == "jump" and index >= 8:
+            imu["sample_ms"] += 4800
+        elif timeline == "small-jumps" and index >= 8:
+            imu["sample_ms"] += 550 * (index - 7)
+        elif timeline == "wide-wrap":
+            if index < 8:
+                imu["sample_ms"] = 0xfffeffff + (index - 7) * 100
+            else:
+                imu["sample_ms"] = 0x10000 + (index - 8) * 100
+                row["time_monotonic_s"] += 140
+
+    clocks = iter(tick for row in rows for tick in (
+        row["time_monotonic_s"] - 0.01, row["time_monotonic_s"],
+    ))
+    frames = iter(rows)
+
+    class TrialClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def get(self, *_args, **_kwargs):
+            return FakeResponse(next(frames)["body"])
+
+    async def no_polling_delay(_delay):
+        pass
+
+    output = tmp_path / "trial.jsonl"
+    main = _capture_module["main"]
+    for name, value in {
+        "_operator_status_client": TrialClient,
+        "asyncio": SimpleNamespace(sleep=no_polling_delay),
+        "continuous_monotonic": clocks.__next__,
+        "input": lambda _: None,
+    }.items():
+        monkeypatch.setitem(main.__globals__, name, value)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "s" * 32)
+    monkeypatch.setattr("sys.argv", [
+        "capture", "--robot", "robot-01", "--firmware-commit", "synthetic-build",
+        "--mount-id", "synthetic-mount", "--output", str(output),
+    ])
+
+    if reason is None:
+        await main()
+        assert "Next run calibrate_handling.py" in capsys.readouterr().out
+    else:
+        with pytest.raises(SystemExit, match=reason) as failure:
+            await main()
+        assert str(output) in str(failure.value)
+        assert "Next run" not in capsys.readouterr().out
+
+    saved = fixtures["load_trial_rows"](output)
+    assert [row["body"] for row in saved] == [row["body"] for row in rows]
+    assert [row["label"] for row in saved] == [row["label"] for row in rows]
+    assert [row["time_monotonic_s"] for row in saved] == [row["time_monotonic_s"] for row in rows]
+    if reason is None:
+        report = fixtures["analyze"](saved)
+        assert report["thresholds_physically_qualified"] is False
+    else:
+        with pytest.raises(ValueError, match=reason):
+            fixtures["analyze"](saved)
+
+
 def test_interrupted_trial_write_removes_partial_file(tmp_path, monkeypatch):
     output = tmp_path / "handling.jsonl"
 
