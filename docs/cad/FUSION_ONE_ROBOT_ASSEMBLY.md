@@ -334,6 +334,12 @@ tray flat within its XY footprint. Any outboard battery relocation or lifted
 jaw changes the robot's stability and desk-edge clearance. Do not solve
 battery packaging with an unsupported overhanging cell.
 
+For `poses[].support_contacts_mm`, enter only measured XY contacts providing
+upward support on the common Z=0 plane. Exclude lateral alignment forces
+from dock guides and backstops. Do not project elevated contacts into the
+footprint. This planar screen cannot establish stability that depends on
+those reactions.
+
 The pure source-level screen requires independent measured load-bearing
 support contacts for EACH of four poses: stowed empty, key grasp extended,
 candy grasp lifted, and stopped at the dock. The contact polygon may change

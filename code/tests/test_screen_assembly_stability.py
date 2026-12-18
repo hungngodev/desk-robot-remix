@@ -169,6 +169,21 @@ def test_simultaneous_pitch_and_roll_uses_coupled_conservative_tilt_bound():
     assert offset["assembly_print_or_purchase_approved"] is False
 
 
+def test_help_and_input_guides_limit_contacts_to_the_support_plane(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", [str(SCRIPT), "--help"])
+    with pytest.raises(SystemExit) as exit_info:
+        load().main()
+    assert exit_info.value.code == 0
+
+    cad = ROOT / "docs/cad"
+    guide = (cad / "FUSION_ONE_ROBOT_ASSEMBLY.md").read_text(encoding="utf-8")
+    sheet = (cad / "FUSION_MEASUREMENT_SHEET.md").read_text(encoding="utf-8")
+    row = next(line for line in sheet.splitlines() if "support_contacts_mm" in line)
+    for text in (capsys.readouterr().out, guide, row):
+        for term in ("support_contacts_mm", "upward", "Z=0", "lateral", "elevated"):
+            assert term in text
+
+
 def test_blank_source_template_is_not_a_qualified_measurement():
     tool = load()
     template = tool.blank_template()

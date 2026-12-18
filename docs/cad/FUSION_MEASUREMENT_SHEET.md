@@ -38,7 +38,7 @@ These blank fields are **intentional** and are not permission to guess a fit.
 | Each charging spring contact independently (not the NC seat switches): exact part/datasheet, compression axis, installed free protrusion and mating gap extrema at measured unpowered stop, working stroke, maximum safe travel/reserve, force and return/bounce | | dock_contact_left / dock_contact_right / dock_contact_stroke / dock_contact_gap / dock_contact_force |
 | AprilTag printed black square size and camera height | | tag_square_mm, tag_center_height |
 | Key and candy actual width and thickness | | object_w / h |
-| Per-pose load-bearing wheel/track/caster/dock-guide contact coordinates in body X forward Y left, measured separately for stowed, extended key, lifted candy, and docked | | poses[].support_contacts_mm |
+| Measured wheel/track/caster/dock-guide XY contacts providing upward support on Z=0 only (X forward, Y left). Exclude lateral guide/backstop faces and elevated contacts. Record separately for stowed, extended key, lifted candy, and docked. | | poses[].support_contacts_mm |
 | Actual mass and 3D center of mass for body and tracks, full protected power stack, head, gripper, sensors/wires, key and candy in four poses | | stability_mass_groups / stability_com_xyz |
 | Maximum mounted chassis roll and pitch during loaded approach, and required static perimeter reserve | | stability_roll_max_deg / stability_pitch_max_deg / static_edge_margin_mm |
 | Actual printer coupon record (process, material, source part/SHA, print orientation, supports/contact faces, nominal vs measured XYZ, hole clearance, min wall) | | print_wall, clearance_xy, coupon_process_records |

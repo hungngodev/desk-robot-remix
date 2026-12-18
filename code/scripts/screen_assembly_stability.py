@@ -1,5 +1,9 @@
 """Static mass and support-footprint screen for the COMPLETE first desk pet.
 
+For support_contacts_mm, enter only measured XY points providing upward
+support on the common Z=0 plane. Exclude lateral guide and backstop faces;
+do not project elevated contacts onto this plane.
+
 All source inputs are independently measured by a builder, never inferred
 from a concept render. A pass is a necessary static paper screen only. This
 does not verify center of gravity, moving tracks, dynamic braking, table
