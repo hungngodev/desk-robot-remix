@@ -1128,6 +1128,17 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         assert pet.observe_human_response("robot-01", "Yes", bid_id=pending.bid_id) is None
         assert await saved_bids() == saved
         assert pet.proactive_bids.active_bid_for_robot("robot-01") is current
+
+        punctuation_us = time_mod.monotonic_ns() // 1000
+        punctuation = await client.post(url, headers=tool_headers, json={
+            **early, "event_id": "omni_" + "a" * 12 + "_" + "3" * 20,
+            "transcript": "… ?!_-",
+            "accepted_at_us": punctuation_us, "audio_committed_at_us": punctuation_us,
+        })
+        assert punctuation.status_code == 200 and punctuation.json()["ephemeral_context_added"]
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is current
+        assert await saved_bids() == saved
+
         now3_us = int(time_mod.monotonic() * 1_000_000)
         resp2 = await client.post(
             "/v1/pet/robot-01/omni-heard",

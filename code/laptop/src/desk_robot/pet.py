@@ -20,6 +20,7 @@ import re
 import sqlite3
 import tempfile
 import time
+import unicodedata
 import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import Future
@@ -1274,6 +1275,8 @@ class PetController:
             if wait > 0:
                 self._schedule_persist_fleet_cooldowns()
                 return "decline"
+            return None
+        if all(ch == " " or unicodedata.category(ch).startswith("P") for ch in cleaned):
             return None
         stripped = re.sub(r"[^\w\s-]", "", cleaned.casefold()).strip()
         if stripped in _PROACTIVE_BACKCHANNEL_ONLY:
