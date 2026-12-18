@@ -2581,7 +2581,8 @@ class PetController:
                 state.last_force_squeeze = None
                 state.last_near_hand = None
                 state.last_gesture_events = None
-                state.last_paw_seq = None
+                if state.last_aux_boot_id is None:
+                    state.last_paw_seq = None
                 state.last_paw_contact = None
                 state.paw_contact_streak = state.paw_release_streak = 0
                 state.last_ambient_seq = None
@@ -2670,8 +2671,8 @@ class PetController:
             advance = _sensor_counter_advance(seq, state.last_paw_seq)
             if advance == 0:
                 pass  # Replayed or backwards sample cannot reset a live baseline.
-            elif advance is None or advance > 1000:
-                # First valid sample after reconnect is only a baseline.
+            elif advance is None or advance > 1000 or state.last_paw_contact is None:
+                # Only a newer sample can rebuild contact state after a gap.
                 state.last_paw_contact = paw["ir"] >= threshold
                 state.paw_contact_streak = state.paw_release_streak = 0
             elif not state.last_paw_contact:
@@ -2696,7 +2697,8 @@ class PetController:
             if advance != 0:
                 state.last_paw_seq = seq
         else:
-            state.last_paw_seq = None
+            if state.last_aux_boot_id is None:
+                state.last_paw_seq = None
             state.last_paw_contact = None
             state.paw_contact_streak = state.paw_release_streak = 0
 
