@@ -1,7 +1,9 @@
 """Exercise Mac owner lifecycle without claiming any physical STOP receipt."""
 
 import asyncio
+import gc
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from weakref import ref
@@ -10,7 +12,8 @@ import pytest
 from desk_robot.api import create_app
 from desk_robot.api_lifecycle import runtime_lifespan, runtime_ready
 from desk_robot.controller import Coordinator
-from desk_robot.multimodal import MultimodalOrchestrator
+from desk_robot.multimodal import CameraFrameHub, MultimodalOrchestrator
+from desk_robot.room_station import RoomObservation
 from desk_robot.runtime import Runtime
 from starlette.datastructures import State
 
@@ -67,6 +70,37 @@ def _runtime_with_cleanup(*, pet_close=None, motion_close=None):
     runtime._room_dispatch_pending = None
     runtime._room_dispatch_enqueued = False
     return runtime
+
+
+def test_room_listener_registration_recovers_after_failed_camera_startup(settings, monkeypatch):
+    # Exercise the real consent policy without opening any devices.
+    settings.mode = "hardware"
+    settings.room_station_context_enabled = True
+    live = CameraFrameHub(["robot-01"], room_settings=settings)
+    live.remember_room(RoomObservation(
+        seq=1, at_ms=100, received_at=time.monotonic(), readings={}, summary="current",
+    ))
+    assert live.shared_room is not None
+
+    def fail_pool(**kwargs):
+        raise RuntimeError("JPEG pool unavailable")
+
+    # A failed constructor has registered a hub but cannot return an owner to close it.
+    with monkeypatch.context() as patch:
+        patch.setattr("desk_robot.multimodal.ThreadPoolExecutor", fail_pool)
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="JPEG pool unavailable"):
+                MultimodalOrchestrator(settings, {}, None, asyncio.Lock())
+    gc.collect()
+
+    replacement = CameraFrameHub(["robot-02"], room_settings=settings)
+    assert len(settings._room_revocation_listeners) == 2
+    replacement.close()
+    settings.room_station_context_enabled = False
+    # Inspect the cache directly so a lazy read cannot mask a lost subscription.
+    assert live._shared_room is None
+    live.close()
+    assert not settings._room_revocation_listeners
 
 
 @pytest.mark.asyncio

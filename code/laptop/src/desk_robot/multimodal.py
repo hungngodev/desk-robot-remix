@@ -307,6 +307,8 @@ class CameraFrameHub:
                 if hub is not None:
                     hub._sync_room_consent()
 
+            # Startup can fail after registration, before an owner can close the hub.
+            room_listeners[:] = [entry for entry in room_listeners if entry() is not None]
             room_listeners.append(weakref.ref(_purge_revoked_room))
             self._room_listener_ref = _purge_revoked_room
 
