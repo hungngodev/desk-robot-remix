@@ -4657,18 +4657,17 @@ async def test_alternate_coordinator_port_routes_tools_and_native_omni_without_8
 
 
 async def test_peer_reconnect_preserves_active_speaker_lease(bridge, monkeypatch):
-    ids = [f"mac-{index:02}" for index in range(1, 6)]
-    monkeypatch.setenv(
-        "DESK_ROBOT_DEVICE_MAP",
-        json.dumps({f"robot-{index:02}": device for index, device in enumerate(ids, 1)}),
-    )
+    ids, handlers = fleet_handlers(bridge, monkeypatch)
     monkeypatch.setattr(bridge, "_native_adapter", lambda: None)
-    for device in ids:
-        bridge.register(SimpleNamespace(device_id=device))
     first, third = (bridge.connections[ids[index]] for index in (0, 2))
-    bridge.lease_ids = frozenset(ids)
-    bridge.lease_token = "a" * 32
-    bridge.lease_until = time.monotonic() + 30
+    session = handlers["/session"]
+    await session(body_request({"device_ids": ids, "enabled": True}))
+    token = bridge.lease_token
+
+    def line(head):
+        return body_request({"device_id": head.device_id, "text": "hello", "wav_base64": ""})
+
+    pending = line(third)  # Synthesis started before the head reconnected.
     bridge.active_device_id = first.device_id
     bridge.interrupt_generation[first.device_id] = 7
     first_tool = bridge.tool_turn_cancel_event(first.device_id)
@@ -4679,13 +4678,13 @@ async def test_peer_reconnect_preserves_active_speaker_lease(bridge, monkeypatch
         bridge.unregister(third)
         assert third.device_id not in bridge.connections
         assert third_tool.is_set()
-        replacement = SimpleNamespace(device_id=third.device_id)
+        replacement = conn(third.device_id)
         bridge.register(replacement)
         bridge.unregister(third)  # A delayed close from the retired socket.
         assert bridge.connections[third.device_id] is replacement
         assert not bridge.tool_turn_cancel_event(third.device_id).is_set()
         assert bridge.active_device_id == first.device_id
-        assert bridge.lease_token == "a" * 32
+        assert bridge.lease_token == token
         assert bridge.lease_until == deadline
         assert bridge.lease_ids == frozenset(ids)
         assert not bridge.lease_stopping
@@ -4695,6 +4694,34 @@ async def test_peer_reconnect_preserves_active_speaker_lease(bridge, monkeypatch
         assert bridge.interrupt_generation[first.device_id] == 7
         assert bridge.tool_turn_cancel_event(first.device_id) is first_tool
         assert not first_tool.is_set()
+
+    monkeypatch.setattr(bridge, "wav_audio", lambda _: pytest.fail("retired line reached WAV"))
+    with pytest.raises(RuntimeError, match="disconnected"):
+        await handlers["/speak"](pending)
+
+    controls = []
+
+    async def control(head, state, text=None):
+        controls.append((head.device_id, state))
+
+    monkeypatch.setitem(sys.modules, "core.handle.sendAudioHandle",
+                        SimpleNamespace(send_tts_message=control))
+    monkeypatch.setattr(bridge, "wav_audio", lambda _: None)
+    monkeypatch.setattr(bridge, "encode_opus", lambda _: [])
+
+    async def speak_and_release(head):
+        head.conn_from_mqtt_gateway = False
+        head.clearSpeakStatus = lambda: setattr(head, "client_is_speaking", False)
+        controls.clear()
+        await handlers["/speak"](line(head))
+        assert controls == [(head.device_id, s) for s in ("start", "sentence_start", "stop")]
+        await session(body_request({"device_ids": ids, "enabled": False}))
+
+    await speak_and_release(first)
+    await session(body_request({"device_ids": ids, "enabled": True}))
+    assert bridge.lease_token != token
+    bridge.unregister(third)
+    await speak_and_release(replacement)
 
 
 def test_session_replacement_retires_only_its_tool_context(bridge, monkeypatch):

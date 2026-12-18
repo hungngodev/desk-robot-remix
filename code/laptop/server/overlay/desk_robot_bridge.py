@@ -54,6 +54,7 @@ lease_passive = False
 # when its short VAD hangover expires before a queued encoder finishes.
 fleet_human_generation = 0
 lease_human_generation = 0
+lease_voice_turns: dict[str, int] = {}
 # A grant incarnation is not identified by devices and passive mode alone.
 lease_token: str | None = None
 last_released_lease: tuple[str, frozenset[str], bool] | None = None
@@ -838,6 +839,7 @@ def _start_lease_cleanup() -> None:
                 last_released_lease = (closing_token, lease_ids, lease_passive)
             lease_until = 0
             lease_ids = frozenset()
+            lease_voice_turns.clear()
             lease_stopping = False
             lease_passive = False
             lease_token = None
@@ -1381,6 +1383,7 @@ def _parse_session_request(body: object) -> tuple[bool, frozenset[str], bool, st
 def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) -> None:
     """Admit a coordinated speech lease when acoustic and native gates allow."""
     global lease_ids, lease_until, lease_passive, lease_token, lease_human_generation
+    global lease_voice_turns
     if last_released_lease is not None and token == last_released_lease[0]:
         raise RuntimeError("Previously released lease identity reused")
     if passive and len(selected) != 1:
@@ -1432,6 +1435,8 @@ def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) ->
     lease_passive = passive
     lease_token = token
     lease_human_generation = fleet_human_generation
+    # The device ID can outlive its connection while the Mac synthesizes a line.
+    lease_voice_turns = {device: voice_turn_generation.get(device, 0) for device in selected}
 
 
 async def _release_session_lease(
@@ -1504,6 +1509,8 @@ async def _handle_speak(request):
         raise RuntimeError("No active matching coordinated session for this robot")
     if coordinated_speech_preempted():
         raise RuntimeError("Coordinated session interrupted by human speech")
+    if lease_voice_turns.get(device) != voice_turn_generation.get(device, 0):
+        raise RuntimeError("Coordinated speech target disconnected after grant")
     if not isinstance(text, str) or not 1 <= len(text) <= 2000:
         raise ValueError("Speech text must be 1..2000 characters")
     audio = wav_audio(body.get("wav_base64"))
