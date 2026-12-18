@@ -18,6 +18,7 @@ from .json_strict import is_nonnegative_finite_number
 from .memory import (
     FICTIONAL_MEMORY_KINDS,
     match_curated_fact,
+    voice_recall_scope,
     voice_recall_time_scope,
     yesterday_local_window,
 )
@@ -170,14 +171,17 @@ async def proactive_memory_recall_receipt(
     # Cancellation retires the caller, not a running SQLite worker. Only the
     # caller may start the next query, under the original deadline and grants.
     read = conversation._run_tracked_memory_read
-    time_scope, query = voice_recall_time_scope(clean_query or None)
+    speech_scope, query = voice_recall_scope(clean_query or None)
+    time_scope, query = voice_recall_time_scope(query)
     kwargs = {"own_only": own_only, "limit": row_fetch_limit}
+    if speech_scope is not None:
+        kwargs["speech_scope"] = speech_scope
     if time_scope == "yesterday":
         kwargs["since"], kwargs["until"] = yesterday_local_window(time.time())
     async with asyncio.timeout_at(deadline):
-        # A timeless preference cannot establish what happened on a calendar day.
+        # Curated preferences are not evidence of past speech or a dated event.
         core = []
-        if time_scope is None:
+        if speech_scope is None and time_scope is None:
             core = await read(memory.core_facts, robot_id, limit=24 if query else 6)
         require_current()
         if query is not None:
