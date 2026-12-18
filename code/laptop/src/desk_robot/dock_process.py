@@ -78,6 +78,11 @@ class DetectorPool:
         self._sequence = 0
         self._close_task: asyncio.Task | None = None
 
+    @property
+    def can_publish_results(self) -> bool:
+        """Outstanding results expire when this pool closes or retirement fails."""
+        return not self._closing and not self._faulted
+
     @staticmethod
     def _kill(process: asyncio.subprocess.Process) -> None:
         if process.returncode is None:
@@ -222,7 +227,7 @@ class DetectorPool:
 
     async def detect(self, jpeg: bytes, camera: DockCameraCalibration, *,
                      captured_at: float) -> DockPose | None:
-        if self._closing or self._faulted or self._active is not None:
+        if not self.can_publish_results or self._active is not None:
             raise DockDetectorBusy("AprilTag worker busy, closing or retirement unconfirmed")
         if (type(jpeg) is not bytes or not 0 < len(jpeg) <= _MAX_JPEG
                 or type(camera) is not DockCameraCalibration
