@@ -673,11 +673,6 @@ bool BodyControl::ground_traction_covers_wheel_step(
 bool BodyControl::attest_ground_traction(
     const GroundTractionAttestation& attestation, std::uint32_t now_ms) {
   const std::uint32_t age = now_ms - attestation.attested_at_ms;
-  const bool monotonic_ok =
-      !ground_traction_seen_ ||
-      ((attestation.attested_at_ms - traction_attested_at_ms_ < 0x80000000U) &&
-       (ground_traction_active_ ||
-        attestation.attested_at_ms != traction_attested_at_ms_));
   if (!attestation.ground_contact_qualified || boot_epoch_ == 0 ||
       attestation.boot_epoch != boot_epoch_ || !wheel_pose_configured_ ||
       wheel_pose_.state().origin == 0 ||
@@ -685,12 +680,25 @@ bool BodyControl::attest_ground_traction(
       attestation.valid_for_ms == 0 ||
       attestation.valid_for_ms > kMaxGroundTractionWindowMs ||
       age >= 0x80000000U || age > attestation.valid_for_ms ||
-      !monotonic_ok || !traction_safety_clear()) {
+      !traction_safety_clear()) {
     revoke_ground_traction();
     return false;
   }
+  if (ground_traction_active_ && traction_coverage_active_ &&
+      traction_boot_epoch_ == attestation.boot_epoch &&
+      traction_origin_ == attestation.origin &&
+      attestation.attested_at_ms == traction_attested_at_ms_ &&
+      attestation.valid_for_ms == traction_valid_for_ms_) {
+    // Identical active repeat is an idempotent no-op without extending coverage.
+    return true;
+  }
   const std::uint32_t since_prev_start =
       attestation.attested_at_ms - traction_attested_at_ms_;
+  if (ground_traction_seen_ &&
+      (since_prev_start == 0U || since_prev_start >= 0x80000000U)) {
+    revoke_ground_traction();
+    return false;
+  }
   const bool contiguous_with_active =
       ground_traction_active_ && traction_coverage_active_ &&
       traction_boot_epoch_ == boot_epoch_ &&
@@ -1091,6 +1099,7 @@ void BodyControl::set_imu(const BerryReading& reading) {
     imu_sample_seen_ = true;
     imu_last_at_ms_ = reading.at_ms;
     imu_provenance_bad_ = false;
+    imu_expired_ = false;
   } else if (!identical) {
     imu_provenance_bad_ = true;
     // A conflicting or reordered frame retires all prior recovery credit.
@@ -1194,8 +1203,19 @@ void BodyControl::latch_expired_control_lease(std::uint32_t now_ms) {
 }
 
 void BodyControl::tick(std::uint32_t now_ms) {
+  tick_internal(now_ms, true);
+}
+
+void BodyControl::tick_without_servo_advance(std::uint32_t now_ms) {
+  tick_internal(now_ms, false);
+}
+
+void BodyControl::tick_internal(std::uint32_t now_ms, bool advance_servos) {
   latch_expired_control_lease(now_ms);
   refresh_ground_traction(now_ms);
+  if (imu_sample_seen_ && (now_ms - imu_.at_ms > 200U)) {
+    imu_expired_ = true;
+  }
   // Keep expired diagnostic validity cleared even after millis wraps.
   // The raw words and timestamps remain available for inspection.
   for (std::uint8_t lane = 0; lane < 8; ++lane) {
@@ -1319,7 +1339,7 @@ void BodyControl::tick(std::uint32_t now_ms) {
           DirectionalVerdict::Allow) {
     stop_motion();
   }
-  if (!state_.servos_attached) return;
+  if (!state_.servos_attached || !advance_servos) return;
   // If the jaw feedback disappears AFTER a valid command, freeze
   // the target before the next servo ramp. Leave PWM attached to retain
   // an already held object rather than dropping it on I2C loss.
@@ -1561,11 +1581,11 @@ void BodyControl::execute(const char* line, std::size_t length,
                           std::uint32_t now_ms, char* reply,
                           std::size_t capacity, bool local_safety_rearm,
                           std::uint64_t sample_us) {
-  tick(now_ms);
   char buffer[kMaxLineLength + 1];
   char* tokens[5]{};
   std::size_t count = 0;
   if (const char* error = body_command::tokenize(line, length, buffer, tokens, count)) {
+    tick_internal(now_ms, true);
     format_reply(reply, capacity, "%s", error);
     return;
   }
@@ -1580,6 +1600,9 @@ void BodyControl::execute(const char* line, std::size_t length,
   const bool disarm = std::strcmp(command, "disarm") == 0;
   const bool stop = std::strcmp(command, "stop") == 0;
   const bool halt = std::strcmp(command, "halt") == 0;
+  const bool skip_servo_step =
+      guarded_motion_profile() && count == 1 && (stop || halt || disarm);
+  tick_internal(now_ms, !skip_servo_step);
   const bool keepalive = std::strcmp(command, "keepalive") == 0;
   const bool ping = std::strcmp(command, "ping") == 0;
   const bool status = std::strcmp(command, "status") == 0;

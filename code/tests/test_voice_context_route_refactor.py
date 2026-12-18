@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from desk_robot.api_memory_routes import register_voice_context_route
-from desk_robot.memory import MemoryStore
+from desk_robot.memory import MemoryStore, yesterday_local_window
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -166,7 +166,9 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
     )
     path = f"/v1/pet/{pet}/voice-context"
     topical = "What did I tell you about my violin?"
-    now = time.time()
+    yesterday, today = yesterday_local_window(time.time())
+    now = today + 3600
+    monkeypatch.setattr(time, "time", lambda: now)
     with TestClient(app) as client:
         def ask(question):
             route, fields = native_readonly_request(question)
@@ -175,6 +177,7 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
             response = client.get(path, params=params)
             assert response.status_code == 200
             fact = native_grounded_fact(route, response.json())
+            assert fact["private_memory_generation"] == 3
             packed = pack_grounded_facts([fact])
             payload = build_tool_completion_payload(
                 model="offline", robot=pet, voice_persona="",
@@ -214,6 +217,34 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
             assert "uncertain transcription" in receipts[-1]
         dialogue = ask("What did we discuss?")
         assert "Tuesday" in dialogue and "exercise 5" in dialogue and "case" not in dialogue
+        assert "summary_source" not in json.loads(dialogue)[0]["recollections"][0]
+        edited = "Practice violin exercise five."
+        assert store.correct_episode(pet, "pet-5", edited)
+        corrected = ask("What did we discuss?")
+        assert "exercise 5" not in corrected
+        reply, human = json.loads(corrected)[0]["recollections"]
+        assert reply["event_id"] == "pet-5" and reply["summary"] == edited
+        assert reply["summary_source"] == "Operator edit, not verbatim speech"
+        assert "summary_source" not in human
+
+        case_query = "Do you remember the case?"
+        (original,) = json.loads(ask(case_query))[0]["recollections"]
+        assert "summary_source" not in original
+        assert store.correct_episode(pet, "scene", "The case is near the lamp.")
+        assert store.remember(
+            pet, "peer-case", "A case in the hall.", kind="object",
+            source_robot=peer, witnessed=False,
+        )
+        assert store.correct_episode(pet, "peer-case", "The case is by the door.")
+        (own,) = json.loads(ask(case_query))[0]["recollections"]
+        assert own == {**original, "summary": "The case is near the lamp.",
+                       "summary_source": "Operator edit of a camera guess"}
+        settings.fleet_text_sharing_enabled = True
+        (report,) = json.loads(ask("Do you remember the door?"))[0]["recollections"]
+        assert report["source_robot"] == peer and report["witnessed"] is False
+        assert report["summary_source"] == own["summary_source"]
+        settings.fleet_text_sharing_enabled = False
+
         for question in ("What did I say about my passport?", "What did I say about the?",
                          "What did I tell you about?"):
             assert "no_matching_retained_human_statement" in ask(question)
@@ -226,7 +257,56 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
         assert "no_matching_retained_human_statement" in missing
         assert "exercise" not in missing and "Notebook" not in missing
         assert receipts[-1] == "No matching retained human statement"
+
+        day = "What did we talk about yesterday?"
+        topic = "What did we discuss about the cello?"
+        assert store.set_core_fact(pet, "cello", "Sheet music")
+        for i in range(6):
+            assert store.remember(
+                pet, f"object-{i}", f"Cello case {i}", kind="object", source_robot=pet,
+                witnessed=True, observed_at=yesterday + 3600 + i,
+            )
+        assert ask("Have we talked?") == ask("What did we discuss?")
+        questions = (
+            day, topic, "Have we discussed the cello?", "Have we talked about the cello yesterday?",
+        )
+        for question in (*questions, "What did we discuss about the violin yesterday?"):
+            assert "no_matching_retained_memory" in ask(question)
+        assert "case" in ask("Do you remember yesterday?")
+        assert "Sheet music" in ask("Do you remember the cello?")
+        for event, kind, source in (
+            ("request", "heard_human", pet), ("reply", "own_utterance", pet),
+            ("shared", "peer_utterance", peer),
+        ):
+            assert store.remember(
+                pet, event, f"Cello {event}", kind=kind, source_robot=source,
+                witnessed=source == pet, observed_at=yesterday + 1800,
+            )
+        for question in (*questions, "What did we discuss about the cello yesterday?"):
+            result = json.loads(ask(question))[0]
+            assert {m["event_id"] for m in result["recollections"]} == {"request", "reply"}
+            assert "operator_curated_preference" not in result
+        assert "no_matching_retained_memory" in ask("What did we discuss about Monday?")
         settings.fleet_text_sharing_enabled = True
         assert "Monday" in ask(topical)
+        assert "Monday" in ask("What did we discuss about Monday?")
+        shared = json.loads(ask(topic))[0]["recollections"]
+        assert {(m["event_id"], m["source_robot"]) for m in shared} == {
+            ("request", pet), ("reply", pet), ("shared", peer),
+        }
+
+        for kind, source, topic, line in (
+            ("own_utterance", pet, "owning a car", "We own one."),
+            ("peer_utterance", peer, "peer feedback", "Peer feedback helped."),
+        ):
+            question = f"What did we discuss about {topic}?"
+            assert "no_matching_retained_memory" in ask(question)
+            assert store.remember(
+                pet, f"spoken-{kind}", line, kind=kind, source_robot=source,
+                witnessed=source == pet,
+            )
+            result = json.loads(ask(question))[0]
+            assert [m["summary"] for m in result["recollections"]] == [line]
+
         settings.voice_memory_tools_enabled = False
         assert client.get(path, params={"query": topical}).status_code == 403

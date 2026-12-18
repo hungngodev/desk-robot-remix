@@ -139,6 +139,72 @@ async def test_real_side_event_is_one_robot_memory_not_motion(tmp_path, side_set
         await pet.close()
 
 
+@pytest.mark.parametrize("reason", [
+    "event_expired_before_admission", "human_turn_superseded_event",
+])
+async def test_side_offers_keep_the_packet_receipt_through_storage(
+    side_settings, tmp_path, monkeypatch, reason,
+):
+    from desk_robot.multimodal import CameraFrameHub
+
+    ids = [r.id for r in side_settings.robots]
+    robot = ids[0]
+    memory = MemoryStore(tmp_path, ids)
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(side_settings, SimulatedChat(), speaker, memory=memory)
+    now, continuous, turn = 1000.0, 2000.0, 0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.multimodal.time", clock)
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
+
+    async def status():
+        return frame
+
+    pet = PetController(
+        side_settings, {robot: SimpleNamespace(status=status)},
+        conversation, memory, SimulatedScene(),
+    )
+    pet.multimodal = SimpleNamespace(
+        hub=CameraFrameHub(ids),
+        latest_fleet_human_turn_generation=lambda: turn,
+        latest_fleet_human_turn_at=lambda: 1000.75 if turn else -float("inf"),
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states[robot]
+    state.enabled, state.generation = True, 3
+    store = pet._store_observation
+
+    async def delayed_store(robot_id, change):
+        nonlocal continuous, turn
+        await store(robot_id, change)
+        if memory.count(robot) == 1:
+            if reason == "event_expired_before_admission":
+                continuous += 30
+            else:
+                turn += 1  # Same awake timestamp as the packet.
+
+    monkeypatch.setattr(pet, "_store_observation", delayed_store)
+    try:
+        for step, mm in enumerate([600, 100, 100, 600, 600, 100, 100], 1):
+            now += 0.25
+            continuous += 0.25
+            frame = body(mm=(mm, mm, 600), sample_ms=(100 * step,) * 3, boot_id=901)
+            frame["robot_id"] = robot
+            await pet._touch_from_body(robot, 3)
+            if step == 3:
+                assert memory.count(robot) == 2
+                assert state.last_initiative_suppression == reason
+                assert not pet._admitted_event_kinds and pet._speech_task is None
+                assert state.deferred_speech_candidate is None and not speaker.spoken
+        # Two new far votes rearm both directions. The next arrival can speak.
+        assert memory.count(robot) == 4
+        assert pet._admitted_event_kinds
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 @pytest.mark.parametrize(("near", "between"), [
     ((600, 75, 600), None),  # right
     ((75, 75, 600), None),  # first arrival on each side

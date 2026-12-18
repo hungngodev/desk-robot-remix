@@ -71,6 +71,8 @@ class CliffGuard {
   void bus_fault() noexcept;
   bool evaluate(std::uint32_t now_ms) noexcept;
   bool try_rearm(std::uint32_t now_ms) noexcept;
+  bool sample_would_fault(std::size_t channel, std::uint16_t distance_mm,
+                          bool valid) const noexcept;
   bool configured() const noexcept { return configured_; }
   const CliffConfig& configuration() const noexcept { return config_; }
   CliffFault fault() const noexcept { return fault_; }

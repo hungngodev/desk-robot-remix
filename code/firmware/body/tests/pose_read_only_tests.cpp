@@ -1208,6 +1208,18 @@ void verify_traction_interval_coverage_and_rollover() {
     rig.push_pair(6, 590, 600, 595, 600, 110, 90);
     check(rig.body.wheel_pose_state().xy_quality == Quality::Unavailable);
   }
+  // 7. Identical repeat is an idempotent no-op, whereas same timestamp with
+  //    altered duration cannot silently extend coverage (#919).
+  {
+    TractionCoverageRig rig(704);
+    check(rig.body.attest_ground_traction({704, 1, 420, 100, true}, 420));
+    rig.push_pair(5, 490, 500, 495, 500, 100, 100);
+    check(rig.body.attest_ground_traction({704, 1, 420, 100, true}, 450));
+    check(rig.body.ground_traction_fresh(520));
+    check(!rig.body.ground_traction_fresh(521));
+    check(!rig.body.attest_ground_traction({704, 1, 420, 200, true}, 500));
+    check(!rig.body.ground_traction_fresh(500));
+  }
 }
 }  // namespace
 

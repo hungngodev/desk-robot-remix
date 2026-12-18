@@ -109,6 +109,53 @@ async def test_qualified_real_wroom_imu_slow_lift_reaches_only_own_memory(tmp_pa
         await pet.close()
 
 
+async def test_repeated_tilts_stop_suppressing_activity_after_sleep(tmp_path, monkeypatch):
+    import time
+    from unittest.mock import AsyncMock
+
+    settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    settings.mode = "hardware"
+    rid = "robot-01"
+    clock = [1000.0, 5000.0]
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, localtime=time.localtime,
+    ))
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: clock[1])
+    head = SimpleNamespace(status=AsyncMock())
+    memory = MemoryStore(tmp_path, [rid])
+    pet = PetController(
+        settings, {rid: head}, Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory),
+        memory, NoneVision(),
+    )
+    state = pet.states[rid]
+    state.enabled = state.quiet = True
+    pet._speak = AsyncMock()
+    try:
+        # Eight upright samples, two tilts separated by a return to upright.
+        for i in range(13):
+            clock[:] = [1000 + i * 0.05, 5000 + i * 0.05]
+            tilted = i in (8, 9, 11, 12)
+            frame = status(acc=(14000, 0, 8500), gyro=(0, 2620, 0)) if tilted else status()
+            head.status.return_value = dict(frame, robot_id=rid)
+            await pet._touch_from_body(rid, state.generation)
+        assert [row.kind for row in memory.recent(rid)] == ["handling_tilt", "handling_tilt"]
+        state.quiet = False
+        pet.set_voice_monitor_ready(True)
+        clock[0] += 0.1
+        last = clock[1]
+        clock[1] = last + 899.999
+        pet._reconsider_activity()
+        assert state.last_initiative_gate_reason == "repetitive_background"
+        clock[1] = last + 900.0
+        pet._reconsider_activity()
+        assert state.last_activity_decision == "consider"
+        await pet._speech_task
+        pet._speak.assert_awaited_once()
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 async def test_simulated_imu_never_creates_physical_fact_or_camera_trigger(tmp_path):
     async def run_sequence(mode: str):
         settings = load_settings(

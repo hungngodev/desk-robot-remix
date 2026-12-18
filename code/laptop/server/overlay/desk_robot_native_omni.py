@@ -47,7 +47,6 @@ from desk_robot_voice_intents import (
     fuel_sample_fresh,
     join_look_questions,
     native_grounded_fact,
-    native_readonly_request,
     native_readonly_requests_with_capacity,
     native_tool_speech_violates_facts,
     pack_grounded_facts,
@@ -59,6 +58,9 @@ from desk_robot_voice_intents import (
     strip_own_address_prefix,
     tool_receipt_fuel_age_ms,
     withdraws_readonly_request,
+)
+from desk_robot_voice_intents import (
+    native_readonly_request as native_readonly_request,
 )
 from desk_robot_voice_intents import (
     native_readonly_requests as native_readonly_requests,
@@ -478,13 +480,32 @@ def status(device: str) -> dict:
     }
 
 
+def _visual_prefix(target: str) -> str:
+    return f"Prior completed user visual question: {target}. Current visual follow-up: "
+
+
 @dataclass
 class _TurnReads:
     """Speech order for one worker turn, independent of HTTP completion order."""
 
+    voice: int | None = None
     next_clause: int = 0
     planned: dict[str, tuple[tuple, tuple[int, int]]] = field(default_factory=dict)
     outcomes: dict[tuple[int, int], dict | str] = field(default_factory=dict)
+    last_look: tuple[tuple[int, int], dict | None] | None = None
+
+    def visual_target(self, facts: list[dict], prior: str) -> str:
+        if self.last_look is None:
+            return ""
+        position, payload = self.last_look
+        question = payload.get("question") if isinstance(payload, dict) else None
+        if not isinstance(question, str) or len(question) > 280:
+            return ""
+        result = self.outcomes.get(position)
+        if not any(fact is result and fact.get("interpretation_not_proof") for fact in facts):
+            return ""
+        # A second follow-up names the original target, not a nested prompt.
+        return prior if prior and question.startswith(_visual_prefix(prior)) else question
 
     def position(self, entry: tuple) -> tuple[int, int]:
         child = self.planned.get(entry[0])
@@ -723,8 +744,8 @@ class NativeOmniSession:
         self._tool_audio_response_id: str | None = None
         # Last voice-tool exchanges are live RAM only, never durable memory.
         # Saved only after the existing XIAO path successfully transmits audio.
-        self._tool_dialogue: deque[tuple[float, str, str]] = deque(maxlen=4)
-        self._tool_reply_pending: dict[str, tuple[int, str, str]] = {}
+        self._tool_dialogue: deque[tuple[float, str, str, str]] = deque(maxlen=4)
+        self._tool_reply_pending: dict[str, tuple[int, str, str, str]] = {}
         # Also retain native duplex model text only after corresponding Opus
         # leaves the XIAO transport. Never claim the speaker actually played.
         self._native_output_words: dict[str, dict[str, str]] = {}
@@ -1883,35 +1904,35 @@ class NativeOmniSession:
     def _tool_dialogue_context(self, now: float) -> str:
         """Only genuinely transmitted previous output from this session."""
         items = [
-            (question, said)
-            for timestamp, question, said in self._tool_dialogue
+            (question, said, target)
+            for timestamp, question, said, target in self._tool_dialogue
             if 0 <= now - timestamp <= 45
         ]
         dialogue = ""
-        for question, said in reversed(items[-2:]):
+        for question, said, target in reversed(items[-2:]):
             reply = (
                 f"My earlier audio was sent (playback unverified): {said}"
                 if said else "Audio was sent, but no matching spoken transcript was returned."
             )
             pair = f"Earlier user question (model ASR): {question}\n{reply}" if question else reply
             candidate = f"{pair}\n{dialogue}" if dialogue else pair
-            if len(candidate) > 490:
-                # Replies are bounded to 280. Never turn drawer 12 into drawer 1.
+            if (target and not question) or len(candidate) > 490:
+                # Never substitute an older question for an omitted visual one.
                 return dialogue or reply
             dialogue = candidate
         return dialogue
 
     def _native_audio_sent(self, response_id: str, generation: int) -> None:
         data = self._native_output_words.pop(response_id, None)
-        if data is None or self.closed or generation != self._generation:
+        if self.closed or generation != self._generation:
             return
-        spoken = data.get("spoken") or data.get("text", "")
-        if isinstance(spoken, str) and spoken.strip():
-            text = " ".join(spoken[:280].split())
-            self._tool_dialogue.append((
-                time.monotonic(), self._last_human_transcript[:180],
-                text if len(spoken) <= 280 else "",
-            ))
+        spoken = (data.get("spoken") or data.get("text", "")) if data else ""
+        text = " ".join(spoken[:280].split())
+        self._tool_dialogue.append((
+            time.monotonic(), self._last_human_transcript[:180] if text else "",
+            text if len(spoken) <= 280 else "", "",
+        ))
+        if text:
             self._queue_sent_text(response_id, text[:200])
 
     def _tool_audio_sent(self, response_id: str, generation: int) -> None:
@@ -1919,10 +1940,10 @@ class NativeOmniSession:
         entry = self._tool_reply_pending.pop(response_id, None)
         if (entry is None or generation != self._generation or self.closed):
             return
-        expected_gen, question, spoken_text = entry
+        expected_gen, question, spoken_text, visual_target = entry
         if expected_gen == generation:
             self._tool_dialogue.append(
-                (time.monotonic(), question[:180], spoken_text)
+                (time.monotonic(), question[:180], spoken_text, visual_target)
             )
             self._queue_sent_text(response_id, spoken_text[:200])
 
@@ -1981,6 +2002,7 @@ class NativeOmniSession:
     async def _speak_tool_results(
         self, http: aiohttp.ClientSession, transcript: str,
         facts: list[dict], epoch: int, request_turn: int,
+        *, visual_target: str = "",
     ) -> None:
         """Real model text AND audio grounded in completed Mac read-only facts.
 
@@ -2039,6 +2061,7 @@ class NativeOmniSession:
             # them all without corrupting the typed budget. Speak the
             # limitation alone rather than silently drop a requested fact
             # or pretend a partial answer covered the full question.
+            visual_target = ""
             packed_facts = pack_grounded_facts([{
                 "source": "complete_tool_results_over_capacity",
                 "complete_answer_available": False,
@@ -2099,9 +2122,10 @@ class NativeOmniSession:
             # returns valid audio but omits a text choice. Never fabricate
             # a spoken transcript from a WAV payload.
             self._tool_reply_pending[response_id] = (
-                epoch, transcript[:180],
+                epoch, "" if visual_target and len(transcript) > 180 else transcript[:180],
                 " ".join(generated_text.split())
                 if 1 <= len(generated_text) <= 280 else "",
+                visual_target,
             )
             for offset in range(0, len(pcm), 9600):
                 if (not self._tool_head_current()
@@ -2156,15 +2180,12 @@ class NativeOmniSession:
                 or not item.isascii() or item in self._readonly_seen):
             return False
         transcript = event.get("transcript")
-        # An addressed human question is not a broadcast to every camera.
-        # Never fall back to semantic planning for another pet's name.
-        if (isinstance(transcript, str)
-                and ((self._robot_name is None
-                      and re.search(r"(?:^\s*|[.!?]\s+)hey\s", transcript, re.I))
-                     or addressed_to_other_pet(
-                         transcript, robot_name=self._robot_name,
-                         fleet_names=self._fleet_pet_names,
-                     ))):
+        if (not isinstance(transcript, str) or not 3 <= len(transcript) <= 2400
+                or "\x00" in transcript):
+            return False
+        if self._robot_name is None and addressed_to_other_pet(
+            transcript, robot_name=None, fleet_names=None,
+        ):
             return False
         # A withdrawn turn must not fall through to visual anaphora or the planner.
         if withdraws_readonly_request(
@@ -2193,6 +2214,11 @@ class NativeOmniSession:
             self._readonly_capacity_exceeded = (
                 self._generation, self._readonly_turn,
             )
+        # A disputed span must never be reopened by visual follow-up or planning.
+        if not requests and addressed_to_other_pet(
+            transcript, robot_name=self._robot_name, fleet_names=self._fleet_pet_names,
+        ):
+            return False
         if not requests and self._live_transcript_enabled:
             # Follow a nearby visual object across questions without
             # inventing its location or pretending native MiniCPM consumed
@@ -2223,24 +2249,12 @@ class NativeOmniSession:
                     simple,
                 ) is not None
             )
-            if visual_followup:
-                now = time.monotonic()
-                previous_question = next((
-                    question for stamp, question, _said
-                    in reversed(self._tool_dialogue)
-                    if 0 <= now - stamp <= 45
-                    and (native_readonly_request(
-                        question, robot_name=self._robot_name,
-                        fleet_names=self._fleet_pet_names,
-                    ) or (None,))[0] == "look"
-                ), "")
-                if previous_question:
-                    followup_text = addressed_raw or transcript
-                    requests = (("look", {"question": (
-                        "Prior completed user visual question: "
-                        + previous_question[:105]
-                        + ". Current visual follow-up: " + followup_text[:145]
-                    )[:280]}),)
+            if visual_followup and self._tool_dialogue:
+                stamp, _, _, target = self._tool_dialogue[-1]
+                if target and 0 <= time.monotonic() - stamp <= 45:
+                    question = _visual_prefix(target) + (addressed_raw or transcript)
+                    if len(question) <= 280:
+                        requests = (("look", {"question": question}),)
         if not requests:
             transcript = event.get("transcript")
             if (not isinstance(transcript, str)
@@ -2322,8 +2336,16 @@ class NativeOmniSession:
         if not entries:
             return []
         epoch, request_turn = entries[0][2:]
-        if (not self._tool_head_current() or self.closed or not self.connected
-                or self._generation != epoch or self._readonly_turn != request_turn):
+        voice = self._voice_turn_generation() if reads is None else reads.voice
+
+        def current():
+            return (
+                not self.closed and self.connected and self._tool_head_current()
+                and self._generation == epoch and self._readonly_turn == request_turn
+                and voice is not None and self._voice_turn_generation() == voice
+            )
+
+        if not current():
             return []
         allowed = {
             "status", "power-status", "aux-status",
@@ -2336,6 +2358,16 @@ class NativeOmniSession:
         async def invoke(index: int, route: str, payload: dict):
             started_mono = time.monotonic()
             started_cont = continuous_monotonic()
+            if not current():
+                return index, route, None, True, started_mono, started_cont
+
+            async def dispatch():
+                # Both the scheduler and wait_for can start the child after
+                # another turn has retired this batch.
+                if not current():
+                    return None
+                return await call(self.conn, route, payload)
+
             scheduler = getattr(self, "_tool_scheduler", None)
             if (
                 scheduler is not None
@@ -2360,7 +2392,7 @@ class NativeOmniSession:
                 try:
                     admitted_id = scheduler.admit(
                         lease,
-                        lambda r=route, p=payload: call(self.conn, r, p),
+                        dispatch,
                         request_signature=f"{seq}:{index}:{route}",
                         now=created_at,
                     )
@@ -2411,9 +2443,7 @@ class NativeOmniSession:
                     started_mono, started_cont,
                 )
             try:
-                result = await asyncio.wait_for(
-                    call(self.conn, route, payload), timeout=24,
-                )
+                result = await asyncio.wait_for(dispatch(), timeout=24)
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
@@ -2437,6 +2467,8 @@ class NativeOmniSession:
                 self.native_readonly_tools_dropped += 1
                 continue
             positions.append(reads.position(entry))
+            if route == "look" and (reads.last_look is None or positions[-1] > reads.last_look[0]):
+                reads.last_look = positions[-1], entry[1]
             if (route == "voice-context" and self._mac_context_verified
                     and not self._memory_tools_enabled):
                 # Verified session has private voice memory disabled: emit a
@@ -2460,8 +2492,7 @@ class NativeOmniSession:
             if entry is not None
         ]
         if not tasks:
-            if (not self._tool_head_current() or self.closed or not self.connected
-                    or self._generation != epoch or self._readonly_turn != request_turn):
+            if not current():
                 return []
             for index, fact in facts.items():
                 reads.outcomes[positions[index]] = fact
@@ -2483,9 +2514,7 @@ class NativeOmniSession:
                 except Exception:
                     self.native_readonly_tools_dropped += 1
                     continue
-                if (not self._tool_head_current() or self.closed or not self.connected
-                        or self._generation != epoch
-                        or self._readonly_turn != request_turn):
+                if not current():
                     continue
                 if failed:
                     self.native_readonly_tools_dropped += 1
@@ -2598,8 +2627,7 @@ class NativeOmniSession:
                     # Do not voice the unqualified payload. A valid sibling
                     # fact may only accompany an explicit unavailable clause.
                     rejected_routes[index] = route
-            if (not self._tool_head_current() or self.closed or not self.connected
-                    or self._generation != epoch or self._readonly_turn != request_turn):
+            if not current():
                 return []
             for index, route in rejected_routes.items():
                 reads.outcomes[positions[index]] = route
@@ -2629,11 +2657,12 @@ class NativeOmniSession:
                     or request_turn != self._readonly_turn
                     or not self.connected):
                 continue
-            reads = _TurnReads()
+            reads = _TurnReads(voice=self._voice_turn_generation())
             collected: list[dict] = []
             try:
                 while not self.closed:
                     batch = [first]
+                    joined_look = None
                     look_index = 0 if first[0] == "look" else None
                     for _ in range(2):
                         try:
@@ -2650,6 +2679,8 @@ class NativeOmniSession:
                             if joined is None:
                                 self._readonly_capacity_exceeded = (epoch, request_turn)
                             else:
+                                if joined[1] not in (batch[look_index][1], item[1]):
+                                    joined_look = joined[1]
                                 batch[look_index] = joined
                             continue
                         if item[0] == "look":
@@ -2659,6 +2690,10 @@ class NativeOmniSession:
                     self._readonly_inflight = pending
                     try:
                         collected = await pending or collected
+                        if (joined_look is not None and reads.last_look is not None
+                                and reads.last_look[1] is joined_look):
+                            # One interpretation cannot identify which distinct clause it answered.
+                            reads.last_look = reads.last_look[0], None
                     except asyncio.CancelledError:
                         if asyncio.current_task().cancelling():
                             raise
@@ -2691,6 +2726,7 @@ class NativeOmniSession:
                     }]
                     self._readonly_capacity_exceeded = None
                 if (collected and self.connected and not self.closed
+                        and reads.voice is not None and reads.voice == self._voice_turn_generation()
                         and self._tool_speech_turn == (epoch, request_turn)
                         and self._tool_answer_started_turn != (epoch, request_turn)):
                     # Close collection before yielding to the sole synthesis task.
@@ -2700,9 +2736,11 @@ class NativeOmniSession:
                         # producing 24s of optional tool speech. The VAD owner
                         # must be able to cancel that HTTP, not just the Mac
                         # read-only lookup that has already completed.
+                        prior = self._tool_dialogue[-1][3] if self._tool_dialogue else ""
                         pending = asyncio.create_task(self._speak_tool_results(
                             chat_http, self._tool_question,
                             collected, epoch, request_turn,
+                            visual_target=reads.visual_target(collected, prior),
                         ))
                         self._readonly_inflight = pending
                         try:
@@ -3465,10 +3503,11 @@ class NativeOmniSession:
                         # packet is NOT speech. Do not put its model text in
                         # the shared Mac history or claim a delivered reply.
                         if sent_audio and fully_sent:
-                            self._tool_audio_sent(current_response, generation)
-                            self._native_audio_sent(current_response, generation)
                             if current_response == self._tool_audio_response_id:
+                                self._tool_audio_sent(current_response, generation)
                                 self.native_tool_audio_sent += 1
+                            else:
+                                self._native_audio_sent(current_response, generation)
                         else:
                             self._tool_reply_pending.pop(current_response, None)
                             self._native_output_words.pop(current_response, None)
@@ -3681,6 +3720,12 @@ class NativeOmniSession:
                 # send lock. Suppress the TTS START packet in that case.
                 elif state == "start" and bridge.human_speech_active():
                     speech_raced = True
+                elif (passive_start
+                      and (response_id is None or response_id != self._tool_audio_response_id)
+                      and (not passive_speech_allowed(self.robot)
+                           or _peer_has_active_higher_priority_work(self.device)
+                           or bridge.active_idle_speech_robots())):
+                    refused_after_claim = True
                 else:
                     if state == "start":
                         self.conn.client_abort = False
@@ -3772,6 +3817,12 @@ class NativeOmniSession:
                     return False
                 if bridge.human_speech_active():
                     blocked_by_human = True
+                elif (not self._direct_reply_active
+                      and (response_id is None or response_id != self._tool_audio_response_id)
+                      and _peer_has_active_higher_priority_work(self.device)):
+                    # START already spent this reply's passive budget. Only
+                    # new peer work should interrupt it here.
+                    return False
                 else:
                     # A slow/broken head transport must release the device lock
                     # so urgent human STOP can acquire it. Unsent Opus is never

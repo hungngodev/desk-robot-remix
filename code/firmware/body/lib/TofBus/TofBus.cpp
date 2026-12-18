@@ -138,15 +138,8 @@ bool TofBus::recover_bus() {
 bool TofBus::begin(int sda, int scl) {
   initialized_ = false;
   wire_started_ = false;
-  // Only the canonical bus allocation is permitted. In particular an
-  // arbitrary output-capable pin may be a motor input or CPU heartbeat.
-  // Reject before even reading GPIO or opening Wire.
-  if (sda != body_pins::kSensorSda || scl != body_pins::kSensorScl)
-    return false;
   boot_health_mask_ = 0;
-  sda_pin_ = sda;
-  scl_pin_ = scl;
-  pins_restored_ = true;
+  pins_restored_ = false;
   recovery_attempted_ = false;
   recovery_quarantine_ = false;
   scan_.reset();
@@ -155,6 +148,14 @@ bool TofBus::begin(int sda, int scl) {
   rejected_channel_ = 255;
   for (auto& sample : extra_) sample = ExtraSample{};
   for (auto& sample : optical_) sample = OpticalSample{};
+  // Only the canonical bus allocation is permitted. In particular an
+  // arbitrary output-capable pin may be a motor input or CPU heartbeat.
+  // Reject before even reading GPIO or opening Wire.
+  if (sda != body_pins::kSensorSda || scl != body_pins::kSensorScl)
+    return false;
+  sda_pin_ = sda;
+  scl_pin_ = scl;
+  pins_restored_ = true;
   // Pinned Pololu VL53L0X setup uses an 80ms timeout per device.
   // The critical polling path uses nonblocking status checks and the Wire
   // controller's independent 10ms I2C transaction timeout.
@@ -241,37 +242,45 @@ ImuIdentity TofBus::probe_imu() {
   if (!quiesce_optional_mux()) return ImuIdentity{};
   if (!quiesce_range_mux()) return ImuIdentity{};
 
-  auto identity = [this](std::uint8_t address, std::uint8_t& value) {
-    if (!bus_idle()) return false;
+  enum class ImuProbeStatus : std::uint8_t { Ok, Absent, Unresolved };
+  auto identity_reg = [this](std::uint8_t address, std::uint8_t reg,
+                             std::uint8_t& value) -> ImuProbeStatus {
+    if (!bus_idle()) return ImuProbeStatus::Unresolved;
     wire_.beginTransmission(address);
-    const bool wrote = wire_.write(static_cast<std::uint8_t>(0x0f)) == 1;
+    const bool wrote = wire_.write(reg) == 1;
     const bool acknowledged = wire_.endTransmission(!wrote) == 0;
     // Arduino ESP32 2.0.17 retains Wire's lock after endTransmission(false).
     // Complete requestFrom before testing line state; never abandon a
     // pending repeated START (upstream libraries/Wire/src/Wire.cpp).
-    if (!wrote || !acknowledged) return false;
-    if (wire_.requestFrom(address, static_cast<size_t>(1), true) != 1 ||
-        wire_.available() < 1) return false;
-    const int byte = wire_.read();
-    if (byte < 0 || !bus_idle()) return false;
-    value = static_cast<std::uint8_t>(byte);
-    return true;
+    if (!wrote || !acknowledged) return ImuProbeStatus::Unresolved;
+    if (wire_.requestFrom(address, static_cast<size_t>(1), true) == 1 &&
+        wire_.available() >= 1) {
+      const int byte = wire_.read();
+      if (byte >= 0 && bus_idle()) {
+        value = static_cast<std::uint8_t>(byte);
+        return ImuProbeStatus::Ok;
+      }
+      return ImuProbeStatus::Unresolved;
+    }
+    if (!bus_idle()) return ImuProbeStatus::Unresolved;
+    // Distinguish confirmed absent slave (address NACK = 2) from an
+    // unreadable/timed-out present device (ACK or bus error).
+    wire_.beginTransmission(address);
+    const std::uint8_t probe_err = wire_.endTransmission(true);
+    if (probe_err == 2U && bus_idle()) return ImuProbeStatus::Absent;
+    return ImuProbeStatus::Unresolved;
   };
   // Standard MPU6050 WHO_AM_I is register 0x75 (NOT Berry 0x0f).
   // AD0 selects either 0x68 or 0x69. Do not trust ACK without the 0x68 ID.
   std::uint8_t mpu_matches = 0;
   std::uint8_t mpu_address = 0;
   for (std::uint8_t addr : {static_cast<std::uint8_t>(0x68), static_cast<std::uint8_t>(0x69)}) {
-    if (!bus_idle()) return ImuIdentity{};
-    wire_.beginTransmission(addr);
-    const bool wrote = wire_.write(static_cast<std::uint8_t>(0x75)) == 1;
-    const bool acknowledged = wire_.endTransmission(!wrote) == 0;
-    // Complete the combined transaction to release the Wire lock.
-    if (wrote && acknowledged &&
-        wire_.requestFrom(addr, static_cast<size_t>(1), true) == 1 &&
-        wire_.available() >= 1) {
-      const int value = wire_.read();
-      if (value == 0x68) { ++mpu_matches; mpu_address = addr; }
+    std::uint8_t value = 0;
+    const auto st = identity_reg(addr, 0x75, value);
+    if (st == ImuProbeStatus::Unresolved) return ImuIdentity{};
+    if (st == ImuProbeStatus::Ok && value == 0x68) {
+      ++mpu_matches;
+      mpu_address = addr;
     }
   }
   // OzzMaker exposes several BerryIMU revisions. A WHO_AM_I response is
@@ -282,8 +291,10 @@ ImuIdentity TofBus::probe_imu() {
   for (std::uint8_t addr : {static_cast<std::uint8_t>(0x6a),
                             static_cast<std::uint8_t>(0x6b)}) {
     std::uint8_t id = 0;
-    if (identity(addr, id) && (id == 0xd4 || id == 0x68 ||
-                              id == 0x6a || id == 0x73)) {
+    const auto st = identity_reg(addr, 0x0f, id);
+    if (st == ImuProbeStatus::Unresolved) return ImuIdentity{};
+    if (st == ImuProbeStatus::Ok && (id == 0xd4 || id == 0x68 ||
+                                     id == 0x6a || id == 0x73)) {
       ++gyro_matches;
       result.gyro_id = id;
       result.gyro_address = addr;
@@ -293,7 +304,9 @@ ImuIdentity TofBus::probe_imu() {
                             static_cast<std::uint8_t>(0x1d),
                             static_cast<std::uint8_t>(0x1c)}) {
     std::uint8_t id = 0;
-    if (identity(addr, id) && (id == 0x49 || id == 0x3d)) {
+    const auto st = identity_reg(addr, 0x0f, id);
+    if (st == ImuProbeStatus::Unresolved) return ImuIdentity{};
+    if (st == ImuProbeStatus::Ok && (id == 0x49 || id == 0x3d)) {
       ++aux_matches;
       result.aux_id = id;
       result.aux_address = addr;
@@ -451,16 +464,28 @@ void TofBus::poll(CliffGuard& guard, std::uint32_t now_ms) {
   const auto decoded = decode_tof_result(result);
   const auto distance = decoded.distance_mm;
   const bool accepted = decoded.accepted;
-  if (channel < kFloorAndFrontCount) {
+  const bool unsafe_sample =
+      channel < kFloorAndFrontCount &&
+      guard.sample_would_fault(channel, distance, accepted);
+  if (unsafe_sample) {
     // Latch unsafe floor/front evidence as soon as received, before sending
-    // the asynchronous interrupt clear that can suffer delay or timeout.
+    // the interrupt clear or verification readback that can delay or fail.
     const auto elapsed_ms = static_cast<std::uint32_t>(millis()) - poll_started_ms;
     guard.evaluate(now_ms + elapsed_ms);
     guard.sample(channel, distance, accepted, now_ms);
   }
-  if (!write_byte(0x0B, 0x01) || !bus_idle()) {
+  std::uint8_t post_clear = 0;
+  if (!write_byte(0x0B, 0x01) || !bus_idle() ||
+      !read_register(0x13, &post_clear, 1) || !bus_idle() ||
+      (post_clear & 0x07U) != 0U) {
     failed(guard);
     return;
+  }
+  if (channel < kFloorAndFrontCount && !unsafe_sample) {
+    // Renew clearance only after verified VL53L0X interrupt retirement.
+    const auto elapsed_ms = static_cast<std::uint32_t>(millis()) - poll_started_ms;
+    guard.evaluate(now_ms + elapsed_ms);
+    guard.sample(channel, distance, accepted, now_ms);
   }
   scan_.transport_succeeded(channel);
   auto& optics = optical_[channel];
