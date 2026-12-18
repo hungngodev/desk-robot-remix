@@ -2,6 +2,7 @@
 
 These are source contract checks, not physically applied 5V/3.3V tests.
 """
+import ast
 import configparser
 import json
 import platform
@@ -15,8 +16,10 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_station_bench_guide_uses_actual_private_receipt_destination():
     # Match the collector's mode 0700, O_EXCL and no-private-data-in-Git gate.
     guide = (ROOT / "code/firmware/room_station/README.md").read_text()
-    capture = guide.split("## Reproducible USB stream evidence capture", 1)[1]
+    capture = guide.split("## Reproducible USB stream evidence capture", 1)[1].split("\n## ", 1)[0]
+    assert "XIAO nRF52840" in capture and "feather" not in capture.casefold()
     command = capture.split("```bash", 1)[1].split("```", 1)[0]
+    assert "--port /dev/cu.YOUR_VERIFIED_STATION_PORT" in command
     assert 'ROOM_TRIAL_DIR="$HOME/.desk-robot/room-trials"' in command
     assert 'mkdir -p "$ROOM_TRIAL_DIR"' in command
     assert 'chmod 700 "$ROOM_TRIAL_DIR"' in command
@@ -28,6 +31,8 @@ def test_station_bench_guide_uses_actual_private_receipt_destination():
     assert "docs/records/reports/" not in command
     assert "outside the Git checkout" in capture
     collector = (ROOT / "code/scripts/bench_room_station.py").read_text()
+    help_text = ast.get_docstring(ast.parse(collector))
+    assert help_text and "XIAO nRF52840" in help_text
     assert "Room bench report directory must be private mode 0700" in collector
     assert "os.O_WRONLY | os.O_CREAT | os.O_EXCL" in collector
 

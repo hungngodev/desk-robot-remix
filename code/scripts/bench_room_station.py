@@ -1,4 +1,4 @@
-"""Bounded read-only USB evidence capture for the shared Feather room station.
+"""Bounded read-only USB capture for the shared room station (selected: XIAO nRF52840).
 
 This collects source/receive statistics, not raw environmental history,
 sensor identity proof, voltage, current, temperature or charge qualification.
