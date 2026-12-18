@@ -5033,9 +5033,16 @@ async def test_optional_fleet_native_admission_retains_human_and_cancellation_bu
         await visual.close()
 
 
-async def test_queued_visual_question_expires_while_other_owner_holds_lock(monkeypatch):
+@pytest.mark.parametrize("after_sleep", [False, True])
+async def test_queued_visual_question_expires_while_other_owner_holds_lock(
+    monkeypatch, after_sleep,
+):
     """Expired queued images must retire even if another VLM owner never exits."""
-    monkeypatch.setattr("desk_robot.multimodal._VISUAL_FRAME_MAX_AGE_S", 0.2)
+    if after_sleep:
+        monkeypatch.setattr("desk_robot.multimodal.time", SimpleNamespace(monotonic=lambda: 100.0))
+        monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: 200.0)
+    else:
+        monkeypatch.setattr("desk_robot.multimodal._VISUAL_FRAME_MAX_AGE_S", 0.2)
     model = Vision()
     lock = asyncio.Lock()
     service = MultimodalOrchestrator(
@@ -5043,11 +5050,17 @@ async def test_queued_visual_question_expires_while_other_owner_holds_lock(monke
     )
     await lock.acquire()
     try:
-        service.hub.offer("robot-01", image(), time.monotonic(), source="voice_question")
-        with pytest.raises(RuntimeError, match="expired while queued"):
-            await asyncio.wait_for(
-                service.look("robot-01", "What is on my desk?"), timeout=1,
+        if after_sleep:
+            # The earlier frame has only 0.2s left despite 0.1s of awake time.
+            service.hub.offer_prepared(
+                "robot-01", _prepare(image()), 99.9, source="speech", received_continuous_at=194.2,
             )
+        service.hub.offer(
+            "robot-01", image(), 100.0 if after_sleep else time.monotonic(), source="voice_question"
+        )
+        question = "What changed?" if after_sleep else "What is on my desk?"
+        with pytest.raises(RuntimeError, match="expired while queued"):
+            await asyncio.wait_for(service.look("robot-01", question), timeout=1)
         assert lock.locked()
         assert not service._look_tasks
         assert model.calls == []
