@@ -1,5 +1,6 @@
 """Guided setup uses the real USB framing and never arms an actuator."""
 import json
+from contextlib import contextmanager
 from itertools import count
 from types import SimpleNamespace
 
@@ -103,6 +104,71 @@ def test_setup_does_not_retry_a_failed_commit():
     with pytest.raises(RuntimeError, match="nvs_write_failed"):
         configure_imu(port, pause=lambda _: None)
     assert port.writes.count("calimucommit") == 1
+
+
+@pytest.mark.parametrize(("command", "reply", "error", "message"), [
+    (
+        "calimucommit", b"ERR calimucommit nvs_write_failed\n", SystemExit,
+        "WROOM reported an error during USB setup; check saved setup state.",
+    ),
+    (
+        "disarm",
+        b"ERR calibration_missing_or_invalid "
+        b"use_local_usb_calfloor_calfront_calfresh_calcommit\n",
+        SystemExit, "WROOM reported an error during USB setup; check saved setup state.",
+    ),
+    (
+        "disarm", b"OK\r disarm\n", RuntimeError, "Malformed USB response framing",
+    ),
+    (
+        "disarm", b"", SystemExit,
+        "Local USB setup timed out; completion unconfirmed. Check the connection and saved state.",
+    ),
+])
+def test_setup_cli_distinguishes_wroom_errors_from_other_failures(
+    monkeypatch, capsys, command, reply, error, message,
+):
+    from desk_robot import body_setup, cli
+
+    class FailingPort(SetupPort):
+        def reset_input_buffer(self):
+            pass
+
+        def read_until(self, delimiter, size):
+            if self.current == command:
+                return reply
+            return super().read_until(delimiter, size)
+
+    port = FailingPort()
+    closed = []
+
+    @contextmanager
+    def open_port(_):
+        try:
+            yield port
+        finally:
+            closed.append(True)
+
+    ticks = count(step=0.02)
+    monkeypatch.setattr(body_setup, "time", SimpleNamespace(
+        monotonic=lambda: next(ticks), sleep=lambda _: None,
+    ))
+    monkeypatch.setattr(body_setup, "require_local_serial_device", lambda _: None)
+    monkeypatch.setattr(body_setup, "_open_local_serial", open_port)
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    monkeypatch.setattr("sys.argv", ["desk-robot", "setup", "--port", "/dev/cu.fake"])
+    with pytest.raises(error) as caught:
+        cli.main()
+
+    assert closed == [True]
+    assert port.writes[-1] == command and port.writes.count(command) == 1
+    out, err = capsys.readouterr()
+    assert not out
+    if error is SystemExit:
+        assert caught.value.code == 1 and caught.value.__context__ is None
+        assert err.strip() == message
+    else:
+        assert str(caught.value) == message and not err
 
 
 def test_setup_cli_works_without_loading_network_credentials(settings, monkeypatch, capsys):

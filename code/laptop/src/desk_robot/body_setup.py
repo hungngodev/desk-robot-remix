@@ -21,6 +21,10 @@ _ZERO_ARG_CAL_OPS = frozenset({
 })
 
 
+class USBReplyError(RuntimeError):
+    """An error line reported on the untagged local USB stream."""
+
+
 @dataclass(frozen=True)
 class FloorSetupOptions:
     floor_min_mm: int = 40
@@ -138,7 +142,7 @@ def transact_serial(port, command: str, *, receipt: dict | None = None) -> dict 
             raise RuntimeError("Malformed USB response framing")
         line = raw.decode("ascii", errors="strict")
         if line.startswith("ERR "):
-            raise RuntimeError(line)
+            raise USBReplyError(line)
         if is_json and line.startswith("{"):
             response = json.loads(line)
             if not isinstance(response, dict):

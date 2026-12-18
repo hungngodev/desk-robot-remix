@@ -15,6 +15,7 @@ from pathlib import Path
 
 import httpx
 
+from .body_setup import USBReplyError
 from .calibration import Calibration
 from .config import RobotConfig, Settings, load_settings, read_private_env, secret
 from .conversation import conversation_turns
@@ -570,7 +571,7 @@ def main() -> None:
     args = p.parse_args()
     if args.action == "doctor" and args.robot is not None and not (args.live or args.look):
         p.error("--robot requires --live or --look")
-    filesystem_diagnostic = None
+    exit_diagnostic = None
     try:
         if args.action == "setup":
             from .body_setup import (
@@ -676,32 +677,34 @@ def main() -> None:
     except sqlite3.Error:
         p.exit(1, "Private memory database unavailable. Check memory_dir permissions, "
                "free space and database integrity; preserve existing memory files.\n")
+    except USBReplyError:
+        exit_diagnostic = "WROOM reported an error during USB setup; check saved setup state."
     except OSError as exc:
         if args.action == "setup" and isinstance(exc, TimeoutError):
-            filesystem_diagnostic = (
+            exit_diagnostic = (
                 "Local USB setup timed out; completion unconfirmed. "
                 "Check the connection and saved state."
             )
         elif isinstance(exc, PermissionError):
-            filesystem_diagnostic = (
+            exit_diagnostic = (
                 "Local file permission denied. Check the configured private files."
             )
         elif isinstance(exc, FileNotFoundError):
-            filesystem_diagnostic = "Required local file unavailable. Check the configured files."
+            exit_diagnostic = "Required local file unavailable. Check the configured files."
         elif isinstance(exc, (IsADirectoryError, NotADirectoryError)):
-            filesystem_diagnostic = (
+            exit_diagnostic = (
                 "Local file type invalid. Check the configured files and directories."
             )
         else:
-            filesystem_diagnostic = (
+            exit_diagnostic = (
                 "Local file operation failed. Check permissions and available space."
             )
     except ValueError as exc:
         p.exit(1, f"{exc}\n")
-    if filesystem_diagnostic is not None:
-        # Exit outside the handler so traceback formatting cannot reveal the
-        # original path-bearing filesystem exception through __context__.
-        p.exit(1, filesystem_diagnostic + "\n")
+    if exit_diagnostic is not None:
+        # Exit outside the handler so exception context cannot reveal paths
+        # from filesystem errors or raw replies from the USB device.
+        p.exit(1, exit_diagnostic + "\n")
 
 
 if __name__ == "__main__":
