@@ -638,7 +638,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
     @app.post("/v1/pet/{robot_id}/deep-focus", dependencies=[Depends(operator)])
     async def pet_deep_focus(robot_id: str, request: DeepFocusRequest):
         coordinator().robot(robot_id)
-        if request.active:
+
+        async def interrupt() -> None:
             pet_res, audio_res = await asyncio.gather(
                 _bounded_cleanup(
                     app.state.runtime.pet.interrupt(robot_id),
@@ -651,7 +652,10 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             for outcome in (pet_res, audio_res):
                 if isinstance(outcome, BaseException):
                     raise outcome
-        return await app.state.runtime.pet.set_deep_focus(robot_id, request.active)
+
+        return await app.state.runtime.pet.set_deep_focus(
+            robot_id, request.active, interrupt=interrupt,
+        )
 
     @app.post("/v1/pet/{robot_id}/sound-event", dependencies=[Depends(authorize)])
     async def pet_sound_event(robot_id: str, request: SoundEventRequest):

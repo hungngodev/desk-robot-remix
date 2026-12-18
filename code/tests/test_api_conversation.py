@@ -2130,6 +2130,85 @@ async def test_proactive_speaker_abort_is_bounded_if_adapter_ignores_cancel(
         await asyncio.sleep(0)
 
 
+@pytest.mark.parametrize("stage, later, expected", [
+    ("native", (False,), 409), ("native", (False, True), 409),
+    ("native", (True,), 200), ("cancel", (), None),
+    ("failure", (), 503), ("failure", (False,), 503),
+    ("post", (False,), 409),
+])
+async def test_focus_intent_precedes_cleanup_and_survives_supersession(
+    fleet, tokens, monkeypatch, stage, later, expected,
+):
+    from desk_robot.runtime import Runtime
+
+    # Only the route sees a native speaker. All runtime owners stay simulated.
+    runtime = Runtime(fleet)
+    settings = fleet.model_copy(deep=True)
+    app = create_app(settings, runtime)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+            headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"},
+        ) as client,
+    ):
+        settings.mode = "hardware"
+        robot, peer = settings.robots[:2]
+        robot.device_id, peer.device_id = "mock-1", "mock-2"
+        entered, release = asyncio.Event(), asyncio.Event()
+        pet = runtime.pet
+        cancel = pet._cancel_speech
+        cancels = 0
+
+        async def cancel_speech(robot_id):
+            nonlocal cancels
+            if robot_id == robot.id:
+                cancels += 1
+                if stage == "post" and cancels == 2:
+                    entered.set()
+                    await release.wait()
+            await cancel(robot_id)
+
+        async def operator_stop(target):
+            if target.id == robot.id and stage != "post" and not entered.is_set():
+                entered.set()
+                await release.wait()
+                if stage == "failure":
+                    raise TimeoutError("Native STOP unconfirmed")
+
+        monkeypatch.setattr(pet, "_cancel_speech", cancel_speech)
+        monkeypatch.setattr(runtime.conversation.speaker, "operator_stop", operator_stop, raising=False)
+
+        def focus(target, active):
+            return client.post(f"/v1/pet/{target.id}/deep-focus", json={"active": active})
+
+        first = asyncio.create_task(focus(robot, True))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            assert pet.state_snapshot(robot.id).deep_focus
+            assert (await focus(peer, True)).status_code == 200
+            for active in later:
+                result = await focus(robot, active)
+                assert result.status_code == 200 and result.json()["deep_focus"] is active
+            if stage == "cancel":
+                first.cancel()
+        finally:
+            release.set()
+            outcome, = await asyncio.gather(first, return_exceptions=True)
+
+        assert pet.state_snapshot(robot.id).deep_focus is (later[-1] if later else True)
+        assert pet.state_snapshot(peer.id).deep_focus
+        if stage == "cancel":
+            assert isinstance(outcome, asyncio.CancelledError)
+        else:
+            assert outcome.status_code == expected
+            if expected == 503:
+                assert outcome.json()["error"] == "Native STOP unconfirmed"
+        if stage == "native" and False in later:
+            # A superseded ON must not cancel the successor again after STOP.
+            assert cancels == 1 + 2 * later.count(True)
+
+
 async def test_pet_pause_stall_cannot_skip_native_operator_speech_stop(
     settings, monkeypatch,
 ):

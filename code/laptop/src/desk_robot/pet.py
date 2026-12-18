@@ -361,6 +361,7 @@ class PetState:
     quiet: bool = False
     deep_focus: bool = False
     deep_focus_changed_at: float = -math.inf
+    deep_focus_revision: int = 0
     generation: int = 0
     pause_inflight: int = 0  # Restart waits for every pause caller's cleanup.
     quiet_changed_at: float = -math.inf  # Retire queued optional events across quiet toggles.
@@ -1648,20 +1649,29 @@ class PetController:
         self._cancel_face_cue(state)
         await self._cancel_speech(robot_id)
 
-    async def set_deep_focus(self, robot_id: str, active: bool) -> PetStatus:
-        """Record an externally observed focus state; detector stays unqualified."""
+    async def set_deep_focus(
+        self, robot_id: str, active: bool, *,
+        interrupt: Callable[[], Awaitable[None]] | None = None,
+    ) -> PetStatus:
+        """Apply focus before cleanup. An unconfirmed STOP must not undo it."""
         if type(active) is not bool:
             raise ValueError("deep_focus must be a boolean")
         state = self.states[robot_id]
         if state.deep_focus != active:
             state.deep_focus_changed_at = time.monotonic()
-        state.deep_focus = active
+            state.deep_focus_revision += 1
+            state.deep_focus = active
         if active:
+            revision = state.deep_focus_revision
             self._cancel_pending_bids(robot_id, reason="deep_focus")
             self._clear_deferred_speech(state)
             self._cancel_face_cue(state)
-            if self._speech_non_focus_exempt:
+            if interrupt is not None:
+                await interrupt()
+            if state.deep_focus_revision == revision and self._speech_non_focus_exempt:
                 await self._cancel_speech(robot_id)
+            if state.deep_focus_revision != revision:
+                raise OperationError("Deep focus request superseded")
         return self.status(robot_id)
 
     async def observe_sound_event(
