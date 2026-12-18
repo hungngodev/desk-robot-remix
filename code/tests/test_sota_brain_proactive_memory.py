@@ -876,6 +876,12 @@ def test_mmr_diversity_search_and_curated_fact_matching(tmp_path):
 
 @pytest.mark.parametrize(("first", "second", "keep_both"), [
     ("My blue violin is in the study.", "My blue violin is not in the study.", True),
+    (
+        "My blue violin and the sheet music are still in the tall wooden locker by the front door.",
+        "Neither my blue violin nor the sheet music is still in the tall wooden locker "
+        "by the front door.",
+        True,
+    ),
     ("My blue violin isn’t in the study.", "My blue violin is in the study.", True),
     ("Hộp Blue Violin ở trên bàn.", "Hộp Blue Violin kho\u0302ng ở trên bàn.", True),
     ("My blue violin is not in the study.", "My blue violin is NOT in the study!", False),
