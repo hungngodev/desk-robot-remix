@@ -83,7 +83,6 @@ def test_waveshare_anchor_error_is_unchanged(board_sources, monkeypatch, fault):
 
 
 def test_modular_plan_keeps_distinct_source_filters(board_sources):
-    (board_sources / "overlay" / "directory.hpp").rmdir()
     cmake = (
         b'    set(BOARD_DIR "desk-robot/desk-robot-core-s3")\n'
         b'    set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)\n'
@@ -100,6 +99,7 @@ def test_modular_plan_keeps_distinct_source_filters(board_sources):
     )
     assert plan[f"{prefix}/shared.hpp"] == b"overlay"
     assert f"{prefix}/common.md" not in plan
+    assert f"{prefix}/directory.hpp" not in plan
     assert f"{overlay.BOARD}/old.cc" not in plan
     assert original["main/CMakeLists.txt"] == cmake
 
