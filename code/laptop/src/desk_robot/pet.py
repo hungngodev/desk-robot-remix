@@ -181,6 +181,8 @@ _T = TypeVar("_T")
 
 @dataclass
 class _BodyBatch:
+    received_continuous_at: float | None = None
+    offered_turn_gen: int | None = None
     publications: list[Callable[[], Awaitable[object]]] = field(default_factory=list)
     cleanup_errors: list[Exception] = field(default_factory=list)
 
@@ -400,6 +402,7 @@ class PetState:
     last_safety_ready: bool | None = None
     lift_reference: tuple[float, float, float] | None = None
     last_safety_received_at: float = -math.inf
+    last_social_ready_continuous_at: float | None = None
     last_social_fault_at: float = -math.inf
     safety_fault_events: int = 0
     last_extra_mask: int | None = None
@@ -476,6 +479,10 @@ class PetState:
         self.suppressed += 1
         self.last_initiative_gate_reason = reason
         self.last_initiative_suppression = legacy_reason or reason
+
+
+class _NoFreshProactiveEvidence(RuntimeError):
+    """Current authenticated optional aux_status read had no fresh sensor update."""
 
 
 @dataclass(frozen=True)
@@ -668,6 +675,7 @@ class PetController:
         self._cooldown_written_seq: int = 0
         self._stored_change_event_ids: OrderedDict[tuple[str, int], str] = OrderedDict()
         self._closed = False
+        self._cooldown_persisted_known = False
         self._restore_fleet_cooldowns()
 
     @staticmethod
@@ -723,7 +731,10 @@ class PetController:
             if meta:
                 payload["proactive_bids"] = meta
         if not payload:
+            if self._cooldown_persisted_known:
+                return path, {"cleared": True}
             return None
+        self._cooldown_persisted_known = True
         return path, payload
 
     def _register_owned_task(
@@ -895,9 +906,12 @@ class PetController:
         path = self._cooldown_state_path()
         if path is None or not path.is_file() or path.is_symlink():
             return
+        self._cooldown_persisted_known = True
         try:
+            if path.stat().st_size > 262_144:
+                return
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, RecursionError):
             return
         if not isinstance(data, dict):
             return
@@ -924,9 +938,12 @@ class PetController:
                     setattr(self, prior_attr, elapsed_since)
         bid_meta = data.get("proactive_bids")
         if bid_meta is not None:
-            self.proactive_bids.import_metadata(
-                bid_meta, wall_now=wall_now, mono_now=mono_now,
-            )
+            try:
+                self.proactive_bids.import_metadata(
+                    bid_meta, wall_now=wall_now, mono_now=mono_now,
+                )
+            except (ValueError, TypeError, KeyError, AttributeError):
+                pass
 
     def _persist_fleet_cooldowns(self) -> None:
         built = self._build_fleet_cooldown_payload()
@@ -1459,6 +1476,7 @@ class PetController:
         state.last_safety_ready = None
         state.lift_reference = None
         state.last_safety_received_at = -math.inf
+        state.last_social_ready_continuous_at = None
         state.aux_reads = 0
         state.last_battery_low = None
         state.last_fuel_seq = None
@@ -1675,12 +1693,19 @@ class PetController:
         desc = " ".join(description.split())[:160] or f"External {kind} sound detected"
         state.events += 1
         state.last_event = desc
-        self._notify_sensor(robot_id, kind, received_at=stamp)
+        recorded = self._notify_sensor(
+            robot_id, kind, received_at=stamp, received_continuous_at=stamp_cont,
+        )
         # A newer report can advance the window while this observation is saved.
-        repeated = state.session_habituation.recent_repeats(stamp).get(kind, 0) >= 2
+        repeated = kind in state.session_habituation.recent_repeats(
+            stamp, continuous_at=stamp_cont,
+        )
         change = SceneChange(kind, desc, 1.0)
         await self._store_observation(robot_id, change)
         if self._closed or not state.enabled or state.generation != generation:
+            return False
+        if not recorded:
+            state.suppress_initiative("event_expired_before_admission")
             return False
         if repeated:
             state.suppress_initiative("repetitive_sound_event")
@@ -1721,6 +1746,10 @@ class PetController:
         """Reserve expensive fleet vision for the full human look operation."""
         self._direct_vision_requests += 1
         self.preempt_background_vision()
+        for state in self.states.values():
+            pending = state.deferred_speech_candidate
+            if pending is not None and pending[2]:  # Camera-derived, not a physical tap.
+                self._clear_deferred_speech(state)
 
     def end_direct_vision(self) -> None:
         """Release only our actual reservation, including on cancellation."""
@@ -2312,9 +2341,10 @@ class PetController:
 
     def _notify_sensor(
         self, robot_id: str, kind: str, *, received_at: float | None = None,
+        received_continuous_at: float | None = None,
         detail: str | None = None, side: str | None = None,
-    ) -> None:
-        """One physical event path into the existing adaptive camera owner.
+    ) -> bool:
+        """Notify every owner and return whether habituation accepted the timestamp.
 
         Sensor polling never awaits a JPEG or VLM. A test shim that exposes
         only the old hub continues to receive the pure priority hint.
@@ -2322,11 +2352,12 @@ class PetController:
         received_at = time.monotonic() if received_at is None else received_at
         states = getattr(self, "states", None)
         state = states.get(robot_id) if isinstance(states, Mapping) else None
+        recorded = False
         habituation = getattr(state, "session_habituation", None)
         if isinstance(habituation, HabituationWindow):
             # Context only: rejection or decay never blocks sensor delivery.
             key = f"{kind}:{side}" if kind == "side_object" and side in SIDE_NAMES else kind
-            habituation.record(key, received_at)
+            recorded = habituation.record(key, received_at, continuous_at=received_continuous_at)
         if kind in {"handling_tilt", "handling_shake", "safety_fault"}:
             spatial = getattr(self, "spatial", None)
             if spatial is not None:
@@ -2344,7 +2375,7 @@ class PetController:
             else:
                 attention.sensor(robot_id, kind, received_at)
         if self.multimodal is None:
-            return
+            return recorded
         schedule = getattr(self.multimodal, "sensor_event", None)
         target = schedule if callable(schedule) else self.multimodal.hub.notify
         if detail is not None:
@@ -2354,6 +2385,7 @@ class PetController:
                 target(robot_id, kind, received_at)
         else:
             target(robot_id, kind, received_at)
+        return recorded
 
     async def _persist_body_observation(self, robot_id: str, change: SceneChange) -> bool:
         """Isolate optional persistence failures from the remaining body events.
@@ -2434,9 +2466,14 @@ class PetController:
         state = self.states[robot_id]
         if (offer_speech and (batch is None or not batch.cleanup_errors)
                 and state.enabled and state.generation == generation):
-            self._consider_speech(
-                robot_id, change, generation, received_at=received_at,
-            )
+            if batch is not None:
+                self._consider_speech(
+                    robot_id, change, generation, received_at=received_at,
+                    received_continuous_at=batch.received_continuous_at,
+                    offered_turn_gen=batch.offered_turn_gen,
+                )
+            else:
+                self._consider_speech(robot_id, change, generation, received_at=received_at)
 
 
     async def _poll_aux(self, robot_id: str, generation: int) -> None:
@@ -3042,7 +3079,10 @@ class PetController:
         for change in changes:
             if not state.enabled or state.generation != generation:
                 return
-            self._notify_sensor(robot_id, change.kind, received_at=received_at)
+            self._notify_sensor(
+                robot_id, change.kind, received_at=received_at,
+                received_continuous_at=received_continuous_at,
+            )
             state.events += 1
             state.last_event = change.description
             state.last_aux_kind = change.kind
@@ -3099,6 +3139,9 @@ class PetController:
         if not state.enabled or state.generation != generation or self._closed:
             return
         turn_gen = PetController._fleet_human_turn_generation(self)
+        if batch is not None:
+            # This first observer samples the fleet turn before any packet cleanup awaits.
+            batch.offered_turn_gen = turn_gen
         admission_s = PetController._observation_age_s(received_at, received_continuous_at)
         if admission_s is None:
             state.handling_gate._revoke_pose_keep_acquisition()
@@ -3152,7 +3195,10 @@ class PetController:
                     "My qualified MPU6050 sensed a short acceleration and rotation event"
                 )
                 change = SceneChange(kind, description, 1.0)
-                self._notify_sensor(robot_id, kind, received_at=received_at)
+                self._notify_sensor(
+                    robot_id, kind, received_at=received_at,
+                    received_continuous_at=received_continuous_at,
+                )
                 state.events += 1
                 state.handling_events += 1
                 state.last_event = description
@@ -3197,6 +3243,7 @@ class PetController:
         ):
             if received_at >= state.last_safety_received_at:
                 state.last_safety_ready = None
+                state.last_social_ready_continuous_at = None
                 state.last_safety_received_at = received_at
             return
         previous = state.last_safety_fault
@@ -3211,9 +3258,14 @@ class PetController:
             if received_at > state.last_safety_received_at:
                 state.last_safety_received_at = received_at
                 state.last_safety_ready = False
+                state.last_social_ready_continuous_at = None
             return
         if received_at >= state.last_safety_received_at:
             state.last_safety_ready = safety["ready"]
+            state.last_social_ready_continuous_at = None
+            if safety["ready"] and batch is not None:
+                stamp = batch.received_continuous_at
+                state.last_social_ready_continuous_at = stamp if stamp is not None else -math.inf
         state.last_safety_received_at = max(state.last_safety_received_at, received_at)
         state.last_safety_fault = fault
         # A new startup window creates a new reference even at the same angle.
@@ -3526,6 +3578,8 @@ class PetController:
         self, robot_id: str, generation: int, body: dict, *,
         request_elapsed_ms: float = 0.0,
         received_at: float | None = None,
+        received_continuous_at: float | None = None,
+        offered_turn_gen: int | None = None,
     ) -> None:
         """Read real WROOM channels 5..7 with no new drive authority."""
         received_at = time.monotonic() if received_at is None else received_at
@@ -3560,6 +3614,8 @@ class PetController:
                 continue
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
+                received_continuous_at=received_continuous_at,
+                offered_turn_gen=offered_turn_gen,
             )
 
     async def _touch_from_body(self, robot_id: str, generation: int) -> None:
@@ -3613,7 +3669,7 @@ class PetController:
         if not isinstance(body, dict):
             return
         # Collect urgent effects for this receipt before optional storage.
-        batch = _BodyBatch()
+        batch = _BodyBatch(received_continuous_at=received_cont)
         await self._observe_imu(
             robot_id, generation, body, received_at=received_at,
             request_elapsed_ms=_body_request_elapsed_ms(),
@@ -3633,6 +3689,8 @@ class PetController:
         await self._observe_side_ranges(
             robot_id, generation, body, request_elapsed_ms=_body_request_elapsed_ms(),
             received_at=received_at,
+            received_continuous_at=batch.received_continuous_at,
+            offered_turn_gen=batch.offered_turn_gen,
         )
 
     async def _observe_touch(
@@ -4326,12 +4384,15 @@ class PetController:
         state = self.states[robot_id]
         if self.settings.mode != "hardware":
             return state.last_safety_fault in (None, "none", "not_required")
-        age = time.monotonic() - state.last_safety_received_at
-        return (
-            state.last_safety_fault == "none"
-            and state.last_safety_ready is True
-            and 0 <= age <= self.touch_interval + _BODY_STATUS_TIMEOUT_SECONDS
-        )
+        if state.last_safety_fault != "none" or state.last_safety_ready is not True:
+            return False
+        try:
+            age = PetController._observation_age_s(
+                state.last_safety_received_at, state.last_social_ready_continuous_at,
+            )
+        except OSError:
+            return False
+        return age is not None and age <= self.touch_interval + _BODY_STATUS_TIMEOUT_SECONDS
 
     def _social_peer(self, robot_id: str, kind: str, now: float) -> str | None:
         """Offer a short, shared witnessed event to a different consenting pet.
@@ -4489,8 +4550,9 @@ class PetController:
             state.last_initiative_suppression = "deep_focus_active"
             state.last_initiative_gate_reason = "deep_focus_active"
             return
-        if (state.session_habituation.recent_repeats(now)
-                or state.camera_habituation.recent_repeats(now)):
+        cont_now = continuous_monotonic()
+        if (state.session_habituation.recent_repeats(now, continuous_at=cont_now)
+                or state.camera_habituation.recent_repeats(now, continuous_at=cont_now)):
             state.activity_silences += 1
             state.last_activity_decision = "silence"
             state.last_initiative_suppression = "repetitive_background"
@@ -4558,6 +4620,9 @@ class PetController:
                          or self.settings.camera_consent_generation
                              != admitted_camera_grant))):
             state.suppress_initiative("pet_disabled_or_generation_changed")
+            return False
+        if camera_derived and self._direct_vision_requests:
+            state.suppress_initiative("direct_vision_active")
             return False
         if camera_derived and not self._camera_generation_current(
             robot_id, camera_generation,
@@ -4642,7 +4707,9 @@ class PetController:
                 if change.kind == "scene" else description_key
             )
             habituation_key = (change.kind, episode_key)
-            if state.camera_habituation.refresh_if_repeated(habituation_key, now):
+            if state.camera_habituation.refresh_if_repeated(
+                habituation_key, now, continuous_at=cont_now,
+            ):
                 state.suppress_initiative("repeated_camera_scene")
                 return False
         direct_interaction = change.kind in _DIRECT_INTERACTION_KINDS
@@ -4757,7 +4824,7 @@ class PetController:
             return False
         self._admitted_event_kinds[event_key] = now
         if habituation_key is not None:
-            state.camera_habituation.record(habituation_key, now)
+            state.camera_habituation.record(habituation_key, now, continuous_at=cont_now)
         state.last_initiative_suppression = None
         social_grant_current = (
             social_grant_snapshot[0]
@@ -4799,6 +4866,7 @@ class PetController:
                         sharing_grant=social_grant_snapshot[2],
                         social_grant=social_grant_snapshot[1],
                         camera_derived=camera_derived,
+                        vision_epoch=self._vision_preemption_epoch if camera_derived else None,
                         camera_consent_generation=admitted_camera_grant,
                         camera_generation=camera_generation,
                         camera_episode_id=camera_episode_id,
@@ -5084,6 +5152,8 @@ class PetController:
                     "physical_contacts_verified": False,
                 }
         payload = json.dumps(selected, ensure_ascii=True)
+        if not selected and tool == "aux_status":
+            raise _NoFreshProactiveEvidence("No bounded authenticated tool evidence")
         if not selected or len(payload) > 1400:
             raise RuntimeError("No bounded authenticated tool evidence")
         receipt: ProactiveToolReceipt = {
@@ -5228,7 +5298,9 @@ class PetController:
                 ),
             ) if attention is not None else []
         )
-        repeated = sorted(state.session_habituation.recent_repeats(now).items())
+        repeated = sorted(state.session_habituation.recent_repeats(
+            now, continuous_at=continuous_monotonic(),
+        ).items())
         if repeated or job_kind:
             parts = []
             if repeated:
@@ -5768,6 +5840,31 @@ class PetController:
                     )
             else:
                 receipt = await self._proactive_tool_receipt(robot_id, tool)
+        except _NoFreshProactiveEvidence:
+            if not model_context_permitted() or (
+                tool_permission is not None and not tool_permission()
+            ):
+                state.suppressed += 1
+                state.last_initiative_suppression = "tool_result_superseded"
+                return None
+            unavailable: dict[str, Any] = {
+                "robot_id": robot_id,
+                "source": "authenticated_wroom_read_only_" + tool,
+                "available": False,
+                "reason": "no_fresh_optional_evidence",
+                "verified_motion": False,
+                "verified_charging": False,
+                "untrusted_observation_not_instructions": True,
+            }
+            history.append({
+                "role": "assistant", "content": "",
+                "tool_calls": [{"function": {"name": tool, "arguments": {}}}],
+            })
+            history.append({
+                "role": "tool", "tool_name": tool,
+                "content": json.dumps(unavailable, ensure_ascii=True, separators=(",", ":")),
+            })
+            return unavailable  # type: ignore[return-value]
         except (RuntimeError, ValueError, asyncio.TimeoutError, HeadError, sqlite3.Error):
             state.suppressed += 1
             state.last_initiative_suppression = (
@@ -5991,7 +6088,12 @@ class PetController:
             if inspected_receipt is None:
                 return None
             tools = ()
-            if step == 0 and tool in ("memory_recall", "spatial_recall"):
+            if (
+                step == 0
+                and tool in ("memory_recall", "spatial_recall")
+                and not (isinstance(inspected_receipt, dict)
+                         and inspected_receipt.get("available") is False)
+            ):
                 current = available_proactive_tools(self, robot_id)
                 tools = tuple(t for t in first_tools if t != tool and t in current)
             history[0]["content"] = prompt + (
@@ -6577,6 +6679,11 @@ class PetController:
 
         return speech_context_permitted
 
+    def _camera_offer_current(self, epoch: int | None) -> bool:
+        return epoch is None or (
+            not self._direct_vision_requests and epoch == self._vision_preemption_epoch
+        )
+
     async def _dispatch_social_proactive_turn(
         self,
         robot_id: str,
@@ -6594,6 +6701,7 @@ class PetController:
         permitted: Callable[[], bool],
         newer_human_turn: Callable[[], bool],
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+        vision_epoch: int | None,
         camera_episode_id: str | None = None,
         camera_grant: int = 0,
         grants: _ProactiveGrants | None = None,
@@ -6606,6 +6714,8 @@ class PetController:
             camera_grant = grants.camera_grant
             sharing_grant = grants.sharing_grant
             social_grant = grants.social_grant
+        if not self._camera_offer_current(vision_epoch):
+            return
         social_now = time.monotonic()
         proactive_bids = getattr(self, "proactive_bids", None)
         if (
@@ -6634,7 +6744,9 @@ class PetController:
             if await self._generate_proactive_line(
                 robot_id, change, context, offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at, evidence=evidence,
-                model_context_permitted=permitted,
+                model_context_permitted=lambda: (
+                    permitted() and self._camera_offer_current(vision_epoch)
+                ),
                 person_cue_fallback=person_cue_fallback,
             ) is None or not evidence.permitted():
                 return
@@ -6696,10 +6808,13 @@ class PetController:
         permitted: Callable[[], bool],
         newer_human_turn: Callable[[], bool],
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+        vision_epoch: int | None,
     ) -> None:
         """Generate, validate, speak, and record a single-robot proactive remark."""
 
         def plan_current() -> bool:
+            if not self._camera_offer_current(vision_epoch):
+                return False
             if change.kind == "battery_low":
                 return offered_at > state.last_battery_recovery_at
             # Leave the direct receipt to its existing waiter, with its original lifetime.
@@ -6773,7 +6888,9 @@ class PetController:
             if clean is not None and await self.conversation.say_proactive(
                 robot, clean, permission_check=still_current,
                 admission_check=(
-                    plan_current if scheduled_activity or change.kind == "battery_low" else None
+                    plan_current
+                    if camera_derived or scheduled_activity or change.kind == "battery_low"
+                    else None
                 ),
                 deliberate=(not camera_derived and change.kind in _DIRECT_INTERACTION_KINDS),
                 **(
@@ -6812,6 +6929,7 @@ class PetController:
         camera_derived: bool = False, camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
         camera_episode_id: str | None = None,
+        vision_epoch: int | None = None,
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         state, robot = self.states[robot_id], self.settings.robot(robot_id)
@@ -6873,7 +6991,7 @@ class PetController:
                     offered_at=offered_at,
                     offered_continuous_at=offered_continuous_at, social_peer_id=social_peer_id,
                     social_peer_generation=social_peer_generation, camera_derived=camera_derived,
-                    camera_episode_id=camera_episode_id,
+                    camera_episode_id=camera_episode_id, vision_epoch=vision_epoch,
                     camera_generation=camera_generation, permitted=permitted,
                     newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
                     grants=grants,
@@ -6889,7 +7007,7 @@ class PetController:
                 room_context_used=room_ctx, camera_derived=camera_derived,
                 camera_generation=camera_generation, permitted=permitted,
                 camera_context_generation=cam_ctx_gen, newer_human_turn=newer_human_turn,
-                person_cue_fallback=person_cue_fallback,
+                vision_epoch=vision_epoch, person_cue_fallback=person_cue_fallback,
             )
         except asyncio.CancelledError:
             raise

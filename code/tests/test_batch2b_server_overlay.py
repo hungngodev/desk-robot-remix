@@ -29,6 +29,7 @@ def native(monkeypatch):
         lease_until=0.0,
         speaker_lock=asyncio.Lock(),
         human_speech_active=lambda: False,
+        active_idle_speech_robots=lambda: [],
     )
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", fake_bridge)
     monkeypatch.syspath_prepend(str(ROOT / "laptop/server/overlay"))

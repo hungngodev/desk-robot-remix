@@ -238,9 +238,13 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
   if (!close()) return false;
   if (!select_startup(4)) return false;
   {
-    std::uint16_t manufacturer = 0;
+    std::uint16_t manufacturer = 0, config = 0;
     data_.gauge.monitor_present =
         read16(0x40, 0xFE, manufacturer) && manufacturer == 0x5449;
+    monitor_config_valid_ =
+        data_.gauge.monitor_present && read16(0x40, 0x00, config) &&
+        (config & 0x8007U) == 0x0007U;
+    monitor_config_ = monitor_config_valid_ ? config : 0U;
     // MAX17048/MAX17049 datasheet Rev 7, table 2: VERSION is 0x001x.
     // See also Zephyr drivers/fuel_gauge/max17048/max17048.c init check.
     // An address ACK alone is not identity (AS5600 also uses 0x36).
@@ -561,12 +565,12 @@ void AccessorySensors::barometer(std::uint32_t now_ms) {
   const auto press_adc = bmp280_raw20(frame, sizeof(frame));
   const auto temp_adc = bmp280_raw20(frame + 3, sizeof(frame) - 3U);
   b.valid = bmp280_compensate(bmp_trim_, temp_adc, press_adc,
-                              b.temp_centi, b.pressure_pa);
+                              b.temp_centi, b.pressure_pa, b.full_accuracy);
   if (!b.valid) {
     b.present = false;
+    b.full_accuracy = false;
     return;
   }
-  b.full_accuracy = bmp280_full_accuracy(b.temp_centi, b.pressure_pa);
   b.at_ms = now_ms;
   b.sample_seq = next_nonzero_sensor_sequence(b.sample_seq);
 }
@@ -590,17 +594,28 @@ void AccessorySensors::power(std::uint32_t now_ms) {
     }
   }
   if (g.monitor_present) {
-    std::uint16_t status = 0, bus = 0, shunt = 0;
+    std::uint16_t config = 0, status = 0, bus = 0, shunt = 0;
     unsigned bus_mv = 0;
-    // TI INA226 SBOS547B: CVRF (Mask/Enable 0x06 bit 3) is
-    // cleared on register read. Data registers remain readable between
-    // conversions; require a new conversion before renewing provenance.
+    // TI INA226 SBOS547C §6.3.1 / §7.6.1: Configuration (0x00) selects continuous
+    // shunt-and-bus mode (bits 2:0 == 7, RST bit 15 == 0). CVRF (0x06 bit 3)
+    // is cleared on read; OVF (bit 2) is independently observable.
+    const bool config_read = read16(0x40, 0x00, config);
+    const bool mode_ok = config_read && (config & 0x8007U) == 0x0007U;
+    const bool mode_changed =
+        config_read && (!monitor_config_valid_ || config != monitor_config_);
+    if (config_read) {
+      monitor_config_ = config;
+      monitor_config_valid_ = mode_ok;
+    }
     const bool status_read = read16(0x40, 0x06, status);
     const bool reprime = monitor_reprime_;
-    if (status_read) monitor_reprime_ = false;
-    const bool ready = status_read && !reprime && (status & 0x0008U) != 0U;
-    const bool overflow = ready && ina226_math_overflow(status);
+    if (config_read && mode_ok && status_read) monitor_reprime_ = false;
+    else if (config_read && !mode_ok) monitor_reprime_ = true;
+    const bool overflow = status_read && !reprime && ina226_math_overflow(status);
     if (overflow) g.monitor_fault = Ina226Fault::MathOverflow;
+    const bool ready = mode_ok && !mode_changed && status_read &&
+                       !reprime && (status & 0x0008U) != 0U;
+    if (!mode_ok) g.pack_current_valid = false;
     g.monitor_valid = ready && !overflow &&
                       read16(0x40, 0x02, bus) &&
                       ina226_bus_mv_from_raw(bus, bus_mv) &&
@@ -611,6 +626,7 @@ void AccessorySensors::power(std::uint32_t now_ms) {
       g.monitor_valid = ina226_shunt_uv_from_raw(shunt, g.shunt_uv);
       if (!g.monitor_valid) g.monitor_fault = Ina226Fault::ShuntSaturated;
     }
+    if (!g.monitor_valid) g.pack_current_valid = false;
     if (g.monitor_valid) {
       g.monitor_fault = Ina226Fault::None;
       g.bus_mv = bus_mv;

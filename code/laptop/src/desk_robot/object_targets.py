@@ -76,6 +76,9 @@ class ObjectEvidence:
     # Original capture mapped to the same Mac monotonic host boot. Legacy
     # receipt-only evidence may be historical but never a current sighting.
     captured_us: int | None = None
+    # Stationary camera exposure/latency interval when derived from a bracket.
+    captured_earliest_us: int | None = None
+    captured_latest_us: int | None = None
     # Mac admission time for a human correction, never a camera receipt.
     reported_us: int | None = None
 
@@ -147,12 +150,24 @@ def valid_object_evidence(e: object) -> bool:
         ordered = (_identity(e.host_boot_id) and type(e.reported_us) is int and e.reported_us >= 0)
         legacy = e.host_boot_id is None and e.reported_us is None
         return ((ordered or legacy) and e.receipt_us is None and e.captured_us is None
+                and e.captured_earliest_us is None and e.captured_latest_us is None
                 and e.camera_boot is None and e.camera_grant is None
                 and e.frame_seq is None and e.floor_mm is None
                 and e.projection_qualified is False)
+    interval_valid = (
+        (e.captured_earliest_us is None and e.captured_latest_us is None)
+        or (
+            type(e.captured_earliest_us) is int
+            and type(e.captured_latest_us) is int
+            and 0 <= e.captured_earliest_us <= e.captured_latest_us <= e.receipt_us
+            and (e.captured_us is None
+                 or e.captured_earliest_us <= e.captured_us <= e.captured_latest_us)
+        )
+    )
     return (e.reported_us is None and type(e.receipt_us) is int and e.receipt_us >= 0
             and (e.captured_us is None or
                  (type(e.captured_us) is int and 0 <= e.captured_us <= e.receipt_us))
+            and interval_valid
             and type(e.camera_boot) is int and 0 <= e.camera_boot <= 0xFFFFFFFF
             and _identity(e.host_boot_id)
             and type(e.camera_grant) is int and 0 <= e.camera_grant <= 0xFFFFFFFF
@@ -237,17 +252,26 @@ def _same_map(e: ObjectEvidence, query: ObjectQuery) -> bool:
              query.calibration_id))
 
 
+def _capture_bounds(e: ObjectEvidence) -> tuple[int, int] | None:
+    if e.captured_earliest_us is not None and e.captured_latest_us is not None:
+        return e.captured_earliest_us, e.captured_latest_us
+    if e.captured_us is not None:
+        return e.captured_us, e.captured_us
+    return None
+
+
 def _fresh(
     e: ObjectEvidence, query: ObjectQuery, owner: ObjectOwner, now_us: int, fresh_us: int,
 ) -> bool:
+    bounds = _capture_bounds(e)
     return (owner.camera_allowed and _same_map(e, query)
             and e.camera_boot == query.camera_boot
             and e.host_boot_id == query.host_boot_id
             and e.camera_grant == query.camera_grant
             and e.receipt_us is not None
-            and e.captured_us is not None
-            and query.created_us <= e.captured_us <= e.receipt_us <= now_us
-            and now_us - e.captured_us <= fresh_us)
+            and bounds is not None
+            and query.created_us <= bounds[0] and bounds[1] <= e.receipt_us <= now_us
+            and now_us - bounds[0] <= fresh_us)
 
 
 def _frame_scope(e: ObjectEvidence) -> tuple:
@@ -260,15 +284,17 @@ def _frame_identity(e: ObjectEvidence) -> tuple:
 
 
 def _capture_conflicts(records: list[ObjectEvidence]) -> dict[tuple, int]:
-    # One acquisition time per frame, even across late, negative or uncertain
+    # One acquisition window per frame, even across late, negative or uncertain
     # detections. A missing legacy time gives no basis for comparison.
-    captures: dict[tuple, int] = {}
+    captures: dict[tuple, tuple[int | None, tuple[int, int] | None]] = {}
     conflicts: dict[tuple, int] = {}
     for e in records:
-        if e.captured_us is None:
+        bounds = _capture_bounds(e)
+        if e.captured_us is None and bounds is None:
             continue
         frame = _frame_identity(e)
-        if captures.setdefault(frame, e.captured_us) != e.captured_us:
+        sig = (e.captured_us, bounds)
+        if captures.setdefault(frame, sig) != sig:
             scope, seq = frame
             conflicts[scope] = max(conflicts.get(scope, 0), seq)
     return conflicts
@@ -344,13 +370,20 @@ def _select_past(candidates: list[ObjectEvidence]) -> ObjectEvidence | None:
         return candidates[0]
     if len({e.host_boot_id for e in candidates}) != 1:
         return None
-    # A late inference result must not overtake a correction made after capture.
-    times = [e.reported_us if e.source == "user_reported" else e.captured_us
-             for e in candidates]
-    if None in times:
+    # A late inference result must not overtake a correction made after capture,
+    # and overlapping exposure intervals cannot establish a definite order.
+    intervals = [
+        (e.reported_us, e.reported_us) if e.source == "user_reported" else _capture_bounds(e)
+        for e in candidates
+    ]
+    if any(b is None for b in intervals):
         return None
-    latest = max(times)
-    return candidates[times.index(latest)] if times.count(latest) == 1 else None
+    winner_idx = max(range(len(intervals)), key=lambda idx: (intervals[idx][1], intervals[idx][0]))  # type: ignore[index]
+    w_lo = intervals[winner_idx][0]  # type: ignore[index]
+    for idx, bound in enumerate(intervals):
+        if idx != winner_idx and bound[1] >= w_lo:  # type: ignore[index]
+            return None
+    return candidates[winner_idx]
 
 
 def _resolve_past(
@@ -363,9 +396,10 @@ def _resolve_past(
         return _result(query, "last_seen", "ambiguous_projected_view", past)
     metric_hint = (past.projection_qualified and past.floor_mm is not None
                    and _same_map(past, query))
+    bounds = _capture_bounds(past)
     hint_fresh = (past.host_boot_id == query.host_boot_id
-                  and past.captured_us is not None
-                  and 0 <= now_us - past.captured_us < MAX_SEARCH_HINT_AGE_US)
+                  and bounds is not None
+                  and 0 <= now_us - bounds[0] < MAX_SEARCH_HINT_AGE_US)
     hint = past.floor_mm if metric_hint and hint_fresh else None
     if metric_hint and not hint_fresh:
         return _result(query, "last_seen", "search_hint_expired", past)

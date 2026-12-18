@@ -415,15 +415,17 @@ class SpatialRuntime:
         )
         map_base = state.map_to_odom.compose(bracket.odom_base)
         x_map_mm, y_map_mm = map_base.point(projected.x_mm, projected.y_mm)
-        mid_us = int(
-            round(((bracket.earliest_image_at + bracket.latest_image_at) / 2.0) * 1_000_000)
-        )
+        receipt_us = int(round(camera_received_at * 1_000_000))
+        earliest_us = min(receipt_us, math.floor(bracket.earliest_image_at * 1_000_000))
+        latest_cap = math.ceil(bracket.latest_image_at * 1_000_000)
+        latest_us = min(receipt_us, max(earliest_us, latest_cap))
+        mid_us = (earliest_us + latest_us) // 2
         evidence = ObjectEvidence(
             robot_id=robot_id,
             label=label.strip(),
             source="camera_seen",
             seen_at_wall_s=time.time() if seen_at_wall_s is None else seen_at_wall_s,
-            receipt_us=int(round(camera_received_at * 1_000_000)),
+            receipt_us=receipt_us,
             origin_id=state.origin_id,
             epoch=state.epoch,
             anchor_id=state.anchor_id,
@@ -436,6 +438,8 @@ class SpatialRuntime:
             projection_qualified=bool(calibration.measured),
             confidence=float(confidence),
             captured_us=mid_us,
+            captured_earliest_us=earliest_us,
+            captured_latest_us=latest_us,
         )
         return bracket, projected, evidence
 

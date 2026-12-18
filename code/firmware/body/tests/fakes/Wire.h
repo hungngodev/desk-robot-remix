@@ -56,6 +56,7 @@ class TwoWire {
       0x00, 0x40, 0, 0, 0, 0, 106, 24,
       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
   std::uint8_t bmp_raw[6]{0xE7, 0x96, 0x00, 0x40, 0x00, 0x00};
+  std::uint16_t ina226_config = 0x4127U;
   std::uint16_t ina226_bus_raw = 0x1000U;
   std::uint16_t ina226_shunt_raw = 0x0010U;
   // Normal fake cadence has a new conversion each poll; fault injection
@@ -171,6 +172,8 @@ class TwoWire {
   std::uint8_t tof_spad_timeout_lanes = 0;
   std::uint8_t tof_phase_timeout_lanes = 0;
   bool tof_ready = true;
+  bool tof_interrupt_cleared = false;
+  bool tof_sticky_interrupt = false;
   std::uint8_t tof_interrupt_error_bits = 0;
   bool hold_sda_after_tof_result = false;
   bool fail_tof_register_write = false;
@@ -347,7 +350,7 @@ class TwoWire {
       next_transfer_nack_address = -1;
       return 2;
     }
-    if (!connected(current_address)) return 4;
+    if (!connected(current_address)) return 2;
     if (fail_sht_command && current_address == 0x44 &&
         outbound.size() == 1 && outbound[0] == 0xFD) return 4;
     // Fail only the ADS1115 single-shot config WRITE, not its mux or reads.
@@ -381,6 +384,7 @@ class TwoWire {
       if (range_mux_write_nack) return 4;
       if (!range_mux_stuck) {
         ranges = outbound[0];
+        tof_interrupt_cleared = false;
         if (hold_sda_on_range_disconnect && ranges == 0) {
           fake_i2c_lines().sda_stuck = true;
           hold_sda_on_range_disconnect = false;
@@ -416,6 +420,8 @@ class TwoWire {
           return 2;
         }
         if (outbound[0] == 0x91) tof_stop_variable = outbound[1];
+        if (outbound[0] == 0x0B && outbound[1] == 0x01 && !tof_sticky_interrupt)
+          tof_interrupt_cleared = true;
       }
     } else if (current_address == 0x24 && !outbound.empty()) {
       if (outbound.size() < 9 || outbound[0] != 0 || outbound[1] != 0 ||
@@ -555,7 +561,8 @@ class TwoWire {
     } else if (addr == 0x29) {
       if (tof_register == 0x13 && count == 1) {
         inbound = {static_cast<std::uint8_t>(
-            (tof_ready ? 0x07 : 0) | tof_interrupt_error_bits)};
+            ((tof_ready && !tof_interrupt_cleared) ? 0x07 : 0) |
+            tof_interrupt_error_bits)};
         // A missing conversion must NOT manufacture freshness.
       } else if (tof_register == 0x91 && count == 1) {
         inbound = {tof_stop_variable};
@@ -758,6 +765,9 @@ class TwoWire {
                  static_cast<std::uint8_t>(fuel_soc_raw)};
     else if (addr == 0x40 && register_address == 0xFE)
       inbound = {0x54, 0x49};
+    else if (addr == 0x40 && register_address == 0x00)
+      inbound = {static_cast<std::uint8_t>(ina226_config >> 8),
+                 static_cast<std::uint8_t>(ina226_config)};
     else if (addr == 0x40 && register_address == 0x06) {
       ++ina226_status_reads;
       inbound = {0x00, static_cast<std::uint8_t>(

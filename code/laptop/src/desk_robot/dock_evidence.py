@@ -336,7 +336,9 @@ def classify_dock(dock: dict) -> str:
         return "charger_input_without_seat" if input_good else "not_seated"
     if not input_good:
         return "seated_but_unpowered"
-    return "charger_reports_active" if indicated else "input_present_not_charging"
+    # BQ24075 §9.3.5.7 leaves CHG high-Z after termination/recharge or off,
+    # and blinks CHG ~2 Hz on safety-timer expiry (ambiguous without high-cadence sampling).
+    return "charger_reports_active" if indicated else "input_present_chg_inactive"
 
 
 async def observe_dock_evidence(

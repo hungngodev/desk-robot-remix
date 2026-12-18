@@ -4400,6 +4400,31 @@ static void guarded_lift_never_replays_missed_servo_steps_in_one_pwm_write() {
   CHECK(wrapped.state().lift == 92);
 }
 
+static void stop_and_halt_at_due_step_boundary_freeze_without_stepping() {
+  auto cfg = config();
+  cfg.freshness_ms = 200U;
+  for (const auto profile : {
+      desk_robot::BodyProfile::StepperGuarded,
+      desk_robot::BodyProfile::DcGuarded}) {
+    for (const char* cmd : {"stop", "halt"}) {
+      desk_robot::CliffGuard guard;
+      CHECK(guard.configure(cfg));
+      fresh(guard, 100);
+      CHECK(guard.try_rearm(100));
+      desk_robot::BodyControl body(profile, &guard);
+      body.require_lift_travel_limits(true);
+      CHECK(body.configure_lift_travel_limits({80, 110}));
+      CHECK(send(body, "arm", 100) == "OK arm");
+      CHECK(send(body, "lift 110", 100) == "OK lift angle=110");
+      // Exactly at the due 20 ms servo step boundary (120 ms), STOP/HALT
+      // must freeze at 90 without committing a new 1-degree step to 91 (#626).
+      const std::string reply = send(body, cmd, 120);
+      CHECK(reply == (std::string("OK ") + cmd));
+      CHECK(body.state().lift == 90 && body.state().lift_target == 90);
+    }
+  }
+}
+
 static void full_profile_lift_requires_measured_startup_and_travel() {
   desk_robot::CliffGuard guard;
   CHECK(guard.configure(config()));
@@ -5350,6 +5375,7 @@ int main() {
     full_profile_lift_requires_measured_startup_and_travel();
     servo_step_clock_discards_physical_time_credit();
     guarded_lift_never_replays_missed_servo_steps_in_one_pwm_write();
+    stop_and_halt_at_due_step_boundary_freeze_without_stepping();
     imu_replay_and_rollover_are_local_motion_safety_evidence();
     missing_mpu_interrupt_status_cannot_authorize_wheels();
     imu_status_preserves_physical_conversion_and_boot_identity();

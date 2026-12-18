@@ -104,8 +104,15 @@ bool PulsePad::begin(TwoWire& wire) {
   fifo_synced_ = false;
   fifo_unsynced_ = false;
   recovering_ = false;
+  shutdown_ = false;
   recovery_step_ = 0;
-  if (!select()) { close(); return false; }
+  if (!select()) {
+    // Only latch mux fault when 0x71 was acknowledged or already known
+    // present; an absent optional 0x71 mux on bench profiles is valid.
+    if (mux_present_) mux_fault_ = true;
+    if (!close() && mux_present_) mux_fault_ = true;
+    return false;
+  }
   std::uint8_t part_id = 0;
   const bool recognized = read_reg(0xff, part_id) && part_id == 0x15U;
   bool configured = false;
@@ -118,14 +125,48 @@ bool PulsePad::begin(TwoWire& wire) {
     configured = configured && write_reg(0x04, 0x00) &&
                  write_reg(0x05, 0x00) && write_reg(0x06, 0x00);
   }
-  if (!close()) configured = false;
+  if (!close()) {
+    configured = false;
+    if (mux_present_) mux_fault_ = true;
+  }
   sample_.present = recognized && configured;
   sample_.part_id = sample_.present ? part_id : 0;
   fifo_synced_ = sample_.present;
   return sample_.present;
 }
+bool PulsePad::set_acquisition_enabled(bool enabled) {
+  if (!sample_.present || !wire_) return false;
+  if (!enabled) {
+    sample_.valid = false;
+    fifo_unsynced_ = true;
+    fifo_synced_ = false;
+    if (shutdown_) return true;
+    if (!select()) {
+      mux_fault_ = true;
+      if (!close()) mux_fault_ = true;
+      return false;
+    }
+    std::uint8_t actual = 0;
+    const bool stopped = write_reg(0x09, 0x80U) && read_reg(0x09, actual) &&
+                         (actual & 0x87U) == 0x80U;
+    const bool closed = close();
+    if (!closed) mux_fault_ = true;
+    shutdown_ = stopped && closed;
+    return shutdown_;
+  }
+  if (shutdown_) {
+    shutdown_ = false;
+    recovering_ = true;
+    recovery_step_ = 0;
+    fifo_unsynced_ = true;
+    fifo_synced_ = false;
+    sample_.valid = false;
+  }
+  return true;
+}
+
 bool PulsePad::poll(std::uint32_t now_ms) {
-  if (!sample_.present || (polled_ && now_ms - last_ms_ < 60U))
+  if (!sample_.present || shutdown_ || (polled_ && now_ms - last_ms_ < 60U))
     return false;
   // The FIFO has no capture timestamps. After a stalled body poll, even
   // one to four buffered records may be old, despite no FIFO overflow.
@@ -203,16 +244,23 @@ bool PulsePad::poll(std::uint32_t now_ms) {
   if (fifo_unsynced_ || missed_poll_window || available > 4U ||
       (overflow & 31U) != 0U ||
       (interrupt_status & kAmbientOverflow) != 0U) {
-    // A full FIFO can wrap both pointers to the same value. The hardware
-    // overflow counter is independent evidence that samples were lost.
-    // Clear both old data and the overflow flag before accepting new ones.
+    // Re-sample FIFO pointers AFTER reading clear-on-read 0x00 so a conversion
+    // arriving between 0x04..0x06 and 0x00 is also discarded, then re-verify
+    // status stayed clean after updating RD_PTR (0x06) and OVF_COUNTER (0x05).
+    std::uint8_t fresh_pointers[3]{};
+    std::uint8_t post_status = 0;
+    const bool pointer_reread_ok =
+        read_bytes(0x04, fresh_pointers, sizeof(fresh_pointers)) &&
+        ((fresh_pointers[0] | fresh_pointers[1] | fresh_pointers[2]) & 0xe0U) == 0U;
     const bool discarded =
-        write_reg(0x06, static_cast<std::uint8_t>(write_pointer & 31U));
-    const bool cleared = write_reg(0x05, 0);
+        pointer_reread_ok &&
+        write_reg(0x06, static_cast<std::uint8_t>(fresh_pointers[0] & 31U)) &&
+        write_reg(0x05, 0) && read_reg(0x00, post_status) &&
+        (post_status & (kAmbientOverflow | kPowerReady)) == 0U;
     const bool closed = close();
     if (!closed) mux_fault_ = true;
-    // On a failed flush or mux close, keep quarantine for the next poll.
-    fifo_unsynced_ = !(discarded && cleared && closed);
+    // On a failed flush, persistent ALC/reset status, or mux close, keep quarantine.
+    fifo_unsynced_ = !(discarded && closed);
     fifo_synced_ = !fifo_unsynced_;
     if (fifo_synced_) fifo_sync_ms_ = now_ms;
     sample_.valid = false;

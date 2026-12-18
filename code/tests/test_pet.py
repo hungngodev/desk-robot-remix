@@ -6861,6 +6861,143 @@ async def test_spontaneous_model_response_expires_before_old_event_is_spoken(
         await pet.close()
 
 
+@pytest.mark.parametrize("stage", ["scheduled", "model", "lease", "sent", "touch"])
+async def test_direct_look_preempts_only_unsent_camera_remarks(fleet, tmp_path, stage):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold():
+        entered.set()
+        await release.wait()
+
+    class Chat(GroundedChat):
+        async def reply(self, history):
+            if stage == "model":
+                await hold()
+            return await super().reply(history)
+
+    class Speaker(SimulatedSpeaker):
+        @asynccontextmanager
+        async def session(self, robots):
+            if stage in {"lease", "touch"}:
+                await hold()
+            yield
+
+        async def say(self, robot, text, *, permission_check=None):
+            await super().say(robot, text, permission_check=permission_check)
+            if stage == "sent":
+                await hold()
+
+    speaker = Speaker()
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, Chat(), speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    try:
+        visual = stage != "touch"
+        event = (SceneChange("key", "A brass key appeared", 0.98) if visual
+                 else SceneChange("touch_tap", "A tap on my head", 1.0))
+        assert pet._consider_speech("robot-01", event, 1, camera_derived=visual)
+        task = pet._speech_task
+        if stage != "scheduled":
+            await asyncio.wait_for(entered.wait(), 2)
+        pet.begin_direct_vision()
+        pet.end_direct_vision()
+        release.set()
+        await asyncio.wait_for(task, 2)
+        assert len(speaker.spoken) == state.spoken == int(stage in {"sent", "touch"})
+        assert state.last_error is None
+    finally:
+        release.set()
+        state.enabled = False
+        await pet.close()
+
+
+@pytest.mark.parametrize(("stage", "lines"), [
+    ("scheduled", 0), ("active", 0), ("released", 0),
+    ("current", 2), ("nfc", 2), ("invited", 2),
+])
+async def test_direct_look_preempts_only_pending_visual_invitations(fleet, tmp_path, stage, lines):
+    fleet.fleet_social_autonomy_enabled = fleet.fleet_text_sharing_enabled = True
+    source, peer = "robot-01", "robot-02"
+
+    class Chat(GroundedChat):
+        async def proactive_decision(self, history, *, tools):
+            if stage in {"active", "released", "nfc"}:
+                pet.begin_direct_vision()
+                if stage != "active":
+                    pet.end_direct_vision()
+            return {"action": "speak", "text": "What do you think?"}
+
+        async def reply(self, history):
+            if stage == "invited" and not self.prompts:
+                pet.begin_direct_vision()
+                pet.end_direct_vision()
+            return await super().reply(history)
+
+    chat = GroundedChat() if stage == "scheduled" else Chat()
+    speaker = SimulatedSpeaker()
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    for rid in (source, peer):
+        pet.states[rid].enabled = True
+    try:
+        visual = stage != "nfc"
+        event = (SceneChange("key", "A brass key appeared", 0.98) if visual
+                 else SceneChange("nfc_tag", "A tag was presented", 1.0))
+        assert pet._consider_speech(source, event, 0, camera_derived=visual)
+        assert pet._speech_participants == {source, peer}
+        if stage == "scheduled":
+            pet.begin_direct_vision()
+            pet.end_direct_vision()
+        await asyncio.wait_for(pet._speech_task, 3)
+        assert pet.states[source].last_error is None
+        assert len(chat.prompts) == len(speaker.spoken) == lines
+    finally:
+        if pet._direct_vision_requests:
+            pet.end_direct_vision()
+        for rid in (source, peer):
+            pet.states[rid].enabled = False
+        await pet.close()
+
+
+async def test_direct_look_retires_deferred_camera_without_losing_replacement(fleet, tmp_path):
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat, speaker = GroundedChat(), SimulatedSpeaker()
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    floor = conversation.active = asyncio.create_task(asyncio.Event().wait())
+    old = SceneChange("key", "An old key appeared", 0.98)
+    fresh = SceneChange("candy", "A wrapped candy appeared", 0.98)
+    try:
+        pet._consider_speech("robot-01", old, 1, camera_derived=True)
+        waiter = state.deferred_speech_task
+        assert waiter is not None
+        await asyncio.sleep(0)  # Let the old waiter begin waiting on the occupied floor.
+        pet.begin_direct_vision()
+        pet._consider_speech("robot-01", old, 1, camera_derived=True)
+        assert state.deferred_speech_candidate is None
+        pet.end_direct_vision()
+        pet._consider_speech("robot-01", fresh, 1, camera_derived=True)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, 2)
+        assert state.deferred_speech_candidate[0] is fresh
+        conversation.active = None
+        floor.cancel()
+        await asyncio.wait_for(state.deferred_speech_task, 2)
+        await wait_for(lambda: pet._speech_task is None)
+        assert len(chat.prompts) == len(speaker.spoken) == 1
+        assert fresh.description in json.dumps(chat.prompts)
+    finally:
+        floor.cancel()
+        await asyncio.gather(floor, return_exceptions=True)
+        state.enabled = False
+        await pet.close()
+
+
 async def test_camera_original_receipt_expires_inside_speaker_queue(
     fleet, tmp_path,
 ):
@@ -7105,6 +7242,49 @@ async def test_hardware_social_safety_requires_current_ready_receipt(fleet, tmp_
     finally:
         for state in pet.states.values():
             state.enabled = False
+        await pet.close()
+
+
+@pytest.mark.parametrize("lagging", ["robot-01", "robot-02"])
+async def test_social_invitation_needs_both_ready_reports_after_sleep(
+    fleet, tmp_path, monkeypatch, lagging,
+):
+    from unittest.mock import AsyncMock
+
+    clock = [1000.0, 5000.0]
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, localtime=time.localtime,
+    ))
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: clock[1])
+    fleet.mode = "hardware"
+    fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_social_autonomy_enabled = True
+    owner, peer = "robot-01", "robot-02"
+    heads = {
+        rid: SimpleNamespace(status=AsyncMock(return_value={
+            "robot_id": rid, "safety": {"required": True, "ready": True, "fault": "none"},
+        }))
+        for rid in (owner, peer)
+    }
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, heads, chat, memory, KeyScene(), touch_interval=0.5)
+    try:
+        for rid in heads:
+            pet.states[rid].enabled = True
+            await pet._touch_from_body(rid, pet.states[rid].generation)
+        clock[0] += 0.1
+        clock[1] += 3.0  # poll interval plus the body status timeout
+        current = peer if lagging == owner else owner
+        await pet._touch_from_body(current, pet.states[current].generation)
+        assert pet._social_peer(owner, "nfc_tag", clock[0]) == peer
+        clock[1] += 0.001
+        assert pet._social_peer(owner, "nfc_tag", clock[0]) is None
+        await pet._touch_from_body(lagging, pet.states[lagging].generation)
+        assert pet._social_peer(owner, "nfc_tag", clock[0]) == peer
+    finally:
+        for rid in heads:
+            pet.states[rid].enabled = False
         await pet.close()
 
 
@@ -10772,6 +10952,47 @@ async def test_pet_initial_low_battery_and_dock_pin_inhibition_status(
         await pet.close()
 
 
+@pytest.mark.parametrize("paired,elapsed,eligible", [
+    (True, 899.999, False), (True, 900, True), (True, 900.001, True), (False, 900, False),
+])
+async def test_aux_habituation_uses_original_receipt_pair(
+    fleet, tmp_path, monkeypatch, paired, elapsed, eligible,
+):
+    from unittest.mock import AsyncMock
+
+    clock = [1000.0, 5000.0]
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, localtime=time.localtime,
+    ))
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: clock[1])
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, chat, memory, KeyScene())
+    pet._speak = AsyncMock()
+    pet.voice_monitor_ready = False
+    robot = fleet.robots[0].id
+    state = pet.states[robot]
+    state.enabled = True
+    change = SceneChange("ambient_shift", "Local temperature changed", 1.0)
+    try:
+        for delay in (2, 1):
+            await pet._dispatch_aux_changes(
+                robot, state.generation, [change], clock[0] - delay, None,
+                received_continuous_at=clock[1] - delay if paired else None,
+            )
+        assert state.events == 2
+        pet.voice_monitor_ready = True
+        clock[0] += 180
+        clock[1] += elapsed - 1
+        pet._reconsider_activity()
+        assert state.last_activity_decision == ("consider" if eligible else "silence")
+        if eligible:
+            await pet._speech_task
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 @pytest.mark.parametrize("first", ("speech", "motion"))
 async def test_aux_dispatch_allows_speech_and_motion_preflight_to_progress(
     fleet, tmp_path, monkeypatch, first,
@@ -12201,6 +12422,86 @@ async def test_deferred_speech_waits_on_owner_transition_without_polling(
         state.enabled = False
         await pet.close()
 
+@pytest.mark.parametrize("kind", ["touch", "touch_tap", "petting_zone", "magnet", "pir"])
+@pytest.mark.parametrize("reason", [
+    "human_turn_superseded_event", "event_expired_before_admission",
+])
+async def test_delayed_body_offer_keeps_receipt_and_turn(fleet, tmp_path, monkeypatch, kind, reason):
+    robot = "robot-01"
+    counts = iter(range(3))
+    optional = kind in {"petting_zone", "magnet", "pir"}
+    start = now = time.monotonic()
+    continuous, turn = 1000.0, 0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.multimodal.time", clock)
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: continuous)
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    speaker = SimulatedSpeaker()
+    stops = []
+
+    async def status():
+        count = next(counts)
+        if optional:
+            # A bumper in the same packet forces an awaited stop before publication.
+            cap = count if kind == "petting_zone" else 0
+            reed = count if kind == "magnet" else 0
+            pir = count if kind == "pir" else 0
+            return {"imu": {"boot_id": 11}, "extras": {
+                "mask": 7, "bumper": bool(count), "bumps": count,
+                "cap_ok": True, "cap": cap, "cap_events": cap,
+                "reed": bool(reed), "reed_count": reed, "pir": bool(pir), "pir_count": pir,
+            }}
+        touch = {"count": count}
+        if kind == "touch_tap":
+            touch.update(tap_count=count, double_count=0, hold_count=0)
+        return {"touch": touch}
+
+    async def stop(robot_id):
+        nonlocal continuous, turn
+        stops.append((robot_id, memory.count(robot_id)))
+        if len(stops) == 1:
+            await asyncio.sleep(0)
+            if reason == "human_turn_superseded_event":
+                turn += 1  # A new turn at exactly the contact timestamp.
+            else:
+                continuous += 60
+
+    pet = PetController(
+        fleet, {robot: SimpleNamespace(status=status)},
+        Conversation(fleet, GroundedChat(), speaker, memory=memory), memory, KeyScene(),
+        speech_cooldown=0, interaction_cooldown=0, on_local_fault=stop,
+    )
+    pet.multimodal = SimpleNamespace(
+        hub=CameraFrameHub([r.id for r in fleet.robots]),
+        latest_fleet_human_turn_generation=lambda: turn,
+        latest_fleet_human_turn_at=lambda: start if turn else -math.inf,
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states[robot]
+    state.enabled, state.generation = True, 1
+    try:
+        await pet._touch_from_body(robot, 1)  # Establish counters.
+        await pet._touch_from_body(robot, 1)
+        assert stops == [(robot, 0)]
+        stored = [kind, "bumper"] if optional else [kind]
+        assert sorted(row.kind for row in memory.recent(robot)) == sorted(stored)
+        assert state.last_initiative_suppression == reason
+        assert not pet._admitted_event_kinds and pet._speech_task is None
+        assert not speaker.spoken
+
+        now += 2
+        continuous += 2
+        await pet._touch_from_body(robot, 1)
+        await wait_for(lambda: state.spoken == 1)
+        assert stops == [(robot, 0), (robot, len(stored))]
+        assert [key[1] for key in pet._admitted_event_kinds] == [kind]
+        assert len(speaker.spoken) == 1
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 @pytest.mark.parametrize("human_robot", [None, "robot-01", "robot-02"])
 @pytest.mark.parametrize("gesture", ["tap", "hold"])
 async def test_firmware_touch_preserves_human_floor(fleet, tmp_path, human_robot, gesture):
@@ -13151,6 +13452,56 @@ async def test_deep_focus_forces_deterministic_activity_silence_without_recent_r
             await asyncio.wait_for(pet._speech_task, timeout=2)
         assert state.spoken == 1
         assert len(speaker.spoken) == 1
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+@pytest.mark.parametrize("camera", [False, True])
+@pytest.mark.parametrize("elapsed,eligible", [(899.999, False), (900, True), (900.001, True)])
+async def test_habituation_includes_sleep_for_scheduled_and_new_events(
+    fleet, tmp_path, monkeypatch, camera, elapsed, eligible,
+):
+    from unittest.mock import AsyncMock
+
+    clock = [1000.0, 5000.0]
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=time.time, localtime=time.localtime,
+    ))
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: clock[1])
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, chat, memory, KeyScene())
+    pet._store_observation = AsyncMock()
+    pet._speak = AsyncMock()
+    pet.voice_monitor_ready = True
+    robot = fleet.robots[0].id
+    state = pet.states[robot]
+    state.enabled = True
+
+    async def offer():
+        if camera:
+            return pet._consider_speech(
+                robot, SceneChange("key", "Keys on the mat", 0.9),
+                state.generation, camera_derived=True,
+            )
+        return await pet.observe_sound_event(robot, "sound_clap")
+
+    try:
+        assert await offer()
+        await pet._speech_task
+        clock[0] += 180
+        clock[1] += 180
+        assert not await offer()
+        clock[0] += 180
+        clock[1] += elapsed
+        pet._reconsider_activity()
+        assert state.last_activity_decision == ("consider" if eligible else "silence")
+        if eligible:
+            await pet._speech_task
+        assert await offer() is eligible
+        if eligible:
+            await pet._speech_task
     finally:
         state.enabled = False
         await pet.close()

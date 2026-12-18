@@ -527,6 +527,21 @@ static void check_bmp280_boundaries() {
       }
     }
   }
+  // #691: Unrounded full-accuracy check rejects sub-quantization out-of-range
+  // values that round to an in-range centidegree/Pascal integer boundary.
+  d = desk_robot::Bmp280Trim{};
+  d.t1 = 16384;
+  d.t2 = 16384;
+  d.p1 = 6250;
+  bool full_acc = true;
+  CHECK(desk_robot::bmp280_compensate(d, 262143, 938576, t, p, full_acc));
+  CHECK(t == 0 && p == 110000 && !full_acc);
+  full_acc = true;
+  CHECK(desk_robot::bmp280_compensate(d, 594945, 938576, t, p, full_acc));
+  CHECK(t == 6500 && p == 110000 && !full_acc);
+  full_acc = false;
+  CHECK(desk_robot::bmp280_compensate(d, 262144, 938576, t, p, full_acc));
+  CHECK(t == 0 && p == 110000 && full_acc);
 }
 
 static void check_bmp280_zero_divisor() {
