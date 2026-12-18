@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import time
 from collections.abc import Callable
@@ -807,7 +808,9 @@ class HttpHead:
                     self._stream_latest = None
                     self._stream_condition.notify_all()
 
-    async def snapshot_for_dock(self) -> tuple[bytes, float, tuple[int, int, int], int]:
+    async def snapshot_for_dock(
+        self, *, min_received_at: float | None = None,
+    ) -> tuple[bytes, float, tuple[int, int, int], int]:
         """Only a very recent authenticated MJPEG receipt may guide docking.
 
         Never initiate a separate still capture when the live stream is down.
@@ -818,6 +821,7 @@ class HttpHead:
         return await self.snapshot(
             max_stream_age_seconds=0.20, require_live_stream=True,
             include_stream_receipt=True, include_stream_identity=True,
+            min_received_at=min_received_at,
         )
 
     async def snapshot_receipt(self) -> tuple[bytes, float, tuple[int, int, int] | None]:
@@ -830,6 +834,7 @@ class HttpHead:
         include_stream_receipt: bool = False,
         include_stream_identity: bool = False,
         include_camera_receipt: bool = False,
+        min_received_at: float | None = None,
     ) -> bytes | tuple:
         if (type(max_stream_age_seconds) not in (int, float)
                 or not 0 < max_stream_age_seconds <= 1.0
@@ -841,6 +846,12 @@ class HttpHead:
                 or (include_stream_identity and not include_stream_receipt)
                 or (include_stream_receipt and not require_live_stream)):
             raise ValueError("Invalid camera stream receipt age limit")
+        if min_received_at is not None and (
+            type(min_received_at) not in (int, float)
+            or not math.isfinite(min_received_at)
+            or min_received_at < 0
+        ):
+            raise ValueError("Invalid minimum camera receipt timestamp")
 
         # Separate camera serialization: concurrent Mac pet/pickup callers must
         # not trip the Sense single-capture worker or block body keepalives.
@@ -854,6 +865,8 @@ class HttpHead:
                             while (self._stream_connected and (
                                 self._stream_latest is None
                                 or self._stream_version <= self._snapshot_version
+                                or (min_received_at is not None
+                                    and self._stream_received_at < min_received_at)
                                 or not 0 <= time.monotonic() - self._stream_received_at
                                     <= max_stream_age_seconds
                             )):

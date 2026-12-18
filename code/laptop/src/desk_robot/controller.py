@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import logging
 import time
 import uuid
@@ -28,10 +29,12 @@ from .dock_runtime import (
 from .dock_timing import dock_time_remaining
 from .dock_vision import assess_dock
 from .grasp_feedback import (
+    GraspHoldLease,
     await_commanded_jaw_target,
     await_commanded_lift_target,
     await_hold_interval,
     guarded_grasp,
+    require_fresh_grasp_hold,
     verify_grasp_hold,
 )
 from .motion_authority import HostStopState, StopConfirmationTracker
@@ -2003,12 +2006,20 @@ class Coordinator:
         expected_dock = self.robot(job.robot_id).dock_beacon_id
         previous_ir: tuple[int, int] | None = None
         progress = DockApproachProgress()
+        min_frame_at: float | None = None
 
         async def capture_current_dock_frame() -> object:
             # The bounded reply starts in a child task, after the health await.
             self._require_job_motion(job)
             self._require_camera_motion_grant(camera_grant)
             capture_dock = getattr(head, "snapshot_for_dock", head.snapshot)
+            if min_frame_at is not None and callable(getattr(head, "snapshot_for_dock", None)):
+                try:
+                    sig = inspect.signature(capture_dock)
+                    if "min_received_at" in sig.parameters:
+                        return await capture_dock(min_received_at=min_frame_at)
+                except (TypeError, ValueError):
+                    pass
             return await capture_dock()
 
         for attempt in range(16):
@@ -2045,6 +2056,13 @@ class Coordinator:
                 jpeg, received_at = unpack_dock_frame(observation)
             except ValueError as exc:
                 raise OperationError("Stale or invalid dock camera receipt") from exc
+            if min_frame_at is not None and received_at < min_frame_at:
+                return {
+                    "phase": "hold",
+                    "reason": "Dock camera receipt predates previous pulse STOP",
+                    "charging_authorized": False,
+                    "physical_acceptance_pass": False,
+                }
             if camera.camera_sensor_pid is not None:
                 # This method checks Espressif's live sensor PID AND the
                 # accepted JPEG boot nonce; a JSON calibration alone cannot
@@ -2219,8 +2237,8 @@ class Coordinator:
                 # A fourth forward pulse is not justified when three earlier pulses
                 # failed to establish a new closest marker range. Never back up:
                 # rear clearance is not a qualified movement authority.
-                if (decision.phase == "approach" and pose is not None
-                        and progress.observe(pose.z_mm)):
+                if (decision.phase == "approach" and aligned is not None
+                        and progress.observe(aligned.z_mm)):
                     reason = (
                         "Dock approach blocked: three pulses without closer marker; help needed"
                     )
@@ -2255,6 +2273,7 @@ class Coordinator:
             self._require_job_motion(job)
             await _bounded_pulse_stop(head, job.robot_id)
             self._require_job_motion(job)
+            min_frame_at = time.monotonic()
             await asyncio.sleep(0.05)
             self._require_job_motion(job)
         return {
@@ -2439,9 +2458,12 @@ class Coordinator:
             nonlocal last_live_frame_at
             last_live_frame_at = max(last_live_frame_at, time.monotonic())
 
-        async def send_command(command: str) -> None:
+        async def send_command(
+            command: str, *, dispatch_check: Callable[[], None] | None = None,
+        ) -> None:
             await _bounded_head_reply(
-                self._motion_command(job, command), seconds=2.5,
+                self._motion_command(job, command, dispatch_check=dispatch_check),
+                seconds=2.5,
                 timeout_message="Pickup command acknowledgement timed out",
             )
 
@@ -2564,6 +2586,7 @@ class Coordinator:
         await self._health_for_job(job)
         require_fresh_observation()
         tactile = None
+        hold_lease = GraspHoldLease()
 
         async def check_hold() -> None:
             if tactile is None:
@@ -2572,6 +2595,7 @@ class Coordinator:
                 await verify_grasp_hold(
                     head, c, tactile, robot_id=job.robot_id,
                     require_current=lambda: self._require_job_motion(job),
+                    hold_lease=hold_lease,
                 )
             except OperationError as exc:
                 job.events.append(str(exc))
@@ -2582,6 +2606,7 @@ class Coordinator:
             tactile = await guarded_grasp(
                 head, c, robot_id=job.robot_id, health=grasp_health,
                 send_command=lambda command: self._motion_command(job, command),
+                hold_lease=hold_lease,
             )
             self._require_job_motion(job)
             job.events.append(
@@ -2594,10 +2619,13 @@ class Coordinator:
             await await_hold_interval(
                 c.servo_settle_seconds, health=lambda: self._health_for_job(job),
             )
-        await check_hold()
         await self._health_for_job(job)
+        await check_hold()
         self._require_camera_motion_grant(camera_grant)
-        await send_command(f"lift {c.lift_up}")
+        await send_command(
+            f"lift {c.lift_up}",
+            dispatch_check=lambda: require_fresh_grasp_hold(tactile, hold_lease),
+        )
         if self.settings.mode == "hardware":
             await await_commanded_lift_target(
                 grasp_health, c.lift_up, hold_check=check_hold,
@@ -2647,11 +2675,15 @@ class Coordinator:
         # calibrated ground area. No blind wheel movement or drop command.
         await self._health_for_job(job)
         require_fresh_observation()
+        await check_hold()
         job.events.append(
             "lift and hold sampled target endpoints; uninterrupted travel visibility unverified"
         )
         self._require_camera_motion_grant(camera_grant)
-        await send_command(f"lift {c.lift_down}")
+        await send_command(
+            f"lift {c.lift_down}",
+            dispatch_check=lambda: require_fresh_grasp_hold(tactile, hold_lease),
+        )
         if self.settings.mode == "hardware":
             await await_commanded_lift_target(
                 grasp_health, c.lift_down, hold_check=check_hold,

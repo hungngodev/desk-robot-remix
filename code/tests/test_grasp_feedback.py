@@ -172,6 +172,8 @@ async def test_repeated_adc_frame_cannot_confirm_twice(monkeypatch):
 
 
 async def test_contact_confirmation_covers_full_mux_cadence(monkeypatch):
+    from types import SimpleNamespace
+
     elapsed_ms = 0
     contact_at_ms = None
 
@@ -180,6 +182,14 @@ async def test_contact_confirmation_covers_full_mux_cadence(monkeypatch):
         elapsed_ms += round(seconds * 1000)
 
     monkeypatch.setattr("desk_robot.grasp_feedback.asyncio.sleep", advance)
+    monkeypatch.setattr(
+        "desk_robot.grasp_feedback.time",
+        SimpleNamespace(monotonic=lambda: elapsed_ms / 1000.0),
+    )
+    monkeypatch.setattr(
+        "desk_robot.grasp_feedback.continuous_monotonic",
+        lambda: elapsed_ms / 1000.0,
+    )
 
     class CadencedHead(FakeHead):
         async def aux_status(self):
@@ -1507,3 +1517,72 @@ async def test_hold_retained_sequence_wrap():
     assert tactile["jaw_seq"] == 1
     assert tactile["contact_delta_raw"] == 140
     assert head.commands == []
+
+
+async def test_guarded_grasp_rejects_pre_close_and_pre_dwell_contact(monkeypatch):
+    """#1086: contact conversions predating close dispatch or dwell end never confirm grasp."""
+    from types import SimpleNamespace
+
+    now_ms = 0
+
+    async def advance(seconds):
+        nonlocal now_ms
+        now_ms += round(seconds * 1000)
+
+    monkeypatch.setattr("desk_robot.grasp_feedback.asyncio.sleep", advance)
+    monkeypatch.setattr(
+        "desk_robot.grasp_feedback.time", SimpleNamespace(monotonic=lambda: now_ms / 1000.0),
+    )
+    monkeypatch.setattr(
+        "desk_robot.grasp_feedback.continuous_monotonic", lambda: now_ms / 1000.0,
+    )
+
+    class PrePhaseHead(FakeHead):
+        async def aux_status(self):
+            res = await super().aux_status()
+            if self.seq >= 3:
+                # Every contact sample stays acquired strictly before close (180ms).
+                res["force"]["jaw_age_ms"] = max(204, now_ms - 150)
+            else:
+                res["force"]["jaw_age_ms"] = 10
+            return res
+
+    # Supply enough pre-close contact readings to exhaust bounded polls at first close.
+    head = PrePhaseHead([100, 100, 240, 240, 240, 240, 240, 240, 240])
+    # First baseline A=0ms, B=180ms, close sent at 180ms; seq 3 acquired at 360-204=156ms < 180ms.
+    with pytest.raises(OperationError, match="Lost fresh force sensor during closing"):
+        await guarded_grasp(head, Settings(), robot_id="robot-01", health=healthy)
+    assert head.commands == ["grip 64", "grip 60"]
+
+    # Post-close contact OK, but every confirmation sample predates dwell end -> rejected.
+    now_ms = 0
+
+    class PreDwellHead(FakeHead):
+        async def aux_status(self):
+            res = await super().aux_status()
+            # Dwell ends at 510ms; keep seq >= 4 acquired before 510ms (at 480ms).
+            res["force"]["jaw_age_ms"] = 10 if self.seq <= 3 else max(200, now_ms - 480)
+            return res
+
+    dwell_head = PreDwellHead([100, 100, 240, 245, 245, 245, 245, 245, 245])
+    with pytest.raises(
+        OperationError, match="Lost fresh force sensor during closing|No new jaw sample",
+    ):
+        await guarded_grasp(dwell_head, Settings(), robot_id="robot-01", health=healthy)
+    assert dwell_head.commands == ["grip 64", "grip 60"]
+
+    # Positive control: post-close and post-dwell acquisitions succeed.
+    now_ms = 0
+
+    class PostPhaseHead(FakeHead):
+        async def aux_status(self):
+            nonlocal now_ms
+            res = await super().aux_status()
+            now_ms += 10
+            res["force"]["jaw_age_ms"] = 10
+            return res
+
+    good_head = PostPhaseHead([100, 100, 240, 245])
+    result = await guarded_grasp(good_head, Settings(), robot_id="robot-01", health=healthy)
+    assert result["grasped"] is True
+    assert good_head.commands == ["grip 64"]

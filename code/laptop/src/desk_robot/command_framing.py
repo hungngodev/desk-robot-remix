@@ -66,7 +66,12 @@ def expected_ack(command: str) -> str:
 
 
 def command_ack_matches(data: object, robot_id: str, expected: str) -> bool:
-    """Match a decoded receipt exactly; an ACK is not physical stop evidence."""
+    """Match decoded receipt content and robot identity only.
+
+    Establishes content/identity equality, NOT invocation freshness or physical
+    stop evidence. Request-response correlation and replay fencing belong to the
+    request-owning transport and ``dispatch_job_command``.
+    """
     return (
         type(robot_id) is str
         and type(expected) is str

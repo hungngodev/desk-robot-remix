@@ -456,11 +456,20 @@ async def test_object_labeled_jaw_grasp_and_release_integration_cycles(monkeypat
     trial_tool = runpy.run_path(str(root / "scripts/check_trials.py"))
 
     real_sleep = asyncio.sleep
+    clock_s = 100.0
 
-    async def instant(_seconds):
+    async def instant(seconds):
+        nonlocal clock_s
+        clock_s += seconds
         await real_sleep(0)
 
+    from types import SimpleNamespace
+
     monkeypatch.setattr("desk_robot.grasp_feedback.asyncio.sleep", instant)
+    monkeypatch.setattr(
+        "desk_robot.grasp_feedback.time", SimpleNamespace(monotonic=lambda: clock_s),
+    )
+    monkeypatch.setattr("desk_robot.grasp_feedback.continuous_monotonic", lambda: clock_s)
     proposed = cal_tool["propose_force_limits"]({
         "free": [(120 + (i % 3), i + 1) for i in range(8)],
         "contact": [(720 + (i % 3), i + 9) for i in range(8)],
@@ -494,6 +503,7 @@ async def test_object_labeled_jaw_grasp_and_release_integration_cycles(monkeypat
             self.commands = []
 
         async def aux_status(self):
+            nonlocal clock_s
             item = next(self.samples)
             if isinstance(item, dict):
                 return item
@@ -502,6 +512,7 @@ async def test_object_labeled_jaw_grasp_and_release_integration_cycles(monkeypat
             else:
                 self.seq += 1
                 adc, boot_id, age_ms = item, 5103, 5
+            clock_s += 0.005
             return {
                 "robot_id": "robot-01",
                 "force": {

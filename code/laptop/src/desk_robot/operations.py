@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import itertools
 from time import monotonic
 from typing import Awaitable, Callable, TypeVar
 
@@ -20,6 +21,11 @@ __all__ = [
 ]
 
 _T = TypeVar("_T")
+_REQUEST_COUNTER = itertools.count(1)
+
+
+def _next_request_id() -> str:
+    return f"cmd-{next(_REQUEST_COUNTER)}"
 
 
 def require_active_operation(state: str) -> None:
@@ -55,19 +61,44 @@ async def dispatch_job_command(
             raise OperationError("Drive dispatch expired before transport send")
 
     check()
+    req_id = _next_request_id()
+    cmd_kwargs: dict = {}
     if getattr(head, "supports_dispatch_check", False):
-        reply = await head.command(command, dispatch_check=at_dispatch)
+        cmd_kwargs["dispatch_check"] = at_dispatch
     else:
         # Legacy adapters expose no queue boundary; check before handing off.
         at_dispatch()
-        reply = await head.command(command)
+    require_req_id = bool(getattr(head, "supports_request_id", False))
+    if require_req_id:
+        cmd_kwargs["request_id"] = req_id
+    reply = await head.command(command, **cmd_kwargs)
     check()
-    return _require_command_receipt(reply, robot_id, expected)
+    return _require_command_receipt(
+        reply, robot_id, expected,
+        expected_request_id=req_id,
+        require_request_id=require_req_id,
+    )
 
 
-def _require_command_receipt(reply: dict, robot_id: str, expected: str) -> dict:
+def _require_command_receipt(
+    reply: dict, robot_id: str, expected: str, *,
+    expected_request_id: str | None = None,
+    require_request_id: bool = False,
+) -> dict:
     if type(reply) is not dict or not command_ack_matches(reply, robot_id, expected):
         raise OperationError(f"Unmatched or failed command ACK: {expected}; movement not retried")
+    if require_request_id:
+        got_id = reply.get("request_id")
+        if type(got_id) is not str or got_id != expected_request_id:
+            raise OperationError(
+                f"Stale or uncorrelated command ACK request_id: {expected}; movement not retried"
+            )
+    elif "request_id" in reply and expected_request_id is not None:
+        got_id = reply.get("request_id")
+        if type(got_id) is not str or got_id != expected_request_id:
+            raise OperationError(
+                f"Stale or uncorrelated command ACK request_id: {expected}; movement not retried"
+            )
     # Only the wire acknowledgement is established; adapter extras are not evidence.
     return {"ok": True, "robot_id": robot_id, "reply": expected}
 
@@ -117,11 +148,18 @@ async def _bounded_head_reply(coro: Awaitable[_T], *, seconds: float,
 
 async def _bounded_pulse_stop(head, robot_id: str) -> dict:
     """Require an exact STOP receipt before another supervised pulse."""
+    req_id = _next_request_id()
+    require_req_id = bool(getattr(head, "supports_request_id", False))
+    coro = head.command("stop", request_id=req_id) if require_req_id else head.command("stop")
     receipt = await _bounded_head_reply(
-        head.command("stop"), seconds=1.0,
+        coro, seconds=1.0,
         timeout_message="WROOM pulse STOP transport acknowledgement unconfirmed",
     )
-    return _require_command_receipt(receipt, robot_id, expected_ack("stop"))
+    return _require_command_receipt(
+        receipt, robot_id, expected_ack("stop"),
+        expected_request_id=req_id,
+        require_request_id=require_req_id,
+    )
 
 
 class OperationError(RuntimeError):
