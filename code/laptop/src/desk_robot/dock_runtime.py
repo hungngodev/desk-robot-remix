@@ -8,6 +8,7 @@ from datetime import UTC
 from typing import Callable
 
 from . import calibration as calibration_module
+from . import sleep_clock
 from .calibration import (
     calibration_digest,
     parse_aware_utc_datetime,
@@ -242,6 +243,13 @@ async def observe_actual_dock(
     if consent_denied():
         return _hold(robot.id, reason="Camera consent revoked",
                      source="camera_consent_revoked")
+    # Anchor the loaded calibration once; a wall-clock rollback during the
+    # observation must not give a pose more time to arrive.
+    try:
+        started = time.monotonic(), sleep_clock.continuous_monotonic()
+        admitted_at = calibration_module.datetime.now(UTC)
+    except OSError:
+        admitted_at = None
     try:
         # The native AprilTag slot must not be occupied by an alternate
         # head snapshot that suppresses coroutine cancellation indefinitely.
@@ -371,6 +379,26 @@ async def observe_actual_dock(
             robot.id, reason="Dock marker detector returned invalid pose",
             source="apriltag_detection_failed",
         )
+    if pose is not None and calib.expires_at is not None:
+        expiry = parse_aware_utc_datetime(calib.expires_at, label="Dock calibration expires_at")
+        elapsed = None
+        if admitted_at is not None:
+            try:
+                now = calibration_module.datetime.now(UTC)
+                elapsed, _ = sleep_clock.validate_elapsed_with_sleep(
+                    *started, now_monotonic=time.monotonic(), require_continuous=True,
+                )
+            except OSError:
+                elapsed = None
+        if elapsed is None:
+            return _hold(
+                robot.id, reason="Dock calibration timing unavailable", source="not_calibrated",
+            )
+        if now >= expiry or elapsed >= (expiry - admitted_at).total_seconds():
+            return _hold(
+                robot.id, reason="Dock calibration expired during observation",
+                source="not_calibrated",
+            )
     # Receipt timestamp is not the end of OpenCV computation. A slow or
     # stalled detector cannot authorize a now-stale dock observation.
     # Report alignment relative to the TRACK CENTERLINE when the camera's

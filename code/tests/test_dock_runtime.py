@@ -1170,6 +1170,70 @@ def test_dock_loader_rejects_missing_or_unsupported_schema(tmp_path, version):
         dock_runtime.load_real_dock_calibration(path)
 
 
+@pytest.mark.parametrize("during", ["detection", "verification"])
+@pytest.mark.parametrize(("wall", "awake", "continuous", "failure"), [
+    (0.124, 0.124, 0.124, None),
+    (0.125, 0.050, 0.050, "expired"),
+    (-1.00, 0.125, 0.050, "expired"),
+    (-1.00, 0.050, 0.125, "expired"),
+    (0.050, 0.050, float("nan"), "unavailable"),
+])
+async def test_passive_pose_requires_current_calibration(
+    monkeypatch, during, wall, awake, continuous, failure,
+):
+    from datetime import UTC, datetime, timedelta
+
+    from desk_robot import calibration, sleep_clock
+
+    origin = datetime(2099, 1, 1, tzinfo=UTC)
+    camera = dock_runtime.DockCameraCalibration(
+        410, 410, 320, 240, 60, 12, camera_sensor_pid="OV5640",
+        expires_at=(origin + timedelta(seconds=0.125)).isoformat(),
+    )
+    elapsed = False
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return origin + timedelta(seconds=wall) if elapsed else origin
+
+    class LiveHead(Head):
+        async def snapshot(self):
+            return await super().snapshot(), 0.0, (1, 1, 1), 1
+
+        async def camera_identity(self, receipt):
+            return self.sensor_pid
+
+        async def dock_receipt_current(self, receipt):
+            nonlocal elapsed
+            elapsed = True
+
+    async def detect(image, model, *, captured_at):
+        nonlocal elapsed
+        elapsed = during == "detection"
+        return DockPose(0, 0, 450, 0.5, captured_at)
+
+    monkeypatch.setattr(dock_runtime, "load_real_dock_calibration", lambda *a, **k: (camera, 120))
+    monkeypatch.setattr(dock_runtime, "detect_bounded", detect)
+    monkeypatch.setattr(calibration, "datetime", Clock)
+    clock = SimpleNamespace(monotonic=lambda: awake if elapsed else 0)
+    monkeypatch.setattr(dock_runtime, "time", clock)
+    monkeypatch.setattr(sleep_clock, "continuous_clock_supported", lambda: True)
+    monkeypatch.setattr(sleep_clock, "continuous_monotonic", lambda: continuous if elapsed else 0)
+    head = LiveHead()
+    result = await dock_runtime.observe_actual_dock(
+        head, SimpleNamespace(id="robot-01", dock_calibration=None),
+    )
+    assert head.captures == 1 and not head.commands
+    assert not result["motor_authorized"] and not result["charging_authorized"]
+    assert not result["physical_acceptance_pass"]
+    if failure:
+        assert result["phase"] == "hold" and result["pose"] is None
+        assert result["source"] == "not_calibrated" and failure in result["reason"]
+    else:
+        assert result["phase"] == "approach" and result["pose"]["z_mm"] == 450
+
+
 def test_dock_calibration_expiry_and_durable_anti_rollback(tmp_path, monkeypatch):
     """Dock camera calibration enforces expires_at, rejects null/naive, and blocks rollback."""
     from datetime import UTC, datetime
