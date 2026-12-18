@@ -60,7 +60,7 @@ def load_overlay(monkeypatch):
 
 
 def test_1233_yesterday_window_dst_and_voice_context_filter(
-    tmp_path, settings, tokens, load_overlay,
+    tmp_path, settings, tokens, load_overlay, monkeypatch,
 ):
     from datetime import datetime
     from zoneinfo import ZoneInfo
@@ -86,8 +86,11 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
     )
 
     store = MemoryStore(tmp_path / "mem", [r.id for r in settings.robots])
-    now = time.time()
-    y_lo, y_hi = yesterday_local_window(now)
+    y_lo, y_hi = yesterday_local_window(time.time())
+    now = y_hi + 3600
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert store.set_core_fact("robot-01", "activity", "Tennis")
+    assert store.set_core_fact("robot-01", "orchestra", "String section")
     store.remember(
         "robot-01", "ev_y_orch", "Went to the orchestra concert",
         kind="heard_human", source_robot="robot-01", witnessed=True, observed_at=y_lo + 3600,
@@ -119,8 +122,26 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
             headers=headers, params={"query": "Do you remember activity yesterday?"},
         )
         assert resp_topic.status_code == 200
-        assert resp_topic.json()["matched"] is False
-        assert resp_topic.json()["memories"] == []
+        miss = resp_topic.json()
+        assert miss["matched"] is False and miss["memories"] == []
+        assert miss["selected_core_fact"] is None
+        assert {f["slot"] for f in miss["core_facts"]} == {"activity", "orchestra"}
+        assert intents.native_grounded_fact(route, miss)["available"] is False
+
+        dated = client.get(
+            "/v1/pet/robot-01/voice-context", headers=headers,
+            params={"query": "Do you remember the orchestra from yesterday?"},
+        ).json()
+        assert dated["selected_core_fact"] is None
+        fact = intents.native_grounded_fact(route, dated)
+        assert [m["event_id"] for m in fact["recollections"]] == ["ev_y_orch"]
+        assert "operator_curated_preference" not in fact
+
+        general = client.get(
+            "/v1/pet/robot-01/voice-context", headers=headers,
+            params={"query": "Do you remember the orchestra?"},
+        ).json()
+        assert general["selected_core_fact"] == {"slot": "orchestra", "value": "String section"}
 
 
 @pytest.mark.asyncio
