@@ -23,8 +23,9 @@ ROOT = Path(__file__).resolve().parents[1]
 IDS = [f"robot-{i:02}" for i in range(1, 6)]
 
 
-def test_fleet_examples_keep_identical_core_and_hardware_disarmed(fleet):
-    hardware = load_settings(ROOT / "config/fleet.example.toml")
+def test_fleet_examples_keep_identical_core_and_hardware_disarmed(fleet, tmp_path):
+    hardware_template = ROOT / "config/fleet.example.toml"
+    hardware = load_settings(hardware_template)
     assert [r.id for r in hardware.robots] == [r.id for r in fleet.robots] == IDS
     starter = load_settings(ROOT / "config/robots.example.toml")
     assert [r.id for r in starter.robots] == IDS
@@ -43,6 +44,22 @@ def test_fleet_examples_keep_identical_core_and_hardware_disarmed(fleet):
     assert len({r.head_url for r in hardware.robots}) == 5
     assert len({r.calibration for r in hardware.robots}) == 1
     assert all(r.calibration.name == "calibration.simulation.json" for r in fleet.robots)
+
+    full = load_settings(ROOT / "config/fleet.hardware.example.toml")
+    profiles = {r.id: r.personality_profile for r in full.robots}
+    selected = ("curious", "calm", "dramatic", "calm", "balanced")
+    assert profiles == dict(zip(IDS, selected, strict=True))
+    for example in (starter, hardware):
+        assert {r.id: r.personality_profile for r in example.robots} == profiles
+    assert all(r.personality_profile == "balanced" for r in fleet.robots)
+
+    custom = tmp_path / "local.toml"
+    custom.write_text(hardware_template.read_text().replace(
+        'personality_profile = "curious"', 'personality_profile = "calm"', 1,
+    ))
+    assert {r.id: r.personality_profile for r in load_settings(custom).robots} == {
+        **profiles, "robot-01": "calm",
+    }
 
 
 def test_fleet_rejects_case_aliases_before_private_memory_setup(fleet):
