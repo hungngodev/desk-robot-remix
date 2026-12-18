@@ -214,7 +214,10 @@ async def inspect_live_media(settings: Settings, robot_id: str, *, look: bool = 
         return await _inspect_media(client, robot_id, robot, selected_backend, look=look)
     async with httpx.AsyncClient(
         base_url=base_url,
-        headers={"Authorization": f"Bearer {secret(settings.tools_token_env)}"},
+        headers={
+            "Authorization": f"Bearer {secret(settings.tools_token_env)}",
+            "X-Desk-Robot-Mode": settings.mode,
+        },
         # The authenticated local Mac endpoint must ignore ambient proxies.
         trust_env=False,
         timeout=8,
@@ -285,12 +288,13 @@ async def _request_live_read(
 
 
 async def request(args: argparse.Namespace, settings: Settings) -> object:
+    mode = settings.mode
     headers = {"Authorization": f"Bearer {secret(settings.coordinator_token_env)}"}
     # Explicit Mac API bearer credentials must not transit env HTTP proxies.
     async with httpx.AsyncClient(
         base_url=args.url, headers=headers, timeout=310, trust_env=False,
     ) as client:
-        if settings.mode == "simulation":
+        if mode == "simulation":
             # The default URL is shared by both modes. Verify before any robot
             # request, then bind subsequent requests to simulation at ingress.
             health = await client.get("/v1/health", timeout=5)
@@ -299,7 +303,7 @@ async def request(args: argparse.Namespace, settings: Settings) -> object:
             if (not isinstance(state, dict) or state.get("mode") != "simulation"
                     or state.get("runtime_ready") is not True):
                 raise ValueError("Simulation CLI requires a ready simulation server")
-            client.headers["X-Desk-Robot-Mode"] = "simulation"
+        client.headers["X-Desk-Robot-Mode"] = mode
         if args.action == "status":
             result = await client.get(f"/v1/robots/{args.robot}/status")
         elif args.action == "job":

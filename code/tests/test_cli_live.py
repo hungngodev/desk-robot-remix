@@ -216,6 +216,8 @@ async def test_live_doctor_owned_client_ignores_proxy_environment(monkeypatch):
     def factory(*args, **kwargs):
         options.append(kwargs.get("trust_env"))
         urls.append(kwargs.get("base_url"))
+        assert kwargs["headers"]["X-Desk-Robot-Mode"] == "hardware"
+        assert kwargs["headers"]["Authorization"] == "Bearer " + "t" * 40
         return original_client(*args, transport=transport, **kwargs)
 
     monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
@@ -558,6 +560,7 @@ async def test_simulation_cli_binds_confirmed_server(monkeypatch):
     def respond(req):
         calls.append((req.method, req.url.path, req.headers.get("X-Desk-Robot-Mode")))
         if req.url.path == "/v1/health":
+            config.mode = "hardware"  # A change during the probe must not retarget the command.
             return httpx.Response(200, json={"mode": "simulation", "runtime_ready": True})
         return httpx.Response(200, json={"ok": True})
 
@@ -571,6 +574,43 @@ async def test_simulation_cli_binds_confirmed_server(monkeypatch):
     assert await request(args, config) == {"ok": True}
     assert calls == [("GET", "/v1/health", None),
                      ("POST", "/v1/robots/robot-01/enable", "simulation")]
+
+
+@pytest.mark.parametrize("server_mode", ["simulation", "hardware"])
+@pytest.mark.parametrize(("action", "path"), [
+    ("enable", "/v1/robots/robot-01/enable"),
+    ("stop", "/v1/robots/robot-01/stop"),
+    ("status", "/v1/robots/robot-01/status"),
+    ("job", "/v1/jobs/job-id"),
+    ("power", "/v1/pet/robot-01/power-status"),
+])
+async def test_hardware_cli_binds_mode_without_readiness_probe(
+    monkeypatch, server_mode, action, path,
+):
+    from desk_robot.api_ingress import APIIngress
+    from fastapi.responses import JSONResponse
+
+    dispatched = []
+
+    async def route(scope, receive, send):
+        dispatched.append(scope["path"])
+        await JSONResponse({"runtime_ready": False})(scope, receive, send)
+
+    ingress = APIIngress(route, tokens=lambda: ("a" * 40, "t" * 40), mode=server_mode)
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+        transport=httpx.ASGITransport(app=ingress), **kwargs,
+    ))
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "a" * 40)
+    args = SimpleNamespace(action=action, robot="robot-01", job="job-id", url="http://mac.test")
+    if server_mode == "hardware":
+        assert await request(args, configured()) == {"runtime_ready": False}
+        assert dispatched == [path]
+    else:
+        with pytest.raises(httpx.HTTPStatusError) as exc:
+            await request(args, configured())
+        assert exc.value.response.status_code == 409
+        assert dispatched == []
 
 
 @pytest.mark.parametrize(("mode", "values", "allowed"), [
