@@ -5,13 +5,14 @@ receipt handoff. Robot telemetry is read only, never motion authority.
 """
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Mapping
 from time import monotonic_ns
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from .api_ingress import require_configured_robot
 from .aux import aux_boot_epoch, fresh_aux_acquisition, ina226_monitor_warning
@@ -329,9 +330,6 @@ def _register_status_route(
         _require_telemetry_identity(data, robot_id, "Head status robot identity mismatch")
         # The host STOP latch may change while the telemetry read is suspended.
         host_stop = stop_reader(robot_id) if callable(stop_reader) else None
-        remember_tool_context(
-            context, robot_id, "robot_status", _status_summary(data, host_stop=host_stop),
-        )
         simulated = settings.mode == "simulation"
         health = _status_health(
             settings, request, "simulated" if simulated else "responded",
@@ -348,7 +346,17 @@ def _register_status_route(
         }
         if host_stop is not None:
             result["host_stop_state"] = host_stop
-        return result
+        # Validate strict JSON serializability BEFORE admitting a tool receipt (#321).
+        try:
+            encoded = json.dumps(result, allow_nan=False)
+            summary = _status_summary(data, host_stop=host_stop)
+        except (TypeError, ValueError):
+            return JSONResponse(
+                {"robot_id": robot_id, "error": "Robot status unavailable"},
+                status_code=503,
+            )
+        remember_tool_context(context, robot_id, "robot_status", summary)
+        return Response(content=encoded, media_type="application/json")
 
 
 def _register_aux_route(

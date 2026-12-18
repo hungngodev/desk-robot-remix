@@ -166,3 +166,23 @@ def test_aux_receipt_cursor_caps_retired_boots_and_rejects_replay(routes):
         payload["climate"]["seq"] = 2
         assert client.get(url).status_code == 200
         assert len(state.receipts) == 130
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), object()])
+def test_status_rejects_unserializable_payload_before_admitting_receipt(routes, bad_value):
+    """#321: non-finite or unserializable status diagnostics return 503 with 0 receipts."""
+    app, state, _, fleet = routes
+    state.admit = True
+
+    async def bad_status():
+        return {
+            "robot_id": "robot-01", "backend": "test", "armed": False,
+            "safety": {"fault": "none"}, "diag": bad_value,
+        }
+
+    fleet.heads["robot-01"].status = bad_status
+    with TestClient(app) as client:
+        resp = client.get("/v1/robots/robot-01/status")
+        assert resp.status_code == 503
+        assert resp.json() == {"robot_id": "robot-01", "error": "Robot status unavailable"}
+        assert state.receipts == []
