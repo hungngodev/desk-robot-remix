@@ -259,8 +259,15 @@ def instrument_p3_player(source: str) -> str:
     source = replace_once(
         source,
         "        stream.stop()\n        stream.close()\n",
-        "        try:\n            if stream_started:\n                stream.stop()\n"
-        "        finally:\n            stream.close()\n",
+        """        try:
+            if stream_started:
+                if metrics["termination"] in ("eof", "empty"):
+                    stream.stop()
+                else:
+                    stream.abort()
+        finally:
+            stream.close()
+""",
     )
     source = replace_once(
         source,
