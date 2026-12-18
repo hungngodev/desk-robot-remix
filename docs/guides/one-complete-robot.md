@@ -49,7 +49,7 @@ ESP32 WROOM → local STOP/latch, ToF, IMU, touch, tracks and gripper
   ├ 0x70 mux: four floor rangers, front and three read-only side/rear
   └ 0x71 mux: isolated accessories, fuel monitor and dock status
 
-One separate stationary Feather nRF52840 → USB room observations to Mac
+One separate stationary Seeed XIAO nRF52840 → USB room observations to Mac
 Dedicated unpowered dock → mechanical seat, then qualified charger only
 ```
 
