@@ -491,19 +491,12 @@ def _collect_voice_cues(app, robot_id, vision_at_start):
     return sensor_cues, tool_cues, timeline
 
 
-def _validate_voice_memory_consent(settings, grant, robot_id, records):
-    # Revocation during either SQLite await invalidates the entire private reply.
+def _validate_voice_memory_consent(settings, grant):
     if (not settings.voice_memory_tools_enabled
             or settings.voice_memory_consent_generation != grant.memory_consent_generation):
         raise HTTPException(403, "Voice memory consent revoked during read")
     if settings.fleet_sharing_consent_generation != grant.sharing_generation:
         raise HTTPException(403, "Fleet sharing consent revoked during memory read")
-    if not (grant.sharing_at_start and settings.fleet_text_sharing_enabled):
-        records = [
-            entry for entry in records
-            if entry.witnessed is True and entry.source_robot == robot_id
-        ]
-    return records
 
 
 def _filter_voice_cues(settings, grant, cues):
@@ -661,10 +654,18 @@ def register_voice_context_route(
         records, query, scope, time_scope = await _read_voice_records(
             app.state.runtime.memory, robot_id, query, grant.sharing_at_start,
         )
+
+        async def read_core(limit):
+            _validate_voice_memory_consent(settings, grant)
+            _validate_voice_revision(
+                app, robot_id, conversation, memory_revision, owner, current_tool_context,
+            )
+            return await asyncio.to_thread(
+                app.state.runtime.memory.core_facts, robot_id, limit=limit
+            )
+
         # Curated preferences are not evidence of who said something.
-        core = [] if scope else await asyncio.to_thread(
-            app.state.runtime.memory.core_facts, robot_id, limit=8
-        )
+        core = [] if scope else await read_core(8)
         core_for_match = core
         if (
             not scope and query is not None
@@ -674,11 +675,14 @@ def register_voice_context_route(
                 or hasattr(app.state.runtime.memory, "consolidate_semantic_fact")
             )
         ):
-            core_for_match = await asyncio.to_thread(
-                app.state.runtime.memory.core_facts, robot_id, limit=24
-            )
+            core_for_match = await read_core(24)
         cues = _collect_voice_cues(app, robot_id, grant.vision_at_start)
-        records = _validate_voice_memory_consent(settings, grant, robot_id, records)
+        _validate_voice_memory_consent(settings, grant)
+        if not (grant.sharing_at_start and settings.fleet_text_sharing_enabled):
+            records = [
+                entry for entry in records
+                if entry.witnessed is True and entry.source_robot == robot_id
+            ]
         cues = _filter_voice_cues(settings, grant, cues)
         _validate_voice_revision(
             app, robot_id, conversation, memory_revision, owner, current_tool_context,
