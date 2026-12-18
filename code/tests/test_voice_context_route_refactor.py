@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from desk_robot.api_memory_routes import register_voice_context_route
-from desk_robot.memory import MemoryStore
+from desk_robot.memory import MemoryStore, yesterday_local_window
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -166,7 +166,9 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
     )
     path = f"/v1/pet/{pet}/voice-context"
     topical = "What did I tell you about my violin?"
-    now = time.time()
+    yesterday, today = yesterday_local_window(time.time())
+    now = today + 3600
+    monkeypatch.setattr(time, "time", lambda: now)
     with TestClient(app) as client:
         def ask(question):
             route, fields = native_readonly_request(question)
@@ -175,6 +177,7 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
             response = client.get(path, params=params)
             assert response.status_code == 200
             fact = native_grounded_fact(route, response.json())
+            assert fact["private_memory_generation"] == 3
             packed = pack_grounded_facts([fact])
             payload = build_tool_completion_payload(
                 model="offline", robot=pet, voice_persona="",
@@ -226,7 +229,38 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
         assert "no_matching_retained_human_statement" in missing
         assert "exercise" not in missing and "Notebook" not in missing
         assert receipts[-1] == "No matching retained human statement"
+
+        day = "What did we talk about yesterday?"
+        topic = "What did we discuss about the cello?"
+        assert store.set_core_fact(pet, "cello", "Sheet music")
+        for i in range(6):
+            assert store.remember(
+                pet, f"object-{i}", f"Cello case {i}", kind="object", source_robot=pet,
+                witnessed=True, observed_at=yesterday + 3600 + i,
+            )
+        for question in (day, topic, "What did we discuss about the violin yesterday?"):
+            assert "no_matching_retained_memory" in ask(question)
+        assert "case" in ask("Do you remember yesterday?")
+        assert "Sheet music" in ask("Do you remember the cello?")
+        for event, kind, source in (
+            ("request", "heard_human", pet), ("reply", "own_utterance", pet),
+            ("shared", "peer_utterance", peer),
+        ):
+            assert store.remember(
+                pet, event, f"Cello {event}", kind=kind, source_robot=source,
+                witnessed=source == pet, observed_at=yesterday + 1800,
+            )
+        for question in (day, topic, "What did we discuss about the cello yesterday?"):
+            result = json.loads(ask(question))[0]
+            assert {m["event_id"] for m in result["recollections"]} == {"request", "reply"}
+            assert "operator_curated_preference" not in result
+        assert "no_matching_retained_memory" in ask("What did we discuss about Monday?")
         settings.fleet_text_sharing_enabled = True
         assert "Monday" in ask(topical)
+        assert "Monday" in ask("What did we discuss about Monday?")
+        shared = json.loads(ask(topic))[0]["recollections"]
+        assert {(m["event_id"], m["source_robot"]) for m in shared} == {
+            ("request", pet), ("reply", pet), ("shared", peer),
+        }
         settings.voice_memory_tools_enabled = False
         assert client.get(path, params={"query": topical}).status_code == 403
