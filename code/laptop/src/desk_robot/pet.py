@@ -1156,8 +1156,6 @@ class PetController:
         if change.kind in {"person", "hand", "touch_tap", "squeeze", "pickup", "putdown"}:
             return True
         state = self.states[robot_id]
-        if state.last_scene_frame_at is not None and 0 <= now - state.last_scene_frame_at <= 30.0:
-            return True
         if state.receptivity_snapshot is not None and now <= state.receptivity_snapshot.expires_at:
             return True
         latest_human = getattr(self.multimodal, "latest_fleet_human_turn_at", None)

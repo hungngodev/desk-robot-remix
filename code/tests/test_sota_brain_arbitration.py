@@ -791,6 +791,20 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
         assert pet.proactive_bids.streak("robot-01", "person") == 0
         await pet.set_quiet("robot-01", False)
 
+        # A new frame isn't evidence anyone was there to hear an unrelated question.
+        clock[0] += 500.0
+        state.last_scene_frame_at = clock[0]
+        reply_text[0] = "Would you like a desk update?"
+        speaker.last_playback_confirmed = True
+        pet._reconsider_activity()
+        assert pet._speech_task is not None
+        await pet._speech_task
+        bid = pet.proactive_bids.active_bid_for_robot("robot-01")
+        assert bid is not None and bid.delivery_confirmed and bid.response_seeking
+        clock[0] += 60.0
+        assert pet.sweep_proactive_bids(clock[0]) == 0
+        assert bid.finalized and not pet.proactive_bids.has_persisted_state()
+
         # 5. Verified playback + NO response -> advances backoff once (120s) and blocks P3.
         clock[0] += 5.0
         reply_text[0] = "Need a quick desk check?"
