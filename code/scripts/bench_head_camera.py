@@ -523,6 +523,10 @@ class _BenchRun:
         }
 
 
+def _valid_period(seconds: float) -> bool:
+    return 0.05 <= seconds <= 10
+
+
 async def measure(
     head, robot_id: str, *, seconds: float,
     camera_period_s: float = 1.0, status_period_s: float = 0.2,
@@ -530,8 +534,8 @@ async def measure(
 ) -> dict:
     """Exercise existing head transport; never send any POST/motion command."""
     if not (0.1 <= seconds <= 3600
-            and 0.05 <= camera_period_s <= 10
-            and 0.05 <= status_period_s <= 10):
+            and _valid_period(camera_period_s)
+            and _valid_period(status_period_s)):
         raise ValueError("Invalid read-only bench duration or periods")
     if score_motion and not stream:
         raise ValueError("Motion scoring requires continuous MJPEG stream")
@@ -562,7 +566,8 @@ async def main() -> int:
     parser.add_argument("--config", type=Path, default=ROOT / "config/local.toml")
     parser.add_argument("--robot", required=True)
     parser.add_argument("--seconds", type=float, default=30)
-    parser.add_argument("--camera-period", type=float, default=1.0)
+    parser.add_argument("--camera-period", type=float, default=1.0,
+                        help="Snapshot-only interval; does not set the MJPEG frame rate")
     parser.add_argument("--status-period", type=float, default=0.2)
     parser.add_argument("--stream", action="store_true",
                         help="Bench the real persistent MJPEG socket instead of snapshots")
@@ -584,6 +589,10 @@ async def main() -> int:
         parser.error("Physical camera bench requires --stream persistent MJPEG")
     if not 5 <= args.seconds <= 300:
         parser.error("Physical camera bench requires 5..300 seconds")
+    if not _valid_period(args.camera_period):
+        parser.error("--camera-period must be 0.05..10 seconds")
+    if not _valid_period(args.status_period):
+        parser.error("--status-period must be 0.05..10 seconds")
     if args.score_motion and not args.stream:
         parser.error("--score-motion requires --stream")
     settings = load_settings(args.config)

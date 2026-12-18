@@ -60,6 +60,15 @@ def shell_block(path: str, needle: str) -> str:
     return matches[0]
 
 
+def test_verification_refers_to_the_exercised_sense_camera_command():
+    record = ROOT / "docs/records/verification.md"
+    section = record.read_text().split("## November 12 live camera", 1)[1].split("\n## ", 1)[0]
+    assert "scripts/bench_head_camera.py " not in section
+    link = re.search(r"\]\(([^)]+)#native-jpeg-for-natural-live-video\)", section)
+    assert link
+    assert (record.parent / link[1]).resolve() == ROOT / "code/firmware/head/sense/README.md"
+
+
 @pytest.mark.parametrize(
     ("path", "needle", "variable", "option", "expected"),
     [
