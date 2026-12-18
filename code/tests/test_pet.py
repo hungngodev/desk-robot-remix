@@ -6913,6 +6913,55 @@ async def test_direct_look_preempts_only_unsent_camera_remarks(fleet, tmp_path, 
         await pet.close()
 
 
+@pytest.mark.parametrize(("stage", "lines"), [
+    ("scheduled", 0), ("active", 0), ("released", 0),
+    ("current", 2), ("nfc", 2), ("invited", 2),
+])
+async def test_direct_look_preempts_only_pending_visual_invitations(fleet, tmp_path, stage, lines):
+    fleet.fleet_social_autonomy_enabled = fleet.fleet_text_sharing_enabled = True
+    source, peer = "robot-01", "robot-02"
+
+    class Chat(GroundedChat):
+        async def proactive_decision(self, history, *, tools):
+            if stage in {"active", "released", "nfc"}:
+                pet.begin_direct_vision()
+                if stage != "active":
+                    pet.end_direct_vision()
+            return {"action": "speak", "text": "What do you think?"}
+
+        async def reply(self, history):
+            if stage == "invited" and not self.prompts:
+                pet.begin_direct_vision()
+                pet.end_direct_vision()
+            return await super().reply(history)
+
+    chat = GroundedChat() if stage == "scheduled" else Chat()
+    speaker = SimulatedSpeaker()
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conversation = Conversation(fleet, chat, speaker, memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, KeyScene())
+    for rid in (source, peer):
+        pet.states[rid].enabled = True
+    try:
+        visual = stage != "nfc"
+        event = (SceneChange("key", "A brass key appeared", 0.98) if visual
+                 else SceneChange("nfc_tag", "A tag was presented", 1.0))
+        assert pet._consider_speech(source, event, 0, camera_derived=visual)
+        assert pet._speech_participants == {source, peer}
+        if stage == "scheduled":
+            pet.begin_direct_vision()
+            pet.end_direct_vision()
+        await asyncio.wait_for(pet._speech_task, 3)
+        assert pet.states[source].last_error is None
+        assert len(chat.prompts) == len(speaker.spoken) == lines
+    finally:
+        if pet._direct_vision_requests:
+            pet.end_direct_vision()
+        for rid in (source, peer):
+            pet.states[rid].enabled = False
+        await pet.close()
+
+
 async def test_direct_look_retires_deferred_camera_without_losing_replacement(fleet, tmp_path):
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     chat, speaker = GroundedChat(), SimulatedSpeaker()
