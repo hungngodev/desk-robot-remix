@@ -222,17 +222,23 @@ class _BenchRun:
         No HTTP snapshot requests, images on disk or invented camera timing.
         A quiet or stalled stream remains a measurable bench failure.
         """
+        task = asyncio.current_task()
+        prior_cancels = task.cancelling()
         try:
             async with asyncio.timeout(self.seconds + 0.5):
                 # An interrupted timed bench must release its only head
                 # MJPEG HTTP connection before status/report cleanup begins.
                 # Async-for by itself does not guarantee generator closure.
-                async with aclosing(self.head.stream_frames()) as stream:
-                    async for jpeg, received in stream:
-                        if time.monotonic() >= self.deadline:
-                            break
-                        self._accept_stream_frame(jpeg, received)
-                        await self._score_stream_frame(jpeg, received)
+                try:
+                    async with aclosing(self.head.stream_frames()) as stream:
+                        async for jpeg, received in stream:
+                            if time.monotonic() >= self.deadline:
+                                break
+                            self._accept_stream_frame(jpeg, received)
+                            await self._score_stream_frame(jpeg, received)
+                except TimeoutError as exc:
+                    # Only the enclosing timer may end a successful measurement.
+                    raise RuntimeError("Continuous camera operation timed out") from exc
                 # A feed can end exactly at the requested deadline after
                 # sending only one early JPEG. Ending on time is not proof
                 # that frames kept arriving throughout the bench.
@@ -249,6 +255,9 @@ class _BenchRun:
                 self.camera_error_count += 1
                 self.camera_errors.append("TimeoutError: continuous camera stalled")
         except Exception as exc:
+            # A cleanup error can replace external cancellation during aclose.
+            if task.cancelling() > prior_cancels:
+                raise asyncio.CancelledError from exc
             self.camera_error_count += 1
             if len(self.camera_errors) < 20:
                 self.camera_errors.append(
