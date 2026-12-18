@@ -10,10 +10,13 @@ struct TofResult {
   std::uint16_t ambient_97 = 0;
   std::uint16_t distance_mm = 0;
   bool accepted = false;
+  std::uint8_t range_status = 0;
   constexpr TofResult() = default;
   constexpr TofResult(std::uint16_t signal, std::uint16_t ambient = 0,
-                      std::uint16_t distance = 0, bool is_accepted = false)
-      : signal_97(signal), ambient_97(ambient), distance_mm(distance), accepted(is_accepted) {}
+                      std::uint16_t distance = 0, bool is_accepted = false,
+                      std::uint8_t status_code = 0)
+      : signal_97(signal), ambient_97(ambient), distance_mm(distance),
+        accepted(is_accepted), range_status(status_code) {}
 };
 
 namespace detail {
@@ -28,7 +31,8 @@ inline constexpr TofResult make_tof_result(std::uint8_t status, std::uint16_t si
                                            std::uint16_t distance) noexcept {
   return {signal, ambient, distance,
           ((status & 0x78U) >> 3) == 11U && signal >= kTofMinSignal97 &&
-              tof_range_in_bounds(distance)};
+              tof_range_in_bounds(distance),
+          static_cast<std::uint8_t>((status & 0x78U) >> 3)};
 }
 }  // namespace detail
 

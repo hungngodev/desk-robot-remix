@@ -25,6 +25,7 @@ int bounded_percent(int requested) {
 
 std::uint8_t StepperDrive::update(std::uint32_t now_us, int requested_percent,
                                 bool enabled) {
+  stepped_last_ = false;
   const int percent = bounded_percent(requested_percent);
   if (!enabled || percent == 0) {
     // Fail-safe unqualified default is coil-off/coast, not claimed braking.
@@ -38,6 +39,7 @@ std::uint8_t StepperDrive::update(std::uint32_t now_us, int requested_percent,
   }
   if (!active_) {
     active_ = true;
+    stepped_last_ = true;
     last_update_us_ = now_us;
     last_phase_us_ = now_us;
     mask_ = kHalfSteps[phase_];
@@ -78,7 +80,14 @@ std::uint8_t StepperDrive::update(std::uint32_t now_us, int requested_percent,
     // No accumulated step debt: a delayed call emits at most one transition,
     // and the next transition must wait a complete current-rate interval.
     last_phase_us_ = now_us;
+    stepped_last_ = true;
   }
   return mask_;
+}
+
+void StepperDrive::record_commit(std::uint32_t commit_us) {
+  if (!active_ || !stepped_last_) return;
+  last_phase_us_ = commit_us;
+  stepped_last_ = false;
 }
 }  // namespace desk_robot

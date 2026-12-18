@@ -159,6 +159,12 @@ void uart_wrap_exact_fit_and_overflow() {
               overflow, std::strlen(overflow), parsed_id, off, len) ==
           desk_robot::UartFrameStatus::Unframed);
   }
+  // Empty replies and unterminated buffers must fail cleanly within capacity.
+  char empty[32] = "";
+  CHECK(!desk_robot::wrap_uart_integrity_reply(empty, sizeof(empty), 1U));
+  CHECK(empty[0] == '\0');
+  char unterminated[8]{'O', 'K', ' ', 's', 't', 'o', 'p', '!'};
+  CHECK(!desk_robot::wrap_uart_integrity_reply(unterminated, sizeof(unterminated), 1U));
 }
 }  // namespace
 

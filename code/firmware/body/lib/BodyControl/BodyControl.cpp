@@ -1216,6 +1216,11 @@ void BodyControl::tick_internal(std::uint32_t now_ms, bool advance_servos) {
   if (imu_sample_seen_ && (now_ms - imu_.at_ms > 200U)) {
     imu_expired_ = true;
   }
+  if (imu_yaw_configured_) {
+    imu_yaw_.expire_if_stale(now_ms);
+    if (wheel_pose_configured_ && !imu_yaw_.continuous())
+      invalidate_pose_continuity();
+  }
   // Keep expired diagnostic validity cleared even after millis wraps.
   // The raw words and timestamps remain available for inspection.
   for (std::uint8_t lane = 0; lane < 8; ++lane) {
@@ -2031,7 +2036,7 @@ void BodyControl::execute(const char* line, std::size_t length,
         "\"monitor_valid\":%s,\"monitor_fault\":\"%s\","
         "\"pack_ma\":%d,\"pack_valid\":%s,\"pack_seq\":%lu,"
         "\"pack_age_ms\":%lu,\"current_calibrated\":false},"
-        "\"proximity\":{\"raw\":%u,\"valid\":%s,\"saturated\":%s,\"gesture\":%u,\"gesture_events\":%lu,\"boot_id\":%lu,\"physically_qualified\":false},"
+        "\"proximity\":{\"raw\":%u,\"valid\":%s,\"saturated\":%s,\"gesture\":%u,\"gesture_events\":%lu,\"boot_id\":%lu,\"seq\":%lu,\"age_ms\":%lu,\"g_age_ms\":%lu,\"physically_qualified\":false},"
         "\"dock\":{\"present\":%s,\"valid\":%s,\"left_seated\":%s,\"right_seated\":%s,"
         "\"input_good\":%s,\"charge_indicated\":%s,\"seq\":%lu,\"age_ms\":%lu,"
         "\"charging_verified\":false},\"nfc\":{\"v\":%s,\"t\":%lu,\"e\":%lu,\"s\":%lu}}",
@@ -2103,6 +2108,11 @@ void BodyControl::execute(const char* line, std::size_t length,
         static_cast<unsigned>(a.proximity.gesture_direction),
         static_cast<unsigned long>(a.proximity.gesture_events),
         static_cast<unsigned long>(boot_epoch_),
+        static_cast<unsigned long>(a.proximity.sample_seq),
+        static_cast<unsigned long>(a.proximity.sample_seq != 0U ?
+            now_ms - a.proximity.at_ms : 0U),
+        static_cast<unsigned long>(a.proximity.gesture_events != 0U ?
+            now_ms - a.proximity.gesture_at_ms : 0U),
         a.dock.present ? "true" : "false", dock_fresh ? "true" : "false",
         dock_fresh && a.dock.left_seated ? "true" : "false",
         dock_fresh && a.dock.right_seated ? "true" : "false",

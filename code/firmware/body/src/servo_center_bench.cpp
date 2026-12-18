@@ -1,8 +1,8 @@
 // BENCH ONLY: one-shot centering of hornless MG90S units through USB0.
-// No body motion controller, network, motor driver, battery or charging path.
-// Mechanically remove BOTH horns and disconnect ALL motors before flashing.
-// Servo V+ comes from a separately current-limited regulated supply, with
-// WROOM and servo grounds common. This is not physical travel qualification.
+// The 400 ms window is a nominal POLLED deadline (not a hard real-time ISR/RMT
+// cutoff). Keep all motors disconnected, both horns removed, use a separately
+// current-limited regulated servo supply, and remove servo power manually if any
+// receipt is missing, late, or uncertain. This is not physical travel qualification.
 #include <Arduino.h>
 
 #include "BodyPins.h"
@@ -84,6 +84,7 @@ void setup() {
                         body_pins::kServoFrequency,
                         body_pins::kServoResolution) != 0 && pwm_ready;
   replies.enqueue_line("INFO BENCH ONLY: motors disconnected, both horns removed");
+  replies.enqueue_line("INFO nominal 400ms polled detach; power off manually on uncertain receipt");
   replies.enqueue_line("INFO USB commands CENTER LIFT or CENTER GRIP, once each");
   if (!pwm_ready) replies.enqueue_line("ERR LEDC setup_no_servo_output");
 }

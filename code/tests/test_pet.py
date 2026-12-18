@@ -4252,8 +4252,10 @@ async def test_hardware_aux_sensors_react_only_to_real_calibrated_edges(fleet, t
                       "shunt_uv": 5, "fuel_valid": True, "fuel_seq": fuel_seq, "fuel_age_ms": 10,
                       "monitor_valid": True,
                       "current_calibrated": False},
-            "proximity": {"raw": nearby, "valid": True, "gesture": 0,
-                          "gesture_events": 0, "physically_qualified": False, "boot_id": 3},
+            "proximity": {"raw": nearby, "valid": True, "seq": nose_seq,
+                          "age_ms": 10, "gesture": 0, "gesture_events": 0,
+                          "g_age_ms": 0, "physically_qualified": False,
+                          "boot_id": 3},
         }
 
     try:
@@ -4853,8 +4855,9 @@ async def test_apds9960_gestures_are_real_counter_edges_after_qualification(flee
             "power": {"cell_mv": 0, "soc_centi": 0, "bus_mv": 0,
                       "shunt_uv": 0, "fuel_valid": False, "monitor_valid": False,
                       "current_calibrated": False},
-            "proximity": {"raw": 0, "valid": valid, "gesture": direction,
-                          "gesture_events": count, "physically_qualified": False},
+            "proximity": {"raw": 0, "valid": valid, "seq": 1, "age_ms": 10,
+                          "gesture": direction, "gesture_events": count,
+                          "g_age_ms": 10, "physically_qualified": False},
         }
 
     try:
@@ -4913,10 +4916,10 @@ async def test_wroom_aux_boot_epoch_resets_optional_sources_without_old_replay(
             "power": {"cell_mv": 0, "soc_centi": 0, "bus_mv": 0,
                       "shunt_uv": 0, "fuel_valid": False,
                       "monitor_valid": False, "current_calibrated": False},
-            "proximity": {"raw": 10, "valid": True, "gesture": direction,
-                          "gesture_events": (
+            "proximity": {"raw": 10, "valid": True, "seq": seq, "age_ms": 20,
+                          "gesture": direction, "gesture_events": (
                               seq if gesture_count is None else gesture_count
-                          ), "physically_qualified": False},
+                          ), "g_age_ms": 20, "physically_qualified": False},
             "nfc": {"v": True, "t": tag, "e": seq, "s": seq},
         }
 
@@ -4977,8 +4980,9 @@ async def test_apds9960_gestures_recover_across_wroom_reboot_and_reject_stale_bo
 
     def payload(count, direction, boot_id=None, valid=True):
         prox = {
-            "raw": 0, "valid": valid, "gesture": direction,
-            "gesture_events": count, "physically_qualified": False,
+            "raw": 0, "valid": valid, "seq": 1, "age_ms": 10,
+            "gesture": direction, "gesture_events": count,
+            "g_age_ms": 10, "physically_qualified": False,
         }
         if boot_id is not None:
             prox["boot_id"] = boot_id
@@ -5036,6 +5040,79 @@ async def test_apds9960_gestures_recover_across_wroom_reboot_and_reject_stale_bo
         waves = [m for m in memory.recent("robot-01") if m.kind == "hand_wave"]
         assert len(waves) == 4
         assert "down" in waves[0].summary
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_apds9960_proximity_and_gesture_independent_lifetimes(fleet, tmp_path):
+    fleet.mode = "hardware"
+    fleet.robots[0].proximity_near_raw_threshold = 100
+    fleet.robots[0].gesture_interactions_qualified = True
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, chat, memory, KeyScene())
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 8
+
+    def pkt(raw, prox_seq, age_ms, *, gesture=0, gesture_events=0, g_age_ms=0, include_clocks=True):
+        prox = {
+            "raw": raw, "valid": True, "gesture": gesture,
+            "gesture_events": gesture_events, "physically_qualified": False,
+            "boot_id": 55,
+        }
+        if include_clocks:
+            prox["seq"] = prox_seq
+            prox["age_ms"] = age_ms
+            prox["g_age_ms"] = g_age_ms
+        return {
+            "robot_id": "robot-01",
+            "pulse": {"present": False, "valid": False, "part_id": 0,
+                      "red": 0, "ir": 0, "age_ms": 0, "bpm": None, "medical": False},
+            "angles": {"raw": [0, 0, 0], "present_mask": 0, "valid_mask": 0, "magnet": [0, 0, 0]},
+            "force": {"adc": [0, 0], "jaw_seq": 0, "valid": False, "calibrated": False, "boot_id": 55},
+            "climate": {"temp_centi": 0, "rh_centi": 0, "valid": False},
+            "power": {"cell_mv": 0, "soc_centi": 0, "bus_mv": 0, "shunt_uv": 0,
+                      "fuel_valid": False, "monitor_valid": False, "current_calibrated": False},
+            "proximity": prox,
+        }
+
+    try:
+        # Age-less legacy payloads stay read-only diagnostics.
+        await pet._observe_aux("robot-01", 8, pkt(20, 1, 0, include_clocks=False))
+        await pet._observe_aux(
+            "robot-01", 8, pkt(120, 2, 0, gesture=1, gesture_events=1, include_clocks=False),
+        )
+        assert not any(m.kind in {"nearby_object", "hand_wave"} for m in memory.recent("robot-01"))
+
+        # Fresh baseline low reading, then stale (350 ms combined) high reading is rejected.
+        await pet._observe_aux("robot-01", 8, pkt(20, 1, 10))
+        await pet._observe_aux(
+            "robot-01", 8, pkt(120, 2, 200), request_elapsed_ms=150,
+        )
+        assert not any(m.kind == "nearby_object" for m in memory.recent("robot-01"))
+
+        # Fresh 349 ms combined recovery (low then high) admits nearby_object.
+        await pet._observe_aux("robot-01", 8, pkt(20, 3, 10))
+        await pet._observe_aux(
+            "robot-01", 8, pkt(120, 4, 200), request_elapsed_ms=149,
+        )
+        assert sum(m.kind == "nearby_object" for m in memory.recent("robot-01")) == 1
+
+        # Fresh PDATA (age_ms=5) must not refresh an old gesture (g_age_ms=1900 + elapsed 100 >= 2000).
+        await pet._observe_aux("robot-01", 8, pkt(20, 5, 5, gesture=0, gesture_events=10, g_age_ms=10))
+        await pet._observe_aux(
+            "robot-01", 8, pkt(20, 6, 5, gesture=2, gesture_events=11, g_age_ms=1900),
+            request_elapsed_ms=100,
+        )
+        assert not any(m.kind == "hand_wave" for m in memory.recent("robot-01"))
+
+        # Fresh gesture within 2000 ms emits hand_wave.
+        await pet._observe_aux(
+            "robot-01", 8, pkt(20, 7, 5, gesture=4, gesture_events=12, g_age_ms=100),
+            request_elapsed_ms=50,
+        )
+        assert sum(m.kind == "hand_wave" for m in memory.recent("robot-01")) == 1
     finally:
         state.enabled = False
         await pet.close()

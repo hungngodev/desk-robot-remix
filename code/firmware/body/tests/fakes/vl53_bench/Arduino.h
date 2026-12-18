@@ -31,10 +31,15 @@ inline void delay(unsigned) {}
 struct FakeSerial {
   std::string last;
   unsigned valid = 0, samples = 0;
+  unsigned range_status = 0, signal_97 = 0, ambient_97 = 0;
   void begin(unsigned) {}
   void println(const char* value) { last = value; }
-  void printf(const char*, unsigned long, unsigned, unsigned ok, unsigned) {
+  void printf(const char*, unsigned long, unsigned, unsigned ok, unsigned,
+              unsigned status_code, unsigned signal, unsigned ambient) {
     valid = ok;
+    range_status = status_code;
+    signal_97 = signal;
+    ambient_97 = ambient;
     ++samples;
   }
 };

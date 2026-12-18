@@ -86,6 +86,7 @@ void AccessorySensors::invalidate_cached() {
   // A single-shot climate result started before lost mux isolation is
   // no longer a fresh acquisition. Command a new conversion on recovery.
   sht_pending_ = false;
+  have_fuel_conv_ = false;
   data_.optional_inputs.valid = false;
   gesture_.invalidate();
 #if DESK_ROBOT_ENABLE_HAPTIC
@@ -252,6 +253,10 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
     std::uint16_t version = 0;
     data_.gauge.fuel_present =
         read16(0x36, 0x08, version) && (version & 0xFFF0U) == 0x0010U;
+    if (data_.gauge.fuel_present) {
+      // MAX17048 HIBRT = 0x0000 disables autonomous hibernate transitions.
+      write16(0x36, 0x0A, 0x0000U);
+    }
   }
   if (!close()) return false;
   // MCP23017 on accessory mux lane 5 only READS physical dock evidence.
@@ -308,11 +313,14 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
 void AccessorySensors::angle(std::uint8_t index, std::uint32_t now_ms) {
   auto& a = data_.angle[index];
   if (!a.present) return;
+  const auto before_ms = static_cast<std::uint32_t>(millis());
   std::uint8_t status = 0;
   std::uint16_t raw = 0;
   const bool ok = read(0x36, 0x0B, &status, 1) &&
                   read16(0x36, 0x0C, raw);
-  as5600_accept_frame(a, status, raw, now_ms, ok);
+  const auto after_ms = static_cast<std::uint32_t>(millis());
+  const std::uint32_t span_ms = after_ms - before_ms;
+  as5600_accept_frame(a, status, raw, now_ms + span_ms, ok, span_ms);
   // Angle alone is NOT travelled distance or traction calibration.
 }
 void AccessorySensors::gesture_fifo(std::uint32_t now_ms) {
@@ -334,6 +342,7 @@ void AccessorySensors::gesture_fifo(std::uint32_t now_ms) {
   if (direction != 0) {
     p.gesture_direction = direction;
     ++p.gesture_events;
+    p.gesture_at_ms = now_ms;
     // A decoded gesture is not a new PDATA conversion.
   }
   if (action != GestureDecoder::PollAction::Read) return;
@@ -396,6 +405,7 @@ void AccessorySensors::gesture_proximity(std::uint32_t now_ms) {
           } else {
             p.valid = true;
             p.at_ms = now_ms;
+            p.sample_seq = next_nonzero_sensor_sequence(p.sample_seq);
           }
         }
       }
@@ -578,8 +588,12 @@ void AccessorySensors::barometer(std::uint32_t now_ms) {
 void AccessorySensors::power(std::uint32_t now_ms) {
   auto& g = data_.gauge;
   if (g.fuel_present) {
-    std::uint16_t cell = 0, state_of_charge = 0;
-    const bool read_ok = read16(0x36, 0x02, cell) &&
+    const bool was_valid = g.fuel_valid;
+    std::uint16_t mode = 0, cell = 0, state_of_charge = 0;
+    const bool active_ok =
+        read16(0x36, 0x06, mode) && (mode & 0x1000U) == 0U;
+    const bool read_ok = active_ok &&
+                         read16(0x36, 0x02, cell) &&
                          read16(0x36, 0x04, state_of_charge);
     const int cell_mv = read_ok ? max17048_cell_mv(cell) : 0;
     const int soc_centi = read_ok ? max17048_soc_centi(state_of_charge) : 0;
@@ -587,10 +601,19 @@ void AccessorySensors::power(std::uint32_t now_ms) {
                    cell_mv >= 2500 && cell_mv <= 4500 &&
                    soc_centi <= 10000;
     if (g.fuel_valid) {
-      g.cell_mv = cell_mv;
-      g.soc_centi = soc_centi;
-      g.fuel_sample_seq = next_nonzero_sensor_sequence(g.fuel_sample_seq);
-      g.fuel_at_ms = now_ms;
+      // MAX17048 updates at ~250 ms; rapid polls while already valid must not
+      // mint fresh conversion sequence identities/timestamps from cached regs.
+      if (!was_valid || !have_fuel_conv_ ||
+          now_ms - last_fuel_conv_ms_ >= 250U) {
+        g.cell_mv = cell_mv;
+        g.soc_centi = soc_centi;
+        g.fuel_sample_seq = next_nonzero_sensor_sequence(g.fuel_sample_seq);
+        g.fuel_at_ms = now_ms;
+        last_fuel_conv_ms_ = now_ms;
+        have_fuel_conv_ = true;
+      }
+    } else {
+      have_fuel_conv_ = false;
     }
   }
   if (g.monitor_present) {
@@ -698,7 +721,8 @@ void AccessorySensors::dock_status(std::uint32_t now_ms) {
 
 
 #if DESK_ROBOT_ENABLE_HAPTIC
-void AccessorySensors::haptic_step(std::uint32_t now_ms) {
+void AccessorySensors::haptic_step(std::uint32_t now_ms,
+                                   std::uint32_t poll_entry_hw_ms) {
   // Run only on the normal lane 5 pass AFTER fresh dock GPIOA acquisition.
   // No arbitrary I2C access while the critical 0x70 cliff mux is selected.
   if (!haptic_.ready() && !haptic_needs_low_) return;
@@ -707,8 +731,10 @@ void AccessorySensors::haptic_step(std::uint32_t now_ms) {
       dock.sample_seq != 0U && now_ms - dock.at_ms < 250U &&
       !dock.left_seated && !dock.right_seated &&
       !dock.input_good && !dock.charge_indicated;
+  const auto pre_action_ms =
+      now_ms + (static_cast<std::uint32_t>(millis()) - poll_entry_hw_ms);
   const auto action = haptic_needs_low_
-      ? HapticPulse::Action::TurnOff : haptic_.next(now_ms, undocked);
+      ? HapticPulse::Action::TurnOff : haptic_.next(pre_action_ms, undocked);
   if (action == HapticPulse::Action::None) return;
   const std::uint8_t expected =
       action == HapticPulse::Action::TurnOn ? 0x04U : 0x00U;
@@ -716,14 +742,16 @@ void AccessorySensors::haptic_step(std::uint32_t now_ms) {
   // Reuse the existing verified mux and register helper, with OLATB readback.
   const bool success = write8(0x20, 0x15, expected) &&
       read(0x20, 0x15, &readback, 1) && readback == expected;
-  haptic_.completed(action, success, now_ms);
+  const auto completion_ms =
+      now_ms + (static_cast<std::uint32_t>(millis()) - poll_entry_hw_ms);
+  haptic_.completed(action, success, completion_ms);
   if (success && expected == 0) haptic_needs_low_ = false;
   if (!success) {
     haptic_needs_low_ = true;
     invalidate_cached(); // do not preserve old dock evidence on bus failure
   }
-  haptic_.settle_motion_window(now_ms, haptic_needs_low_);
-  data_.haptic_busy = haptic_.motion_inhibited(now_ms, haptic_needs_low_);
+  haptic_.settle_motion_window(completion_ms, haptic_needs_low_);
+  data_.haptic_busy = haptic_.motion_inhibited(completion_ms, haptic_needs_low_);
 }
 #endif
 
@@ -874,6 +902,9 @@ bool AccessorySensors::poll(std::uint32_t now_ms,
                             void* on_lane5_ctx) {
   if (!init_complete_ || !mux_present_ || (started_ && now_ms - last_ms_ < 12U))
     return true;
+#if DESK_ROBOT_ENABLE_HAPTIC
+  const auto poll_entry_hw_ms = static_cast<std::uint32_t>(millis());
+#endif
   started_ = true;
   last_ms_ = now_ms;
   bus_blocked_ = false;
@@ -909,7 +940,7 @@ bool AccessorySensors::poll(std::uint32_t now_ms,
 #if DESK_ROBOT_ENABLE_HAPTIC
         // Short, one-shot, touch-driven feedback only; dock monitor stays first.
         // Even a LOW retry needs a freshly verified register configuration.
-        if (mcp_ports_.verified()) haptic_step(now_ms);
+        if (mcp_ports_.verified()) haptic_step(now_ms, poll_entry_hw_ms);
 #endif
         if (data_.dock.present && data_.dock.valid && nfc_collection_enabled_) {
           if (nfc_pending_probe_) {
@@ -938,8 +969,10 @@ bool AccessorySensors::poll(std::uint32_t now_ms,
     return false;
   }
 #if DESK_ROBOT_ENABLE_HAPTIC
-  haptic_.settle_motion_window(now_ms, haptic_needs_low_);
-  data_.haptic_busy = haptic_.motion_inhibited(now_ms, haptic_needs_low_);
+  const auto settle_ms =
+      now_ms + (static_cast<std::uint32_t>(millis()) - poll_entry_hw_ms);
+  haptic_.settle_motion_window(settle_ms, haptic_needs_low_);
+  data_.haptic_busy = haptic_.motion_inhibited(settle_ms, haptic_needs_low_);
 #endif
   init_complete_ = true;
   return true;

@@ -5,6 +5,7 @@ struct FakeWire {
   bool fail_begin = false, short_write = false, hold_after_stop = false;
   bool optional_installed = false, optional_stuck = false;
   bool fail_clear = false, short_result = false, hold_after_result = false;
+  uint8_t optional_probe_error = 0;
   unsigned starts = 0, stops = 0, reads = 0, results = 0, clears = 0;
   unsigned timeout_ms = 0;
   int mux_readback = -1;
@@ -30,7 +31,10 @@ struct FakeWire {
     if (stop) ++stops;
     if (!initialized_ || stuck_bus) return 4;
     if (address_ == 0x70 || address_ == 0x71) {
-      if (!stop || (address_ == 0x71 && !optional_installed)) return 4;
+      if (!stop) return 4;
+      if (address_ == 0x71 && !optional_installed) {
+        return optional_probe_error != 0 ? optional_probe_error : 2;
+      }
       if (hold_after_stop) stuck_bus = true;
       if (writes_ == 0) return 0;
       if (writes_ != 1 || data_[0] > 1) return 4;

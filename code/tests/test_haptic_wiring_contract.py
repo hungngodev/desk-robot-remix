@@ -52,7 +52,7 @@ def test_only_one_owner_of_haptic_output_and_dock_status_precedes_it():
                   'void AccessorySensors::haptic_step', 'haptic_.next'):
         assert token in sources
     case = sources.split("    case 5:", 1)[1].split("    case 6:", 1)[0]
-    assert case.index("dock_status(now_ms)") < case.index("haptic_step(now_ms)")
+    assert case.index("dock_status(now_ms)") < case.index("haptic_step(now_ms")
     assert 'haptic_.request(now_ms)' in head
     assert 'control.state().cap_events' in main
     assert 'touch_raw_active' in (FW / "lib/BodyControl/BodyControl.h").read_text()

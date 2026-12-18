@@ -4,19 +4,28 @@
 #include <freertos/FreeRTOS.h>
 namespace desk_robot {
 
+constexpr std::uint8_t kRmtMemBlocksPerSide = 1U;
+constexpr std::size_t kRmtHardwareBlockBytes =
+    kRmtMemBlocksPerSide * 64U * sizeof(rmt_item32_t);  // 256 B per block
+// ESP-IDF No-Split ringbuffer item alignment + header overhead requires >=528 B
+// for one full-block transfer; allocate 4x hardware block capacity (1024 B).
+constexpr std::size_t kRmtRxRingbufBytes = kRmtHardwareBlockBytes * 4U;
+static_assert(kRmtRxRingbufBytes >= 528U,
+              "RMT RX ringbuffer must accommodate full memory block with metadata");
+
 bool TerminalIr::begin_one(unsigned side, int gpio) {
-  if (side > 1 || (gpio != 36 && gpio != 39)) return false;
+  if (side > 1 || (gpio != 36 && gpio != 39) || installed_[side]) return false;
   rmt_config_t config{};
   config.rmt_mode = RMT_MODE_RX;
   config.channel = channel_[side];
   config.gpio_num = static_cast<gpio_num_t>(gpio);
   config.clk_div = 80;               // 80MHz / 80 = 1us RMT tick
-  config.mem_block_num = 1;          // 64 items > one 34-item NEC frame
+  config.mem_block_num = kRmtMemBlocksPerSide;  // 64 items > one 34-item NEC frame
   config.rx_config.filter_en = true;
   config.rx_config.filter_ticks_thresh = 150; // reject short GPIO36/39 glitch
   config.rx_config.idle_threshold = 11500;    // >9ms leader, end between bursts
   if (rmt_config(&config) != ESP_OK ||
-      rmt_driver_install(config.channel, 512, 0) != ESP_OK)
+      rmt_driver_install(config.channel, kRmtRxRingbufBytes, 0) != ESP_OK)
     return false;
   installed_[side] = true;
   if (rmt_get_ringbuf_handle(config.channel, &ring_[side]) != ESP_OK ||
@@ -32,12 +41,13 @@ void TerminalIr::reset() {
   readings_.invalidate();
   queue_.reset();
   for (unsigned side = 0; side != 2; ++side) {
-    if (installed_[side]) {
-      rmt_rx_stop(channel_[side]);
-      rmt_driver_uninstall(channel_[side]);
-    }
-    installed_[side] = false;
     ring_[side] = nullptr;
+    if (installed_[side]) {
+      (void)rmt_rx_stop(channel_[side]);
+      if (rmt_driver_uninstall(channel_[side]) == ESP_OK) {
+        installed_[side] = false;
+      }
+    }
   }
 }
 

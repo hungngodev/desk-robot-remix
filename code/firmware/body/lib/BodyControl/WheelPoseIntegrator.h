@@ -131,6 +131,7 @@ class WheelPoseIntegrator {
         e.imu_yaw_urad < -3141593LL || e.imu_yaw_urad > 3141593LL ||
         w.skew_ms != skew(w.left_ms, w.right_ms) ||
         w.skew_ms > limits_.max_pair_skew_ms ||
+        w.timing_uncertainty_ms > limits_.max_pair_skew_ms ||
         skew(later, e.imu_at_ms) > limits_.max_imu_skew_ms ||
         now_ms - earlier > limits_.max_age_ms ||
         now_ms - later > limits_.max_age_ms ||

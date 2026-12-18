@@ -32,8 +32,10 @@ floor clearance and gripping ability are unproven.
    unplug drive motors and remove **both** servo horns, then use only the
    isolated USB one-shot fixture to command each unloaded servo to nominal
    90 degrees. The WROOM fixture uses GPIO18 for lift and GPIO19 for jaw,
-   with 50 Hz PWM, as defined in `BodyPins.h`. Confirm its 400 ms PWM output has detached and **remove
-   servo power** before attaching the horns or linkage. `arm` on the normal
+   with 50 Hz PWM, as defined in `BodyPins.h`. Its 400 ms window is a nominal polled
+   deadline rather than an independent hardware cutoff: confirm its 400 ms PWM output
+   has detached (remove servo power manually if any receipt is late or uncertain) and
+   **remove servo power** before attaching the horns or linkage. `arm` on the normal
    body firmware cannot be used for this unqualified step. Measure the
    actual safe lift travel and jaw geometry on a collision-free fixture
    before supplying any qualified firmware limits.

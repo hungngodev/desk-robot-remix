@@ -92,7 +92,7 @@ class AccessorySensors {
 #if DESK_ROBOT_ENABLE_HAPTIC
   HapticPulse haptic_{};
   bool haptic_needs_low_ = false;
-  void haptic_step(std::uint32_t now_ms);
+  void haptic_step(std::uint32_t now_ms, std::uint32_t poll_entry_hw_ms);
 #endif
   bool sht_pending_ = false;
   std::uint32_t sht_started_ = 0;
@@ -100,6 +100,8 @@ class AccessorySensors {
   bool ads_pending_ = false;
   std::uint8_t ads_channel_ = 0;
   std::uint32_t ads_started_ = 0;
+  std::uint32_t last_fuel_conv_ms_ = 0;
+  bool have_fuel_conv_ = false;
   AccessoryReadings data_{};
   enum class NfcStage : std::uint8_t {
     Disabled, StartSam, SamAck, SamResponse,

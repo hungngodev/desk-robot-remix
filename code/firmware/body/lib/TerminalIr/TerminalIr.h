@@ -18,6 +18,7 @@ namespace desk_robot {
 class TerminalIr {
  public:
   TerminalIr() = default;
+  ~TerminalIr() { reset(); }
   // Fixed RMT channels and installed ring buffers have one owner.
   TerminalIr(const TerminalIr&) = delete;
   TerminalIr& operator=(const TerminalIr&) = delete;
@@ -25,6 +26,7 @@ class TerminalIr {
   TerminalIr& operator=(TerminalIr&&) = delete;
 
   bool begin(int left_gpio, int right_gpio);
+  void end() { reset(); }
   void poll(std::uint32_t now_ms);
   IrPairEvidence evidence(std::uint32_t now_ms) const {
     return readings_.assess(now_ms);

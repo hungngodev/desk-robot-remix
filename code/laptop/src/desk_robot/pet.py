@@ -433,6 +433,7 @@ class PetState:
     last_force_squeeze: bool | None = None
     last_belly_seq: int | None = None
     last_near_hand: bool | None = None
+    last_proximity_seq: int | None = None
     recent_optional_transmissions: deque[tuple[str, float]] = field(
         default_factory=lambda: deque(maxlen=12), repr=False,
     )
@@ -1499,6 +1500,7 @@ class PetController:
         state.last_force_squeeze = None
         state.last_belly_seq = None
         state.last_near_hand = None
+        state.last_proximity_seq = None
         state.recent_optional_transmissions.clear()
         self._clear_deferred_speech(state)
         state.last_gesture_events = None
@@ -2578,6 +2580,7 @@ class PetController:
                 state.nose_dial.invalidate()
                 state.last_force_squeeze = None
                 state.last_near_hand = None
+                state.last_proximity_seq = None
                 state.last_gesture_events = None
                 if state.last_aux_boot_id is None:
                     state.last_paw_seq = None
@@ -2642,6 +2645,7 @@ class PetController:
                 state.last_force_squeeze = None
                 state.last_belly_seq = None
                 state.last_near_hand = None
+                state.last_proximity_seq = None
                 state.nose_dial.reset()
         elif state.last_aux_boot_id is not None:
             # Once authenticated epoch evidence exists, never downgrade to
@@ -2996,20 +3000,40 @@ class PetController:
                 state.last_belly_seq = None
 
         proximity = data["proximity"]
-        if robot.proximity_near_raw_threshold is not None and proximity["valid"]:
-            near = proximity["raw"] >= robot.proximity_near_raw_threshold
-            if state.last_near_hand is False and near:
-                changes.append(SceneChange(
-                    "nearby_object",
-                    "My calibrated proximity sensor noticed a nearby object",
-                    1.0,
-                ))
-            state.last_near_hand = near
+        prox_seq = proximity.get("seq")
+        prox_age = proximity.get("age_ms")
+        prox_fresh = (
+            proximity["valid"]
+            and type(prox_seq) is int and 1 <= prox_seq <= 0xffffffff
+            and type(prox_age) is int and 0 <= prox_age < 350
+            and type(request_elapsed_ms) in (int, float)
+            and 0 <= request_elapsed_ms < 350
+            and prox_age + request_elapsed_ms < 350
+        )
+        if robot.proximity_near_raw_threshold is not None and prox_fresh:
+            prox_adv = _sensor_counter_advance(prox_seq, state.last_proximity_seq)
+            if prox_adv != 0:
+                state.last_proximity_seq = prox_seq
+                near = proximity["raw"] >= robot.proximity_near_raw_threshold
+                if state.last_near_hand is False and near:
+                    changes.append(SceneChange(
+                        "nearby_object",
+                        "My calibrated proximity sensor noticed a nearby object",
+                        1.0,
+                    ))
+                state.last_near_hand = near
         else:
             state.last_near_hand = None
 
         gesture = proximity["gesture"]
         count = proximity["gesture_events"]
+        g_age = proximity.get("g_age_ms")
+        gesture_fresh = (
+            type(g_age) is int and 0 <= g_age < 2000
+            and type(request_elapsed_ms) in (int, float)
+            and 0 <= request_elapsed_ms < 2000
+            and g_age + request_elapsed_ms < 2000
+        )
         advance = (
             _sensor_counter_advance(count, state.last_gesture_events)
             if proximity["valid"] else None
@@ -3023,6 +3047,7 @@ class PetController:
         if (
             robot.gesture_interactions_qualified
             and proximity["valid"]
+            and gesture_fresh
             and advance is not None and 0 < advance <= 3
             and gesture in (1, 2, 3, 4)
         ):
