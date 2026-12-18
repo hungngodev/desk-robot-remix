@@ -388,3 +388,50 @@ async def test_uncertain_dedicated_halt_never_retries_or_restores_commands(
         with pytest.raises(HeadError, match="unconfirmed"):
             await head.command("arm")
         assert posts == ["/api/stop"]
+
+
+def test_format_receipt_marks_provider_unavailable_only_on_409_vision_detail(monkeypatch):
+    from types import SimpleNamespace
+
+    reg = ModuleType("plugins_func.register")
+    reg.Action = SimpleNamespace(REQLLM=3, NONE=1)
+    reg.ToolType = SimpleNamespace(IOT_CTL=5)
+    reg.ActionResponse = lambda action, result=None: SimpleNamespace(action=action, result=result)
+    reg.register_function = lambda *args, **kwargs: lambda fn: fn
+    wire = ModuleType("desk_robot_omni_wire")
+    wire.coordinator_base_url = lambda: "http://127.0.0.1:8765"
+    bridge_mod = ModuleType("desk_robot_bridge")
+    bridge_mod.connections = {}
+    bridge_mod.robot_for_device = lambda _device: "robot-01"
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge_mod)
+    monkeypatch.setitem(sys.modules, "plugins_func", ModuleType("plugins_func"))
+    monkeypatch.setitem(sys.modules, "plugins_func.register", reg)
+    monkeypatch.setitem(sys.modules, "desk_robot_omni_wire", wire)
+    path = Path(__file__).resolve().parents[1] / "laptop/server/overlay/desk_robot_tools.py"
+    spec = importlib.util.spec_from_file_location("desk_robot_tools_receipt_test", path)
+    assert spec is not None and spec.loader is not None
+    desk_robot_tools = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(desk_robot_tools)
+
+    detail = "observation_unavailable: local vision provider failed"
+    matched = desk_robot_tools._format_receipt(
+        httpx.Response(409, json={"detail": detail}), "look", "robot-01", True,
+    )
+    assert matched["error_code"] == "observation_unavailable"
+    assert matched["provider_unavailable"] is True
+
+    other_409 = desk_robot_tools._format_receipt(
+        httpx.Response(409, json={"detail": "camera busy"}), "look", "robot-01", True,
+    )
+    assert other_409["error_code"] == "observation_unavailable"
+    assert "provider_unavailable" not in other_409
+
+    bad_json = desk_robot_tools._format_receipt(
+        httpx.Response(409, content=b"not-json"), "look", "robot-01", True,
+    )
+    assert "provider_unavailable" not in bad_json
+
+    non_look = desk_robot_tools._format_receipt(
+        httpx.Response(409, json={"detail": detail}), "status", "robot-01", True,
+    )
+    assert "provider_unavailable" not in non_look

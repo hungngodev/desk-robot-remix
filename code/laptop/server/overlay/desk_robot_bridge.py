@@ -45,6 +45,7 @@ except ModuleNotFoundError:
 _bridge_stop_latency_recorder = (
     StopLatencyRecorder() if StopLatencyRecorder is not None else None
 )
+_bridge_stop_trace_record_failures = 0
 
 connections = {}
 lease_ids: frozenset[str] = frozenset()
@@ -959,6 +960,7 @@ def _fallback_device_send_lock(device_id: str) -> asyncio.Lock:
 
 async def _send_urgent_flush_stop(conn, native) -> None:
     """Serialize urgent STOP flush with either the native or fallback send lock."""
+    global _bridge_stop_trace_record_failures
     enqueued_at = time.monotonic()
     device = getattr(conn, "device_id", None)
     turn_gen = voice_turn_generation.get(device)
@@ -1002,7 +1004,7 @@ async def _send_urgent_flush_stop(conn, native) -> None:
                     )
                 )
             except Exception:
-                pass
+                _bridge_stop_trace_record_failures += 1
 
 
 async def interrupt_for_user_voice(conn, have_voice: bool) -> bool:

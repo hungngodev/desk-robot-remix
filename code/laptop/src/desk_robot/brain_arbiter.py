@@ -211,6 +211,18 @@ def backoff_seconds(streak: int) -> float:
     return min(1800.0, 120.0 * float(2 ** clamped))
 
 
+_NEUTRAL_OUTCOME_REASONS = frozenset({
+    "neutral",
+    "intentional_silence",
+    "stale_evidence",
+    "peer_refusal",
+    "revoked_fence",
+    "operational_exception",
+    "unknown",
+    "not_transmitted",
+})
+
+
 @dataclass
 class ProactiveBidRecord:
     """Outcome-scoped tracking for one optional proactive bid."""
@@ -226,6 +238,7 @@ class ProactiveBidRecord:
     issued_at: float
     response_window_end: float
     finalized: bool = False
+    outcome_reason: str | None = None
 
 
 class ProactiveBidTracker:
@@ -246,6 +259,8 @@ class ProactiveBidTracker:
         self._fleet_blocked_until: float = -math.inf
         self._fleet_streak: int = 0
         self._fleet_last_penalty_at: float = -math.inf
+        self.neutral_outcome_counts: dict[str, int] = {}
+        self.last_neutral_reason: str | None = None
 
     def record_bid(
         self,
@@ -301,12 +316,27 @@ class ProactiveBidTracker:
 
     def cancel_neutral(self, bid_id: str, reason: str = "neutral") -> bool:
         """Finalize a bid neutrally (safety/quiet/consent/peer abort never penalizes)."""
-        _ = reason
         bid = self._bids.get(bid_id)
         if bid is None or bid.finalized:
             return False
+        normalized = (
+            reason if isinstance(reason, str) and reason in _NEUTRAL_OUTCOME_REASONS
+            else "unknown"
+        )
         bid.finalized = True
+        bid.outcome_reason = normalized
+        self.neutral_outcome_counts[normalized] = (
+            self.neutral_outcome_counts.get(normalized, 0) + 1
+        )
+        self.last_neutral_reason = normalized
         return True
+
+    def neutral_outcome_summary(self) -> dict[str, object]:
+        """Return bounded counts and latest normalized neutral reason without text."""
+        return {
+            "counts": dict(self.neutral_outcome_counts),
+            "last_reason": self.last_neutral_reason,
+        }
 
     def cancel_pending_for_robot(self, robot_id: str, reason: str = "neutral") -> int:
         """Neutrally finalize all unfinalized bids belonging to robot_id."""

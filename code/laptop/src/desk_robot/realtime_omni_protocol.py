@@ -248,6 +248,7 @@ class OmniDuplexWire:
         self._response_ids_seen: set[str] = set()
         self._retiring_targets: dict[tuple[str, int], RetiringPlaybackTarget] = {}
         self._retiring_order: deque[tuple[str, int]] = deque()
+        self._seen_listen_seqs: deque[tuple[int, int]] = deque(maxlen=128)
 
     def session_update(self) -> dict:
         return {
@@ -387,6 +388,7 @@ class OmniDuplexWire:
         # regardless of whether anyone is speaking.
         self._video_resume_audio_ms = self.input_ms + 1000
         self._server_response_epoch = None
+        self._seen_listen_seqs.clear()
         return (
             {"type": "response.cancel"},
             {"type": "output_audio_buffer.clear"},
@@ -549,15 +551,26 @@ class OmniDuplexWire:
         """
         if not isinstance(event, dict) or event.get("type") != "response.listen":
             return False
+        seq_present = "seq" in event or "event_seq" in event
+        raw_seq = event["seq"] if "seq" in event else event.get("event_seq")
+        if seq_present and (type(raw_seq) is not int or raw_seq < 0):
+            return False
         epoch = event.get("epoch")
         response_id = event.get("response_id")
-        return (
+        if not (
             type(epoch) is int and epoch >= self._server_epoch_seen
             and (self._min_server_epoch is None
                  or epoch >= self._min_server_epoch)
             and not self._needs_new_input
             and (response_id is None or response_id == self.response_id)
-        )
+        ):
+            return False
+        if seq_present:
+            seq_key = (epoch, raw_seq)
+            if seq_key in self._seen_listen_seqs:
+                return False
+            self._seen_listen_seqs.append(seq_key)
+        return True
 
     def playback_ack(self, *, response_id: str, actually_played_ms: int,
                      truncate: bool = False) -> dict:

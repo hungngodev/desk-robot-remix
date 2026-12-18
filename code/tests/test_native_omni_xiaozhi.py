@@ -13850,3 +13850,156 @@ async def test_voice_memory_to_model(native, settings, tokens, tmp_path, monkeyp
     for i, row in enumerate(rows):
         assert row["source_robot"] == rid and row["observed_at"] == 1700000000 + count - i - 1
     assert fact.get("partial_recall", False) is (count > 3)
+
+
+def test_native_response_stall_retires_stalled_created_response(native):
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    assert session.check_response_stall(now=100.0) is False
+    session.wire.response_id = "resp_stalled"
+    session._response_progress_at = 100.0
+    assert session.check_response_stall(now=119.9) is False
+    assert session.closed is False
+    assert session.check_response_stall(now=120.0) is True
+    assert session._response_progress_at is None
+    assert session.closed is True
+
+
+async def test_native_readonly_batch_launches_arrival_before_slow_look_without_dup_look(
+    native, monkeypatch,
+):
+    module, _ = native
+    session = _fleet_read_session(native, "mixed")
+    clock = 100.0
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: clock)
+    look_started, release_look, status_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def call(_conn, route, _payload):
+        calls.append(route)
+        if route == "look":
+            look_started.set()
+            await release_look.wait()
+            return {"robot_id": session.robot,
+                    "source": "authenticated_xiao_camera_and_local_vlm",
+                    "answer": "Coffee cup."}
+        assert not release_look.is_set()
+        status_done.set()
+        return {"robot_id": session.robot, "armed": False, "safety": {"fault": "none"}}
+
+    await _patch_plugins_tools(monkeypatch, call)
+    reads = module._TurnReads(voice=session._voice_turn_generation())
+    reads._watch_queue = True
+    reads._carry_out = []
+    batch = asyncio.create_task(
+        session._run_readonly_batch([("look", {"question": "Cup?"}, 0, 0)], reads=reads),
+    )
+    await asyncio.wait_for(look_started.wait(), timeout=2)
+    session._readonly_queue.put_nowait(("status", {}, 0, 0))
+    session._readonly_queue.put_nowait(("look", {"question": "Again?"}, 0, 0))
+    await asyncio.wait_for(status_done.wait(), timeout=2)
+    release_look.set()
+    facts = await batch
+    assert [fact["source"] for fact in facts] == [
+        "local_camera_model_guess",
+        "wroom_status",
+    ]
+    assert calls == ["look", "status"]
+    assert reads._carry_out == [("look", {"question": "Again?"}, 0, 0)]
+
+
+async def test_native_planner_unavailable_speaks_limitation_while_empty_or_late_stay_silent(
+    native, monkeypatch,
+):
+    import httpx
+
+    module, _ = native
+    session = _fleet_read_session(native, "mixed")
+    clock = 100.0
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: clock)
+    mode = ["fail"]
+
+    async def call(_conn, route, _payload):
+        nonlocal clock
+        assert route == "plan-readonly"
+        if mode[0] == "fail":
+            raise httpx.ConnectError("ollama down")
+        if mode[0] == "empty":
+            return {"robot_id": session.robot, "source": "existing_mac_ollama_readonly_route_selection",
+                    "untrusted_model_selection": True, "model_can_arm_motors": False, "tools": []}
+        clock += 25.0
+        return {"error": "late planner error"}
+
+    await _patch_plugins_tools(monkeypatch, call)
+    failed = await session._run_readonly_batch([("plan-readonly", {"transcript": "?"}, 0, 0)])
+    assert failed == [{
+        "source": "mac_semantic_planner_unavailable", "route": "plan-readonly",
+        "available": False, "physical_action_verified": False,
+    }]
+    mode[0] = "empty"
+    assert await session._run_readonly_batch([("plan-readonly", {"transcript": "?"}, 0, 0)]) == []
+    mode[0] = "late"
+    assert await session._run_readonly_batch([("plan-readonly", {"transcript": "?"}, 0, 0)]) == []
+
+
+async def test_native_look_provider_unavailable_limitation_contract(
+    native_sensor_speech, monkeypatch,
+):
+    import httpx
+
+    make_session, make_http, clock, prompts = native_sensor_speech
+    responses: list[dict | Exception] = []
+
+    async def call(_conn, route, _payload):
+        item = responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    await _patch_plugins_tools(monkeypatch, call)
+
+    # 1. HTTP 409 provider_unavailable=True -> mac_visual_observation_unavailable spoken.
+    clock[:] = [64.0, 64.0]
+    responses.append({"error": "Robot Mac rejected request (409)", "retried": False,
+                      "error_code": "observation_unavailable", "provider_unavailable": True})
+    s1 = make_session()
+    f1 = await s1._run_readonly_batch([("look", {"question": "Desk?"}, 0, 0)])
+    assert f1 == [{
+        "source": "mac_visual_observation_unavailable", "route": "look",
+        "available": False, "physical_action_verified": False,
+    }]
+    await s1._speak_tool_results(make_http("I cannot see right now."), "Desk?", f1, 0, 0)
+    assert len(prompts) == 1 and prompts.pop()[0]["source"] == "mac_visual_observation_unavailable"
+
+    # 2. Arbitrary 409 without provider_unavailable stays rejected ([]).
+    clock[:] = [64.0, 64.0]
+    responses.append({"error": "Robot Mac rejected request (409)", "retried": False,
+                      "error_code": "observation_unavailable"})
+    assert await make_session()._run_readonly_batch([("look", {"question": "Desk?"}, 0, 0)]) == []
+
+    # 3. ConnectError on standalone look still emits mac_tool_execution_unavailable.
+    clock[:] = [64.0, 64.0]
+    responses.append(httpx.ConnectError("head down"))
+    f3 = await make_session()._run_readonly_batch([("look", {"question": "Desk?"}, 0, 0)])
+    assert f3 == [{
+        "source": "mac_tool_execution_unavailable", "route": "look",
+        "available": False, "physical_action_verified": False,
+    }]
+
+    # 4. Compound provider_unavailable look + interaction-context preserves both clauses.
+    clock[:] = [64.0, 64.0]
+    responses.extend([
+        {"error": "Robot Mac rejected request (409)", "retried": False,
+         "error_code": "observation_unavailable", "provider_unavailable": True},
+        {"robot_id": "robot-01", "source": "interaction_context", "people_present": 1},
+    ])
+    f4 = await make_session()._run_readonly_batch([
+        ("look", {"question": "Desk?"}, 0, 0), ("interaction-context", {}, 0, 0),
+    ])
+    assert f4[0]["source"] == "mac_visual_observation_unavailable"
+    assert len(f4) == 2
