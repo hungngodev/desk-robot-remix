@@ -410,9 +410,15 @@ def test_human_acoustic_gate_cannot_mix_distinct_robot_identities():
         evaluate(records)
 
 
-def test_jsonl_parser_preserves_valid_full_acoustic_trial_population():
+@pytest.mark.parametrize("separator", ["\u0085", "\u2028", "\u2029"])
+def test_jsonl_parser_preserves_valid_full_acoustic_trial_population(separator):
     rows = both_distances()
-    loaded = parse_trial_jsonl("\n".join(json.dumps(row) for row in rows))
+    for row in rows:
+        row["audio_config_id"] = f"bàn{separator}thử"
+    raw = "\r\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+    escaped = "\n".join(json.dumps(row) for row in rows)
+    loaded = parse_trial_jsonl(f"\r\n{raw}\r\n")
+    assert loaded == parse_trial_jsonl(escaped) == rows
     report = evaluate(loaded)
     assert report["meets_proposed_gate"]
     assert report["human_trials"] == 40
@@ -545,8 +551,9 @@ def test_correct_intent_cannot_be_claimed_if_utterance_start_was_lost():
 def test_cli_reports_gate_without_claiming_physical_attestation(tmp_path, echoes, monkeypatch):
     rows = both_distances()
     rows[-2]["self_interruptions"] = echoes
+    config_id = "bàn\u0085thử\u2028gần\u2029xa"
     for row in rows:
-        row["audio_config_id"] = "bàn thử"
+        row["audio_config_id"] = config_id
     # Exercise actual UTF-8 JSONL under a non-UTF-8 process locale.
     monkeypatch.setenv("LC_ALL", "C")
     monkeypatch.setenv("PYTHONUTF8", "0")
@@ -562,7 +569,7 @@ def test_cli_reports_gate_without_claiming_physical_attestation(tmp_path, echoes
     report = json.loads(completed.stdout)
     assert report["meets_proposed_gate"] is (echoes == 0)
     assert report["records_are_operator_supplied_not_independently_attested"] is True
-    assert report["audio_config_id"] == "bàn thử"
+    assert report["audio_config_id"] == config_id
 
 
 @pytest.mark.parametrize("base", [2**53, 2**54, 2**62])

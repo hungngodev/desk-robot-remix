@@ -41,7 +41,7 @@ def parse_trial_jsonl(contents: str) -> list[dict]:
             line, object_pairs_hook=_unique_json_fields,
             parse_float=_finite_json_float, parse_constant=_finite_json_float,
         )
-        for line in contents.splitlines() if line.strip()
+        for line in contents.split("\n") if line.strip()
     ]
 
 
