@@ -9,10 +9,13 @@ import pytest
 from desk_robot.brain_context import (
     active_job_timeline,
     compose_brain_context,
+    host_stop_activity_summary,
+    host_stop_timeline,
     repeated_spontaneous_line,
 )
 from desk_robot.conversation import Conversation
 from desk_robot.memory import CoreFact, Memory, MemoryStore
+from desk_robot.motion_authority import StopConfirmationTracker
 from desk_robot.multimodal import CameraEvidence, CameraFrameHub
 from desk_robot.pet import PetController
 from desk_robot.simulator import SimulatedSpeaker
@@ -1589,6 +1592,41 @@ async def test_proactive_brain_treats_pickup_as_optional_context_not_script(
     assert "Physical sensor edge: handling_tilt" in evidence
     assert "not a verified command" in evidence
     await pet.close()
+
+
+def test_compound_host_stop_evidence_survives_a_crowded_dialogue():
+    robot, peer = "robot-01", "robot-02"
+    tracker = StopConfirmationTracker([robot, peer])
+    fault = tracker.begin(robot, local_fault=True)
+    tracker.finish(robot, fault, acknowledged=False, explicit_recovery=False)
+    retry = tracker.begin(robot)
+
+    row, = host_stop_timeline(tracker, robot)
+    assert row["state"] == "unconfirmed"
+    assert row["stop_unconfirmed"] is row["stop_pending"] is row["local_fault_latched"] is True
+    assert row["physical_action_verified"] is row["motor_authorized"] is False
+    warning = host_stop_activity_summary(tracker.host_stop_state(robot))
+    assert "fault latched" in warning and "STOP unconfirmed" in warning
+    assert "STOP pending" in warning and "explicit STOP ACK" in warning
+    assert "physical stop unverified" in warning and "motion halted" not in warning
+    timeline = [
+        row,
+        {"channel": "sensor", "kind": "safety_fault", "source": "wroom_event",
+         "age_ms": 500, "fault_detail": "x" * 64},
+        *[{"channel": "camera", "kind": "stream"}] * 70,
+        {"channel": "human_transcript", "kind": "model_asr_completed",
+         "content": "What do you remember?", "omitted_current_tool_kinds": ["memory_recall"]},
+    ]
+    prompt = compose_brain_context([], [], timeline).interaction
+    assert warning in prompt and "x" * 64 in prompt and len(prompt) <= 400
+    assert "Some requested tool results did not fit" in prompt
+
+    peer_prompt = compose_brain_context([], [], host_stop_timeline(tracker, peer)).interaction
+    assert "fleet" in peer_prompt and "physical stop unverified" in peer_prompt
+    assert "fault" not in peer_prompt and "STOP unconfirmed" not in peer_prompt
+    assert "STOP pending" not in peer_prompt and "explicit STOP ACK" not in peer_prompt
+    tracker.finish(robot, retry, acknowledged=True)
+    assert host_stop_timeline(tracker, robot) == host_stop_timeline(tracker, peer) == []
 
 
 def test_active_coordinator_job_is_not_a_sensor_reaction_or_action_permit():
