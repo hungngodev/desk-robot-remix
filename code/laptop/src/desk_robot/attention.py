@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Sequence
 
+from .brain_context import evidence_excerpt
 from .sensor_event_contract import (
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
@@ -795,7 +796,7 @@ class AttentionLedger:
         ):
             pieces.append(
                 "Earlier speech transmitted, playback unverified: "
-                + state.sent[:45]
+                + evidence_excerpt(state.sent, limit=45)
             )
         if not pieces:
             return []
