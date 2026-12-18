@@ -304,7 +304,7 @@
       "source": "code/firmware/room_station/src/main.cpp",
       "host_test": "code/tests/test_room_station.py",
       "source_state": "station_usb_source",
-      "remaining_qualification": "Feather hardware,cables and pin budgets"
+      "remaining_qualification": "Installed XIAO BLE (102010448), external supply rails and live USB CDC still unverified"
     }
   },
   "linked_roles": {
@@ -353,8 +353,8 @@
     "shared_room_controller": {
       "source": "code/firmware/room_station/platformio.ini",
       "host_test": "code/tests/test_room_station_full_profile.py",
-      "source_state": "shared_feather_firmware_only",
-      "remaining_qualification": "existing Feather board still uninspected"
+      "source_state": "shared_xiao_firmware_only",
+      "remaining_qualification": "XIAO BLE (102010448) bench/full firmware is source only; installed board, supply rails and USB CDC still unverified"
     },
     "room_scd40": {
       "source": "code/firmware/room_station/src/main.cpp",

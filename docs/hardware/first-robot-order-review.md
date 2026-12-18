@@ -999,7 +999,7 @@ Listed unit price $10.99 observed 2026-12-04: Seeed Studio official store lists 
 
 - Source owner: [code/firmware/room_station/platformio.ini](../../code/firmware/room_station/platformio.ini)
 - Verification source: [code/tests/test_room_station_full_profile.py](../../code/tests/test_room_station_full_profile.py)
-- Source classification: `shared_feather_firmware_only`. These are source references; this generator does not run tests or qualify the received part.
+- Source classification: `shared_xiao_firmware_only`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html)
 - [Compatibility source 2](https://wiki.seeedstudio.com/XIAO_BLE/)
 - Sourcing: Include an external >=500 mA 3.3 V regulator (e.g., AMS1117-3.3/buck off USB 5 V) and USB-C data cable in the room station assembly BOM; confirm shipping at checkout.
