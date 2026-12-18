@@ -12853,6 +12853,59 @@ def _fleet_read_session(native, identity, device="mac-01"):
     return session
 
 
+@pytest.mark.parametrize("scheduled", [True, False])
+@pytest.mark.parametrize("elapsed", [23.999, 24.0, 60.0, -0.1, float("nan"), None])
+async def test_native_look_admits_only_timely_results(native, monkeypatch, scheduled, elapsed):
+    module, _ = native
+    if not scheduled:
+        monkeypatch.setattr(module, "AsyncToolScheduler", None)
+    session = _fleet_read_session(native, "paired")
+    clock = 100.0
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: clock)
+
+    async def call(_conn, _route, _payload):
+        nonlocal clock
+        clock = None if elapsed is None else clock + elapsed
+        return {"robot_id": session.robot, "source": "authenticated_xiao_camera_and_local_vlm",
+                "answer": "Two mugs."}
+
+    await _patch_plugins_tools(monkeypatch, call)
+    facts = await session._run_readonly_batch([("look", {"question": "Desk?"}, 0, 0)])
+    if elapsed == 23.999:
+        assert facts[0]["interpretation_not_proof"] == "Two mugs."
+    else:
+        assert facts == [] and not session._context_wakeup.is_set()
+
+
+async def test_native_late_read_does_not_hide_a_sibling_or_enqueue_a_plan(native, monkeypatch):
+    module, _ = native
+    session = _fleet_read_session(native, "mixed")
+    clock = 100.0
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: clock)
+
+    async def call(_conn, route, _payload):
+        nonlocal clock
+        if route == "status":
+            return {"robot_id": session.robot, "armed": False, "safety": {"fault": "none"}}
+        await asyncio.wait_for(session._context_wakeup.wait(), timeout=1)
+        clock += 60
+        if route == "plan-readonly":
+            return {"robot_id": session.robot, "source": "existing_mac_ollama_readonly_route_selection",
+                    "untrusted_model_selection": True, "model_can_arm_motors": False,
+                    "tools": [{"route": "status", "payload": {}}]}
+        return {"robot_id": session.robot, "source": "authenticated_xiao_camera_and_local_vlm",
+                "answer": "Old desk."}
+
+    await _patch_plugins_tools(monkeypatch, call)
+    late, timely = await session._run_readonly_batch([
+        ("look", {"question": "Desk?"}, 0, 0), ("status", {}, 0, 0),
+    ])
+    assert late["route"] == "look" and late["available"] is False
+    assert timely["source"] == "wroom_status" and timely["available"] is True
+    assert not await session._run_readonly_batch([("plan-readonly", {}, 0, 0)])
+    assert session._readonly_queue.empty()
+
+
 @pytest.mark.parametrize("count", [3, 5])
 async def test_native_fleet_read_capacity(native, monkeypatch, count):
     _, bridge = native
