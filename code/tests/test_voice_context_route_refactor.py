@@ -69,7 +69,7 @@ def test_voice_context_read_fences(query, change, phase):
         return recent(robot_id, limit=limit, own_only=own_only)
 
     def core_facts(robot_id, *, limit):
-        assert (robot_id, limit) == ("pet", 8)
+        assert (robot_id, limit) == ("pet", 24 if query is not None else 8)
         mutate("core")
         return [SimpleNamespace(slot="favorite_color", value="blue")]
 
@@ -136,6 +136,69 @@ def test_voice_context_read_fences(query, change, phase):
         "operator curated fact: favorite_color: blue" if query
         else "My camera model suggested: silver key"
     ))]
+
+
+@pytest.mark.parametrize("fillers", [6, 7, 22])
+def test_targeted_voice_recall_ranks_full_curated_notebook(settings, tokens, fillers):
+    from functools import partial
+
+    from desk_robot.api import create_app
+    from desk_robot.proactive_brain import execute_extended_proactive_tool
+
+    settings.voice_memory_tools_enabled = settings.fleet_text_sharing_enabled = True
+    owner, peer = [robot.id for robot in settings.robots]
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    older = {"slot": "campus_contact_name", "value": "Alex Rivera"}
+    newer = {"slot": "name", "value": "Miso"}
+    entries = [
+        older,
+        *({"slot": f"other_{index}", "value": "Unrelated"} for index in range(fillers)),
+        newer,
+    ]
+
+    with TestClient(create_app(settings)) as client:
+        for robot, facts in ((owner, entries), (peer, [{**older, "value": "Peer Alex"}])):
+            for fact in facts:
+                response = client.put(
+                    f"/v1/pet/{robot}/core-memory/{fact['slot']}",
+                    headers=operator, json={"value": fact["value"]},
+                )
+                assert response.status_code == 200 and response.json()["changed"] is True
+
+        def voice(question=None):
+            params = {"query": question} if question is not None else None
+            response = client.get(f"/v1/pet/{owner}/voice-context", params=params, headers=tool)
+            assert response.status_code == 200
+            return response.json()
+
+        question = "What is the campus contact name?"
+        runtime = client.app.state.runtime
+        proactive = client.portal.call(partial(
+            execute_extended_proactive_tool, runtime.pet, owner, "memory_recall",
+            query_hint=question,
+        ))
+        assert proactive["data"]["memory_recall"]["selected_core_fact"] == older
+
+        raw = entries[::-1][:8]
+        for headline in (None, "name"):
+            response = voice(headline)
+            assert response["core_facts"] == raw and response["selected_core_fact"] == newer
+        for headline in ("violin", "Do you remember campus contact name yesterday?"):
+            response = voice(headline)
+            assert response["core_facts"] == raw
+            assert response["matched"] is False and response["selected_core_fact"] is None
+        for headline, scope in (
+            ("What did we discuss about the campus contact name?", "conversation"),
+            ("What did I say about the campus contact name?", "human"),
+        ):
+            response = voice(headline)
+            assert response["speech_scope"] == scope and response["core_facts"] == []
+            assert response["matched"] is False and response["selected_core_fact"] is None
+
+        response = voice(question)
+        assert response["core_facts"] == raw and len(response["core_facts"]) == 8
+        assert response["selected_core_fact"] == older
 
 
 def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeypatch):

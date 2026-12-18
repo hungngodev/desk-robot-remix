@@ -665,17 +665,9 @@ def register_voice_context_route(
             )
 
         # Curated preferences are not evidence of who said something.
-        core = [] if scope else await read_core(8)
-        core_for_match = core
-        if (
-            not scope and query is not None
-            and _matching_curated_fact(core, query) is None
-            and (
-                len(core) >= 8
-                or hasattr(app.state.runtime.memory, "consolidate_semantic_fact")
-            )
-        ):
-            core_for_match = await read_core(24)
+        # Rank a topic against the whole notebook, not just the eight shown below.
+        core_limit = 24 if query is not None and not time_scope else 8
+        core = [] if scope else await read_core(core_limit)
         cues = _collect_voice_cues(app, robot_id, grant.vision_at_start)
         _validate_voice_memory_consent(settings, grant)
         if not (grant.sharing_at_start and settings.fleet_text_sharing_enabled):
@@ -688,7 +680,7 @@ def register_voice_context_route(
             app, robot_id, conversation, memory_revision, owner, current_tool_context,
         )
         curated = _publish_voice_recall(
-            owner, robot_id, core_for_match, records, query, remember_tool_context, scope,
+            owner, robot_id, core, records, query, remember_tool_context, scope,
             time_scope=time_scope,
         )
         payload = _voice_context_payload(
