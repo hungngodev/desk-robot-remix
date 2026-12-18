@@ -497,6 +497,11 @@ int main() {
         check(post == Result::Invalid && !wheel.continuous());
         check(wheel.advance_acquisition_epoch(2U));
         check(!wheel.advance_acquisition_epoch(2U));
+        // A clock rebase cannot give an old conversion a new identity.
+        for (std::uint32_t seq : {1U, 0xffffffffU, 0x80000001U}) {
+          check(wheel.observe(angle(100, seq, after), after) == Result::Invalid);
+          check(!wheel.continuous() && wheel.segment() == 1U);
+        }
         check(wheel.observe(angle(110, 2U, after), after) == Result::Baseline);
         check(wheel.segment() == 2U && wheel.continuous());
         check(wheel.observe(angle(115, 3U, after + 10U), after + 10U) == Result::Delta);

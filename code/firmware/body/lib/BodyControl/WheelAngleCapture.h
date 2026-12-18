@@ -32,6 +32,13 @@ class WheelAngleCapture {
   Result observe(const AngleRaw& reading, std::uint32_t now_ms) {
     delta_ = 0;
     if (!configured_) return Result::Unqualified;
+    // An epoch change rebases millis(), but AS5600 conversion sequences
+    // continue across the outage. Fence replays before even a rejected
+    // conversion can replace the last sequence with an older one.
+    if (!seen_ && last_seq_ != 0U) {
+      const std::uint32_t advance = reading.sample_seq - last_seq_;
+      if (advance == 0U || advance >= 0x80000000U) return Result::Invalid;
+    }
     // millis() == 0 is a legitimate completed acquisition at uint32 wrap;
     // sample_seq != 0 distinguishes it from an uninitialized reading.
     const std::uint32_t max_uncertainty = max_age_ < 25U ? max_age_ : 25U;

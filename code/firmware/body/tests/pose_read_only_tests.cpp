@@ -195,6 +195,59 @@ void verify_wheel_capture_stays_read_only() {
   check(!body.configure_wheel_angle_capture(0, 4000, 200, 80));
   check(body.configure_wheel_angle_capture(4000, 4000, 200, 80));
 }
+void verify_wheel_epoch_recovery() {
+  for (std::uint32_t gap : {0x7fffffffU, 0x80000000U, 0x80000001U}) {
+    desk_robot::BodyControl body;
+    body.set_boot_epoch(101);
+    check(body.configure_wheel_angle_capture(4000, 4000, 100, 60));
+    check(body.configure_wheel_pair_skew(10));
+    desk_robot::AccessoryReadings reads{};
+    const auto sample = [&](std::uint32_t seq, std::uint32_t at,
+                            std::uint16_t value) {
+      for (unsigned side : {1U, 2U}) {
+        auto& a = reads.angle[side];
+        a.present = a.valid = true;
+        a.magnet_status = 0x20;
+        a.angle = value;
+        a.sample_seq = seq;
+        a.at_ms = at;
+      }
+      body.set_accessories(reads, at);
+    };
+    constexpr std::uint32_t start = 0xfffffff0U;
+    sample(0xfffffffeU, start - 10U, 100);
+    sample(0xffffffffU, start, 105);
+    const auto first = body.wheel_pair_receipt();
+    check(first.valid && first.left_delta == 5 && first.right_delta == 5);
+    reads.angle[1].valid = false;  // NACK leaves the source sequence intact.
+    body.set_accessories(reads, start + 1U);
+    check(!body.wheel_pair_receipt().valid);
+    const auto after = start + gap;
+    if (gap >= 0x80000000U) {
+      sample(1U, after, 200);
+      check(!body.wheel_angle_capture(false).continuous() &&
+            !body.wheel_angle_capture(true).continuous());
+      check(body.advance_wheel_acquisition_epoch(2U));
+      check(!body.advance_wheel_acquisition_epoch(1U));
+      sample(0xffffffffU, after, 105);
+      check(!body.wheel_angle_capture(false).continuous() &&
+            !body.wheel_angle_capture(true).continuous());
+    }
+    sample(1U, after, 200);
+    check(!body.wheel_pair_receipt().valid);
+    for (bool right : {false, true}) {
+      const auto& wheel = body.wheel_angle_capture(right);
+      check(wheel.continuous() && wheel.angular_counts() == 0);
+    }
+    sample(2U, after + 10U, 201);
+    const auto& next = body.wheel_pair_receipt();
+    check(next.valid && next.segment == first.segment + 1U &&
+          next.pair_seq == first.pair_seq + 1U);
+    check(next.left_delta == 1 && next.right_delta == 1);
+    check(body.wheel_pose_state().origin == 0 && !body.state().armed &&
+          body.state().left == 0 && body.state().right == 0);
+  }
+}
 void verify_angle_qualification_telemetry() {
   desk_robot::BodyControl body;
   desk_robot::LineReceiver receiver;
@@ -1228,6 +1281,7 @@ int main() {
   verify_poll_flood_and_malformed_frames();
   verify_pose_capacity_failure_preserves_clock_and_sequence();
   verify_wheel_capture_stays_read_only();
+  verify_wheel_epoch_recovery();
   verify_angle_qualification_telemetry();
   verify_paired_wheel_acquisitions();
   verify_imu_yaw_never_promotes_pose();
