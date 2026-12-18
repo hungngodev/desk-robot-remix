@@ -63,6 +63,13 @@ if ! expected_idf="$("$tools_root/sdk-bootstrap/bin/python" -c 'import json; pri
   echo "ESP-IDF revision differs from toolchain-lock.json or cannot be verified; inspect the existing SDK checkout." >&2
   exit 1
 fi
+# A pinned commit does not account for edits to tracked SDK inputs.
+if ! sdk_changes="$(git --no-optional-locks -C "$tools_root/esp-idf" status \
+        --porcelain=v1 --untracked-files=no --ignore-submodules=untracked)" ||
+   [[ -n "$sdk_changes" ]]; then
+  echo "ESP-IDF checkout is not verified clean. Preserve local changes and use a clean pinned checkout." >&2
+  exit 1
+fi
 export IDF_TOOLS_PATH="$tools_root/idf-tools"
 export PATH="$tools_root/sdk-bootstrap/bin:$PATH"
 source "$tools_root/esp-idf/export.sh"

@@ -108,6 +108,51 @@ def test_head_build_requires_locked_sdk_revision(head_build, case):
     assert_rejected(run_build(code), "ESP-IDF revision")
 
 
+@pytest.mark.parametrize("staged", [False, True])
+def test_head_build_stops_before_export_when_sdk_tracked_file_changed(head_build, staged):
+    code, _, sdk = head_build
+    export = sdk / "export.sh"
+    content = export.read_text() + "# Local SDK edit\n"
+    export.write_text(content)
+    if staged:
+        git(sdk, "add", "export.sh")
+    index = (sdk / ".git/index").read_bytes()
+
+    assert_rejected(run_build(code), "ESP-IDF checkout is not verified clean")
+    assert export.read_text() == content
+    assert (sdk / ".git/index").read_bytes() == index
+
+
+def test_head_build_ignores_untracked_output_but_checks_tracked_sdk_submodules(head_build):
+    code, _, sdk = head_build
+    source = sdk.parent / "fixture-component"
+    source.mkdir()
+    git(source, "init", "-q")
+    (source / "input.txt").write_text("pinned\n")
+    git(source, "add", "input.txt")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", "component input")
+    git(sdk, "-c", "protocol.file.allow=always", "submodule", "add", str(source), "fixture-component")
+    git(sdk, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "commit", "-qm", "pinned SDK with component")
+    expected = git(sdk, "rev-parse", "HEAD")
+    (code / "toolchain-lock.json").write_text(json.dumps({"esp_idf": {"commit": expected}}))
+
+    component = sdk / "fixture-component"
+    outputs = [sdk / "generated.tmp", component / "generated.tmp"]
+    for output in outputs:
+        output.write_text("generated output\n")
+    result = run_build(code)
+    assert result.returncode == 0 and "SDK_EXPORTED" in result.stdout
+    assert "BUILD_RAN" in result.stdout
+
+    tracked = component / "input.txt"
+    tracked.write_text("local component edit\n")
+    assert_rejected(run_build(code), "ESP-IDF checkout is not verified clean")
+    assert tracked.read_text() == "local component edit\n"
+    assert all(output.read_text() == "generated output\n" for output in outputs)
+
+
 @pytest.mark.parametrize("existing_lock", [False, True])
 def test_head_build_uses_pinned_component_lock(head_build, existing_lock):
     code, build, _ = head_build
