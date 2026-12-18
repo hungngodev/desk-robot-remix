@@ -3,7 +3,6 @@
 import csv
 import hashlib
 import json
-import math
 import re
 from datetime import date
 from pathlib import Path
@@ -267,11 +266,7 @@ def _validate_nonpassing_manifest(
         raise ValueError("A5 run manifest trials_csv_sha256 disagrees with trial CSV")
     if "elapsed_ms" in manifest:
         elapsed = manifest["elapsed_ms"]
-        if (
-            type(elapsed) not in (int, float)
-            or not math.isfinite(elapsed)
-            or not 0 <= elapsed <= 86_400_000
-        ):
+        if type(elapsed) not in (int, float) or not 0 <= elapsed <= 86_400_000:
             raise ValueError("A5 run manifest elapsed_ms must be finite and nonnegative")
 
 
