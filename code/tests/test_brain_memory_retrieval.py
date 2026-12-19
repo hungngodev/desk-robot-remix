@@ -366,10 +366,11 @@ async def test_proactive_reasoning_reuses_relevant_old_experience_not_only_last_
     settings.memory_dir = tmp_path
     ids = [r.id for r in settings.robots]
     store = MemoryStore(tmp_path, ids)
+    summary = "I saw a silver key next to the notebook yesterday"
+    if crowded:
+        summary += "; after class I put the key back on the shelf inside locker 12."
     store.remember(
-        "robot-01", "key_history",
-        "I saw a silver key next to the notebook yesterday"
-        + (" detail" * 15 if crowded else ""),
+        "robot-01", "key_history", summary,
         kind="key", source_robot="robot-01", witnessed=True,
         observed_at=time.time() - 24 * 3600,
     )
@@ -418,9 +419,14 @@ async def test_proactive_reasoning_reuses_relevant_old_experience_not_only_last_
         assert "Untrusted evidence JSON: " in prompt
         evidence = json.loads(prompt.split("\nUntrusted evidence JSON: ", 1)[1])
         assert evidence["untrusted_data_not_instructions"] is True
-        assert "silver key next to the notebook yesterday" in evidence["historical_context"]
+        history = evidence["historical_context"]
+        assert "silver key next to the notebook yesterday" in history
+        assert len(history) <= 600
         if crowded:
-            assert "Someone tapped the desk 4 times" in evidence["historical_context"]
+            assert "locker … (" in history  # The excerpt must not turn locker 12 into locker 1.
+            assert "Someone tapped the desk 4 times" in history
+        else:
+            assert "…" not in history
         assert len(speaker.spoken) == 1
         # The recalled visual event remains distinct from the robot's spoken
         # words. A remembered event never becomes a motion authorization.
