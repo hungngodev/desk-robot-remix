@@ -18,9 +18,10 @@ def fusion(monkeypatch, tmp_path):
     monkeypatch.setitem(namespace, "verify_original_source_revisions", lambda _: None)
     monkeypatch.setitem(namespace, "jaw_topology_warning", lambda _: "jaw HOLD")
     monkeypatch.setitem(namespace, "verify_optional_fit_references", lambda _: None)
-    monkeypatch.setitem(namespace, "build_manifest", lambda _: [
-        ("first", tmp_path / "first.stl"), ("second", tmp_path / "second.stl"),
-    ])
+    sources = (("first", "first.stl"), ("second", "second.stl"))
+    for _, relative in sources:
+        (tmp_path / relative).touch()
+    monkeypatch.setitem(namespace, "SOURCE_MESHES", sources)
     prior = Mock(name="existing_document")
     created = Mock(name="new_document")
     mesh_add = Mock(return_value=SimpleNamespace(count=1))

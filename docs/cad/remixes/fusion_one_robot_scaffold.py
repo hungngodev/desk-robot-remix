@@ -145,11 +145,13 @@ def find_repo(script_path: Path) -> Path:
     )
 
 
-def build_manifest(root: Path):
+def build_manifest(root: Path, *, include_generated: bool = True):
     paths = [(name, root / rel) for name, rel in SOURCE_MESHES]
     missing = [str(path) for _, path in paths if not path.is_file()]
     if missing:
         raise FileNotFoundError("Missing source mesh:\\n" + "\\n".join(missing))
+    if not include_generated:
+        return paths
     adapters = [
         (
             REFERENCE_ONLY_ADAPTER_LABELS.get(name, "Adapter " + name),
@@ -263,7 +265,7 @@ def run(context):
         verify_original_source_revisions(repo)
         jaw_warning = jaw_topology_warning(repo)
         fit_receipt = verify_optional_fit_references(repo)
-        sources = build_manifest(repo)
+        sources = build_manifest(repo, include_generated=fit_receipt is not None)
         power_warning = packaging_warning(fit_receipt)
         document = app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)
         if document is None:
