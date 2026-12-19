@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 from desk_robot.api import create_app
+from desk_robot.config import load_settings
+from desk_robot.side_ranging import SideRangeCalibration
 
 # --- Merged from test_assembly_stability_boundaries.py ---
 
@@ -175,13 +177,57 @@ def guide_command(guide: str, script: str) -> list[str]:
     return shlex.split(command)
 
 
-def test_side_calibration_guide_preserves_both_required_arguments():
+def test_side_calibration_guide_uses_a_separate_candidate_output():
     assert guide_command(
         "side-ranging-proactive-perception.md", "scripts/calibrate_side_ranges.py",
     ) == [
         "uv", "run", "--no-sync", "python", "scripts/calibrate_side_ranges.py",
         "--robot", "robot-01", "--input", "/path/to/labeled-side-ranges.jsonl",
+        "--output", "config/local.side-range-candidate.robot-01.json",
     ]
+
+
+def test_side_calibration_guide_keeps_candidate_and_runtime_artifact_distinct(
+    tmp_path, monkeypatch,
+):
+    from test_calibrate_side_ranges import samples
+
+    guide = "side-ranging-proactive-perception.md"
+    text = (ROOT_2 / "docs/guides" / guide).read_text(encoding="utf-8")
+    snippet = re.search(r"```toml\n(.*?)```", text, re.DOTALL)
+    assert snippet is not None
+    config = tmp_path / "code/config/local.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        'mode = "simulation"\n[[robots]]\nid = "robot-01"\nname = "Pip"\n'
+        'token_env = "DESK_ROBOT_HEAD_01_TOKEN"\n' + snippet[1],
+        encoding="utf-8",
+    )
+    robot = load_settings(config).robot("robot-01")
+    assert robot.side_interactions_qualified is False
+    assert robot.side_calibration == config.parent / "local.side-range.robot-01.json"
+    assert robot.side_near_threshold_mm is None
+
+    script = "scripts/calibrate_side_ranges.py"
+    command = guide_command(guide, script)
+    args = command[command.index(script) + 1:]
+    trial_file = tmp_path / "side-range-fixture.jsonl"
+    trials = samples()
+    for row in trials:
+        source = row["side_ranges"]
+        source["sample_ms"] = [row["sample_id"] * 80 if stamp else 0
+                               for stamp in source["sample_ms"]]
+    trial_file.write_text("".join(json.dumps(row) + "\n" for row in trials), encoding="utf-8")
+    args[args.index("--input") + 1] = str(trial_file)
+    output = args.index("--output") + 1
+    candidate = config.parent.parent / args[output]
+    assert candidate != robot.side_calibration
+    args[output] = str(candidate)
+    monkeypatch.setattr(sys, "argv", [script, *args])
+    runpy.run_path(str(ROOT_2 / "code" / script), run_name="__main__")
+    assert json.loads(candidate.read_text(encoding="utf-8"))["physical_acceptance_pass"] is False
+    with pytest.raises(ValueError, match="side_near_threshold_mm"):
+        SideRangeCalibration.load(candidate)
 
 
 @pytest.mark.parametrize("guide,script,private_output", [

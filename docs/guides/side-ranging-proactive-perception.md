@@ -12,15 +12,12 @@ Status November 10 2026. The body firmware ALREADY operates a real TCA9548A 0x70
 
 ## Calibration gating
 
-Both of these parameters are required in the chosen robot's PRIVATE TOML configuration before enabling any side interaction:
-
-```toml
-# Put inside the selected [[robots]] table, not at top level.
-side_interactions_qualified = true
-side_near_threshold_mm = 170
-```
-
-**170 is only an example, not a measured default. Do NOT turn the flag on from a desk guess.** Measure the assembled actual left/right/rear sensor lens angles, track occlusion, bracket geometry and actual readings against a ruler. For each of three directions, collect near/far data with a book or cup at 10, 15, 20, 30 cm and verify 95% of valid, correctly identified active/clear trials. Select one conservative threshold based on actual sensor position and suppress cross-reflections. Establish normal room light and WiFi/Mac polling delays, too.
+Review the assembled left/right/rear sensor angles, track occlusion and bracket
+geometry before choosing a threshold. Collect actual near/far readings with a
+book or cup at 10, 15, 20 and 30 cm, and verify that each direction separates at
+least 95% of valid near/far trials. Account for cross-reflections, ambient light
+and normal WiFi/Mac polling delays. A guessed or synthetic value is not a
+measured threshold.
 
 Use `code/scripts/calibrate_side_ranges.py` to analyze 20 independently recorded near and 20 far readings **for each** of left, right and rear (120 total labeled readings). The input is a JSONL file; each line includes `robot_id`, `direction`, `label` (near or far), `sample_id`, and the unmodified authenticated WROOM `side_ranges` object from `GET /v1/robots/{id}/status`. The analyzer rejects stale, invalid, duplicate and overlapping measurements, suggests a single shared threshold and leaves `physical_acceptance_pass=false`. Keep all three `sample_ms` values and the nonzero WROOM `boot_id` in the unmodified object. Use a single boot epoch, strictly advancing conversion timestamps for each direction (uint32 rollover is supported), a positive unique integer `sample_id` per direction, valid/present masks, and `motion_certified=false`. The runtime also requires at least 60 ms between accepted conversions; collect trials at that spacing or longer. Operator-supplied sample IDs alone do not prove independent physical ToF conversions, so review the original serial timestamps and actual ruler distances.
 
@@ -29,8 +26,45 @@ The read-only `code/scripts/capture_side_ranges.py` utility accepts `--firmware-
 ```bash
 cd code
 uv run --no-sync python scripts/calibrate_side_ranges.py \
-  --robot robot-01 --input /path/to/labeled-side-ranges.jsonl
+  --robot robot-01 --input /path/to/labeled-side-ranges.jsonl \
+  --output config/local.side-range-candidate.robot-01.json
 ```
+
+### Measured artifact handoff
+
+Use a fresh filename for each candidate; the command's output path is an
+example because `--output` replaces any file already at that path.
+The separate `--output` file is a **candidate report**, not a runtime
+calibration. Keep it and the original capture as private evidence. Do not point
+`side_calibration` at the candidate or promote it by renaming its threshold.
+
+After independently reviewing the assembled robot's measurements, prepare a
+separate `SideRangeCalibration` JSON record: `schema_version` is `1`, `robot_id`
+must match the selected robot's `id`, and `head_device_id` must match its
+`device_id` when one is configured. Use the reviewed integer
+`side_near_threshold_mm` (35–1000 mm) and a future timezone-aware `expires_at`.
+Set `measured` to `true` **only for actually measured and reviewed evidence**.
+Save with the existing
+[`SideRangeCalibration.save(path)`](../../code/laptop/src/desk_robot/side_ranging.py)
+owner-only writer in a trusted directory. No candidate or example supplies
+this record for you.
+
+In the selected `[[robots]]` table of your private Mac TOML, leave the example
+disabled until that separate file is ready:
+
+```toml
+side_interactions_qualified = false
+side_calibration = "local.side-range.robot-01.json"
+```
+
+A relative `side_calibration` resolves against the TOML file's directory, not
+the shell's working directory. The TOML `side_near_threshold_mm` is optional:
+omit it to use the file's threshold; if set, it must match that threshold
+exactly. Only set `side_interactions_qualified = true` after checking the
+correct robot/head, reviewed threshold and expiry. If side observations stay
+inactive, check the path and the pet's `Side calibration rejected` status for
+an unreadable, mismatched or expired artifact; retain the guard and review the
+measurements again when the installation changes or the artifact expires.
 
 A camera/VLM may describe the triggered image but cannot claim a motor can safely turn or drive from these extra direction readings. Only channels 0..4 and the existing local verified WROOM safety guard are motion critical. No "motion certified" bit becomes true because the model noticed an object.
 
