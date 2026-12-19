@@ -1915,7 +1915,7 @@ def test_sense_face_discards_person_cues_received_during_body_fault():
     # body is unhealthy, and the HSM may see an event only for a good body.
     assert (
         "board->body_bridge_->TakePersonCue() &&\\n"
-        "                !body_unhealthy"
+        "                body_before_render.Fresh(uptime_ms) && !body_before_render.fault"
     ).replace("\\n", "\n") in face
     assert "Event(EventType::kPersonDetected)" in face
     # Do not regress to a fixed surprise response or stale cue timer.
@@ -4111,8 +4111,9 @@ int main() {
     )
 
 
-def test_sense_headless_face_task_skips_lvgl_and_null_status(tmp_path):
-    """Without an OLED, LVGL never initializes so FaceTask and StartNetwork must not use it."""
+@pytest.mark.parametrize("standard", ["c++11", "c++17"])
+def test_sense_headless_face_task_skips_lvgl_and_null_status(tmp_path, standard):
+    """Skip unavailable OLED work and paint the latest body status when it returns."""
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler unavailable")
@@ -4131,17 +4132,23 @@ def test_sense_headless_face_task_skips_lvgl_and_null_status(tmp_path):
     face_task_src = source.split("static void FaceTask(void* context) {", 1)[1].split(
         "bool ApplyFacePanelMode(", 1
     )[0]
+    body_poll_src = source.split("static void BodyPollTask(void* context) {", 1)[1].split(
+        "static void FaceTask(void* context) {", 1
+    )[0]
     harness = r"""
 #define CONFIG_DESK_ROBOT_CONTINUOUS_AUDIO_ENABLED 1
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include "face_speech_envelope.hpp"
+#include "face_presence.hpp"
 #define pdMS_TO_TICKS(x) (x)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
 struct DoneLoop {};
+struct DonePoll {};
 static int ticks = 0;
 static int frame_limit = 3;
 static desk_robot::SpeechLevelWindow level;
@@ -4154,7 +4161,8 @@ static int cue_drains = 0;
 static int toggle_calls = 0;
 static uint64_t mock_time_us = 10000000ULL;
 static int64_t esp_timer_get_time() { return static_cast<int64_t>(mock_time_us); }
-static void vTaskDelay(int) {
+static void vTaskDelay(int delay_ms) {
+    if (delay_ms == 300) throw DonePoll{};
     mock_time_us += 100000ULL;
     if (++ticks >= frame_limit) throw DoneLoop{};
 }
@@ -4164,7 +4172,7 @@ static bool lvgl_port_lock(int) {
     return render_available;
 }
 static void lvgl_port_unlock() {}
-namespace stackchan::behavior {
+namespace stackchan { namespace behavior {
 enum class EventType { kPersonDetected, kSpeakRequest, kSpeechFinished };
 enum class State { kIdle, kSleeping };
 struct Event { explicit Event(EventType, const char* = "") {} };
@@ -4179,33 +4187,52 @@ struct HsmBehavior {
 };
 inline bool isAwake(State s) { return s != State::kSleeping; }
 inline const char* MoodName(const char* m) { return m; }
-}
+} }
 namespace desk_robot {
 enum class CosmeticMood { kNone, kHappy };
-enum class FaceStatus { kNormal, kFaceUnavailable };
 enum class FacePanelMode { kOff, kDim, kSoftDim, kBright };
-struct FaceEyes { inline static int mouth_height = 0; bool visible = true; };
+struct FaceEyes { static int mouth_height; bool visible = true; };
+int FaceEyes::mouth_height = 0;
 struct FaceMoodMorph { int Step(uint32_t, const char*, bool, bool = true) { return 0; } };
 struct FaceEyeAnimator { FaceEyes Step(uint32_t, stackchan::behavior::Motion, bool, bool) { return {}; } };
-struct FacePanelFlushRecovery { void Retry(uint64_t) {} };
+struct FacePanelFlushRecovery {
+    uint64_t last_retry_ms = 0;
+    void Retry(uint64_t at_ms) { last_retry_ms = at_ms; }
+};
 struct LocalEyeDisplay {
-    void SetLocalStatus(FaceStatus) {}
+    FaceStatus status = FaceStatus::kFaceUnavailable;
+    uint64_t last_idle_update_ms = 0;
+    void SetLocalStatus(FaceStatus current) { status = current; }
     stackchan::behavior::Motion IdleMotionLocked(stackchan::behavior::Motion motion) const {
         return motion;
     }
     void ShowEyes(FaceEyes) {}
-    template <typename Fn> void UpdateIdlePower(uint64_t, bool, bool, Fn) {}
+    template <typename Fn>
+    void UpdateIdlePower(uint64_t at_ms, bool, bool, Fn) { last_idle_update_ms = at_ms; }
 };
 struct Bridge {
+    struct BodyInteraction { bool valid; bool fault; bool dock_lockout; };
+    BodyInteraction interaction{true, false, false};
+    BodyInteraction PollInteraction() const { return interaction; }
     bool TakePersonCue() { return false; }
-    CosmeticMood TakeCosmeticMoodCue() { ++cue_drains; return CosmeticMood::kHappy; }
+    CosmeticMood mood = CosmeticMood::kNone;
+    CosmeticMood TakeCosmeticMoodCue() {
+        ++cue_drains;
+        const auto value = mood;
+        mood = CosmeticMood::kNone;
+        return value;
+    }
 };
-inline FaceStatus SelectFaceStatus(bool, bool, bool, bool) { return FaceStatus::kNormal; }
-inline bool FaceStatusBlocksExpression(FaceStatus) { return false; }
 inline FaceEyes BlendMoodAperture(FaceEyes e, int) { return e; }
 inline const char* CosmeticMoodName(CosmeticMood) { return "happy"; }
 }
-struct Display { virtual ~Display() = default; void SetEmotion(const char*) {} };
+struct Display {
+    int happy_moods = 0;
+    virtual ~Display() = default;
+    void SetEmotion(const char* mood) {
+        if (std::strcmp(mood, "happy") == 0) ++happy_moods;
+    }
+};
 struct NoDisplay : Display {};
 enum DeviceState { kDeviceStateIdle, kDeviceStateListening, kDeviceStateSpeaking };
 enum AecMode { kAecOnDeviceSide };
@@ -4250,10 +4277,16 @@ struct DeskRobotSenseBoard {
     std::atomic<bool> audio_operator_muted_{false};
     SenseReferenceCodec* GetAudioCodec() { static SenseReferenceCodec c; return &c; }
     bool ApplyFacePanelMode(desk_robot::FacePanelMode) { return false; }
+    static void BodyPollTask(void* context) {""" + body_poll_src + r"""
     static void FaceTask(void* context) {""" + face_task_src + r"""
 };
+static DeskRobotSenseBoard* rendering_board = nullptr;
+static void poll_once() {
+    try { DeskRobotSenseBoard::BodyPollTask(rendering_board); } catch (const DonePoll&) {}
+}
 int main() {
     DeskRobotSenseBoard board;
+    rendering_board = &board;
     desk_robot::Bridge bridge;
     board.body_bridge_ = &bridge;
     try {
@@ -4281,20 +4314,69 @@ int main() {
     board.local_eye_display_ = &display;
     render_available = false;
     assert(frame(0, nullptr) == -1 && samples == 0 && lvgl_locks == 1);
+    assert(display.status == desk_robot::FaceStatus::kFaceUnavailable);
     render_available = true;
     assert(frame(200000, nullptr) == 3);
     assert(frame(200000, [] { ++mock_time_us; }) == 1);
     assert(frame(0, [] { level.Reset(); }) == 1);
     assert(frame(0, [] { is_speaking = false; }) == 0);
     assert(frame(0, nullptr) == 3);
+
+    using desk_robot::FaceStatus;
+    auto paint = [&](void (*change)()) {
+        ticks = 0;
+        is_speaking = false;
+        on_lock = change;
+        try { DeskRobotSenseBoard::FaceTask(&board); } catch (const DoneLoop&) {}
+        return display.status;
+    };
+    poll_once();
+    assert(paint(nullptr) == FaceStatus::kNormal);
+
+    // The body poll can commit while the other task is acquiring the OLED.
+    bridge.mood = desk_robot::CosmeticMood::kHappy;
+    const auto before_fault = cue_drains;
+    assert(paint([] {
+        rendering_board->body_bridge_->interaction = {true, true, false};
+        poll_once();
+    }) == FaceStatus::kBodyFault);
+    assert(cue_drains == before_fault + 1);
+    assert(board.no_display_.happy_moods == 0);
+    assert(paint([] {
+        rendering_board->body_bridge_->interaction = {true, false, false};
+        poll_once();
+    }) == FaceStatus::kNormal);
+    assert(board.no_display_.happy_moods == 0);  // Do not replay the suppressed cue.
+    bridge.mood = desk_robot::CosmeticMood::kHappy;
+    assert(paint(nullptr) == FaceStatus::kNormal);
+    assert(board.no_display_.happy_moods == 1);
+    assert(paint([] {
+        rendering_board->body_bridge_->interaction = {true, true, true};
+        poll_once();
+    }) == FaceStatus::kDockLock);
+
+    // Keep the existing inclusive age bound even across a 32-bit clock wrap.
+    bridge.interaction = {true, false, false};
+    mock_time_us = (UINT64_C(4294967296) - 1200) * 1000;
+    poll_once();
+    mock_time_us += 1200000;
+    assert(paint(nullptr) == FaceStatus::kNormal);
+    mock_time_us = (UINT64_C(4294967296) - 1200) * 1000;
+    poll_once();
+    mock_time_us += 1200000;
+    const auto expected_render_ms = mock_time_us / 1000 + 1;
+    assert(paint([] { mock_time_us += 1000; }) == FaceStatus::kBodyFault);
+    assert(display.last_idle_update_ms == expected_render_ms);
+    assert(board.panel_flush_recovery_.last_retry_ms == expected_render_ms);
 }
 """
     probe = tmp_path / "headless_face_task.cc"
     probe.write_text(harness)
     binary = tmp_path / "headless_face_task"
     subprocess.run(
-        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
-         "-I", str(HEAD / "sense"), str(probe), "-o", str(binary)],
+        [compiler, f"-std={standard}", "-Wall", "-Wextra", "-Werror", "-pedantic-errors",
+         "-I", str(HEAD / "sense"), "-I", str(HEAD / "overlay"),
+         str(probe), "-o", str(binary)],
         check=True, capture_output=True, text=True, env=native_cpp_env(), timeout=60,
     )
     subprocess.run(
