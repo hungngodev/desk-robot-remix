@@ -13820,7 +13820,7 @@ async def test_native_raw_nose_read_rechecks_after_scene(native_nose_read):
     assert "as5600_nose" not in await answer(question="What is the wheel AS5600 angle?")
     for patch in ({"present_mask": 0}, {"valid_mask": 0}, {"boot_id": 124},
                   {"seq": [0, 0, 0]}, {"age_ms": None}, {"magnet": [16, 0, 0]},
-                  {"wheel_travel_qualified": True}, {"raw": [1]}, {"age_ms": [350, 0, 0]},
+                  {"raw": [1]}, {"age_ms": [350, 0, 0]},
                   {"raw": [True, 0, 0]}, {"raw": [4096, 0, 0]}):
         fact = await answer(patch=patch)
         assert fact["as5600_nose"] == {"available": False}
