@@ -764,6 +764,54 @@ async def test_save_timing_preserves_fleet_history(fleet, tmp_path, monkeypatch,
         await pet.close()
 
 
+@pytest.mark.parametrize("recovered_count", [31, 32])
+@pytest.mark.parametrize("recovery", ["engagement", "idle"])
+async def test_fleet_restart_preserves_live_backoff_after_recovered_pairs(
+    fleet, tmp_path, monkeypatch, recovered_count, recovery,
+):
+    now = 31_000.0  # Allow even a full fleet streak to decay before the live pair.
+    monkeypatch.setattr("desk_robot.pet.time", SimpleNamespace(
+        monotonic=lambda: now, time=lambda: 10_000 + now,
+    ))
+    fleet.mode = "hardware"  # Select on-disk state; there are no devices in this test.
+    fleet.memory_dir = tmp_path
+    pet = PetController(fleet, {}, None, None, None)
+    ids = [robot.id for robot in fleet.robots]
+    kinds = ("activity_reconsideration", "candy", "hand", "key",
+             "object", "person", "scene", "whistle")
+    earlier_pairs = [(rid, category) for rid in ids[:-1] for category in kinds]
+    assert len(earlier_pairs) == 32
+
+    try:
+        tracker = pet.proactive_bids
+        for index, (rid, category) in enumerate(earlier_pairs[:recovered_count]):
+            stamp = 100.0 + 400.0 * index
+            tracker.record_decline(rid, category, stamp)
+            if recovery == "engagement":
+                assert tracker.record_engagement(rid, category)
+                assert tracker.streak(rid, category) == 0
+        owner = ids[-1]
+        tracker.record_decline(owner, "person", now - 300)
+        assert tracker.record_decline(owner, "person", now) == 240
+        assert tracker.blocked_reason(owner, "person", now) == "proactive_bid_backoff"
+        pet._write_fleet_cooldowns_sync(*pet._build_fleet_cooldown_payload())
+    finally:
+        await pet.close()
+
+    now += 30
+    restarted = PetController(fleet, {}, None, None, None)
+    try:
+        restored = restarted.proactive_bids
+        assert restored._fleet_streak == 2
+        assert restored.blocked_reason(ids[0], "person", now) == "proactive_fleet_backoff"
+        assert restored.blocked_reason(owner, "person", now) == "proactive_bid_backoff"
+        assert restored.streak(owner, "person") == 2
+        assert restored.blocked_reason(owner, "person", now + 210) is None
+        assert restored.record_decline(owner, "person", now + 210) == 480
+    finally:
+        await restarted.close()
+
+
 @pytest.mark.asyncio
 async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
     fleet, tmp_path, monkeypatch,

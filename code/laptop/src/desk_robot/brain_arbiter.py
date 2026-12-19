@@ -518,9 +518,11 @@ class ProactiveBidTracker:
             return {}
         max_idle = self._idle_decay_interval_s * 5.0
         pets: list[dict[str, object]] = []
-        for (robot_id, category), streak in sorted(self._streaks.items())[:32]:
+        for (robot_id, category), streak in sorted(self._streaks.items()):
             if streak <= 0:
                 continue
+            if len(pets) == 32:
+                break
             until = self._blocked_until.get((robot_id, category), -math.inf)
             rem = max(0.0, until - mono_now) if math.isfinite(until) else 0.0
             last_pen = self._last_penalty_at.get((robot_id, category), mono_now)
@@ -528,6 +530,9 @@ class ProactiveBidTracker:
                 min(max(0.0, mono_now - last_pen), max_idle)
                 if math.isfinite(last_pen) else 0.0
             )
+            # Unpolled pairs can still have a positive streak that import would clear.
+            if idle_elapsed // self._idle_decay_interval_s >= streak:
+                continue
             pets.append({
                 "robot_id": robot_id[:40],
                 "category": category[:40],
