@@ -2156,3 +2156,289 @@ async def test_target_conditioned_viewpoint_ranking_in_spatial_runtime(
         assert candy_search is not None and candy_search.viewpoint_id == "z-west"
     finally:
         await rt.close()
+
+
+async def test_request_local_viewpoint_cursor_advances_only_after_verified_negative(
+    settings, tmp_path, monkeypatch,
+):
+    """#1158: request-local inspected poses skip aliases and reset on new turn/epoch."""
+    from desk_robot.runtime import Runtime
+
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    rt = Runtime(settings)
+    head = SpatialHead("robot-01")
+    try:
+        base_us = rt.spatial.now_us()
+        monkeypatch.setattr(rt.spatial, "now_us", lambda: base_us)
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        rt.spatial.max_search_attempts = 10
+        st = rt.spatial.state("robot-01")
+        for vid, cell, heading, prio in (
+            ("vp-a", (3, 2), 0, 0),
+            ("vp-a-alias", (3, 2), 0, 1),
+            ("vp-b", (4, 2), 0, 2),
+        ):
+            rt.spatial.register_viewpoint(
+                "robot-01",
+                SearchViewpoint(
+                    robot_id="robot-01", origin_id=st.origin_id, epoch=st.epoch,
+                    anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                    viewpoint_id=vid, cell=cell, heading=heading, priority=prio,
+                    previously_reachable=True, inspected_in_request=False,
+                ),
+            )
+        assert rt.spatial.record_object_sighting(
+            "robot-01",
+            ObjectEvidence(
+                robot_id="robot-01", label="key", source="camera_seen",
+                seen_at_wall_s=time.time() - 4.0,
+                receipt_us=base_us - 3_000_000, captured_us=base_us - 3_000_000,
+                origin_id=st.origin_id, epoch=st.epoch,
+                anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                camera_boot=st.camera_boot, host_boot_id=rt.spatial.host_boot_id,
+                camera_grant=settings.camera_consent_generation,
+                frame_seq=1, floor_mm=(200, 50),
+                projection_qualified=True, confidence=0.9,
+            ),
+        )
+        # First proposal selects vp-a.
+        r1, _, s1 = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="key",
+            session_id="s1", turn_id="t1", now_us=base_us,
+        )
+        assert r1.status == "planned" and s1 is not None and s1.viewpoint_id == "vp-a"
+
+        # Mismatched owner/pose tokens do not mark vp-a inspected.
+        common = dict(
+            label="key", session_id="s1", turn_id="t1", viewpoint_id="vp-a",
+            cell=(3, 2), heading=0, expected_epoch=st.epoch,
+            expected_origin_id=st.origin_id, expected_anchor_id=st.anchor_id,
+            expected_calibration_id=st.calibration_id,
+            expected_camera_boot=st.camera_boot,
+            expected_camera_grant=settings.camera_consent_generation,
+        )
+        assert rt.spatial.record_viewpoint_inspected(
+            "robot-01", **{**common, "expected_epoch": st.epoch + 1},
+        ) is False
+        assert rt.spatial.record_viewpoint_inspected(
+            "robot-01", **{**common, "expected_camera_boot": st.camera_boot + 1},
+        ) is False
+        assert rt.spatial.record_viewpoint_inspected(
+            "robot-01", **{**common, "cell": (4, 2)},
+        ) is False
+        _, _, still_a = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="key",
+            session_id="s1", turn_id="t1", now_us=base_us,
+        )
+        assert still_a is not None and still_a.viewpoint_id == "vp-a"
+
+        # Verified negative at vp-a skips both vp-a and vp-a-alias -> proposes vp-b.
+        assert rt.spatial.record_viewpoint_inspected("robot-01", **common) is True
+        r2, _, s2 = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="key",
+            session_id="s1", turn_id="t1", now_us=base_us,
+        )
+        assert r2.status == "planned" and s2 is not None and s2.viewpoint_id == "vp-b"
+
+        # New turn does not inherit coverage from t1.
+        r_new_turn, _, s_new_turn = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="key",
+            session_id="s1", turn_id="t2", now_us=base_us,
+        )
+        assert r_new_turn.status == "planned" and s_new_turn is not None
+        assert s_new_turn.viewpoint_id == "vp-a"
+
+        # Marking vp-b inspected exhausts s1/t1.
+        assert rt.spatial.record_viewpoint_inspected(
+            "robot-01", **{**common, "viewpoint_id": "vp-b", "cell": (4, 2)},
+        ) is True
+        r_done, _, s_done = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="key",
+            session_id="s1", turn_id="t1", now_us=base_us,
+        )
+        assert r_done.status == "rejected" and s_done is not None
+        assert s_done.reason == "no_reachable_uninspected_viewpoint"
+
+        # Invalidation clears inspected_viewpoints.
+        rt.spatial.invalidate_robot("robot-01", reason="pickup")
+        assert st.inspected_viewpoints == {}
+    finally:
+        rt.spatial.close()
+        await rt.close()
+
+
+async def test_controller_navigate_advances_cursor_on_admitted_negative(
+    settings, tmp_path,
+):
+    """#1158: Coordinator.navigate advances cursor only after admitted camera_not_seen."""
+    from desk_robot.runtime import Runtime
+
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    robot = settings.robots[0]
+    robot.motion_enabled = True
+    robot.spatial_navigation_qualified = True
+    robot.object_detector_qualified = True
+    rt = Runtime(settings)
+    head = SpatialHead("robot-01")
+    rt.coordinator.heads["robot-01"] = head
+    rt.coordinator.set_voice_state(monitor_enforced=False, monitor_ready=True)
+    async def empty_detect(_jpeg: bytes, _target: str):
+        return []
+
+    async def fail_detect(_jpeg: bytes, _target: str):
+        raise RuntimeError("detector error")
+
+    rt.coordinator.vision.detect = fail_detect
+    try:
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        st = rt.spatial.state("robot-01")
+        for vid, cell, prio in (("vp-a", (2, 2), 0), ("vp-b", (3, 2), 1)):
+            rt.spatial.register_viewpoint(
+                "robot-01",
+                SearchViewpoint(
+                    robot_id="robot-01", origin_id=st.origin_id, epoch=st.epoch,
+                    anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                    viewpoint_id=vid, cell=cell, heading=0, priority=prio,
+                    previously_reachable=True, inspected_in_request=False,
+                ),
+            )
+        base_us = rt.spatial.now_us()
+        assert rt.spatial.record_object_sighting(
+            "robot-01",
+            ObjectEvidence(
+                robot_id="robot-01", label="key", source="camera_seen",
+                seen_at_wall_s=time.time() - 4.0,
+                receipt_us=base_us - 3_000_000, captured_us=base_us - 3_000_000,
+                origin_id=st.origin_id, epoch=st.epoch,
+                anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                camera_boot=st.camera_boot, host_boot_id=rt.spatial.host_boot_id,
+                camera_grant=settings.camera_consent_generation,
+                frame_seq=1, floor_mm=(200, 50),
+                projection_qualified=True, confidence=0.9,
+            ),
+        )
+        await rt.coordinator.operator_arm("robot-01")
+        # Failed detection must NOT mark vp-a inspected.
+        j_fail = rt.coordinator.navigate(
+            "robot-01", label="key", start=(2, 2), heading=0,
+            session_id="s1", turn_id="t1",
+        )
+        await asyncio.wait_for(rt.coordinator.tasks[j_fail.id], timeout=5)
+        assert j_fail.result["search_viewpoint_id"] == "vp-a"
+        assert ("s1", "t1", "key") not in st.inspected_viewpoints
+
+        # Definitive empty detection marks vp-a inspected.
+        rt.coordinator.vision.detect = empty_detect
+        await rt.coordinator.operator_arm("robot-01")
+        j1 = rt.coordinator.navigate(
+            "robot-01", label="key", start=(2, 2), heading=0,
+            session_id="s1", turn_id="t1",
+        )
+        await asyncio.wait_for(rt.coordinator.tasks[j1.id], timeout=5)
+        assert j1.result["search_viewpoint_id"] == "vp-a"
+        assert j1.result["search_exhausted"] is False
+        assert ((2, 2), 0) in st.inspected_viewpoints[("s1", "t1", "key")]
+
+        # Second navigate in same session/turn advances to vp-b and exhausts.
+        await rt.coordinator.operator_arm("robot-01")
+        j2 = rt.coordinator.navigate(
+            "robot-01", label="key", start=(2, 2), heading=0,
+            session_id="s1", turn_id="t1",
+        )
+        await asyncio.wait_for(rt.coordinator.tasks[j2.id], timeout=5)
+        assert j2.result["search_viewpoint_id"] == "vp-b"
+        assert j2.result["search_exhausted"] is True
+    finally:
+        rt.spatial.close()
+        await rt.close()
+
+
+async def test_plan_navigation_async_off_loop_and_queued_preemption_fence(
+    settings, tmp_path, monkeypatch,
+):
+    """#904: async planning runs off-loop and discards proposal on queued preemption."""
+    import threading
+
+    import desk_robot.spatial_runtime as spatial_mod
+    from desk_robot.runtime import Runtime
+
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    rt = Runtime(settings)
+    head = SpatialHead("robot-01")
+    entered = threading.Event()
+    release = threading.Event()
+    orig_compute = spatial_mod._compute_navigation_plan
+
+    def gated_compute(**kwargs):
+        entered.set()
+        release.wait(timeout=2.0)
+        return orig_compute(**kwargs)
+
+    try:
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        st = rt.spatial.state("robot-01")
+        rt.spatial.register_viewpoint(
+            "robot-01",
+            SearchViewpoint(
+                robot_id="robot-01", origin_id=st.origin_id, epoch=st.epoch,
+                anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                viewpoint_id="vp-a", cell=(3, 2), heading=0, priority=0,
+                previously_reachable=True, inspected_in_request=False,
+            ),
+        )
+        base_us = rt.spatial.now_us()
+        assert rt.spatial.record_object_sighting(
+            "robot-01",
+            ObjectEvidence(
+                robot_id="robot-01", label="key", source="camera_seen",
+                seen_at_wall_s=time.time() - 4.0,
+                receipt_us=base_us - 3_000_000, captured_us=base_us - 3_000_000,
+                origin_id=st.origin_id, epoch=st.epoch,
+                anchor_id=st.anchor_id, calibration_id=st.calibration_id,
+                camera_boot=st.camera_boot, host_boot_id=rt.spatial.host_boot_id,
+                camera_grant=settings.camera_consent_generation,
+                frame_seq=1, floor_mm=(200, 50),
+                projection_qualified=True, confidence=0.9,
+            ),
+        )
+        monkeypatch.setattr(spatial_mod, "_compute_navigation_plan", gated_compute)
+        loop = asyncio.get_running_loop()
+        plan_task = asyncio.create_task(
+            rt.spatial.plan_navigation_async(
+                "robot-01", start=(2, 2), heading=0, label="key",
+                session_id="s1", turn_id="t1", now_us=base_us,
+            ),
+        )
+        heartbeats = 0
+        for _ in range(20):
+            if entered.is_set() and heartbeats >= 2:
+                break
+            await asyncio.sleep(0.01)
+            heartbeats += 1
+        assert entered.is_set() and heartbeats >= 2
+
+        # Queue invalidation before releasing the worker; the post-completion yield
+        # must process it and discard the stale proposal without counting an attempt.
+        loop.call_soon(
+            lambda: rt.spatial.invalidate_robot("robot-01", reason="stop_preempt"),
+        )
+        release.set()
+        route, _, search = await plan_task
+        assert route.status == "rejected" and route.reason == "request_invalidated"
+        assert search is None
+        assert st.search_attempts == {}
+
+        # Fresh epoch recovers cleanly.
+        monkeypatch.setattr(spatial_mod, "_compute_navigation_plan", orig_compute)
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        fresh_route, _, _ = await rt.spatial.plan_navigation_async(
+            "robot-01", start=(2, 2), heading=0, goal=(3, 2),
+        )
+        assert fresh_route.status == "planned"
+    finally:
+        release.set()
+        rt.spatial.close()
+        await rt.close()

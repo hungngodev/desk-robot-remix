@@ -2829,6 +2829,8 @@ class Coordinator:
         goal_heading: int | None = None,
         start: tuple[int, int] | None = None,
         heading: int | None = None,
+        session_id: str = "operator-session",
+        turn_id: str = "operator-turn",
     ) -> Job:
         """Execute a bounded, revalidated route proposal through Coordinator."""
         self._require_navigation_qualification(robot_id)
@@ -2869,6 +2871,8 @@ class Coordinator:
                     requested_heading=heading,
                     camera_grant=camera_grant,
                     memory_grant=memory_grant,
+                    session_id=session_id,
+                    turn_id=turn_id,
                     target=None,
                     search=None,
                 ),
@@ -2883,6 +2887,8 @@ class Coordinator:
             goal=goal,
             label=label,
             goal_heading=goal_heading,
+            session_id=session_id,
+            turn_id=turn_id,
         )
         if route.status != "planned" or route.may_execute is not False or not route.cells:
             raise OperationError(f"Navigation refused: {route.reason}")
@@ -2906,6 +2912,8 @@ class Coordinator:
                 label=label,
                 camera_grant=camera_grant,
                 memory_grant=memory_grant,
+                session_id=session_id,
+                turn_id=turn_id,
                 target=target,
                 search=search,
             ),
@@ -2925,6 +2933,8 @@ class Coordinator:
         requested_heading: int | None = None,
         camera_grant: int | None = None,
         memory_grant: int | None = None,
+        session_id: str = "operator-session",
+        turn_id: str = "operator-turn",
         target: ObjectTarget | None = None,
         search: ObjectSearchResult | None = None,
     ) -> dict:
@@ -3012,13 +3022,20 @@ class Coordinator:
                 raise OperationError(
                     "Navigation halted: requested start diverges from localized pose"
                 )
-            route, target, search = spatial.plan_navigation(
+            route, target, search = await spatial.plan_navigation_async(
                 job.robot_id,
                 start=observed_cell,
                 heading=observed_heading,
                 goal=goal,
                 label=label,
                 goal_heading=goal_heading,
+                session_id=session_id,
+                turn_id=turn_id,
+                extra_current=lambda: (
+                    self.voice_blocks_motion() is None
+                    and not self.dock_inhibited(job.robot_id)
+                    and spatial.state(job.robot_id).epoch == expected_epoch
+                ),
             )
             if route.status != "planned" or route.may_execute is not False or not route.cells:
                 raise OperationError(f"Navigation halted: {route.reason}")
@@ -3292,9 +3309,31 @@ class Coordinator:
                     or not 0 <= current_us - frame.captured_us <= DEFAULT_FRAME_FRESH_US):
                 return target_result("rejected", "frame_expired")
             if receipt.evidence is not None:
-                spatial.record_object_sighting(
+                admitted = spatial.record_object_sighting(
                     job.robot_id, receipt.evidence, stationary_bracket=bracket,
                 )
+                if (
+                    admitted is True
+                    and receipt.status == "camera_not_seen"
+                    and search is not None
+                    and search.status == "viewpoint_proposal"
+                    and search.viewpoint_id is not None
+                ):
+                    spatial.record_viewpoint_inspected(
+                        job.robot_id,
+                        label=label,
+                        session_id=route.session_id,
+                        turn_id=route.turn_id,
+                        viewpoint_id=search.viewpoint_id,
+                        cell=route.cells[-1],
+                        heading=cur_heading,
+                        expected_epoch=expected_epoch,
+                        expected_origin_id=route.origin_id,
+                        expected_anchor_id=route.anchor_id,
+                        expected_calibration_id=frame.calibration_id,
+                        expected_camera_boot=frame.camera_boot,
+                        expected_camera_grant=frame.camera_grant,
+                    )
             return target_result(receipt.status, receipt.reason)
         except asyncio.CancelledError:
             # A retired route must not invalidate a newer spatial anchor.
