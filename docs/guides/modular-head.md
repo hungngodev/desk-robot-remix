@@ -119,12 +119,18 @@ run this read-only test against the actual provisioned head, with its motors
 disconnected or safely on a stand:
 
 ```sh
-cd code
-uv run --no-sync python scripts/bench_head_camera.py \
-  --config config/local.toml --robot robot-01 --seconds 60 \
-  --stream --score-motion --require-audio-activity \
-  --report data/private/head_camera_trial.json
+(
+  cd code || exit 1
+  report_dir=$(umask 077; mktemp -d "${HOME:?}/desk-robot-head-bench.XXXXXX") || exit 1
+  uv run --no-sync python scripts/bench_head_camera.py \
+    --config config/local.toml --robot robot-01 --seconds 60 \
+    --stream --score-motion --require-audio-activity \
+    --report "$report_dir/head_camera_trial.json"
+)
 ```
+
+Each run writes to a fresh private directory in your home folder. Earlier
+reports remain untouched.
 
 For this **combined audio and camera** run, begin a consented Xiaozhi
 microphone session and ordinary audible speaker test during the camera window.

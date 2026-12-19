@@ -160,17 +160,32 @@ def test_documented_sense_bench_cli_and_private_report(
     script = f"scripts/{script}"
     guide = "docs/guides/modular-head.md" if combined else "code/firmware/head/sense/README.md"
     command = shell_block(guide, script)
-    # The real shell expands the documented arguments, but never starts uv.
-    result = subprocess.run(
-        ["bash", "-c", 'set -e\nuv() { printf "%s\\n" "$@"; }\n' + command],
-        cwd=tmp_path, capture_output=True, text=True, check=False, timeout=5,
-    )
-    assert result.returncode == 0, result.stderr
-    argv = result.stdout.splitlines()
-    assert argv[:3] == ["run", "--no-sync", "python"]
-    assert argv[3] == script
+    home = tmp_path / "test home"
+    home.mkdir()
+    legacy_report = code / "data/private/head_camera_trial.json"
+    if combined:
+        # An existing public legacy parent and report must not affect a new run.
+        legacy_report.parent.mkdir(parents=True)
+        legacy_report.parent.chmod(0o777)
+        legacy_report.write_text("keep previous report")
+
+    def run(working_home, suffix=""):
+        # The real shell expands the documented arguments, but never starts uv.
+        return subprocess.run(
+            ["bash", "-c", 'uv() { printf "%s\n" "$@"; }\n' + command + suffix],
+            cwd=tmp_path, env={**os.environ, "HOME": str(working_home)},
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+
+    def parse(result):
+        assert result.returncode == 0, result.stderr
+        argv = result.stdout.splitlines()
+        assert argv[:3] == ["run", "--no-sync", "python"]
+        assert argv[3] == script
+        return parse_documented_python_command(script, argv[4:], monkeypatch)
+
     monkeypatch.chdir(code)
-    module, parsed = parse_documented_python_command(script, argv[4:], monkeypatch)
+    module, parsed = parse(run(home))
     assert parsed["robot"] == "robot-01"
     assert parsed["config"] == Path("config/local.toml")
     assert parsed["seconds"] == seconds
@@ -183,9 +198,34 @@ def test_documented_sense_bench_cli_and_private_report(
     report = parsed["report"]
     # Exercise the actual privacy guard, not merely argparse acceptance.
     module.preflight_private_report(report)
-    assert report == Path("data/private") / filename
     assert report.parent.stat().st_mode & 0o777 == 0o700
     assert not report.exists()
+    if combined:
+        assert report.parent.parent == home
+        assert report.name == filename
+        module.save_private_report(report, {"inert_run": 1})
+        saved = report.read_bytes()
+
+        _, retry = parse(run(home))
+        next_report = retry.pop("report")
+        assert retry == {name: value for name, value in parsed.items() if name != "report"}
+        assert next_report.parent.parent == home
+        assert next_report.name == filename
+        assert next_report.parent != report.parent
+        assert next_report.parent.stat().st_mode & 0o777 == 0o700
+        module.save_private_report(next_report, {"inert_run": 2})
+        assert report.read_bytes() == saved
+        assert legacy_report.read_text() == "keep previous report"
+        assert legacy_report.parent.stat().st_mode & 0o777 == 0o777
+
+        sentinel = (
+            '\nstatus=$?\nprintf "outer shell survived: %s\\n" "$status"\nexit "$status"\n'
+        )
+        failed = run(tmp_path / "missing-home", sentinel)
+        assert failed.returncode == 1
+        assert failed.stdout == "outer shell survived: 1\n"
+    else:
+        assert report == Path("data/private") / filename
     with pytest.raises(ValueError, match="parent traversal"):
         module.preflight_private_report(Path("../docs/records/reports") / filename)
 
