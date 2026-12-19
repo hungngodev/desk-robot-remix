@@ -100,10 +100,9 @@ The repository also provides an optional **read-only** capture helper which
 polls the existing authenticated Mac WROOM status route and refuses moving
 wheels, wrong robot identity, stale acquisitions and rebooted WROOM epochs.
 The operator must physically establish each labeled condition when prompted;
-the helper never moves or arms the robot. From `code/`, after configuring the
-private API token through [Local AI setup](local-ai.md). Use the actual coordinator
-URL (default port 8765, not the capture helper's historical 8008 default) and
-its operator bearer environment name, not the model tool credential. Keep
+the helper never moves or arms the robot. From `code/`, use the operator
+bearer configured through [Local AI setup](local-ai.md), not the model tool
+credential. The default coordinator URL is `http://127.0.0.1:8765`. Keep
 actuator power disconnected for these hand-applied trials. Save the trial in a
 new ignored private directory/file, and substitute the actual flashed firmware
 SHA, mount identity and robot ID:
