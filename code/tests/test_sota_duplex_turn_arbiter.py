@@ -1,7 +1,7 @@
 """Deterministic integration & unit tests for Wave C full-duplex turn arbitration.
 
 Covers RFCs #210, #211, #214, #215, #220 (software), #227, #232, #233 (software), #234.
-No real hardware, audio devices, or network calls.
+No real hardware, audio devices, or external network calls.
 """
 from __future__ import annotations
 
@@ -1115,6 +1115,97 @@ def _model_socket(native, events):
             return reader()
 
     return ModelSocket()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_failed", [False, True])
+async def test_mac_session_after_native_response_finishes(monkeypatch, stop_failed):
+    from aiohttp.test_utils import TestClient as BridgeClient
+    from aiohttp.test_utils import TestServer
+
+    native, bridge = _load_native(monkeypatch, bridge=_load_bridge(monkeypatch))
+    session, conn, packets = _make_overlap_test_session(native, bridge)
+    conn.client_is_speaking = conn.calling = False
+    session._pet_autonomy_enabled = True
+    peer = SimpleNamespace(
+        device_id="mac-02",
+        client_is_speaking=False,
+        calling=False,
+        tts=SimpleNamespace(tts_text_queue=Queue(), tts_audio_queue=Queue()),
+    )
+    bridge.register(peer)
+    stop_entered, release_stop, drained = (asyncio.Event() for _ in range(3))
+
+    async def head_send(packet):
+        if isinstance(packet, str) and json.loads(packet)["state"] == "stop":
+            stop_entered.set()
+            await release_stop.wait()
+            if stop_failed:
+                raise OSError("synthetic head STOP failed")
+        packets.append(packet)
+
+    conn.websocket.send = head_send
+    original_get = session.outgoing.get
+
+    async def get_outgoing():
+        if session.outgoing.empty():
+            drained.set()
+        return await original_get()
+
+    monkeypatch.setattr(session.outgoing, "get", get_outgoing)
+    monkeypatch.setitem(sys.modules, "opuslib_next", SimpleNamespace(
+        Encoder=lambda *_: SimpleNamespace(encode=lambda *_: b"synthetic-opus"),
+        APPLICATION_AUDIO="audio",
+    ))
+
+    async def model(*events):
+        session._socket = _model_socket(native, events)
+        await session._receive_model()
+
+    credentials = {"Authorization": "Bearer " + "s" * 40}
+    request = {"enabled": True, "device_ids": [peer.device_id], "lease_id": "a" * 32}
+    async with BridgeClient(TestServer(bridge.create_app())) as client:
+        async def grant():
+            async with client.post("/session", headers=credentials, json=request) as result:
+                if result.ok:
+                    return result.status, await result.json()
+                return result.status, await result.text()
+
+        await model({"type": "response.created", "response_id": "native", "epoch": 0})
+        assert (await grant())[0] == 409  # Active model generation, no PCM yet.
+        done = {"type": "response.done", "response_id": "native"}
+        await model(_pcm16_delta_event("native"), done, _pcm16_delta_event("native"), done)
+        assert session.wire.response_id == "native" and not session.wire.accept_output
+        assert session.model_chunks == 1 and session.outgoing.qsize() == 2
+        assert (await grant())[0] == 409  # Terminal event arrived, host queue still owns bytes.
+        player = asyncio.create_task(session._play())
+        try:
+            await asyncio.wait_for(stop_entered.wait(), 1)
+            assert native._output_owner == conn.device_id and session.outgoing.empty()
+            assert (await grant())[0] == 409  # Queue consumed, STOP still on the wire.
+            release_stop.set()
+            if stop_failed:
+                with pytest.raises(OSError, match="synthetic head STOP failed"):
+                    await asyncio.wait_for(player, 1)
+                await session._shutdown()
+                assert native._output_owner_unverified == conn.device_id
+                assert (await grant())[0] == 409
+            else:
+                await asyncio.wait_for(drained.wait(), 1)
+                assert native._output_owner is None and not conn.client_is_speaking
+                assert session.wire.response_id == "native"  # Historical identity is not ownership.
+                status, receipt = await grant()
+                assert status == 200, receipt
+                assert receipt["enabled"] and receipt["lease_id"] == request["lease_id"]
+                assert [json.loads(p)["state"] for p in packets if isinstance(p, str)] == [
+                    "start", "stop",
+                ]
+                assert any(isinstance(p, bytes) for p in packets)
+        finally:
+            release_stop.set()
+            player.cancel()
+            await asyncio.gather(player, return_exceptions=True)
 
 
 async def _drive_overlap_utterance(session, *, frames=1):
