@@ -315,6 +315,25 @@ def evaluate(model: str, demand: dict, *, tray_mm=None,
 
 
 def main():
+    def parse_terminal_roles(raw: str) -> dict[str, str]:
+        def role_object(pairs: list[tuple[str, object]]) -> dict[str, str]:
+            roles: dict[str, str] = {}
+            for pin, role in pairs:
+                if pin in roles:
+                    raise argparse.ArgumentTypeError("terminal roles contain a repeated field")
+                if not pin.strip() or not isinstance(role, str) or not role.strip():
+                    raise argparse.ArgumentTypeError("terminal roles require nonblank strings")
+                roles[pin] = role
+            return roles
+
+        try:
+            roles = json.loads(raw, object_pairs_hook=role_object)
+        except json.JSONDecodeError as exc:
+            raise argparse.ArgumentTypeError("expected valid JSON for terminal roles") from exc
+        if not isinstance(roles, dict) or not roles:
+            raise argparse.ArgumentTypeError("terminal roles must be a nonempty JSON object")
+        return roles
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--peak-5v-a", required=True, type=float)
     parser.add_argument("--continuous-5v-a", required=True, type=float)
@@ -322,8 +341,14 @@ def main():
     parser.add_argument("--tray-width-mm", type=float)
     parser.add_argument("--tray-height-mm", type=float)
     parser.add_argument("--expected-connector")
-    parser.add_argument("--expected-terminal-roles", type=json.loads)
+    parser.add_argument("--expected-terminal-roles", type=parse_terminal_roles)
     args = parser.parse_args()
+    connector = args.expected_connector
+    roles = args.expected_terminal_roles
+    if (connector is None) != (roles is None) or (connector is not None and not connector.strip()):
+        parser.error(
+            "provide a nonblank --expected-connector and --expected-terminal-roles together"
+        )
     sizing = runpy.run_path(
         str(Path(__file__).with_name("power_preflight.py")))
     demand = sizing["size_5v_supply"](
@@ -341,8 +366,7 @@ def main():
         "sizing": demand,
         "candidates": [evaluate(
             name, demand, tray_mm=tray,
-            expected_connector=args.expected_connector,
-            expected_terminal_roles=args.expected_terminal_roles,
+            expected_connector=connector, expected_terminal_roles=roles,
         ) for name in _PACKS],
     }, indent=2))
 
