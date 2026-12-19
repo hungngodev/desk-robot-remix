@@ -848,6 +848,64 @@ async def test_proactive_recall_limits_yesterday_to_dated_episodes(
         await pet.close()
 
 
+def test_proactive_recall_respects_speech_requested_by_the_question(
+    settings, tokens, monkeypatch,
+):
+    from datetime import datetime
+    from functools import partial
+
+    settings.voice_memory_tools_enabled = True
+    settings.fleet_text_sharing_enabled = True
+    robot, peer = (pet.id for pet in settings.robots)
+    now = datetime(2026, 6, 15, 12).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
+    since, _ = yesterday_local_window(now)
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings), headers=headers) as client:
+        runtime = client.app.state.runtime
+        for event, summary, kind, source, stamp in (
+            ("spoken", "Recorder bag", "heard_human", robot, now - 40),
+            ("reply", "Recorder practice", "own_utterance", robot, now - 30),
+            ("peer", "Recorder strap", "peer_utterance", peer, now - 20),
+            ("yesterday", "Recorder rehearsal", "heard_human", robot, since + 1),
+            ("scene", "Recorder basket", "object", robot, now - 10),
+            ("only-scene", "A ukulele on the shelf", "object", robot, now - 8),
+        ):
+            assert runtime.memory.remember(
+                robot, event, summary, kind=kind, source_robot=source,
+                witnessed=source == robot, observed_at=stamp,
+            )
+        assert runtime.memory.set_core_fact(robot, "recorder", "Baroque recorder")
+        assert runtime.memory.set_core_fact(robot, "ukulele", "Soprano ukulele")
+
+        for question, allowed, core in (
+            ("What did I say about the recorder?", {"spoken", "yesterday"}, None),
+            ("What did I say?", {"spoken", "yesterday"}, None),
+            ("What did I say about?", set(), None),
+            (
+                "What did we discuss about the recorder?",
+                {"spoken", "reply", "peer", "yesterday"}, None,
+            ),
+            ("What did we discuss about the strap?", {"peer"}, None),
+            ("What did I say about the recorder yesterday?", {"yesterday"}, None),
+            ("What did I say about the ukulele?", set(), None),
+            ("Do you remember the ukulele?", {"only-scene"},
+             {"slot": "ukulele", "value": "Soprano ukulele"}),
+        ):
+            response = client.get(f"/v1/pet/{robot}/voice-context", params={"query": question})
+            assert response.status_code == 200
+            receipt = client.portal.call(partial(
+                execute_extended_proactive_tool, runtime.pet, robot, "memory_recall",
+                query_hint=question,
+            ))["data"]["memory_recall"]
+            voice = response.json()
+            assert {e["event_id"] for e in voice["memories"]} == allowed, question
+            assert {e["event_id"] for e in receipt["episodes"]} <= allowed, question
+            assert len(receipt["episodes"]) == min(len(allowed), 3), question
+            assert voice["selected_core_fact"] == receipt["selected_core_fact"] == core, question
+            assert voice["matched"] is receipt["matched"] is bool(allowed or core), question
+
+
 def test_mmr_diversity_search_and_curated_fact_matching(tmp_path):
     store = MemoryStore(tmp_path / "private", ["robot-01"])
     for idx in range(4):
