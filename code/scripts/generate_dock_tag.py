@@ -234,9 +234,11 @@ def save_or_verify(
     _reject_dock_tag_output_aliases(output)
     if verify and overwrite:
         raise ValueError("Verification cannot overwrite the source artifact")
-    expected = build_svg(dock_id, marker_id, scad=scad, assignments=assignments)
+    expected = build_svg(
+        dock_id, marker_id, scad=scad, assignments=assignments,
+    ).encode("utf-8")
     if verify:
-        if output.read_text(encoding="utf-8") != expected:
+        if output.read_bytes() != expected:
             raise ValueError("Dock tag changed, wrong marker ID or stale SCAD revision")
         return
     if output.exists() and not overwrite:
@@ -245,7 +247,7 @@ def save_or_verify(
     path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            "w", encoding="utf-8", dir=output.parent,
+            "wb", dir=output.parent,
             prefix=".dock-tag-", suffix=".svg", delete=False,
         ) as staged:
             path = Path(staged.name)

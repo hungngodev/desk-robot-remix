@@ -74,7 +74,34 @@ def test_dock_tag_cli_generate_and_verify(tmp_path, monkeypatch, capsys, real_vi
         module.main()
         captured = capsys.readouterr()
         assert "SVG source geometry verified" in captured.out and not captured.err
-        assert output.read_text(encoding="utf-8") == module.build_svg(1, 12)
+        assert output.read_bytes() == module.build_svg(1, 12).encode("utf-8")
+
+
+@pytest.mark.parametrize("line_ending", [b"\r\n", b"\r"], ids=["crlf", "cr"])
+def test_dock_tag_cli_verifies_exact_bytes(tmp_path, monkeypatch, capsys, line_ending):
+    module = source()
+    monkeypatch.setattr(module, "marker_bits", synthetic_bits)
+    output = tmp_path / "tag.svg"
+    argv = [SCRIPT.name, "--dock-id", "1", "--marker-id", "12", "--output", str(output)]
+    monkeypatch.setattr(sys, "argv", argv)
+    module.main()
+    canonical = output.read_bytes()
+    assert canonical.endswith(b"\n")
+    edited = canonical.replace(b"\n", line_ending)
+    output.write_bytes(edited)
+    capsys.readouterr()
+
+    monkeypatch.setattr(sys, "argv", [*argv, "--verify"])
+    with pytest.raises(SystemExit) as failure:
+        module.main()
+    captured = capsys.readouterr()
+    assert failure.value.code == 2
+    assert "stale SCAD" in captured.err and not captured.out
+    assert output.read_bytes() == edited
+
+    monkeypatch.setattr(sys, "argv", [*argv, "--overwrite"])
+    module.main()
+    assert output.read_bytes() == canonical
 
 
 def svg_rectangles(document):
