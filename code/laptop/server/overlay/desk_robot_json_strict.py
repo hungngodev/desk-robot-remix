@@ -32,10 +32,18 @@ def unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number: {token}")
+    return value
+
+
 def loads_strict(raw: str | bytes | bytearray) -> Any:
-    """Parse JSON while rejecting duplicate keys and non-finite constants."""
+    """Reject duplicate keys, non-finite constants and float overflow."""
     return json.loads(
         raw,
         object_pairs_hook=unique_json_pairs,
         parse_constant=reject_nonfinite_json,
+        parse_float=_parse_finite_float,
     )

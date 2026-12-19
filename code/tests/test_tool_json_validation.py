@@ -1,11 +1,56 @@
 import importlib.util
 import json
 import sys
+from decimal import Decimal
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
+from desk_robot.json_strict import loads_strict
+
+
+@pytest.fixture(scope="module", params=["mac", "overlay"])
+def strict_json_loader(request):
+    if request.param == "mac":
+        return loads_strict
+    path = Path(__file__).resolve().parents[1] / "laptop/server/overlay/desk_robot_json_strict.py"
+    spec = importlib.util.spec_from_file_location("desk_robot_json_strict", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.loads_strict
+
+
+@pytest.mark.parametrize(("token", "expected"), [
+    ("1.25", 1.25),
+    ("6.25e-20", 6.25e-20),
+    ("1.7976931348623157e308", sys.float_info.max),
+    ("-1.7976931348623157e308", -sys.float_info.max),
+])
+def test_shared_strict_json_loaders_keep_finite_floats(strict_json_loader, token, expected):
+    result = strict_json_loader(f'{{"nested":[{token}]}}')
+    assert result == {"nested": [expected]}
+    assert type(result["nested"][0]) is float
+
+
+@pytest.mark.parametrize("token", ["1e400", "-1e400", "1.7976931348623159e308",
+                                  "NaN", "Infinity", "-Infinity"])
+def test_shared_strict_json_loaders_reject_nonfinite_floats(strict_json_loader, token):
+    with pytest.raises(ValueError, match="Non-finite JSON"):
+        strict_json_loader(f'{{"nested":[{token}]}}')
+
+
+def test_shared_strict_json_loaders_still_reject_duplicate_fields(strict_json_loader):
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        strict_json_loader('{"nested":{"reading":1.25,"reading":2.5}}')
+
+
+def test_mac_strict_json_preserves_custom_float_parser_and_integers():
+    integer = 10**400
+    result = loads_strict(f'{{"reading":1e400,"count":{integer}}}', parse_float=Decimal)
+    assert result == {"reading": Decimal("1e400"), "count": integer}
+    assert type(result["reading"]) is Decimal
+    assert type(result["count"]) is int
 
 
 @pytest.fixture
