@@ -788,7 +788,8 @@ def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings,
             now=t0 + 0.32,
         )
 
-    # Hardware mode keeps stationary projection fail-closed until physical release approval.
+    # Hardware mode derives projection admission from measured calibration and explicit
+    # live bracket evidence instead of strict_physical_release_approved (#1144).
     hw_settings = SimpleNamespace(
         mode="hardware",
         robots=[SimpleNamespace(id="robot-01")],
@@ -798,6 +799,36 @@ def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings,
         strict_physical_release_approved=False,
     )
     hw_spatial = SpatialRuntime(hw_settings, store)
+    hw_spatial.bind_qualified_grid(
+        "robot-01",
+        body_boot=5, origin_id="9", anchor_id="tag-1",
+        calibration_id=cal.calibration_id, camera_boot=17,
+        width=8, height=8, envelope=env, ttl_us=5_000_000,
+        anchored=True, map_to_odom=map_to_odom,
+    )
+    hw_fence = hw_spatial.state("robot-01").pose_fence
+    hw_before = hw_fence.observe(
+        {
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid",
+            "body_boot": 5, "origin": 9, "head_boot": 17,
+            "seq": 1, "sample_us": 100_000,
+            "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+        },
+        t0,
+        request_started_at=t0 - 0.01,
+    )
+    hw_after = hw_fence.observe(
+        {
+            "robot_id": "robot-01", "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid",
+            "body_boot": 5, "origin": 9, "head_boot": 17,
+            "seq": 2, "sample_us": 380_000,
+            "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+        },
+        t0 + 0.28,
+        request_started_at=t0 + 0.27,
+    )
     unmeasured_cal = FloorProjectionCalibration(
         lens=lens, calibration_id="unmeasured-cal", camera_height_mm=100,
         camera_forward_offset_mm=0, pitch_down_deg=30,
@@ -807,7 +838,7 @@ def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings,
     with pytest.raises(ValueError, match="measured calibration"):
         hw_spatial.bind_floor_projection("robot-01", unmeasured_cal)
     hw_spatial.bind_floor_projection("robot-01", cal)
-    with pytest.raises(ValueError, match="physical qualification"):
+    with pytest.raises(ValueError, match="explicit stream, epoch, and disarm evidence"):
         hw_spatial.project_stationary_sighting(
             "robot-01",
             label="keys",
@@ -817,13 +848,39 @@ def test_spatial_runtime_stationary_bracket_and_floor_projection_wired(settings,
             image_width=640,
             image_height=480,
             camera_sensor_pid="OV5640",
-            before=before,
-            after=after,
+            before=hw_before,
+            after=hw_after,
             previous_camera=(17, 1, 100),
             camera=(17, 2, 200),
             camera_received_at=t0 + 0.11,
             now=t0 + 0.28,
         )
+    hw_bracket, hw_point, hw_evidence = hw_spatial.project_stationary_sighting(
+        "robot-01",
+        label="keys",
+        confidence=0.92,
+        u_px=320,
+        v_px=240,
+        image_width=640,
+        image_height=480,
+        camera_sensor_pid="OV5640",
+        before=hw_before,
+        after=hw_after,
+        previous_camera=(17, 1, 100),
+        camera=(17, 2, 200),
+        camera_received_at=t0 + 0.11,
+        stream_generation_before=1,
+        stream_generation_after=1,
+        motion_epoch_before=1,
+        motion_epoch_after=1,
+        disarmed_before=True,
+        disarmed_after=True,
+        now=t0 + 0.28,
+    )
+    assert hw_bracket.camera_identity == (17, 2, 200)
+    assert hw_evidence.floor_mm is not None
+    assert hw_point.frame == "base_link"
+    assert hw_evidence.projection_qualified is True
 
     # Rebind to origin "10", anchor "tag-2" with same camera boot & calibration:
     # pose_fence invalidates so old origin-9 bracket cannot be stamped with origin 10 (#920).

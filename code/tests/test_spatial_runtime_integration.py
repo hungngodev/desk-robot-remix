@@ -207,7 +207,7 @@ def test_spatial_endpoints_and_navigation_fail_closed_by_default(settings, token
         assert mem["status"] == "unknown"
         assert mem["navigation_authorized"] is False
 
-        # Enable motion without spatial_navigation_qualified -> refused BEFORE permit consumption.
+        # Enable motion without anchored grid -> refused BEFORE permit consumption.
         assert client.post("/v1/robots/robot-01/enable", headers=op).status_code == 200
         assert "robot-01" in app.state.runtime.coordinator.permits
         denied = client.post(
@@ -1547,22 +1547,24 @@ async def test_navigation_cancellation_respects_map_epoch(
         await rt.close()
 
 
-@pytest.mark.parametrize("flag", ["motion_enabled", "spatial_navigation_qualified"])
-async def test_navigation_rechecks_qualification_after_pose_io(settings, tmp_path, flag):
-    """Revoking either motion qualification during pose IO must prevent dispatch."""
+@pytest.mark.parametrize("revocation", ["motion_enabled", "map_invalidated"])
+async def test_navigation_rechecks_qualification_after_pose_io(settings, tmp_path, revocation):
+    """Revoking operator authority or map epoch during pose IO must prevent dispatch."""
     from desk_robot.runtime import Runtime
 
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
     robot = settings.robots[0]
     robot.motion_enabled = True
-    robot.spatial_navigation_qualified = True
     rt = Runtime(settings)
 
     class RevokingHead(SpatialHead):
         async def pose_status(self):
             receipt = await super().pose_status()
-            setattr(robot, flag, False)
+            if revocation == "motion_enabled":
+                robot.motion_enabled = False
+            else:
+                rt.spatial.invalidate_robot("robot-01", reason="pickup")
             return receipt
 
     head = RevokingHead("robot-01")
@@ -1574,8 +1576,8 @@ async def test_navigation_rechecks_qualification_after_pose_io(settings, tmp_pat
         await asyncio.wait_for(rt.coordinator.tasks[job.id], timeout=5)
         assert job.state == "failed"
         expected = (
-            "motion_enabled=false" if flag == "motion_enabled"
-            else "Spatial navigation requires"
+            "motion_enabled=false" if revocation == "motion_enabled"
+            else "spatial map invalidated"
         )
         assert expected in (job.error or "")
         assert not any(cmd.startswith("drive ") for cmd in head.commands)
@@ -2441,4 +2443,150 @@ async def test_plan_navigation_async_off_loop_and_queued_preemption_fence(
     finally:
         release.set()
         rt.spatial.close()
+        await rt.close()
+
+
+async def test_confirm_target_frame_forwards_vision_weights_sha256(
+    settings, tmp_path, monkeypatch,
+):
+    """#1121: confirm_target_frame defaults model_qualified=True and forwards configured SHA-256."""
+    from desk_robot import spatial_runtime as spatial_mod
+    from desk_robot.object_detector import DetectorFrame, DetectorReceipt
+    from desk_robot.runtime import Runtime
+
+    digest = "a" * 64
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    settings.vision_weights_sha256 = digest
+    rt = Runtime(settings)
+    head = SpatialHead("robot-01")
+    captured: dict[str, object] = {}
+
+    async def fake_detect(detector, frame, query, owner, **kwargs):
+        captured.update(kwargs)
+        return DetectorReceipt("rejected", "test_stub")
+
+    monkeypatch.setattr(spatial_mod, "detect_object_frame", fake_detect)
+    try:
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        st = rt.spatial.state("robot-01")
+        now_us = rt.spatial.now_us()
+        frame = DetectorFrame(
+            robot_id="robot-01",
+            session_id="operator-session",
+            turn_id="operator-turn",
+            origin_id=st.origin_id,
+            epoch=st.epoch,
+            anchor_id=st.anchor_id,
+            calibration_id="cal-1",
+            camera_boot=head.head_boot,
+            host_boot_id=rt.spatial.host_boot_id,
+            camera_grant=settings.camera_consent_generation,
+            frame_seq=1,
+            captured_us=max(1, now_us - 50),
+            received_us=now_us,
+            seen_at_wall_s=time.time(),
+            jpeg=_valid_jpeg(),
+        )
+        await rt.spatial.confirm_target_frame(
+            object(),
+            frame,
+            label="keys",
+            safety_clear=lambda: True,
+            request_is_current=lambda: True,
+        )
+        assert captured["model_qualified"] is True
+        assert captured["qualified_model_sha256"] == digest
+    finally:
+        await rt.close()
+
+
+async def test_optional_room_station_degrades_without_pyserial(
+    settings, tmp_path, monkeypatch,
+):
+    """#1121: optional room station degrades cleanly when pyserial is unavailable."""
+    import sys
+
+    from desk_robot.runtime import Runtime
+
+    settings.mode = "hardware"
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    settings.room_station_enabled = True
+    settings.room_station_port = "/dev/cu.usbmodem1234"
+    for robot in settings.robots:
+        robot.device_id = None
+    monkeypatch.setitem(sys.modules, "serial", None)
+    rt = Runtime(settings)
+    rt.multimodal = None
+    try:
+        await rt.start()
+        assert rt.room_station_degraded is True
+        assert rt.room_station_last_error == "pyserial_unavailable"
+    finally:
+        rt.coordinator.heads.clear()
+        await rt.close()
+
+
+async def test_hardware_read_only_viewpoint_planning_succeeds_without_execute(
+    settings, tmp_path,
+):
+    """#1144: hardware read-only plan_navigation returns non-executable viewpoint proposal."""
+    from desk_robot.spatial_frames import PlanarTransform
+
+    head = _HardwarePoseHead("robot-01", x_mm=40, y_mm=40, yaw_mrad=0)
+    rt = await _setup_hardware_pose_runtime(
+        settings, tmp_path, head, PlanarTransform("map", "odom", 0.0, 0.0, 0.0),
+    )
+    settings.voice_memory_tools_enabled = True
+    try:
+        st = rt.spatial.state("robot-01")
+        now_us = rt.spatial.now_us()
+        rt.spatial.register_viewpoint(
+            "robot-01",
+            SearchViewpoint(
+                robot_id="robot-01",
+                origin_id=st.origin_id,
+                epoch=st.epoch,
+                anchor_id=st.anchor_id,
+                calibration_id=st.calibration_id,
+                viewpoint_id="vp-cup-1",
+                cell=(3, 2),
+                heading=0,
+                priority=1,
+                previously_reachable=True,
+                inspected_in_request=False,
+            ),
+        )
+        st.observations.append(
+            ObjectEvidence(
+                robot_id="robot-01",
+                label="cup",
+                source="camera_seen",
+                seen_at_wall_s=time.time() - 5.0,
+                floor_mm=(120, 80),
+                origin_id=st.origin_id,
+                epoch=st.epoch,
+                anchor_id=st.anchor_id,
+                calibration_id=st.calibration_id,
+                camera_boot=st.camera_boot,
+                host_boot_id=rt.spatial.host_boot_id,
+                camera_grant=settings.camera_consent_generation,
+                frame_seq=1,
+                projection_qualified=True,
+                confidence=0.92,
+                captured_us=now_us - 4_000_000,
+                receipt_us=now_us - 4_000_000,
+            ),
+        )
+        route, _, search = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="cup",
+        )
+        assert route.status == "planned"
+        assert route.may_execute is False
+        assert search is not None and search.status == "viewpoint_proposal"
+        await rt.coordinator.operator_arm("robot-01")
+        with pytest.raises(OperationError, match="camera_stationarity_unproven"):
+            rt.coordinator.navigate("robot-01", start=(2, 2), heading=0, label="cup")
+    finally:
         await rt.close()

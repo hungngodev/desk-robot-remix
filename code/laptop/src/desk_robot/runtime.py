@@ -401,23 +401,30 @@ class Runtime:
             try:
                 import serial  # noqa: F401, room extra only
             except ImportError as exc:
-                raise RuntimeError(
-                    "Room station requires pip install '.[room]' for pyserial"
-                ) from exc
-            loop = asyncio.get_running_loop()
-            dry = self.settings.room_station_soil_dry_adc
-            soil_calibration = (
-                SoilCalibration(dry, self.settings.room_station_soil_wet_adc)
-                if dry is not None else None
-            )
-            room_feed = RoomSerialFeed(
-                self.settings.room_station_port,
-                lambda observation: self._queue_room_observation(
-                    loop, observation
-                ),
-                soil_calibration=soil_calibration,
-                on_disconnect=self._on_room_disconnect,
-            )
+                if getattr(self.settings, "room_station_required", False) is True:
+                    raise RuntimeError(
+                        "Room station requires pip install '.[room]' for pyserial"
+                    ) from exc
+                self.room_station_degraded = True
+                self.room_station_last_error = "pyserial_unavailable"
+                logging.getLogger(__name__).warning(
+                    "Optional room station missing pyserial; continuing degraded"
+                )
+            else:
+                loop = asyncio.get_running_loop()
+                dry = self.settings.room_station_soil_dry_adc
+                soil_calibration = (
+                    SoilCalibration(dry, self.settings.room_station_soil_wet_adc)
+                    if dry is not None else None
+                )
+                room_feed = RoomSerialFeed(
+                    self.settings.room_station_port,
+                    lambda observation: self._queue_room_observation(
+                        loop, observation
+                    ),
+                    soil_calibration=soil_calibration,
+                    on_disconnect=self._on_room_disconnect,
+                )
         # Visual consent enables a persistent feed independently of voice
         # activity or pet autostart. One Mac stream consumer per real head.
         # The pet still needs its separate opt-in to speak proactively.

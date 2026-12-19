@@ -1874,10 +1874,13 @@ class Coordinator:
         robot = self.robot(robot_id)
         if self.dock_inhibited(robot_id):
             raise OperationError("Dock approach refused: robot is seated or powered on dock")
-        if not robot.motion_enabled or not robot.dock_motion_qualified:
-            raise OperationError("Dock motion requires measured physical qualification")
+        if not robot.motion_enabled:
+            raise OperationError(
+                "Dock motion requires operator motion_enabled=true "
+                "and measured physical qualification"
+            )
         if self.settings.mode != "hardware":
-            raise OperationError("Dock approach requires physically qualified hardware")
+            raise OperationError("Dock approach requires hardware mode and physical qualification")
         if robot.dock_turn_sign not in (-1, 1) or robot.dock_forward_sign not in (-1, 1):
             raise OperationError("Dock turn and forward motor polarity are not measured")
         if robot.dock_forward_sign != 1:
@@ -2122,6 +2125,7 @@ class Coordinator:
             if decision.phase == "hold":
                 return {
                     "phase": "hold", "reason": decision.reason,
+                    "terminal_seat_state": "approach_complete_unseated",
                     "charging_authorized": False, "physical_acceptance_pass": False,
                 }
             # Actual hardware docking requires BOTH independent IR receivers
@@ -2186,6 +2190,7 @@ class Coordinator:
                 if body["ranges"]["mm"][4] < 350:
                     return {
                         "phase": "hold", "reason": "Front clearance stop",
+                        "terminal_seat_state": "approach_complete_unseated",
                         "charging_authorized": False, "physical_acceptance_pass": False,
                     }
                 command = f"drive {20 * forward_sign} {20 * forward_sign} 100"
@@ -2279,6 +2284,7 @@ class Coordinator:
         return {
             "phase": "hold",
             "reason": "Maximum guarded approach pulses reached",
+            "terminal_seat_state": "approach_complete_unseated",
             "charging_authorized": False, "physical_acceptance_pass": False,
         }
 
@@ -2814,10 +2820,9 @@ class Coordinator:
 
     def _require_navigation_qualification(self, robot_id: str) -> None:
         robot = self.robot(robot_id)
-        if robot.motion_enabled is not True or robot.spatial_navigation_qualified is not True:
+        if robot.motion_enabled is not True:
             raise OperationError(
-                "Spatial navigation requires motion_enabled=true "
-                "and spatial_navigation_qualified=true"
+                "Spatial navigation requires motion_enabled=true"
             )
 
     def navigate(
@@ -2890,6 +2895,12 @@ class Coordinator:
             session_id=session_id,
             turn_id=turn_id,
         )
+        if (
+            self.settings.mode == "hardware"
+            and search is not None
+            and getattr(self, "stationary_capture", None) is None
+        ):
+            raise OperationError("Navigation refused: camera_stationarity_unproven")
         if route.status != "planned" or route.may_execute is not False or not route.cells:
             raise OperationError(f"Navigation refused: {route.reason}")
         expected_epoch = route.epoch
@@ -3037,6 +3048,12 @@ class Coordinator:
                     and spatial.state(job.robot_id).epoch == expected_epoch
                 ),
             )
+            if (
+                self.settings.mode == "hardware"
+                and search is not None
+                and getattr(self, "stationary_capture", None) is None
+            ):
+                raise OperationError("Navigation refused: camera_stationarity_unproven")
             if route.status != "planned" or route.may_execute is not False or not route.cells:
                 raise OperationError(f"Navigation halted: {route.reason}")
             if route.epoch != expected_epoch:
@@ -3227,8 +3244,6 @@ class Coordinator:
             _check_step_authority(route.cells[-1], route.cells[-1])
             if self.voice_blocks_motion() is not None:
                 return target_result("rejected", "voice_barge_in")
-            if not robot.object_detector_qualified:
-                return target_result("rejected", "detector_not_qualified")
 
             bracket = None
             if self.settings.mode == "hardware":

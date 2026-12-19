@@ -2066,7 +2066,87 @@ async def test_dock_progress_tracks_chassis_forward_and_rejects_pre_stop_frame(
             Job("dock-pre", "robot-01", "dock_approach"), camera_flat, 200, 1, 1,
         )
         assert res_pre["phase"] == "hold"
+        assert res_pre["charging_authorized"] is False
         assert "predates previous pulse STOP" in res_pre["reason"]
         assert head_pre.commands == ["drive 20 20 100", "stop"]
     finally:
         await coord_pre.close()
+
+
+async def test_dock_approach_proceeds_without_legacy_flag_and_marks_unseated(
+    settings, tmp_path, monkeypatch,
+):
+    """#1114: dock() no longer requires legacy dock_motion_qualified when live evidence holds."""
+    from desk_robot.controller import Job
+    from desk_robot.dock_vision import DockCameraCalibration, DockPose
+
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot = settings.robots[0]
+    robot.motion_enabled = True
+    robot.dock_motion_qualified = False
+    robot.dock_turn_sign = 1
+    robot.dock_forward_sign = 1
+    robot.dock_beacon_id = 1
+    robot.device_id = "xiaozhi-01"
+    path = tmp_path / "dock.json"
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "measured": True, "robot_id": "robot-01", "head_device_id": "xiaozhi-01",
+        "fx": 410, "fy": 410, "cx": 320, "cy": 240,
+        "tag_side_mm": 60, "marker_id": 1, "target_distance_mm": 200,
+        "distortion_coeffs": [0.0, 0.0, 0.0, 0.0, 0.0],
+        "image_width_px": 640, "image_height_px": 480,
+        "mount_lateral_offset_mm": 0.0, "mount_yaw_deg": 0.0, "mount_forward_offset_mm": 0.0,
+        "camera_sensor_pid": "OV5640",
+    }))
+    robot.dock_calibration = path
+
+    class ReadyHead(DockFrameFixture):
+        def __init__(self):
+            self.commands = []
+
+        async def status(self):
+            return {
+                "robot_id": "robot-01", "armed": True,
+                "safety": {"required": True, "ready": True, "fault": "none"},
+                "ranges": {"present_mask": 31, "valid_mask": 31,
+                           "mm": [50, 50, 50, 50, 600], "age_ms": [5, 5, 5, 5, 5]},
+                "imu": {"valid": True, "age_ms": 10},
+                "touch": {"active": False},
+                "side_ranges": {"present_mask": 7, "valid_mask": 7, "age_ms": [10, 10, 10],
+                                "mm": [600, 600, 600]},
+            }
+
+        async def snapshot(self):
+            return b"simulated marker image"
+
+        async def command(self, text):
+            from desk_robot.command_framing import expected_ack
+
+            self.commands.append(text)
+            return {"ok": True, "robot_id": "robot-01", "reply": expected_ack(text)}
+
+    head = ReadyHead()
+    controller = Coordinator(settings, {"robot-01": head}, SimulationVision())
+    camera = DockCameraCalibration(
+        fx=410, fy=410, cx=320, cy=240, tag_side_mm=60, marker_id=1,
+        mount_lateral_offset_mm=0, mount_yaw_deg=0.0, mount_forward_offset_mm=0,
+    )
+    mock_dock_detector(
+        monkeypatch,
+        lambda jpeg, cal, *, captured_at: DockPose(0.0, 0.0, 200.0, 0.5, captured_at),
+    )
+    try:
+        controller.permits["robot-01"] = 10**9
+        job = controller.dock("robot-01")
+        assert job.kind == "dock_approach"
+        result = await controller._dock_approach(
+            Job("dock-done", "robot-01", "dock_approach"), camera, 200, 1, 1,
+        )
+        assert result["phase"] == "hold"
+        assert result["terminal_seat_state"] == "approach_complete_unseated"
+        assert result["charging_authorized"] is False
+        assert result["physical_acceptance_pass"] is False
+    finally:
+        await controller.close()
