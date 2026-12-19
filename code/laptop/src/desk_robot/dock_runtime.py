@@ -335,6 +335,7 @@ async def observe_actual_dock(
     if consent_denied():
         return _hold(robot.id, reason="Camera consent revoked",
                      source="camera_consent_revoked")
+    detector = _DETECTOR_POOL
     try:
         pose = await detect_bounded(jpeg, calib, captured_at=received_at)
     except DockDetectorBusy as exc:
@@ -372,6 +373,12 @@ async def observe_actual_dock(
     if consent_denied():
         return _hold(robot.id, reason="Camera consent revoked",
                      source="camera_consent_revoked")
+    # Source verification can outlive the pool that produced this result.
+    if not detector.can_publish_results:
+        return _hold(
+            robot.id, reason="AprilTag worker closing or retirement unconfirmed",
+            source="apriltag_detector_busy",
+        )
     # A corrupted native adapter result must not escape as a plausible dock
     # phase or crash the observer after the detector worker has completed.
     if pose is not None and not isinstance(pose, DockPose):
