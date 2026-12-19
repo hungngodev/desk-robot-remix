@@ -3136,6 +3136,44 @@ def crowded_live_context(settings, tokens, monkeypatch):
         yield robot, now, runtime, read
 
 
+@pytest.mark.parametrize(("elapsed", "age_ms"), [
+    (0.25, 250), (6.0, 6000), (6.001, None), (60.0, None),
+])
+def test_interaction_context_expires_camera_receipts_across_sleep(
+    crowded_live_context, monkeypatch, elapsed, age_ms,
+):
+    from io import BytesIO
+
+    from desk_robot.multimodal import CameraFrameHub, _prepare
+    from PIL import Image
+
+    robot, now, runtime, read = crowded_live_context
+    hub = CameraFrameHub([robot])
+    runtime.multimodal.hub = hub
+    runtime.attention = None
+    monkeypatch.setattr(
+        "desk_robot.multimodal.continuous_monotonic", lambda: 200.0 + elapsed,
+    )
+    jpeg = BytesIO()
+    Image.new("RGB", (160, 120), "gray").save(jpeg, "JPEG")
+    hub.offer_prepared(
+        robot, _prepare(jpeg.getvalue()), now - 0.25, source="proactive",
+        source_identity=(1, 1, 100_000), received_continuous_at=200.0,
+    )
+
+    timeline, context = read()
+    cameras = [row for row in timeline if row["channel"] == "camera"]
+    if age_ms is None:
+        assert not cameras
+        assert "XIAO frame received" not in context
+    else:
+        row, = cameras
+        assert row["age_ms"] == age_ms
+        assert row["source_at"] == now - 0.25
+        assert row["content"] is None and row["exposure_timestamp_verified"] is False
+        assert "XIAO frame received" in context
+
+
 def test_empty_recall_cannot_displace_live_battery_cue(crowded_live_context):
     from desk_robot.api_memory_routes import _publish_voice_recall
 

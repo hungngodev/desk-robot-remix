@@ -1300,12 +1300,17 @@ class CameraFrameHub:
     def _timeline_camera(
         self, robot_id: str, now: float, items: list[tuple[float, dict]],
     ) -> None:
+        cont_now = continuous_monotonic()
         for frame in self.frames[robot_id]:
-            if 0 <= now - frame.received_at <= 6:
+            elapsed, _ = validate_elapsed_with_sleep(
+                frame.received_at, frame.received_continuous_at,
+                now_monotonic=now, now_continuous=cont_now,
+            )
+            if elapsed is not None and elapsed <= _VISUAL_FRAME_MAX_AGE_S:
                 camera_item = {
                     "channel": "camera",
                     "kind": frame.source,
-                    "age_ms": round(1000 * (now - frame.received_at)),
+                    "age_ms": round(1000 * elapsed),
                     "source_at": frame.received_at,
                     "source": "authenticated_xiao_jpeg_received_by_mac",
                     "trigger_kind": frame.trigger_kind,
