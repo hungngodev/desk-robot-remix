@@ -8463,11 +8463,14 @@ async def test_bmp280_air_pressure_events_require_distinct_measurements_and_opt_
         }
 
     try:
-        # Even real sensor changes must remain silent without user calibration.
+        # Missing threshold disables BMP280 observations even when sensor values shift.
+        robot.bmp280_pressure_change_pa = None
         for seq, pa in ((1, 100000), (2, 100700), (3, 100800)):
             await pet._observe_aux("robot-01", 19, report(seq, pa))
         assert memory.count("robot-01") == 0
-        robot.bmp280_interactions_qualified = True
+        # Configuring a threshold enables observations without the legacy qualification flag.
+        robot.bmp280_pressure_change_pa = 300
+        robot.bmp280_interactions_qualified = False
         await pet._observe_aux("robot-01", 19, report(10, 100000))
         await pet._observe_aux("robot-01", 19, report(11, 100500))
         await pet._observe_aux(

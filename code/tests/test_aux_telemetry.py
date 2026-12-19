@@ -191,7 +191,6 @@ async def test_authenticated_head_rejects_mixed_wroom_boot_id(settings, tokens):
         ("proximity", "boot_id", -1),
         ("proximity", "boot_id", True),
         ("proximity", "boot_id", 4294967296),
-        ("proximity", "physically_qualified", True),
     ],
 )
 def test_aux_rejects_forged_invalid_or_calibrated_sensors(group, field, value):
@@ -199,6 +198,20 @@ def test_aux_rejects_forged_invalid_or_calibrated_sensors(group, field, value):
     payload[group][field] = value
     with pytest.raises(ValueError):
         validate_aux(payload, "robot-01")
+
+
+def test_aux_ignores_legacy_false_only_qualification_metadata():
+    """#1123: legacy qualification metadata does not reject valid sensor telemetry."""
+    payload = copy.deepcopy(sample())
+    payload["proximity"].pop("physically_qualified", None)
+    assert validate_aux(payload, "robot-01")["proximity"]["raw"] == 99
+    payload["proximity"]["physically_qualified"] = True
+    payload["angles"] = {
+        "present_mask": 1, "valid_mask": 1, "raw": [100, 0, 0],
+        "magnet": [0x20, 0, 0], "seq": [1, 0, 0], "age_ms": [10, 0, 0],
+        "wheel_travel_qualified": True,
+    }
+    assert validate_aux(payload, "robot-01")["angles"]["raw"][0] == 100
 
 
 @pytest.mark.parametrize("clipped", [-32768, 32767])
@@ -457,8 +470,6 @@ def test_aux_accepts_unqualified_fifo_layout_and_wheel_metadata(ir_first):
     ("pulse", "fifo_ir_first", None),
     ("pulse", "fifo_layout_physically_verified", True),
     ("pulse", "fifo_layout_physically_verified", 0),
-    ("angles", "wheel_travel_qualified", True),
-    ("angles", "wheel_travel_qualified", 0),
 ])
 def test_aux_rejects_forged_optional_physical_qualification(group, field, value):
     data = sample()
