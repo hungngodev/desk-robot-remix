@@ -207,6 +207,9 @@ def memory_provenance_label(entry: Memory) -> str:
         return ("External sound report" if entry.source_robot == entry.robot_id
                 else f"External sound report relayed by {entry.source_robot}")
     if entry.kind == "heard_human":
+        if (entry.witnessed is True and entry.source_robot == entry.robot_id
+                and getattr(entry, "operator_edited", False) is True):
+            return "Operator-edited human speech summary (not verbatim)"
         return ("I may have heard (uncertain transcription)"
                 if entry.source_robot == entry.robot_id
                 else f"{entry.source_robot} reported uncertain human speech")

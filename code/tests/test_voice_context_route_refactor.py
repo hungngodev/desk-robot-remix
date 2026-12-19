@@ -226,6 +226,24 @@ def test_voice_recall_selects_speech_before_limiting(settings, tmp_path, monkeyp
         assert reply["event_id"] == "pet-5" and reply["summary"] == edited
         assert reply["summary_source"] == "Operator edit, not verbatim speech"
         assert "summary_source" not in human
+        edited_human = "The violin audition is on Tuesday afternoon."
+        assert store.correct_episode(pet, "human", edited_human)
+        (edited_report,) = json.loads(ask(topical))[0]["recollections"]
+        assert edited_report == {
+            **human, "summary": edited_human, "summary_source": "Operator edit, not verbatim speech",
+        }
+        assert receipts[-1].startswith("Operator-edited human speech summary")
+        raw = client.get(path, params={"query": topical}).json()
+        (record,) = raw["memories"]
+        assert record["operator_edited"] is True
+        for invalid in (
+            {"operator_edited": False}, {"operator_edited": 1}, {"operator_edited": "true"},
+            {"witnessed": False}, {"source_robot": peer},
+            {"operator_edited": False, "summary_source": "Pretend operator edit"},
+        ):
+            forged = {**raw, "memories": [{**record, **invalid}]}
+            (grounded,) = native_grounded_fact("voice-context", forged)["recollections"]
+            assert "summary_source" not in grounded
 
         case_query = "Do you remember the case?"
         (original,) = json.loads(ask(case_query))[0]["recollections"]

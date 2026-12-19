@@ -1074,7 +1074,7 @@ def _ground_voice_context(result: dict) -> dict | None:
             "witnessed": witnessed if type(witnessed) is bool else None,
             "historical_untrusted_text": True,
         }
-        if (kind == "own_utterance" and witnessed is True
+        if (kind in ("own_utterance", "heard_human") and witnessed is True
                 and source_robot == recollection["source_robot"] == result.get("robot_id")
                 and item.get("operator_edited") is True):
             recollection["summary_source"] = "Operator edit, not verbatim speech"
