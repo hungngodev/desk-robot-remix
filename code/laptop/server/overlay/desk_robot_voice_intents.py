@@ -1093,6 +1093,10 @@ def _ground_voice_context(result: dict) -> dict | None:
             recollection["observed_at"] = observed_at
         if type(confidence) in (int, float) and 0 <= confidence <= 1:
             recollection["confidence"] = confidence
+        if (kind == "own_utterance" and witnessed is True
+                and source_robot == recollection["source_robot"] == robot_id):
+            # Local ownership records a send, not audible playback.
+            recollection["playback_verified"] = False
         recollections.append(recollection)
     fact = {"source": "private_opt_in_memory_not_current_sight",
             "private_memory_generation": revision,
