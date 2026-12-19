@@ -95,11 +95,21 @@ async def test_empty_detection_is_view_specific_absence_not_arrival():
 
 
 @pytest.mark.asyncio
-async def test_no_operator_model_qualification_means_no_inference():
-    fake = FakeDetector()
-    result = await inspect(fake, model_qualified=False)
+async def test_configured_model_runs_without_manual_flag_and_explicit_disable_blocks():
+    fake = FakeDetector([Detection("key", 0.92, (4, 4, 14, 14))])
+    query, owner, frame = fixtures()
+    # Default model_qualified=True allows provenance-verified read-only detection.
+    ok = await detect_object_frame(
+        fake, frame, query, owner,
+        now_us=980_000, clock_us=lambda: 980_000,
+        request_is_current=lambda: True, safety_clear=lambda: True,
+    )
+    assert ok.status == "camera_seen" and fake.calls == 1
+    # Explicit caller opt-out still refuses inference.
+    fake2 = FakeDetector()
+    result = await inspect(fake2, model_qualified=False)
     assert result.reason == "detector_not_qualified"
-    assert result.evidence is None and fake.calls == 0
+    assert result.evidence is None and fake2.calls == 0
 
 
 @pytest.mark.asyncio

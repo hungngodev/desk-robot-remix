@@ -495,6 +495,8 @@ def runtime_with_room():
 @pytest.mark.parametrize("failure", ["missing_serial", "invalid_soil", "invalid_port"])
 async def test_room_preflight_failure_never_starts_camera(monkeypatch, failure):
     runtime = runtime_with_room()
+    if failure == "missing_serial":
+        runtime.settings.room_station_required = True
     monkeypatch.setitem(sys.modules, "serial", None if failure == "missing_serial" else Mock())
     factory = Mock()
     monkeypatch.setattr("desk_robot.runtime.RoomSerialFeed", factory)

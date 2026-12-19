@@ -253,7 +253,17 @@ def _status_capabilities(
         (r for r in getattr(settings, "robots", ()) if getattr(r, "id", None) == robot_id),
         None,
     )
-    dock_qualified = bool(getattr(robot_cfg, "dock_motion_qualified", False))
+    dock_setup_blockers: list[str] = []
+    if mode == "hardware":
+        if getattr(robot_cfg, "dock_calibration", None) is None:
+            dock_setup_blockers.append("dock_calibration_missing")
+        if getattr(robot_cfg, "dock_beacon_id", None) is None:
+            dock_setup_blockers.append("dock_beacon_unassigned")
+        if (
+            getattr(robot_cfg, "dock_turn_sign", None) not in (-1, 1)
+            or getattr(robot_cfg, "dock_forward_sign", None) != 1
+        ):
+            dock_setup_blockers.append("dock_polarity_unmeasured")
     vision_enabled = bool(getattr(settings, "voice_vision_tools_enabled", False))
     camera_blockers: list[str] = []
     if not head_reachable:
@@ -269,7 +279,7 @@ def _status_capabilities(
         camera_blockers=tuple(camera_blockers),
         spatial_summary=spatial_summary,
         dock_inhibited=dock_inhibited,
-        dock_qualified=dock_qualified,
+        dock_setup_blockers=tuple(dock_setup_blockers),
     )
 
 

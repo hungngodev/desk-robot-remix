@@ -164,5 +164,43 @@ def test_status_endpoint_publishes_derived_capabilities():
     assert caps["camera"]["ready"] is True
     assert caps["spatial"]["ready"] is True
     assert caps["dock"] == {
-        "ready": False, "state": "needs_setup", "blockers": ["dock_motion_unqualified"],
+        "ready": False,
+        "state": "needs_setup",
+        "blockers": [
+            "dock_calibration_missing",
+            "dock_beacon_unassigned",
+            "dock_polarity_unmeasured",
+        ],
+    }
+
+    # With live dock config evidence present, readiness does NOT require dock_motion_qualified.
+    app_ready = FastAPI()
+    settings_ready = SimpleNamespace(
+        mode="hardware",
+        voice_vision_tools_enabled=True,
+        room_station_enabled=False,
+        robots=[
+            SimpleNamespace(
+                id="robot-01",
+                dock_motion_qualified=False,
+                dock_calibration="dock.json",
+                dock_beacon_id=1,
+                dock_turn_sign=1,
+                dock_forward_sign=1,
+            )
+        ],
+    )
+    register_robot_status_routes(
+        app_ready, settings_ready,
+        authorize=lambda: None,
+        coordinator=lambda: owner,
+        requested_tool_context=lambda _req, _rid: object(),
+        remember_tool_context=lambda *_args: None,
+        current_tool_context=lambda *_args: None,
+    )
+    with TestClient(app_ready) as client:
+        resp_ready = client.get("/v1/robots/robot-01/status")
+    assert resp_ready.status_code == 200
+    assert resp_ready.json()["capabilities"]["dock"] == {
+        "ready": True, "state": "ready", "blockers": [],
     }

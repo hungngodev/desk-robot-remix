@@ -126,10 +126,11 @@ class RobotConfig(BaseModel):
     calibration: Path | None = None
     dock_calibration: Path | None = None
     side_calibration: Path | None = None
-    dock_motion_qualified: StrictBool = False
+    # Legacy TOML input only; readiness is derived from live evidence instead of manual flags.
+    dock_motion_qualified: StrictBool = Field(default=False, exclude=True)
     autonomous_low_battery_dock_enabled: StrictBool = False
-    spatial_navigation_qualified: StrictBool = False
-    object_detector_qualified: StrictBool = False
+    spatial_navigation_qualified: StrictBool = Field(default=False, exclude=True)
+    object_detector_qualified: StrictBool = Field(default=False, exclude=True)
     # Actual AVR dock beacon is flashed per physical station. Never infer
     # an assigned dock from a pet name or from one matching IR observation.
     dock_beacon_id: int | None = Field(default=None, strict=True, ge=1, le=5)

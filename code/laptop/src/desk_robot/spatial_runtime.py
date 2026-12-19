@@ -151,13 +151,6 @@ def _compute_navigation_plan(
                 cx, cy = target_res.confirmed_floor_mm
                 chosen_goal = (cx // CELL_MM, cy // CELL_MM)
             elif viewpoints:
-                if hardware_mode:
-                    return (
-                        RouteResult("rejected", "camera_stationarity_unproven"),
-                        target_res,
-                        None,
-                        (clear_attempts, False),
-                    )
                 if search_budget_reject is not None:
                     return (
                         RouteResult("rejected", search_budget_reject),
@@ -620,12 +613,12 @@ class SpatialRuntime:
         previous_camera: tuple[int, int, int],
         camera: tuple[int, int, int],
         camera_received_at: float,
-        stream_generation_before: int = 1,
-        stream_generation_after: int = 1,
-        motion_epoch_before: int = 1,
-        motion_epoch_after: int = 1,
-        disarmed_before: bool = True,
-        disarmed_after: bool = True,
+        stream_generation_before: int | None = None,
+        stream_generation_after: int | None = None,
+        motion_epoch_before: int | None = None,
+        motion_epoch_after: int | None = None,
+        disarmed_before: bool | None = None,
+        disarmed_after: bool | None = None,
         now: float | None = None,
         max_optical_lag_s: float = 0.10,
         max_body_lag_s: float = 0.15,
@@ -636,18 +629,39 @@ class SpatialRuntime:
     ) -> tuple[StationaryBracket, ProjectedFloorPoint, ObjectEvidence]:
         """Validate a stationary capture bracket and project a pixel into anchored map mm."""
         state = self.states[robot_id]
-        if (
-            self.settings.mode == "hardware"
-            and getattr(self.settings, "strict_physical_release_approved", False) is not True
-        ):
-            raise ValueError(
-                "Hardware stationary sighting projection remains gated until physical qualification"
-            )
         if state.grid is None or not state.grid.anchored or state.map_to_odom is None:
             raise ValueError("Anchored spatial map_to_odom required")
         calibration = state.floor_projection
         if calibration is None:
             raise ValueError("Floor projection calibration not bound")
+        if self.settings.mode == "hardware":
+            if not calibration.measured:
+                raise ValueError("Hardware floor projection requires measured calibration")
+            if (
+                type(stream_generation_before) is not int
+                or type(stream_generation_after) is not int
+                or type(motion_epoch_before) is not int
+                or type(motion_epoch_after) is not int
+                or type(disarmed_before) is not bool
+                or type(disarmed_after) is not bool
+            ):
+                raise ValueError(
+                    "Hardware stationary projection requires explicit stream, "
+                    "epoch, and disarm evidence"
+                )
+        else:
+            if stream_generation_before is None:
+                stream_generation_before = 1
+            if stream_generation_after is None:
+                stream_generation_after = 1
+            if motion_epoch_before is None:
+                motion_epoch_before = 1
+            if motion_epoch_after is None:
+                motion_epoch_after = 1
+            if disarmed_before is None:
+                disarmed_before = True
+            if disarmed_after is None:
+                disarmed_after = True
         if not isinstance(label, str) or not label.strip():
             raise ValueError("Object label required")
         if not is_finite_number(confidence) or not 0.0 <= confidence <= 1.0:
@@ -1112,12 +1126,14 @@ class SpatialRuntime:
         label: str,
         session_id: str = "operator-session",
         turn_id: str = "operator-turn",
-        model_qualified: bool = False,
+        model_qualified: bool = True,
+        qualified_model_sha256: str | None = None,
+        require_metric_projection: bool = True,
         safety_clear,
         request_is_current,
         stationary_bracket: StationaryBracket | None = None,
     ) -> DetectorReceipt:
-        if self.settings.mode == "hardware":
+        if self.settings.mode == "hardware" and require_metric_projection:
             rejected = bracket_matches_frame(stationary_bracket, frame)
             if rejected is not None:
                 return DetectorReceipt("rejected", rejected)
@@ -1136,19 +1152,29 @@ class SpatialRuntime:
             # job can still be running while its camera/map/grant was replaced.
             return (
                 request_is_current() is True
-                and (self.settings.mode != "hardware" or stationary_bracket is not None)
+                and (
+                    self.settings.mode != "hardware"
+                    or not require_metric_projection
+                    or stationary_bracket is not None
+                )
                 and self.states.get(frame.robot_id) is state
                 and self.make_owner(
                     frame.robot_id, session_id=session_id, turn_id=turn_id,
                 ) == owner
             )
 
+        resolved_sha = (
+            qualified_model_sha256
+            if qualified_model_sha256 is not None
+            else getattr(self.settings, "vision_weights_sha256", None)
+        )
         return await detect_object_frame(
             detector,
             frame,
             query,
             owner,
             model_qualified=model_qualified,
+            qualified_model_sha256=resolved_sha,
             now_us=now_us,
             clock_us=self.now_us,
             request_is_current=(

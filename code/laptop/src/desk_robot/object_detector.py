@@ -151,7 +151,7 @@ async def detect_object_frame(
     query: ObjectQuery,
     owner: ObjectOwner,
     *,
-    model_qualified: bool = False,
+    model_qualified: bool = True,
     qualified_model_sha256: str | None = None,
     model_asset_identity: str | None = None,
     now_us: int,

@@ -169,6 +169,7 @@ def _dock_state(
     host_blocked: bool,
     dock_inhibited: bool,
     dock_qualified: bool,
+    dock_setup_blockers: tuple[str, ...] | None = None,
 ) -> CapabilityState:
     if host_blocked:
         return CapabilityState(False, "fault", ("host_stop_blocked",))
@@ -180,8 +181,12 @@ def _dock_state(
     if fault in _DOCK_FAULTS:
         state: CapabilityStatus = "unavailable" if fault in _UNAVAILABLE_FAULTS else "fault"
         return CapabilityState(False, state, (fault,))
-    if not simulation and not dock_qualified:
-        return CapabilityState(False, "needs_setup", ("dock_motion_unqualified",))
+    if not simulation:
+        if dock_setup_blockers is not None:
+            if dock_setup_blockers:
+                return CapabilityState(False, "needs_setup", dock_setup_blockers)
+        elif not dock_qualified:
+            return CapabilityState(False, "needs_setup", ("dock_motion_unqualified",))
     return _actuator_state(
         snap,
         simulation=simulation,
@@ -202,6 +207,7 @@ def derive_capability_readiness(
     spatial_summary: Mapping[str, object] | None = None,
     dock_inhibited: bool = False,
     dock_qualified: bool = False,
+    dock_setup_blockers: tuple[str, ...] | None = None,
 ) -> dict[str, dict[str, object]]:
     """Derive fail-closed capability readiness for wheels, lift, grip, camera, spatial, dock."""
     simulation = mode == "simulation"
@@ -252,6 +258,7 @@ def derive_capability_readiness(
         host_blocked=host_blocked,
         dock_inhibited=dock_inhibited,
         dock_qualified=dock_qualified,
+        dock_setup_blockers=dock_setup_blockers,
     )
     return {
         "wheels": wheels.to_dict(),
