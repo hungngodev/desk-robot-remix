@@ -4464,33 +4464,43 @@ class PetController:
             return
         state = self.states[robot_id]
         now = time.monotonic()
-        reservation = reserve_face_cue(
-            now, last_cue_at=state.last_model_face_cue_at,
-            last_attempt_at=state.last_model_face_attempt_at,
-            cooldown_s=_MODEL_FACE_CUE_COOLDOWN_S, retry_s=_MODEL_FACE_ATTEMPT_INTERVAL_S,
-        )
-        if reservation is None:
-            return
         cue = getattr(self.heads.get(robot_id), "face_event", None)
         if not callable(cue):
             return
-        state.last_model_face_attempt_at = reservation.at
-        state.last_model_face_cue_at = reservation.at
+
+        reservation = None
+
+        async def submit() -> None:
+            nonlocal reservation
+            candidate = reserve_face_cue(
+                now, last_cue_at=state.last_model_face_cue_at,
+                last_attempt_at=state.last_model_face_attempt_at,
+                cooldown_s=_MODEL_FACE_CUE_COOLDOWN_S, retry_s=_MODEL_FACE_ATTEMPT_INTERVAL_S,
+            )
+            # The timeout child can start after the original context expires.
+            if candidate is None or not permitted():
+                return
+            reservation = candidate
+            state.last_model_face_attempt_at = reservation.at
+            state.last_model_face_cue_at = reservation.at
+            await cue(event)
+
         acknowledged = False
         try:
-            await asyncio.wait_for(cue(event), timeout=_MODEL_FACE_REQUEST_TIMEOUT_S)
+            await asyncio.wait_for(submit(), timeout=_MODEL_FACE_REQUEST_TIMEOUT_S)
             # A queued head request can outlive the Mac voice/consent grant.
             # Do not count its late receipt as a current accepted expression.
             # This cannot undo a frame already displayed by the device.
-            acknowledged = permitted()
+            acknowledged = reservation is not None and permitted()
         except (HeadError, TimeoutError, OSError, ValueError) as error:
             state.last_error = (
                 f"Optional contextual OLED cue unavailable: {type(error).__name__}"
             )
         finally:
-            state.last_model_face_cue_at = reservation.settled_cue_at(
-                state.last_model_face_cue_at, acknowledged=acknowledged,
-            )
+            if reservation is not None:
+                state.last_model_face_cue_at = reservation.settled_cue_at(
+                    state.last_model_face_cue_at, acknowledged=acknowledged,
+                )
 
     def _human_active_in_fleet(self, now: float) -> bool:
         """Human VAD and brief post-turn quiet protect the fleet speech floor.
