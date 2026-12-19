@@ -14,7 +14,15 @@ from typing import Self
 
 import numpy as np
 from numpy.typing import NDArray
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictFloat,
+    model_validator,
+)
 
 from .json_strict import make_unique_pairs_hook
 from .private_files import is_private_robot_id, read_private_text, replace_private_text
@@ -177,17 +185,17 @@ class Calibration(BaseModel):
     _expired_latched: bool = PrivateAttr(default=False)
     _source_path: Path | None = PrivateAttr(default=None)
     _source_digest: str | None = PrivateAttr(default=None)
-    image_width: int = Field(gt=0)
-    image_height: int = Field(gt=0)
-    pixel_points: list[tuple[float, float]] = Field(min_length=4)
-    ground_points_mm: list[tuple[float, float]] = Field(min_length=4)
-    work_area_mm: tuple[float, float, float, float]
-    grip_ground_mm: tuple[float, float]
+    image_width: int = Field(gt=0, strict=True)
+    image_height: int = Field(gt=0, strict=True)
+    pixel_points: list[tuple[StrictFloat, StrictFloat]] = Field(min_length=4)
+    ground_points_mm: list[tuple[StrictFloat, StrictFloat]] = Field(min_length=4)
+    work_area_mm: tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat]
+    grip_ground_mm: tuple[StrictFloat, StrictFloat]
     # Conservative measured lower bound over the loaded jaw/lift sweep, after
     # desk unevenness, assembly tolerance and measurement error are deducted.
     # A 2D homography or commanded servo angle cannot supply this evidence.
     pickup_floor_clearance_mm: float | None = Field(default=None, strict=True, gt=0)
-    lifted_roi_px: tuple[float, float, float, float]
+    lifted_roi_px: tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat]
     grip_open: int = Field(default=60, strict=True, ge=60, le=120)
     grip_closed: int = Field(default=110, strict=True, ge=60, le=120)
     # Configure measured FSR on ADS1115 channel 1 before a real grip.
