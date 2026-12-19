@@ -4621,21 +4621,21 @@ async def test_sht41_ambient_change_requires_fresh_distinct_samples(fleet, tmp_p
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 13
 
-    def report(seq, temp, rh, *, valid=True, age=50):
+    def report(seq, temp, rh, *, valid=True, age=50, boot=4):
         return {
             "robot_id": "robot-01",
             "pulse": {"present": False, "valid": False, "part_id": 0,
                       "red": 0, "ir": 0, "age_ms": 0, "bpm": None, "medical": False},
             "angles": {"raw": [0, 0, 0], "present_mask": 0,
                        "valid_mask": 0, "magnet": [0, 0, 0]},
-            "force": {"adc": [0, 0], "jaw_seq": 0,
+            "force": {"adc": [0, 0], "jaw_seq": 0, "boot_id": boot,
                       "valid": False, "calibrated": False},
             "climate": {"temp_centi": temp, "rh_centi": rh,
                         "valid": valid, "seq": seq, "age_ms": age},
             "power": {"cell_mv": 0, "soc_centi": 0, "bus_mv": 0,
                       "shunt_uv": 0, "fuel_valid": False,
                       "monitor_valid": False, "current_calibrated": False},
-            "proximity": {"raw": 0, "valid": False, "gesture": 0,
+            "proximity": {"raw": 0, "valid": False, "gesture": 0, "boot_id": boot,
                           "gesture_events": 0, "physically_qualified": False},
         }
 
@@ -4664,10 +4664,21 @@ async def test_sht41_ambient_change_requires_fresh_distinct_samples(fleet, tmp_p
         await observe(24, 2450, 6200)
         await observe(25, 2450, 6300)
         assert sum(m.kind == "ambient_shift" for m in memory.recent("robot-01")) == 2
-        await observe(26, 2200, 3000, valid=False)
-        await observe(1, 2900, 3000)  # reboot baseline does not announce climate
-        await observe(1, 2900, 3000)
+        await observe(26, 2690, 6300)  # temperature only
+        await observe(27, 2450, 5300)  # humidity only cannot confirm temperature
         assert sum(m.kind == "ambient_shift" for m in memory.recent("robot-01")) == 2
+        await observe(28, 2700, 5250)  # both crossed; only humidity is confirmed
+        assert sum(m.kind == "ambient_shift" for m in memory.recent("robot-01")) == 3
+        assert state.last_event == "My SHT41 sensor detected a local humidity change"
+        await observe(29, 2980, 5250)  # pending temperature evidence
+        await observe(30, 2200, 3000, valid=False)
+        await observe(31, 2700, 5250)  # invalid sample required a new baseline
+        await observe(32, 2980, 5250)
+        await observe(1, 2900, 3000, boot=5)  # new boot cannot confirm the previous boot
+        await observe(33, 3120, 1700)  # retired boot cannot reset the new baseline
+        await observe(1, 2900, 3000, boot=5)
+        assert state.last_ambient_seq == 1
+        assert sum(m.kind == "ambient_shift" for m in memory.recent("robot-01")) == 3
         assert memory.count("robot-02") == 0
     finally:
         state.enabled = False
