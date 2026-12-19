@@ -958,7 +958,10 @@ class Coordinator:
         self._ensure_voice_gate()
         if (
             self.closed
-            or not self._deferred_voice_queue
+            or (
+                not self._deferred_voice_queue
+                and not getattr(self, "_deferred_autonomous_dock", None)
+            )
             or self._fleet_motion_owner is not None
             or self.voice_blocks_motion() is not None
         ):
@@ -1401,7 +1404,10 @@ class Coordinator:
                         self._fleet_motion_owner = None
                         if (
                             not self.closed
-                            and getattr(self, "_deferred_voice_queue", None)
+                            and (
+                                getattr(self, "_deferred_voice_queue", None)
+                                or getattr(self, "_deferred_autonomous_dock", None)
+                            )
                             and self.voice_blocks_motion() is None
                         ):
                             self.schedule_deferred_dispatch()
