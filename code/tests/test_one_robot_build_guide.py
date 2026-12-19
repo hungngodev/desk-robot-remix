@@ -5,7 +5,6 @@ This verifies navigation and critical release language, not electrical fit.
 import re
 import shlex
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -341,31 +340,38 @@ def test_documented_procurement_views_execute_without_release_authority():
         ),
         "pilot-cart-markdown": (
             "# Source-locked first robot evaluation cart",
+            "requested parts;",
+            "parts in quoted packs.",
+            "Priced-only historical subtotal USD",
             "Historical prices are not live checkout quotes",
+            "There is no verified landed total.",
             "No lithium charging or motor motion is authorized.",
         ),
     }
+    preview_section = GUIDE.read_text(encoding="utf-8").split("## 2.", 1)[0]
+    assert "`uv sync --extra dev --python 3.11 --locked`" in preview_section
     commands = [
-        shlex.split(line) for line in GUIDE.read_text(encoding="utf-8").splitlines()
-        if line.startswith("cd code && python3 scripts/procurement_release.py ")
+        shlex.split(line) for line in preview_section.splitlines()
+        if line.startswith("cd code && ") and "scripts/procurement_release.py " in line
     ]
     assert len(commands) == len(expected)
     seen = set()
     for argv in commands:
-        assert argv[:6] == [
-            "cd", "code", "&&", "python3", "scripts/procurement_release.py", "--format",
+        assert argv[:-1] == [
+            "cd", "code", "&&", "uv", "run", "--no-sync", "python",
+            "scripts/procurement_release.py", "--format",
         ]
-        assert len(argv) == 7 and argv[6] in expected
-        assert argv[6] not in seen
-        seen.add(argv[6])
+        view = argv[-1]
+        assert view in expected and view not in seen
+        seen.add(view)
         result = subprocess.run(
-            [sys.executable, *argv[4:]], cwd=ROOT / "code",
+            argv[3:], cwd=ROOT / "code",
             capture_output=True, text=True, check=False, timeout=30,
         )
         assert result.returncode == 0, result.stderr
-        for marker in expected[argv[6]]:
+        for marker in expected[view]:
             assert marker in result.stdout
-        if argv[6] == "pilot-cart-markdown":
+        if view == "pilot-cart-markdown":
             source_rows = _pilot_quote_contract()
             _assert_pilot_sku_rows(result.stdout, source_rows)
             for sku in sorted(_PILOT_SKUS):
