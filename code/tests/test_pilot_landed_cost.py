@@ -86,6 +86,44 @@ def test_full_pilot_sample_landed_cost_accounts_for_sellers_and_prior_spend(pilo
     assert result["motor_or_lithium_charge_authorized"] is False
 
 
+
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize("format_name", ["pilot-landed-cost-json", "pilot-landed-cost-markdown"])
+def test_pilot_cli_distinguishes_quote_from_unquoted_bench_needs(
+    pilot, complete, format_name, monkeypatch, capsys,
+):
+    _, cart = pilot
+    selected = next(item for item in cart["items"] if item["id"] == "i2c_mux")
+    requirements = selected["pilot_scope_requirements"]
+    evidence = quoted_evidence(cart) if complete else {}
+    load = procurement._load_cli_json
+
+    def load_offline(path, label):
+        return evidence if label == "evidence" else load(path, label)
+
+    monkeypatch.setattr(procurement, "_load_cli_json", load_offline)
+    monkeypatch.setattr(sys, "argv", [
+        "procurement_release.py", "--format", format_name, "--evidence", "synthetic.json",
+    ])
+    assert procurement.main() == 0
+    text = capsys.readouterr().out
+    if format_name.endswith("json"):
+        result = json.loads(text)
+        assert result["calculation_complete_not_physical_approval"] is complete
+        assert not result["full_first_robot_purchase_approved"]
+        assert not result["motor_or_lithium_charge_authorized"]
+        assert result["unquoted_pilot_bench_requirements"] == [{
+            "sku": selected["sku"], "sample_quantity": selected["quantity"], **requirements,
+        }]
+    else:
+        assert selected["sku"] in text
+        assert "1 for a single lane, 2 for paired evaluation" in text
+        assert "outside this quote (stock and cost not verified)" in text
+        assert all(accessory in text for accessory in requirements["required_accessories"])
+        assert "pull-up configuration" in text
+        assert "COM-05-067" not in text
+
+
 @pytest.mark.parametrize("mutation", [
     "empty", "missing_seller_charge", "mismatched_sku",
     "wrong_storefront", "untrusted_stock_url",

@@ -2065,6 +2065,15 @@ def pilot_landed_cost(report: dict, evidence: dict) -> dict:
     cost["scope"] = "pilot_samples"
     cost["exact_sample_skus"] = len(items)
     cost["sample_component_quantity"] = cart["component_quantity"]
+    cost["unquoted_pilot_bench_requirements"] = [
+        {
+            "sku": item["sku"],
+            "sample_quantity": item["quantity"],
+            **item["pilot_scope_requirements"],
+        }
+        for item in items.values()
+        if item["pilot_scope_requirements"]
+    ]
     cost["full_first_robot_purchase_approved"] = False
     cost["motor_or_lithium_charge_authorized"] = False
     problems = []
@@ -3398,6 +3407,21 @@ def cost_quote_markdown(cost: dict) -> str:
         "These amounts are input calculations, not independently checked "
         "supplier stock, receipt, device fit or permission to buy.",
     ]
+    if cost["scope"] == "pilot_samples":
+        for requirements in cost.get("unquoted_pilot_bench_requirements", ()):
+            lines.append(
+                f"{requirements['sku']}: {requirements['sample_quantity']} in the sample scope; "
+                f"{requirements['single_lane_evaluation_quantity']} for a single lane, "
+                f"{requirements['paired_mux_evaluation_quantity']} for paired evaluation."
+            )
+            lines.append(
+                "Required bench accessories outside this quote (stock and cost not verified): "
+                + ", ".join(requirements["required_accessories"]) + "."
+            )
+            lines.append(
+                "Bench checks not verified by this quote: "
+                + "; ".join(requirements["pre_purchase_and_bench_checks"]) + "."
+            )
     tof_role = "robot:cliff_obstacle"
     demands = cost.get("remaining_installation_demand_by_role", {})
     if cost["scope"] in ("first_robot", "fleet") and tof_role in demands:
