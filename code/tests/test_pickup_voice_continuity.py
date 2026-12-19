@@ -13,7 +13,7 @@ from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
 from desk_robot.runtime import Runtime
-from desk_robot.simulator import SimulatedChat, SimulatedScene
+from desk_robot.simulator import SimulatedChat, SimulatedScene, SimulatedSpeaker
 
 
 @pytest.mark.parametrize("edge,detail", [
@@ -209,6 +209,80 @@ def test_retracted_or_stale_pending_candidate_cannot_promote_on_later_sensor(mon
     assert ledger.sensor("pet", "handling_tilt", 30.0)
     assert ledger._state("pet").interrupted_asr is None
     assert "older phrase" not in str(ledger.timeline("pet", 31, live_consent_generation=7))
+
+
+@pytest.mark.parametrize(("elapsed", "visible"), [
+    (0.0, True), (119.999, True), (120.0, True), (120.001, False),
+])
+async def test_body_handling_context_keeps_original_receipt_after_awaited_fault(
+    fleet, tmp_path, monkeypatch, elapsed, visible,
+):
+    fleet.mode = "hardware"
+    robot = fleet.robots[0]
+    tick, continuous = 100.0, 500.0
+    clock = SimpleNamespace(monotonic=lambda: tick, time=time.time)
+    body, faults = {}, []
+    monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.attention.time", clock)
+    for module in ("pet", "attention"):
+        monkeypatch.setattr(f"desk_robot.{module}.continuous_monotonic", lambda: continuous)
+
+    async def status():
+        return body
+
+    async def on_fault(robot_id):
+        nonlocal continuous
+        faults.append(robot_id)
+        await asyncio.sleep(0)
+        continuous += elapsed
+
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path / "memory", ids)
+    conversation = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(
+        fleet, {robot.id: SimpleNamespace(status=status)}, conversation,
+        memory, SimulatedScene(), on_local_fault=on_fault,
+    )
+    pet.attention = ledger = AttentionLedger(ids)
+    ledger.begin_topic(robot.id, "Desk conversation", tick, continuous_at=continuous)
+    state = pet.states[robot.id]
+    state.enabled, state.generation = True, 1
+    try:
+        for sample in range(1, 11):
+            tick, continuous = 100.0 + sample / 16, 500.0 + sample / 16
+            fault = sample == 10
+            body = {
+                "robot_id": robot.id,
+                "motor": {"m0": 0, "m1": 0},
+                "drive_ms": 0,
+                "imu": {
+                    "family": 4, "gyro_id": 0x68, "valid": True,
+                    "acc": [12551, 0, 10531] if sample >= 9 else [0, 0, 16384],
+                    "gyro": [0, 0, 0], "age_ms": 0, "boot_id": 1, "sample_ms": sample,
+                },
+                "safety": {
+                    "required": True, "ready": not fault,
+                    "fault": "floor_out_of_range" if fault else "none",
+                },
+                "touch": {"count": 0, "hold_count": 0, "double_count": 0, "tap_count": 0},
+            }
+            await pet._touch_from_body(robot.id, 1)
+        cue = ledger.timeline(robot.id, tick, now_continuous=continuous)[0]
+        assert ("handling_tilt" in cue["content"]) is visible
+        if visible:
+            assert f"handling_tilt {int(elapsed)}s ago" in cue["content"]
+        assert "Desk conversation" in cue["content"] and "safety_fault" in cue["content"]
+        assert cue["motor_authorized"] is cue["physical_action_verified"] is False
+        assert faults == [robot.id]
+        assert state.handling_events == 1
+        assert {record.kind for record in memory.recent(robot.id)} == {
+            "handling_tilt", "safety_fault",
+        }
+        assert not conversation.speaker.spoken
+    finally:
+        state.enabled = False
+        await pet.close()
+        conversation.memory_admission.close()
 
 
 @pytest.mark.parametrize("failed_kind", ["safety_fault", "handling_tilt", "touch_double"])
