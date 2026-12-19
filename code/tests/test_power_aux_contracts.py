@@ -135,7 +135,7 @@ def test_legacy_optional_null_clock_remains_raw_compatible(frame, group, field):
      "Invalid INA226 saturated shunt source"),
     (("power", "fuel_age_ms", None), ("power", "pack_age_ms", None),
      "Invalid MAX17048 fuel acquisition age"),
-    (("force", "boot_id", 0), ("proximity", "physically_qualified", True),
+    (("force", "boot_id", 0), ("proximity", "raw", 256),
      "Invalid APDS9960 source"),
 ])
 def test_first_error_is_stable_when_multiple_groups_fail(frame, first, second, message):
