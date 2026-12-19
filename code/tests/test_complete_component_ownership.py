@@ -4,6 +4,8 @@ Source presence != passing tests, physical fit, valid electrical drawing or
 purchasing approval. This is a traceability contract that cannot reduce scope.
 """
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,7 +36,7 @@ VALID_SOURCE_STATES = frozenset({
     "read_only_dual_nec_source", "read_only_nfc_source",
     "readonly_contact_detection_only", "readonly_fuel_source",
     "readonly_power_telemetry_source", "servo_output_source",
-    "shared_feather_firmware_only", "speaker_fit_reference_only",
+    "shared_xiao_firmware_only", "speaker_fit_reference_only",
     "station_read_only_source", "station_soil_source", "station_thermal_source",
     "station_usb_source", "touch_driver_source", "two_mux_source",
 })
@@ -123,6 +125,49 @@ def test_ownership_matrix_rejects_cross_role_substitution_and_unapproved_states(
     bad_state["pet_roles"]["pn532"]["source_state"] = "ready_for_purchase"
     with pytest.raises(AssertionError):
         _validate_ownership_matrix(plan, bad_state)
+
+    stale_station = copy.deepcopy(owners)
+    stale_station["linked_roles"]["shared_room_controller"]["source_state"] = (
+        "shared_feather_firmware_only"
+    )
+    with pytest.raises(AssertionError, match="shared_feather_firmware_only"):
+        _validate_ownership_matrix(plan, stale_station)
+
+
+def test_room_controller_reports_selected_xiao_source_without_releasing_purchase():
+    _, owners = _sources()
+    linked = owners["linked_roles"]["shared_room_controller"]
+    parent = owners["room_roles"]["room_controller"]
+    script = ROOT / "code/scripts/procurement_release.py"
+    for fmt in ("first-robot-json", "order-review-json"):
+        result = subprocess.run(
+            [sys.executable, str(script), "--format", fmt],
+            capture_output=True, check=True, timeout=10,
+        )
+        assert not result.stderr
+        report = json.loads(result.stdout)
+        row = next(r for r in report["linked_decisions"] if r["id"] == "shared_room_controller")
+        assert row["implementation_state"] == linked["source_state"] == "shared_xiao_firmware_only"
+        assert row["implementation_source"] == linked["source"] == (
+            "code/firmware/room_station/platformio.ini"
+        )
+        assert row["implementation_test"] == linked["host_test"] == (
+            "code/tests/test_room_station_full_profile.py"
+        )
+        if fmt == "order-review-json":
+            assert row["sku"] == "102010448"
+            assert row["order_review_status"] == "INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE"
+            assert row["additional_purchase_quantity"] == 0
+            assert row["tests_executed_by_order_generator"] is False
+            assert report["complete_robot_purchase_approved"] is False
+            assert report["strict_physical_release_approved"] is False
+        else:
+            parent_row = next(r for r in report["roles"] if r["id"] == "room_controller")
+            assert parent_row["remaining_qualification"] == parent["remaining_qualification"]
+            assert "XIAO BLE (102010448)" in parent_row["remaining_qualification"]
+            assert "unverified" in parent_row["remaining_qualification"]
+            assert row["additive_purchase_authorized"] is False
+            assert report["purchase_approved"] is False
 
 
 def test_ownership_matrix_never_equates_source_presence_with_buy_approval():
