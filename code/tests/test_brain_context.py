@@ -2222,6 +2222,63 @@ async def test_group_history_expires_from_last_transition_across_sleep(
                 assert any(item["kind"] == "conversation_continuity" for item in timeline)
 
 
+
+@pytest.mark.parametrize(("line", "excerpt"), [
+    ("I think the spare key is stored in drawer 12.",
+     "I think the spare key is stored in drawer 12."),
+    ("I remember the key is sitting inside drawer 12.",
+     "I remember the key is sitting inside drawer …"),
+    ("The rehearsal supplies are stored in drawer 12. Then check the other room.",
+     "The rehearsal supplies are stored in drawer …"),
+])
+async def test_group_speech_attention_marks_only_clipped_text(settings, tokens, line, excerpt):
+    import httpx
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.simulator import SimulatedScene
+
+    settings.fleet_text_sharing_enabled = True
+    app = create_app(settings)
+    mine, peer = "robot-01", "robot-02"
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    prefix = "Earlier speech transmitted, playback unverified: "
+
+    async def reply(_):
+        return line
+
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=headers,
+    ) as client:
+        runtime = app.state.runtime
+        runtime.multimodal = MultimodalOrchestrator(
+            settings, runtime.pet.heads, SimulatedScene(), runtime.pet._vision_lock,
+        )
+        runtime.conversation.chat = SimpleNamespace(reply=reply)
+        response = await client.post("/v1/conversation", json={
+            "robot_ids": [mine, peer], "topic": "Where should we keep tools?", "utterances": 1,
+        })
+        assert response.status_code == 200
+        assert response.json()["transcript"] == [{"robot_id": mine, "text": line}]
+        assert runtime.conversation.speaker.spoken == [(mine, line)]
+
+        response = await client.get(f"/v1/pet/{mine}/interaction-context")
+        assert response.status_code == 200
+        body = response.json()
+        [attention] = [
+            row for row in body["current_interaction_timeline"]
+            if row.get("kind") == "conversation_continuity"
+        ]
+        assert attention["source"] == "mac_volatile_attention"
+        assert attention["physical_action_verified"] is False
+        assert attention["motor_authorized"] is False
+        assert attention["content"].split(prefix, 1)[1] == excerpt
+        assert body["model_context"].split(prefix, 1)[1] == excerpt
+
+        peer_response = await client.get(f"/v1/pet/{peer}/interaction-context")
+        assert peer_response.status_code == 200
+        assert prefix not in peer_response.json()["model_context"]
+
+
 async def test_group_dialogue_cancellation_preserves_unplayed_status(settings):
     import asyncio
 
