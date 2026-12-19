@@ -4,6 +4,7 @@ import configparser
 import copy
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -221,7 +222,7 @@ def test_room_station_cli_keeps_preinstall_separate_from_verification(tmp_path, 
     assert 'before' in help_text and 'after' in help_text
 
     run(install)
-    assert calls.mock_calls == [call.install(envs, LOCK)]
+    assert calls.mock_calls == [call.install(envs, LOCK, core_dir=tmp_path)]
     run()
     inventory = CODE / 'firmware/room_station/.pio/libdeps'
     expected = [call.inventory(inventory / env, LOCK) for env in envs]
@@ -238,6 +239,44 @@ def test_room_station_cli_keeps_preinstall_separate_from_verification(tmp_path, 
     assert calls.mock_calls == expected
 
 
+@pytest.mark.parametrize("explicit", [False, True], ids=["inherit", "override"])
+@pytest.mark.parametrize("ambient", [False, True], ids=["unset", "ambient"])
+def test_room_station_preinstall_uses_selected_core_directory(
+    tmp_path, monkeypatch, explicit, ambient,
+):
+    import verify_room_station_dependencies as station
+
+    requested = str(tmp_path / 'alternate core')
+    inherited = str(tmp_path / 'existing core') if ambient else None
+    if inherited is None:
+        monkeypatch.delenv('PLATFORMIO_CORE_DIR', raising=False)
+    else:
+        monkeypatch.setenv('PLATFORMIO_CORE_DIR', inherited)
+    monkeypatch.setenv('ROOM_STATION_ENV_SENTINEL', 'inherited')
+    run = Mock()
+    monkeypatch.setattr(subprocess, 'run', run)
+    args = ['verify', '--install-transitives', 'xiao_nrf52840_room_bench']
+    if explicit:
+        args.extend(['--core-dir', requested])
+    monkeypatch.setattr(sys, 'argv', args)
+
+    station.main()
+
+    assert run.call_count == 1
+    command = run.call_args.args[0]
+    assert command[:6] == ['uvx', '--from', f"platformio=={LOCK['platformio']}",
+                           'pio', 'pkg', 'install']
+    assert run.call_args.kwargs['check'] is True
+    child_env = run.call_args.kwargs.get('env')
+    if explicit:
+        assert child_env is not None
+        assert child_env['PLATFORMIO_CORE_DIR'] == requested
+        assert child_env['ROOM_STATION_ENV_SENTINEL'] == 'inherited'
+    else:
+        assert child_env is None
+    assert os.getenv('PLATFORMIO_CORE_DIR') == inherited
+
+
 def test_room_station_preinstalls_exact_transitives(monkeypatch):
     run = Mock()
     monkeypatch.setattr(subprocess, 'run', run)
@@ -248,7 +287,7 @@ def test_room_station_preinstalls_exact_transitives(monkeypatch):
     install_transitives(environments, LOCK)
     run.assert_called_once()
     (command,), kwargs = run.call_args
-    assert kwargs == {'check': True}
+    assert kwargs == {'check': True, 'env': None}
     assert command[:6] == ['uvx', '--from', f"platformio=={LOCK['platformio']}", 'pio', 'pkg', 'install']
     assert '--no-save' in command and '--skip-dependencies' in command
     assert [command[i + 1] for i, arg in enumerate(command) if arg == '-e'] == environments
