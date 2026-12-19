@@ -84,7 +84,7 @@ Demand is separate from whole packages and their projected contents. Projected s
 | robot:reed | 1 | 0 | One owned; optional read-only MCP23017 GPIOB0 active-low reed input on mux 0x71 lane 5. WROOM GPIO36 is reserved exclusively for left terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:pir | 1 | 0 | One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. WROOM GPIO39 is reserved exclusively for right terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:bmp280 | 1 | 0 | One photographed; do not mistake for humidity sensor | REPORTED_STOCK_INSPECTION_PENDING |
-| robot:sht41 | 1 | 1 | 7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 × 6.12 mm, fixed 0x44) for breath reaction with condensation-resistant mounting. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:sht41 | 1 | 1 | 7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 × 6.12 mm, fixed 0x44) for opt-in local temperature and humidity changes. Deliberate breath interaction remains an unqualified expansion. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:pn532 | 1 | 1 | Seeed Grove NFC PN532 113020006, set the carrier to I2C mode for accessory lane 5. | INDEXED_QUOTE_RECONFIRM |
 | robot:mcp23017 | 1 | 1 | DFRobot DFR0626 MCP23017 expander at 0x20 on accessory lane 5. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:haptic_motor | 1 | 0 | One photographed; buy further units after count | REPORTED_STOCK_INSPECTION_PENDING |
@@ -589,7 +589,7 @@ State: **REPORTED_STOCK_INSPECTION_PENDING**. Vendor/SKU: unselected / unselecte
 
 ### robot:sht41
 
-7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 × 6.12 mm, fixed 0x44) for breath reaction with condensation-resistant mounting.
+7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 × 6.12 mm, fixed 0x44) for opt-in local temperature and humidity changes. Deliberate breath interaction remains an unqualified expansion.
 
 State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: 7Semi / ES-13522.
 
@@ -605,8 +605,8 @@ Manufacturer manual specifies Sensirion SHT41, 1.08–3.6 V supply (3.3 V typica
 - [Compatibility source 1](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/)
 - [Compatibility source 2](https://7semi.com/content/datasheets/7Semi%20_ES-13522_SHT41_BREAKOUT_1.0.pdf)
 - [Compatibility source 3](https://7semi.com/content/datasheets/Datasheet_SHT4x.pdf)
-- Sourcing: Confirm Qwiic/1.27 mm mating lead, condensation-resistant breath-port mounting, and Mumbai-to-destination shipping in the checkout quote.
-- After delivery: Verify received SHT41 chip identity, onboard I2C pull-ups on accessory lane 3, 0x44 CRC reads, and breath/condensation recovery on the mounted shell.
+- Sourcing: Confirm Qwiic/1.27 mm mating lead, mounting that protects the ambient probe from condensation, and Mumbai-to-destination shipping in the checkout quote.
+- After delivery: Verify received SHT41 chip identity, onboard I2C pull-ups on accessory lane 3, 0x44 CRC reads, and local temperature and humidity readings after mounting.
 
 ### robot:pn532
 
