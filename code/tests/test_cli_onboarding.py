@@ -3,12 +3,13 @@
 import json
 import sqlite3
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from desk_robot import cli
+from desk_robot import calibration, cli
 from desk_robot.api import create_app
 from fastapi.testclient import TestClient
 
@@ -111,6 +112,10 @@ def test_doctor_credentials_guidance_preserves_private_values(monkeypatch, capsy
     ({"robot_id": "robot-02"}, "identity_mismatch", 400),
     ({"head_device_id": "private-marker"}, "identity_mismatch", 409),
     ({"simulation_only": False}, "identity_mismatch", 400),
+    ({"expires_at": "not-a-date"}, "invalid_schema", 409),
+    ({"expires_at": "2029-12-31T23:59:59Z"}, "expired", 400),
+    ({"expires_at": "2029-12-31T19:00:00-05:00"}, "expired", 400),
+    ({"expires_at": "2030-01-01T00:00:01Z"}, "valid", 202),
     ({"simulation_only": False, "robot_id": "robot-01", "expires_at": "2099-01-01T00:00:00Z"},
      "valid", 202),
     ({}, "valid", 202),
@@ -125,6 +130,15 @@ def test_simulation_fixture_diagnostic_and_pickup(
     path = config.with_name("calibration.simulation.json")
     shipped = (source / path.name).read_text()
     if isinstance(fixture, dict):
+        if "expires_at" in fixture:
+            class FixtureClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    assert tz is UTC
+                    return cls(2030, 1, 1, tzinfo=UTC)
+
+            monkeypatch.setattr(cli, "datetime", FixtureClock, raising=False)
+            monkeypatch.setattr(calibration, "datetime", FixtureClock)
         path.write_text(json.dumps(json.loads(shipped) | fixture) if fixture else shipped)
     elif fixture == "directory":
         path.mkdir()
