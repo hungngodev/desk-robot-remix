@@ -580,8 +580,10 @@ def verify(plan: dict, body: str, head: str, tof_header: str | None = None) -> N
     _verify_range_lanes(bus, tof_constants)
 
 
-def render(plan: dict, body: str, head: str) -> str:
-    verify(plan, body, head)
+def render(
+    plan: dict, body: str, head: str, *, tof_header: str | None = None,
+) -> str:
+    verify(plan, body, head, tof_header=tof_header)
     bus = plan["bus"]
     rows = []
 
@@ -844,9 +846,12 @@ def main() -> None:
     parser.add_argument("--out", type=Path, help="Write generated Markdown here")
     args = parser.parse_args()
     root = args.root
-    output = render(read_wiring_plan(root / PLAN),
-                    (root / BODY_PINS).read_text(),
-                    (root / HEAD_PINS).read_text())
+    output = render(
+        read_wiring_plan(root / PLAN),
+        (root / BODY_PINS).read_text(),
+        (root / HEAD_PINS).read_text(),
+        tof_header=(root / TOF_BUS_HEADER).read_text(encoding="utf-8"),
+    )
     if args.out:
         args.out.write_text(output, encoding="utf-8")
     else:
