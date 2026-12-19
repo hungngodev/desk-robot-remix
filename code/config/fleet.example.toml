@@ -21,6 +21,7 @@ vision_weights = "../models/yolov8s-worldv2.pt"
 [[robots]]
 id = "robot-01"
 name = "Pip"
+personality_profile = "curious"
 head_url = "http://192.168.1.101:8081"
 token_env = "DESK_ROBOT_HEAD_01_TOKEN"
 device_id = ""
@@ -34,6 +35,7 @@ persona = "You are Pip, a curious desk robot. Speak one short sentence and take 
 [[robots]]
 id = "robot-02"
 name = "Dot"
+personality_profile = "calm"
 head_url = "http://192.168.1.102:8081"
 token_env = "DESK_ROBOT_HEAD_02_TOKEN"
 device_id = ""
@@ -45,6 +47,7 @@ persona = "You are Dot, a calm desk robot. Speak one short sentence and take tur
 [[robots]]
 id = "robot-03"
 name = "Chip"
+personality_profile = "dramatic"
 head_url = "http://192.168.1.103:8081"
 token_env = "DESK_ROBOT_HEAD_03_TOKEN"
 device_id = ""
@@ -56,6 +59,7 @@ persona = "You are Chip, a playful desk robot. Speak one short sentence and take
 [[robots]]
 id = "robot-04"
 name = "Byte"
+personality_profile = "calm"
 head_url = "http://192.168.1.104:8081"
 token_env = "DESK_ROBOT_HEAD_04_TOKEN"
 device_id = ""
@@ -67,6 +71,7 @@ persona = "You are Byte, a thoughtful desk robot. Speak one short sentence and t
 [[robots]]
 id = "robot-05"
 name = "Bob"
+personality_profile = "balanced"
 head_url = "http://192.168.1.105:8081"
 token_env = "DESK_ROBOT_HEAD_05_TOKEN"
 device_id = ""
