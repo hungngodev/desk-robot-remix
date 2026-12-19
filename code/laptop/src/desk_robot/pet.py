@@ -5902,22 +5902,25 @@ class PetController:
         room_current: Callable[[], bool] | None = None,
     ) -> _T | None:
         """Bound a single local model inference to the remaining observation lifetime."""
-        elapsed_s = PetController._observation_age_s(offered_at, offered_continuous_at)
-        if elapsed_s is None:
-            return None
-        remaining = self.max_observation_age - elapsed_s
+        def remaining_time() -> float:
+            elapsed = PetController._observation_age_s(offered_at, offered_continuous_at)
+            return 0.0 if elapsed is None else self.max_observation_age - elapsed
+
+        remaining = remaining_time()
         if remaining <= 0:
             return None
 
-        async def admitted(check: Callable[[], bool]) -> _T | None:
-            # The USB source can retire between scheduling and the provider's first step.
-            return await call() if check() else None
+        async def admitted() -> _T | None:
+            # The event or its USB source can expire before the queued provider starts.
+            if (room_current is not None and not room_current()) or remaining_time() <= 0:
+                return None
+            return await call()
 
         try:
             # Ollama or an alternate decision client may suppress cancellation;
             # its obsolete answer cannot retain this candidate past deadline.
             return await _bounded_head_reply(
-                admitted(room_current) if room_current is not None else call(), seconds=remaining,
+                admitted(), seconds=remaining,
                 timeout_message="Proactive decision deadline expired",
             )
         except TimeoutError:
