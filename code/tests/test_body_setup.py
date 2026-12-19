@@ -300,6 +300,50 @@ def test_setup_cli_routes_stages_without_network_credentials(monkeypatch, capsys
     assert json.loads(capsys.readouterr().out) == {"stage": "lift", "saved": True}
 
 
+@pytest.mark.parametrize(("lo", "hi", "valid"), [
+    (72, 114, True),
+    (60, 120, True),
+    (95, 110, False),
+    (110, 72, False),
+    (59, 114, False),
+    (72, 121, False),
+])
+def test_lift_setup_cli_validates_limits_before_serial_commands(
+    monkeypatch, capsys, lo, hi, valid,
+):
+    from contextlib import nullcontext
+
+    from desk_robot import body_setup, cli
+
+    port = SetupPort()
+    port.reset_input_buffer = lambda: None
+    monkeypatch.setattr(body_setup, "require_local_serial_device", lambda _: None)
+    monkeypatch.setattr(body_setup, "_open_local_serial", lambda _: nullcontext(port))
+    monkeypatch.setattr(body_setup, "time", SimpleNamespace(
+        monotonic=body_setup.time.monotonic, sleep=lambda _: None,
+    ))
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    monkeypatch.setattr("sys.argv", [
+        "desk-robot", "setup", "--port", "/dev/cu.fake", "--stage", "lift",
+        "--lift-min", str(lo), "--lift-max", str(hi),
+    ])
+
+    if valid:
+        cli.main()
+        out, err = capsys.readouterr()
+        assert not err
+        assert json.loads(out) == {"stage": "lift", "saved": True, "min_deg": lo, "max_deg": hi}
+        assert port.writes == ["disarm", "status", "calliftreset",
+                               f"callift {lo} {hi}", "calliftcommit"]
+    else:
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert not out and "Local calibration arguments outside firmware bounds" in err
+        assert not port.writes
+
+
 def test_command_framing_and_simulator_support_independent_armlift():
     import asyncio
 
