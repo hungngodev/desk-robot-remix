@@ -307,6 +307,8 @@ class CameraFrameHub:
                 if hub is not None:
                     hub._sync_room_consent()
 
+            # Startup can fail after registration, before an owner can close the hub.
+            room_listeners[:] = [entry for entry in room_listeners if entry() is not None]
             room_listeners.append(weakref.ref(_purge_revoked_room))
             self._room_listener_ref = _purge_revoked_room
 
@@ -1468,6 +1470,11 @@ class CameraFrameHub:
         self.quiet_until[robot_id] = -math.inf
 
     def close(self) -> None:
+        listener = getattr(self, "_room_listener_ref", None)
+        if listener is not None:
+            listeners = self._room_settings._room_revocation_listeners
+            listeners[:] = [entry for entry in listeners if entry() is not listener]
+            self._room_listener_ref = None
         self.invalidate_room()
         for robot_id in self.robots:
             self.clear(robot_id)
