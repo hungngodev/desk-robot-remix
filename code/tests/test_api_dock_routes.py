@@ -191,6 +191,36 @@ async def test_ir_deadline_includes_head_lock(dock_client, short_ir_deadline):
     assert calls == [("GET", "/api/ir")] * 2
 
 
+@pytest.mark.parametrize("clock_failed", [False, True])
+async def test_ir_tool_rejects_receipt_when_post_reply_clock_is_unavailable(
+    dock_client, monkeypatch, clock_failed,
+):
+    client, coord = dock_client
+    reading = evidence()
+    reads = []
+
+    def mock_reply(request):
+        reads.append(request.url.path)
+        return httpx.Response(200, json=reading)
+
+    def continuous():
+        if clock_failed and reads:
+            raise OSError("OS clock temporarily unavailable")
+        return 40.0
+
+    monkeypatch.setattr("desk_robot.sleep_clock.continuous_monotonic", continuous)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(mock_reply)) as mock:
+        coord.heads["robot-01"] = HttpHead(coord.robot("robot-01"), mock)
+        result = await client.get("/v1/robots/robot-01/dock/ir")
+    assert reads == ["/api/ir"]
+    if clock_failed:
+        assert result.status_code == 503
+        assert result.json() == {"error": "Invalid NEC elapsed request age"}
+    else:
+        assert result.status_code == 200
+        assert result.json() == reading
+
+
 @pytest.mark.parametrize("cancel_request", [False, True])
 async def test_late_ir_cannot_replace_timeout_or_cancellation(
     dock_client, short_ir_deadline, cancel_request,

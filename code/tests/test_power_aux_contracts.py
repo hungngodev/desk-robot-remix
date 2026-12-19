@@ -567,6 +567,49 @@ def test_continuous_monotonic_selects_platform_sleep_clock(monkeypatch):
     assert seen == [77]
 
 
+@pytest.mark.parametrize(("fault", "expected", "calls"), [
+    (None, (4.0, None), ["awake", "suspend"]),
+    ("awake", (None, "invalid_monotonic_clock"), ["awake"]),
+    ("suspend", (None, "suspend_clock_unavailable"), ["awake", "suspend"]),
+])
+def test_implicit_clock_os_failure_does_not_admit_fresh_evidence(
+    monkeypatch, fault, expected, calls,
+):
+    read = []
+
+    def sample(which, value):
+        read.append(which)
+        if which == fault:
+            raise OSError("OS clock temporarily unavailable")
+        return value
+
+    monkeypatch.setattr(sleep_clock, "time", SimpleNamespace(
+        monotonic=lambda: sample("awake", 12.0),
+        CLOCK_BOOTTIME=8,
+        clock_gettime=lambda _: sample("suspend", 44.0),
+    ))
+    assert sleep_clock.validate_elapsed_with_sleep(
+        10.0, 40.0, now_monotonic=12.0, now_continuous=44.0, require_continuous=True,
+    ) == (4.0, None)
+    assert not read
+    assert sleep_clock.validate_elapsed_with_sleep(
+        10.0, 40.0, require_continuous=True,
+    ) == expected
+    assert read == calls
+    elapsed = sleep_clock.elapsed_with_sleep(10.0, 40.0)
+    assert elapsed == (4.0 if fault is None else math.inf)
+    assert read == calls * 2
+
+
+def test_implicit_clock_does_not_hide_unexpected_errors(monkeypatch):
+    def fail():
+        raise RuntimeError("unexpected clock implementation failure")
+
+    monkeypatch.setattr(sleep_clock, "continuous_monotonic", fail)
+    with pytest.raises(RuntimeError, match="unexpected clock implementation failure"):
+        sleep_clock.validate_elapsed_with_sleep(10.0, 40.0, now_monotonic=12.0)
+
+
 @pytest.mark.asyncio
 async def test_operator_permit_and_drive_deadline_expire_after_sleep(monkeypatch):
     mono_now = 100.0
