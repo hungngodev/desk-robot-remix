@@ -8,6 +8,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -294,18 +296,61 @@ def source_snapshot() -> dict:
     return snapshot
 
 
+def _installed_platformio() -> tuple[str, str, dict[str, str]]:
+    """Identify the already installed Core without upgrading or invoking a build."""
+    path = shutil.which("pio")
+    if path is None:
+        raise FileNotFoundError("PlatformIO executable not on PATH; use the pinned toolchain")
+    path = os.path.abspath(path)
+    lock = json.loads((CODE / "toolchain-lock.json").read_text(encoding="utf-8"),
+                      object_pairs_hook=_unique_lock_fields)
+    body = lock["body"]["platformio"]
+    room = lock["room_station"]["platformio"]
+    if not all(isinstance(pin, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", pin)
+               for pin in (body, room)):
+        raise ValueError("Invalid PlatformIO pin in toolchain-lock.json")
+    check = run("platformio-version", [path, "--version"], ROOT, 10)
+    if not check["pass"]:
+        raise ValueError(check["error"] or f"PlatformIO version exited {check['exit_code']}")
+    match = re.fullmatch(r"PlatformIO Core, version (\S+)", check["output_tail"].strip())
+    if match is None:
+        raise ValueError("Unrecognized PlatformIO Core version")
+    # Dock builds use the same Core as WROOM in CI; room has its own lock entry.
+    return path, match[1], {"wroom": body, "room": room, "dock": body}
+
+
 def run_stages(jobs: list[tuple[str, list[str], Path, int]]) -> list[dict]:
-    """Continue independent checks; never execute a failed CMake dependency."""
+    """Continue independent checks; require prerequisites for dependent stages."""
     dependencies = {"body-compile": "body-cmake", "body-ctest": "body-compile"}
     records = []
     by_name = {}
+    pio = pio_error = None
     for name, argv, cwd, timeout in jobs:
         dependency = dependencies.get(name)
+        skip = None
         if dependency is not None and not by_name[dependency]["pass"]:
+            skip = f"SKIPPED: prerequisite {dependency} did not pass"
+        elif argv[0] == "pio":
+            if pio is None and pio_error is None:
+                try:
+                    pio = _installed_platformio()
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    pio_error = f"INCOMPLETE: {type(exc).__name__}: {str(exc)[:300]}"
+            skip = pio_error
+            if pio is not None:
+                executable, version, pins = pio
+                expected = pins[name.split("-", 1)[0]]
+                if version != expected:
+                    skip = (
+                        f"INCOMPLETE: toolchain-lock.json requires PlatformIO Core {expected}, "
+                        f"found {version}; use the pinned toolchain"
+                    )
+                else:
+                    argv = [executable, *argv[1:]]
+        if skip is not None:
             record = {
                 "name": name, "argv": argv, "cwd": str(cwd),
-                "pass": False, "exit_code": None,
-                "error": f"SKIPPED: prerequisite {dependency} did not pass",
+                "pass": False, "exit_code": None, "error": skip,
                 "elapsed_s": None, "output_tail": "",
             }
         else:
