@@ -142,6 +142,48 @@ class BuildSelectionTests(unittest.TestCase):
             apply.assert_not_called()
             remove.assert_not_called()
 
+    def test_missing_output_pin_leaves_destination_reusable(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            upstream, repaired = root / "source", root / "repaired"
+            output = root / "copies" / "bench"
+
+            def git(repo, *args):
+                return subprocess.check_output(
+                    ["git", "-C", str(repo), "-c", "user.name=Test",
+                     "-c", "user.email=test@example.invalid", *args],
+                    text=True, stderr=subprocess.PIPE,
+                ).strip()
+
+            for repo in (upstream, repaired):
+                repo.mkdir()
+                git(repo, "init", "-q")
+                git(repo, "commit", "--allow-empty", "--no-gpg-sign", "-qm", repo.name)
+            starting_head = git(upstream, "rev-parse", "HEAD")
+            pin = git(repaired, "rev-parse", "HEAD")
+            self.assertNotEqual(starting_head, pin)
+            argv = ["install_overlay.py", "--upstream", str(upstream), "--output", str(output)]
+            with (
+                patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"}),
+                patch.object(sys, "argv", argv),
+                patch.object(overlay, "PIN", pin),
+                patch.object(overlay, "apply") as apply,
+            ):
+                with patch("sys.stderr") as stderr, self.assertRaises(SystemExit) as missing:
+                    overlay.main()
+                self.assertEqual(missing.exception.code, 2)
+                self.assertIn(pin, "".join(args.args[0] for args in stderr.write.call_args_list))
+                self.assertFalse(output.exists())
+                self.assertFalse(output.parent.exists())
+                apply.assert_not_called()
+
+                # Repair only the local source; the pin need not be on its current branch.
+                git(upstream, "fetch", "-q", "--", str(repaired), "HEAD:refs/heads/restored-pin")
+                overlay.main()
+                apply.assert_called_once_with(output, "cores3")
+                self.assertEqual(git(output, "rev-parse", "HEAD"), pin)
+                self.assertEqual(git(upstream, "rev-parse", "HEAD"), starting_head)
+
     def test_build_script_selects_distinct_board_copy_and_private_settings(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
