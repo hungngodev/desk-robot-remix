@@ -48,22 +48,73 @@ def compile_run(source, includes, folder, name):
 WIRE_FAKE = r'''
 #include <cassert>
 #include <cstdint>
+#define ROOM_WIRE_CUSTOM_CLEAR_PINS 1
 #include "room_wire_deadline.h"
 struct Dma { uint32_t PTR = 0, MAXCNT = 0, AMOUNT = 7; };
+struct Psel { uint32_t SCL = 0, SDA = 0; };
+struct W1cReg {
+  uint32_t value = 0;
+  operator uint32_t() const { return value; }
+  W1cReg& operator=(uint32_t clear_mask) {
+    value &= ~clear_mask;
+    return *this;
+  }
+  void latch(uint32_t bits) { value |= bits; }
+};
 struct Registers {
   uint32_t ADDRESS = 0, TASKS_RESUME = 0, TASKS_STARTRX = 0, TASKS_STARTTX = 0;
-  uint32_t TASKS_STOP = 0, TASKS_SUSPEND = 0, ENABLE = 1, ERRORSRC = 0;
+  uint32_t TASKS_STOP = 0, TASKS_SUSPEND = 0, ENABLE = 1;
+  W1cReg ERRORSRC;
+  Psel PSEL;
   uint32_t EVENTS_RXSTARTED = 0, EVENTS_LASTRX = 0, EVENTS_TXSTARTED = 0;
   uint32_t EVENTS_LASTTX = 0, EVENTS_STOPPED = 0, EVENTS_SUSPENDED = 0, EVENTS_ERROR = 0;
   Dma RXD, TXD;
 } regs;
+constexpr uint32_t TWIM_ERRORSRC_OVERRUN_Msk = 0x1U;
+constexpr uint32_t TWIM_ERRORSRC_ANACK_Msk = 0x2U;
+constexpr uint32_t TWIM_ERRORSRC_DNACK_Msk = 0x4U;
+struct FakeClearBus {
+  bool sda_stuck = false;
+  bool scl_stuck = false;
+  unsigned release_after = 0;
+  unsigned pulses = 0;
+  unsigned clear_calls = 0;
+  bool sda_low = false;
+  bool scl_low = false;
+  bool ever_drove_high = false;
+  void release_sda() { sda_low = false; }
+  void pull_sda_low() { sda_low = true; }
+  void release_scl() { scl_low = false; }
+  void pull_scl_low() { scl_low = true; ++pulses; }
+  bool read_sda() const {
+    if (sda_low) return false;
+    if (sda_stuck) return false;
+    return pulses >= release_after;
+  }
+  bool read_scl() const { return !scl_low && !scl_stuck; }
+  void half_cycle_delay() const {}
+} fake_clear_bus;
+namespace desk_robot_room {
+inline BusClearResult clear_room_wire_pins(uint32_t, uint32_t) {
+  ++fake_clear_bus.clear_calls;
+  return clear_room_i2c_bus(fake_clear_bus);
+}
+}
 uint32_t clock_us = 0, blocked = 0;
+uint32_t inject_error_at = 0, inject_error_bits = 0;
 uint32_t micros() {
   clock_us += 100;
   uint32_t* events[] = {&regs.EVENTS_RXSTARTED, &regs.EVENTS_LASTRX,
     &regs.EVENTS_TXSTARTED, &regs.EVENTS_LASTTX, &regs.EVENTS_STOPPED,
     &regs.EVENTS_SUSPENDED};
-  for (unsigned i = 0; i < 6; ++i) *events[i] = blocked == i + 1 ? 0 : 1;
+  for (unsigned i = 0; i < 6; ++i) {
+    if (inject_error_at == i + 1) {
+      regs.EVENTS_ERROR = 1;
+      regs.ERRORSRC.latch(inject_error_bits);
+      inject_error_at = 0;
+    }
+    *events[i] = blocked == i + 1 ? 0 : 1;
+  }
   return clock_us;
 }
 struct Buffer {
@@ -72,15 +123,20 @@ struct Buffer {
   void clear() { _iHead = 0; }
   unsigned available() const { return _iHead; }
 };
-constexpr uint32_t TWIM_ERRORSRC_ANACK_Msk = 1, TWIM_ERRORSRC_DNACK_Msk = 2;
 class TwoWire {
  public:
   Registers* _p_twim = &regs;
   Buffer rxBuffer, txBuffer;
+  uint32_t _uc_pinSDA = 4, _uc_pinSCL = 5;
   uint8_t txAddress = 0x62;
   bool transmissionBegun = true;
   unsigned begins = 0;
-  void begin() { ++begins; regs.ENABLE = 1; }
+  void begin() {
+    ++begins;
+    regs.ENABLE = 1;
+    regs.PSEL.SDA = _uc_pinSDA;
+    regs.PSEL.SCL = _uc_pinSCL;
+  }
   uint8_t requestFrom(uint8_t address, size_t quantity, bool stopBit);
   uint8_t endTransmission(bool stopBit);
 };
@@ -94,12 +150,18 @@ int main() {
         (!rx && (fail == 1 || fail == 2))) continue;
     const bool stop = fail != 6;
     regs = Registers{}; clock_us = 0; blocked = fail;
+    inject_error_at = 0; inject_error_bits = 0;
+    fake_clear_bus = FakeClearBus{};
+    fake_clear_bus.release_after = 3;
     TwoWire wire;
     const auto status = rx ? wire.requestFrom(0x62, 7, stop) : wire.endTransmission(stop);
     assert(status == (rx ? 0 : 4));
     assert(clock_us >= 10000 && clock_us <= 10200);
     assert(wire.begins == 1 && wire.rxBuffer.available() == 0);
     assert(regs.TASKS_STOP == 1 && regs.ENABLE == 1);
+    assert(regs.PSEL.SDA == wire._uc_pinSDA && regs.PSEL.SCL == wire._uc_pinSCL);
+    assert(regs.ERRORSRC == 0 && fake_clear_bus.clear_calls == 1);
+    assert(fake_clear_bus.pulses == 3 && !fake_clear_bus.ever_drove_high);
     // A persistent stall remains bounded on every later attempt. Foreground
     // USB/heartbeat service can run between attempts instead of rebooting.
     unsigned usb_passes = 0;
@@ -115,10 +177,77 @@ int main() {
     assert(wire.endTransmission(false) == 0);
   }
   }
+  // Held-low SCL aborts bus clear with zero clocks without spinning.
+  regs = Registers{}; clock_us = 0; blocked = 1;
+  fake_clear_bus = FakeClearBus{}; fake_clear_bus.scl_stuck = true;
+  {
+    TwoWire wire;
+    assert(wire.requestFrom(0x62, 7, true) == 0);
+    assert(fake_clear_bus.clear_calls == 1 && fake_clear_bus.pulses == 0);
+  }
   // Unsigned deadlines remain bounded across micros() rollover.
   regs = Registers{}; blocked = 1; clock_us = UINT32_MAX - 5000U;
-  TwoWire wire;
-  assert(wire.requestFrom(0x62, 7, true) == 0);
+  fake_clear_bus = FakeClearBus{};
+  {
+    TwoWire wire;
+    assert(wire.requestFrom(0x62, 7, true) == 0);
+  }
+  // #1088: W1C ERRORSRC retirement on requestFrom ANACK with partial RX AMOUNT
+  // must prevent poisoning a subsequent TX DNACK classification.
+  regs = Registers{}; blocked = 0; clock_us = 0;
+  regs.RXD.AMOUNT = 3;
+  {
+    TwoWire wire;
+    wire.txBuffer._iHead = 2;
+    regs.EVENTS_ERROR = 1;
+    regs.ERRORSRC.latch(TWIM_ERRORSRC_ANACK_Msk);
+    assert(wire.requestFrom(0x62, 7, true) == 0);
+    assert(wire.rxBuffer.available() == 0);
+    assert(regs.ERRORSRC == 0 && regs.EVENTS_ERROR == 0);
+    // Subsequent TX DNACK must classify as 3 (not 4 from stale ANACK bit).
+    regs.EVENTS_ERROR = 1;
+    regs.ERRORSRC.latch(TWIM_ERRORSRC_DNACK_Msk);
+    assert(wire.endTransmission(true) == 3);
+    assert(regs.ERRORSRC == 0 && regs.EVENTS_ERROR == 0);
+    // TX ANACK classifies as 2.
+    regs.EVENTS_ERROR = 1;
+    regs.ERRORSRC.latch(TWIM_ERRORSRC_ANACK_Msk);
+    assert(wire.endTransmission(true) == 2);
+    assert(regs.ERRORSRC == 0);
+    // Mixed ANACK|DNACK and OVERRUN classify as 4.
+    regs.EVENTS_ERROR = 1;
+    regs.ERRORSRC.latch(TWIM_ERRORSRC_ANACK_Msk | TWIM_ERRORSRC_DNACK_Msk);
+    assert(wire.endTransmission(true) == 4);
+    assert(regs.ERRORSRC == 0);
+    regs.EVENTS_ERROR = 1;
+    regs.ERRORSRC.latch(TWIM_ERRORSRC_OVERRUN_Msk);
+    assert(wire.endTransmission(true) == 4);
+    assert(regs.ERRORSRC == 0);
+    // Clean recovery and repeated-start SUSPEND path.
+    regs.RXD.AMOUNT = 7;
+    assert(wire.requestFrom(0x62, 7, true) == 7);
+    assert(wire.rxBuffer.available() == 7);
+    assert(wire.endTransmission(false) == 0);
+    // Zero AMOUNT clean read.
+    regs.RXD.AMOUNT = 0;
+    assert(wire.requestFrom(0x62, 7, true) == 0);
+  }
+  // Injected error at each task/event phase via micros() stays bounded and clean.
+  for (unsigned phase = 1; phase <= 4; ++phase) {
+    regs = Registers{}; blocked = 0; clock_us = 0;
+    inject_error_at = phase;
+    inject_error_bits = (phase <= 2) ? TWIM_ERRORSRC_ANACK_Msk : TWIM_ERRORSRC_DNACK_Msk;
+    TwoWire wire;
+    wire.txBuffer._iHead = 1;
+    if (phase <= 2) {
+      regs.RXD.AMOUNT = 3;
+      assert(wire.requestFrom(0x62, 7, false) == 0);
+      assert(wire.rxBuffer.available() == 0);
+    } else {
+      assert(wire.endTransmission(false) == 3);
+    }
+    assert(regs.ERRORSRC == 0 && regs.EVENTS_ERROR == 0);
+  }
 }
 '''
 

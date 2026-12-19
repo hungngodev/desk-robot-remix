@@ -71,7 +71,8 @@ def test_full_soil_adc_is_actual_three_sample_acquisition_not_stub():
     assert "#if ROOM_SOIL_FITTED" in code
     assert "analogReadResolution(12);" in code
     assert "return analogRead(A0);" in code
-    assert "read_soil_sample" in code
+    assert "read_timed_soil_sample(" in code
+    assert "kSoilBurstMaxMs" in helper
     assert "const int a = read();" in helper
     assert "const int b = read();" in helper
     assert "const int c = read();" in helper
@@ -417,14 +418,15 @@ def test_thermal_transfer_deadline_in_actual_firmware_function(tmp_path):
 #include <cstdint>
 #include <cstring>
 constexpr uint32_t kReportMs = 1000, kThermalScanMaxMs = 250;
+constexpr uint32_t kAmgStabilizeMs = 15000;
 constexpr unsigned AMG88xx_PIXEL_ARRAY_SIZE = 64;
 constexpr uint8_t kAmgAddress = 0x69;
 int Wire;
 uint32_t clock_ms, transfer_ms;
 uint32_t millis() { return clock_ms; }
-bool amg_started, thermal_scan_active, thermal_ever_requested, thermal_valid;
+bool amg_started, amg_stabilized, thermal_scan_active, thermal_ever_requested, thermal_valid;
 uint8_t thermal_next_chunk;
-uint32_t thermal_requested_ms, thermal_started_ms, thermal_sample_ms;
+uint32_t amg_ready_ms, thermal_requested_ms, thermal_started_ms, thermal_sample_ms;
 float thermal[64], thermal_staging[64];
 namespace desk_robot_room {
 struct SensorRecoverySchedule {
@@ -449,6 +451,7 @@ struct ThermalConsentStub {
 """ + step + r"""
 void run(uint32_t start, uint32_t last_start, uint32_t last_duration, bool valid) {
   amg_started = true;
+  amg_stabilized = true;
   thermal_scan_active = thermal_ever_requested = thermal_valid = false;
   thermal_sample_ms = 123;
   for (float& pixel : thermal) pixel = 99;
@@ -505,8 +508,15 @@ def test_room_usb_backpressure_does_not_block_sensor_loop(tmp_path):
     assert "usb_tx.queue_ack(usb_epoch_sync.token());" in loop
     assert "scd_observation(now);" in report
     assert "soil_observation(now);" in report
-    assert "usb_tx.queue_report(telemetry);" in report
-    assert loop.index("report(now);") < loop.index("usb_tx.step(usb_port);")
+    assert (
+        "usb_tx.queue_report(telemetry, thermal_valid, thermal_consent.generation());"
+        in report
+    )
+    assert "usb_tx.retire_thermal_report();" in loop
+    step_call = (
+        "usb_tx.step(usb_port, thermal_consent.allowed(), thermal_consent.generation());"
+    )
+    assert loop.index("report(now);") < loop.index(step_call)
     harness = r"""
 #include <algorithm>
 #include <cassert>
@@ -602,6 +612,44 @@ int main() {
   assert(port.output.size() == 64);
   tx.step(port);
   assert(port.output.size() == 101 && port.output.back() == '\n');
+  // #981: Consent withdrawal retires queued/partial thermal reports and
+  // prepends a newline resync before the next non-thermal report.
+  port.output.clear();
+  port.capacity = 3;
+  port.short_max = 2;
+  fill(line, "{\"amg8833\":{\"valid\":true}}\n");
+  // OFF before first byte: 0 bytes written.
+  assert(tx.queue_report(line, true, 1));
+  tx.retire_thermal_report();
+  drain(tx, port);
+  assert(port.output.empty());
+  // OFF after partial prefix via step() generation fence: suffix dropped, next
+  // non-thermal line starts after a resync '\n'.
+  assert(tx.queue_report(line, true, 1));
+  tx.step(port, true, 1);  // emits "{\"..." (2 bytes)
+  assert(port.output == "{\"");
+  tx.step(port, false, 2); // consent revoked -> retires remaining suffix
+  fill(line, "{\"amg8833\":{\"valid\":false}}\n");
+  assert(tx.queue_report(line, false, 2));
+  port.capacity = 512;
+  port.short_max = 512;
+  drain(tx, port);
+  assert(port.output == "{\"\n{\"amg8833\":{\"valid\":false}}\n");
+  // OFF then ON in one input pass changes generation (1 -> 3): old report retired.
+  port.output.clear();
+  fill(line, "{\"amg8833\":{\"valid\":true}}\n");
+  assert(tx.queue_report(line, true, 1));
+  tx.step(port, true, 3);
+  drain(tx, port);
+  assert(port.output.empty());
+  // Zero-capacity FIFO + pending SYNC ACK + revoke preserves ACK ordering.
+  port.capacity = 0;
+  assert(tx.queue_report(line, true, 3));
+  tx.retire_thermal_report();
+  tx.queue_ack("4444444444444444");
+  port.capacity = 512;
+  drain(tx, port);
+  assert(port.output == "\nSYNC_ACK 4444444444444444\r\n");
 }
 """
     compiler = shutil.which("c++")
@@ -698,7 +746,9 @@ def test_amg_recovery_waits_for_checked_writes_and_fresh_frames(tmp_path):
         "AmgRecovery amg_recovery;", 1
     )[0]
     assert "amg.begin(" not in src
-    assert "if (amg_recovery.take_ready()) amg_started = true;" in src
+    assert "if (amg_recovery.take_ready()) {" in src
+    assert "amg_stabilized = false;" in src
+    assert "amg_ready_ms = now;" in src
     assert "if (amg_transaction) return;" in src
     harness = r"""
 #include <cassert>
@@ -785,7 +835,7 @@ def test_room_report_uses_completed_sensor_acquisitions():
     assert scd.index("scd.readMeasurement(") < scd.index("last_scd_ms = millis();")
     assert "scd.getDataReadyStatus" not in scd_format
     assert "scd.readMeasurement" not in scd_format
-    assert soil.index("read_soil_sample(") < soil.index("soil_sample_ms = millis();")
+    assert soil.index("read_timed_soil_sample(") < soil.index("soil_sample_ms = timed.sample_ms;")
     assert "analogRead(" not in soil_format
     assert "telemetry.print(soil_sample_ms);" in soil_format
     assert "scd_step(now);\n    soil_step();\n    now = millis();\n    report(now);" in loop
@@ -967,7 +1017,10 @@ def test_room_loop_watchdog_feeds_only_after_completed_pass(tmp_path):
     assert loop.lstrip().startswith("if (!room_watchdog_ready) return;")
     assert "delay(" not in setup
     assert src.count("room_watchdog.completed_pass(*NRF_WDT);") == 1
-    assert loop.index("usb_tx.step(usb_port)") < loop.index("room_watchdog.completed_pass")
+    assert (
+        loop.index("usb_tx.step(usb_port, thermal_consent.allowed(), thermal_consent.generation())")
+        < loop.index("room_watchdog.completed_pass")
+    )
     assert loop.rstrip().endswith("room_watchdog.completed_pass(*NRF_WDT);\n}")
     watchdog = "class RoomLoopWatchdog {" + src.split(
         "class RoomLoopWatchdog {", 1

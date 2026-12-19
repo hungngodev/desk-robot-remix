@@ -89,4 +89,85 @@ int main() {
   assert(first.valid && first.raw_adc == 2001);
   assert(!invalid.valid && invalid.raw_adc == 0);
   assert(recovered.valid && recovered.raw_adc == 3001);
+
+  // Timed soil bursts: exact boundary, +1ms over budget, 1100ms stall,
+  // uint32 rollover, invalid 3rd sample within budget, and recovery.
+  {
+    std::uint32_t now = 10000;
+    FakeAdc adc{2000, 2001, 2002};
+    const auto exact = desk_robot_room::read_timed_soil_sample(
+        [&]() {
+          now += (adc.next == 0 ? 20U : 0U);
+          return adc();
+        },
+        [&]() { return now; });
+    assert(exact.valid && exact.raw_adc == 2001 && exact.sample_ms == 10000U);
+    assert(exact.elapsed_ms == desk_robot_room::kSoilBurstMaxMs);
+  }
+  {
+    std::uint32_t now = 10000;
+    FakeAdc adc{2000, 2001, 2002};
+    const auto over = desk_robot_room::read_timed_soil_sample(
+        [&]() {
+          now += (adc.next == 0 ? 21U : 0U);
+          return adc();
+        },
+        [&]() { return now; });
+    assert(!over.valid && over.raw_adc == 0 && over.sample_ms == 0U);
+    assert(over.elapsed_ms == 21U);
+  }
+  {
+    std::uint32_t now = 10000;
+    FakeAdc adc{2000, 2001, 2002};
+    const auto stall = desk_robot_room::read_timed_soil_sample(
+        [&]() {
+          if (adc.next == 0) now += 1100U;
+          return adc();
+        },
+        [&]() { return now; });
+    assert(!stall.valid && stall.raw_adc == 0 && stall.elapsed_ms == 1100U);
+  }
+  {
+    const std::uint32_t start = 0xFFFFFFF6U;
+    std::uint32_t now = start;
+    FakeAdc adc{2000, 2001, 2002};
+    const auto wrap_ok = desk_robot_room::read_timed_soil_sample(
+        [&]() {
+          now += (adc.next == 0 ? 20U : 0U);
+          return adc();
+        },
+        [&]() { return now; });
+    assert(wrap_ok.valid && wrap_ok.raw_adc == 2001 && wrap_ok.sample_ms == start);
+    assert(wrap_ok.elapsed_ms == 20U);
+
+    now = start;
+    FakeAdc adc2{2000, 2001, 2002};
+    const auto wrap_over = desk_robot_room::read_timed_soil_sample(
+        [&]() {
+          now += (adc2.next == 0 ? 21U : 0U);
+          return adc2();
+        },
+        [&]() { return now; });
+    assert(!wrap_over.valid && wrap_over.elapsed_ms == 21U);
+  }
+  {
+    std::uint32_t now = 500;
+    FakeAdc bad_third{2000, 2001, 4095};
+    const auto rejected = desk_robot_room::read_timed_soil_sample(
+        [&]() {
+          now += 1U;
+          return bad_third();
+        },
+        [&]() { return now; });
+    assert(!rejected.valid && rejected.raw_adc == 0 && rejected.sample_ms == 0U);
+
+    FakeAdc ok_next{2050, 2051, 2052};
+    const auto next_ok = desk_robot_room::read_timed_soil_sample(
+        [&]() {
+          now += 1U;
+          return ok_next();
+        },
+        [&]() { return now; });
+    assert(next_ok.valid && next_ok.raw_adc == 2051 && next_ok.sample_ms == 503U);
+  }
 }

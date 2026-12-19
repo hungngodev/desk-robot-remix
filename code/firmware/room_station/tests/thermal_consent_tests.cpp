@@ -17,6 +17,7 @@ namespace {
 constexpr size_t AMG88xx_PIXEL_ARRAY_SIZE = 64;
 constexpr uint32_t kReportMs = 1000;
 constexpr uint32_t kThermalScanMaxMs = 250;
+constexpr uint32_t kAmgStabilizeMs = 15000;
 constexpr uint8_t kAmgAddress = 0x69;
 
 uint32_t fake_now_ms = 0;
@@ -55,6 +56,8 @@ FakeAmgRecovery amg_recovery;
 desk_robot_room::ThermalConsentGate thermal_consent;
 desk_robot_room::SensorRecoverySchedule sensor_recovery;
 bool amg_started = false;
+bool amg_stabilized = false;
+uint32_t amg_ready_ms = 0;
 float thermal[AMG88xx_PIXEL_ARRAY_SIZE] = {};
 float thermal_staging[AMG88xx_PIXEL_ARRAY_SIZE] = {};
 bool thermal_valid = false;
@@ -96,6 +99,7 @@ int main() {
   assert(!thermal_consent.take_revoked());
 
   amg_started = true;
+  amg_stabilized = true;
   for (uint32_t chunk = 0; chunk < 8; ++chunk) {
     fake_now_ms = 200U + chunk;
     thermal_step(fake_now_ms);
@@ -117,7 +121,7 @@ int main() {
   assert(thermal_consent.take_revoked());
   assert(!thermal_consent.take_revoked());
   revoke_thermal_scan();
-  assert(!thermal_scan_active && !thermal_valid && !amg_started);
+  assert(!thermal_scan_active && !thermal_valid && !amg_started && !amg_stabilized);
   assert(amg_recovery.reset_called);
   for (size_t i = 0; i < AMG88xx_PIXEL_ARRAY_SIZE; ++i) {
     assert(thermal[i] == 0.0f && thermal_staging[i] == 0.0f);

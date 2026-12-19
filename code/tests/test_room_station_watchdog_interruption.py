@@ -39,6 +39,8 @@ struct Sync {
   bool consume(uint8_t) { return false; }
   int token() { return 0; }
   bool take_revoked() { return false; }
+  bool allowed() const { return false; }
+  uint32_t generation() const { return 0; }
 } usb_epoch_sync, thermal_consent;
 struct RadarUart {
   bool poll(uint32_t) { return false; }
@@ -52,7 +54,8 @@ int usb_port;
 unsigned sends = 0, reports = 0;
 struct UsbTx {
   void queue_ack(int) {}
-  void step(int) { ++sends; }
+  void retire_thermal_report() {}
+  void step(int, bool = false, uint32_t = 0) { ++sends; }
 } usb_tx;
 void revoke_thermal_scan() {}
 struct SimulatedWatchdogReset {};

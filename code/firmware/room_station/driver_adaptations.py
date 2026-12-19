@@ -38,7 +38,26 @@ def adapt_wire(source: str) -> str:
                 "if (!deadline.wait([this]() { return !(" + condition +
                 "); }, []() { return micros(); })) {\n"
                 "      desk_robot_room::abort_room_wire(*_p_twim);\n"
+                "      desk_robot_room::clear_room_wire_pins(_uc_pinSDA, _uc_pinSCL);\n"
                 "      rxBuffer.clear();\n      begin();\n      return " + error + ";\n    }",
+            )
+        if error == "0":
+            section = replace_once(
+                section,
+                "  if (_p_twim->EVENTS_ERROR)\n"
+                "  {\n"
+                "    _p_twim->EVENTS_ERROR = 0x0UL;\n"
+                "  }\n\n"
+                "  byteRead = rxBuffer._iHead = _p_twim->RXD.AMOUNT;",
+                "  if (_p_twim->EVENTS_ERROR)\n"
+                "  {\n"
+                "    _p_twim->EVENTS_ERROR = 0x0UL;\n"
+                "    const uint32_t error = _p_twim->ERRORSRC;\n"
+                "    _p_twim->ERRORSRC = error;\n"
+                "    rxBuffer.clear();\n"
+                "    return 0;\n"
+                "  }\n\n"
+                "  byteRead = rxBuffer._iHead = _p_twim->RXD.AMOUNT;",
             )
         source = source[:begin] + section + source[end:]
     return source

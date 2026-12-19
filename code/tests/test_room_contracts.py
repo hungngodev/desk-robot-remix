@@ -262,7 +262,10 @@ ROOT_1 = Path(__file__).resolve().parents[2]
 
 def test_room_usb_adapter_never_retries_a_short_fifo_write(tmp_path):
     src = (ROOT_1 / "code/firmware/room_station/src/main.cpp").read_text()
-    assert "usb_tx.step(usb_port);" in src
+    assert (
+        "usb_tx.step(usb_port, thermal_consent.allowed(), thermal_consent.generation());"
+        in src
+    )
     adapter = "class RoomUsbPort" + src.split("class RoomUsbPort", 1)[1].split(
         "RoomUsbPort usb_port;", 1
     )[0]
@@ -454,7 +457,8 @@ def test_room_station_wiring_matches_firmware_and_power_plan():
     firmware = (STATION / "src/main.cpp").read_text()
     for token in (
         "Wire.setClock(100000);",
-        "Serial1.begin(256000);",
+        "#define ROOM_RADAR_BAUD 115200UL",
+        "Serial1.begin(ROOM_RADAR_BAUD);",
         "SCD41_I2C_ADDR_62",
         "kBmePrimary = 0x77;",
         "kBmeAlternate = 0x76;",
@@ -462,6 +466,12 @@ def test_room_station_wiring_matches_firmware_and_power_plan():
         "analogRead(A0)",
     ):
         assert token in firmware
+    assert "Serial1.begin(256000)" not in firmware
+    readme = (STATION / "README.md").read_text()
+    assert "ROOM_RADAR_BAUD" in readme
+    assert "115200" in readme
+    assert "Baud460800" in readme
+    assert "0x0005" in readme and "0x0007" in readme
     pod = json.loads((HARDWARE / "full-feature-plan.json").read_text())["room_pod"]
     power = pod["power_reference"]
     assert power["ld2410c"]["rail_candidate_v"] == 5.0

@@ -12,9 +12,11 @@ constexpr int A0 = 0;
 int readings[3] = {};
 std::size_t adc_reads = 0;
 uint32_t clock_ms = 0;
+uint32_t read_delay_ms = 0;
 
 int analogRead(int pin) {
   assert(pin == A0 && adc_reads < 3);
+  clock_ms += read_delay_ms;
   return readings[adc_reads++];
 }
 uint32_t millis() { return clock_ms; }
@@ -77,4 +79,20 @@ int main() {
 #else
   expect_observation(400, invalid);
 #endif
+  // Burst duration over kSoilBurstMaxMs rejects sample; bounded burst preserves start timestamp.
+  read_delay_ms = 5;
+  acquire(2100, 2101, 2102, 1000);
+#if EXPECT_SOIL_ENABLED
+  expect_observation(1015, "\"soil\":{\"valid\":true,\"sample_ms\":1000,\"raw_adc\":2101,\"moisture_valid\":false}");
+  expect_observation(1000 + kReportMs + 1, invalid);
+#else
+  expect_observation(1015, invalid);
+#endif
+  read_delay_ms = 8;  // 3 * 8 = 24 ms > 20 ms budget
+  acquire(2100, 2101, 2102, 2000);
+  expect_observation(2024, invalid);
+  read_delay_ms = 400;  // 1200 ms stall
+  acquire(2100, 2101, 2102, 3000);
+  expect_observation(4200, invalid);
+  read_delay_ms = 0;
 }

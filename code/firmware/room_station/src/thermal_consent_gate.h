@@ -12,6 +12,7 @@ namespace desk_robot_room {
 class ThermalConsentGate {
  public:
   bool allowed() const { return allowed_; }
+  uint32_t generation() const { return generation_; }
 
   bool take_revoked() {
     const bool was_revoked = revoked_;
@@ -20,6 +21,7 @@ class ThermalConsentGate {
   }
 
   void set_allowed(bool grant) {
+    if (grant != allowed_) ++generation_;
     if (!grant && allowed_) revoked_ = true;
     allowed_ = grant;
   }
@@ -55,6 +57,7 @@ class ThermalConsentGate {
  private:
   bool allowed_ = false;
   bool revoked_ = false;
+  uint32_t generation_ = 0;
   char line_[16] = {};
   uint8_t used_ = 0;
   bool overflow_ = false;

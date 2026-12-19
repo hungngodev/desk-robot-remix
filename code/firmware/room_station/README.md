@@ -13,7 +13,7 @@ The 2026-12-04 stock audit established that no Adafruit Feather nRF52840 is phys
 | Function | XIAO nRF52840 (`seeed-xiao-afruitnrf52-nrf52840`) pin | Electrical & power requirement |
 | --- | --- | --- |
 | I2C (`Wire`: SCD40 `0x62`, BME688 `0x77`/`0x76`, optional AMG8833 `0x69`) | `SDA = D4 / P0.04`, `SCL = D5 / P0.05` | 3.3 V logic only; verify parallel breakout pullups; **power sensors from external `>=500 mA` 3.3 V regulator, NEVER XIAO `3V3` pin** |
-| LD2410C radar (`Serial1`, 256000 baud) | `TX = D6 / P1.11` (to radar RX), `RX = D7 / P1.12` (from radar TX) | 3.3 V UART logic only; radar VCC powered from separate verified `>200 mA` 5 V USB VBUS branch with common GND |
+| LD2410C radar (`Serial1`, `ROOM_RADAR_BAUD` default `115200` baud; factory default `256000` is mapped to `Baud460800` by pinned Seeed `Uart.cpp`) | `TX = D6 / P1.11` (to radar RX), `RX = D7 / P1.12` (from radar TX) | 3.3 V UART logic only; radar VCC powered from separate verified `>200 mA` 5 V USB VBUS branch with common GND |
 | Optional capacitive soil probe (`SEN0193`, deferred per D351) | `A0 = D0 / P0.02` | Only in `ROOM_SOIL_FITTED=1` builds; probe powered from external 3.3 V rail so AOUT never exceeds 3.3 V |
 | Mac host link | Native USB-C CDC (`115200` / `SYNC <nonce>`) | Read-only shared room context; never grants motion or charging authority |
 
@@ -32,7 +32,7 @@ numbers in this historical table apply only to a verified Feather PCB.
 | SCD40 | I2C SDA D22/P0.12, SCL D23/P0.11; address 0x62 | Sensirion periodic CO2, humidity, temperature |
 | BME688 | Same 3.3 V compatible I2C bus; 0x77 or 0x76 | Upstream BME68x ambient and raw gas resistance, not VOC ppm |
 | AMG8833 (optional, not selected for default checkout) | Same 3.3 V compatible I2C bus; address 0x69 | Checked 64-pixel thermal register reads; no identity recognition |
-| LD2410C | Serial1 RX D1/P0.24 from radar TX, TX D0/P0.25 to radar RX; common GND; VCC from a separately verified 5 V station branch, **never** the Feather 3V pin | Upstream LD2410 at 256000 baud, packet freshness bounded |
+| LD2410C | Serial1 RX D1/P0.24 from radar TX, TX D0/P0.25 to radar RX; common GND; VCC from a separately verified 5 V station branch, **never** the Feather 3V pin | `ROOM_RADAR_BAUD` (`115200` 8N1 default; factory `256000`), packet freshness bounded |
 | Capacitive soil (SEN0193) | Analog A0/D14/P0.04 from **3.3V powered** capacitive probe, common ground | Three 12-bit ADC acquisitions, median and noise/rail rejection in the dedicated `room_full` profile; `room_bench` leaves it off |
 | Mac | Feather's USB serial at 115200 | Versioned one-line JSON observations, read-only, opt-in |
 
@@ -50,8 +50,15 @@ header-to-JST-SH harness if needed. See the
 [Feather pinout](https://learn.adafruit.com/introducing-the-adafruit-nrf52840-feather/pinouts)
 and [Qwiic compatibility](https://learn.adafruit.com/introducing-adafruit-stemma-qt/sparkfun-qwiic).
 
-The nRF52 UART core computes a custom register divisor for 256000 baud, but
-that is **not** proof of correct live LD2410 packets on the physical board.
+The pinned Seeed XIAO nRF52840 `Uart.cpp` maps requested rates above
+`250000` through `460800` to hardware `Baud460800` rather than computing a
+custom `256000` divisor. Station firmware therefore defaults
+`ROOM_RADAR_BAUD` to `115200UL` (`static_assert`-constrained to common
+nRF52840 UARTE / LD2410C rates: `9600`, `19200`, `38400`, `57600`, `115200`,
+`230400`). Before connecting a factory-default `256000` 8N1 LD2410C, configure
+it to `115200` 8N1 via the Hi-Link serial protocol / app (baud index `0x0005`;
+restore factory default with index `0x0007` for `256000` 8N1). Live packet
+decode must still be verified on the physical board.
 
 **No direct 5 V logic is permitted on the Feather signal pins.**
 The protocol notes from [ncmreynolds LD2410 v0.2.2](https://github.com/ncmreynolds/ld2410/tree/v0.2.2)
@@ -126,9 +133,16 @@ Bench test all fitted carrier revisions, bus pullups and actual reconnect time.
 The pristine pinned nRF52 Wire implementation can wait indefinitely for a
 hardware event. `prepare_drivers.py` applies reviewed, build-local source
 adapters to that exact core: every TX/RX/STOP/SUSPEND event shares one
-10 ms deadline per transaction. A timeout disables DMA/TWIM, clears the
-partial receive, reinitializes the bus and returns an error. Installed
-packages and the upstream clone stay intact. Anchor drift fails the build.
+10 ms deadline per transaction. On timeout, `abort_room_wire()` disables
+DMA/TWIM, disconnects `PSEL.SCL`/`PSEL.SDA`, clears sticky events and W1C
+`ERRORSRC`, and `clear_room_wire_pins()` performs a bounded open-drain bus clear
+(up to 9 SCL clocks stopping early when SDA releases, followed by a STOP
+condition; never drives SCL or SDA high and returns immediately if SCL is held
+low). A persistent SCL clamp or hardware short still requires operator reset or
+a sensor-rail power cycle. On `requestFrom()` with `EVENTS_ERROR`, the adapter
+also snapshots and clears `ERRORSRC` via W1C, discards partial RX bytes, and
+returns `0` so stale read errors cannot poison a later TX classification.
+Installed packages and the upstream clone stay intact. Anchor drift fails the build.
 `verify_adapted_drivers.py` compiles the actual adapted upstream methods
 with deterministic missing-event, timeout and recovery cases under sanitizers.
 Both station profiles therefore start the nRF52840 hardware watchdog before
@@ -243,8 +257,9 @@ The report explicitly keeps those physical flags `false`.
    banner and USB CDC enumeration before any sensor reads.
 2. Check the actual I2C carrier rails/pullups and address scan, then validate
    SCD40 and BME688 one module at a time. The selected XIAO bench/full profiles leave AMG8833 disabled. The thermal
-   profiles below remain legacy Feather references. Add LD2410C at the
-   exact 256000 baud on UART1 after confirming board supply and logic levels.
+   profiles below remain legacy Feather references. Add LD2410C configured to
+   `115200` 8N1 (`ROOM_RADAR_BAUD`, matching pinned Seeed nRF52840 UARTE; factory
+   default is `256000` 8N1) on UART1 after confirming board supply and logic levels.
 3. Soil remains **OFF** in the safe default `xiao_nrf52840_room_bench`; the optional soil profile `xiao_nrf52840_room_full` now compiles the actual A0 ADC code with `ROOM_SOIL_FITTED=1`. Select the full build ONLY when the installed probe is fed from the 3.3V rail, its AOUT maximum is under 3.3V across its operating conditions, its ground is common and no 5V output reaches A0, and explicitly reflash it with `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>` (optional/deferred under Wave 1 `D351`) after stopping on any failed port/upload check.
    Reject saturated and unstable ADC readings; floating A0 can still look
    plausible, so software alone does not prove a connected probe.
@@ -289,7 +304,7 @@ station power immediately and reflash a standard disabled profile before
 resuming. Mac-side filtering alone does not stop the Feather's I2C reads.
 No physical qualification or purchase release is implied.
 
-The selected **AMG8833 high gain** part has a Panasonic-specified **0 to 80 °C measured-object range**, distinct from the AMG8834 low gain -20 to 100 °C variant. The portable `thermal_pixels.h` checks signed two's-complement 0.25 °C pixel values against the selected part's limits. A malformed transfer or any out-of-range pixel rejects that frame; a rejected 16-byte chunk does not partially overwrite the previous chunk. These limits are a conservative validity screen, not a claim of ±0 °C accuracy, successful electrical integration, or physical body-temperature detection. Source: https://industry.panasonic.eu/products/components/sensors/ir-thermophile-array-sensor-grid-eye .
+The selected **AMG8833 high gain** part has a Panasonic-specified **0 to 80 °C measured-object range**, distinct from the AMG8834 low gain -20 to 100 °C variant. Register/two-frame readiness in `AmgRecovery` (250 ms after final configuration write) is distinct from cold-start output stabilization: `thermal_step()` holds thermal scans off for `kAmgStabilizeMs` (`15000` ms, based on Panasonic's typical 15 s stabilization figure) after `amg_recovery.take_ready()` and after any recovery or consent revocation. That 15 s interval is a typical datasheet value, not a guaranteed accuracy bound; real cold-start and recovery measurements with the fitted carrier, ambient conditions, and supply stability remain required before physical release. The portable `thermal_pixels.h` checks signed two's-complement 0.25 °C pixel values against the selected part's limits. A malformed transfer or any out-of-range pixel rejects that frame; a rejected 16-byte chunk does not partially overwrite the previous chunk. These limits are a conservative validity screen, not a claim of ±0 °C accuracy, successful electrical integration, or physical body-temperature detection. Source: https://industry.panasonic.eu/products/components/sensors/ir-thermophile-array-sensor-grid-eye .
 
 The exact host files `thermal_pixels.h` (blob `b1c38da57be7db1956d4dafe21d7ed9860433fa8`) and `thermal_pixels_tests.cpp` (blob `ccd0f47ae6060ad03bb6e1406a75a7be8b29a5f1`) passed a local standalone `g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -O1` test on November 17, 2026. The complete Feather PlatformIO build and a real AMG8833 bus trial are **NOT EXECUTED**. Keep the room station and fleet procurement on HOLD pending physical validation.
 
