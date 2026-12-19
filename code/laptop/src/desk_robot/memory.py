@@ -404,7 +404,7 @@ def _valid_search_row(
     )
 
 
-_NEGATION = re.compile(r"\b(?:not|no|never|cannot|không|chưa|chẳng)\b|n['’]t\b")
+_NEGATION = re.compile(r"\b(?:not|no|never|neither|cannot|không|chưa|chẳng)\b|n['’]t\b")
 
 
 def _diversify_ranked_memories(
