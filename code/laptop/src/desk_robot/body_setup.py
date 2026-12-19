@@ -356,7 +356,14 @@ def _open_local_serial(port_name: str):
         import serial
     except ImportError as exc:
         raise ValueError("Install USB setup support with uv sync --extra setup --locked") from exc
-    return serial.Serial(port_name, 115200, timeout=0.03, write_timeout=0.15)
+    import termios
+
+    try:
+        return serial.Serial(port_name, 115200, timeout=0.03, write_timeout=0.15)
+    except (OSError, termios.error) as exc:
+        raise ValueError(
+            "Cannot open WROOM USB setup port; check the connection and permissions"
+        ) from exc
 
 
 def run_setup(

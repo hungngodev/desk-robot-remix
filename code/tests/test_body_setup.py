@@ -270,3 +270,33 @@ def test_setup_cli_routes_direction_stage(monkeypatch, capsys):
     assert calls[0][1]["stage"] == "direction"
     assert calls[0][1]["direction_limits"] == DirectionalClearanceLimits(110, 130, 160, 90)
     assert json.loads(capsys.readouterr().out) == {"stage": "direction", "saved": True}
+
+
+@pytest.mark.parametrize("failure", ["permission", "terminal"])
+def test_setup_cli_reports_failed_usb_open_without_retry(monkeypatch, capsys, failure):
+    import sys
+    from termios import error as TerminalError
+    from types import SimpleNamespace
+
+    from desk_robot import body_setup, cli
+
+    attempts = []
+
+    def open_serial(port, baud, **options):
+        attempts.append((port, baud, options))
+        error = PermissionError if failure == "permission" else TerminalError
+        raise error("private serial device details")
+
+    monkeypatch.setattr(body_setup, "require_local_serial_device", lambda _: None)
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=open_serial))
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "setup", "--port", "/dev/cu.usbserial0"])
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("IMU setup never opened the port"))
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 1
+    assert attempts == [("/dev/cu.usbserial0", 115200, {"timeout": 0.03, "write_timeout": 0.15})]
+    out, err = capsys.readouterr()
+    assert not out
+    assert err.strip() == "Cannot open WROOM USB setup port; check the connection and permissions"
