@@ -145,14 +145,13 @@ async def proactive_memory_recall_receipt(
     if hw and getattr(settings, "voice_memory_tools_enabled", False) is not True:
         raise RuntimeError("Voice memory consent disabled")
     mem_gen = getattr(settings, "voice_memory_consent_generation", 0)
-    share_start = bool(getattr(settings, "fleet_text_sharing_enabled", True))
+    own_only = getattr(settings, "fleet_text_sharing_enabled", False) is not True
     share_gen = getattr(settings, "fleet_sharing_consent_generation", 0)
     conversation = owner.conversation
     rev_start = conversation._private_memory_generation.get(robot_id)
     clean_query = " ".join(query_hint.split())[:240] if isinstance(query_hint, str) else ""
     clean_exclude = exclude_event_id.strip() if isinstance(exclude_event_id, str) else ""
     row_fetch_limit = 4 if clean_exclude else 3
-    own_only = hw and not share_start
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
 
@@ -189,7 +188,7 @@ async def proactive_memory_recall_receipt(
         else:
             episodes = await read(memory.recent, robot_id, **kwargs)
         require_current()
-    if hw and not (share_start and getattr(settings, "fleet_text_sharing_enabled", False)):
+    if own_only or getattr(settings, "fleet_text_sharing_enabled", False) is not True:
         episodes = [
             ep for ep in episodes
             if getattr(ep, "witnessed", False) is True

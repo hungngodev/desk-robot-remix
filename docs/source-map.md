@@ -103,7 +103,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [personality_policy.py](../code/laptop/src/desk_robot/personality_policy.py) | Cosmetic personality and optional initiative timing |
 | [pet.py](../code/laptop/src/desk_robot/pet.py) | Explicitly enabled pet initiative, source-aged fuel claims and speech orchestration |
 | [private_files.py](../code/laptop/src/desk_robot/private_files.py) | Private file, directory and SQLite path utilities |
-| [proactive_brain.py](../code/laptop/src/desk_robot/proactive_brain.py) | Modular proactive deliberation and read-only context receipts |
+| [proactive_brain.py](../code/laptop/src/desk_robot/proactive_brain.py) | Proactive deliberation and read-only context receipts. Recall requires explicit fleet sharing before querying and returning peer reports. |
 | [range_context.py](../code/laptop/src/desk_robot/range_context.py) | Nearby range evidence caveats for visual guesses |
 | [readiness.py](../code/laptop/src/desk_robot/readiness.py) | Derived per-capability readiness from live telemetry and runtime state |
 | [realtime_omni_protocol.py](../code/laptop/src/desk_robot/realtime_omni_protocol.py) | Opt-in native duplex wire protocol, not a second speaker |
