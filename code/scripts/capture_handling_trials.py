@@ -13,11 +13,12 @@ import json
 import os
 import re
 import stat
+from itertools import pairwise
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
-from desk_robot.handling import raw_mpu6050, trial_low_g_counter
+from desk_robot.handling import raw_mpu6050, trial_clock_error, trial_low_g_counter
 from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
 from desk_robot.sleep_clock import continuous_monotonic
 
@@ -232,9 +233,16 @@ async def main() -> None:
                 previous_imu=rows[-1]["body"]["imu"] if rows else None,
             )
             rows.extend(phase)
-    # Only write the whole capture after all physically labeled phases
-    # complete. The separate analyzer still rejects overlapping classes.
+    # Preserve the complete raw capture for diagnosis, without telling the
+    # operator to analyze it if the retained chronology already fails.
     save_private_trial_rows(args.output, rows)
+    timeline = [
+        (row["body"]["imu"]["sample_ms"], row["time_monotonic_s"]) for row in rows
+    ]
+    for previous, current in pairwise(timeline):
+        reason = trial_clock_error(timeline[0], previous, current)
+        if reason is not None:
+            raise SystemExit(f"Raw samples saved to {args.output}; invalid chronology: {reason}")
     print(f"Recorded {len(rows)} distinct samples to {args.output}")
     print("Next run calibrate_handling.py; no physical certificate was issued")
 

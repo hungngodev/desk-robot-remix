@@ -133,6 +133,34 @@ def trial_low_g_counter(imu: dict) -> int | None:
     return seq
 
 
+def trial_clock_error(
+    first: tuple[int, float], previous: tuple[int, float], current: tuple[int, float],
+) -> str | None:
+    """Check chronology of validated same-boot (sample_ms, host_receipt_s) pairs."""
+    first_sample, first_time = first
+    last_sample, last_time = previous
+    stamp, observed = current
+    order_error = "No repeated, reversed or stale IMU conversions"
+    if observed <= last_time or stamp == last_sample:
+        return order_error
+    if stamp < last_sample:
+        # Legitimate near-0xffffffff rollover in same boot context.
+        is_rollover = (last_sample >= 0xffff0000 and stamp <= 0xffff
+                       and ((stamp - last_sample) & 0xffffffff) < 0x7fffffff)
+        if not is_rollover:
+            return order_error
+    elif stamp - last_sample > 0x7fffffff:
+        # Replay of a pre-wrap packet arriving after rollover.
+        return order_error
+    # Compare cumulative device progress to the host clock; consecutive
+    # small leaps must not evade the same transport allowance as one leap.
+    source_elapsed_ms = (stamp - first_sample) & 0xffffffff
+    host_elapsed_ms = (observed - first_time) * 1000.0
+    if source_elapsed_ms > host_elapsed_ms * 1.001 + 3000:
+        return "WROOM acquisition clock outpaced host receipt time"
+    return None
+
+
 def mpu6050_temperature_raw(body: dict) -> int | None:
     """Expose the current signed MPU register for later measured bias trials.
 

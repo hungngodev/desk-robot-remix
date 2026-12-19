@@ -18,6 +18,7 @@ from desk_robot.handling import (
     MAX_IMU_GAP_MS,
     gravity_reference,
     raw_mpu6050,
+    trial_clock_error,
     trial_low_g_counter,
 )
 from desk_robot.json_strict import (
@@ -108,29 +109,12 @@ def analyze(records: list[dict]) -> dict:
         if imu["boot_id"] != boot_id:
             raise _TrialError("Do not mix WROOM boot identities")
         stamp = imu["sample_ms"]
-        if last_time is not None:
-            if observed <= last_time or stamp == last_sample:
-                raise _TrialError("No repeated, reversed or stale IMU conversions")
-            if stamp < last_sample:
-                # Legitimate near-0xffffffff rollover in same boot context
-                is_rollover = (last_sample >= 0xffff0000 and stamp <= 0xffff
-                               and ((stamp - last_sample) & 0xffffffff) < 0x7fffffff)
-                if not is_rollover:
-                    raise _TrialError("No repeated, reversed or stale IMU conversions")
-            elif stamp - last_sample > 0x7fffffff:
-                # Replay of a pre-wrap packet arriving after rollover
-                raise _TrialError("No repeated, reversed or stale IMU conversions")
-        # Device uptime and Mac receipt clocks have different origins, but
-        # source acquisition cannot advance by minutes during milliseconds
-        # of host observation. Compare cumulative progress, not individual
-        # pairs, so repeated small clock jumps cannot evade this check.
         if first_sample is not None:
-            source_elapsed_ms = (stamp - first_sample) & 0xffffffff
-            host_elapsed_ms = (observed - first_time) * 1000.0
-            if source_elapsed_ms > host_elapsed_ms * 1.001 + 3000:
-                raise _TrialError(
-                    "WROOM acquisition clock outpaced host receipt time"
-                )
+            reason = trial_clock_error(
+                (first_sample, first_time), (last_sample, last_time), (stamp, observed),
+            )
+            if reason is not None:
+                raise _TrialError(reason)
         else:
             first_sample, first_time = stamp, observed
         if record["label"] == "upright" and groups["upright"] and (
