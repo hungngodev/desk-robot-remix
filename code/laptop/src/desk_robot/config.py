@@ -108,21 +108,22 @@ class RobotConfig(BaseModel):
     battery_low_percent: int = Field(default=20, strict=True, ge=5, le=40)
     # An actual measured optical contact threshold, NOT a heart-rate model.
     paw_contact_ir_raw_threshold: int | None = Field(default=None, strict=True, ge=1000, le=250000)
-    paw_contact_interactions_qualified: StrictBool = False
+    # Legacy TOML input only; admission derives from configured thresholds and live evidence.
+    paw_contact_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     # Ambient change thresholds use actual SHT41 readings, never guessed room conditions.
-    ambient_interactions_qualified: StrictBool = False
+    ambient_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     # Legacy TOML input only; fresh PN532 scans need no measurement attestation.
     nfc_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     ambient_temp_change_centi: int | None = Field(default=None, strict=True, ge=100, le=2000)
     ambient_humidity_change_centi: int | None = Field(default=None, strict=True, ge=500, le=3000)
     # Only opt-in after observing repeatable BMP280 readings in the actual shell.
-    bmp280_interactions_qualified: StrictBool = False
+    bmp280_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     bmp280_pressure_change_pa: int | None = Field(default=None, strict=True, ge=100, le=5000)
-    gesture_interactions_qualified: StrictBool = False  # measured hardware gate
+    gesture_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     handling_tilt_threshold_deg: int = Field(default=38, strict=True, ge=25, le=75)
     handling_shake_delta_mg: int = Field(default=550, strict=True, ge=300, le=1400)
     side_near_threshold_mm: int | None = Field(default=None, strict=True, ge=35, le=1000)
-    side_interactions_qualified: StrictBool = False  # Measured 3-dir geometry, no motor permit.
+    side_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     calibration: Path | None = None
     dock_calibration: Path | None = None
     side_calibration: Path | None = None

@@ -840,7 +840,6 @@ def requested_nose_reading(question: str, result: dict) -> dict | None:
     lanes = [angles.get(k) for k in ("raw", "magnet", "seq", "age_ms")]
     if (not _measured(present, 1, 7) or not _measured(valid, 1, 7)
             or valid & ~present or not valid & 1
-            or angles.get("wheel_travel_qualified", False) is not False
             or not all(isinstance(row, list) and len(row) == 3 for row in lanes)):
         return unavailable
     raw, magnet, seq, age = (row[0] for row in lanes)

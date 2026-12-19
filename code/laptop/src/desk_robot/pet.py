@@ -2670,7 +2670,7 @@ class PetController:
         paw = data["pulse"]
         threshold = robot.paw_contact_ir_raw_threshold
         seq = paw.get("seq")
-        if (robot.paw_contact_interactions_qualified and threshold is not None
+        if (threshold is not None
                 and paw["present"] and paw["valid"]
                 and paw["part_id"] == 0x15
                 and type(request_elapsed_ms) in (int, float)
@@ -2720,7 +2720,7 @@ class PetController:
             robot.ambient_temp_change_centi is not None
             or robot.ambient_humidity_change_centi is not None
         )
-        if (robot.ambient_interactions_qualified and measured_change
+        if (measured_change
                 and fresh_aux_acquisition(
                     ambient, previous_seq=None, max_age_ms=1000,
                     elapsed_ms=request_elapsed_ms,
@@ -2767,8 +2767,7 @@ class PetController:
         # only independent successful sensor acquisitions may confirm change.
         bmp = data.get("bmp280")
         bmp_seq = bmp.get("seq") if isinstance(bmp, dict) else None
-        if (robot.bmp280_interactions_qualified
-                and robot.bmp280_pressure_change_pa is not None
+        if (robot.bmp280_pressure_change_pa is not None
                 and isinstance(bmp, dict) and bmp.get("present")
                 and bmp.get("valid") and bmp.get("chip_id") == 0x58
                 and fresh_aux_acquisition(
@@ -3052,8 +3051,7 @@ class PetController:
             # unsigned32 wrap is a legitimate one-step gesture transition.
             state.last_gesture_events = count
         if (
-            robot.gesture_interactions_qualified
-            and proximity["valid"]
+            proximity["valid"]
             and gesture_fresh
             and advance is not None and 0 < advance <= 3
             and gesture in (1, 2, 3, 4)
@@ -3661,8 +3659,7 @@ class PetController:
         state = self.states[robot_id]
         robot = self.settings.robot(robot_id)
         if (self.settings.mode != "hardware" or not state.enabled
-                or state.generation != generation
-                or not robot.side_interactions_qualified):
+                or state.generation != generation):
             return
         near_mm = self._verified_side_threshold(robot)
         if near_mm is None:

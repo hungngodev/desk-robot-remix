@@ -179,8 +179,6 @@ def _validate_angles(angles: dict[str, Any]) -> None:
     present, valid = angles.get("present_mask"), angles.get("valid_mask")
     if (not is_uint(present, 7) or not is_uint(valid, 7)
             or valid & ~present
-            or ("wheel_travel_qualified" in angles
-                and angles["wheel_travel_qualified"] is not False)
             or not _array(angles.get("raw"), 3, lambda n: is_uint(n, 4095))
             or not _array(angles.get("magnet"), 3, lambda n: is_uint(n, 0x38))
             or any(valid & (1 << i) and angles["magnet"][i] != 0x20
@@ -309,8 +307,7 @@ def _validate_proximity(proximity: dict[str, Any]) -> None:
             or not is_uint(proximity.get("gesture"), 4)
             or not is_uint(proximity.get("gesture_events"), 0xffffffff)
             or ("g_age_ms" in proximity and not is_uint(proximity["g_age_ms"], 0xffffffff))
-            or ("boot_id" in proximity and not is_uint(proximity["boot_id"], 0xffffffff))
-            or proximity.get("physically_qualified") is not False):
+            or ("boot_id" in proximity and not is_uint(proximity["boot_id"], 0xffffffff))):
         raise ValueError("Invalid APDS9960 source")
 
 
