@@ -2628,8 +2628,7 @@ def test_slow_readonly_tool_receipt_cannot_cross_into_new_human_turn(
         pass
 
     for route, stale_reads in (
-        ("aux", []), ("voice-context", [6]),
-        ("voice-context", [6, 8]), ("voice-context", [6, 8, 24]),
+        ("aux", []), ("voice-context", [6]), ("voice-context", [6, 24]),
     ):
         entered, release = threading.Event(), threading.Event()
         reads = []
@@ -2706,7 +2705,7 @@ def test_slow_readonly_tool_receipt_cannot_cross_into_new_human_turn(
                 settings, tokens, robot, url, runtime._voice_turn_generations[robot],
                 monkeypatch,
             )).status_code == 200
-            assert reads == ([] if route == "aux" else [6, 8, 24])
+            assert reads == ([] if route == "aux" else [6, 24])
             expected = ("sensor_telemetry" if route == "aux"
                         else "memory_recall")
             assert [entry[0] for entry in hub.tool_history[robot]] == [expected]

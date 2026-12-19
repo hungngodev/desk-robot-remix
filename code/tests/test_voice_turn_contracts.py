@@ -397,7 +397,8 @@ def test_voice_context_room_grant_is_fenced_across_sqlite(settings, change):
             return []
 
         def core_facts(self, robot_id, *, limit):
-            assert robot_id == "robot-01" and limit == 8
+            expected_limit = 24 if change == "revoke_during_search" else 8
+            assert (robot_id, limit) == ("robot-01", expected_limit)
             maybe_change("core")
             return []
 

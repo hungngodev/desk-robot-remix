@@ -428,7 +428,7 @@ def test_native_voice_recall_uses_relevant_operator_core_fact_without_episodes(
             return []
 
         def core_facts(self, robot_id, *, limit):
-            assert robot_id == "robot-01" and limit == 8
+            assert robot_id == "robot-01" and limit == (24 if query is not None else 8)
             return [
                 SimpleNamespace(slot="favorite_color", value="blue"),
                 SimpleNamespace(slot="favorite_game", value="chess"),
