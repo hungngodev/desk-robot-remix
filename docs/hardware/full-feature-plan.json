@@ -945,14 +945,19 @@
         ],
         "published_compatibility": "Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select the complete resistor/transistor carrier.",
         "sourcing_blockers": [
-          "LCSC C55528 requires MOQ 5 ($0.1778/ea = $0.89 minimum line before shipping, rounded up to $0.18/unit for the 2-unit partial subtotal).",
+          "LCSC C55528 historically required MOQ 5 ($0.1778/ea = $0.89 minimum line before shipping); confirm the seller minimum, order increment and line price before counting this piece-priced listing.",
           "Finalize current-limiting, gate resistor, pulldown and carrier/connector BOM."
         ],
         "post_delivery_checks": [
           "Measure optical coverage, sunlight immunity, LED current, duty, temperature and baffle alignment."
         ],
         "quote": {
-          "unit_price_usd": "0.18",
+          "unit_price_usd": null,
+          "listing_identity": {
+            "vendor": "Vishay",
+            "sku": "TSAL6200",
+            "product_url": "https://www.lcsc.com/product-detail/C55528.html"
+          },
           "observed_on": "2026-11-30",
           "availability": "LCSC C55528 live catalog API reports 6,220 in stock (Vishay TSAL6200, MOQ 5 at $0.1778/ea rounded up to $0.18); checkout shipping unverified.",
           "evidence_kind": "seller_listing",
@@ -1582,14 +1587,19 @@
         ],
         "published_compatibility": "Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within gate ratings. Package pinout and current-limiting design still need final carrier.",
         "sourcing_blockers": [
-          "LCSC C20917 requires MOQ 5 ($0.0786/ea = $0.39 minimum line before shipping, rounded up to $0.08/unit for the 2-unit partial subtotal).",
+          "LCSC C20917 historically required MOQ 5 ($0.0786/ea = $0.39 minimum line before shipping); confirm the seller minimum, order increment and line price before counting this piece-priced listing.",
           "Exact carrier or assembly BOM, current/gate resistors, pulldowns and delivered quote for two complete channels required."
         ],
         "post_delivery_checks": [
           "Verify MOSFET pinout, fail-low gate bias, LED current and thermal behavior at actual 38kHz duty."
         ],
         "quote": {
-          "unit_price_usd": "0.08",
+          "unit_price_usd": null,
+          "listing_identity": {
+            "vendor": "Alpha & Omega Semiconductor",
+            "sku": "AO3400A",
+            "product_url": "https://www.lcsc.com/product-detail/C20917.html"
+          },
           "observed_on": "2026-11-30",
           "availability": "LCSC C20917 live catalog API reports 592,855 in stock (AOS AO3400A, MOQ 5 at $0.0786/ea rounded up to $0.08); checkout shipping unverified.",
           "evidence_kind": "seller_listing",

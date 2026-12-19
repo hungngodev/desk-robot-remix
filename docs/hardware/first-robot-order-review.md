@@ -6,7 +6,7 @@ Source review date: 2026-12-04. Selected drivetrain: guarded stepper. One fuel g
 
 This is the complete role inventory for choosing orders before delivery. Listing prices and reported stock do not prove received stock, delivered cost, physical qualification, or purchase approval.
 
-**Priced subset only: $233.87.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
+**Priced subset only: $233.35.** Known prior paid floor: $13.67; prior spend remains unreconciled. Shipping, tax and the unpriced roles are excluded. The approved cap is $300.00. The exact full-cart total and overage are still unknown.
 
 ## Listed order quantities
 
@@ -33,14 +33,12 @@ Demand is separate from whole packages and their projected contents. Projected s
 | robot:mcp23017 | 1 | 1 | 1 | 1 | 0 | $5.90 | $5.90 |
 | robot:dock_ir_receivers | 2 | 1 | 2 | 2 | 0 | $0.90 | $1.80 |
 | robot:dock_ir_beacon_controller | 1 | 1 | 1 | 1 | 0 | $17.99 | $17.99 |
-| robot:dock_ir_emitter_channels | 2 | 1 | 2 | 2 | 0 | $0.18 | $0.36 |
 | station:scd40 | 1 | 1 | 1 | 1 | 0 | $33.00 | $33.00 |
 | station:bme688 | 1 | 1 | 1 | 1 | 0 | $21.99 | $21.99 |
 | station:ld2410c | 1 | 1 | 1 | 1 | 0 | $2.46 | $2.46 |
 | station:room_controller | 1 | 1 | 1 | 1 | 0 | $10.99 | $10.99 |
 | robot:cap_power:boost_5v_candidate | 1 | 1 | 1 | 1 | 0 | $17.95 | $17.95 |
 | robot:dock_fixture:dock_5v_adapter | 1 | 1 | 1 | 1 | 0 | $18.07 | $18.07 |
-| robot:dock_ir_emitter_channels:dock_ir_transistor_channels | 2 | 1 | 2 | 2 | 0 | $0.08 | $0.16 |
 
 ## Required checkout work
 
@@ -49,6 +47,7 @@ Demand is separate from whole packages and their projected contents. Projected s
 - Shipping, tax, duties and discounts require seller/destination checkout quotes.
 - Reconcile all prior spending; known Sense payment is not the entire history.
 - Keep the approved $300.00 cap until a complete exact landed total and overage are verified.
+- Incomplete or unverified listing/package quotes excluded from priced subtotal: robot:dock_ir_emitter_channels, robot:dock_ir_emitter_channels:dock_ir_transistor_channels.
 
 ## All 49 parent roles
 
@@ -92,7 +91,7 @@ Demand is separate from whole packages and their projected contents. Projected s
 | robot:haptic_driver | 1 | 1 | MCP23017 GPB2 triggers a generic 3.3V CD74HC123 hardware one-shot into an AO3400 low-side MOSFET stage (requires exact RC/bias passives: 180kOhm timing R, 1uF timing C, 100nF VCC decoupling, 10kOhm GPB2 pulldown, 100kOhm gate pulldown, gate series R, 1N4148 flyback diode). See docs/hardware/haptic-one-shot-wiring.md. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:dock_ir_receivers | 2 | 2 | Two Vishay TSOP38438 through-hole 38 kHz receivers for the left and right dock channels. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:dock_ir_beacon_controller | 1 | 1 | Selected classic Arduino Nano ATmega328P 5V; exact reference SKU A000005 for one dock. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| robot:dock_ir_emitter_channels | 2 | 2 | Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
+| robot:dock_ir_emitter_channels | 2 | 2 | Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter. | CURRENT_QUOTE_REQUIRED |
 | robot:dock_contacts | 1 | 1 | Non-magnetic recessed keyed spring contacts preferred (charger INPUT only, never bare cell), paired with two independent NC seat switches and hardware default-OFF dock interlock. Magnetic pogo sets require shrouding against ferrous desk debris AND measured breakaway pull force strictly below 28BYJ-48 stepper undock traction. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:dock_fixture | 1 | 1 | Physical autonomous docking unqualified; separately mounted dock per pet | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:assembly | 1 | 1 | Parent assembly includes reported filament, printed chassis/head/gripper, two physical wheel-encoder brackets or qualified integrated mounts, magnet fixtures, optic and camera alignment, each pet's dock fit fixtures, fasteners/inserts/insulated cables and proper rated power connectors. These passive parts are owned here and MUST NOT be charged again as linked encoder purchases. Exact printed mass, actual mount, revision, pack fit and delivered consumables remain unresolved. | SUBASSEMBLY_COMPONENTS_REQUIRED |
@@ -112,7 +111,7 @@ Demand is separate from whole packages and their projected contents. Projected s
 - **boost_5v_candidate**: Selected Pololu S13V30F5 #4082 fixed 5V buck-boost, one for the first robot (XL63070/TPS63070 clones REJECTED for depleted 3.0V->5.0V droop and loaded startup hiccup).. Additional quantity 1; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:cap_power`.
 - **protected_ntc_pack**: Protected 1S flat pouch pack (<=86 x 35 x 14 mm CAD envelope, >=5 A continuous PCM, >=22 AWG rated connector) with real Semitec 103AT-2 NTC (10 kOhm @ 25 C, B25/85 = 3435 K per TI BQ24075 SLUS810N 9.3.6). Cylindrical 18650 (dia 18.2 mm, ~21-22 mm w/ holder) does NOT fit the 14 mm tray without deepening tray to >=22 mm + >=5 A PCM + Kapton-strapped 103AT-2 NTC.. Additional quantity 1; EXACT_CARRIER_REQUIRED. Parent: `robot:cap_power`.
 - **dock_5v_adapter**: Selected MEAN WELL GST18A05-P1J; grounded C13 mains lead and matching center-positive DC harness also required.. Additional quantity 1; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:dock_fixture`.
-- **dock_ir_transistor_channels**: Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.. Additional quantity 2; SOURCE_REVIEWED_CONFIRM_CHECKOUT. Parent: `robot:dock_ir_emitter_channels`.
+- **dock_ir_transistor_channels**: Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.. Additional quantity 2; CURRENT_QUOTE_REQUIRED. Parent: `robot:dock_ir_emitter_channels`.
 - **shared_room_controller**: Selected Seeed Studio XIAO nRF52840 (XIAO BLE, SKU 102010448) for shared room station (stock audit 2026-12-04 confirmed Feather nRF52840 is NOT owned). MUST pair with an external >=500 mA 3.3 V regulator off USB 5 V for SCD40/BME688 (onboard SGM2040-3.3 is 250 mA max) and a >200 mA 5 V VBUS branch for LD2410C.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:room_controller`.
 - **room_scd40**: Selected 7Semi SCD40 breakout mini ES-12129-v1 for shared station.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:scd40`.
 - **room_bme688**: Selected Waveshare BME688 Environmental Sensor SKU24244; explicitly select BME688 rather than cheaper BME680.. Additional quantity 0; INCLUDED_IN_PARENT_NO_EXTRA_PURCHASE. Parent: `station:bme688`.
@@ -714,11 +713,9 @@ Official classic Nano is 5V AVR/ATmega328, 16MHz, Mini-B USB; matches existing c
 
 Two independently aimed Vishay TSAL6200 940nm emitters; one AO3400A channel and current limiting per emitter.
 
-State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Vishay / TSAL6200.
+State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Vishay / TSAL6200.
 
 [Selected product](https://www.lcsc.com/product-detail/C55528.html)
-
-Listed unit price $0.18 observed 2026-11-30: LCSC C55528 live catalog API reports 6,220 in stock (Vishay TSAL6200, MOQ 5 at $0.1778/ea rounded up to $0.18); checkout shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select the complete resistor/transistor carrier.
 
@@ -727,8 +724,9 @@ Manufacturer specifies a 940nm leaded 5mm emitter; device limits do not select t
 - Source classification: `dock_beacon_firmware_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.vishay.com/en/product/81010/)
 - [Compatibility source 2](https://www.lcsc.com/product-detail/C55528.html)
-- Sourcing: LCSC C55528 requires MOQ 5 ($0.1778/ea = $0.89 minimum line before shipping, rounded up to $0.18/unit for the 2-unit partial subtotal).
+- Sourcing: LCSC C55528 historically required MOQ 5 ($0.1778/ea = $0.89 minimum line before shipping); confirm the seller minimum, order increment and line price before counting this piece-priced listing.
 - Sourcing: Finalize current-limiting, gate resistor, pulldown and carrier/connector BOM.
+- Sourcing: Current seller price, availability and delivered quote required.
 - After delivery: Measure optical coverage, sunlight immunity, LED current, duty, temperature and baffle alignment.
 
 ### robot:dock_contacts
@@ -968,11 +966,9 @@ Manufacturer identifies 5V variant as 3A/15W and Class I C14 input. Source the a
 
 Two Alpha & Omega AO3400A SOT-23 low-side channels paired with two TSAL6200 emitters; complete passive/carrier BOM required.
 
-State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: Alpha & Omega Semiconductor / AO3400A.
+State: **CURRENT_QUOTE_REQUIRED**. Vendor/SKU: Alpha & Omega Semiconductor / AO3400A.
 
 [Selected product](https://www.lcsc.com/product-detail/C20917.html)
-
-Listed unit price $0.08 observed 2026-11-30: LCSC C20917 live catalog API reports 592,855 in stock (AOS AO3400A, MOQ 5 at $0.0786/ea rounded up to $0.08); checkout shipping unverified.. Reconfirm the actual variant, quantity and checkout total.
 
 Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within gate ratings. Package pinout and current-limiting design still need final carrier.
 
@@ -981,8 +977,9 @@ Manufacturer specifies RDS(on) at VGS 2.5V and 4.5V; 5V Nano output is within ga
 - Source classification: `dock_driver_source_only`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://www.aosmd.com/products/mosfets/low-voltage-mosfets-12v-30v/ao3400a)
 - [Compatibility source 2](https://www.lcsc.com/product-detail/C20917.html)
-- Sourcing: LCSC C20917 requires MOQ 5 ($0.0786/ea = $0.39 minimum line before shipping, rounded up to $0.08/unit for the 2-unit partial subtotal).
+- Sourcing: LCSC C20917 historically required MOQ 5 ($0.0786/ea = $0.39 minimum line before shipping); confirm the seller minimum, order increment and line price before counting this piece-priced listing.
 - Sourcing: Exact carrier or assembly BOM, current/gate resistors, pulldowns and delivered quote for two complete channels required.
+- Sourcing: Current seller price, availability and delivered quote required.
 - After delivery: Verify MOSFET pinout, fail-low gate bias, LED current and thermal behavior at actual 38kHz duty.
 
 ### shared_room_controller

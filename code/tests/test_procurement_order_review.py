@@ -115,8 +115,8 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     result = review()
     lines = result["priced_purchase_lines"]
     assert len({line["cost_role_key"] for line in lines}) == len(lines)
-    assert sum(line["line_price_cents"] for line in lines) == 23387
-    assert result["listed_priced_partial_subtotal_usd"] == "233.87"
+    assert sum(line["line_price_cents"] for line in lines) == 23335
+    assert result["listed_priced_partial_subtotal_usd"] == "233.35"
     assert result["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert result["exact_overage_for_user_approval_usd"] is None
     assert result["prototype_cap_usd"] == "300.00"
@@ -133,6 +133,27 @@ def test_linked_station_prices_and_power_children_are_not_double_counted():
     assert sum(line["sku"] == "CS20-02P110-04-1X" for line in lines) == 1
     assert not any(line["id"] in ("soil_probe", "amg8833", "nfc_game_props")
                    for line in lines)
+
+
+
+@pytest.mark.parametrize("ident", ["dock_ir_emitter_channels", "dock_ir_transistor_channels"])
+def test_piece_priced_dock_parts_need_exact_order_quantity_and_price(ident):
+    result = review()
+    row = next(r for r in result["roles"] + result["linked_decisions"] if r["id"] == ident)
+    assert row["order_review_status"] == "CURRENT_QUOTE_REQUIRED"
+    assert row["listed_unit_price_usd"] is None
+    projection = row["listed_purchase_projection"]
+    assert projection["requested_quantity"] == 2
+    assert all(projection[k] is None for k in (
+        "units_per_package", "delivered_quantity", "surplus_quantity", "line_price_cents",
+    ))
+    assert not any(line["id"] == ident for line in result["priced_purchase_lines"])
+
+    table = release.render_first_robot_order_review(result).split("## Required checkout work")[0]
+    assert f"| {row['cost_role_key']} |" not in table
+    assert any(row["cost_role_key"] in blocker for blocker in result["checkout_blockers"])
+    assert not result["complete_robot_purchase_approved"]
+    assert not result["landed_total_verified"]
 
 
 def test_priced_lines_keep_listing_claims_and_sourcing_blockers():
@@ -248,7 +269,7 @@ def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
 
     parsed = json.loads(json_runs[0].stdout)
     assert parsed["prototype_cap_usd"] == "300.00"
-    assert parsed["listed_priced_partial_subtotal_usd"] == "233.87"
+    assert parsed["listed_priced_partial_subtotal_usd"] == "233.35"
     assert parsed["known_prior_paid_usd"] == "13.67"
     assert parsed["quoted_subset_excess_over_cap_usd"] == "0.00"
     assert parsed["exact_overage_for_user_approval_usd"] is None
@@ -283,7 +304,7 @@ def test_order_review_cli_outputs_are_deterministic_and_fail_closed(tmp_path):
     assert md_runs[0].stdout == md_runs[1].stdout
     assert md_runs[0].stdout.startswith("# First robot, dock and shared station: ordering review")
     assert "$300.00" in md_runs[0].stdout
-    assert "$233.87" in md_runs[0].stdout
+    assert "$233.35" in md_runs[0].stdout
     assert md_runs[0].stdout == release.render_first_robot_order_review(parsed)
 
 
@@ -402,7 +423,7 @@ def test_order_review_cli_keeps_unknown_pack_variant_unpriced(tmp_path, mutation
     assert amp["new_purchase_quantity_if_reported_stock_works"] == 1
     assert amp["sourcing_blockers"]
     assert any("robot:amp" in blocker for blocker in parsed["checkout_blockers"])
-    assert parsed["listed_priced_partial_subtotal_usd"] == "231.28"
+    assert parsed["listed_priced_partial_subtotal_usd"] == "230.76"
     assert parsed["complete_robot_purchase_approved"] is False
     assert parsed["strict_physical_release_approved"] is False
     assert parsed["landed_total_verified"] is False
@@ -415,10 +436,10 @@ def test_order_review_cli_keeps_unknown_pack_variant_unpriced(tmp_path, mutation
 @pytest.mark.parametrize(
     ("part_id", "expected_subtotal", "spoof_unit_basis"),
     [
-        ("amp", "231.28", False),
-        ("amp", "231.28", True),
-        ("cliff_obstacle", "221.91", False),
-        ("cliff_obstacle", "221.91", True),
+        ("amp", "230.76", False),
+        ("amp", "230.76", True),
+        ("cliff_obstacle", "221.39", False),
+        ("cliff_obstacle", "221.39", True),
     ],
 )
 def test_order_review_cli_rejects_legacy_multipack_when_all_pack_fields_absent(
@@ -509,22 +530,22 @@ def test_order_review_cli_rejects_malformed_metadata(tmp_path, target, field, va
 @pytest.mark.parametrize(
     ("part_id", "quote_shape", "expected_subtotal"),
     [
-        ("amp", {}, "231.28"),
+        ("amp", {}, "230.76"),
         ("amp", {"unit_price_usd": "0.86", "observed_on": "2026-12-04",
-                 "availability": "In stock", "evidence_kind": None}, "231.28"),
+                 "availability": "In stock", "evidence_kind": None}, "230.76"),
         ("amp", {"unit_price_usd": "0.86", "observed_on": "2026-12-04",
-                 "availability": "In stock", "evidence_kind": "unknown"}, "231.28"),
-        ("cliff_obstacle", {}, "221.91"),
-        ("i2c_mux", {}, "219.97"),
-        ("amp", {"unit_price_usd": "0.86", "observed_on": "2026-12-04"}, "231.28"),
-        ("i2c_mux", {"unit_price_usd": "6.95", "observed_on": "2026-12-04"}, "219.97"),
+                 "availability": "In stock", "evidence_kind": "unknown"}, "230.76"),
+        ("cliff_obstacle", {}, "221.39"),
+        ("i2c_mux", {}, "219.45"),
+        ("amp", {"unit_price_usd": "0.86", "observed_on": "2026-12-04"}, "230.76"),
+        ("i2c_mux", {"unit_price_usd": "6.95", "observed_on": "2026-12-04"}, "219.45"),
         ("i2c_mux", {"unit_price_usd": "6.95", "observed_on": "2026-12-04",
-                     "availability": "", "evidence_kind": "manufacturer_listing"}, "219.97"),
+                     "availability": "", "evidence_kind": "manufacturer_listing"}, "219.45"),
         ("i2c_mux", {"unit_price_usd": "", "observed_on": "2026-12-04",
                      "availability": "In stock", "evidence_kind": "manufacturer_listing"},
-         "219.97"),
+         "219.45"),
         ("i2c_mux", {"availability": "In stock", "evidence_kind": "manufacturer_listing"},
-         "219.97"),
+         "219.45"),
     ],
 )
 def test_order_review_cli_keeps_empty_and_incomplete_quotes_unpriced_and_blocked(
