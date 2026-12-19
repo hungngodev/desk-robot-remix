@@ -972,10 +972,13 @@ def test_canonical_role_count_is_bounded_before_accounting():
     "\x00https://example.org/receipt",
     "https://example.org/\x00receipt",
     "https://example.org/\x7freceipt",
+    "https://\\",
+    "https://receipts.example\\bin-stock",
 ])
 def test_ambiguous_supplier_evidence_url_cannot_qualify_cost(url):
     ev = sample()
-    assert calculate(ev)["errors"] == []
+    ev["lines"][0]["stock_evidence_url"] = "https://receipts.example/bin%20stock?sku=two%20pack"
+    assert calculate(ev)["payable_now_cents"] == 655
     ev["lines"][0]["stock_evidence_url"] = url
     result = calculate(ev)
     assert result["payable_now_cents"] is None

@@ -79,7 +79,7 @@ def positive_count(value: object, label: str) -> int:
 def evidence_https_url(value: object) -> bool:
     """Reject ambiguous HTTPS evidence URLs before the parser normalizes them."""
     if not isinstance(value, str) or any(
-        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value
+        ch == "\\" or ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value
     ):
         return False
     try:
