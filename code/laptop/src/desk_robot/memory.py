@@ -148,15 +148,17 @@ def voice_recall_time_scope(query: str | None) -> tuple[str | None, str | None]:
     """Extract explicit calendar-day scope (e.g. yesterday) without turning it into FTS text."""
     if query is None:
         return None, None
-    normalized = unicodedata.normalize("NFC", query.strip())
-    folded = normalized.casefold().rstrip(" ?!.,")
+    cleaned = unicodedata.normalize("NFC", query.strip()).rstrip(" ?!.,")
+    # Strip trailing courtesy only when looking for an explicit day.
+    cleaned = re.sub(r"\s*,\s+please\Z", "", cleaned, flags=re.I)
+    folded = cleaned.casefold()
     wrapper = _VOICE_RECALL_PREFIX.match(folded)
     remainder = folded[wrapper.end():].strip() if wrapper else folded
     if _YESTERDAY_BARE.fullmatch(remainder):
         return "yesterday", None
-    match = _YESTERDAY_TRAILING.search(normalized.rstrip(" ?!.,"))
+    match = _YESTERDAY_TRAILING.search(cleaned)
     if match is not None and _YESTERDAY_TRAILING.search(remainder):
-        stripped = normalized[:match.start()].strip(" ,?!")
+        stripped = cleaned[:match.start()].strip(" ,?!")
         if stripped:
             return "yesterday", stripped
     return None, query
