@@ -242,10 +242,6 @@ def memory_provenance_label(entry: Memory) -> str:
             else f"{entry.source_robot} reported")
 
 
-# Existing conversation consumers import this name; keep one implementation.
-_memory_label = memory_provenance_label
-
-
 _HOST_STOP_STATES = {"local_fault_latched", "unconfirmed", "pending", "fleet_blocked"}
 
 

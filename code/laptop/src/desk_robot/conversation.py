@@ -15,10 +15,10 @@ from typing import Callable, Protocol
 
 from . import memory_worker
 from .brain_context import (
-    _memory_label,
     active_job_timeline,
     evidence_excerpt,
     host_stop_timeline,
+    memory_provenance_label,
 )
 from .config import RobotConfig, Settings, quiet_hours_active
 from .conversation_consent import GroupContextConsent
@@ -694,7 +694,7 @@ class Conversation:
 
     def _group_memory_label(self, entry: Memory) -> str:
         """Quote the current peer name, never a name inferred from an old report."""
-        label = _memory_label(entry)
+        label = memory_provenance_label(entry)
         if (not self.settings.fleet_text_sharing_enabled or entry.witnessed is not False
                 or entry.source_robot == entry.robot_id):
             return label
