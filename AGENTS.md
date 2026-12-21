@@ -50,6 +50,14 @@ The [source map](docs/source-map.md) identifies implementation owners and upstre
 
 - Use [the machine plan](docs/hardware/full-feature-plan.json) for selected hardware.
   Shopping views and harness exports derive from it.
+- Treat `code/scripts/procurement_release.py --format ...` outputs (including
+  `--format first-robot-markdown` and `--format order-review-markdown`) as read-only
+  planning/review projections, never buying or safety approval. Only strict
+  `--require-first-robot` or `--require-release` with verified live receipts enforce
+  purchasing gates. See [the first-robot order review](docs/hardware/first-robot-order-review.md)
+  for battery packaging warnings: 86 × 35 × 14 mm denotes nominal provisional
+  fit-coupon parameters (not a final CAD cavity); battery pack, NTC, and enclosure
+  qualification remain HOLD.
 - Retain the selected 28BYJ-48 and ULN2003 first-robot drivetrain. DC profile
   watchdog coverage does not establish stepper cutoff protection.
 - Buy only cost-justified generic VL53L0X variants qualified by the machine plan.

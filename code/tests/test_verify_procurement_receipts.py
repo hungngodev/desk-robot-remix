@@ -22,7 +22,7 @@ spec.loader.exec_module(release)
 SHA = "a" * 40
 URL = ("https://github.com/hungngodev/desk-robot-remix/blob/"
        + SHA + "/docs/records/release-evidence.json")
-REVIEW_URL = "https://github.com/hungngodev/desk-robot-remix/pull/17#issuecomment-42"
+REVIEW_URL = "https://github.com/hungngodev/desk-robot-remix/issues/240#issuecomment-42"
 
 
 def measurement_for_gate(scope, gate):
@@ -451,14 +451,13 @@ def test_empty_evidence_fails_closed_even_with_valid_sha():
     assert "no release receipts recorded" not in errors or len(errors) > 1
 
 
-def live_pr_at(sha=SHA):
+def live_branch_at(sha=SHA):
     return {
-        "number": 17, "state": "open", "draft": True,
-        "head": {
-            "sha": sha, "ref": "impl/mac-hardware-safety-preflight-2026-11-10",
-            "repo": {"full_name": "hungngodev/desk-robot-remix"},
+        "name": "codex/initial-remix",
+        "commit": {
+            "sha": sha,
+            "url": f"https://api.github.com/repos/hungngodev/desk-robot-remix/commits/{sha}",
         },
-        "base": {"repo": {"full_name": "hungngodev/desk-robot-remix"}},
     }
 
 
@@ -467,9 +466,9 @@ def test_clean_exact_sha_required(monkeypatch):
     monkeypatch.setattr(release, "source_snapshot", lambda: good)
     monkeypatch.setattr(
         release.subprocess, "check_output",
-        lambda *args, **kwargs: "impl/mac-hardware-safety-preflight-2026-11-10",
+        lambda *args, **kwargs: "codex/initial-remix",
     )
-    assert release.checkout_sha(lookup=lambda _: live_pr_at()) == SHA
+    assert release.checkout_sha(lookup=lambda _: live_branch_at()) == SHA
     for bad in (
         {**good, "tracked_clean": False},
         {**good, "root_tree_intact": False},
@@ -483,36 +482,35 @@ def test_clean_exact_sha_required(monkeypatch):
 
 
 @pytest.mark.parametrize("change", [
-    ("number", 18), ("state", "closed"), ("draft", False),
-    ("head_sha", "b" * 40), ("head_ref", "other"),
-    ("head_repo", "other/project"), ("base_repo", "other/project"),
+    ("name", "other"),
+    ("commit_sha", "b" * 40),
+    ("commit_url", "https://api.github.com/repos/other/project/commits/" + SHA),
+    ("commit_missing", None),
 ])
-def test_purchase_source_refuses_stale_or_foreign_live_pr(
+def test_purchase_source_refuses_stale_or_foreign_live_branch(
     monkeypatch, change,
 ):
     good = {"sha": SHA, "tracked_clean": True, "root_tree_intact": True}
     monkeypatch.setattr(release, "source_snapshot", lambda: good)
     monkeypatch.setattr(
         release.subprocess, "check_output",
-        lambda *args, **kwargs: "impl/mac-hardware-safety-preflight-2026-11-10",
+        lambda *args, **kwargs: "codex/initial-remix",
     )
     key, value = change
-    pr = live_pr_at()
-    if key == "head_sha":
-        pr["head"]["sha"] = value
-    elif key == "head_ref":
-        pr["head"]["ref"] = value
-    elif key == "head_repo":
-        pr["head"]["repo"]["full_name"] = value
-    elif key == "base_repo":
-        pr["base"]["repo"]["full_name"] = value
+    branch = live_branch_at()
+    if key == "commit_sha":
+        branch["commit"]["sha"] = value
+    elif key == "commit_url":
+        branch["commit"]["url"] = value
+    elif key == "commit_missing":
+        branch["commit"] = value
     else:
-        pr[key] = value
-    with pytest.raises(ValueError, match="live draft PR #17"):
-        release.checkout_sha(lookup=lambda _: pr)
+        branch[key] = value
+    with pytest.raises(ValueError, match="live canonical branch codex/initial-remix"):
+        release.checkout_sha(lookup=lambda _: branch)
 
 
-def test_live_pr_network_unavailable_holds_purchasing(monkeypatch):
+def test_live_branch_network_unavailable_holds_purchasing(monkeypatch):
     from urllib.error import URLError
 
     monkeypatch.setattr(
@@ -521,15 +519,15 @@ def test_live_pr_network_unavailable_holds_purchasing(monkeypatch):
     )
     monkeypatch.setattr(
         release.subprocess, "check_output",
-        lambda *args, **kwargs: "impl/mac-hardware-safety-preflight-2026-11-10",
+        lambda *args, **kwargs: "codex/initial-remix",
     )
 
     def offline(_):
         raise URLError("network inaccessible")
 
-    with pytest.raises(ValueError, match="Cannot verify live PR #17"):
+    with pytest.raises(ValueError, match="Cannot verify live canonical branch"):
         release.checkout_sha(lookup=offline)
-    with pytest.raises(ValueError, match="Invalid live PR #17"):
+    with pytest.raises(ValueError, match="Invalid live canonical branch"):
         release.checkout_sha(lookup=lambda _: [])
 
 
@@ -582,13 +580,27 @@ def test_first_robot_uses_first_observer_not_completed_five_robot_fleet():
 def test_purchase_approval_refuses_foreign_or_detached_branch(monkeypatch):
     good = {"sha": SHA, "tracked_clean": True, "root_tree_intact": True}
     monkeypatch.setattr(release, "source_snapshot", lambda: good)
-    for branch in ("main", "other/experiment", ""):
+    for branch in ("main", "other/experiment", "impl/mac-hardware-safety-preflight-2026-11-10", ""):
         monkeypatch.setattr(
             release.subprocess, "check_output",
             lambda *args, label=branch, **kwargs: label,
         )
-        with pytest.raises(ValueError, match="canonical PR #17 branch"):
+        with pytest.raises(ValueError, match="canonical branch codex/initial-remix"):
             release.checkout_sha()
+
+
+def test_retired_pr_17_review_comment_is_rejected():
+    gate = "hardware_motor_driver_fails_low_after_cpu_stall"
+    row = receipt("system", gate)
+    retired_url = "https://github.com/hungngodev/desk-robot-remix/pull/17#issuecomment-42"
+    row["review_url"] = retired_url
+    comment = {
+        "html_url": retired_url,
+        "user": {"login": row["reviewer"], "type": "User"},
+        "author_association": "OWNER",
+        "body": release.procurement_review_statement(row),
+    }
+    assert release.verified_procurement_review(row, lambda _: comment) is False
 
 
 @pytest.mark.parametrize("replacement", [True, 1.0])

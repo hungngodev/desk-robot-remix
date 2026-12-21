@@ -204,11 +204,17 @@ if __name__ == "__main__":
             "source": "canonical full-feature-plan.json",
             "first_robot": first,
             "evaluation_cart": cart,
+            "evaluation_cart_scope": (
+                "pilot_supplier_samples_not_single_lane_eval_or_full_robot"
+            ),
             "purchase_ready": False,
             "landed_total_usd": None,
-            "note": "Evaluation quotes are not delivered prices. Use "
-                    "procurement_release.py --require-first-robot with "
-                    "verified physical evidence for a purchase release.",
+            "note": (
+                "evaluation_cart holds the source-locked pilot supplier sample list "
+                "(distinct from single-lane evaluation quotes). Quotes are not "
+                "delivered prices. Use procurement_release.py --require-first-robot "
+                "with verified physical evidence for a purchase release."
+            ),
         }, indent=2))
         hypothetical_excess = cart["historical_first_unit_budget"][
             "historical_over_cap_before_tax_shipping_usd"

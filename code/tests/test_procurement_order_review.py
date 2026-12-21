@@ -652,3 +652,99 @@ def test_order_review_preserves_genuine_unit_listings_and_accepted_stock_before_
         tof_role = next(row for row in stocked_review["roles"] if row["id"] == "cliff_obstacle")
         assert tof_role["reported_owned_total"] == owned
         assert tof_role["owned_stock_verified"] is False
+
+
+def test_required_subcomponents_incomplete_without_double_charging():
+    """#492/#500/#503/#530: structured child BOMs stay HOLD without changing $233.35."""
+    result = review()
+    assert result["listed_priced_partial_subtotal_usd"] == "233.35"
+    by_id = {row["id"]: row for row in result["roles"] + result["linked_decisions"]}
+
+    room = by_id["room_controller"]
+    room_sub_ids = {item["id"] for item in room["required_subcomponents"]}
+    assert {
+        "room_ext_3v3_regulator", "room_power_branch_parts",
+        "room_usb_c_data_cable", "room_ventilated_enclosure",
+    } <= room_sub_ids
+    assert room["subcomponents_complete"] is False
+    assert "station:room_controller" in result["incomplete_required_subcomponents"]
+
+    amp = by_id["amp"]
+    amp_subs = {item["id"]: item for item in amp["required_subcomponents"]}
+    assert amp_subs["amp_vin_shared_5v_rail"]["linked_decision_id"] == "boost_5v_candidate"
+    assert amp_subs["amp_vin_shared_5v_rail"]["expected_sku"] == "4082"
+    assert "amp_vin_branch_leads_connector" in amp_subs
+    assert "amp_vin_branch_protection" in amp_subs
+    assert "amp_local_decoupling" in amp_subs
+    assert amp["subcomponents_complete"] is False
+
+    fsr = by_id["fsr"]
+    fsr_subs = {item["id"]: item for item in fsr["required_subcomponents"]}
+    assert set(fsr_subs) == {"fsr_divider_belly_ain0", "fsr_divider_jaw_ain1"}
+    assert fsr_subs["fsr_divider_belly_ain0"]["adc_channel"] == "AIN0"
+    assert fsr_subs["fsr_divider_jaw_ain1"]["adc_channel"] == "AIN1"
+    assert sum(item["quantity_per_unit"] for item in fsr_subs.values()) == 2
+    assert sum(item["fleet_quantity"] for item in fsr_subs.values()) == 10
+    assert all(item["calibration_qualified"] is False for item in fsr_subs.values())
+    assert fsr["subcomponents_complete"] is False
+
+    rendered = release.render_first_robot_order_review(result)
+    assert "SCD40 ASC policy (#530)" in rendered
+
+
+def test_encoder_magnet_kit_bundled_position_resolution():
+    """#504: unknown holds, all-covered=0 (unverified), one rejected=1."""
+    source = plan()
+    report = release.generate(source)
+
+    unknown = release.first_robot_order_review(source, report)
+    m_unknown = next(r for r in unknown["roles"] if r["id"] == "encoder_magnets")
+    assert m_unknown["encoder_magnet_allocation"]["unknown_count"] == 3
+    assert m_unknown["encoder_magnet_allocation"]["separate_sku_required_quantity"] is None
+    assert m_unknown["encoder_magnet_allocation"]["kit_candidate_verified_stock"] is False
+    assert m_unknown["order_review_status"] == "EXACT_CARRIER_REQUIRED"
+
+    covered = release.first_robot_order_review(
+        source, report,
+        magnet_position_fits={
+            "nose": "kit_covered", "left_wheel": "kit_covered", "right_wheel": "kit_covered",
+        },
+    )
+    m_cov = next(r for r in covered["roles"] if r["id"] == "encoder_magnets")
+    assert m_cov["new_purchase_quantity_if_reported_stock_works"] == 0
+    assert m_cov["encoder_magnet_allocation"]["separate_sku_required_quantity"] == 0
+    assert m_cov["encoder_magnet_allocation"]["kit_candidate_verified_stock"] is False
+
+    one_rej = release.first_robot_order_review(
+        source, report,
+        magnet_position_fits={
+            "nose": "kit_covered", "left_wheel": "rejected", "right_wheel": "kit_covered",
+        },
+    )
+    m_rej = next(r for r in one_rej["roles"] if r["id"] == "encoder_magnets")
+    assert m_rej["new_purchase_quantity_if_reported_stock_works"] == 1
+    assert m_rej["encoder_magnet_allocation"]["separate_sku_required_quantity"] == 1
+    assert m_rej["order_review_status"] == "EXACT_CARRIER_REQUIRED"
+
+
+def test_actuator_reset_bias_profile_separation_and_bumper_non_substitution():
+    """#508: separate stepper/DC GPIO23 roles and keep bumper pull-up distinct."""
+    source = plan()
+    step_report = release.generate(source)
+    step_review = release.first_robot_order_review(source, step_report)
+    bias = step_review["actuator_reset_bias"]
+    assert bias["active_actuator_profile"] == "stepper"
+    assert bias["gpio23_role"] == "right_stepper_in4"
+    assert bias["first_unit_bias_count"] == 10
+    assert bias["fleet_bias_count"] == 50
+    assert bias["bumper_pullup_separate_from_actuator_bias"] is True
+    assert bias["all_carriers_verified"] is False
+
+    dc_report = dict(step_report, physical_motor_variant_in_cart="dc")
+    dc_review = release.first_robot_order_review(source, dc_report)
+    dc_bias = dc_review["actuator_reset_bias"]
+    assert dc_bias["active_actuator_profile"] == "dc"
+    assert dc_bias["gpio23_role"] == "dc_hc123_heartbeat"
+    assert dc_bias["first_unit_bias_count"] == 7
+    assert dc_bias["fleet_bias_count"] == 35
+    assert dc_bias["bumper_pullup_separate_from_actuator_bias"] is True

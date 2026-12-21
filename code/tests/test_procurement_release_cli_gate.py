@@ -312,7 +312,7 @@ def test_purchasing_release_rechecks_live_pr_after_receipts_before_output(
     assert release.main() == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "PR #17 advanced during purchasing verification" in captured.err
+    assert "canonical purchasing branch advanced during purchasing verification" in captured.err
 
     monkeypatch.setattr(verifier, "checkout_sha", lambda: "a" * 40)
     assert release.main() == 0

@@ -314,7 +314,7 @@ This historical comparison is a research gate, **not a wiring instruction or act
 
 | Candidate | Reusable upstream | Electrical and software implications | Decision |
 | --- | --- | --- | --- |
-| BQ24074 | TI datasheet and Adafruit open hardware PCB/reference; the board maker publishes its own battery connector and load limit guidance | Linear power path, 1.5 A programmed adapter input ceiling, OUT not a regulated 5 V rail; board thermal and battery supplement require measurement | Retain only as a provisional measured-load candidate |
+| BQ24074 | TI datasheet and Adafruit open hardware PCB/reference; the board maker publishes its own battery connector and load limit guidance | Linear power path, 1.5 A programmed adapter input ceiling, OUT not a regulated 5 V rail; board thermal and battery supplement require measurement | Historical / non-selected (superseded by BQ24075 above) |
 | BQ24190 | TI switch-mode NVDC charger, Zephyr Apache-2.0 driver `drivers/charger/charger_bq24190.c` | Programmable input current up to 3 A with separate ILIM hardware ceiling; SYS follows an NVDC battery-related voltage, not a fixed 5 V motor rail. Adds I2C register ownership, input source detection, watchdog, faults and thermal constraints. Not pin-compatible with the existing board | Candidate only after measured peaks and validated breakout/PCB, no driver port yet |
 | Linux BQ24190 charger driver | Linux `drivers/power/supply/bq24190_charger.c`, GPL-2.0 | Useful register-behavior reference, but copying implementation into the robot would impose license obligations and introduce an unqualified new charger owner | Read for behavior only; do not copy into firmware |
 

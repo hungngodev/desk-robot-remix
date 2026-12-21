@@ -296,9 +296,18 @@ def test_full_fleet_speaker_source_is_exact_2w_and_remains_physical_hold():
     speaker = next(x for x in p["parts"] if x["id"] == "speaker")
     assert "CS20-02P110-04-1X" in speaker["name"]
     assert "8 ohm 2 watt" in speaker["name"]
-    assert "MAX98357A 5V output" in speaker["notes"]
-    assert "1.8W" in speaker["notes"]
+    assert "MAX98357A" in speaker["notes"]
+    assert "1.4 W @ 1% THD+N" in speaker["notes"]
+    assert "1.8 W @ 10% THD+N" in speaker["notes"]
+    assert "8 ohm + 68 uH" in speaker["notes"]
+    assert "12 dB gain" in speaker["notes"]
+    assert "separate 2 W speaker power rating" in speaker["notes"]
     assert "1cc sealed enclosure" in speaker["notes"]
+    audio = p["audio_output_power_contract"]
+    assert audio["amplifier_typ_output_1pct_thdn_w"] == 1.4
+    assert audio["amplifier_typ_output_10pct_thdn_w"] == 1.8
+    assert audio["speaker_nominal_rating_w"] == 2
+    assert "separately from max-load thermal/power testing" in audio["acceptance_test_split"]
     register = (PLAN.parent / "2026-11-16-five-pet-purchase-register.md").read_text()
     row = next(x for x in register.splitlines()
                if x.startswith("| " + chr(96) + "speaker" + chr(96) + " |"))

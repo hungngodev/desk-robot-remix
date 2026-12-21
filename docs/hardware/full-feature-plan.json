@@ -25,13 +25,50 @@
   "audio_output_power_contract": {
     "amplifier_ic": "MAX98357A",
     "amplifier_vdd_v": 5.0,
+    "amplifier_typ_output_1pct_thdn_w": 1.4,
+    "amplifier_typ_output_10pct_thdn_w": 1.8,
+    "amplifier_output_test_conditions": "VDD=5.0 V, R_L=8 ohm + 68 uH, f=1 kHz, GAIN=12 dB (datasheet typical; proposed carrier GAIN pin floats at +9 dB nominal and remains unmeasured)",
     "speaker_nominal_impedance_ohm": 8,
     "speaker_nominal_rating_w": 2,
+    "acceptance_test_split": "Qualify clean speech headroom (<=1% THD+N, 1.4 W datasheet typical @ 8 ohm + 68 uH, 12 dB gain) separately from max-load thermal/power testing (up to 10% THD+N, 1.8 W typical) against the separate 2 W speaker rating.",
     "selection": "fixed_active_challenge_CS20_02P110_04_1X_2W_with_max98357a_5V_supply_pending_physical_trial",
     "rail_source": "qualified isolated and current-rated 5 V audio supply, never a directly paralleled USB VBUS or an MCU GPIO power pin",
     "output_connection": "bridge_tied_OUTP_to_speaker_plus_OUTN_to_speaker_minus_neither_to_ground",
-    "physical_release": "HOLD until exact 5 V audio regulator and amplifier PCB gain, peak distortion, 2 W speaker temperature, acoustic enclosure and cable thermal trials",
+    "physical_release": "HOLD until exact 5 V audio regulator, carrier GAIN strap, clean speech headroom (1.4 W @ 1% THD+N) vs max-load thermal/power (1.8 W @ 10% THD+N, 8 ohm + 68 uH, 12 dB gain), 2 W speaker temperature, acoustic enclosure and cable thermal trials pass",
     "silicon_reference": "https://www.analog.com/media/en/technical-documentation/data-sheets/max98357a-max98357b.pdf"
+  },
+  "actuator_reset_bias_profiles": {
+    "stepper": {
+      "gpio23_role": "right_stepper_in4",
+      "bumper_pullup_separate_from_actuator_bias": true,
+      "bumper_net_note": "GPIO35 10 kOhm pull-up to 3.3 V is for the NC bumper safety loop only and MUST NOT substitute for actuator LOW pulldowns.",
+      "paths": [
+        {"net": "GPIO13_left_uln2003_in1", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": true, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO14_left_uln2003_in2", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified_overrides_weak_pullup", "carrier_verified": false, "jtag_dual_owner": true, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO25_left_uln2003_in3", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO26_left_uln2003_in4", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO27_right_uln2003_in1", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO32_right_uln2003_in2", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO33_right_uln2003_in3", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO23_right_uln2003_in4", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO18_lift_servo_sig", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO19_grip_servo_sig", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"}
+      ]
+    },
+    "dc": {
+      "gpio23_role": "dc_hc123_heartbeat",
+      "bumper_pullup_separate_from_actuator_bias": true,
+      "bumper_net_note": "GPIO35 10 kOhm pull-up to 3.3 V is for the NC bumper safety loop only and MUST NOT substitute for actuator LOW pulldowns.",
+      "paths": [
+        {"net": "DRV8833_AIN1", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "DRV8833_AIN2", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "DRV8833_BIN1", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "DRV8833_BIN2", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO18_lift_servo_sig", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO19_grip_servo_sig", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"},
+        {"net": "GPIO23_dc_hc123_heartbeat", "required_bias": "LOW_pulldown", "implementation": "external_10k_pulldown_candidate_unqualified", "carrier_verified": false, "jtag_dual_owner": false, "per_robot_qty": 1, "fleet_qty": 5, "status": "HOLD"}
+      ]
+    }
   },
   "haptic_output_contract": {
     "timer_ic": "CD74HC123",
@@ -274,6 +311,61 @@
         "post_delivery_checks": [
           "Verify chip mark (+AKM/+AKK), measure SD pull-up resistor ('105' 1 MOhm vs '501' 500 Ohm), floating GAIN (9 dB), 0.1 uF + 10 uF local 5V decoupling, head cavity clearance, load, SPL and thermal/AEC response."
         ],
+        "required_subcomponents": [
+          {
+            "id": "amp_vin_shared_5v_rail",
+            "name": "Shared regulated 5 V rail feed (Pololu S13V30F5 #4082)",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "linked_existing_decision",
+            "linked_decision_id": "boost_5v_candidate",
+            "expected_sku": "4082",
+            "vendor": "Pololu",
+            "sku": "4082",
+            "unit_price_usd": null,
+            "qualification_status": "HOLD",
+            "notes": "Counted once per robot under cap_power/boost_5v_candidate; do not double-charge on amp."
+          },
+          {
+            "id": "amp_vin_branch_leads_connector",
+            "name": "MAX98357A VIN branch >=22 AWG leads and keyed connector",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "linked_existing_role",
+            "linked_role_id": "switch_power",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD",
+            "notes": "Exact keyed connector, lead length and gauge rating unresolved; owned under switch_power (no double count)."
+          },
+          {
+            "id": "amp_vin_branch_protection",
+            "name": "MAX98357A VIN branch overcurrent protection",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "linked_existing_role",
+            "linked_role_id": "switch_power",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD",
+            "notes": "Branch fuse/current-limit coordination with Pololu #4082 unresolved; owned under switch_power (no double count)."
+          },
+          {
+            "id": "amp_local_decoupling",
+            "name": "Local MAX98357A 0.1 uF + 10 uF 5 V bypass capacitors",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "linked_existing_role",
+            "linked_role_id": "switch_power",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD",
+            "notes": "Per MAX98357A datasheet; voltage rating and exact capacitor SKUs unresolved under switch_power."
+          }
+        ],
         "quote": {
           "unit_price_usd": "0.86",
           "price_basis": "package",
@@ -295,7 +387,7 @@
       "name": "Challenge Electronics CS20-02P110-04-1X 8 ohm 2 watt 20 x 16 mm speaker",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "Current fixed source candidate is active Challenge Electronics CS20-02P110-04-1X, 8 ohm rated 2W, 20 x 16 x 4.7 mm, DigiKey 2603-CS20-02P110-04-1X-ND. MAX98357A 5V output can deliver about 1.8W into 8 ohm, within 2W nominal rating; 2030 4-ohm cart swap is REJECTED because 4 ohm draws up to 3.2W (~1.0-1.2A peak) at 5V and breaks the locked 20x16mm CAD pocket/grille. Manufacturer performance quotes 1cc sealed enclosure, not the existing open 20mm round grille. Differential speaker + and - must NEVER be grounded. Manufacturer datasheet: https://www.challengeelectronics.com/speakers/pdf/CS20-02P110-04-1X.pdf",
+      "notes": "Current fixed source candidate is active Challenge Electronics CS20-02P110-04-1X, 8 ohm, separate 2 W speaker power rating, 20 x 16 x 4.7 mm, DigiKey 2603-CS20-02P110-04-1X-ND. MAX98357A Rev. 16 datasheet typical 5 V output into 8 ohm + 68 uH at 1 kHz, 12 dB gain is 1.4 W @ 1% THD+N (clean speech headroom) and 1.8 W @ 10% THD+N (max-load thermal/power reference); proposed carrier GAIN floats at +9 dB nominal (unmeasured). 2030 4-ohm cart swap is REJECTED because 4 ohm draws up to 3.2W (~1.0-1.2A peak) at 5V and breaks the locked 20x16mm CAD pocket/grille. Manufacturer performance quotes 1cc sealed enclosure, not the existing open 20mm round grille. Differential speaker + and - must NEVER be grounded. Manufacturer datasheet: https://www.challengeelectronics.com/speakers/pdf/CS20-02P110-04-1X.pdf",
       "group": "pet",
       "order_review": {
         "selection_summary": "Challenge CS20-02P110-04-1X, rectangular 20 \u00d7 16 \u00d7 4.7 mm, 8 \u03a9, 2 W. DigiKey 2603-CS20-02P110-04-1X-ND (2030 4 \u03a9 rejected for 3.2 W peak load and CAD pocket mismatch).",
@@ -307,12 +399,12 @@
           "https://www.digikey.com/en/products/detail/challenge-electronics/CS20-02P110-04-1X/30407069",
           "https://www.challengeelectronics.com/speakers/pdf/CS20-02P110-04-1X.pdf"
         ],
-        "published_compatibility": "Exact rectangular 20 \u00d7 16 \u00d7 4.7 mm, 8 \u03a9, 2 W speaker locked to the head CAD pocket and MAX98357A 5 V / 1.8 W nominal output. Reject 2030 4 \u03a9 speakers (up to 3.2 W peak load and incompatible 20 \u00d7 30 mm enclosure).",
+        "published_compatibility": "Exact rectangular 20 \u00d7 16 \u00d7 4.7 mm, 8 \u03a9 speaker with a separate 2 W speaker power rating, locked to the head CAD pocket. MAX98357A typical output at VDD=5 V, 8 \u03a9 + 68 \u03bcH, f=1 kHz, 12 dB gain: 1.4 W @ 1% THD+N (clean speech headroom) vs 1.8 W @ 10% THD+N (max-load thermal/power); proposed floating carrier GAIN is +9 dB nominal and unmeasured. Reject 2030 4 \u03a9 speakers (up to 3.2 W peak load and incompatible 20 \u00d7 30 mm enclosure).",
         "sourcing_blockers": [
           "Reconfirm live DigiKey qty-1 price ($4.44 observed 2026-12-04, ~$3.38 at qty 10) and shipping/tax at checkout; confirm final enclosure baffle around rectangular frame."
         ],
         "post_delivery_checks": [
-          "Check printed rectangular pocket and lead exit, keep both speaker terminals differential, and qualify fitted SPL, temperature and echo."
+          "Check printed rectangular pocket and lead exit, keep both speaker terminals differential, qualify clean speech headroom (<=1% THD+N, 1.4 W typ @ 8 \u03a9 + 68 \u03bcH, 12 dB gain) separately from max-load thermal/power testing (up to 10% THD+N, 1.8 W typ) against the 2 W speaker rating, and measure fitted SPL, temperature and echo."
         ],
         "quote": {
           "unit_price_usd": "4.44",
@@ -423,6 +515,48 @@
         ],
         "post_delivery_checks": [
           "Verify both mounts and tail routing on the fitted parts, then record independent baseline and loaded calibration."
+        ],
+        "required_subcomponents": [
+          {
+            "id": "fsr_divider_belly_ain0",
+            "name": "3.3 V FSR resistance-divider assembly (belly AIN0)",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_unresolved",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "rail_v": 3.3,
+            "adc_role": "robot:ads1115",
+            "adc_channel": "AIN0",
+            "polarity": "single_ended_to_gnd",
+            "voltage_range_v": "0.0..3.3 (ADS1115 VDD=3.3 V; input must stay <= VDD+0.3 V)",
+            "measuring_resistor_ohm": null,
+            "measuring_resistor_status": "UNQUALIFIED_HOLD",
+            "termination": "two_pin_mating_breakout_unresolved",
+            "calibration_qualified": false,
+            "qualification_status": "HOLD"
+          },
+          {
+            "id": "fsr_divider_jaw_ain1",
+            "name": "3.3 V FSR resistance-divider assembly (jaw AIN1)",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_unresolved",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "rail_v": 3.3,
+            "adc_role": "robot:ads1115",
+            "adc_channel": "AIN1",
+            "polarity": "single_ended_to_gnd",
+            "voltage_range_v": "0.0..3.3 (ADS1115 VDD=3.3 V; input must stay <= VDD+0.3 V)",
+            "measuring_resistor_ohm": null,
+            "measuring_resistor_status": "UNQUALIFIED_HOLD",
+            "termination": "two_pin_mating_breakout_unresolved",
+            "calibration_qualified": false,
+            "qualification_status": "HOLD"
+          }
         ],
         "quote": {
           "unit_price_usd": "9.35",
@@ -567,6 +701,11 @@
       "reported_owned_total": 0,
       "notes": "Three diametric magnets per pet, mechanically paired with AS5600 only when shaft coupling and axial gap are physically measured. Require the correct magnet size, polarity, bracket clearance and drive-shaft support; do not order either the final wheel encoder hardware or its brackets before selected drivetrain and mount compatibility are checked.",
       "group": "pet",
+      "kit_bundled_candidates": [
+        {"position": "nose", "source_role": "as5600", "source_sku": "SEN-23-011", "fit_status": "unknown", "verified_stock": false},
+        {"position": "left_wheel", "source_role": "as5600", "source_sku": "SEN-23-011", "fit_status": "unknown", "verified_stock": false},
+        {"position": "right_wheel", "source_role": "as5600", "source_sku": "SEN-23-011", "fit_status": "unknown", "verified_stock": false}
+      ],
       "order_review": {
         "disposition": "exact_carrier_required",
         "selection_summary": "Three diametric magnets. First screen the magnets supplied with the chosen SEN-23-011 boards.",
@@ -677,10 +816,48 @@
       "notes": "One rated assembly kit; no high current DuPont wires. Include a rated Schottky diode only in the external 5V feed to XIAO Sense (anode on fused robot boost, cathode on XIAO 5V) so USB flashing cannot backfeed servos. Source reuse: Seeed official XIAO external 5V instructions and MIT cgro00/desk-robot 1N5817 diode plus 470uF local 5V servo bulk. These are reference components, NOT proof this robot's two motor plus two servo supply is adequately sized. Design a local MAX98357A 0.1uF plus 10uF bypass per manufacturer, separately verify diode current and heat, power rail ripple, connector polarity and boost transients.",
       "group": "pet",
       "order_review": {
-        "selection_summary": "One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, and Kapton insulating backing for touch foil.",
+        "selection_summary": "One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, per-profile actuator reset-bias pulldowns, and Kapton insulating backing for touch foil.",
         "disposition": "subassembly",
         "sourcing_blockers": [
-          "Source missing passives kit: 470uF >=10V servo bulk cap, 0.1uF + 10uF MAX98357A decoupling, 1N5817 Schottky, main power switch, rated fuse/holder, 10k bumper pull-up, Kapton backing, and >=22AWG keyed power leads."
+          "Source missing passives kit: 470uF >=10V servo bulk cap, 0.1uF + 10uF MAX98357A decoupling, 1N5817 Schottky, main power switch, rated fuse/holder, 10k bumper pull-up (separate from actuator bias), per-profile actuator LOW pulldowns (unqualified 10k candidates), Kapton backing, and >=22AWG keyed power leads."
+        ],
+        "required_subcomponents": [
+          {
+            "id": "amp_vin_branch_leads_connector",
+            "name": "MAX98357A VIN branch >=22 AWG leads and keyed connector (from Pololu #4082 5 V rail)",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_unresolved",
+            "linked_role_id": "amp",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD"
+          },
+          {
+            "id": "amp_vin_branch_protection",
+            "name": "MAX98357A VIN branch overcurrent protection",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_unresolved",
+            "linked_role_id": "amp",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD"
+          },
+          {
+            "id": "amp_local_decoupling",
+            "name": "Local MAX98357A 0.1 uF + 10 uF 5 V bypass capacitors",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_unresolved",
+            "linked_role_id": "amp",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD"
+          }
         ]
       }
     },
@@ -730,7 +907,13 @@
       "name": "PIR thermal motion sensor",
       "per_robot": 1,
       "reported_owned_total": 1,
-      "notes": "One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. WROOM GPIO39 is reserved exclusively for right terminal IR receiver.",
+      "feature_profile_gate": {
+        "firmware_profile": "esp32_full_interaction_lab",
+        "build_flag": "DESK_ROBOT_ENABLE_PIR=1",
+        "default_profile_enabled": false,
+        "mcp23017_input": "GPB1"
+      },
+      "notes": "One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. Gated on explicit esp32_full_interaction_lab (-DDESK_ROBOT_ENABLE_PIR=1). WROOM GPIO39 is reserved exclusively for right terminal IR receiver.",
       "group": "pet"
     },
     {
@@ -777,10 +960,10 @@
     },
     {
       "id": "pn532",
-      "name": "PN532 I2C NFC reader module with IRQ/reset pins",
+      "name": "PN532 I2C NFC reader module",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "Select genuine 3.3V I2C PN532 breakout at 0x24; WROOM already has bounded read-only Seeed-derived SAM and tag polling. Current source polls without controlling reset/IRQ pins through MCP23017. Verify the exact carrier mode straps, startup/reset requirements, I2C readiness and mechanical antenna fit before physical qualification.",
+      "notes": "Select genuine 3.3V I2C PN532 breakout at 0x24; WROOM already has bounded read-only Seeed-derived SAM and tag polling. Selected Seeed Grove NFC 113020006 exposes a 4-wire Grove I2C interface (no external IRQ/reset pins); current source polls without controlling reset/IRQ pins through MCP23017. Verify the exact carrier I2C solder-pad/mode straps, startup/reset requirements, I2C readiness and mechanical antenna fit before physical qualification.",
       "group": "pet",
       "order_review": {
         "selection_summary": "Seeed Grove NFC PN532 113020006, set the carrier to I2C mode for accessory lane 5.",
@@ -1559,6 +1742,32 @@
         "post_delivery_checks": [
           "Verify received polarity/marking, dock input protection and loaded voltage/current before energizing contacts."
         ],
+        "required_subcomponents": [
+          {
+            "id": "dock_c13_mains_cord",
+            "name": "Grounded NEMA 5-15P to IEC320-C13 mains cord (per powered dock)",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_unresolved",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD",
+            "notes": "Example reference TRC-C13-03-3-NA; verify safety agency listing, ground continuity and checkout price."
+          },
+          {
+            "id": "dock_p1j_dc_harness",
+            "name": "P1J-compatible center-positive rated DC inlet/harness (>=3 A, per powered dock)",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 5,
+            "cost_binding": "separate_unresolved",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD",
+            "notes": "Verify barrel dimensions, polarity, >=3 A rating, strain relief and checkout price."
+          }
+        ],
         "quote": {
           "unit_price_usd": "18.07",
           "observed_on": "2026-11-30",
@@ -1631,6 +1840,53 @@
         "post_delivery_checks": [
           "Verify XIAO nRF52840 pinout (D4/D5 I2C, D6/D7 Serial1, A0), external 3.3 V regulator rail during SCD40 205 mA peaks, 5 V LD2410C branch, resets, and USB CDC continuity."
         ],
+        "required_subcomponents": [
+          {
+            "id": "room_ext_3v3_regulator",
+            "name": "External >=500 mA 3.3 V regulator off USB 5 V (for SCD40/BME688)",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 1,
+            "cost_binding": "separate_unresolved",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD",
+            "notes": "Onboard SGM2040-3.3 is 250 mA max and MUST NOT power SCD40 (205 mA peak)."
+          },
+          {
+            "id": "room_power_branch_parts",
+            "name": "Room station power branch decoupling, terminals and >200 mA 5 V VBUS wiring for LD2410C",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 1,
+            "cost_binding": "separate_unresolved",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD"
+          },
+          {
+            "id": "room_usb_c_data_cable",
+            "name": "Data-capable USB-C cable (not charge-only)",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 1,
+            "cost_binding": "separate_unresolved",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD"
+          },
+          {
+            "id": "room_ventilated_enclosure",
+            "name": "Ventilated stationary USB enclosure",
+            "quantity_per_unit": 1,
+            "fleet_quantity": 1,
+            "cost_binding": "separate_unresolved",
+            "vendor": null,
+            "sku": null,
+            "unit_price_usd": null,
+            "qualification_status": "HOLD"
+          }
+        ],
         "quote": {
           "unit_price_usd": "10.99",
           "observed_on": "2026-12-04",
@@ -1658,7 +1914,8 @@
         ],
         "published_compatibility": "Manufacturer lists 2.4-5.5V supply and I2C; use 3.3V pod logic and ventilated enclosure, confirm actual carrier pullups/current.",
         "post_delivery_checks": [
-          "Inspect exact carrier/pullups and current; apply warmup, altitude/pressure and ambient exposure calibration after assembly."
+          "Inspect exact carrier/pullups and current; apply warmup, altitude/pressure and ambient exposure calibration after assembly.",
+          "SCD40 ASC policy (#530): room-pod stationary carrier ASC mode must be read back on startup/recovery/restart without routine EEPROM writes; CO2 readings remain unverified until firmware readback and physical fresh-air exposure check pass."
         ],
         "quote": {
           "unit_price_usd": "33.00",
