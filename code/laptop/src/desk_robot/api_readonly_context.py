@@ -36,7 +36,8 @@ def _active_robot_activity(jobs: object, robot_id: str) -> str:
     if not isinstance(jobs, dict):
         return ""
     for job in reversed(tuple(jobs.values())):
-        if getattr(job, "robot_id", None) != robot_id:
+        if (getattr(job, "robot_id", None) != robot_id
+                or getattr(job, "_terminal_stop", None) is not None):
             continue
         kind, state = getattr(job, "kind", None), getattr(job, "state", None)
         job_id = getattr(job, "id", None)
