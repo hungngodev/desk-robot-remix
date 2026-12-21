@@ -14,7 +14,8 @@ def sample(robot="robot-01"):
                   "red": 200, "ir": 30000, "age_ms": 45, "bpm": None,
                   "medical": False},
         "angles": {"raw": [2000, 4095, 0], "present_mask": 3,
-                   "valid_mask": 1, "magnet": [32, 0, 0]},
+                   "valid_mask": 1, "magnet": [32, 0, 0],
+                   "seq": [1, 0, 0], "age_ms": [10, 0, 0]},
         "force": {"adc": [1024, -55], "jaw_seq": 100, "valid": True, "calibrated": False},
         "climate": {"temp_centi": 2150, "rh_centi": 4555, "valid": True},
         "power": {"cell_mv": 3900, "soc_centi": 7500, "bus_mv": 5000,
@@ -622,7 +623,7 @@ def test_angle_acquisition_rejects_invalid_metadata(patch):
         validate_aux(data, "robot-01")
 
 
-def test_angle_acquisition_accepts_legacy_and_invalid_channel_diagnostics():
+def test_angle_acquisition_requires_clocks_and_accepts_invalid_channel_diagnostics():
     data = sample()
     assert validate_aux(data, "robot-01") == data
     data["angles"].update({
