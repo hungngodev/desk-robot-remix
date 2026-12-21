@@ -98,6 +98,24 @@ def _frame_is_fresh(
     return reason is None and elapsed is not None and elapsed <= float(max_age)
 
 
+def _room_receipt_fresh(
+    room: object, now: float, *, continuous_now: float | None = None,
+) -> bool:
+    """Enforce dual-clock room TTL once RoomObservation carries continuous time."""
+    received_at = getattr(room, "received_at", None)
+    if not is_valid_clock_sample(received_at):
+        return False
+    received_cont = getattr(room, "received_continuous_at", None)
+    if received_cont is not None:
+        cont_now = continuous_monotonic() if continuous_now is None else continuous_now
+        elapsed, reason = validate_elapsed_with_sleep(
+            received_at, received_cont,
+            now_monotonic=now, now_continuous=cont_now,
+        )
+        return reason is None and elapsed is not None and elapsed <= 12
+    return 0 <= now - received_at <= 12
+
+
 def _admissible_mac_event_clock(value: float) -> bool:
     """Accept historical fixture times, never implausible future local receipts.
 
@@ -411,7 +429,7 @@ class CameraFrameHub:
             return (
                 latest is not None and latest[1] == stamp[1]
                 and self._shared_room_grant == grant
-                and 0 <= now - room.received_at <= 12
+                and _room_receipt_fresh(room, now, continuous_now=continuous_monotonic())
                 and fresh_room_summary(room, now=now) == summary
             )
 
@@ -1199,13 +1217,24 @@ class CameraFrameHub:
             self, "_room_connection_epoch", 0
         )
         if (allowed and grant == self._shared_room_grant and epoch_ok
-                and room is not None and 0 <= now - room.received_at <= 12):
+                and room is not None
+                and _room_receipt_fresh(room, now, continuous_now=continuous_monotonic())):
             content = fresh_room_summary(room, now=now)
             if content is not None:
+                received_cont = getattr(room, "received_continuous_at", None)
+                age_s = now - room.received_at
+                if received_cont is not None:
+                    elapsed, reason = validate_elapsed_with_sleep(
+                        room.received_at, received_cont,
+                        now_monotonic=now, now_continuous=continuous_monotonic(),
+                    )
+                    if reason is not None or elapsed is None:
+                        return
+                    age_s = elapsed
                 items.append((room.received_at, {
                     "channel": "room_station",
                     "kind": "shared_room_raw_measurement",
-                    "age_ms": round(1000 * (now - room.received_at)),
+                    "age_ms": round(1000 * age_s),
                     "source": room.source,
                     "station_id": room.station_id,
                     "station_seq": room.seq,
@@ -2050,6 +2079,8 @@ class MultimodalOrchestrator:
         if (type(kind) is not str or kind not in TRIGGERS
                 or not _finite(stamp) or stamp > now):
             raise ValueError("Unknown physical event or invalid receipt time")
+        if self._closed:
+            return
         # Do not resurrect an edge after its existing eight-second live TTL.
         # PetController still retains independently timestamped attention and memory.
         if now - stamp > 8:
@@ -2680,6 +2711,8 @@ class MultimodalOrchestrator:
         # CPU preprocessing runs off-thread. Never publish late paused frames.
         self.hub._check(robot_id)
         camera_grant = getattr(self.settings, "camera_consent_generation", None)
+        if self._closed or self._scheduled_camera_quiet("proactive"):
+            return
         # An external JPEG is not consent: mirror the continuous Sense stream.
         if not self._camera_grant_valid(robot_id, camera_grant):
             return
@@ -2705,7 +2738,9 @@ class MultimodalOrchestrator:
             prepared = await self._prepare_bounded(
                 jpeg, robot_id=robot_id, received=now,
                 admit=lambda: (
-                    self._camera_grant_valid(robot_id, camera_grant)
+                    not self._closed
+                    and not self._scheduled_camera_quiet("proactive")
+                    and self._camera_grant_valid(robot_id, camera_grant)
                     and generation == self.hub._generation[robot_id]
                     and turn == self._turn_epoch[robot_id]
                     and question == self._question_epoch[robot_id]
@@ -2717,7 +2752,11 @@ class MultimodalOrchestrator:
             # External proactive offers have always silently discarded stale
             # frames. Only an expected queue drop is benign, not decode errors.
             return
-        if not self._camera_grant_valid(robot_id, camera_grant):
+        if (
+            self._closed
+            or self._scheduled_camera_quiet("proactive")
+            or not self._camera_grant_valid(robot_id, camera_grant)
+        ):
             # An old JPEG cannot enter the regranted scene after Pillow.
             return
         if not _frame_is_fresh(
@@ -2977,7 +3016,7 @@ class MultimodalOrchestrator:
         self, robot_id: str, chosen: list[CameraEvidence],
         current_turn: Callable[[], bool], camera_consent_generation: int | None,
         camera_generation: int,
-    ) -> float:
+    ) -> tuple[float, float]:
         if not current_turn():
             raise RuntimeError("Visual answer superseded by new speech")
         # Revoking consent during inference must not publish private evidence.
@@ -2990,21 +3029,36 @@ class MultimodalOrchestrator:
         if camera_generation != self.hub._generation[robot_id]:
             raise RuntimeError("Camera evidence invalidated during visual analysis")
         completed_at = time.monotonic()
+        completed_cont = continuous_monotonic()
         if not self._look_frames_fresh(
-            chosen, completed_at, now_continuous=continuous_monotonic(),
+            chosen, completed_at, now_continuous=completed_cont,
         ):
             raise RuntimeError("Camera observation expired during visual analysis")
-        return completed_at
+        return completed_at, completed_cont
 
     def _publish_look(
         self, robot_id: str, answer: str, chosen: list[CameraEvidence],
         completed_at: float, metrics: dict,
         *,
+        completed_continuous_at: float | None = None,
         question: str | None = None,
         camera_consent_generation: int | None = None,
         voice_turn_generation: int | None = None,
     ) -> dict:
         metrics["visual_answers"] += 1
+        completed_cont = (
+            continuous_monotonic()
+            if completed_continuous_at is None else completed_continuous_at
+        )
+        oldest_mono_age_ms = round(
+            1000 * max(0.0, max(completed_at - f.received_at for f in chosen))
+        )
+        oldest_cont_age_ms = round(
+            1000 * max(
+                0.0,
+                max(completed_cont - f.received_continuous_at for f in chosen),
+            )
+        )
         # The read-only answer is bound to the exact accepted question
         # epoch and real Mac JPEG. It is a short-lived interpretation,
         # never a second camera/VLM agent or evidence of motion success.
@@ -3023,6 +3077,9 @@ class MultimodalOrchestrator:
             "latest_frame_age_ms": round(
                 1000 * (completed_at - chosen[-1].received_at)
             ),
+            "oldest_frame_age_ms": oldest_mono_age_ms,
+            "oldest_frame_continuous_age_ms": oldest_cont_age_ms,
+            "oldest_frame_max_age_s": _VISUAL_FRAME_MAX_AGE_S,
             "model": self.settings.vision_model,
             "source": "authenticated_xiao_camera_and_local_vlm",
             "recent_sensor_events": self.hub.recent_events(
@@ -3054,11 +3111,12 @@ class MultimodalOrchestrator:
                 robot_id, question, chosen, current_turn, camera_consent_generation,
                 camera_generation, model_started, remaining, metrics,
             )
-        completed_at = self._validate_look_completion(
+        completed_at, completed_cont = self._validate_look_completion(
             robot_id, chosen, current_turn, camera_consent_generation, camera_generation,
         )
         return self._publish_look(
             robot_id, answer, chosen, completed_at, metrics,
+            completed_continuous_at=completed_cont,
             question=question,
             camera_consent_generation=camera_consent_generation,
             voice_turn_generation=voice_turn_generation,
