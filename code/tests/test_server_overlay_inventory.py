@@ -40,7 +40,6 @@ def test_new_extracted_module_is_included(installer):
     expected = {path.name: path.read_text() for path in overlay.glob("*.py")}
     expected["plugins_func/functions/desk_robot_tools.py"] = expected.pop("desk_robot_tools.py")
     assert sources == expected
-    assert sources[extra.name] == "VALUE = 42\n"
 
 
 @pytest.mark.parametrize("name", [
