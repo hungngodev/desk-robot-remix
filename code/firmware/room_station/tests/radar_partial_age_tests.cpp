@@ -66,4 +66,34 @@ int main() {
   assert(gate.completed_sample().moving_cm == 42);
   assert(clock.sample_ms() == 5000U);
   assert(!clock.fresh(8002U, kMaxAgeMs));
+
+  // #1065 & #1036: Discarding an abandoned 0xF4 prefix keeps the replacement
+  // header's own receipt timestamp (not the discarded prefix's older timestamp).
+  desk_robot_room::RadarDataFrameGate overlap_gate;
+  desk_robot_room::RadarSampleClock overlap_clock;
+  assert(!overlap_gate.consume_at(0xF4, 1000U, kMaxAgeMs));
+  // Replacement packet starts at t=2500 (1500 ms later) and finishes at t=4200
+  // (>3000 ms after the abandoned 0xF4 at 1000, but only 1700 ms after 2500).
+  for (std::size_t i = 0; i < sizeof(kFrame); ++i) {
+    const uint32_t ts = (i == 0) ? 2500U : 4200U;
+    const bool accepted = overlap_gate.consume_at(kFrame[i], ts, kMaxAgeMs);
+    assert(accepted == (i + 1 == sizeof(kFrame)));
+    if (accepted) {
+      assert(overlap_gate.completed_start_ms() == 2500U);
+      overlap_clock.observe(true, true, overlap_gate.completed_start_ms());
+    }
+  }
+  assert(overlap_clock.sample_ms() == 2500U);
+  assert(overlap_clock.fresh(5500U, kMaxAgeMs));
+  assert(!overlap_clock.fresh(5501U, kMaxAgeMs));
+
+  // Rollover: candidate start at UINT32_MAX - 500, end at 2000 (age = 2501 ms).
+  desk_robot_room::RadarDataFrameGate wrap_gate;
+  const uint32_t wrap_start = UINT32_MAX - 500U;
+  for (std::size_t i = 0; i < sizeof(kFrame); ++i) {
+    const uint32_t ts = (i == 0) ? wrap_start : 2000U;
+    const bool accepted = wrap_gate.consume_at(kFrame[i], ts, kMaxAgeMs);
+    assert(accepted == (i + 1 == sizeof(kFrame)));
+  }
+  assert(wrap_gate.completed_start_ms() == wrap_start);
 }

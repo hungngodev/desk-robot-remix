@@ -427,7 +427,6 @@ HARDWARE = ROOT_2 / "docs/hardware"
     "relative_path",
     [
         "code/firmware/room_station/README.md",
-        "docs/hardware/full-feature-wiring-and-shopping.md",
     ],
 )
 def test_room_station_wiring_documents_keep_electrical_contract(relative_path):

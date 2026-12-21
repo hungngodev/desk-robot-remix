@@ -116,7 +116,21 @@ def _valid_reading(sensor: str, data: dict, clock: int) -> bool:
     }[sensor]
     if sensor == "soil" and "moisture_valid" in data:
         fields = fields | {"moisture_valid"}
-    if set(data) != {"valid", "sample_ms"} | fields:
+    if sensor == "bme688":
+        extra_bme = set(data) - ({"valid", "sample_ms"} | fields)
+        if not extra_bme <= {"address", "variant_id"}:
+            raise ValueError("Unknown or missing bme688 measurement field")
+        if not ({"valid", "sample_ms"} | fields) <= set(data):
+            raise ValueError("Unknown or missing bme688 measurement field")
+        if "address" in data and (
+            type(data["address"]) is not int or data["address"] not in (0x76, 0x77)
+        ):
+            raise ValueError("BME688 address must be 0x76 or 0x77")
+        if "variant_id" in data and (
+            type(data["variant_id"]) is not int or data["variant_id"] != 0x01
+        ):
+            raise ValueError("BME688 variant_id must be 0x01")
+    elif set(data) != {"valid", "sample_ms"} | fields:
         raise ValueError(f"Unknown or missing {sensor} measurement field")
     if sensor == "scd40":
         _value(data, "co2_ppm", 1, 40000)

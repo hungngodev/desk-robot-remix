@@ -1656,6 +1656,26 @@ def test_invalid_room_port_is_rejected_by_config_and_feed(port):
         RoomSerialFeed(port, lambda _: None)
 
 
+@pytest.mark.parametrize("addr,variant,ok", [
+    (0x76, 0x01, True),
+    (0x77, 0x01, True),
+    (0x76, 0x00, False),
+    (0x76, True, False),
+    (0x75, 0x01, False),
+])
+def test_bme688_address_and_variant_validation(addr, variant, ok):
+    """#532: BME688 accepts only 0x76/0x77 with integer variant_id 0x01."""
+    packet = frame(1, 10000)
+    packet["readings"]["bme688"].update(address=addr, variant_id=variant)
+    if ok:
+        obs = accept(packet)
+        assert obs.readings["bme688"]["address"] == addr
+        assert obs.readings["bme688"]["variant_id"] == 0x01
+    else:
+        with pytest.raises(ValueError, match="BME688"):
+            accept(packet)
+
+
 def test_room_feed_rejects_unavailable_device_before_serial_open(monkeypatch):
     import sys
     from types import SimpleNamespace

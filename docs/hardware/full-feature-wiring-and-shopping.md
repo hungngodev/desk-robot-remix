@@ -190,26 +190,13 @@ roles and conditional quantities come from `full-feature-plan.json` and its
 two generated shopping lists. Optional NFC toy props and AMG8833 thermal
 hardware have selected quantity zero and are not a default checkout.
 
-The selected source target is the reported-owned Feather nRF52840 Express
-over USB, pending exact PCB and electrical qualification. The ESP32C3 is only
-a historical fallback concept, not an implemented or approved station target.
-Follow the [room station wiring and power guide](../../code/firmware/room_station/README.md)
-as the authoritative pin and commissioning reference.
-
-* I2C SDA D22/P0.12, SCL D23/P0.11: one 100 kHz 3.3 V `Wire` bus
-  shared by SCD40 (0x62), BME688 (0x77 or 0x76), and optional AMG8833 (0x69).
-  Qwiic and STEMMA QT share this bus; verify common ground, connector order,
-  pullups to 3.3 V, combined pullup resistance and rise time.
-* LD2410C: Serial1 RX D1/P0.24 from radar TX, TX D0/P0.25 to radar RX;
-  256000 baud, 3.3 V UART logic, common ground. VCC requires a separately
-  verified 5 V station branch with supply capacity greater than 200 mA,
-  never the Feather 3V pin. USB nominal 4.5 to 5.2 V is not a qualified rail.
-* SEN0193: A0/D14/P0.04, verified 3.3 V probe supply and 0 to 3.3 V
-  analog output; soil is disabled in the bench profile and enabled only
-  in the explicitly selected full profile after electrical checks.
-* The Feather regulator's 500 mA peak rating is not a continuous 3.3 V
-  budget from 5 V. Measure all fitted loads together, rail minima, USB
-  input current, cable drop, regulator temperature and serial continuity.
+The selected source target is the **Seeed XIAO nRF52840** (`102010448`, `0`
+owned stock — **not** yet purchased). The legacy Feather nRF52840 Express is
+not owned and remains a historical firmware reference only; the ESP32C3 is
+likewise a historical fallback concept, not an implemented or approved station
+target. Follow the canonical XIAO table and commissioning steps in the
+[room station wiring and power guide](../../code/firmware/room_station/README.md)
+(do not follow legacy Feather D22/D23/D1/D0/A0 pinouts here).
 
 Station purchase and physical wiring remain HOLD. The optional AMG8833
 is excluded from default checkout. BME688 reports raw gas resistance,
@@ -300,7 +287,7 @@ This table describes the **single canonical PR #17**. It separates real source c
 | MCP23017 dock monitor | Required fresh dock seat and PGOOD/CHG input snapshots in full WROOM profile | Hardware-qualified 1S charger, protected pack, hot removal, verified current |
 | WS2812B RGB heart and haptic coin motor | RGB is config gated; haptic GPB2 edge and dock-first source are implemented in an isolated lab profile, **not physically qualified** | Verify XIAO SD J3, RGB power/level buffer, and separate HC123 one-shot plus MOSFET coin driver on real hardware; do not confuse source compile with physical acceptance |
 | Dual IR terminal dock receivers | Two legacy RMT RX channels on WROOM GPIO36/39, read-only strict NEC parser and authenticated Mac evidence; no measured bearing or final actuator integration | Verify actual board pins and GPIO36/39 erratum, simultaneous RMT captures, measured optical homing, safe contacts and charging circuit |
-| SCD40 CO2, BME688 raw gas, LD2410C presence, AMG8833 thermal, soil probe | **Actual shared station source exists:** `code/firmware/room_station/src/main.cpp` uses pinned Sensirion SCD4x, BME68x, AMG88xx and LD2410 upstream drivers on the reported owned Feather; `room_station.py` validates bounded timestamped USB readings and the Mac camera hub offers consented short-lived shared context to five pets. Soil ADC is explicitly disabled by default (`ROOM_SOIL_FITTED=0`); neither gas resistance nor radar establishes VOC concentration or person identity | No complete firmware build, real station wiring, thermal or optical trial, live USB reconnection, five physical receivers, powered soil ADC, or measured latency. This is source integration, **not hardware approval** |
+| SCD40 CO2, BME688 raw gas, LD2410C presence, AMG8833 thermal, soil probe | **Actual shared station source exists:** `code/firmware/room_station/src/main.cpp` uses pinned Sensirion SCD4x, BME68x, AMG88xx and LD2410 upstream drivers targeting the selected Seeed XIAO nRF52840 (`102010448`, `0` owned stock; legacy Feather nRF52840 retained as historical reference only); `room_station.py` validates bounded timestamped USB readings and the Mac camera hub offers consented short-lived shared context to five pets. Soil ADC is explicitly disabled by default (`ROOM_SOIL_FITTED=0`); neither gas resistance nor radar establishes VOC concentration or person identity | No complete firmware build, real station wiring, thermal or optical trial, live USB reconnection, five physical receivers, powered soil ADC, or measured latency. This is source integration, **not hardware approval** |
 
 **Physical acceptance remains open.** The source level PN532 adapter has portable parser tests plus deterministic I2C slot tests, but was not compiled on GitHub Actions or exercised with the real PN532 carrier. Its vendor BSD protocol framing is adapted to avoid the upstream blocking poll that would delay WROOM cliff sensing. The UID game token uses FNV and is cloneable; never use it for access control or identity.
 

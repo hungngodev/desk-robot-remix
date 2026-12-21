@@ -23,21 +23,34 @@ class RadarDataFrameGate {
   // Retire partial packets even when the UART is silent. Use the existing
   // radar freshness budget; a late suffix must not renew an old observation.
   void expire_partial(uint32_t now_ms, uint32_t max_age_ms) {
-    if (position_ != 0 && now_ms - partial_started_ms_ > max_age_ms)
-      position_ = 0;
+    if (position_ != 0 && now_ms - byte_ms_[0] > max_age_ms) reset_partial();
+  }
+
+  void reset_partial() {
+    position_ = 0;
   }
 
   bool consume_at(uint8_t byte, uint32_t now_ms, uint32_t max_age_ms) {
     expire_partial(now_ms, max_age_ms);
-    if (position_ == 0) partial_started_ms_ = now_ms;
-    return consume(byte);
+    return consume_with_time(byte, now_ms);
   }
 
   bool consume(uint8_t byte) {
+    return consume_with_time(byte, 0U);
+  }
+
+  const RadarTargetSample& completed_sample() const { return completed_; }
+  uint32_t completed_start_ms() const { return completed_start_ms_; }
+  uint8_t partial_position() const { return position_; }
+
+ private:
+  bool consume_with_time(uint8_t byte, uint32_t byte_ms) {
     static constexpr uint8_t kHeader[4] = {0xF4, 0xF3, 0xF2, 0xF1};
     // Retain candidate bytes until validated; on rejection slide by one
     // instead of discarding a possibly intact successor packet.
-    frame_[position_++] = byte;
+    frame_[position_] = byte;
+    byte_ms_[position_] = byte_ms;
+    ++position_;
     bool accepted = false;
     while (position_ != 0) {
       const uint8_t prefix = position_ < 4 ? position_ : 4;
@@ -77,6 +90,7 @@ class RadarDataFrameGate {
             completed_.moving_cm > 0 && frame_[11] > 0;
         completed_.stationary = (target & 0x02) != 0 &&
             completed_.stationary_cm > 0 && frame_[14] > 0;
+        completed_start_ms_ = byte_ms_[0];
         accepted = true;
       }
       // Keep a possible successor header after a malformed candidate.
@@ -84,10 +98,6 @@ class RadarDataFrameGate {
     }
     return accepted;
   }
-
-  const RadarTargetSample& completed_sample() const { return completed_; }
-
- private:
   static uint16_t read_le16(const uint8_t* bytes) {
     return static_cast<uint16_t>(static_cast<unsigned>(bytes[0]) |
                                  (static_cast<unsigned>(bytes[1]) << 8));
@@ -122,10 +132,12 @@ class RadarDataFrameGate {
     // Callers discard only a received prefix or a complete validated frame.
     position_ = static_cast<uint8_t>(position_ - count);
     memmove(frame_, frame_ + count, position_);
+    memmove(byte_ms_, byte_ms_ + count, position_ * sizeof(byte_ms_[0]));
   }
   uint8_t frame_[64] = {};
+  uint32_t byte_ms_[64] = {};
   uint8_t position_ = 0;
-  uint32_t partial_started_ms_ = 0;
+  uint32_t completed_start_ms_ = 0;
 };
 
 }  // namespace desk_robot_room

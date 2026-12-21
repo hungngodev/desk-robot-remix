@@ -179,7 +179,7 @@ def test_stale_radar_isolated_without_dropping_fresh_room_sensors():
     assert "constexpr uint32_t kRadarStaleMs = 3000;" in src
     assert '"ld2410c": 3000' in mac
     assert "radar_uart.poll(now)" in src
-    assert "radar_sample_clock.observe(true, true, now);" in src
+    assert "radar_sample_clock.observe(true, true, radar_uart.completed_sample_ms());" in src
     for field in ("presence", "stationary", "moving", "stationary_cm", "moving_cm"):
         assert f"radar_completed.{field}" in report
     assert "radar_sample_clock.fresh(now, kRadarStaleMs)" in report
@@ -1092,7 +1092,14 @@ constexpr uint8_t kBmePrimary = 0x77, kBmeAlternate = 0x76;
 constexpr uint8_t BME680_OS_8X = 4, BME680_OS_2X = 2, BME680_OS_4X = 3;
 constexpr uint8_t BME680_FILTER_SIZE_3 = 2, BME68X_ODR_NONE = 8;
 bool bme_pending;
+uint8_t bme_address;
+uint8_t bme_variant_id;
+bool bme_variant_known;
 uint32_t bme_last_start_ms;
+bool read_bme_variant(uint8_t, uint8_t* variant_out) {
+  *variant_out = 0x01U;
+  return true;
+}
 struct Completed {
   bool valid = true;
   void invalidate() { valid = false; }
@@ -1300,3 +1307,31 @@ def test_selected_xiao_soil_guide_requires_continuity_and_avoids_feather_flash()
     assert "D351" in selected
     assert "feather_nrf52840_room_full" not in selected
     assert "feather_nrf52840_room_full" in readme
+
+
+def test_prepare_drivers_and_radar_gap_invalidation_contracts(tmp_path):
+    """#1031 & #1037: isolated driver_adaptations load and radar service-gap invalidation."""
+    import sys
+
+    import pytest
+
+    script = (ROOT / "code/firmware/room_station/prepare_drivers.py").read_text(encoding="utf-8")
+    assert "sys.path.insert" not in script
+    assert "importlib.util.spec_from_file_location" in script
+
+    class FakeEnv:
+        def subst(self, _expr):
+            return str(tmp_path)
+
+    before = list(sys.path)
+    with pytest.raises(RuntimeError, match="Missing target-local driver_adaptations.py"):
+        exec(
+            compile(script, "prepare_drivers.py", "exec"),
+            {"Import": lambda _n: None, "env": FakeEnv()},
+        )
+    assert sys.path == before
+
+    src = (ROOT / "code/firmware/room_station/src/main.cpp").read_text(encoding="utf-8")
+    assert "take_service_gap()" in src
+    assert "radar_sample_clock.invalidate();" in src
+    assert "completed_sample_ms()" in src
