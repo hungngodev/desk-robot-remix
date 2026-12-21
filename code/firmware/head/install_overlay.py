@@ -1809,9 +1809,6 @@ void Application::HandleStartListeningEvent() {""",
         text = replace_once(
             text,
             """        if (bits & MAIN_EVENT_SEND_AUDIO) {
-#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
-            FlushSenseInputDiscontinuityNow();
-#endif
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {""",
             """        if (bits & MAIN_EVENT_SEND_AUDIO) {

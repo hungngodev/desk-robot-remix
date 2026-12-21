@@ -4617,7 +4617,19 @@ def test_sense_flush_ack_and_input_discontinuity_contract():
     send_block = installer.split("if (bits & MAIN_EVENT_SEND_AUDIO)", 1)[1].split(
         "while (auto packet = audio_service_.PopPacketFromSendQueue())", 1
     )[0]
-    assert "FlushSenseInputDiscontinuityNow();" in send_block
+    assert "FlushSenseInputDiscontinuityNow();" not in send_block
+    send_patch = installer.split('            """        if (bits & MAIN_EVENT_SEND_AUDIO) {', 2)
+    assert len(send_patch) == 3
+    clean_old = send_patch[1].split('""",\n', 1)[0]
+    patched_new = send_patch[2].split('""",\n', 1)[0]
+    assert "FlushSenseInputDiscontinuityNow" not in clean_old
+    assert "FlushSenseInputDiscontinuityNow();" in patched_new
+    upstream_sample = (
+        "        if (bits & MAIN_EVENT_SEND_AUDIO) {\n"
+        "            while (auto packet = audio_service_.PopPacketFromSendQueue()) {\n"
+        "                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {"
+    )
+    assert overlay.replace_once(upstream_sample, clean_old.lstrip(), patched_new.lstrip())
     assert "void Protocol::SendFlushAck(" in installer
     assert "desk_robot_flush_ack" in installer
     assert '"flush_generation":' in installer.replace('\\"', '"')
