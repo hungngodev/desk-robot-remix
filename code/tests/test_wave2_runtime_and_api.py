@@ -418,6 +418,7 @@ def test_pet_typing_annotations_and_nfc_impossible_forward_jump(settings, tmp_pa
             "angles": {
                 "raw": [0, 0, 0], "present_mask": 0,
                 "valid_mask": 0, "magnet": [0, 0, 0],
+                "seq": [0, 0, 0], "age_ms": [0, 0, 0],
             },
             "force": {
                 "adc": [0, 0], "jaw_seq": 0,

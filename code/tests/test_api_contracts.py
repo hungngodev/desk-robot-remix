@@ -14,7 +14,7 @@ from desk_robot.api import create_app
 from desk_robot.api_ingress import APIIngress
 from desk_robot.api_lifecycle import runtime_lifespan, runtime_ready
 from desk_robot.api_robot_status import _register_status_route
-from desk_robot.spatial_pose import PoseFence
+from desk_robot.spatial_pose import PoseError, PoseFence
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.datastructures import State
@@ -602,20 +602,21 @@ def _continuous():
     return fence, receipt
 
 
-@pytest.mark.parametrize("version,component", [(1, "unavailable"), (2, "valid")])
-def test_pose_response_distinguishes_wire_and_route_versions(monkeypatch, version, component):
+def test_pose_response_distinguishes_wire_and_route_versions(monkeypatch):
     fence = PoseFence("robot-01")
+    v1_packet = _packet(1, v=1)
+    del v1_packet["heading_quality"], v1_packet["xy_quality"]
+    with pytest.raises(PoseError, match="Invalid pose"):
+        fence.observe(v1_packet, 100.0)
     for seq in (1, 2):
-        packet = _packet(seq, v=version)
-        if version == 1:
-            del packet["heading_quality"], packet["xy_quality"]
+        packet = _packet(seq, v=2)
         now = 100.0 + seq / 10
         receipt = fence.observe(packet, now)
         data = _read(monkeypatch, fence, receipt, now + 0.05)
         assert data["schema_version"] == 1
-        assert data["pose"]["v"] == version
-        assert data["pose"]["heading_quality"] == data["pose"]["xy_quality"] == component
-        assert data["local_odometry_continuous"] is (version == 2 and seq == 2)
+        assert data["pose"]["v"] == 2
+        assert data["pose"]["heading_quality"] == data["pose"]["xy_quality"] == "valid"
+        assert data["local_odometry_continuous"] is (seq == 2)
 
 
 def test_pose_age_is_local_not_body_clock(monkeypatch):
