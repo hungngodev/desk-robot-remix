@@ -236,7 +236,10 @@ def detect_apriltag(
     # imdecode accepts other image formats and allocates the decoded raster.
     # Reuse the camera header gate before invoking the native decoder.
     try:
-        encoded_size = check_camera_jpeg(jpeg, max_bytes=512000)
+        # Dock AprilTag decodes encoded sensor pixels via IMREAD_IGNORE_ORIENTATION.
+        encoded_size = check_camera_jpeg(
+            jpeg, max_bytes=512000, allow_noncanonical_exif=True,
+        )
     except (OSError, ValueError):
         encoded_size = None
     # An expired calibration is not a recoverable frame rejection.

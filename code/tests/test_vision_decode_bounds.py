@@ -95,11 +95,16 @@ def test_camera_geometry_accepts_canonical_encoded_raster_exif(orientation, tmp_
 
 @pytest.mark.parametrize("orientation", [2, 3, 6, 8, 0, 9])
 def test_camera_geometry_rejects_noncanonical_exif_orientation(orientation, tmp_path):
+    from desk_robot.vision import check_camera_jpeg
+
     jpeg = _asymmetric_jpeg_with_exif(orientation)
     with pytest.raises(ValueError, match="Noncanonical EXIF orientation"):
         image_size(jpeg)
     with pytest.raises(ValueError, match="Noncanonical EXIF orientation"):
+        check_camera_jpeg(jpeg, max_bytes=512000)
+    with pytest.raises(ValueError, match="Noncanonical EXIF orientation"):
         VisualChangeGate._reduced(jpeg)
+    assert check_camera_jpeg(jpeg, max_bytes=512000, allow_noncanonical_exif=True) == (128, 96)
     weights = tmp_path / "local-model.pt"
     weights.write_bytes(b"fixture only")
     detector = YoloWorldVision(weights)

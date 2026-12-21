@@ -1669,18 +1669,13 @@ static bool ParseDeskAudioFrame(int version, const char* data, size_t len,
             """void AudioService::ResetDecoder() {
     struct DeskFlushReporter {
         AudioService* self;
+        bool captured = false;
+        bool drained = false;
+        uint64_t queued_pcm = 0;
         ~DeskFlushReporter() {
-            if (!self->callbacks_.on_desk_flush_ack) return;
-            bool drained = false;
-            uint64_t queued_pcm = 0;
-            {
-                std::lock_guard<std::mutex> guard(self->audio_queue_mutex_);
-                drained = self->IsPlaybackDrainedLocked();
-                for (const auto& queued : self->audio_playback_queue_) {
-                    queued_pcm += queued.pcm.size();
-                }
+            if (captured && self->callbacks_.on_desk_flush_ack) {
+                self->callbacks_.on_desk_flush_ack(drained, queued_pcm);
             }
-            self->callbacks_.on_desk_flush_ack(drained, queued_pcm);
         }
     } desk_flush_reporter{this};
     bool notify_drained = false;
@@ -1689,6 +1684,18 @@ static bool ParseDeskAudioFrame(int version, const char* data, size_t len,
         // without holding locks across blocking I2S writes.
         std::lock_guard<std::mutex> desk_admit_lock(desk_output_admission_mutex_);
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);""",
+        )
+        service = replace_once(
+            service,
+            """        audio_playback_queue_.clear();
+        audio_testing_queue_.clear();
+        notify_drained = MarkPlaybackDrainedLocked();""",
+            """        audio_playback_queue_.clear();
+        audio_testing_queue_.clear();
+        desk_flush_reporter.drained = IsPlaybackDrainedLocked();
+        desk_flush_reporter.queued_pcm = 0;
+        desk_flush_reporter.captured = audio_playback_queue_.empty();
+        notify_drained = MarkPlaybackDrainedLocked();""",
         )
         files[path] = service.encode()
         # Urgent stop is an extension to the existing Xiaozhi TTS state event,

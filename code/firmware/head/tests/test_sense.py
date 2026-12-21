@@ -4636,4 +4636,6 @@ def test_sense_flush_ack_and_input_discontinuity_contract():
     assert '"queue_drained":' in installer.replace('\\"', '"')
     assert '"queued_pcm_samples":' in installer.replace('\\"', '"')
     assert "DeskFlushReporter" in installer
+    assert "for (const auto& queued : self->audio_playback_queue_)" not in installer
+    assert "desk_flush_reporter.captured = audio_playback_queue_.empty();" in installer
     assert "Board::GetInstance().GetAudioCodec()->EnableInput(false);" in installer
