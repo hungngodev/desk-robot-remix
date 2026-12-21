@@ -64,6 +64,7 @@ def test_pickup_pause_putdown_keeps_previous_words_as_history(monkeypatch, edge,
 async def test_resumed_voice_needs_fresh_handling(monkeypatch, heard, resume, sleep, shake, keep):
     clock = SimpleNamespace(monotonic=lambda: resume)
     monkeypatch.setattr("desk_robot.runtime.time", clock)
+    monkeypatch.setattr("desk_robot.runtime.continuous_monotonic", lambda: resume + sleep)
     monkeypatch.setattr("desk_robot.attention.time", clock)
     monkeypatch.setattr("desk_robot.attention.continuous_monotonic", lambda: resume + sleep)
     runtime = Runtime.__new__(Runtime)
@@ -462,3 +463,131 @@ async def test_pickup_body_memory_failure_does_not_strand_touch_or_voice(
             await asyncio.gather(speech, return_exceptions=True)
         state.enabled = False
         await pet.close()
+
+
+async def test_kokoro_session_tracks_uncertain_lease_retirement_and_fences_regrant(
+    settings, monkeypatch,
+):
+    """#346: failed or mismatched release preserves primary error and fences new grants."""
+    from desk_robot.speech_adapters import KokoroHeadSpeaker
+
+    monkeypatch.setenv(settings.speech_bridge_token_env, "t" * 32)
+    robot = SimpleNamespace(device_id="head-01")
+    mode = {"grant": "timeout", "release": "fail"}
+
+    class Client:
+        def __init__(self):
+            self.calls = []
+
+        async def post(self, url, **kwargs):
+            import httpx
+
+            body = kwargs["json"]
+            self.calls.append(body.copy())
+            if body["enabled"]:
+                if mode["grant"] == "timeout":
+                    raise httpx.ReadTimeout("grant timed out")
+                if mode["grant"] == "bad":
+                    return httpx.Response(200, request=httpx.Request("POST", url), json={})
+                return httpx.Response(
+                    200, request=httpx.Request("POST", url),
+                    json={
+                        "device_ids": ["head-01"], "lease_id": body["lease_id"],
+                        "enabled": True, "expires_in_seconds": 305,
+                    },
+                )
+            if mode["release"] == "fail":
+                raise RuntimeError("release dropped")
+            return httpx.Response(
+                200, request=httpx.Request("POST", url),
+                json={
+                    "device_ids": ["head-01"], "lease_id": "wrong-lease",
+                    "enabled": False, "expires_in_seconds": 0,
+                },
+            )
+
+    import httpx
+
+    speaker = KokoroHeadSpeaker(settings, Client())
+    with pytest.raises(httpx.ReadTimeout) as caught:
+        async with speaker.session([robot]):
+            pytest.fail("must not enter session")
+    assert speaker.lease_retirement_uncertain is True
+    assert "retirement unconfirmed" in " ".join(getattr(caught.value, "__notes__", ()))
+    with pytest.raises(RuntimeError, match="retirement unconfirmed"):
+        async with speaker.session([robot]):
+            pytest.fail("must fence regrant after uncertain release")
+
+    mode.update(grant="bad", release="mismatch")
+    speaker2 = KokoroHeadSpeaker(settings, Client())
+    with pytest.raises(RuntimeError, match="grant identity unconfirmed") as caught2:
+        async with speaker2.session([robot]):
+            pytest.fail("must not enter session")
+    assert "retirement unconfirmed" in " ".join(getattr(caught2.value, "__notes__", ()))
+    assert speaker2.lease_retirement_uncertain is True
+
+
+async def test_voice_interrupt_starts_camera_even_if_optional_attention_raises(monkeypatch):
+    """#308: optional attention error still passes continuous_at and permits camera start."""
+    captured = {}
+
+    class FailingAttention:
+        def human_started(self, robot_id, at, **kwargs):
+            captured.update(robot_id=robot_id, at=at, **kwargs)
+            raise RuntimeError("attention hiccup")
+
+    started = []
+    visual = SimpleNamespace(
+        prepare_human_turn=lambda robot_id, end_expected=False: 7,
+        start_speech_frames=lambda robot_id, prepared_epoch=None: started.append(
+            (robot_id, prepared_epoch)
+        ),
+        hub=SimpleNamespace(robots={}),
+    )
+    monkeypatch.setattr("desk_robot.runtime.continuous_monotonic", lambda: 123.5)
+    runtime = Runtime.__new__(Runtime)
+    runtime.settings = SimpleNamespace(robots=[SimpleNamespace(id="pet")])
+    runtime.pet = SimpleNamespace(interrupt=AsyncMock())
+    runtime.conversation = SimpleNamespace(stop=AsyncMock())
+    runtime.attention = FailingAttention()
+    runtime.multimodal = visual
+    with pytest.raises(RuntimeError, match="attention hiccup"):
+        await runtime._on_voice_interrupt("pet", "speech_start")
+    assert captured["continuous_at"] == 123.5
+    assert started == [("pet", 7)]
+
+
+def test_group_media_timeline_status_and_timed_quiet_persistence(settings, tmp_path):
+    """#308 status diagnostics + #1245 persistent timed quiet (fail closed on corrupt)."""
+    from desk_robot.conversation_consent import GroupContextConsent
+
+    settings.memory_dir = tmp_path
+    conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+    consent = GroupContextConsent(settings)
+    conv.multimodal = None
+    assert conv._group_media_timeline("robot-01", 4, consent) == []
+
+    class BrokenHub:
+        def interaction_timeline_with_room_stamp(self, *args, **kwargs):
+            raise KeyError("secret-detail")
+
+    conv.multimodal = SimpleNamespace(hub=BrokenHub())
+    assert conv._group_media_timeline("robot-01", 4, consent) == []
+    assert conv._last_group_media_read_status == {
+        "status": "atomic_error", "error_type": "KeyError", "count": 0,
+    }
+    conv.multimodal = SimpleNamespace(hub=SimpleNamespace())
+    assert conv._group_media_timeline("robot-01", 4, consent) == []
+    assert conv._last_group_media_read_status["status"] == "missing_adapter"
+
+    expiry = conv.set_timed_quiet(60.0)
+    assert conv.timed_quiet_active(now_wall=expiry - 1.0) is True
+    reloaded = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+    assert reloaded.timed_quiet_active(now_wall=expiry - 1.0) is True
+    assert reloaded.timed_quiet_active(now_wall=expiry + 1.0) is False
+    assert not (tmp_path / "timed_quiet.json").exists()
+
+    (tmp_path / "timed_quiet.json").write_text("{corrupt", encoding="utf-8")
+    (tmp_path / "timed_quiet.json").chmod(0o600)
+    corrupt = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+    assert corrupt.timed_quiet_active() is True
