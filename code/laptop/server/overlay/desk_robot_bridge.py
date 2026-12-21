@@ -1259,10 +1259,7 @@ async def transmit(
     control = getattr(native, "send_external_tts_control", None)
     async def send_control(state: str, content: str | None = None) -> None:
         async def deliver():
-            if content is None:
-                await send_tts_message(conn, state)
-            else:
-                await send_tts_message(conn, state, content)
+            await send_tts_message(conn, state, content)
         if leased and callable(control):
             await control(conn, generation, deliver, pre_send_check=current)
         else:
