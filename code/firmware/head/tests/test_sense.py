@@ -4638,4 +4638,5 @@ def test_sense_flush_ack_and_input_discontinuity_contract():
     assert "DeskFlushReporter" in installer
     assert "for (const auto& queued : self->audio_playback_queue_)" not in installer
     assert "desk_flush_reporter.captured = audio_playback_queue_.empty();" in installer
+    assert "decoder_lock.unlock();\n        timestamp_queue_.clear();" in installer
     assert "Board::GetInstance().GetAudioCodec()->EnableInput(false);" in installer

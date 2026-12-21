@@ -1687,10 +1687,16 @@ static bool ParseDeskAudioFrame(int version, const char* data, size_t len,
         )
         service = replace_once(
             service,
-            """        audio_playback_queue_.clear();
+            """        decoder_lock.unlock();
+        timestamp_queue_.clear();
+        audio_decode_queue_.clear();
+        audio_playback_queue_.clear();
         audio_testing_queue_.clear();
         notify_drained = MarkPlaybackDrainedLocked();""",
-            """        audio_playback_queue_.clear();
+            """        decoder_lock.unlock();
+        timestamp_queue_.clear();
+        audio_decode_queue_.clear();
+        audio_playback_queue_.clear();
         audio_testing_queue_.clear();
         desk_flush_reporter.drained = IsPlaybackDrainedLocked();
         desk_flush_reporter.queued_pcm = 0;
