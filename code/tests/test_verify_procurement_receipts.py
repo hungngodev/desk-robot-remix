@@ -1954,3 +1954,44 @@ def test_three_commit_release_receipt_flow_a_to_b_to_c(tmp_path):
         evidence, _git_run(tmp_path, "rev-parse", "HEAD"), git_lookup,
     )
     assert source_errors and all("unpinned or generic signoff" in e for e in source_errors)
+
+
+@pytest.mark.parametrize(
+    ("samples", "normal", "fault", "expected"),
+    [
+        (6, 3, 3, True),
+        (7, 3, 4, True),
+        (5, 3, 3, False),
+        (6, 4, 3, False),
+    ],
+)
+def test_haptic_trial_counts_cannot_exceed_sample_count(samples, normal, fault, expected):
+    gate = "haptic_hc123_one_shot_stuck_i2c_and_motor_thermal_trial"
+    def obs(name, unit, value):
+        return {"name": name, "unit": unit, "value": value, "minimum": value, "maximum": value}
+    measurement = {
+        "status": "pass",
+        "method": "bench_measurement",
+        "unit": "mixed",
+        "limit": "documented",
+        "sample_count": samples,
+        "completed_at": "2026-12-01",
+        "conditions": {
+            "installed_hardware": "haptic-rev1",
+            "procedure_revision": "proc-rev1",
+            "hc123_circuit_revision": "rev1",
+            "oscilloscope_capture_id": "osc1",
+            "current_capture_id": "cur1",
+            "thermal_capture_id": "th1",
+        },
+        "quantities": [
+            obs("normal_operation_trials", "trials", normal),
+            obs("stuck_i2c_fault_trials", "trials", fault),
+            obs("minimum_pulse_spacing_s", "s", 2.0),
+            obs("measured_pulse_duration_ms", "ms", 100.0),
+            obs("measured_motor_current_ma", "mA", 80.0),
+            obs("measured_motor_temperature_c", "C", 40.0),
+            obs("unbounded_continuous_energizations", "events", 0),
+        ],
+    }
+    assert release._qualified_trial_gate(gate, measurement) is expected

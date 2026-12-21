@@ -15,7 +15,7 @@ SELECTED_SENSOR_NAMES = {
 _REJECTED_SENSOR_IDENTITIES = {
     "cliff_obstacle": ("vl53l4cd", "vl6180x", "tcrt5000", "sen19006", "sen19018"),
     "imu": ("berryimu",),
-    "ads1115": ("ads1015",),
+    "ads1115": ("ads1015", "ads1113", "ads1114"),
     "wroom": ("esp32c3", "c3supermini"),
     "xiao_sense": ("esp32c3", "c3supermini"),
 }

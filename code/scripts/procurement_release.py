@@ -2056,7 +2056,7 @@ def pilot_landed_cost(report: dict, evidence: dict) -> dict:
     }
     claimed = evidence.get("pilot_costs", {}) if isinstance(evidence, dict) else {}
     claimed = claimed if isinstance(claimed, dict) else {}
-    # Use the accountant's CURRENT first-unit quote freshness and $50 cap
+    # Use the accountant's CURRENT first-unit quote freshness and PROTOTYPE_CAP_CENTS ($300)
     # policy, but report this as a distinct subset of sample roles.
     inputs = {**claimed, "scope": "first_robot"}
     cost = account_landed_cost(
@@ -2095,14 +2095,23 @@ def pilot_landed_cost(report: dict, evidence: dict) -> dict:
                 continue
             seen.add(role)
             stock_url = item.get("stock_evidence_url")
-            try:
-                stock_host = (urlsplit(stock_url).hostname
-                              if isinstance(stock_url, str) else None)
-            except ValueError:
-                stock_host = None
+            def _canonical_url(raw: object) -> tuple[str, str, str] | None:
+                if not isinstance(raw, str):
+                    return None
+                try:
+                    parts = urlsplit(raw.strip())
+                except ValueError:
+                    return None
+                if parts.scheme not in ("http", "https") or not parts.hostname:
+                    return None
+                path = parts.path.rstrip("/") or "/"
+                return (parts.scheme.lower(), parts.hostname.lower(), path)
+            stock_key = _canonical_url(stock_url)
+            expected_key = _canonical_url(selected["product_url"])
             if (item.get("sku") != selected["sku"]
                     or item.get("seller") != selected["checkout_seller_candidate"]
-                    or stock_host != urlsplit(selected["product_url"]).hostname):
+                    or stock_key is None
+                    or stock_key != expected_key):
                 problems.append("Pilot quoted SKU, seller or stock source differs "
                                 "from the selected sample: " + role)
         if seen != set(items):
@@ -3500,7 +3509,7 @@ def _load_cli_json(path: Path, label: str) -> object:
 
 
 def _confirmed_first_unit_prior_payment_missing(cost: dict, evidence: dict) -> bool:
-    """A confirmed Sense purchase cannot disappear from the $50 spend ledger."""
+    """A confirmed Sense purchase cannot vanish from PROTOTYPE_CAP_CENTS ($300) spend."""
     baseline = _documented_prior_spend_baseline()
     paid_cents = baseline["sense_paid_cents"]
     counted = cost.get("prior_paid_orders_cents")

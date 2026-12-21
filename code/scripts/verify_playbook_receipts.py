@@ -112,7 +112,12 @@ REQUIRED_PROCEDURE_COMMAND_TOKENS = {
     73: ("tests/test_procurement_release.py", "tests/test_full_purchase_register_integrity.py"),
     74: ("tests/test_procurement_release.py", "tests/test_full_purchase_register_integrity.py"),
     75: ("tests/test_procurement_release.py", "tests/test_full_purchase_register_integrity.py"),
-    76: ("tests/test_procurement_release.py", "tests/test_landed_cost.py"),
+    76: (
+        "tests/test_procurement_release.py",
+        "tests/test_landed_cost.py",
+        "tests/test_landed_cost_cli.py",
+        "tests/test_landed_cost_phases.py",
+    ),
     77: ("tests/test_i2c_electrical_preflight.py",),
     78: ("tests/test_power_preflight.py",),
     79: ("tests/test_export_fit_kit.py", "tests/test_print_2d_fit_templates.py"),

@@ -237,3 +237,23 @@ def test_pilot_cli_invalid_zero_payment_reports_known_floor_not_zero(tmp_path, p
             )
             assert "Previously paid: $0.00" not in completed.stdout
             assert "Payable now: unknown" in completed.stdout
+
+
+@pytest.mark.parametrize(
+    ("url_mutator", "should_pass"),
+    [
+        (lambda u: u, True),
+        (lambda u: u.rstrip("/") + "/", True),
+        (lambda u: "https://" + u.split("/")[2] + "/", False),
+        (lambda u: "https://" + u.split("/")[2] + "/products/BOB-13282", False),
+        (lambda u: "https://evil.example/products/BOB-16784", False),
+        (lambda u: "https://[broken", False),
+    ],
+)
+def test_pilot_stock_evidence_url_binds_to_canonical_product_url(pilot, url_mutator, should_pass):
+    report, cart = pilot
+    evidence = quoted_evidence(cart)
+    original = evidence["pilot_costs"]["lines"][0]["stock_evidence_url"]
+    evidence["pilot_costs"]["lines"][0]["stock_evidence_url"] = url_mutator(original)
+    result = procurement.pilot_landed_cost(report, evidence)
+    assert result["calculation_complete_not_physical_approval"] is should_pass
