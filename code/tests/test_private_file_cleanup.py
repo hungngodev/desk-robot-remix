@@ -71,3 +71,32 @@ def test_failed_read_preserves_primary_error(tmp_path, monkeypatch, failure_type
     assert caught.value is failure
     assert caught.value.__notes__ == ["Private credential descriptor cleanup failed"]
     assert close_calls == [opened_fd]
+
+
+def test_replace_private_text_receipt_and_pre_post_publication_failures(tmp_path, monkeypatch):
+    from desk_robot import private_files
+    from desk_robot.private_files import replace_private_text
+
+    target = tmp_path / "state.json"
+    receipt = replace_private_text(target, "first", fsync_dir=True)
+    assert receipt == {"atomic_replace": True, "file_fsynced": True, "dir_fsynced": True}
+    assert target.read_text(encoding="utf-8") == "first"
+
+    def fail_replace(src, dst):
+        raise OSError("disk full before replace")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(OSError, match="disk full before replace"):
+            replace_private_text(target, "second", fsync_dir=True)
+    assert target.read_text(encoding="utf-8") == "first"
+
+    def fail_dir_fsync(directory):
+        raise OSError("dir fsync failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(private_files, "_fsync_directory", fail_dir_fsync)
+        with pytest.raises(OSError, match="dir fsync failed"):
+            replace_private_text(target, "third", fsync_dir=True)
+    # Post-publication directory fsync failure surfaces loudly instead of claiming durability.
+    assert target.read_text(encoding="utf-8") == "third"

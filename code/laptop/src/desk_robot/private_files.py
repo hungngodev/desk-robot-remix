@@ -37,16 +37,29 @@ def validate_private_directory_ancestry(path: Path) -> None:
             )
 
 
-def replace_private_text(path: Path, contents: str) -> None:
+def _fsync_directory(directory: Path) -> bool:
+    """Best-effort directory fsync for POSIX power-loss entry durability."""
+    if not hasattr(os, "O_DIRECTORY"):
+        return False
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+        return True
+    finally:
+        os.close(fd)
+
+
+def replace_private_text(path: Path, contents: str, *, fsync_dir: bool = False) -> dict:
     """Atomically replace text in a trusted directory with a fresh 0600 file.
 
-    Concurrent writers publish whole files (last replacement wins). This is not
-    an exclusive evidence creator or a directory-entry power-loss guarantee.
+    Returns an explicit persistence receipt distinguishing atomic file
+    publication from directory-entry power-loss durability.
     """
     stream = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, prefix=".desk-robot-", delete=False,
     )
     temporary = Path(stream.name)
+    replaced = False
     try:
         with stream:
             os.fchmod(stream.fileno(), 0o600)
@@ -54,13 +67,17 @@ def replace_private_text(path: Path, contents: str) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        replaced = True
+        dir_synced = _fsync_directory(path.parent) if fsync_dir else False
+        return {"atomic_replace": True, "file_fsynced": True, "dir_fsynced": dir_synced}
     except BaseException as exc:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            # Report cleanup failure without masking the primary exception
-            # (including cancellation) or exposing the temporary path.
-            exc.add_note("Private temporary file cleanup failed")
+        if not replaced:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                # Report cleanup failure without masking the primary exception
+                # (including cancellation) or exposing the temporary path.
+                exc.add_note("Private temporary file cleanup failed")
         raise
 
 
