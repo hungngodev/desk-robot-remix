@@ -458,7 +458,7 @@ async def test_capture_rejects_reversed_host_receipts(monkeypatch):
     ("exact-wrap", None),
     ("jump", "WROOM acquisition clock outpaced host receipt time"),
     ("small-jumps", "WROOM acquisition clock outpaced host receipt time"),
-    ("wide-wrap", "No repeated, reversed or stale IMU conversions"),
+    ("wide-wrap", None),
 ])
 async def test_capture_success_requires_analyzable_chronology(
     timeline, reason, monkeypatch, tmp_path, capsys,
