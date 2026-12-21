@@ -174,3 +174,48 @@ def test_correct_typed_claim_still_allowed(claim):
         "fuel_gauge": {"soc_centi": 4800, "cell_mv": 3800}, "sht41": {"rh_centi": 3200},
     }}
     assert not proactive_battery_claim_violates_receipt(claim, receipt)
+
+
+@pytest.mark.parametrize("claim", [
+    "I'm 100% sure that's a mug.",
+    "We are 50% done with the checklist.",
+    "About 20 percent chance of rain.",
+    "Give it 110% effort.",
+    "Model 1, 48%.",
+])
+def test_benign_non_power_percentages_allowed_without_receipt(claim):
+    assert not proactive_battery_claim_violates_receipt(claim, None)
+
+
+@pytest.mark.parametrize("claim", [
+    "Battery 50%.",
+    "Charge is at 20 percent.",
+    "Only 50% remaining.",
+    "10 percent left.",
+    "Gauge reads 48%.",
+    "Battery 48%, 100% sure!",
+    "100.5% humidity.",
+    "Battery NaN%.",
+    "Cell 3.8 V.",
+])
+def test_power_and_humidity_claims_still_require_matching_receipt(claim):
+    assert proactive_battery_claim_violates_receipt(claim, None)
+
+
+@pytest.mark.parametrize("text,blocked", [
+    ("Stepping carefully around the desk edge.", True),
+    ("I'm moving forward now.", True),
+    ("I just picked up the key.", True),
+    ("Just rolled back from the ledge.", True),
+    ("My navigate job is running, waiting near the desk edge.", False),
+    ("I have a navigate job queued.", False),
+    ("I am not moving right now.", False),
+    ("I won't step near the desk edge.", False),
+    ("Motion is paused while checking sensors.", False),
+    ("I see a mug on the desk.", False),
+])
+def test_proactive_unverified_action_claim_guard(text, blocked):
+    from desk_robot.personality_policy import proactive_unverified_action_claim
+
+    assert proactive_unverified_action_claim(text) is blocked
+    assert not proactive_unverified_action_claim(text, has_verified_motion_receipt=True)

@@ -15,8 +15,16 @@ import math
 from dataclasses import dataclass, field
 
 MAX_IMU_GAP_MS = 1000
+_MAX_BOOT_LOW_G_HIGH_WATER = 16
+_MAX_DISABLED_BOOT_HISTORY = 16
 ACC_COUNTS_PER_G = 16384.0  # MPU6050: ACCEL_CONFIG 0x00, +/-2g.
 GYRO_COUNTS_PER_DPS = 131.0  # MPU6050: GYRO_CONFIG 0x00, +/-250dps.
+
+
+def _uint32_forward_gap(incoming: int, prior: int) -> int | None:
+    """Return RFC 1982 uint32 forward delta in (0, 2**31), or None if equal/older/ambiguous."""
+    delta = (incoming - prior) & 0xffffffff
+    return delta if 0 < delta < 0x80000000 else None
 
 
 def _stationary_servo_body(body: dict) -> bool:
@@ -128,16 +136,7 @@ def trial_clock_error(
     last_sample, last_time = previous
     stamp, observed = current
     order_error = "No repeated, reversed or stale IMU conversions"
-    if observed <= last_time or stamp == last_sample:
-        return order_error
-    if stamp < last_sample:
-        # Legitimate near-0xffffffff rollover in same boot context.
-        is_rollover = (last_sample >= 0xffff0000 and stamp <= 0xffff
-                       and ((stamp - last_sample) & 0xffffffff) < 0x7fffffff)
-        if not is_rollover:
-            return order_error
-    elif stamp - last_sample > 0x7fffffff:
-        # Replay of a pre-wrap packet arriving after rollover.
+    if observed <= last_time or _uint32_forward_gap(stamp, last_sample) is None:
         return order_error
     # Compare cumulative device progress to the host clock; consecutive
     # small leaps must not evade the same transport allowance as one leap.
@@ -213,7 +212,29 @@ class HandlingGate:
     retired_boot_ids: list[int] = field(default_factory=list)
     _boot_low_g_high_water: dict[int, int] = field(default_factory=dict)
     _disabled_boot_samples: dict[int, int] = field(default_factory=dict)
+    _disabled_retired_boot_ids: list[int] = field(default_factory=list)
     _disabled_boot_id: int | None = None
+    disabled_requalification_required: bool = False
+
+    def _record_low_g_high_water(self, boot_id: int, seq: int) -> None:
+        prior = self._boot_low_g_high_water.pop(boot_id, 0)
+        self._boot_low_g_high_water[boot_id] = max(seq, prior)
+        if len(self._boot_low_g_high_water) <= _MAX_BOOT_LOW_G_HIGH_WATER:
+            return
+        protected = {
+            b for b in (self.last_boot_id, self._disabled_boot_id, *self.retired_boot_ids)
+            if b is not None
+        }
+        for candidate in list(self._boot_low_g_high_water):
+            if len(self._boot_low_g_high_water) <= _MAX_BOOT_LOW_G_HIGH_WATER:
+                break
+            if candidate not in protected:
+                del self._boot_low_g_high_water[candidate]
+        for candidate in list(self._boot_low_g_high_water):
+            if len(self._boot_low_g_high_water) <= _MAX_BOOT_LOW_G_HIGH_WATER:
+                break
+            if candidate != self.last_boot_id:
+                del self._boot_low_g_high_water[candidate]
 
     @staticmethod
     def _native_low_g_snapshot(imu: dict) -> tuple[bool, object, object, object]:
@@ -242,10 +263,7 @@ class HandlingGate:
         gaps, invalid samples and qualification changes must preserve it.
         """
         if self.last_boot_id is not None and self.last_low_g_seq is not None:
-            self._boot_low_g_high_water[self.last_boot_id] = max(
-                self.last_low_g_seq,
-                self._boot_low_g_high_water.get(self.last_boot_id, 0),
-            )
+            self._record_low_g_high_water(self.last_boot_id, self.last_low_g_seq)
         last_shake = self.last_shake if preserve_shake_cooldown else -math.inf
         low_g_seq = self.last_low_g_seq if preserve_shake_cooldown else None
         self.startup_samples.clear()
@@ -271,35 +289,41 @@ class HandlingGate:
             self.retired_boot_ids.clear()
             self.native_low_g_seen = False
             self._disabled_boot_samples.clear()
+            self._disabled_retired_boot_ids.clear()
             self._disabled_boot_id = None
+            self.disabled_requalification_required = False
 
     @staticmethod
     def _stamp_advances(sample_ms: int, prior_ms: int) -> bool:
-        if sample_ms == prior_ms:
-            return False
-        if sample_ms < prior_ms:
-            return prior_ms >= 0xffff0000 and sample_ms <= 0xffff
-        return sample_ms - prior_ms <= 0x7fffffff
+        return _uint32_forward_gap(sample_ms, prior_ms) is not None
 
     def _record_disabled_acquisition(
         self, body: object, request_elapsed_ms: float,
     ) -> None:
         # Advance private disabled-epoch acquisition and native IRQ fences without
         # mutating last_boot_id/last_sample_ms or retaining raw axes/events.
-        if not isinstance(body, dict):
+        if self.disabled_requalification_required or not isinstance(body, dict):
             return
         imu = body.get("imu")
         if not isinstance(imu, dict):
             return
         boot_id = imu.get("boot_id")
-        if type(boot_id) is not int or boot_id in self.retired_boot_ids:
-            return
-        if (self._disabled_boot_id is not None
-                and boot_id != self._disabled_boot_id
-                and self._disabled_boot_id != self.last_boot_id):
+        if (type(boot_id) is not int or boot_id in self.retired_boot_ids
+                or boot_id in self._disabled_retired_boot_ids):
             return
         if _decode_mpu6050(body, request_elapsed_ms=request_elapsed_ms) is None:
             return
+        if (self._disabled_boot_id is not None
+                and boot_id != self._disabled_boot_id):
+            if boot_id == self.last_boot_id:
+                # Replayed frame from the pre-disabled boot cannot regress past
+                # the newer disabled boot seen later.
+                return
+            if self._disabled_boot_id != self.last_boot_id:
+                if len(self._disabled_retired_boot_ids) >= _MAX_DISABLED_BOOT_HISTORY:
+                    self.disabled_requalification_required = True
+                    return
+                self._disabled_retired_boot_ids.append(self._disabled_boot_id)
         sample_ms = imu["sample_ms"]
         prior_enabled = self.last_sample_ms if boot_id == self.last_boot_id else None
         prior_disabled = self._disabled_boot_samples.get(boot_id)
@@ -307,8 +331,15 @@ class HandlingGate:
         if prior_ms is not None and not self._stamp_advances(sample_ms, prior_ms):
             return
         if (boot_id not in self._disabled_boot_samples
-                and len(self._disabled_boot_samples) >= 16):
-            self._disabled_boot_samples.clear()
+                and len(self._disabled_boot_samples) >= _MAX_DISABLED_BOOT_HISTORY):
+            for candidate in list(self._disabled_boot_samples):
+                if len(self._disabled_boot_samples) < _MAX_DISABLED_BOOT_HISTORY:
+                    break
+                if candidate != self._disabled_boot_id and candidate != self.last_boot_id:
+                    del self._disabled_boot_samples[candidate]
+            if len(self._disabled_boot_samples) >= _MAX_DISABLED_BOOT_HISTORY:
+                self.disabled_requalification_required = True
+                return
         self._disabled_boot_samples[boot_id] = sample_ms
         self._disabled_boot_id = boot_id
         fields = ("low_g_valid", "low_g_irq", "low_g_seq")
@@ -321,17 +352,21 @@ class HandlingGate:
                     and 0 <= seq <= 0xffffffff and valid and not (irq and seq == 0)):
                 hw = self._boot_low_g_high_water.get(boot_id)
                 if hw is None or seq >= hw:
-                    self._boot_low_g_high_water[boot_id] = seq
+                    self._record_low_g_high_water(boot_id, seq)
                     if boot_id == self.last_boot_id:
                         self.last_low_g_seq = max(self.last_low_g_seq or 0, seq)
 
     def _rejected_by_disabled_barrier(self, imu: object) -> bool:
+        if self.disabled_requalification_required:
+            return True
         if not isinstance(imu, dict):
             return False
         boot_id = imu.get("boot_id")
         sample_ms = imu.get("sample_ms")
         if type(boot_id) is not int or type(sample_ms) is not int:
             return False
+        if boot_id in self._disabled_retired_boot_ids:
+            return True
         if (self._disabled_boot_id is not None
                 and boot_id != self._disabled_boot_id
                 and self._disabled_boot_id != self.last_boot_id):
@@ -473,9 +508,7 @@ class HandlingGate:
                         and type(imu.get("sample_ms")) is int
                         and self.last_sample_ms is not None
                         and 0 <= imu["sample_ms"] <= 0xffffffff
-                        and imu["sample_ms"] <= self.last_sample_ms
-                        and not (self.last_sample_ms >= 0xffff0000
-                                 and imu["sample_ms"] <= 0xffff)):
+                        and _uint32_forward_gap(imu["sample_ms"], self.last_sample_ms) is None):
                     return True
         return False
 
@@ -490,12 +523,8 @@ class HandlingGate:
                 and type(imu.get("sample_ms")) is int
                 and 0 <= imu["sample_ms"] <= 0xffffffff
                 and self.last_sample_ms is not None
-                and (
-                    imu["sample_ms"] - self.last_sample_ms > 0x7fffffff
-                    or (imu["sample_ms"] < self.last_sample_ms
-                        and not (self.last_sample_ms >= 0xffff0000
-                                 and imu["sample_ms"] <= 0xffff))
-                )):
+                and imu["sample_ms"] != self.last_sample_ms
+                and _uint32_forward_gap(imu["sample_ms"], self.last_sample_ms) is None):
             return True
         return False
 
@@ -518,9 +547,7 @@ class HandlingGate:
                     # acquisition identity so that cached data cannot seed it.
                     self._revoke_pose_keep_acquisition()
                 return True
-            if (stamp < self.last_sample_ms
-                    and not (self.last_sample_ms >= 0xffff0000
-                             and stamp <= 0xffff)):
+            if _uint32_forward_gap(stamp, self.last_sample_ms) is None:
                 # A late older conversion is not evidence of a NEW polling
                 # outage; never erase the newer trusted pose on replay.
                 return True
@@ -559,32 +586,27 @@ class HandlingGate:
                     self._revoke_pose_keep_acquisition()
                     return False
                 old_boot = self.last_boot_id
-                # New WROOM boot identity requires fresh calibration.
-                self.reset(preserve_shake_cooldown=True)
-                self.last_low_g_seq = None  # MCU counter begins at zero per boot
-                self.retired_boot_ids.append(old_boot)
-            elif sample_ms < self.last_sample_ms:
-                # Only a near-uint32 wrap can legitimately restart the clock.
-                # A backward sample from the same boot must not be treated as
-                # a new conversion or become the new calibration baseline.
-                if not (self.last_sample_ms >= 0xffff0000 and sample_ms <= 0xffff):
-                    # A delayed conversion cannot invalidate a newer pose.
-                    # Real boot changes and forward host gaps still reset it.
-                    return False
-                # A 32-bit sensor clock rollover invalidates pose but must
-                # not reset the human gesture cooldown on the host clock.
                 previous_at = self.last_at
+                # New WROOM boot identity requires fresh calibration without
+                # rewinding the host cooldown/polling clock on backdated delivery.
                 self.reset(preserve_shake_cooldown=True)
                 self.last_at = previous_at
-            elif sample_ms - self.last_sample_ms > 0x7fffffff:
-                # A pre-wrap conversion arriving after wrap looks numerically
-                # newer. Reject implausibly large forward jumps as replay.
-                return False
-            elif sample_ms - self.last_sample_ms > MAX_IMU_GAP_MS:
-                # Buffered callbacks can hide a gap in device acquisition.
-                self._revoke_pose_keep_acquisition()
-            elif sample_ms == self.last_sample_ms:
-                return False  # same physical conversion; do not update last_at
+                self.last_low_g_seq = None  # MCU counter begins at zero per boot
+                self.retired_boot_ids.append(old_boot)
+            else:
+                gap = _uint32_forward_gap(sample_ms, self.last_sample_ms)
+                if gap is None:
+                    # Equal, backward, pre-wrap replay, or half-range ambiguity.
+                    return False
+                if sample_ms < self.last_sample_ms:
+                    # A 32-bit sensor clock rollover invalidates pose but must
+                    # not reset the human gesture cooldown on the host clock.
+                    previous_at = self.last_at
+                    self.reset(preserve_shake_cooldown=True)
+                    self.last_at = previous_at
+                elif gap > MAX_IMU_GAP_MS:
+                    # Buffered callbacks can hide a gap in device acquisition.
+                    self._revoke_pose_keep_acquisition()
         self.last_boot_id = boot_id
         self.last_sample_ms = sample_ms
         self._disabled_boot_samples.pop(boot_id, None)
@@ -635,7 +657,7 @@ class HandlingGate:
             if not malformed and valid and not backward:
                 self.last_low_g_seq = seq
                 if self.last_boot_id is not None:
-                    self._boot_low_g_high_water[self.last_boot_id] = seq
+                    self._record_low_g_high_water(self.last_boot_id, seq)
             if malformed or not valid or irq or new_irq or backward:
                 # A failed FF status read cannot rule out an unseen fall.
                 # Keep acquisition identity and event fence, but revoke

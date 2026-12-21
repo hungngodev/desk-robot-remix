@@ -1083,3 +1083,21 @@ def test_attention_sent_enforces_turn_and_bridge_session_lease(monkeypatch):
         "pet", "Duplicate response", 12.0,
         source_turn_gen=4, bridge_session_id="sess_a", response_id="r1",
     )
+
+
+def test_touch_burst_uses_continuous_clock_for_window_and_formatted_age(monkeypatch):
+    monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 500.0)
+    ledger = AttentionLedger(["pet"])
+    ledger.begin_topic("pet", "Chatting", 9.0, continuous_at=99.0)
+    assert ledger.sensor("pet", "touch_tap", 10.0, continuous_at=100.0)
+    # 2s suspend while awake clock only moved 0.2s must split the burst, not merge.
+    assert ledger.sensor("pet", "touch_tap", 10.2, continuous_at=102.0)
+    burst = ledger._state("pet").touch_burst
+    assert burst is not None and burst["counts"] == {"touch_tap": 1}
+
+    # Within 0.5s continuous window merges and timeline formats burst start using continuous age.
+    assert ledger.sensor("pet", "touch_double", 10.4, continuous_at=102.4)
+    burst = ledger._state("pet").touch_burst
+    assert burst is not None and burst["counts"] == {"touch_tap": 1, "touch_double": 1}
+    cue = ledger.timeline("pet", 11.0, now_continuous=105.0)[0]["content"]
+    assert "3..2s ago" in cue
