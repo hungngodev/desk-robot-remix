@@ -93,6 +93,36 @@ class SenseOverlayTests(unittest.TestCase):
         overlay.remove(self.root)
         self.assertEqual((self.root / path).read_bytes(), original)
 
+        with self.subTest("generated accessor native predicate"):
+            compiler = shutil.which("g++") or shutil.which("c++")
+            if compiler is None:
+                self.skipTest("Native C++ compiler unavailable")
+            start = changed.index("    bool HasChatMessageLocked() const {")
+            end = changed.index("\n    }", start) + len("\n    }")
+            source = """
+constexpr int LV_OBJ_FLAG_HIDDEN = 1;
+constexpr bool lv_obj_has_flag(const bool* hidden, int) { return *hidden; }
+constexpr const char* lv_label_get_text(const char* text) { return text; }
+struct Caption {
+    const char* chat_message_label_;
+    const bool* content_right_;
+    constexpr
+""" + changed[start:end] + """
+};
+constexpr bool visible = false, hidden = true;
+static_assert(!Caption{nullptr, nullptr}.HasChatMessageLocked());
+static_assert(!Caption{"orphaned", nullptr}.HasChatMessageLocked(),
+              "Caption needs a Sense row");
+static_assert(Caption{"current", &visible}.HasChatMessageLocked());
+static_assert(!Caption{"retained", &hidden}.HasChatMessageLocked());
+static_assert(!Caption{"", &visible}.HasChatMessageLocked());
+"""
+            subprocess.run(
+                [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                 "-x", "c++", "-fsyntax-only", "-"],
+                input=source, text=True, check=True, capture_output=True, timeout=30,
+            )
+
     def test_pinned_xiaozhi_oled_status_and_emotion_are_independent(self):
         """Speaking/listening text must survive the cosmetic face update."""
         oled = (UPSTREAM / "main/display/oled_display.cc").read_text()

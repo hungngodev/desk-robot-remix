@@ -887,8 +887,8 @@ def planned_files(target: Path, board: str = "cores3") -> dict[str, bytes]:
             """protected:
     // Call only while holding the existing DisplayLockGuard.
     bool HasChatMessageLocked() const {
-        return chat_message_label_ &&
-            (!content_right_ || !lv_obj_has_flag(content_right_, LV_OBJ_FLAG_HIDDEN)) &&
+        return chat_message_label_ && content_right_ &&
+            !lv_obj_has_flag(content_right_, LV_OBJ_FLAG_HIDDEN) &&
             lv_label_get_text(chat_message_label_)[0] != '\\0';
     }
 
