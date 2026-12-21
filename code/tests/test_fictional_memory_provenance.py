@@ -12,7 +12,7 @@ from desk_robot.spatial_memory import SpatialEvidence, SpatialMemory
 from fastapi.testclient import TestClient
 
 
-@pytest.mark.parametrize("kind", ["dream", "fictional_dream"])
+@pytest.mark.parametrize("kind", ["fictional_dream"])
 def test_dream_kind_survives_correction_restart_and_private_recall(tmp_path, kind):
     robots = ["robot-01", "robot-02"]
     store = MemoryStore(tmp_path, robots)
@@ -51,7 +51,7 @@ def test_dream_kind_survives_correction_restart_and_private_recall(tmp_path, kin
     assert reopened.search(robots[1], "brass key")
 
 
-@pytest.mark.parametrize("kind", ["dream", "fictional_dream"])
+@pytest.mark.parametrize("kind", ["fictional_dream"])
 def test_dream_rejects_camera_receipt_before_insert(tmp_path, kind):
     store = MemoryStore(tmp_path, ["robot-01"])
     when = time.time() - 1
@@ -82,7 +82,7 @@ def test_legacy_fiction_with_contradictory_receipts_cannot_be_spatial(tmp_path):
     )
     # Deliberately emulate a legacy contradictory kind/receipt, not a public edit.
     with store._connect(robot) as db:
-        db.execute("UPDATE memories SET kind='dream' WHERE event_id='legacy'")
+        db.execute("UPDATE memories SET kind='fictional_dream' WHERE event_id='legacy'")
     with pytest.raises(ValueError, match="fictional memory"):
         store.get_camera_provenance(robot, "legacy")
     assert not spatial.attach(robot, "legacy", evidence)

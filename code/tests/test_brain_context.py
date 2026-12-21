@@ -424,7 +424,8 @@ def test_compound_grasp_and_battery_reveals_omitted_pickup_receipt(
          "content": "BATTERY_UNKNOWN; gauge not calibrated"},
     ]
     if with_safety_fault:
-        timeline.append({"channel": "sensor", "kind": "safety_fault"})
+        timeline.append({"channel": "sensor", "kind": "safety_fault",
+                         "source": "wroom_event", "age_ms": 0})
     timeline.append(
         {"channel": "human_transcript", "kind": "model_asr_completed",
          "content": question}
@@ -1583,7 +1584,7 @@ def test_real_wroom_safety_fault_survives_chat_tool_result_flood():
          "content": "I was speaking about a game."},
         {"channel": "human_transcript", "kind": "model_asr_completed",
          "content": "What do you see, and what do you remember?"},
-        {"channel": "sensor", "kind": "safety_fault"},
+        {"channel": "sensor", "kind": "safety_fault", "source": "wroom_event", "age_ms": 0},
     ]
     prompt = compose_brain_context([], [], timeline).interaction
     assert prompt.startswith("WROOM reported latched safety fault")
@@ -1734,7 +1735,7 @@ def test_running_job_survives_multimodal_burst_but_not_safety_priority(with_atte
         SimpleNamespace(robot_id="robot-01", kind="pickup", state="queued", _origin="operator"),
     ], "robot-01")
     timeline = [
-        {"channel": "sensor", "kind": "safety_fault"},
+        {"channel": "sensor", "kind": "safety_fault", "source": "wroom_event", "age_ms": 0},
         {"channel": "human_transcript", "kind": "model_asr_completed",
          "content": "Sing a song while working near the desk edge"},
         {"channel": "tool", "kind": "visual_look",
@@ -2464,7 +2465,7 @@ def test_over_capacity_requested_tool_results_must_disclose_omission():
          "content": "BATTERY_RESULT " + "b" * 150},
         {"channel": "human_transcript", "kind": "model_asr_completed",
          "content": "Can you look around and check your battery status?"},
-        {"channel": "sensor", "kind": "safety_fault"},
+        {"channel": "sensor", "kind": "safety_fault", "source": "wroom_event", "age_ms": 0},
     ]
     result = compose_brain_context([], [], timeline).interaction
     assert "latched safety fault" in result
@@ -2508,7 +2509,7 @@ def test_unhashable_tool_and_group_cues_cannot_crash_brain_context():
         }
         result = compose_brain_context([], [], [
             bad_origin, bad_status, bad_tool,
-            {"channel": "sensor", "kind": "safety_fault"},
+            {"channel": "sensor", "kind": "safety_fault", "source": "wroom_event", "age_ms": 0},
         ]).interaction
         assert "latched safety fault" in result
         assert "Group dialogue" not in result

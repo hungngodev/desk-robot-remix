@@ -154,5 +154,5 @@ def test_writer_lease_precedes_private_read_modify_write(tmp_path, monkeypatch, 
     elif operation == "episode":
         assert store.reserve_episode_mutation(_ROBOT, _EVENT) == 1
     else:
-        assert _remember(store, _ROBOT, _EVENT, "dream")
+        assert _remember(store, _ROBOT, _EVENT, "fictional_dream")
     assert competing_writer_locked == [True]

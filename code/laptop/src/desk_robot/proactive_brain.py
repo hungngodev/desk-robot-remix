@@ -155,9 +155,13 @@ async def proactive_memory_recall_receipt(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 1.5
 
+    has_pending = getattr(owner, "_has_pending_memory_mutations", None)
+
     def require_current() -> None:
         if loop.time() >= deadline:
             raise TimeoutError
+        if callable(has_pending) and has_pending(robot_id):
+            raise RuntimeError("Private memory mutation in progress")
         if (
             owner.conversation is not conversation
             or conversation._private_memory_generation.get(robot_id) != rev_start
@@ -166,6 +170,8 @@ async def proactive_memory_recall_receipt(
             or getattr(settings, "fleet_sharing_consent_generation", 0) != share_gen
         ):
             raise RuntimeError("Private memory consent or revision changed during read")
+
+    require_current()
 
     # Cancellation retires the caller, not a running SQLite worker. Only the
     # caller may start the next query, under the original deadline and grants.

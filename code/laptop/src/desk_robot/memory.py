@@ -37,9 +37,9 @@ _EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,96}\Z")
 _EVENT_KIND = re.compile(r"[a-z_]{1,40}\Z")
 _RELAY_TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 
-# G005 producers must use fictional_dream; retain dream as a legacy alias.
+# G005 producers use one canonical fictional event kind (no legacy "dream" alias).
 # The event kind, not a generated story's wording, owns this boundary.
-FICTIONAL_MEMORY_KINDS = ("dream", "fictional_dream")
+FICTIONAL_MEMORY_KINDS = ("fictional_dream",)
 PEER_MEMORY_KINDS = ("peer_claim", "peer_report", "peer_utterance")
 
 SENT_HISTORY_WINDOW_S = 3600
@@ -610,14 +610,16 @@ class MemoryStore:
         # Anchor relative paths to this store's original working directory.
         # absolute() preserves lexical symlinks and ".." for the checks below.
         self.root = Path(root).absolute()
-        if (not isinstance(robot_ids, (list, tuple)) or not robot_ids
-                or not all(is_private_robot_id(i) for i in robot_ids)):
+        if not isinstance(robot_ids, (list, tuple)) or not robot_ids:
             raise ValueError("Every robot ID must be a safe nonempty identifier")
-        self.robot_ids = frozenset(robot_ids)
+        ids = tuple(robot_ids)
+        if not all(is_private_robot_id(i) for i in ids):
+            raise ValueError("Every robot ID must be a safe nonempty identifier")
         # The Mac's APFS volume may be case insensitive. Different Python
         # identifiers must not silently share one physical SQLite filename.
-        if not valid_unique_robot_ids(robot_ids):
+        if not valid_unique_robot_ids(ids):
             raise ValueError("Duplicate robot memory identities are not allowed")
+        self.robot_ids = frozenset(ids)
         self._protect_memory_root()
         self.initial_manual_quiet: set[str] = set()
         for robot in sorted(self.robot_ids):
@@ -1068,14 +1070,44 @@ class MemoryStore:
                     header = os.pread(header_fd, 20, 0)
                     if header.startswith(b"SQLite format 3\x00") and 2 in header[18:20]:
                         _require_patched_wal_runtime()
+                    os.fchmod(header_fd, 0o600)
+                    db_info = os.fstat(header_fd)
+                    path_info = path.lstat()
+                except OSError as exc:
+                    raise PermissionError(
+                        "Cannot protect private robot memory database"
+                    ) from exc
                 finally:
                     os.close(header_fd)
-            # Only initialization may create a database. A runtime read or write
-            # must not leave an empty replacement if the private file vanished.
-            # SQLite URI mode=rw enforces this at open, without an exists/open
-            # race. Python stdlib sqlite3.connect opens by URI rather than dirfd,
-            # so post-open root and db_fd inode checks reject check-to-open
-            # swaps before any chmod or query (assuming protected ancestors).
+                if (
+                    not stat.S_ISREG(db_info.st_mode)
+                    or db_info.st_uid != os.geteuid()
+                    or db_info.st_mode & 0o077
+                    or (path_info.st_dev, path_info.st_ino)
+                    != (db_info.st_dev, db_info.st_ino)
+                ):
+                    raise PermissionError(
+                        "Robot memory database is accessible to other users"
+                    )
+            else:
+                try:
+                    init_fd = os.open(
+                        db_filename,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=dir_fd,
+                    )
+                except OSError as exc:
+                    raise PermissionError(
+                        "Cannot protect private robot memory database"
+                    ) from exc
+                try:
+                    os.fchmod(init_fd, 0o600)
+                finally:
+                    os.close(init_fd)
+            # Only initialization may create a database. Pre-open protection
+            # finishes BEFORE sqlite3.connect so closing raw fds never cancels
+            # POSIX advisory locks held by SQLite (#352).
             mode = "rwc" if initializing else "rw"
             db = sqlite3.connect(path.as_uri() + f"?mode={mode}", timeout=3, uri=True)
             after_root = self.root.lstat()
@@ -1087,37 +1119,6 @@ class MemoryStore:
                 != (dir_info.st_dev, dir_info.st_ino)
             ):
                 raise PermissionError("Robot memory root changed during SQLite open")
-            # A private root is necessary but insufficient if an older
-            # database file was created with group/world read bits. Restrict
-            # via pinned dir_fd before any episode is accessed.
-            try:
-                db_fd = os.open(
-                    db_filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd,
-                )
-            except OSError as exc:
-                raise PermissionError(
-                    "Cannot protect private robot memory database"
-                ) from exc
-            try:
-                os.fchmod(db_fd, 0o600)
-                db_info = os.fstat(db_fd)
-                path_info = path.lstat()
-            except OSError as exc:
-                raise PermissionError(
-                    "Cannot protect private robot memory database"
-                ) from exc
-            finally:
-                os.close(db_fd)
-            if (
-                not stat.S_ISREG(db_info.st_mode)
-                or db_info.st_uid != os.geteuid()
-                or db_info.st_mode & 0o077
-                or (path_info.st_dev, path_info.st_ino)
-                != (db_info.st_dev, db_info.st_ino)
-            ):
-                raise PermissionError(
-                    "Robot memory database is accessible to other users"
-                )
             # Preserve the existing journal mode. Do not implicitly activate WAL:
             # its reset race requires a patched SQLite runtime (see sqlite.org/wal.html),
             # and switching mode requires a separate privacy and deployment decision.
@@ -1433,14 +1434,16 @@ class MemoryStore:
         """
         if type(event_id) is not str or not _EVENT_ID.fullmatch(event_id):
             raise ValueError("Invalid memory event ID")
+        excluded_kinds = (*FICTIONAL_MEMORY_KINDS, *PEER_MEMORY_KINDS)
+        marks = ",".join("?" for _ in excluded_kinds)
         with self._connect(robot_id) as db:
             row = db.execute(
-                """SELECT m.summary, COALESCE(e.generation,0)
+                f"""SELECT m.summary, COALESCE(e.generation,0)
                    FROM memories AS m
                    LEFT JOIN episode_mutations AS e ON e.event_id=m.event_id
                    WHERE m.event_id=? AND m.source_robot=? AND m.witnessed=1
-                   AND m.kind NOT IN (?,?,?,?,?)""",
-                (event_id, robot_id, *FICTIONAL_MEMORY_KINDS, *PEER_MEMORY_KINDS),
+                   AND m.kind NOT IN ({marks})""",
+                (event_id, robot_id, *excluded_kinds),
             ).fetchone()
         return (str(row[0]), int(row[1])) if row is not None else None
 
@@ -1645,6 +1648,10 @@ class MemoryStore:
         old = db.execute(
             "SELECT generation FROM core_fact_mutations WHERE slot=?", (slot,)
         ).fetchone()
+        if old is None:
+            count = db.execute("SELECT COUNT(*) FROM core_fact_mutations").fetchone()[0]
+            if count >= 4096:
+                raise ValueError("Core memory mutation ledger capacity reached")
         if old is not None and old[0] >= _MAX_MUTATION_GENERATION:
             raise ValueError("Core memory generation exhausted")
         generation = 1 if old is None else old[0] + 1

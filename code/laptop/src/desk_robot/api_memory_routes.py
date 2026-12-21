@@ -441,8 +441,11 @@ def _admit_voice_context(app, settings, request, robot_id, requested_tool_contex
     return owner, conversation, memory_revision, grant
 
 
-async def _read_voice_records(memory, robot_id, query, sharing_at_start):
+async def _read_voice_records(
+    memory, robot_id, query, sharing_at_start, *, read_runner=None,
+):
     kwargs = {"own_only": not sharing_at_start, "limit": 6}
+    runner = read_runner or asyncio.to_thread
     try:
         scope, query = voice_recall_scope(query)
         time_scope, query = voice_recall_time_scope(query)
@@ -453,9 +456,9 @@ async def _read_voice_records(memory, robot_id, query, sharing_at_start):
             kwargs["since"] = since
             kwargs["until"] = until
         if query is None:
-            records = await asyncio.to_thread(memory.recent, robot_id, **kwargs)
+            records = await runner(memory.recent, robot_id, **kwargs)
         else:
-            records = await asyncio.to_thread(memory.search, robot_id, query, **kwargs)
+            records = await runner(memory.search, robot_id, query, **kwargs)
         return records, query, scope, time_scope
     except ValueError as exc:
         detail = str(exc)
@@ -499,7 +502,9 @@ def _validate_voice_memory_consent(settings, grant):
         raise HTTPException(403, "Fleet sharing consent revoked during memory read")
 
 
-def _filter_voice_cues(settings, grant, cues):
+def _filter_voice_cues(
+    settings, grant, cues, *, voice_turn_generations=None, robot_id: str | None = None,
+):
     sensor_cues, tool_cues, timeline = cues
     # String-only recall receipts cannot prove the source memory still exists.
     tool_cues = [
@@ -528,6 +533,8 @@ def _filter_voice_cues(settings, grant, cues):
             enabled=(grant.vision_at_start and settings.voice_vision_tools_enabled
                      and not camera_consent_toggled),
             consent_started_at=settings.camera_consent_started_at,
+            voice_turn_generations=voice_turn_generations,
+            robot_id=robot_id,
         )
     ]
     if (
@@ -651,8 +658,10 @@ def register_voice_context_route(
         owner, conversation, memory_revision, grant = _admit_voice_context(
             app, settings, request, robot_id, requested_tool_context,
         )
+        read_runner = getattr(conversation, "_run_tracked_memory_read", None)
         records, query, scope, time_scope = await _read_voice_records(
             app.state.runtime.memory, robot_id, query, grant.sharing_at_start,
+            read_runner=read_runner,
         )
 
         async def read_core(limit):
@@ -660,7 +669,8 @@ def register_voice_context_route(
             _validate_voice_revision(
                 app, robot_id, conversation, memory_revision, owner, current_tool_context,
             )
-            return await asyncio.to_thread(
+            runner = read_runner or asyncio.to_thread
+            return await runner(
                 app.state.runtime.memory.core_facts, robot_id, limit=limit
             )
 
@@ -675,7 +685,15 @@ def register_voice_context_route(
                 entry for entry in records
                 if entry.witnessed is True and entry.source_robot == robot_id
             ]
-        cues = _filter_voice_cues(settings, grant, cues)
+        cues = _filter_voice_cues(
+            settings,
+            grant,
+            cues,
+            voice_turn_generations=getattr(
+                getattr(app.state, "runtime", None), "_voice_turn_generations", None,
+            ),
+            robot_id=robot_id,
+        )
         _validate_voice_revision(
             app, robot_id, conversation, memory_revision, owner, current_tool_context,
         )
