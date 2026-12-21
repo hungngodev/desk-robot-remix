@@ -1168,7 +1168,7 @@ async def _send_urgent_flush_stop(
                         stop_gen=stop_gen,
                         onset_at=None,
                         vad_commit_at=None,
-                        fence_at=enqueued_at,
+                        fence_at=None,
                         stop_enqueued_at=enqueued_at,
                         stop_sent_at=sent_at,
                         head_received_at=(

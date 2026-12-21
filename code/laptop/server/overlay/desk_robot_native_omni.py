@@ -5447,13 +5447,24 @@ def device_i2s_progress(conn, event: dict) -> bool:
     return session.accept_head_i2s_progress(event)
 
 
+def _barge_kwargs(
+    flush_generation: int | None, deadline: float | None,
+) -> dict[str, object]:
+    kwargs: dict[str, object] = {}
+    if flush_generation is not None:
+        kwargs["flush_generation"] = flush_generation
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    return kwargs
+
+
 async def on_barge(
     conn, *, flush_generation: int | None = None, deadline: float | None = None,
 ) -> bool:
     """Cancel just this output generation, never revoke pet autonomy."""
     session = _sessions.get(getattr(conn, "device_id", None))
     if session is not None and session.conn is conn and not session.closed:
-        await session.barge(flush_generation=flush_generation, deadline=deadline)
+        await session.barge(**_barge_kwargs(flush_generation, deadline))
         return True
     return False
 
@@ -5470,7 +5481,7 @@ async def suspend_proactive_for_monitor_loss(
         scheduler = getattr(session, "_tool_scheduler", None)
         if scheduler is not None:
             scheduler.p0_preempt_robot(session.robot)
-        await session.barge(flush_generation=flush_generation, deadline=deadline)
+        await session.barge(**_barge_kwargs(flush_generation, deadline))
         return True
     return False
 
@@ -5493,7 +5504,7 @@ async def suspend_proactive_for_operator(
     scheduler = getattr(session, "_tool_scheduler", None)
     if scheduler is not None:
         scheduler.p0_preempt_robot(session.robot)
-    await session.barge(flush_generation=flush_generation, deadline=deadline)
+    await session.barge(**_barge_kwargs(flush_generation, deadline))
     return True
 
 
