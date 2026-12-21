@@ -209,6 +209,7 @@ class HttpHead:
         self._stream_condition = asyncio.Condition()
         self._stream_latest: bytes | None = None
         self._stream_received_at = 0.0
+        self._stream_received_continuous_at: float | None = None
         self._stream_version = 0
         self._snapshot_version = 0
 
@@ -653,6 +654,11 @@ class HttpHead:
                 or not isinstance(receipt[0], bytes)
                 or type(receipt[1]) not in (int, float)
                 or not 0 <= time.monotonic() - receipt[1] <= 0.20
+                or (self._stream_received_continuous_at is not None
+                    and self._stream_received_at == receipt[1]
+                    and sleep_clock.elapsed_with_sleep(
+                        receipt[1], self._stream_received_continuous_at,
+                    ) > 0.20)
                 or not isinstance(receipt[2], tuple) or len(receipt[2]) != 3
                 or any(type(n) is not int for n in receipt[2])
                 or not 0 <= receipt[2][0] <= 0xffffffff
@@ -811,6 +817,9 @@ class HttpHead:
                                     clock_reference_received = received
                             self._stream_latest = latest
                             self._stream_received_at = received
+                            self._stream_received_continuous_at = (
+                                sleep_clock.continuous_monotonic()
+                            )
                             self._stream_version += 1
                             self._stream_condition.notify_all()
                     if latest is not None:
@@ -890,8 +899,10 @@ class HttpHead:
                                 or self._stream_version <= self._snapshot_version
                                 or (min_received_at is not None
                                     and self._stream_received_at < min_received_at)
-                                or not 0 <= time.monotonic() - self._stream_received_at
-                                    <= max_stream_age_seconds
+                                or sleep_clock.elapsed_with_sleep(
+                                    self._stream_received_at,
+                                    self._stream_received_continuous_at,
+                                ) > max_stream_age_seconds
                             )):
                                 await self._stream_condition.wait()
                             if not self._stream_connected:
