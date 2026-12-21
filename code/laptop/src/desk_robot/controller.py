@@ -510,7 +510,7 @@ class Coordinator:
                     "distinct_from_physical_stop": True,
                 }
                 logging.getLogger(__name__).warning(
-                    "Optional work revocation degraded for %s (%s, gen=%s)",
+                    "Optional work revocation failed for %s (%s, gen=%s)",
                     robot_id, type(exc).__name__, generation,
                 )
 
@@ -622,54 +622,56 @@ class Coordinator:
             waiters = {}
             self._stop_waiters = waiters
         key = (robot_id, explicit_recovery)
-        stop_task = active_map.get(key)
-        if stop_task is None or stop_task.done():
-            # Fence new permits and fleet admission even for an idle body.
-            # If pending generation cap is reached on a storm, latch fault and
-            # wait on any active stop task for this robot.
-            try:
-                generation = self._stop_confirmations.begin(
-                    robot_id, local_fault=local_fault,
-                )
-            except RuntimeError:
-                existing = active_map.get((robot_id, False)) or active_map.get((robot_id, True))
-                if existing is not None and not existing.done():
-                    return await asyncio.shield(existing)
-                raise
-
-            async def _run_owned_stop():
-                acknowledged = False
-                try:
-                    self._notify_robot_stop(robot_id, generation=generation)
-                    acknowledgement = await self._stop(
-                        robot_id, explicit_recovery=explicit_recovery,
-                    )
-                    acknowledged = True
-                    return acknowledgement
-                finally:
-                    self._stop_confirmations.finish(
-                        robot_id, generation, acknowledged=acknowledged,
-                        explicit_recovery=explicit_recovery,
-                    )
-                    if active_map.get(key) is stop_task:
-                        active_map.pop(key, None)
-                    owned.discard(stop_task)
-
-            stop_task = asyncio.create_task(_run_owned_stop())
-            active_map[key] = stop_task
-            owned.add(stop_task)
-        else:
+        if (
+            self._stop_confirmations.pending_limit_reached(robot_id)
+            and (active_task := active_map.get(key)) is not None
+            and not active_task.done()
+        ):
             if waiters.get(robot_id, 0) >= 16:
                 raise OperationError("Too many concurrent STOP waiters for robot")
             waiters[robot_id] = waiters.get(robot_id, 0) + 1
             try:
-                return await asyncio.shield(stop_task)
+                return await asyncio.shield(active_task)
             finally:
                 remaining = waiters.get(robot_id, 1) - 1
                 if remaining > 0:
                     waiters[robot_id] = remaining
                 else:
                     waiters.pop(robot_id, None)
+        # Fence new permits and fleet admission even for an idle body.
+        # If pending generation cap is reached on a storm, latch fault and
+        # wait on any active stop task for this robot.
+        try:
+            generation = self._stop_confirmations.begin(
+                robot_id, local_fault=local_fault,
+            )
+        except RuntimeError:
+            existing = active_map.get((robot_id, False)) or active_map.get((robot_id, True))
+            if existing is not None and not existing.done():
+                return await asyncio.shield(existing)
+            raise
+
+        async def _run_owned_stop():
+            acknowledged = False
+            try:
+                self._notify_robot_stop(robot_id, generation=generation)
+                acknowledgement = await self._stop(
+                    robot_id, explicit_recovery=explicit_recovery,
+                )
+                acknowledged = True
+                return acknowledgement
+            finally:
+                self._stop_confirmations.finish(
+                    robot_id, generation, acknowledged=acknowledged,
+                    explicit_recovery=explicit_recovery,
+                )
+                if active_map.get(key) is stop_task:
+                    active_map.pop(key, None)
+                owned.discard(stop_task)
+
+        stop_task = asyncio.create_task(_run_owned_stop())
+        active_map[key] = stop_task
+        owned.add(stop_task)
         # Keep the coordinator-owned HALT running to bounded completion even if
         # the calling observer task is cancelled mid-await.
         return await asyncio.shield(stop_task)
@@ -2408,7 +2410,7 @@ class Coordinator:
             "charging_authorized": False, "physical_acceptance_pass": False,
         }
 
-    def pickup(self, robot_id: str, target: str) -> Job:
+    def _load_pickup_calibration(self, robot_id: str, target: str) -> Calibration:
         robot = self.robot(robot_id)
         if target not in {"key", "candy"}:
             raise OperationError("Pickup target must be key or candy")
@@ -2425,6 +2427,14 @@ class Coordinator:
         except ValueError:
             raise OperationError("Invalid pickup calibration file") from None
         calibration.verify_ready(robot_id=robot_id)
+        return calibration
+
+    def _submit_pickup(self, robot_id: str, target: str, calibration: Calibration) -> Job:
+        robot = self.robot(robot_id)
+        if not robot.motion_enabled:
+            raise OperationError("Pickup requires motion_enabled=true and measured calibration")
+        if self.dock_inhibited(robot_id):
+            raise OperationError("Pickup refused: robot is seated or powered on dock")
         if calibration.simulation_only and self.settings.mode != "simulation":
             raise OperationError("Simulation calibration cannot be used on hardware")
         if calibration.robot_id is not None and calibration.robot_id != robot.id:
@@ -2454,6 +2464,15 @@ class Coordinator:
             ),
             requires_servos=True,
         )
+
+    def pickup(self, robot_id: str, target: str) -> Job:
+        calibration = self._load_pickup_calibration(robot_id, target)
+        return self._submit_pickup(robot_id, target, calibration)
+
+    async def pickup_async(self, robot_id: str, target: str) -> Job:
+        """Load and verify durable calibration off the event loop before pickup admission."""
+        calibration = await asyncio.to_thread(self._load_pickup_calibration, robot_id, target)
+        return self._submit_pickup(robot_id, target, calibration)
 
     def _pickup_live_media(
         self, robot_id: str, camera_grant: int | None = None,

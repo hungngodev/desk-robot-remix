@@ -153,6 +153,10 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         mode=settings.mode,
     )
     consumed_tool_receipts: dict[str, float] = {}
+    sound_event_buckets: dict[tuple[str, str], list[float]] = {}
+    sound_event_limit = 6
+    sound_event_window_s = 10.0
+    sound_event_max_buckets = 64
     group_request_active = False
 
     async def authorize(credentials: HTTPAuthorizationCredentials | None = Depends(security)):
@@ -404,14 +408,51 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             state = states.get(robot_id) if isinstance(states, Mapping) else None
         ready = (settings.mode != "hardware"
                  or getattr(pet, "voice_monitor_ready", False) is True)
+        coord = getattr(app.state.runtime, "coordinator", None)
+        stop_state_fn = getattr(coord, "host_stop_state", None)
+        host_stop = None
+        if callable(stop_state_fn):
+            try:
+                host_stop = stop_state_fn(robot_id)
+            except (KeyError, RuntimeError, ValueError):
+                host_stop = None
+        if isinstance(host_stop, Mapping):
+            body_safety_active = bool(
+                host_stop.get("robot_blocked")
+                or host_stop.get("local_fault_latched")
+                or host_stop.get("stop_unconfirmed")
+                or host_stop.get("stop_pending")
+            )
+            body_safety_ready = not body_safety_active
+            tracker = getattr(coord, "_stop_confirmations", None)
+            gens = getattr(tracker, "generation", None)
+            gen_val = gens.get(robot_id) if isinstance(gens, Mapping) else None
+            body_safety_generation = gen_val if type(gen_val) is int else None
+        elif settings.mode == "hardware":
+            body_safety_active = True
+            body_safety_ready = False
+            body_safety_generation = None
+        else:
+            body_safety_active = False
+            body_safety_ready = True
+            body_safety_generation = None
         if state is None:
-            return {"pet_autonomy_enabled": False, "pet_quiet": True,
-                    "voice_monitor_ready": False}
+            return {
+                "pet_autonomy_enabled": False,
+                "pet_quiet": True,
+                "voice_monitor_ready": False,
+                "body_safety_active": body_safety_active,
+                "body_safety_ready": body_safety_ready,
+                "body_safety_generation": body_safety_generation,
+            }
         return {
             # Mac VAD loss independently suppresses *all* native speaker
             # output; pause/quiet remain separate operator-owned settings.
             "voice_monitor_ready": ready,
-            "pet_autonomy_enabled": state.enabled is True and ready,
+            "body_safety_active": body_safety_active,
+            "body_safety_ready": body_safety_ready,
+            "body_safety_generation": body_safety_generation,
+            "pet_autonomy_enabled": state.enabled is True and ready and body_safety_ready,
             "pet_quiet": (
                 state.quiet is True
                 or getattr(state, "deep_focus", False) is True
@@ -507,7 +548,13 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 robot_id, "pickup",
                 submit_fn=lambda: coord.pickup(robot_id, request.target),
             ).data()
-        return coord.pickup(robot_id, request.target).data()
+        pickup_async = getattr(coord, "pickup_async", None)
+        job = (
+            await pickup_async(robot_id, request.target)
+            if callable(pickup_async)
+            else coord.pickup(robot_id, request.target)
+        )
+        return job.data()
 
     async def stop_native_pet_speech(robot_id: str):
         """Interrupt the one existing Xiaozhi speaker, never a second TTS."""
@@ -658,10 +705,43 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         )
 
     @app.post("/v1/pet/{robot_id}/sound-event", dependencies=[Depends(authorize)])
-    async def pet_sound_event(robot_id: str, request: SoundEventRequest):
+    async def pet_sound_event(
+        robot_id: str,
+        request: SoundEventRequest,
+        credentials: HTTPAuthorizationCredentials | None = Depends(security),
+    ):
         coordinator().robot(robot_id)
         if "\x00" in request.description:
             raise HTTPException(400, "Invalid sound event description")
+        source_role = "operator" if _caller_is_operator(credentials) else "tool"
+        now = time.monotonic()
+        cutoff = now - sound_event_window_s
+        for key in list(sound_event_buckets):
+            fresh = [stamp for stamp in sound_event_buckets[key] if stamp > cutoff]
+            if fresh:
+                sound_event_buckets[key] = fresh
+            else:
+                sound_event_buckets.pop(key, None)
+        bucket_key = (robot_id, source_role)
+        if (bucket_key not in sound_event_buckets
+                and len(sound_event_buckets) >= sound_event_max_buckets):
+            return {
+                "robot_id": robot_id,
+                "kind": request.kind,
+                "admitted": False,
+                "rate_limited": True,
+                "safety_latch_cleared": False,
+            }
+        bucket = sound_event_buckets.setdefault(bucket_key, [])
+        if len(bucket) >= sound_event_limit:
+            return {
+                "robot_id": robot_id,
+                "kind": request.kind,
+                "admitted": False,
+                "rate_limited": True,
+                "safety_latch_cleared": False,
+            }
+        bucket.append(now)
         desc = " ".join(request.description.split()) or f"{request.kind} detected"
         admitted = await app.state.runtime.pet.observe_sound_event(
             robot_id, request.kind, description=desc,

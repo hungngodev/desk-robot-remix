@@ -17,6 +17,23 @@ from .json_strict import is_finite_number, make_unique_pairs_hook
 MAX_REQUEST_BYTES = 64 * 1024
 BODY_TIMEOUT_SECONDS = 5.0
 MAX_JSON_DEPTH = 64
+MAX_ORDINARY_INFLIGHT = 32
+
+
+def _is_p0_exempt_path(method: str, path: str) -> bool:
+    """Urgent STOP, pause, interrupt, and health probes bypass ordinary backpressure."""
+    if method == "GET" and path == "/v1/health":
+        return True
+    if method != "POST":
+        return False
+    if path == "/v1/conversation/stop":
+        return True
+    parts = path.split("/")
+    return (
+        (len(parts) == 5 and parts[1:3] == ["v1", "robots"] and parts[4] == "stop")
+        or (len(parts) == 5 and parts[1:3] == ["v1", "pet"]
+            and parts[4] in {"pause", "interrupt"})
+    )
 
 
 def require_configured_robot(settings: Settings, robot_id: str) -> RobotConfig | None:
@@ -82,10 +99,13 @@ def authorized_token(credential: str, operator: str, tool: str) -> bool:
 
 class APIIngress:
     def __init__(self, app: ASGIApp, tokens: Callable[[], tuple[str, str]],
-                 mode: str | None = None):
+                 mode: str | None = None,
+                 max_ordinary_inflight: int = MAX_ORDINARY_INFLIGHT):
         self.app = app
         self.tokens = tokens
         self.mode = mode
+        self.max_ordinary_inflight = max(1, int(max_ordinary_inflight))
+        self._ordinary_inflight = 0
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or not scope["path"].startswith("/v1/"):
@@ -137,50 +157,64 @@ class APIIngress:
             await reject(415, "Unsupported Content-Encoding")
             return
 
-        body = bytearray()
-        oversized = False
+        exempt = _is_p0_exempt_path(scope.get("method", ""), scope["path"])
+        if not exempt and self._ordinary_inflight >= self.max_ordinary_inflight:
+            await JSONResponse(
+                {"detail": "Server busy; retry ordinary request"},
+                status_code=503,
+                headers={"Retry-After": "1"},
+            )(scope, receive, send)
+            return
+        if not exempt:
+            self._ordinary_inflight += 1
         try:
-            async with asyncio.timeout(BODY_TIMEOUT_SECONDS):
-                while True:
-                    message = await receive()
-                    if message["type"] == "http.disconnect":
-                        return
-                    chunk = message.get("body", b"")
-                    if len(chunk) > MAX_REQUEST_BYTES - len(body):
-                        oversized = True
-                        break
-                    body.extend(chunk)
-                    if not message.get("more_body", False):
-                        break
-        except TimeoutError:
-            await reject(408, "Request body deadline exceeded")
-            return
-        # Sending a rejection must not run under the body-read deadline.
-        if oversized:
-            await reject(413, "Request body too large")
-            return
-        if length is not None and int(length) != len(body):
-            await reject(400, "Content-Length mismatch")
-            return
-        if body:
-            media_type = headers.get(b"content-type", [b""])[0].lower().split(b";")
-            if media_type[0].strip() != b"application/json" or any(
-                parameter.strip() not in {b"charset=utf-8", b'charset="utf-8"'}
-                for parameter in media_type[1:]
-            ):
-                await reject(415, "Expected application/json")
+            body = bytearray()
+            oversized = False
+            try:
+                async with asyncio.timeout(BODY_TIMEOUT_SECONDS):
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.disconnect":
+                            return
+                        chunk = message.get("body", b"")
+                        if len(chunk) > MAX_REQUEST_BYTES - len(body):
+                            oversized = True
+                            break
+                        body.extend(chunk)
+                        if not message.get("more_body", False):
+                            break
+            except TimeoutError:
+                await reject(408, "Request body deadline exceeded")
                 return
-            if not _safe_json_body(body):
-                await reject(400, "Unsafe JSON input")
+            # Sending a rejection must not run under the body-read deadline.
+            if oversized:
+                await reject(413, "Request body too large")
                 return
+            if length is not None and int(length) != len(body):
+                await reject(400, "Content-Length mismatch")
+                return
+            if body:
+                media_type = headers.get(b"content-type", [b""])[0].lower().split(b";")
+                if media_type[0].strip() != b"application/json" or any(
+                    parameter.strip() not in {b"charset=utf-8", b'charset="utf-8"'}
+                    for parameter in media_type[1:]
+                ):
+                    await reject(415, "Expected application/json")
+                    return
+                if not _safe_json_body(body):
+                    await reject(400, "Unsafe JSON input")
+                    return
 
-        delivered = False
+            delivered = False
 
-        async def replay():
-            nonlocal delivered
-            if delivered:
-                return await receive()
-            delivered = True
-            return {"type": "http.request", "body": bytes(body), "more_body": False}
+            async def replay():
+                nonlocal delivered
+                if delivered:
+                    return await receive()
+                delivered = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
 
-        await self.app(scope, replay, send)
+            await self.app(scope, replay, send)
+        finally:
+            if not exempt:
+                self._ordinary_inflight -= 1

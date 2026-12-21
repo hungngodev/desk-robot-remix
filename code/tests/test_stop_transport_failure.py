@@ -620,6 +620,8 @@ class StopTransportFailureTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret raw message", str(telem))
 
     async def test_concurrent_stops_coalesce_onto_single_owned_halt(self):
+        from desk_robot.motion_authority import MAX_PENDING_GENERATIONS_PER_ROBOT
+
         calls = 0
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -633,14 +635,15 @@ class StopTransportFailureTests(unittest.IsolatedAsyncioTestCase):
 
         coordinator = _coordinator(object())
         with patch("desk_robot.controller._bounded_body_stop", side_effect=slow_stop):
-            t1 = asyncio.create_task(coordinator.stop("robot-01"))
+            tasks = [
+                asyncio.create_task(coordinator.stop("robot-01"))
+                for _ in range(MAX_PENDING_GENERATIONS_PER_ROBOT + 3)
+            ]
             await asyncio.wait_for(entered.wait(), timeout=1)
-            t2 = asyncio.create_task(coordinator.stop("robot-01"))
-            t3 = asyncio.create_task(coordinator.stop("robot-01"))
             await asyncio.sleep(0)
             release.set()
-            results = await asyncio.gather(t1, t2, t3)
-        self.assertEqual(calls, 1)
+            results = await asyncio.gather(*tasks)
+        self.assertEqual(calls, MAX_PENDING_GENERATIONS_PER_ROBOT)
         self.assertTrue(all(r["reply"] == "OK halt" for r in results))
         self.assertFalse(coordinator._stop_confirmations.pending)
 

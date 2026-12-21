@@ -61,9 +61,11 @@ struct Bus {
 } Wire;
 struct Scd {
   void begin(Bus&, uint8_t) {}
+  int getAutomaticSelfCalibrationEnabled(uint16_t& enabled) { enabled = 1; return 0; }
   int startPeriodicMeasurement() { return 0; }
 } scd;
 bool scd_stop_pending, scd_valid, scd_started = true, bme_started = true;
+bool scd_asc_known = false, scd_asc_enabled = false;
 uint32_t scd_stop_ms, scd_started_ms, last_scd_ms;
 struct Completed { void invalidate() {} } bme_completed;
 unsigned bme_probes;

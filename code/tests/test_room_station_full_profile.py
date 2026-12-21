@@ -866,6 +866,7 @@ bool reported_fresh;
 void jsbool(bool value) { reported_fresh = value; }
 void number(float value) { telemetry.print(value); }
 bool scd_started, scd_valid;
+bool scd_asc_known = false, scd_asc_enabled = false;
 uint32_t last_scd_ms, scd_started_ms;
 uint16_t co2_ppm;
 float scd_temp, scd_humidity;
@@ -924,7 +925,7 @@ void run_boundaries(uint32_t start) {
     telemetry.fields = 0;
     scd_observation(now);
     assert(reported_fresh == expected);
-    assert(telemetry.fields == (expected ? 10U : 2U));
+    assert(telemetry.fields == (expected ? 11U : 2U));
   };
   reset();
   const uint32_t sample = last_scd_ms;

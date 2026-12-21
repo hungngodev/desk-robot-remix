@@ -166,3 +166,43 @@ def test_seeded_json_mutation_corpus():
         encoding = rng.choice(["utf-8", "utf-8-sig", "utf-16", "utf-32"])
         body = bytearray(json.dumps(value, ensure_ascii=True).encode(encoding))
         assert _safe_json_body(body) == (safe and depth <= 64)
+
+
+def test_ordinary_concurrency_cap_never_throttles_p0_stop():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def exercise():
+        app = FastAPI()
+        app.add_middleware(
+            APIIngress,
+            tokens=lambda: ("operator-secret", "tool-secret"),
+            max_ordinary_inflight=1,
+        )
+
+        @app.post("/v1/ordinary")
+        async def ordinary():
+            entered.set()
+            await release.wait()
+            return {"ok": True}
+
+        @app.post("/v1/robots/robot-01/stop")
+        async def robot_stop():
+            return {"stopped": True}
+
+        import httpx
+
+        headers = {"Authorization": "Bearer operator-secret"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            first = asyncio.create_task(client.post("/v1/ordinary", headers=headers))
+            await asyncio.wait_for(entered.wait(), timeout=1.0)
+            shed = await client.post("/v1/ordinary", headers=headers)
+            assert shed.status_code == 503
+            stop = await client.post("/v1/robots/robot-01/stop", headers=headers)
+            assert stop.status_code == 200 and stop.json() == {"stopped": True}
+            release.set()
+            assert (await first).status_code == 200
+
+    asyncio.run(exercise())

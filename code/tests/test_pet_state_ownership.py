@@ -487,3 +487,69 @@ async def test_pet_state_snapshots_are_immutable_and_feed_api_policy(
         during = client.get("/v1/pet/robot-01/interaction-context", headers=headers)
         assert during.status_code == 200
         assert during.json()["pet_quiet"] is True
+
+
+async def test_api_safety_policy_sound_limit_timed_quiet_and_ain0_bound(settings, tokens, tmp_path):
+    from desk_robot.api import create_app
+    from desk_robot.config import RobotConfig
+    from desk_robot.runtime import Runtime
+    from fastapi.testclient import TestClient
+    from pydantic import ValidationError
+
+    # #761: AIN0 3.3 V rail limit is ~26400 counts at 125 uV/count.
+    RobotConfig(id="robot-01", name="Pip", token_env="A", squeeze_raw_threshold=26399)
+    with pytest.raises(ValidationError):
+        RobotConfig(id="robot-01", name="Pip", token_env="A", squeeze_raw_threshold=26400)
+
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = True
+    runtime = Runtime(settings)
+    runtime.pet.voice_monitor_ready = True
+    runtime.pet.states["robot-01"].enabled = True
+    seen_quiet = []
+    runtime.conversation.set_timed_quiet = lambda d: (seen_quiet.append(d), 9999.0)[1]
+    runtime.close = lambda: asyncio.sleep(0)
+    app = create_app(settings, runtime=runtime)
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    try:
+        with TestClient(app) as client:
+            # #937: latched local fault disables autonomy in speech policy.
+            runtime.coordinator._stop_confirmations.latch_fault("robot-01")
+            ctx = client.get("/v1/pet/robot-01/interaction-context", headers=tool)
+            assert ctx.status_code == 200
+            body = ctx.json()
+            assert body["body_safety_active"] is True
+            assert body["body_safety_ready"] is False
+            assert body["pet_autonomy_enabled"] is False
+            assert type(body["body_safety_generation"]) is int
+
+            # #751: aggregate per-source rate limit caps storms without clearing fault.
+            results = [
+                client.post(
+                    "/v1/pet/robot-01/sound-event", headers=tool,
+                    json={"kind": "whistle", "description": f"w{i}"},
+                ).json()
+                for i in range(8)
+            ]
+            assert results[6]["admitted"] is False and results[6]["rate_limited"] is True
+            assert results[7]["admitted"] is False and results[7]["rate_limited"] is True
+            assert all(not r["safety_latch_cleared"] for r in results)
+
+            # #1245: explicit timed-quiet duration only; extra transcript fields rejected.
+            bad = client.post(
+                "/v1/pet/robot-01/timed-quiet", headers=tool,
+                json={"duration_s": 300, "transcript": "be quiet"},
+            )
+            assert bad.status_code == 422
+            ok = client.post(
+                "/v1/pet/robot-01/timed-quiet", headers=tool, json={"duration_s": 300},
+            )
+            assert ok.status_code == 200
+            assert ok.json()["timed_quiet_until"] == 9999.0
+            assert ok.json()["manual_quiet_cleared"] is False
+            assert seen_quiet == [300.0]
+    finally:
+        await runtime.pet.close()
