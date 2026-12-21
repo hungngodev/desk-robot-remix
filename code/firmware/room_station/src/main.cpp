@@ -383,6 +383,8 @@ desk_robot_room::SensorRecoverySchedule sensor_recovery;
 bool scd_started = false;
 bool scd_stop_pending = false;
 bool scd_valid = false;
+bool scd_asc_known = false;
+bool scd_asc_enabled = false;
 uint32_t scd_stop_ms = 0;
 uint32_t scd_started_ms = 0;
 bool bme_started = false;
@@ -448,6 +450,8 @@ void scd_step(uint32_t now) {
          (!scd_valid || now - last_scd_ms >= kScdNoSampleMs))) {
       scd_started = false;
       scd_valid = false;
+      scd_asc_known = false;
+      scd_asc_enabled = false;
     }
   }
 }
@@ -459,6 +463,10 @@ void scd_observation(uint32_t now) {
     telemetry.print(F(",\"co2_ppm\":")); telemetry.print(co2_ppm);
     telemetry.print(F(",\"temp_c\":")); number(scd_temp);
     telemetry.print(F(",\"humidity_pct\":")); number(scd_humidity);
+    if (scd_asc_known) {
+      telemetry.print(F(",\"asc_enabled\":")); jsbool(scd_asc_enabled);
+    }
+    telemetry.print(F(",\"asc_exposure_verified\":false"));
   }
   telemetry.print('}');
 }
@@ -739,6 +747,15 @@ void recover_sensors(uint32_t now) {
   // Split the two I2C commands across loop passes instead of delay(500).
   if (scd_stop_pending && desk_robot_room::scd_stop_settled(now, scd_stop_ms)) {
     scd_stop_pending = false;
+    // Read ASC mode while idle without issuing routine EEPROM writes.
+    uint16_t asc_raw = 0;
+    if (scd.getAutomaticSelfCalibrationEnabled(asc_raw) == 0 && asc_raw <= 1U) {
+      scd_asc_known = true;
+      scd_asc_enabled = asc_raw == 1U;
+    } else {
+      scd_asc_known = false;
+      scd_asc_enabled = false;
+    }
     scd_started = scd.startPeriodicMeasurement() == 0;
     scd_started_ms = millis();
     return;
@@ -759,6 +776,8 @@ void recover_sensors(uint32_t now) {
   const int sensor = sensor_recovery.next(now, active);
   if (sensor == desk_robot_room::SensorRecoverySchedule::kScd) {
     scd_valid = false;
+    scd_asc_known = false;
+    scd_asc_enabled = false;
     last_scd_ms = 0;
     scd.begin(Wire, SCD41_I2C_ADDR_62);
     // The pinned Sensirion stopPeriodicMeasurement() internally delay(500).
