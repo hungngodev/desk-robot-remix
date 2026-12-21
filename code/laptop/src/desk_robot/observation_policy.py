@@ -1,8 +1,6 @@
 """Pure observation receipt calculations, without a database or clock owner."""
 from __future__ import annotations
 
-import math
-
 from .sleep_clock import is_valid_clock_sample, validate_elapsed_with_sleep
 
 _valid_clock_value = is_valid_clock_sample
@@ -65,7 +63,7 @@ def prepare_camera_receipt(
             observed_at = wall_now - (monotonic_now - received_at)
         except OverflowError:
             return None
-        if not math.isfinite(observed_at) or not _valid_clock_value(observed_at):
+        if not _valid_clock_value(observed_at):
             return None
     if source_identity is not None:
         identity = source_identity
