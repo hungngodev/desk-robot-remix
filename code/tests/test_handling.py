@@ -13,7 +13,7 @@ def sample(
     boot_id=1, sample_ms=1,
 ):
     return {
-        "left": left, "right": right, "drive_ms": drive_ms,
+        "motor": {"m0": left, "m1": right}, "drive_ms": drive_ms,
         "imu": {
             "family": family, "gyro_id": 0x68,
             "aux_id": 0, "valid": valid,
@@ -25,9 +25,7 @@ def sample(
 
 def canonical_wroom_sample(**kwargs):
     """Use the same nested motor keys as BodyControl::status JSON."""
-    frame = sample(**kwargs)
-    frame["motor"] = {"m0": frame.pop("left"), "m1": frame.pop("right")}
-    return frame
+    return sample(**kwargs)
 
 
 def test_real_wroom_nested_motor_schema_recovers_handling_events():

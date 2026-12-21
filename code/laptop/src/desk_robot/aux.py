@@ -29,11 +29,9 @@ def _array(value: object, length: int, predicate: Callable[[object], bool]) -> b
 
 
 def _valid_angle_acquisition(angles: dict[str, Any]) -> bool:
-    """Check optional AS5600 wire clocks against WROOM's 350 ms lifetime."""
+    """Check canonical AS5600 wire clocks against WROOM's 350 ms lifetime."""
     if "boot_id" in angles and not is_int_in_range(angles["boot_id"], 1, 0xffffffff):
         return False
-    if "seq" not in angles and "age_ms" not in angles:
-        return True  # Legacy raw diagnostics have no acquisition clock.
     seqs, ages = angles.get("seq"), angles.get("age_ms")
     if (not _array(seqs, 3, lambda n: is_uint(n, 0xffffffff))
             or not _array(ages, 3, lambda n: is_uint(n, 0xffffffff))):

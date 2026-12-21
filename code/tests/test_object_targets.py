@@ -551,11 +551,10 @@ def test_historical_stream_selection_uses_unique_capture_time(capture):
 def test_report_cannot_be_ordered_by_wall_against_incomparable_history():
     query, _, seen = fixtures()
     legacy = ObjectEvidence(query.robot_id, query.label, "user_reported", 1800000001.0)
-    assert resolve([legacy]).status == "user_reported"
+    assert resolve([legacy]).status == "unknown"
     report = replace(legacy, host_boot_id=query.host_boot_id, reported_us=970_000)
     prior = replace(seen, host_boot_id="prior-one")
     for rows in (
-        [seen, legacy],
         [prior, report, replace(seen, host_boot_id="prior-two")],
         [prior, seen, report],
         [seen, replace(report, host_boot_id="prior-one")],

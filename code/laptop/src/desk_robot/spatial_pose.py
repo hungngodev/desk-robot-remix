@@ -18,11 +18,11 @@ _MAX_LOCAL_CLOCK_S = _MAX_SAMPLE_US / 1_000_000
 _MAX_COORD_MM = 1_000_000
 _MAX_RECEIPT_LAG_S = 0.25
 _MAX_CONTINUITY_RECEIPTS = 64
-_POSE_V1_FIELDS = frozenset({
+_POSE_FIELDS = frozenset({
     "robot_id", "v", "body_boot", "origin", "seq", "sample_us",
     "x_mm", "y_mm", "yaw_mrad", "quality", "head_boot",
+    "heading_quality", "xy_quality",
 })
-_POSE_V2_FIELDS = _POSE_V1_FIELDS | {"heading_quality", "xy_quality"}
 
 
 class PoseError(ValueError):
@@ -43,13 +43,13 @@ class PoseReceipt:
     received_at: float
     head_boot: int | None = None
     request_started_at: float | None = None
-    v: int = 1
+    v: int = 2
     heading_quality: str = "unavailable"
     xy_quality: str = "unavailable"
 
     @property
     def qualified_xy(self) -> bool:
-        return self.v == 2 and self.quality == self.heading_quality == self.xy_quality == "valid"
+        return self.quality == self.heading_quality == self.xy_quality == "valid"
 
     @property
     def yaw_rad(self) -> float:
@@ -69,29 +69,26 @@ def _valid_local_clock(value: object) -> bool:
 
 
 def decode_pose(data: dict, robot_id: str, received_at: float) -> PoseReceipt:
-    """Validate v1 diagnostics or v2 independently qualified pose evidence."""
+    """Validate canonical v2 independently qualified pose evidence."""
     if (not isinstance(data, dict) or type(robot_id) is not str
             or data.get("robot_id") != robot_id):
         raise PoseError("Pose robot identity mismatch")
     if not _valid_local_clock(received_at):
         raise PoseError("Invalid local pose receipt time")
-    version = _bounded_int(data, "v", 1, 2)
-    # Sense validates the exact body schema before adding transport identity.
-    # Reject unknown fields here too; legacy head_boot remains optional.
-    if not data.keys() <= (_POSE_V2_FIELDS if version == 2 else _POSE_V1_FIELDS):
+    version = _bounded_int(data, "v", 2, 2)
+    if not data.keys() <= _POSE_FIELDS:
         raise PoseError("Unexpected pose field")
     quality = data.get("quality")
     if type(quality) is not str or quality not in ("valid", "degraded", "unavailable"):
         raise PoseError("Invalid pose quality")
-    heading = data.get("heading_quality", "unavailable")
-    xy = data.get("xy_quality", "unavailable")
-    if version == 2:
-        for name in ("heading_quality", "xy_quality"):
-            value = data.get(name)
-            if type(value) is not str or value not in ("valid", "degraded", "unavailable"):
-                raise PoseError(f"Invalid pose {name}")
-        if quality == "valid" and (heading != "valid" or xy != "valid"):
-            raise PoseError("Valid pose requires valid heading and XY evidence")
+    for name in ("heading_quality", "xy_quality"):
+        value = data.get(name)
+        if type(value) is not str or value not in ("valid", "degraded", "unavailable"):
+            raise PoseError(f"Invalid pose {name}")
+    heading = data["heading_quality"]
+    xy = data["xy_quality"]
+    if quality == "valid" and (heading != "valid" or xy != "valid"):
+        raise PoseError("Valid pose requires valid heading and XY evidence")
     # Zero origin denotes unavailable odometry, never a usable local frame.
     body_boot = _bounded_int(data, "body_boot", 1, 0xffffffff)
     origin = _bounded_int(data, "origin", 0, 0xffffffff)

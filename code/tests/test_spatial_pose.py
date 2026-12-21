@@ -34,14 +34,6 @@ def test_typed_mm_and_positive_rotation_and_first_sample_cannot_plan():
     assert gate.blocked_reason == "unanchored"
 
 
-def test_legacy_pose_is_readable_without_authorizing_xy():
-    fence = PoseFence("robot-01")
-    first = fence.observe(pose(v=1), 100.0)
-    assert first.quality == "valid" and not first.qualified_xy
-    fence.observe(pose(v=1, seq=2, sample_us=1_100_000), 100.1)
-    assert fence.current(100.1) is None
-
-
 def test_heading_only_v2_diagnostics_do_not_qualify_translation():
     packet = pose()
     packet.update(quality="unavailable", xy_quality="unavailable")
@@ -52,15 +44,6 @@ def test_heading_only_v2_diagnostics_do_not_qualify_translation():
     packet["quality"] = "valid"
     with pytest.raises(PoseError, match="heading and XY"):
         decode_pose(packet, "robot-01", 100.1)
-
-
-def test_format_transition_restarts_continuity_with_fresh_samples():
-    fence = PoseFence("robot-01")
-    fence.observe(pose(v=1), 100.0)
-    fence.observe(pose(seq=2, sample_us=1_100_000), 100.1)
-    assert fence.current(100.1) is None
-    third = fence.observe(pose(seq=3, sample_us=1_200_000), 100.2)
-    assert fence.current(100.2) is third
 
 
 @pytest.mark.parametrize("updates", [
