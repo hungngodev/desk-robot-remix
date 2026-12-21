@@ -178,3 +178,37 @@ async def test_failed_pose_read_retires_continuity_and_rejects_replay(
             await head.pose_status()
         assert head.pose_fence.current(receipt.received_at) is None
     assert count == 4
+
+
+@pytest.mark.asyncio
+async def test_pose_invalidation_during_inflight_get_retires_reply(settings, tokens):
+    robot = settings.robots[0]
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    head_ref: list[HttpHead] = []
+
+    async def handler(request):
+        entered.set()
+        await release.wait()
+        return httpx.Response(200, json={
+            "robot_id": robot.id, "v": 2,
+            "heading_quality": "valid", "xy_quality": "valid",
+            "head_boot": 5, "body_boot": 4, "origin": 1,
+            "seq": 1, "sample_us": 100_000,
+            "x_mm": 0, "y_mm": 0, "yaw_mrad": 0, "quality": "valid",
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        head = HttpHead(robot, client)
+        head_ref.append(head)
+        task = asyncio.create_task(head.pose_status())
+        await asyncio.wait_for(entered.wait(), 1)
+        gen_before = head.pose_fence.generation
+        head.pose_fence.invalidate("operator_stop")
+        assert head.pose_fence.generation == gen_before + 1
+        release.set()
+        with pytest.raises(HeadError, match="retired by fence invalidation"):
+            await task
+        assert head.pose_fence.last is None
+        assert head.pose_fence.needs_reanchor
+        assert head.pose_fence.blocked_reason == "operator_stop"

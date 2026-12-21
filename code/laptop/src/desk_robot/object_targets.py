@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .json_strict import is_finite_number
+
 # Historical descriptions outlive metric search hints. Use the original capture clock.
 MAX_SEARCH_HINT_AGE_US = 30_000_000
 
@@ -35,6 +37,8 @@ class ObjectQuery:
     created_us: int
     deadline_us: int
     cancelled: bool = False
+    created_continuous_us: int | None = None
+    deadline_continuous_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +85,10 @@ class ObjectEvidence:
     captured_latest_us: int | None = None
     # Mac admission time for a human correction, never a camera receipt.
     reported_us: int | None = None
+    # Finite positive floor-projection uncertainty (mm); None means unknown, never zero.
+    uncertainty_mm: float | None = None
+    receipt_continuous_us: int | None = None
+    captured_earliest_continuous_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -100,6 +108,7 @@ class ObjectTarget:
     request_fence: ObjectQuery | None = None
     # Same-host monotonic capture time, only for a qualified historical hint.
     hint_captured_us: int | None = None
+    uncertainty_mm: float | None = None
 
 
 def _identity(value: object) -> bool:
@@ -134,6 +143,12 @@ def _floor(value: object) -> bool:
             and all(type(v) is int and -100_000 <= v <= 100_000 for v in value))
 
 
+def _valid_uncertainty(value: object) -> bool:
+    if value is None:
+        return True
+    return is_finite_number(value) and 0 < value <= 1_000_000
+
+
 def valid_object_evidence(e: object) -> bool:
     if not isinstance(e, ObjectEvidence):
         return False
@@ -143,7 +158,8 @@ def valid_object_evidence(e: object) -> bool:
             or not 0 <= e.seen_at_wall_s <= 4_102_444_800
             or type(e.confidence) not in (float, int)
             or not 0 <= e.confidence <= 1
-            or e.projection_qualified is not True and e.projection_qualified is not False):
+            or e.projection_qualified is not True and e.projection_qualified is not False
+            or not _valid_uncertainty(e.uncertainty_mm)):
         return False
     if e.source == "user_reported":
         # A human report requires host ordering and never acquires camera/metric proof.
@@ -152,7 +168,8 @@ def valid_object_evidence(e: object) -> bool:
                 and e.captured_earliest_us is None and e.captured_latest_us is None
                 and e.camera_boot is None and e.camera_grant is None
                 and e.frame_seq is None and e.floor_mm is None
-                and e.projection_qualified is False)
+                and e.projection_qualified is False
+                and e.uncertainty_mm is None)
     interval_valid = (
         (e.captured_earliest_us is None and e.captured_latest_us is None)
         or (
@@ -166,6 +183,13 @@ def valid_object_evidence(e: object) -> bool:
     return (e.reported_us is None and type(e.receipt_us) is int and e.receipt_us >= 0
             and (e.captured_us is None or
                  (type(e.captured_us) is int and 0 <= e.captured_us <= e.receipt_us))
+            and (e.receipt_continuous_us is None
+                 or (type(e.receipt_continuous_us) is int and e.receipt_continuous_us >= 0))
+            and (e.captured_earliest_continuous_us is None
+                 or (type(e.captured_earliest_continuous_us) is int
+                     and e.captured_earliest_continuous_us >= 0
+                     and (e.receipt_continuous_us is None
+                          or e.captured_earliest_continuous_us <= e.receipt_continuous_us)))
             and interval_valid
             and type(e.camera_boot) is int and 0 <= e.camera_boot <= 0xFFFFFFFF
             and _identity(e.host_boot_id)
@@ -175,7 +199,8 @@ def valid_object_evidence(e: object) -> bool:
             and _identity(e.anchor_id) and _identity(e.calibration_id)
             and (e.floor_mm is None or _floor(e.floor_mm))
             and (e.source != "camera_not_seen" or
-                 (e.floor_mm is None and e.projection_qualified is False)))
+                 (e.floor_mm is None and e.projection_qualified is False
+                  and e.uncertainty_mm is None)))
 
 
 def _result(
@@ -198,6 +223,12 @@ def _result(
                         request_fence=query if status != "rejected" else None,
                         hint_captured_us=(
                             selected.captured_us if hint is not None and selected else None
+                        ),
+                        uncertainty_mm=(
+                            float(selected.uncertainty_mm)
+                            if selected is not None and selected.uncertainty_mm is not None
+                            and (confirmed is not None or hint is not None)
+                            else None
                         ))
 
 
@@ -205,6 +236,7 @@ def _request_rejection(
     query: ObjectQuery, owner: ObjectOwner,
     evidence: tuple[ObjectEvidence, ...] | list[ObjectEvidence],
     now_us: int, fresh_us: int, min_confidence: float,
+    now_continuous_us: int | None = None,
 ) -> str | None:
     if (not _valid_request_identity(query, owner)
             or any(type(x) is not int for x in (
@@ -219,6 +251,14 @@ def _request_rejection(
         return "cancelled"
     if query.created_us > now_us or query.deadline_us <= now_us:
         return "deadline_or_clock_invalid"
+    if (query.created_continuous_us is not None or query.deadline_continuous_us is not None):
+        if (type(query.created_continuous_us) is not int
+                or type(query.deadline_continuous_us) is not int
+                or type(now_continuous_us) is not int
+                or query.created_continuous_us < 0
+                or query.created_continuous_us > now_continuous_us
+                or query.deadline_continuous_us <= now_continuous_us):
+            return "deadline_or_clock_invalid"
     if ((query.robot_id, query.session_id, query.turn_id) !=
             (owner.robot_id, owner.session_id, owner.turn_id)):
         return "turn_or_robot_changed"
@@ -261,8 +301,27 @@ def _capture_bounds(e: ObjectEvidence) -> tuple[int, int] | None:
 
 def _fresh(
     e: ObjectEvidence, query: ObjectQuery, owner: ObjectOwner, now_us: int, fresh_us: int,
+    *, now_continuous_us: int | None = None,
 ) -> bool:
     bounds = _capture_bounds(e)
+    cont_ok = True
+    if query.created_continuous_us is not None:
+        cont_start = e.captured_earliest_continuous_us
+        if cont_start is None:
+            cont_start = e.receipt_continuous_us
+        cont_ok = (
+            type(now_continuous_us) is int
+            and type(cont_start) is int
+            and type(e.receipt_continuous_us) is int
+            and query.created_continuous_us <= cont_start
+            <= e.receipt_continuous_us <= now_continuous_us
+            and now_continuous_us - cont_start <= fresh_us
+        )
+    elif (e.captured_earliest_continuous_us is not None
+          and type(now_continuous_us) is int):
+        cont_ok = (
+            0 <= now_continuous_us - e.captured_earliest_continuous_us <= fresh_us
+        )
     return (owner.camera_allowed and _same_map(e, query)
             and e.camera_boot == query.camera_boot
             and e.host_boot_id == query.host_boot_id
@@ -270,7 +329,8 @@ def _fresh(
             and e.receipt_us is not None
             and bounds is not None
             and query.created_us <= bounds[0] and bounds[1] <= e.receipt_us <= now_us
-            and now_us - bounds[0] <= fresh_us)
+            and now_us - bounds[0] <= fresh_us
+            and cont_ok)
 
 
 def _frame_scope(e: ObjectEvidence) -> tuple:
@@ -310,10 +370,16 @@ def _projected_locations(selected: ObjectEvidence, candidates: list[ObjectEviden
 def _latest_fresh_frames(
     records: list[ObjectEvidence], seen: list[ObjectEvidence], query: ObjectQuery,
     owner: ObjectOwner, now_us: int, fresh_us: int,
+    *, now_continuous_us: int | None = None,
 ) -> tuple[ObjectEvidence | None, ObjectEvidence | None]:
-    positives = [e for e in seen if _fresh(e, query, owner, now_us, fresh_us)]
-    negatives = [e for e in records if e.source == "camera_not_seen"
-                 and _fresh(e, query, owner, now_us, fresh_us)]
+    positives = [
+        e for e in seen
+        if _fresh(e, query, owner, now_us, fresh_us, now_continuous_us=now_continuous_us)
+    ]
+    negatives = [
+        e for e in records if e.source == "camera_not_seen"
+        and _fresh(e, query, owner, now_us, fresh_us, now_continuous_us=now_continuous_us)
+    ]
     # Native camera frames are ordered by frame sequence inside one
     # authenticated camera boot. Inference can finish out of order: the
     # receipt time of an OLD frame cannot override a newer missing-object
@@ -388,6 +454,7 @@ def _select_past(candidates: list[ObjectEvidence]) -> ObjectEvidence | None:
 def _resolve_past(
     query: ObjectQuery, past: ObjectEvidence, seen: list[ObjectEvidence],
     absent_frames: set[tuple], latest_absent: ObjectEvidence | None, now_us: int,
+    *, now_continuous_us: int | None = None,
 ) -> ObjectTarget:
     if _frame_identity(past) in absent_frames:
         return _result(query, "unknown", "contradictory_camera_frame")
@@ -396,9 +463,22 @@ def _resolve_past(
     metric_hint = (past.projection_qualified and past.floor_mm is not None
                    and _same_map(past, query))
     bounds = _capture_bounds(past)
+    cont_hint_ok = True
+    if past.captured_earliest_continuous_us is not None and type(now_continuous_us) is int:
+        cont_hint_ok = (
+            0 <= now_continuous_us - past.captured_earliest_continuous_us
+            < MAX_SEARCH_HINT_AGE_US
+        )
+    elif (query.created_continuous_us is not None
+          and past.receipt_continuous_us is not None
+          and type(now_continuous_us) is int):
+        cont_hint_ok = (
+            0 <= now_continuous_us - past.receipt_continuous_us < MAX_SEARCH_HINT_AGE_US
+        )
     hint_fresh = (past.host_boot_id == query.host_boot_id
                   and bounds is not None
-                  and 0 <= now_us - bounds[0] < MAX_SEARCH_HINT_AGE_US)
+                  and 0 <= now_us - bounds[0] < MAX_SEARCH_HINT_AGE_US
+                  and cont_hint_ok)
     hint = past.floor_mm if metric_hint and hint_fresh else None
     if metric_hint and not hint_fresh:
         return _result(query, "last_seen", "search_hint_expired", past)
@@ -409,6 +489,7 @@ def _resolve_past(
 def _resolve_history(
     query: ObjectQuery, seen: list[ObjectEvidence], reports: list[ObjectEvidence],
     absent_frames: set[tuple], latest_absent: ObjectEvidence | None, now_us: int,
+    *, now_continuous_us: int | None = None,
 ) -> ObjectTarget:
     candidates = _historical_candidates(seen)
     if reports:
@@ -427,7 +508,10 @@ def _resolve_history(
         return _result(query, "last_seen" if seen else "unknown", "historical_order_uncertain")
     if past.source == "user_reported":
         return _result(query, "user_reported", "unverified_user_location", past)
-    return _resolve_past(query, past, seen, absent_frames, latest_absent, now_us)
+    return _resolve_past(
+        query, past, seen, absent_frames, latest_absent, now_us,
+        now_continuous_us=now_continuous_us,
+    )
 
 
 def resolve_object_target(
@@ -436,6 +520,7 @@ def resolve_object_target(
     evidence: tuple[ObjectEvidence, ...] | list[ObjectEvidence],
     *,
     now_us: int,
+    now_continuous_us: int | None = None,
     fresh_us: int = 250_000,
     min_confidence: float = 0.75,
 ) -> ObjectTarget:
@@ -449,7 +534,9 @@ def resolve_object_target(
     # preserves the rejection of oversized inputs without copying an unbounded list.
     if type(evidence) is list:
         evidence = tuple(evidence[:_MAX_EVIDENCE_ROWS + 1])
-    rejection = _request_rejection(query, owner, evidence, now_us, fresh_us, min_confidence)
+    rejection = _request_rejection(
+        query, owner, evidence, now_us, fresh_us, min_confidence, now_continuous_us,
+    )
     if rejection is not None:
         return _result(query, "rejected", rejection)
 
@@ -468,8 +555,12 @@ def resolve_object_target(
                      if e.source == "camera_not_seen"}
     latest_seen, latest_absent = _latest_fresh_frames(
         records, seen, query, owner, now_us, fresh_us,
+        now_continuous_us=now_continuous_us,
     )
     current = _resolve_current(query, seen, absent_frames, latest_seen, latest_absent)
     if current is not None:
         return current
-    return _resolve_history(query, seen, reports, absent_frames, latest_absent, now_us)
+    return _resolve_history(
+        query, seen, reports, absent_frames, latest_absent, now_us,
+        now_continuous_us=now_continuous_us,
+    )

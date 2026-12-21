@@ -485,6 +485,7 @@ class HttpHead:
         Old head firmware can omit this endpoint without breaking status.
         """
         async with self.lock:
+            expected_gen = self.pose_fence.generation
             try:
                 request_started_at = time.monotonic()
                 try:
@@ -504,7 +505,9 @@ class HttpHead:
                         and version not in (1, 2)):
                     raise PoseUnsupported("Pose unsupported wire version")
                 return self.pose_fence.observe(
-                    data, time.monotonic(), request_started_at=request_started_at,
+                    data, time.monotonic(),
+                    request_started_at=request_started_at,
+                    expected_generation=expected_gen,
                 )
             except PoseUnsupported:
                 self.pose_fence.invalidate("pose_unsupported")

@@ -2862,6 +2862,12 @@ class Coordinator:
         if label is None and goal is None:
             raise OperationError("Navigation refused: missing_goal_or_target")
 
+        admitted_query = (
+            spatial.make_query(
+                robot_id, label=label, session_id=session_id, turn_id=turn_id,
+            )
+            if label is not None else None
+        )
         require_localized_pose = self.settings.mode == "hardware" or st.map_to_odom is not None
         if require_localized_pose and (start is None or heading is None):
             if st.grid is None or not st.grid.anchored or st.envelope is None:
@@ -2886,6 +2892,7 @@ class Coordinator:
                     turn_id=turn_id,
                     target=None,
                     search=None,
+                    admitted_query=admitted_query,
                 ),
             )
 
@@ -2900,6 +2907,7 @@ class Coordinator:
             goal_heading=goal_heading,
             session_id=session_id,
             turn_id=turn_id,
+            query=admitted_query,
         )
         if (
             self.settings.mode == "hardware"
@@ -2933,6 +2941,7 @@ class Coordinator:
                 turn_id=turn_id,
                 target=target,
                 search=search,
+                admitted_query=admitted_query,
             ),
         )
 
@@ -2954,6 +2963,7 @@ class Coordinator:
         turn_id: str = "operator-turn",
         target: ObjectTarget | None = None,
         search: ObjectSearchResult | None = None,
+        admitted_query=None,
     ) -> dict:
         from .object_detector import DEFAULT_FRAME_FRESH_US, DetectorFrame
         from .route_planner import revalidate_route_step
@@ -3048,6 +3058,7 @@ class Coordinator:
                 goal_heading=goal_heading,
                 session_id=session_id,
                 turn_id=turn_id,
+                query=admitted_query,
                 extra_current=lambda: (
                     self.voice_blocks_motion() is None
                     and not self.dock_inhibited(job.robot_id)
@@ -3312,6 +3323,7 @@ class Coordinator:
                 turn_id=route.turn_id,
                 model_qualified=True,
                 stationary_bracket=bracket,
+                query=admitted_query,
                 safety_clear=lambda: (
                     spatial.state(job.robot_id).epoch == expected_epoch
                     and not self.dock_inhibited(job.robot_id)

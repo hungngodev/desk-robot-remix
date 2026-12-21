@@ -2590,3 +2590,37 @@ async def test_hardware_read_only_viewpoint_planning_succeeds_without_execute(
             rt.coordinator.navigate("robot-01", start=(2, 2), heading=0, label="cup")
     finally:
         await rt.close()
+
+
+@pytest.mark.asyncio
+async def test_spatial_host_suspend_clears_clock_reference_and_rejects_stale_query(
+    settings, tmp_path, monkeypatch,
+):
+    from desk_robot import spatial_runtime
+    from desk_robot.runtime import Runtime
+
+    awake = 100.0
+    cont = 500.0
+    monkeypatch.setattr(spatial_runtime, "time", type("T", (), {
+        "monotonic": staticmethod(lambda: awake),
+        "time": staticmethod(time.time),
+    }))
+    monkeypatch.setattr(spatial_runtime, "continuous_monotonic", lambda: cont)
+    settings.memory_dir = tmp_path / "memory"
+    settings.trials_file = tmp_path / "trials.jsonl"
+    rt = await Runtime.create(settings)
+    try:
+        head = SpatialHead("robot-01")
+        _seed_safe_grid(rt.spatial, "robot-01", head)
+        assert rt.spatial.state("robot-01").grid._clock_reference
+        admitted = rt.spatial.make_query("robot-01", label="cup", horizon_us=500_000)
+        # Advance continuous clock while awake clock stands still (host suspend).
+        cont += 2.0
+        route, _, _ = rt.spatial.plan_navigation(
+            "robot-01", start=(2, 2), heading=0, label="cup", query=admitted,
+        )
+        assert route.status == "rejected" and route.reason == "host_suspend"
+        assert rt.spatial.state("robot-01").grid._clock_reference == {}
+        assert rt.spatial.state("robot-01").invalidated_reason == "host_suspend"
+    finally:
+        await rt.close()

@@ -689,3 +689,36 @@ def test_742_stationary_interval_uses_conservative_lower_bound_and_overlap():
         owner, [bracket_seen, stream_b], now_us=1_000_000, fresh_us=250_000,
     )
     assert (res_overlap.status, res_overlap.reason) == ("last_seen", "historical_order_uncertain")
+
+
+def test_uncertainty_mm_preserved_and_invalid_values_rejected():
+    q, owner, seen = fixtures()
+    unknown = resolve([seen], query=q, owner=owner)
+    assert unknown.uncertainty_mm is None
+    known = resolve([replace(seen, uncertainty_mm=18.5)], query=q, owner=owner)
+    assert known.uncertainty_mm == 18.5
+    assert known.confirmed_floor_mm == (120, 220)
+    stale = resolve(
+        [replace(seen, uncertainty_mm=18.5)], query=q, owner=owner, now_us=1_300_001,
+    )
+    assert stale.status == "last_seen" and stale.uncertainty_mm == 18.5
+    for bad in (0, -1.0, float("nan"), float("inf"), True, 1_000_001):
+        assert not object_targets.valid_object_evidence(replace(seen, uncertainty_mm=bad))
+
+
+def test_continuous_clock_expiry_rejects_stale_query_and_sighting():
+    q, owner, seen = fixtures()
+    q_cont = replace(
+        q, created_continuous_us=900_000, deadline_continuous_us=1_500_000,
+    )
+    ev_cont = replace(
+        seen, receipt_continuous_us=950_000, captured_earliest_continuous_us=950_000,
+    )
+    ok = resolve_object_target(
+        q_cont, owner, [ev_cont], now_us=1_000_000, now_continuous_us=1_000_000,
+    )
+    assert ok.status == "current_sighting"
+    expired = resolve_object_target(
+        q_cont, owner, [ev_cont], now_us=1_000_000, now_continuous_us=1_500_000,
+    )
+    assert expired.status == "rejected" and expired.reason == "deadline_or_clock_invalid"

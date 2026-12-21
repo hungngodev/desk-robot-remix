@@ -143,10 +143,24 @@ class PoseFence:
         # Retain only actual receipt objects from this uninterrupted fence.
         # Bounded eviction fails closed for an old bracket, never restores it.
         self._receipts: deque[PoseReceipt] = deque(maxlen=_MAX_CONTINUITY_RECEIPTS)
+        self._generation = 0
+
+    @property
+    def generation(self) -> int:
+        return self._generation
 
     def observe(
-        self, data: dict, received_at: float, *, request_started_at: float | None = None,
+        self,
+        data: dict,
+        received_at: float,
+        *,
+        request_started_at: float | None = None,
+        expected_generation: int | None = None,
     ) -> PoseReceipt:
+        if expected_generation is not None and (
+            type(expected_generation) is not int or expected_generation != self._generation
+        ):
+            raise PoseError("Pose reply retired by fence invalidation")
         try:
             reading = decode_pose(data, self.robot_id, received_at)
         except PoseError:
@@ -260,6 +274,7 @@ class PoseFence:
 
     def invalidate(self, reason: str = "missing_pose") -> None:
         """An HTTP failure or older transport invalidates all cached planning evidence."""
+        self._generation += 1
         self._continuous = False
         self._healthy_samples = 0
         self.needs_reanchor = True
