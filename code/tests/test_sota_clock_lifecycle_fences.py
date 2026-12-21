@@ -762,17 +762,19 @@ async def test_belly_pressure_transition_edges_and_aux_paths(tmp_path, age):
         assert state.last_force_squeeze is True
         assert any(m.kind == "squeeze" for m in memory.recent("robot-01"))
 
-        # A legacy packet can omit its clock; it cannot erase time spent on the host request.
+        # Legacy/epochless packets lacking explicit boot_id, belly_seq, or belly_age_ms
+        # must NOT emit squeeze events or update last_force_squeeze (#1056).
         def legacy(pressure):
             return _aux_payload(
                 "robot-02", pressure=pressure, boot_id=None, belly_seq=None, belly_age_ms=age,
             )
 
-        for elapsed, expected in ((500, False), (499, True)):
+        for elapsed in (500, 499, 0):
             await pet._observe_aux("robot-02", 1, legacy(499))
-            assert state2.last_force_squeeze is False
+            assert state2.last_force_squeeze is None
             await pet._observe_aux("robot-02", 1, legacy(500), request_elapsed_ms=elapsed)
-            assert any(m.kind == "squeeze" for m in memory.recent("robot-02")) is expected
+            assert state2.last_force_squeeze is None
+            assert not any(m.kind == "squeeze" for m in memory.recent("robot-02"))
     finally:
         await pet.close()
 

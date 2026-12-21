@@ -94,6 +94,7 @@ from .personality_policy import (
     fleet_speech_elapsed,
     passive_interval,
     proactive_battery_claim_violates_receipt,
+    proactive_unverified_action_claim,
 )
 from .proactive_brain import (
     PROACTIVE_DEFAULT_TOOLS,
@@ -118,7 +119,11 @@ from .sensor_event_contract import (
     touch_burst_summary,
 )
 from .side_ranging import SIDE_NAMES, SideRangeCalibration, SideRangeEvents
-from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
+from .sleep_clock import (
+    continuous_monotonic,
+    is_valid_clock_sample,
+    validate_elapsed_with_sleep,
+)
 from .transport import Head, HeadError
 from .vision import OllamaScene, SceneChange, VisualChangeGate
 from .vision_admission import VisionCallAdmission
@@ -128,6 +133,18 @@ _PET_SPEECH_ABORT_TIMEOUT_S = 2.5
 _PET_OBSERVER_CANCEL_TIMEOUT_S = 2.0
 _PROACTIVE_TOOL_TIMEOUT_S = 1.5
 _MAX_RETIRED_BOOT_IDS = 128
+# ADS1115 +/-4.096 V PGA (125 uV/count) across the fitted 3.3 V FSR divider rail.
+_ADS1115_3V3_RAIL_COUNTS = 26400
+_CAMERA_REMOVAL_RE = re.compile(
+    r"\b(?:vanished|disappeared|removed|gone|missing|no\s+longer)\b",
+    re.IGNORECASE,
+)
+_CAMERA_STOPWORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "has", "have", "from", "on", "in",
+    "at", "to", "of", "by", "near", "desk", "table", "scene", "object", "still",
+    "now", "just", "again", "vanished", "disappeared", "removed", "gone", "missing",
+    "no", "longer", "there", "it", "here", "back",
+})
 # Cosmetic OLED delivery and retry budgets are distinct from speech cooldowns.
 _PERSON_FACE_CUE_COOLDOWN_S = 10.0
 _PERSON_FACE_ATTEMPT_INTERVAL_S = 2.0
@@ -185,6 +202,8 @@ _T = TypeVar("_T")
 class _BodyBatch:
     received_continuous_at: float | None = None
     offered_turn_gen: int | None = None
+    offered_quiet_revision: int | None = None
+    offered_deep_focus_revision: int | None = None
     publications: list[Callable[[], Awaitable[object]]] = field(default_factory=list)
     cleanup_errors: list[Exception] = field(default_factory=list)
 
@@ -369,6 +388,7 @@ class PetState:
     generation: int = 0
     pause_inflight: int = 0  # Restart waits for every pause caller's cleanup.
     quiet_changed_at: float = -math.inf  # Retire queued optional events across quiet toggles.
+    quiet_revision: int = 0
     events: int = 0
     spoken: int = 0
     suppressed: int = 0
@@ -400,7 +420,9 @@ class PetState:
     last_touch_boot_id: int | None = None
     retired_touch_boot_ids: set[int] = field(default_factory=set, repr=False)
     touch_burst_first_at: float = -math.inf
+    touch_burst_first_continuous_at: float | None = None
     touch_burst_last_at: float = -math.inf
+    touch_burst_last_continuous_at: float | None = None
     touch_burst_counts: dict[str, int] = field(default_factory=dict, repr=False)
     touch_burst_generation: int | None = None
     last_safety_fault: str | None = None
@@ -473,6 +495,9 @@ class PetState:
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     deferred_speech_continuous_at: float | None = field(default=None, repr=False)
     deferred_speech_turn_gen: int | None = field(default=None, repr=False)
+    deferred_speech_quiet_revision: int | None = field(default=None, repr=False)
+    deferred_speech_deep_focus_revision: int | None = field(default=None, repr=False)
+    deferred_speech_vision_epoch: int | None = field(default=None, repr=False)
     last_imu_at: float | None = field(default=None, repr=False)
     last_imu_continuous_at: float | None = field(default=None, repr=False)
     touch_task: asyncio.Task[None] | None = field(default=None, repr=False)
@@ -625,6 +650,7 @@ class PetController:
         self._scheduled_quiet = quiet_hours_active(getattr(settings, "pet_quiet_hours", None))
         self._vision_lock = asyncio.Lock()
         self._vision_admission: VisionCallAdmission | None = None
+        self._proactive_chat_admission = VisionCallAdmission()
         self._vision_inflight: asyncio.Task[SceneChange | None] | None = None
         # A queued background camera comparison does not yet have an
         # inference task to cancel. Generation fences queued VLM waiters too.
@@ -1178,7 +1204,7 @@ class PetController:
     def _bid_fence_valid(self, robot_id: str, bid_id: str) -> bool:
         state = self.states[robot_id]
         if (self._closed or not state.enabled or state.quiet or state.deep_focus
-                or self._quiet_hours_active()):
+                or self._quiet_hours_active() or self._timed_quiet_active()):
             return False
         if not self.voice_monitor_ready:
             return False
@@ -1370,11 +1396,27 @@ class PetController:
             changed_at = time.monotonic()
             for state in self.states.values():
                 state.quiet_changed_at = changed_at
+                state.quiet_revision += 1
         return active
+
+    def _timed_quiet_active(self) -> bool:
+        check = getattr(getattr(self, "conversation", None), "timed_quiet_active", None)
+        return bool(callable(check) and check())
+
+    def _coordinator_jobs_snapshot(self, robot_id: str) -> tuple[tuple[str, str, str], ...]:
+        jobs = getattr(self, "coordinator_jobs", None)
+        if not isinstance(jobs, Mapping):
+            return ()
+        return tuple(sorted(
+            (str(getattr(job, "id", key)), str(getattr(job, "job_type", "")), str(state))
+            for key, job in jobs.items()
+            if getattr(job, "robot_id", None) == robot_id
+            and (state := getattr(job, "state", None)) in {"queued", "running"}
+        ))
 
     def is_quiet(self, robot_id: str) -> bool:
         state = self.states[robot_id]
-        return self._quiet_hours_active() or state.quiet
+        return self._quiet_hours_active() or self._timed_quiet_active() or state.quiet
 
     def status(self, robot_id: str) -> PetStatus:
         state = self.states[robot_id]
@@ -1382,7 +1424,7 @@ class PetController:
         return {
             "robot_id": robot_id,
             "enabled": state.enabled,
-            "quiet": state.quiet or scheduled_quiet,
+            "quiet": state.quiet or scheduled_quiet or self._timed_quiet_active(),
             "manual_quiet": state.quiet,
             "quiet_hours_active": scheduled_quiet,
             "deep_focus": state.deep_focus,
@@ -1634,6 +1676,7 @@ class PetController:
         def release_quiet() -> None:
             if current() and state.quiet:
                 state.quiet_changed_at = time.monotonic()
+                state.quiet_revision += 1
                 state.quiet = False
 
         def save() -> None:
@@ -1663,6 +1706,7 @@ class PetController:
         state = self.states[robot_id]
         if not state.quiet:
             state.quiet_changed_at = time.monotonic()
+            state.quiet_revision += 1
             state.quiet = True
         self._cancel_pending_bids(robot_id, reason="manual_quiet")
         self._clear_deferred_speech(state)
@@ -1715,27 +1759,47 @@ class PetController:
         stamp = time.monotonic() if received_at is None else received_at
         stamp_cont = continuous_monotonic() if received_at is None else None
         stamp_turn_gen = self._fleet_human_turn_generation()
+        stamp_quiet_rev = state.quiet_revision
+        stamp_focus_rev = state.deep_focus_revision
         if not is_finite_number(stamp):
             raise ValueError("Sound event timestamp must be finite")
         if self._closed or not state.enabled:
             return False
+        now = time.monotonic()
+        cont_now = continuous_monotonic()
+        age_s = (
+            PetController._observation_age_s(
+                stamp, stamp_cont, now_monotonic=now, now_continuous=cont_now,
+            )
+            if is_valid_clock_sample(stamp) and stamp <= now
+            else None
+        )
+        if (
+            age_s is None
+            or age_s > self.max_observation_age
+            or state.session_habituation._count(kind, stamp, stamp_cont) is None
+        ):
+            state.suppress_initiative("event_expired_before_admission")
+            return False
         generation = state.generation
         desc = " ".join(description.split())[:160] or f"External {kind} sound detected"
-        state.events += 1
-        state.last_event = desc
         recorded = self._notify_sensor(
             robot_id, kind, received_at=stamp, received_continuous_at=stamp_cont,
         )
-        # A newer report can advance the window while this observation is saved.
+        if not recorded:
+            state.suppress_initiative("event_expired_before_admission")
+            return False
         repeated = kind in state.session_habituation.recent_repeats(
             stamp, continuous_at=stamp_cont,
         )
+        state.events += 1
+        state.last_event = desc
         change = SceneChange(kind, desc, 1.0)
-        await self._store_observation(robot_id, change)
+        stored = await self._store_observation(robot_id, change)
         if self._closed or not state.enabled or state.generation != generation:
             return False
-        if not recorded:
-            state.suppress_initiative("event_expired_before_admission")
+        if not stored:
+            state.suppress_initiative("observation_not_stored")
             return False
         if repeated:
             state.suppress_initiative("repetitive_sound_event")
@@ -1744,6 +1808,8 @@ class PetController:
             robot_id, change, generation, received_at=stamp,
             received_continuous_at=stamp_cont,
             offered_turn_gen=stamp_turn_gen,
+            offered_quiet_revision=stamp_quiet_rev,
+            offered_deep_focus_revision=stamp_focus_rev,
         )
 
     async def interrupt(self, robot_id: str) -> PetStatus:
@@ -2312,6 +2378,9 @@ class PetController:
         state.deferred_speech_candidate = None
         state.deferred_speech_continuous_at = None
         state.deferred_speech_turn_gen = None
+        state.deferred_speech_quiet_revision = None
+        state.deferred_speech_deep_focus_revision = None
+        state.deferred_speech_vision_epoch = None
         state.deferred_speech_social_grant = None
         waiter = state.deferred_speech_task
         if waiter is not None and waiter is not asyncio.current_task():
@@ -2402,12 +2471,17 @@ class PetController:
         # safety authority or mandatory speech response is introduced.
         attention = getattr(self, "attention", None)
         if attention is not None:
-            if kind in {"handling_tilt", "handling_shake"} and received_continuous_at is not None:
-                # The body batch may publish the edge after an awaited fault or write.
-                attention.sensor(
-                    robot_id, kind, received_at, detail=detail,
-                    continuous_at=received_continuous_at,
-                )
+            if received_continuous_at is not None:
+                try:
+                    attention.sensor(
+                        robot_id, kind, received_at, detail=detail,
+                        continuous_at=received_continuous_at,
+                    )
+                except TypeError:
+                    if detail is not None:
+                        attention.sensor(robot_id, kind, received_at, detail=detail)
+                    else:
+                        attention.sensor(robot_id, kind, received_at)
             elif detail is not None:
                 try:
                     attention.sensor(robot_id, kind, received_at, detail=detail)
@@ -2448,12 +2522,16 @@ class PetController:
     async def _remember_touch(
         self, robot_id: str, generation: int, kind: str, description: str,
         *, received_at: float | None = None,
+        received_continuous_at: float | None = None,
         batch: _BodyBatch | None = None,
     ) -> None:
         state = self.states[robot_id]
         if not state.enabled or state.generation != generation:
             return
-        received_at = time.monotonic() if received_at is None else received_at
+        if received_at is None:
+            received_at = time.monotonic()
+            if received_continuous_at is None:
+                received_continuous_at = continuous_monotonic()
         if kind == "touch_hold":
             # Local long-touch quiet preempts speech before disk I/O; never
             # authorizes motors or clears the body safety latch.
@@ -2465,25 +2543,66 @@ class PetController:
                 batch.cleanup_errors.append(exc)
             if not state.enabled or state.generation != generation or self._closed:
                 return
+        first_elapsed, first_reason = (
+            validate_elapsed_with_sleep(
+                state.touch_burst_first_at,
+                (
+                    state.touch_burst_first_continuous_at
+                    if received_continuous_at is not None else None
+                ),
+                now_monotonic=received_at,
+                now_continuous=received_continuous_at,
+            )
+            if state.touch_burst_counts and state.touch_burst_generation == generation
+            else (None, "no_burst")
+        )
+        last_elapsed, last_reason = (
+            validate_elapsed_with_sleep(
+                state.touch_burst_last_at,
+                (
+                    state.touch_burst_last_continuous_at
+                    if received_continuous_at is not None else None
+                ),
+                now_monotonic=received_at,
+                now_continuous=received_continuous_at,
+            )
+            if state.touch_burst_counts and state.touch_burst_generation == generation
+            else (None, "no_burst")
+        )
         in_burst = (
             kind in TOUCH_EVENT_KINDS
             and bool(state.touch_burst_counts)
             and state.touch_burst_generation == generation
-            and 0.0 <= received_at - state.touch_burst_first_at <= TOUCH_BURST_WINDOW_S
-            and received_at >= state.touch_burst_last_at
+            and first_reason is None
+            and first_elapsed is not None
+            and 0.0 <= first_elapsed <= TOUCH_BURST_WINDOW_S
+            and last_reason is None
+            and last_elapsed is not None
         )
+        regressed = last_reason in {
+            "regressed_monotonic_clock",
+            "regressed_continuous_clock",
+            "invalid_monotonic_clock",
+            "invalid_continuous_clock",
+        }
         if kind in TOUCH_EVENT_KINDS:
             if in_burst:
                 state.touch_burst_counts[kind] = state.touch_burst_counts.get(kind, 0) + 1
                 state.touch_burst_last_at = received_at
-            else:
+                state.touch_burst_last_continuous_at = received_continuous_at
+            elif not regressed and is_valid_clock_sample(received_at):
                 state.touch_burst_first_at = received_at
+                state.touch_burst_first_continuous_at = received_continuous_at
                 state.touch_burst_last_at = received_at
+                state.touch_burst_last_continuous_at = received_continuous_at
                 state.touch_burst_counts = {kind: 1}
                 state.touch_burst_generation = generation
         change = SceneChange(kind, description, 1.0)
         if kind in TOUCH_EVENT_KINDS:
-            self._notify_sensor(robot_id, kind, received_at=received_at)
+            self._notify_sensor(
+                robot_id, kind, received_at=received_at,
+                received_continuous_at=received_continuous_at,
+            )
         state.events += 1
         state.last_event = (
             f"{description} ({touch_burst_summary(state.touch_burst_counts)})"
@@ -2512,6 +2631,8 @@ class PetController:
                     robot_id, change, generation, received_at=received_at,
                     received_continuous_at=batch.received_continuous_at,
                     offered_turn_gen=batch.offered_turn_gen,
+                    offered_quiet_revision=batch.offered_quiet_revision,
+                    offered_deep_focus_revision=batch.offered_deep_focus_revision,
                 )
             else:
                 self._consider_speech(robot_id, change, generation, received_at=received_at)
@@ -2586,20 +2707,24 @@ class PetController:
                 state.nose_dial.invalidate()
                 state.last_force_squeeze = None
                 state.last_near_hand = None
-                state.last_proximity_seq = None
+                if state.last_aux_boot_id is None:
+                    state.last_proximity_seq = None
                 state.last_gesture_events = None
                 if state.last_aux_boot_id is None:
                     state.last_paw_seq = None
                 state.last_paw_contact = None
                 state.paw_contact_streak = state.paw_release_streak = 0
-                state.last_ambient_seq = None
+                if state.last_aux_boot_id is None:
+                    state.last_ambient_seq = None
                 state.ambient_baseline = None
                 state.ambient_pending = (False, False)
-                state.last_bmp_seq = None
+                if state.last_aux_boot_id is None:
+                    state.last_bmp_seq = None
                 state.bmp_baseline_pa = None
                 state.bmp_streak = 0
-                state.last_nfc_events = None
-                state.last_nfc_scan_seq = None
+                if state.last_aux_boot_id is None:
+                    state.last_nfc_events = None
+                    state.last_nfc_scan_seq = None
             await asyncio.sleep(1.0)
 
     async def _observe_aux(
@@ -2757,7 +2882,8 @@ class PetController:
             if advance != 0:
                 state.last_ambient_seq = ambient_seq
         else:
-            state.last_ambient_seq = None
+            if state.last_aux_boot_id is None:
+                state.last_ambient_seq = None
             state.ambient_baseline = None
             state.ambient_pending = (False, False)
 
@@ -2798,7 +2924,8 @@ class PetController:
             if advance != 0:
                 state.last_bmp_seq = bmp_seq
         else:
-            state.last_bmp_seq = None
+            if state.last_aux_boot_id is None:
+                state.last_bmp_seq = None
             state.bmp_baseline_pa = None
             state.bmp_streak = 0
 
@@ -2961,40 +3088,35 @@ class PetController:
             ))
 
         force = data["force"]
-        belly_valid = force.get("belly_valid", force["valid"])
         belly_seq = force.get("belly_seq")
         belly_age = force.get("belly_age_ms")
-        belly_fresh = (
-            type(request_elapsed_ms) in (int, float) and 0 <= request_elapsed_ms < 500
-            and (belly_age is None
-                 or (type(belly_age) is int and belly_age + request_elapsed_ms < 500))
-        )
-        if robot.squeeze_raw_threshold is not None and belly_valid and belly_fresh:
+        belly_reading = {
+            "valid": force.get("belly_valid") is True,
+            "seq": belly_seq,
+            "age_ms": belly_age,
+        }
+        belly_threshold = robot.squeeze_raw_threshold
+        if (belly_threshold is not None
+                and 100 <= belly_threshold < _ADS1115_3V3_RAIL_COUNTS
+                and aux_boot is not None
+                and fresh_aux_acquisition(
+                    belly_reading, previous_seq=None, max_age_ms=500,
+                    elapsed_ms=request_elapsed_ms,
+                )):
             # ADS1115 channel 0 is the belly FSR. Channel 1 is the jaw
             # contact for guarded grasp; gripping an object cannot claim
             # that a person squeezed this robot's pressure pad.
             # An invalid or clipped jaw channel 1 must not suppress
             # independent belly squeeze observation.
             # Both remain nonlinear raw ADC values, never Newtons.
-            if aux_boot is not None and belly_seq is not None:
-                if type(belly_seq) is int and 0 < belly_seq <= 0xffffffff:
-                    advance = _sensor_counter_advance(belly_seq, state.last_belly_seq)
-                    if advance != 0:
-                        state.last_belly_seq = belly_seq
-                        squeezed, squeeze_event = _belly_pressure_transition(
-                            force["adc"][0],
-                            robot.squeeze_raw_threshold,
-                            state.last_force_squeeze,
-                        )
-                        if squeeze_event is not None:
-                            changes.append(squeeze_event)
-                        state.last_force_squeeze = squeezed
-                else:
-                    state.last_force_squeeze = None
-            else:
+            if fresh_aux_acquisition(
+                belly_reading, previous_seq=state.last_belly_seq, max_age_ms=500,
+                elapsed_ms=request_elapsed_ms,
+            ):
+                state.last_belly_seq = belly_seq
                 squeezed, squeeze_event = _belly_pressure_transition(
                     force["adc"][0],
-                    robot.squeeze_raw_threshold,
+                    belly_threshold,
                     state.last_force_squeeze,
                 )
                 if squeeze_event is not None:
@@ -3140,6 +3262,8 @@ class PetController:
     ) -> None:
         state = self.states[robot_id]
         turn_gen = self._fleet_human_turn_generation()
+        quiet_rev = state.quiet_revision
+        focus_rev = state.deep_focus_revision
         for change in changes:
             if not state.enabled or state.generation != generation:
                 return
@@ -3155,6 +3279,8 @@ class PetController:
                 robot_id, change, generation, received_at=received_at,
                 received_continuous_at=received_continuous_at,
                 offered_turn_gen=turn_gen,
+                offered_quiet_revision=quiet_rev,
+                offered_deep_focus_revision=focus_rev,
             )
 
     async def _poll_touch(self, robot_id: str, generation: int) -> None:
@@ -3272,6 +3398,12 @@ class PetController:
                     robot_id, change, generation, received_at=received_at,
                     received_continuous_at=received_continuous_at,
                     offered_turn_gen=turn_gen,
+                    offered_quiet_revision=(
+                        batch.offered_quiet_revision if batch is not None else None
+                    ),
+                    offered_deep_focus_revision=(
+                        batch.offered_deep_focus_revision if batch is not None else None
+                    ),
                 )
 
         if batch is None:
@@ -3341,8 +3473,16 @@ class PetController:
             if safety["ready"] and batch is not None:
                 stamp = batch.received_continuous_at
                 state.last_social_ready_continuous_at = stamp if stamp is not None else -math.inf
-        state.last_safety_received_at = max(state.last_safety_received_at, received_at)
-        state.last_safety_fault = fault
+            state.last_safety_received_at = received_at
+            state.last_safety_fault = fault
+        elif fault not in ("none", "not_required") or safety["ready"] is not True:
+            # Fail closed on ambiguous older unsafe reports without overwriting
+            # the newer coherent fault kind or fabricating a newer timestamp;
+            # still continue so an urgent local stop callback fires defensively.
+            state.last_safety_ready = False
+            state.last_social_ready_continuous_at = None
+        else:
+            return
         # A new startup window creates a new reference even at the same angle.
         gate = state.handling_gate
         same_lift = state.lift_reference is not None and state.lift_reference is gate.reference
@@ -3655,7 +3795,10 @@ class PetController:
         offered_turn_gen: int | None = None,
     ) -> None:
         """Read real WROOM channels 5..7 with no new drive authority."""
-        received_at = time.monotonic() if received_at is None else received_at
+        if received_at is None:
+            received_at = time.monotonic()
+            if received_continuous_at is None:
+                received_continuous_at = continuous_monotonic()
         state = self.states[robot_id]
         robot = self.settings.robot(robot_id)
         if (self.settings.mode != "hardware" or not state.enabled
@@ -3664,10 +3807,13 @@ class PetController:
         near_mm = self._verified_side_threshold(robot)
         if near_mm is None:
             return
+        side_quiet_rev = state.quiet_revision
+        side_focus_rev = state.deep_focus_revision
         detected = state.side_events.observe(
-            body, now=time.monotonic(), near_mm=near_mm,
+            body, now=received_at, near_mm=near_mm,
             require_hardware_identity=True,
             request_elapsed_ms=request_elapsed_ms,
+            continuous_at=received_continuous_at,
         )
         for direction, mm in detected:
             if not state.enabled or state.generation != generation:
@@ -3681,13 +3827,18 @@ class PetController:
             state.events += 1
             state.last_event = change.description
             state.last_aux_kind = change.kind
-            self._notify_sensor(robot_id, change.kind, received_at=received_at, side=direction)
+            self._notify_sensor(
+                robot_id, change.kind, received_at=received_at,
+                received_continuous_at=received_continuous_at, side=direction,
+            )
             if not await PetController._persist_body_observation(self, robot_id, change):
                 continue
             self._consider_speech(
                 robot_id, change, generation, received_at=received_at,
                 received_continuous_at=received_continuous_at,
                 offered_turn_gen=offered_turn_gen,
+                offered_quiet_revision=side_quiet_rev,
+                offered_deep_focus_revision=side_focus_rev,
             )
 
     async def _touch_from_body(self, robot_id: str, generation: int) -> None:
@@ -3749,7 +3900,12 @@ class PetController:
         if not isinstance(body, dict):
             return
         # Collect urgent effects for this receipt before optional storage.
-        batch = _BodyBatch(received_continuous_at=received_cont)
+        state = self.states[robot_id]
+        batch = _BodyBatch(
+            received_continuous_at=received_cont,
+            offered_quiet_revision=state.quiet_revision,
+            offered_deep_focus_revision=state.deep_focus_revision,
+        )
         await self._observe_imu(
             robot_id, generation, body, received_at=received_at,
             # _observe_imu adds the receipt-to-admission interval itself.
@@ -3866,6 +4022,7 @@ class PetController:
                 # An undated hold cannot set manual quiet. Fence optional work
                 # through this tick, including this batch, before STOP can yield.
                 state.quiet_changed_at = math.nextafter(time.monotonic(), math.inf)
+                state.quiet_revision += 1
                 if robot_id in self._speech_participants:
                     pending = self._speech_task
                 reason = "touch_hold_freshness_unknown"
@@ -3894,7 +4051,11 @@ class PetController:
                 if deltas[key]:
                     await self._remember_touch(
                         robot_id, generation, kind, phrase,
-                        received_at=received_at, batch=batch,
+                        received_at=received_at,
+                        received_continuous_at=(
+                            batch.received_continuous_at if batch is not None else None
+                        ),
+                        batch=batch,
                     )
             return
 
@@ -3913,7 +4074,11 @@ class PetController:
         if 0 < raw_delta <= 20:
             await self._remember_touch(
                 robot_id, generation, "touch", "Someone has just touched my body",
-                received_at=received_at, batch=batch,
+                received_at=received_at,
+                received_continuous_at=(
+                    batch.received_continuous_at if batch is not None else None
+                ),
+                batch=batch,
             )
 
     def _sync_visual_generation(self, robot_id: str) -> int | None:
@@ -3960,15 +4125,18 @@ class PetController:
                 def current_camera_grant(
                     admitted_grant: int = camera_consent_generation,
                     admitted_quiet_epoch: float = state.quiet_changed_at,
+                    admitted_quiet_rev: int = state.quiet_revision,
                 ) -> bool:
                     return (
                         not self._quiet_hours_active()
                         and state.quiet_changed_at == admitted_quiet_epoch
+                        and state.quiet_revision == admitted_quiet_rev
                         and (self.settings.mode != "hardware"
                              or (self.settings.voice_vision_tools_enabled
                                  and self.settings.camera_consent_generation
-                                 == admitted_grant))
+                                     == admitted_grant))
                     )
+                admitted_quiet_revision = state.quiet_revision
                 if (scheduled_quiet or (self.settings.mode == "hardware"
                         and not self.settings.voice_vision_tools_enabled)):
                     state.gate.reset()
@@ -4311,10 +4479,12 @@ class PetController:
                             person_cue = (
                                 (lambda rid=robot_id, ch=change, gen=generation, rec=received,
                                  pe=preemption_epoch, ccg=camera_consent_generation,
-                                 cg=hub_generation, cont=camera_cont: self._cue_person_face(
+                                 cg=hub_generation, cont=camera_cont,
+                                 qrev=admitted_quiet_revision: self._cue_person_face(
                                      rid, ch, gen, rec, pe, captured_continuous_at=cont,
                                      camera_consent_generation=ccg,
                                      camera_generation=cg,
+                                     admitted_quiet_revision=qrev,
                                  ))
                                 if change.kind == "person" else None
                             )
@@ -4324,6 +4494,8 @@ class PetController:
                                 received_at=received,
                                 received_continuous_at=camera_cont,
                                 offered_turn_gen=frame_turn_gen,
+                                offered_quiet_revision=admitted_quiet_revision,
+                                vision_epoch=preemption_epoch,
                                 camera_consent_generation=camera_consent_generation,
                                 camera_generation=hub_generation,
                                 camera_episode_id=episode_id,
@@ -4369,6 +4541,7 @@ class PetController:
         camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
         captured_continuous_at: float | None = None,
+        admitted_quiet_revision: int | None = None,
     ) -> None:
         """Animate this head only for a fresh, credible live person observation.
 
@@ -4391,6 +4564,8 @@ class PetController:
                 or not _initiative_evidence(change)
                 or not state.enabled or state.generation != generation
                 or self.is_quiet(robot_id) or captured_at < state.quiet_changed_at
+                or (admitted_quiet_revision is not None
+                    and state.quiet_revision != admitted_quiet_revision)
                 or self._closed or not self.settings.voice_vision_tools_enabled
                 or (camera_consent_generation is not None
                     and self.settings.camera_consent_generation
@@ -4409,6 +4584,8 @@ class PetController:
                 and state.enabled and state.generation == generation
                 and not self.is_quiet(robot_id)
                 and captured_at >= state.quiet_changed_at
+                and (admitted_quiet_revision is None
+                     or state.quiet_revision == admitted_quiet_revision)
                 and not self._closed and self.settings.voice_vision_tools_enabled
                 and (camera_consent_generation is None
                      or self.settings.camera_consent_generation
@@ -4636,6 +4813,8 @@ class PetController:
             )
         )
         state.personality_wait_anchor = result.personality_wait_anchor
+        if result.reason is None and self._timed_quiet_active():
+            return "timed_quiet_active"
         return result.reason
 
     def _reconsider_activity(self) -> None:
@@ -4704,6 +4883,9 @@ class PetController:
             state.last_initiative_gate_reason = "repetitive_background"
             return
         state.last_activity_decision = "consider"
+        offered_quiet_revision = state.quiet_revision
+        offered_deep_focus_revision = state.deep_focus_revision
+        offered_job_revision = self._coordinator_jobs_snapshot(robot_id)
         change = SceneChange(
             _ACTIVITY_RECONSIDERATION_KIND,
             "Scheduled activity reconsideration with no new perception",
@@ -4716,7 +4898,11 @@ class PetController:
             self._speak(
                 robot_id, change, state.generation,
                 offered_at=now, offered_continuous_at=offered_continuous_at,
-                offered_turn_gen=offered_turn_gen, camera_derived=False,
+                offered_turn_gen=offered_turn_gen,
+                offered_quiet_revision=offered_quiet_revision,
+                offered_deep_focus_revision=offered_deep_focus_revision,
+                offered_job_revision=offered_job_revision,
+                camera_derived=False,
                 receptivity_epoch=state.receptivity_epoch,
             )
         )
@@ -4734,6 +4920,9 @@ class PetController:
         camera_derived: bool = False, received_at: float | None = None,
         received_continuous_at: float | None = None,
         offered_turn_gen: int | None = None,
+        offered_quiet_revision: int | None = None,
+        offered_deep_focus_revision: int | None = None,
+        vision_epoch: int | None = None,
         camera_consent_generation: int | None = None,
         camera_generation: int | None = None,
         camera_episode_id: str | None = None,
@@ -4771,6 +4960,13 @@ class PetController:
         if camera_derived and self._direct_vision_requests:
             state.suppress_initiative("direct_vision_active")
             return False
+        if (
+            camera_derived
+            and vision_epoch is not None
+            and vision_epoch != self._vision_preemption_epoch
+        ):
+            state.suppress_initiative("direct_vision_preempted")
+            return False
         if camera_derived and not self._camera_generation_current(
             robot_id, camera_generation,
         ):
@@ -4786,15 +4982,28 @@ class PetController:
             self._fleet_human_turn_generation()
             if offered_turn_gen is None else offered_turn_gen
         )
+        baseline_quiet_rev = (
+            state.quiet_revision if offered_quiet_revision is None else offered_quiet_revision
+        )
+        baseline_focus_rev = (
+            state.deep_focus_revision
+            if offered_deep_focus_revision is None else offered_deep_focus_revision
+        )
+        baseline_vision_epoch = (
+            (self._vision_preemption_epoch if vision_epoch is None else vision_epoch)
+            if camera_derived else None
+        )
         check_receipt = partial(
             receipt_veto, now=now, now_continuous=cont_now, max_age=self.max_observation_age,
             quiet_changed_at=state.quiet_changed_at,
             latest_human_turn=getattr(self.multimodal, "latest_fleet_human_turn_at", None),
             current_turn_epoch=self._fleet_human_turn_generation,
+            current_quiet_revision=lambda: state.quiet_revision,
         )
         veto = check_receipt(
             offered_at=offered_at, received_continuous_at=offered_continuous_at,
             offered_turn_epoch=offered_turn_gen,
+            offered_quiet_revision=baseline_quiet_rev,
         )
         if veto is not None:
             state.suppress_initiative(veto)
@@ -4845,6 +5054,30 @@ class PetController:
         if camera_derived and change.kind in {"key", "candy", "object", "scene"}:
             epoch = (admitted_camera_grant, camera_generation)
             state.camera_habituation.begin_epoch(epoch)
+            if _CAMERA_REMOVAL_RE.search(change.description):
+                removal_tokens = {
+                    token for token in re.findall(r"[a-z0-9]+", change.description.casefold())
+                    if token not in _CAMERA_STOPWORDS
+                }
+                for entry_key in state.camera_habituation.keys():
+                    entry_kind, entry_desc = entry_key
+                    if entry_kind not in {"key", "candy", "object"}:
+                        continue
+                    if _CAMERA_REMOVAL_RE.search(entry_desc):
+                        continue
+                    entry_tokens = {
+                        token for token in re.findall(r"[a-z0-9]+", entry_desc.casefold())
+                        if token not in _CAMERA_STOPWORDS
+                    }
+                    if (
+                        (change.kind != "scene" and entry_kind == change.kind and (
+                            not removal_tokens
+                            or entry_kind in removal_tokens
+                            or bool(removal_tokens & entry_tokens)
+                        ))
+                        or (change.kind == "scene" and entry_kind in removal_tokens)
+                    ):
+                        state.camera_habituation.close(entry_key)
             episode_key = (
                 visual_episode_identity(
                     change.kind, change.description,
@@ -4861,7 +5094,7 @@ class PetController:
                 return False
         direct_interaction = change.kind in _DIRECT_INTERACTION_KINDS
         if (
-            state.deep_focus
+            (state.deep_focus or baseline_focus_rev != state.deep_focus_revision)
             and not (direct_interaction and not camera_derived)
             and change.kind != "battery_low"
         ):
@@ -4893,6 +5126,8 @@ class PetController:
             local_quiet=getattr(state, "quiet", False), scheduled_quiet=scheduled_quiet,
             human_active=lambda: self._human_active_in_fleet(now),
         )
+        if quiet_reason is None and self._timed_quiet_active():
+            quiet_reason = "timed_quiet_active"
         battery_reason = (
             "battery_warning_cooldown"
             if change.kind == "battery_low"
@@ -4948,6 +5183,9 @@ class PetController:
                 )
                 state.deferred_speech_continuous_at = offered_continuous_at
                 state.deferred_speech_turn_gen = baseline_turn_gen
+                state.deferred_speech_quiet_revision = baseline_quiet_rev
+                state.deferred_speech_deep_focus_revision = baseline_focus_rev
+                state.deferred_speech_vision_epoch = baseline_vision_epoch
                 state.deferred_speech_social_grant = social_grant_snapshot
             if state.deferred_speech_task is None or state.deferred_speech_task.done():
                 waiter = asyncio.create_task(
@@ -4988,6 +5226,13 @@ class PetController:
         peer_generation = (
             self.states[peer_id].generation if peer_id is not None else None
         )
+        peer_quiet_revision = (
+            self.states[peer_id].quiet_revision if peer_id is not None else None
+        )
+        peer_deep_focus_revision = (
+            self.states[peer_id].deep_focus_revision if peer_id is not None else None
+        )
+        offered_job_revision = self._coordinator_jobs_snapshot(robot_id)
         state.active_camera_id = camera_episode_id
         self._speech_robot = robot_id
         self._speech_participants = frozenset(
@@ -5007,13 +5252,18 @@ class PetController:
                         offered_at=offered_at,
                         offered_continuous_at=offered_continuous_at,
                         offered_turn_gen=baseline_turn_gen,
+                        offered_quiet_revision=baseline_quiet_rev,
+                        offered_deep_focus_revision=baseline_focus_rev,
+                        offered_job_revision=offered_job_revision,
                         receptivity_epoch=state.receptivity_epoch,
                         social_peer_id=peer_id,
                         social_peer_generation=peer_generation,
+                        social_peer_quiet_revision=peer_quiet_revision,
+                        social_peer_deep_focus_revision=peer_deep_focus_revision,
                         sharing_grant=social_grant_snapshot[2],
                         social_grant=social_grant_snapshot[1],
                         camera_derived=camera_derived,
-                        vision_epoch=self._vision_preemption_epoch if camera_derived else None,
+                        vision_epoch=baseline_vision_epoch,
                         camera_consent_generation=admitted_camera_grant,
                         camera_generation=camera_generation,
                         camera_episode_id=camera_episode_id,
@@ -5062,10 +5312,16 @@ class PetController:
         candidate = state.deferred_speech_candidate
         offered_cont = state.deferred_speech_continuous_at
         offered_turn_gen = state.deferred_speech_turn_gen
+        offered_quiet_rev = state.deferred_speech_quiet_revision
+        offered_focus_rev = state.deferred_speech_deep_focus_revision
+        offered_vision_epoch = state.deferred_speech_vision_epoch
         offered_social_grant = state.deferred_speech_social_grant
         state.deferred_speech_candidate = None
         state.deferred_speech_continuous_at = None
         state.deferred_speech_turn_gen = None
+        state.deferred_speech_quiet_revision = None
+        state.deferred_speech_deep_focus_revision = None
+        state.deferred_speech_vision_epoch = None
         state.deferred_speech_social_grant = None
         if candidate is None or self._closed or not state.enabled or state.generation != generation:
             return
@@ -5078,6 +5334,9 @@ class PetController:
             camera_derived=camera_derived, received_at=offered_at,
             received_continuous_at=offered_cont,
             offered_turn_gen=offered_turn_gen,
+            offered_quiet_revision=offered_quiet_rev,
+            offered_deep_focus_revision=offered_focus_rev,
+            vision_epoch=offered_vision_epoch,
             camera_consent_generation=cam_grant, camera_generation=cam_gen,
             camera_episode_id=episode_id,
             camera_region_key=region_key,
@@ -5607,6 +5866,10 @@ class PetController:
         social_peer_generation: int | None, camera_derived: bool,
         newer_human_turn: Callable[[], bool],
         offered_continuous_at: float | None = None,
+        offered_quiet_revision: int | None = None,
+        offered_deep_focus_revision: int | None = None,
+        social_peer_quiet_revision: int | None = None,
+        social_peer_deep_focus_revision: int | None = None,
         camera_consent_generation: int | None = None,
         camera_episode_id: str | None = None,
         camera_generation: int | None = None,
@@ -5654,10 +5917,18 @@ class PetController:
                     ) is not None
                 ))
                 or offered_at < max(state.quiet_changed_at, peer.quiet_changed_at)
+                or (offered_quiet_revision is not None
+                    and state.quiet_revision != offered_quiet_revision)
+                or (social_peer_quiet_revision is not None
+                    and peer.quiet_revision != social_peer_quiet_revision)
                 or offered_at < max(
                     getattr(state, "deep_focus_changed_at", -math.inf),
                     getattr(peer, "deep_focus_changed_at", -math.inf),
                 )
+                or (offered_deep_focus_revision is not None
+                    and state.deep_focus_revision != offered_deep_focus_revision)
+                or (social_peer_deep_focus_revision is not None
+                    and peer.deep_focus_revision != social_peer_deep_focus_revision)
                 or (camera_derived and not self._camera_generation_current(
                     robot_id, camera_generation))
                 or (camera_derived and self.settings.mode == "hardware"
@@ -5730,10 +6001,18 @@ class PetController:
                     ) is None
                 ))
                 and offered_at >= max(state.quiet_changed_at, peer.quiet_changed_at)
+                and (offered_quiet_revision is None
+                     or state.quiet_revision == offered_quiet_revision)
+                and (social_peer_quiet_revision is None
+                     or peer.quiet_revision == social_peer_quiet_revision)
                 and offered_at >= max(
                     getattr(state, "deep_focus_changed_at", -math.inf),
                     getattr(peer, "deep_focus_changed_at", -math.inf),
                 )
+                and (offered_deep_focus_revision is None
+                     or state.deep_focus_revision == offered_deep_focus_revision)
+                and (social_peer_deep_focus_revision is None
+                     or peer.deep_focus_revision == social_peer_deep_focus_revision)
                 and (not camera_derived or self._camera_generation_current(
                     robot_id, camera_generation))
                 and (not camera_derived
@@ -5932,9 +6211,19 @@ class PetController:
 
         try:
             # Ollama or an alternate decision client may suppress cancellation;
-            # its obsolete answer cannot retain this candidate past deadline.
+            # route through retirement-tracked admission so unfinished chat
+            # calls occupy backend capacity until truly settled.
+            admission = getattr(self, "_vision_admission", None)
+            if admission is None:
+                admission = getattr(self, "_proactive_chat_admission", None)
+                if admission is None:
+                    admission = VisionCallAdmission()
+                    self._proactive_chat_admission = admission
+            if admission.active():
+                return None
+            task = admission.start(admitted)
             return await _bounded_head_reply(
-                admitted(), seconds=remaining,
+                task, seconds=remaining,
                 timeout_message="Proactive decision deadline expired",
             )
         except TimeoutError:
@@ -6474,6 +6763,9 @@ class PetController:
         generation: int,
         offered_at: float,
         offered_continuous_at: float | None = None,
+        offered_quiet_revision: int | None = None,
+        offered_deep_focus_revision: int | None = None,
+        offered_job_revision: tuple[tuple[str, str, str], ...] | None = None,
         recent_memory: Any,
         grants: _ProactiveGrants,
         private_memory_allowed: bool,
@@ -6487,12 +6779,26 @@ class PetController:
         evidence: ProactiveEvidence | None = None,
     ) -> str | None:
         """Apply final conciseness, dedup, battery-claim, consent, and VAD gates before TTS."""
-        if offered_at < state.quiet_changed_at:
+        if (offered_at < state.quiet_changed_at
+                or (offered_quiet_revision is not None
+                    and state.quiet_revision != offered_quiet_revision)):
             state.suppressed += 1
             state.last_initiative_suppression = "quiet_transition_superseded_event"
             return None
-        if non_focus_exempt and (state.deep_focus or offered_at < state.deep_focus_changed_at):
+        if non_focus_exempt and (
+            state.deep_focus
+            or offered_at < state.deep_focus_changed_at
+            or (offered_deep_focus_revision is not None
+                and state.deep_focus_revision != offered_deep_focus_revision)
+        ):
             state.suppress_initiative("deep_focus_active")
+            return None
+        if (
+            non_focus_exempt
+            and offered_job_revision is not None
+            and self._coordinator_jobs_snapshot(robot_id) != offered_job_revision
+        ):
+            state.suppress_initiative("coordinator_job_changed")
             return None
         camera_source_ok = not camera_derived or self._camera_generation_current(
             robot_id, camera_generation,
@@ -6536,6 +6842,15 @@ class PetController:
         )
         if proactive_battery_claim_violates_receipt(clean, fresh_receipt):
             state.suppress_initiative("unverified_or_contradictory_battery_claim")
+            return None
+        has_verified_motion = (
+            isinstance(fresh_receipt, Mapping)
+            and fresh_receipt.get("physical_action_verified") is True
+        )
+        if proactive_unverified_action_claim(
+            clean, has_verified_motion_receipt=has_verified_motion,
+        ):
+            state.suppress_initiative("unverified_physical_action_claim")
             return None
         now = time.monotonic()
         claim_grant = PetController._build_proactive_claim_grant(
@@ -6759,6 +7074,9 @@ class PetController:
         state: PetState,
         *,
         offered_at: float,
+        offered_quiet_revision: int | None = None,
+        offered_deep_focus_revision: int | None = None,
+        offered_job_revision: tuple[tuple[str, str, str], ...] | None = None,
         camera_derived: bool,
         camera_generation: int | None,
         non_focus_exempt: bool,
@@ -6766,10 +7084,25 @@ class PetController:
         """Return pre-context suppression reason if quiet, focus, or camera already changed."""
         if self._quiet_hours_active():
             return "scheduled_quiet_hours"
-        if offered_at < state.quiet_changed_at:
+        if self._timed_quiet_active():
+            return "timed_quiet_active"
+        if (offered_at < state.quiet_changed_at
+                or (offered_quiet_revision is not None
+                    and state.quiet_revision != offered_quiet_revision)):
             return "quiet_transition_superseded_event"
-        if non_focus_exempt and (state.deep_focus or offered_at < state.deep_focus_changed_at):
+        if non_focus_exempt and (
+            state.deep_focus
+            or offered_at < state.deep_focus_changed_at
+            or (offered_deep_focus_revision is not None
+                and state.deep_focus_revision != offered_deep_focus_revision)
+        ):
             return "deep_focus_active"
+        if (
+            non_focus_exempt
+            and offered_job_revision is not None
+            and self._coordinator_jobs_snapshot(robot_id) != offered_job_revision
+        ):
+            return "coordinator_job_changed"
         if non_focus_exempt and (reason := self._receptivity_veto(state, time.monotonic())):
             return reason
         if camera_derived and not self._camera_generation_current(robot_id, camera_generation):
@@ -6784,6 +7117,9 @@ class PetController:
         generation: int,
         offered_at: float,
         offered_continuous_at: float | None = None,
+        offered_quiet_revision: int | None = None,
+        offered_deep_focus_revision: int | None = None,
+        offered_job_revision: tuple[tuple[str, str, str], ...] | None = None,
         scheduled_activity: bool,
         non_focus_exempt: bool,
         grants: _ProactiveGrants,
@@ -6849,6 +7185,10 @@ class PetController:
                 )
                 and not (non_focus_exempt and (
                     state.deep_focus or offered_at < state.deep_focus_changed_at
+                    or (offered_deep_focus_revision is not None
+                        and state.deep_focus_revision != offered_deep_focus_revision)
+                    or (offered_job_revision is not None
+                        and self._coordinator_jobs_snapshot(robot_id) != offered_job_revision)
                     or self._receptivity_veto(state, now) is not None
                     or self.proactive_bids.blocked_reason(robot_id, change_kind, now) is not None
                 ))
@@ -6857,6 +7197,8 @@ class PetController:
                     and not state.last_battery_low
                 ))
                 and offered_at >= state.quiet_changed_at
+                and (offered_quiet_revision is None
+                     or state.quiet_revision == offered_quiet_revision)
                 and state.generation == generation
                 and ok and (not private_memory_allowed
                             or self.settings.voice_memory_tools_enabled)
@@ -6890,8 +7232,12 @@ class PetController:
         evidence: ProactiveEvidence,
         offered_at: float,
         offered_continuous_at: float | None = None,
+        offered_quiet_revision: int | None = None,
+        offered_deep_focus_revision: int | None = None,
         social_peer_id: str,
         social_peer_generation: int | None,
+        social_peer_quiet_revision: int | None = None,
+        social_peer_deep_focus_revision: int | None = None,
         camera_derived: bool,
         camera_generation: int | None,
         permitted: Callable[[], bool],
@@ -6954,8 +7300,12 @@ class PetController:
         await self._speak_social(
             robot_id, change, generation, offered_at=offered_at,
             offered_continuous_at=offered_continuous_at,
+            offered_quiet_revision=offered_quiet_revision,
+            offered_deep_focus_revision=offered_deep_focus_revision,
             social_peer_id=social_peer_id,
             social_peer_generation=social_peer_generation,
+            social_peer_quiet_revision=social_peer_quiet_revision,
+            social_peer_deep_focus_revision=social_peer_deep_focus_revision,
             camera_derived=camera_derived,
             camera_consent_generation=camera_grant,
             camera_episode_id=camera_episode_id,
@@ -6997,6 +7347,9 @@ class PetController:
         evidence: ProactiveEvidence,
         offered_at: float,
         offered_continuous_at: float | None = None,
+        offered_quiet_revision: int | None = None,
+        offered_deep_focus_revision: int | None = None,
+        offered_job_revision: tuple[tuple[str, str, str], ...] | None = None,
         scheduled_activity: bool,
         non_focus_exempt: bool,
         recent_memory: Any,
@@ -7066,6 +7419,9 @@ class PetController:
             clean = PetController._validate_proactive_candidate_before_tts(
                 self, robot_id, state, text, change=change, generation=generation,
                 offered_at=offered_at, offered_continuous_at=offered_continuous_at,
+                offered_quiet_revision=offered_quiet_revision,
+                offered_deep_focus_revision=offered_deep_focus_revision,
+                offered_job_revision=offered_job_revision,
                 recent_memory=recent_memory, grants=grants,
                 private_memory_allowed=private_memory_allowed,
                 live_context_used=live_context_used, room_context_used=room_context_used,
@@ -7125,7 +7481,13 @@ class PetController:
     async def _speak(
         self, robot_id: str, change: SceneChange, generation: int, *, offered_at: float,
         social_peer_id: str | None = None, offered_continuous_at: float | None = None,
-        offered_turn_gen: int | None = None, social_peer_generation: int | None = None,
+        offered_turn_gen: int | None = None,
+        offered_quiet_revision: int | None = None,
+        offered_deep_focus_revision: int | None = None,
+        offered_job_revision: tuple[tuple[str, str, str], ...] | None = None,
+        social_peer_generation: int | None = None,
+        social_peer_quiet_revision: int | None = None,
+        social_peer_deep_focus_revision: int | None = None,
         sharing_grant: int | None = None, social_grant: int | None = None,
         receptivity_epoch: int | None = None,
         camera_derived: bool = False, camera_consent_generation: int | None = None,
@@ -7148,12 +7510,22 @@ class PetController:
         )
         if receptivity_epoch is None:
             receptivity_epoch = state.receptivity_epoch
+        if offered_quiet_revision is None:
+            offered_quiet_revision = state.quiet_revision
+        if offered_deep_focus_revision is None:
+            offered_deep_focus_revision = state.deep_focus_revision
+        if offered_job_revision is None:
+            offered_job_revision = self._coordinator_jobs_snapshot(robot_id)
         try:
             if non_focus_exempt and receptivity_epoch != state.receptivity_epoch:
                 state.suppress_initiative("receptivity_superseded")
                 return
             precheck = PetController._proactive_precheck_reason(
-                self, robot_id, state, offered_at=offered_at, camera_derived=camera_derived,
+                self, robot_id, state, offered_at=offered_at,
+                offered_quiet_revision=offered_quiet_revision,
+                offered_deep_focus_revision=offered_deep_focus_revision,
+                offered_job_revision=offered_job_revision,
+                camera_derived=camera_derived,
                 camera_generation=camera_generation, non_focus_exempt=non_focus_exempt,
             )
             if precheck is not None:
@@ -7174,7 +7546,11 @@ class PetController:
                 return
             permitted = PetController._make_speech_context_permitted(
                 self, robot_id, state, generation=generation, offered_at=offered_at,
-                offered_continuous_at=offered_continuous_at, scheduled_activity=scheduled_activity,
+                offered_continuous_at=offered_continuous_at,
+                offered_quiet_revision=offered_quiet_revision,
+                offered_deep_focus_revision=offered_deep_focus_revision,
+                offered_job_revision=offered_job_revision,
+                scheduled_activity=scheduled_activity,
                 non_focus_exempt=non_focus_exempt, grants=grants,
                 private_memory_allowed=mem_allowed, live_context_used=live_ctx,
                 room_context_used=room_ctx, camera_derived=camera_derived,
@@ -7191,8 +7567,14 @@ class PetController:
                 await PetController._dispatch_social_proactive_turn(
                     self, robot_id, change, context, generation, evidence=evidence,
                     offered_at=offered_at,
-                    offered_continuous_at=offered_continuous_at, social_peer_id=social_peer_id,
-                    social_peer_generation=social_peer_generation, camera_derived=camera_derived,
+                    offered_continuous_at=offered_continuous_at,
+                    offered_quiet_revision=offered_quiet_revision,
+                    offered_deep_focus_revision=offered_deep_focus_revision,
+                    social_peer_id=social_peer_id,
+                    social_peer_generation=social_peer_generation,
+                    social_peer_quiet_revision=social_peer_quiet_revision,
+                    social_peer_deep_focus_revision=social_peer_deep_focus_revision,
+                    camera_derived=camera_derived,
                     camera_episode_id=camera_episode_id, vision_epoch=vision_epoch,
                     camera_generation=camera_generation, permitted=permitted,
                     newer_human_turn=newer_human_turn, person_cue_fallback=person_cue_fallback,
@@ -7203,7 +7585,11 @@ class PetController:
             await PetController._dispatch_single_proactive_turn(
                 self, robot_id, state, robot, change, context, generation, evidence=evidence,
                 offered_at=offered_at,
-                offered_continuous_at=offered_continuous_at, scheduled_activity=scheduled_activity,
+                offered_continuous_at=offered_continuous_at,
+                offered_quiet_revision=offered_quiet_revision,
+                offered_deep_focus_revision=offered_deep_focus_revision,
+                offered_job_revision=offered_job_revision,
+                scheduled_activity=scheduled_activity,
                 non_focus_exempt=non_focus_exempt, recent_memory=recent, grants=grants,
                 private_memory_allowed=mem_allowed, live_context_used=live_ctx,
                 room_context_used=room_ctx, camera_derived=camera_derived,
