@@ -952,3 +952,72 @@ def test_archived_manifest_mismatch_and_print_recipe_binding(tmp_path):
             ),
             require_print_receipt=True,
         )
+
+
+def test_ledger_rejects_missing_declared_archive_unless_zero_attempt(tmp_path):
+    # #1041: declared archived run_ids absent from CSV fail closed.
+    import argparse
+
+    check_trials = _load_check_trials()
+    rows = _real_run_rows(
+        run_id="run-a5-002", assembly_id="pet1-revB",
+        firmware="wroom-rev2", calibration="jaw-cal-2",
+        trial_date="2026-11-25", key_successes=9, candy_successes=10,
+    )
+    selector = {
+        "schema_version": 1, "robot_id": "robot-01",
+        "run_id": "run-a5-002", "assembly_id": "pet1-revB",
+        "firmware": "wroom-rev2", "calibration": "jaw-cal-2",
+        "trials_csv_sha256": "<CURRENT_CSV_SHA>",
+        "manifest_path": "docs/records/runs/run-a5-002.json",
+        "archived_runs": [{
+            "run_id": "run-a5-001", "assembly_id": "pet1-revA",
+            "manifest_path": "docs/records/runs/run-a5-001.json",
+        }],
+    }
+    manifests = {
+        "run-a5-001.json": _run_manifest(
+            run_id="run-a5-001", assembly_id="pet1-revA",
+            firmware="wroom-rev1", calibration="jaw-cal-1",
+            csv_sha256="a" * 64,
+        ),
+        "run-a5-002.json": _run_manifest(
+            run_id="run-a5-002", assembly_id="pet1-revB",
+            firmware="wroom-rev2", calibration="jaw-cal-2",
+            csv_sha256="<CURRENT_CSV_SHA>", acceptance_state="bench_passed",
+        ),
+    }
+    missing_dir = tmp_path / "missing_archive"
+    _write_multi_run_ledger(
+        missing_dir, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector=selector, manifests=manifests, summary={"robot_id": "robot-01"},
+    )
+    with pytest.raises(ValueError, match="missing from CSV"):
+        ledger.validate_canonical_ledger(missing_dir, check_trials.summarize)
+
+    selector["archived_runs"][0]["zero_attempt_archive"] = True
+    selector["manifest_path"] = None
+    ok_dir = tmp_path / "zero_attempt_archive"
+    csv_path, csv_sha = _write_multi_run_ledger(
+        ok_dir, rows=rows, headers=ledger.RUN_COLUMNS,
+        selector=selector, manifests=manifests, summary={"robot_id": "robot-01"},
+    )
+    ok_summary = check_trials.summarize(
+        rows, "robot-01", run_id="run-a5-002", assembly_id="pet1-revB", csv_sha256=csv_sha,
+    )
+    ok_summary["run_id"] = "run-a5-002"
+    ok_summary["physical_trial_count"] = len(rows)
+    (ok_dir / "docs/records/reports/physical-summary.json").write_text(
+        json.dumps(ok_summary), encoding="utf-8",
+    )
+    assert ledger.validate_canonical_ledger(ok_dir, check_trials.summarize) == len(rows)
+
+    # #884: canonical robot-01 CLI rejects an explicit --current-run overriding the selector.
+    override_sel = ok_dir / "override-selector.json"
+    override_sel.write_text(json.dumps(selector), encoding="utf-8")
+    ns = argparse.Namespace(
+        file=csv_path, config=None, robot="robot-01",
+        run_manifest=None, current_run=override_sel,
+    )
+    with pytest.raises(ValueError, match="commissioned canonical selector path"):
+        check_trials._score_inputs(ns, csv_path)

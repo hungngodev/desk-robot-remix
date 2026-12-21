@@ -259,6 +259,19 @@ def evaluate(model: str, demand: dict, *, tray_mm=None,
     ntc = src.get("ntc")
     if ntc != "10k":
         reasons.append("pack_ntc_10k_not_fitted_in_exact_variant")
+    ntc_curve = src.get("ntc_curve")
+    has_ntc_curve = isinstance(ntc_curve, dict) and (
+        type(ntc_curve.get("r25_ohm")) in (int, float)
+        and ntc_curve.get("r25_ohm") == 10000
+        and type(ntc_curve.get("b25_85_k")) in (int, float)
+        and 3000 <= ntc_curve.get("b25_85_k") <= 4500
+        and type(ntc_curve.get("tolerance_pct")) in (int, float)
+        and 0 < ntc_curve.get("tolerance_pct") <= 5
+        and isinstance(ntc_curve.get("part_id"), str)
+        and bool(ntc_curve.get("part_id").strip())
+    )
+    if ntc == "10k" and not has_ntc_curve:
+        reasons.append("pack_ntc_curve_or_tolerance_unknown")
     if model == "THOR-18650-1S2P-5200":
         reasons.append("bare_cell_envelope_not_complete_protected_pack")
         reasons.append("pcm_current_limit_and_connector_configuration_unselected")

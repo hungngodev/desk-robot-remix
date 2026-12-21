@@ -818,3 +818,24 @@ def test_private_dock_candidate_requires_schema_version(tmp_path, version):
     with pytest.raises(ValueError, match="schema_version"):
         fitter().write_private_dock_candidate(target, candidate)
     assert not target.exists()
+
+
+def test_dock_symlink_errors_guide_macos_physical_paths(tmp_path):
+    # #1146: symlink rejection errors mention /private/var guidance.
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real_dir)
+    with pytest.raises(ValueError, match="/private/var"):
+        fitter().calibrate_images(
+            link, columns=7, rows=5, square_mm=20.0, tag_side_mm=16.0, marker_id=0,
+            target_distance_mm=150.0, camera_sensor_pid="OV3660",
+        )
+    mod_cap = importlib.util.spec_from_file_location(
+        "capture_dock_checkerboard",
+        Path(__file__).resolve().parents[1] / "scripts/capture_dock_checkerboard.py",
+    )
+    cap = importlib.util.module_from_spec(mod_cap)
+    mod_cap.loader.exec_module(cap)
+    with pytest.raises(ValueError, match="/private/var"):
+        cap._reject_private_output_symlink_ancestors(link / "out")

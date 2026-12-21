@@ -439,13 +439,13 @@ def _score_inputs(args: argparse.Namespace, default_trials: Path) -> dict:
         )
     canonical_selector = default_trials.parent / "physical-current-run.json"
     selector_path = args.current_run
-    if (
-        selector_path is None
-        and canonical
-        and args.robot == "robot-01"
-        and canonical_selector.exists()
-    ):
-        selector_path = canonical_selector
+    if canonical and args.robot == "robot-01" and canonical_selector.exists():
+        if selector_path is None:
+            selector_path = canonical_selector
+        elif selector_path.resolve() != canonical_selector.resolve():
+            raise ValueError(
+                "Explicit --current-run must match the commissioned canonical selector path"
+            )
     with io.TextIOWrapper(io.BytesIO(raw_bytes), encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream, strict=True)
         headers = reader.fieldnames

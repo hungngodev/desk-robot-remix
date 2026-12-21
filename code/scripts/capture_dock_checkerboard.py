@@ -27,7 +27,10 @@ def _reject_private_output_symlink_ancestors(folder: Path) -> None:
     # even though the filesystem traverses that symlink before `..`.
     absolute = folder.absolute()
     if any(parent.is_symlink() for parent in absolute.parents):
-        raise ValueError("Private checkerboard output has a symlink ancestor")
+        raise ValueError(
+            "Private checkerboard output has a symlink ancestor "
+            "(on macOS, pass the physical path such as /private/var/... instead of /var/...)"
+        )
 
 
 def _open_new_private_folder(folder: Path) -> tuple[int, int]:

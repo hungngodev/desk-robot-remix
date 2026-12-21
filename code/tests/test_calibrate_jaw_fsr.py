@@ -450,3 +450,30 @@ async def test_jaw_cli_clears_prior_pickup_floor_clearance(tmp_path, monkeypatch
     assert "pickup_floor_clearance_mm" not in candidate_raw
     candidate_raw["measured"] = True
     assert not Calibration.model_validate(candidate_raw).has_pickup_floor_clearance()
+
+
+@pytest.mark.asyncio
+async def test_jaw_fsr_rejects_mismatched_robot_owner_before_prompt(tmp_path, monkeypatch):
+    # #424: mismatched source robot_id fails before any prompt or capture.
+    import json
+
+    source = tmp_path / "robot02.json"
+    source.write_text(json.dumps({
+        "robot_id": "robot-02",
+        "measured": False,
+        "simulation_only": False,
+        "image_width": 320,
+        "image_height": 240,
+        "pixel_points": [[20, 120], [300, 120], [300, 220], [20, 220]],
+        "ground_points_mm": [[-100, 50], [100, 50], [100, 150], [-100, 150]],
+        "work_area_mm": [-100, 50, 100, 150],
+        "grip_ground_mm": [0, 75],
+        "lifted_roi_px": [120, 30, 200, 90],
+    }), encoding="utf-8")
+    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "x" * 24)
+    monkeypatch.setattr("sys.argv", [
+        "calibrate_jaw_fsr.py", "--robot", "robot-01", "--calibration", str(source),
+    ])
+    monkeypatch.setattr("builtins.input", lambda *_a: pytest.fail("must not prompt"))
+    with pytest.raises(ValueError, match="does not match --robot"):
+        await jaw.main()

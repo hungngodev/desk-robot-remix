@@ -66,6 +66,8 @@ def save_private_trial_rows(output: Path, rows: list[dict]) -> None:
         json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n"
         for row in rows
     )
+    if len(payload.encode("utf-8")) > 300000:
+        raise ValueError("Oversized handling trial log")
     parent = output.parent
     # O_NOFOLLOW on the *file* alone cannot stop an output directory being
     # replaced by a symlink. Bind every write and cleanup to a directory fd.
