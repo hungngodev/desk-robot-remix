@@ -286,6 +286,11 @@ def test_native_activity_context_includes_navigation(state):
         job.state = terminal
         assert _active_robot_activity(jobs, "pet-one") == ""
 
+    # Terminal STOP can be pending while the coordinator still owns the running job.
+    job.state = "running"
+    job._terminal_stop = "pending"
+    assert _active_robot_activity(jobs, "pet-one") == ""
+
 
 def test_native_startup_context_rejects_live_consent_revoke_during_memory_read(settings):
     """Revoking live consent during native SQLite retrieval cannot leak facts."""
