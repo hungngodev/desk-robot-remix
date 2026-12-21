@@ -134,6 +134,7 @@ async def _send_checked_tts_stop(
     pre_check=None,
     on_before_send=None,
     mark_stopped: bool = False,
+    flush_generation: int | None = None,
 ) -> bool:
     """Flush queued head decoder audio only while holding the device send lock."""
     async with lock:
@@ -145,10 +146,13 @@ async def _send_checked_tts_stop(
             raise RuntimeError(before_error)
         if on_before_send is not None:
             on_before_send()
-        await conn.websocket.send(json.dumps({
+        payload: dict[str, object] = {
             "type": "tts", "state": "stop", "flush": True,
             "session_id": conn.session_id,
-        }))
+        }
+        if type(flush_generation) is int and flush_generation >= 1:
+            payload["flush_generation"] = flush_generation
+        await conn.websocket.send(json.dumps(payload))
         if connections.get(device_id) is not conn:
             raise RuntimeError(after_error)
         if mark_stopped:
@@ -714,6 +718,12 @@ class NativeOmniSession:
         # Distinct from operator quiet: a lost fleet VAD channel cannot
         # permit even a direct native reply until Mac health is restored.
         self._monitor_lost = False
+        self._body_safety_active = False
+        self._body_safety_ready = True
+        self._body_safety_generation: int | None = None
+        self._last_input_discontinuity_seq = 0
+        self._last_input_capture_generation = 0
+        self.input_discontinuities_received = 0
         # Monotonic policy-epoch fence separating context grants from preemption.
         self._policy_revision = 0
         self._last_human_speech_at = float("-inf")
@@ -1354,6 +1364,13 @@ class NativeOmniSession:
                     self._monitor_lost = (
                         data.get("voice_monitor_ready") is not True
                     )
+                    if "body_safety_active" in data or "body_safety_ready" in data:
+                        self._body_safety_active = data.get("body_safety_active", True) is True
+                        self._body_safety_ready = data.get("body_safety_ready", False) is True
+                        gen = data.get("body_safety_generation")
+                        self._body_safety_generation = (
+                            gen if type(gen) is int and gen >= 0 else None
+                        )
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             return
 
@@ -1708,6 +1725,13 @@ class NativeOmniSession:
                             and type(data["pet_quiet"]) is not bool)
                         or (data.get("pet_autonomy_enabled") is not None
                             and type(data["pet_autonomy_enabled"]) is not bool)
+                        or (data.get("body_safety_active") is not None
+                            and type(data["body_safety_active"]) is not bool)
+                        or (data.get("body_safety_ready") is not None
+                            and type(data["body_safety_ready"]) is not bool)
+                        or (data.get("body_safety_generation") is not None
+                            and (type(data["body_safety_generation"]) is not int
+                                 or data["body_safety_generation"] < 0))
                         or type(data.get("voice_monitor_ready")) is not bool):
                     self.native_context_errors += 1
                     continue
@@ -1729,6 +1753,16 @@ class NativeOmniSession:
                     data.get("pet_autonomy_enabled", False)
                     and not new_monitor_lost
                 )
+                has_body_safety = "body_safety_active" in data or "body_safety_ready" in data
+                new_safety_active = (
+                    data.get("body_safety_active", True) is True
+                    if has_body_safety else self._body_safety_active
+                )
+                new_safety_ready = (
+                    data.get("body_safety_ready", False) is True
+                    if has_body_safety else self._body_safety_ready
+                )
+                new_safety_gen = data.get("body_safety_generation")
                 if stale_policy:
                     # Superseded responses may still fail closed if restrictive,
                     # but must never restore quiet/autonomy/monitor permission.
@@ -1739,11 +1773,24 @@ class NativeOmniSession:
                         self._pet_quiet = True
                     if not new_autonomy:
                         self._pet_autonomy_enabled = False
+                    if has_body_safety:
+                        if new_safety_active:
+                            self._body_safety_active = True
+                        if not new_safety_ready:
+                            self._body_safety_ready = False
                 else:
                     self._last_authenticated_mac_at = time.monotonic()
                     self._pet_quiet = new_quiet
                     self._monitor_lost = new_monitor_lost
                     self._pet_autonomy_enabled = new_autonomy
+                    if has_body_safety:
+                        self._body_safety_active = new_safety_active
+                        self._body_safety_ready = new_safety_ready
+                        self._body_safety_generation = (
+                            new_safety_gen
+                            if type(new_safety_gen) is int and new_safety_gen >= 0
+                            else None
+                        )
                 # Model instruction updates may be impossible; the audio
                 # permissions must still change in the existing Python
                 # speaker, independent of Stage 0 KV support.
@@ -3558,6 +3605,9 @@ class NativeOmniSession:
                 robot_speaking=bool(
                     getattr(self.conn, "client_is_speaking", False)
                 ),
+                safety_active=bool(
+                    self._body_safety_active or not self._body_safety_ready
+                ),
                 connection_current=(
                     bridge.connections.get(self.device) is self.conn
                 ),
@@ -4011,7 +4061,8 @@ class NativeOmniSession:
                             and self._head_playback_current(generation)):
                         message["desk_playback_id"] = playback.playback_id
                     await asyncio.wait_for(
-                        self.conn.websocket.send(json.dumps(message)), timeout=0.4,
+                        self.conn.websocket.send(json.dumps(message)),
+                        timeout=_URGENT_FLUSH_TIMEOUT_S if state == "stop" else 0.4,
                     )
                     if bridge.connections.get(self.device) is not self.conn:
                         # Sending to the old socket does not stop the new head.
@@ -4184,11 +4235,25 @@ class NativeOmniSession:
         if self._user_was_talking:
             self._camera_wakeup.set()
 
-    async def _invalidate_head_first(self, *, force_flush: bool = False) -> tuple[dict, ...]:
+    async def _invalidate_head_first(
+        self,
+        *,
+        force_flush: bool = False,
+        flush_generation: int | None = None,
+        deadline: float | None = None,
+    ) -> tuple[dict, ...]:
         self._invalidate_local_head()
-        return await self._interrupt_wire_and_flush(force_flush=force_flush)
+        return await self._interrupt_wire_and_flush(
+            force_flush=force_flush, flush_generation=flush_generation, deadline=deadline,
+        )
 
-    async def _interrupt_wire_and_flush(self, *, force_flush: bool = False) -> tuple[dict, ...]:
+    async def _interrupt_wire_and_flush(
+        self,
+        *,
+        force_flush: bool = False,
+        flush_generation: int | None = None,
+        deadline: float | None = None,
+    ) -> tuple[dict, ...]:
         """A broken retirement ledger must never skip the urgent head STOP."""
         try:
             events = self.wire.interrupt()  # even without a connected backend
@@ -4196,13 +4261,18 @@ class NativeOmniSession:
             # Keep the failed local owner fenced even if the socket send
             # succeeds: bookkeeping did not establish safe retirement.
             self._peer_flush = None
-            await flush_head(self, force=True, retain_uncertain=True)
+            await flush_head(
+                self, force=True, retain_uncertain=True,
+                flush_generation=flush_generation, deadline=deadline,
+            )
             raise
         # Match both a same-loop burst and a later edge during this exact
         # worker's STOP. Its local invalidation and wire epochs just advanced.
         if self._peer_flush is not None and self._peer_flush[0] is asyncio.current_task():
             self._peer_flush = (self._peer_flush[0], self._peer_flush_key())
-        await flush_head(self, force=force_flush)
+        await flush_head(
+            self, force=force_flush, flush_generation=flush_generation, deadline=deadline,
+        )
         return events
 
     async def _cancel_remote(self, events: tuple[dict, ...]) -> None:
@@ -4227,7 +4297,9 @@ class NativeOmniSession:
         task.add_done_callback(self._pending_cancels.discard)
         return task
 
-    async def barge(self) -> None:
+    async def barge(
+        self, *, flush_generation: int | None = None, deadline: float | None = None,
+    ) -> None:
         """The actual XIAO gets its flush before remote model cancellation."""
         # A false host speaking flag is not proof that the head has drained.
         self._cancel_overlap_timer()
@@ -4245,7 +4317,9 @@ class NativeOmniSession:
             scheduler.cancel_turn(
                 self.robot, older_than_or_equal_turn=self._readonly_turn,
             )
-        events = await self._invalidate_head_first(force_flush=True)
+        events = await self._invalidate_head_first(
+            force_flush=True, flush_generation=flush_generation, deadline=deadline,
+        )
         await self._cancel_remote(events)
 
     async def _run_model_receiver(self) -> None:
@@ -4479,15 +4553,18 @@ def _external_device_send_lock(conn) -> asyncio.Lock:
     return _physical_device_send_locks.setdefault(conn.device_id, asyncio.Lock())
 
 
-async def send_external_urgent_stop(conn) -> None:
-    """Send human VAD STOP AFTER any currently transmitting Opus packet.
-
-    A direct bridge WebSocket STOP could overtake a packet already inside
-    send_external_opus. Both must share the very same physical XIAO send
-    lock, even before a native inference session exists.
-    """
+async def send_external_urgent_stop(
+    conn,
+    *,
+    flush_generation: int | None = None,
+    deadline: float | None = None,
+) -> None:
+    """Urgent STOP path serialized with Mac Opus packets under one shared deadline."""
     global _output_owner, _output_owner_unverified
     import desk_robot_bridge as bridge
+    effective_deadline = (
+        time.monotonic() + _URGENT_FLUSH_TIMEOUT_S if deadline is None else deadline
+    )
     async def protected_stop():
         await _send_checked_tts_stop(
             _external_device_send_lock(conn),
@@ -4496,9 +4573,11 @@ async def send_external_urgent_stop(conn) -> None:
             getattr(conn, "device_id", None),
             before_error="Urgent STOP has no current authenticated head",
             after_error="Head replaced during urgent STOP",
+            flush_generation=flush_generation,
         )
     try:
-        await asyncio.wait_for(protected_stop(), timeout=0.4)
+        remaining = max(0.0, effective_deadline - time.monotonic())
+        await asyncio.wait_for(protected_stop(), timeout=remaining)
     except (Exception, asyncio.CancelledError):
         # A socket timeout or an interrupt cancelled while another Opus
         # owns the lock is NOT evidence that the decoder is silent. Retain
@@ -4765,7 +4844,8 @@ async def claim_speaker(
     session: NativeOmniSession, *, passive: bool = False,
 ) -> bool:
     """One native speaker owner; passive starts also share the fleet budget."""
-    global _output_owner
+    global _output_owner, _external_speaker_owner, _external_speaker_connection
+    global _external_speaker_passive
     import desk_robot_bridge as bridge
     async with _speaker_handoff_lock:
         async with _output_owner_lock:
@@ -4773,6 +4853,33 @@ async def claim_speaker(
                 # Reusing the same device ID is not physical STOP evidence.
                 # The reconnect path must flush the new authenticated head.
                 return False
+            if (not passive
+                    and not bridge.human_speech_active()
+                    and not bridge.lease_stopping):
+                # #1034: retire an idle passive Mac reservation before transmission
+                # starts so pending native P2 work keeps its turn generation.
+                ext_conn = _external_speaker_connection
+                if (
+                    _external_speaker_owner is not None
+                    and _external_speaker_passive
+                    and ext_conn is not None
+                    and not getattr(ext_conn, "client_is_speaking", False)
+                    and not getattr(bridge, "lease_transmission_started", False)
+                    and not _external_device_send_lock(ext_conn).locked()
+                ):
+                    ext_session = _sessions.get(_external_speaker_owner)
+                    if ext_session is not None and ext_session.conn is ext_conn:
+                        ext_session._external_speech_active = False
+                    _external_speaker_owner = None
+                    _external_speaker_connection = None
+                    _external_speaker_passive = False
+                retire_idle = getattr(bridge, "retire_idle_passive_lease", None)
+                if (
+                    callable(retire_idle)
+                    and bridge.lease_ids
+                    and getattr(bridge, "lease_passive", False)
+                ):
+                    retire_idle()
             if (bridge.human_speech_active()
                     or _external_speaker_owner is not None
                     or bridge.lease_stopping
@@ -4835,7 +4942,12 @@ async def claim_speaker(
 
 
 async def flush_head(
-    session: NativeOmniSession, *, force: bool = False, retain_uncertain: bool = False,
+    session: NativeOmniSession,
+    *,
+    force: bool = False,
+    retain_uncertain: bool = False,
+    flush_generation: int | None = None,
+    deadline: float | None = None,
 ) -> None:
     """Bound urgent XIAO STOP; preserve fleet ownership on uncertain delivery."""
     global _output_owner, _output_owner_unverified, _stop_trace_record_failures
@@ -4843,6 +4955,9 @@ async def flush_head(
         return
     import desk_robot_bridge as bridge
     enqueued_at = time.monotonic()
+    effective_deadline = (
+        enqueued_at + _URGENT_FLUSH_TIMEOUT_S if deadline is None else deadline
+    )
     turn_gen = session._readonly_turn
     playback = getattr(session, "_head_playback", None)
     playback_gen = playback.generation if playback is not None else None
@@ -4858,12 +4973,13 @@ async def flush_head(
                 before_error="Physical head replaced before urgent STOP",
                 after_error="Physical head replaced during urgent STOP",
                 mark_stopped=True,
+                flush_generation=flush_generation,
             )
 
         # Bound BOTH waiting on a prior Opus packet's send lock and the STOP
-        # send itself within the 120 ms digital barge-in target.
+        # send itself within the shared local STOP deadline.
         await asyncio.wait_for(
-            stop_under_device_lock(), timeout=_URGENT_FLUSH_TIMEOUT_S,
+            stop_under_device_lock(), timeout=max(0.0, effective_deadline - time.monotonic()),
         )
         sent_at = time.monotonic()
         async with _output_owner_lock:
@@ -5018,10 +5134,13 @@ async def _finish_peer_stops(peers, attempts, external, external_device) -> None
     # whole fleet wait instead of holding the human's interrupt callback
     # indefinitely. Timed-out peers retain their speaker lease: cancellation
     # of a Python task is never proof that a decoder stopped.
+    deadline = time.monotonic() + _URGENT_FLUSH_TIMEOUT_S
     done: set[asyncio.Task] = set()
     try:
         if attempts:
-            done, _ = await asyncio.wait(attempts, timeout=0.4)
+            done, _ = await asyncio.wait(
+                attempts, timeout=max(0.0, deadline - time.monotonic()),
+            )
     finally:
         for task in attempts:
             if not task.done():
@@ -5062,7 +5181,9 @@ async def _finish_peer_stops(peers, attempts, external, external_device) -> None
 
             # A hung Opus writer could hold this same send lock. Bound lock
             # admission AND STOP transport as one urgent operation.
-            await asyncio.wait_for(stop_external_head(), timeout=0.4)
+            await asyncio.wait_for(
+                stop_external_head(), timeout=max(0.0, deadline - time.monotonic()),
+            )
         except (Exception, asyncio.CancelledError) as exc:
             external_stop_failed = True
             # Human VAD must not wait for a wedged Mac speaker transport.
@@ -5095,7 +5216,9 @@ async def _finish_peer_stops(peers, attempts, external, external_device) -> None
                         after_error="Head replaced during fleet STOP",
                     )
 
-                await asyncio.wait_for(stop_uncertain_head(), timeout=0.4)
+                await asyncio.wait_for(
+                    stop_uncertain_head(), timeout=max(0.0, deadline - time.monotonic()),
+                )
             except Exception:
                 # A stalled send, disconnect or reconnect is not a decoder
                 # acknowledgement. Keep the entire fleet floor blocked.
@@ -5254,6 +5377,67 @@ def route_audio(conn, pcm_frame: bytes, have_voice: bool) -> bool:
     return True
 
 
+def accept_input_discontinuity_event(session: NativeOmniSession, event: dict) -> bool:
+    """Validate and retire damaged input utterance/pre-roll on head loss (#1129)."""
+    session_id = getattr(session.conn, "session_id", None)
+    seq = event.get("seq")
+    cap_gen = event.get("capture_generation")
+    reason = event.get("reason")
+    overflows = event.get("rx_queue_overflows")
+    overflow_bytes = event.get("rx_queue_overflow_bytes")
+    short_reads = event.get("short_input_reads")
+    if (
+        not isinstance(session_id, str)
+        or not session_id
+        or event.get("session_id") != session_id
+        or type(seq) is not int
+        or not 1 <= seq <= 0x1FFFFFFFFFFFFF
+        or seq <= session._last_input_discontinuity_seq
+        or type(cap_gen) is not int
+        or not 1 <= cap_gen <= 0x1FFFFFFFFFFFFF
+        or cap_gen < session._last_input_capture_generation
+        or reason not in {
+            "rx_queue_overflow",
+            "short_input_read",
+            "rx_queue_overflow+short_input_read",
+        }
+        or any(
+            type(value) is not int or not 0 <= value <= 0xFFFFFFFF
+            for value in (overflows, overflow_bytes, short_reads)
+        )
+    ):
+        return False
+    session._last_input_discontinuity_seq = seq
+    session._last_input_capture_generation = cap_gen
+    session.input_discontinuities_received += 1
+    clear_preroll_for_device(session.device, "input_discontinuity")
+    while not session.incoming.empty():
+        try:
+            session.incoming.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+    session._input_generation += 1
+    session._user_was_talking = False
+    session._silent_pcm_ms = 0
+    session._pending_audio_commits.clear()
+    session._clear_overlap_state()
+    session._peer_turn = object()
+    return True
+
+
+def device_input_discontinuity(conn, event: dict) -> bool:
+    """Consume ordered head RX-overflow/short-read loss notification (#1129)."""
+    session = _sessions.get(getattr(conn, "device_id", None))
+    if (
+        session is None
+        or session.conn is not conn
+        or session.closed
+        or not isinstance(event, dict)
+    ):
+        return False
+    return accept_input_discontinuity_event(session, event)
+
+
 def device_i2s_progress(conn, event: dict) -> bool:
     """Consume current digital I2S telemetry from its registered socket."""
     session = _sessions.get(getattr(conn, "device_id", None))
@@ -5263,16 +5447,20 @@ def device_i2s_progress(conn, event: dict) -> bool:
     return session.accept_head_i2s_progress(event)
 
 
-async def on_barge(conn) -> bool:
+async def on_barge(
+    conn, *, flush_generation: int | None = None, deadline: float | None = None,
+) -> bool:
     """Cancel just this output generation, never revoke pet autonomy."""
     session = _sessions.get(getattr(conn, "device_id", None))
     if session is not None and session.conn is conn and not session.closed:
-        await session.barge()
+        await session.barge(flush_generation=flush_generation, deadline=deadline)
         return True
     return False
 
 
-async def suspend_proactive_for_monitor_loss(conn) -> bool:
+async def suspend_proactive_for_monitor_loss(
+    conn, *, flush_generation: int | None = None, deadline: float | None = None,
+) -> bool:
     """Block all native output until an authenticated Mac VAD recovery."""
     session = _sessions.get(getattr(conn, "device_id", None))
     if session is not None and session.conn is conn and not session.closed:
@@ -5282,12 +5470,14 @@ async def suspend_proactive_for_monitor_loss(conn) -> bool:
         scheduler = getattr(session, "_tool_scheduler", None)
         if scheduler is not None:
             scheduler.p0_preempt_robot(session.robot)
-        await session.barge()
+        await session.barge(flush_generation=flush_generation, deadline=deadline)
         return True
     return False
 
 
-async def suspend_proactive_for_operator(conn) -> bool:
+async def suspend_proactive_for_operator(
+    conn, *, flush_generation: int | None = None, deadline: float | None = None,
+) -> bool:
     """Synchronously revoke native initiative before a physical STOP.
 
     The Mac then refreshes the exact persisted quiet/pause policy through
@@ -5303,7 +5493,7 @@ async def suspend_proactive_for_operator(conn) -> bool:
     scheduler = getattr(session, "_tool_scheduler", None)
     if scheduler is not None:
         scheduler.p0_preempt_robot(session.robot)
-    await session.barge()
+    await session.barge(flush_generation=flush_generation, deadline=deadline)
     return True
 
 

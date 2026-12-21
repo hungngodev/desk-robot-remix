@@ -24,6 +24,8 @@ try:
 except ModuleNotFoundError:
     from desk_robot.realtime_omni_protocol import coordinator_base_url
 
+from desk_robot_voice_intents import continuous_monotonic, elapsed_with_sleep
+
 # HTTPX timeouts bound individual network operations, not total elapsed time.
 # Keep these existing route budgets for optional tools; STOP/pickup keep
 # their separate physical acknowledgment and job ownership semantics.
@@ -254,7 +256,7 @@ def _valid_plan_receipt(result):
 
 
 def _valid_visual_receipt(result):
-    return not (
+    if (
         result.get("source") != "authenticated_xiao_camera_and_local_vlm"
         or type(result.get("frames_used")) is not int
         or not 1 <= result["frames_used"] <= 2
@@ -262,7 +264,33 @@ def _valid_visual_receipt(result):
         or not 1 <= len(result["answer"].strip()) <= 2000
         or result.get("motor_authorized") is not False
         or result.get("charging_authorized") is not False
-    )
+    ):
+        return False
+    # Validate dual-clock oldest-frame receipt provenance when emitted (#365).
+    max_age_s = result.get("oldest_frame_max_age_s")
+    if max_age_s is not None and (
+        type(max_age_s) not in (int, float)
+        or not 0.0 < float(max_age_s) <= float(_READONLY_TIMEOUTS["look"])
+    ):
+        return False
+    oldest_mono = result.get("oldest_frame_age_ms")
+    oldest_cont = result.get("oldest_frame_continuous_age_ms")
+    if oldest_mono is not None or oldest_cont is not None:
+        if (
+            type(oldest_mono) not in (int, float)
+            or type(oldest_cont) not in (int, float)
+            or oldest_mono < 0
+            or oldest_cont < 0
+        ):
+            return False
+        limit_ms = (
+            float(max_age_s) * 1000.0
+            if max_age_s is not None
+            else float(_READONLY_TIMEOUTS["look"]) * 1000.0
+        )
+        if max(float(oldest_mono), float(oldest_cont)) > limit_ms:
+            return False
+    return True
 
 
 _MAX_TOOL_RESPONSE_BYTES = 65536
@@ -527,6 +555,11 @@ async def call(conn, route, payload=None):
             or (signal is not None and signal.is_set())
         )
 
+    started_mono = time.monotonic()
+    try:
+        started_cont = continuous_monotonic()
+    except OSError:
+        started_cont = None
     try:
         if readonly:
             signal = (
@@ -564,6 +597,16 @@ async def call(conn, route, payload=None):
     # the job receipt; never expose its old payload to a newer voice turn.
     if turn_superseded:
         return {"_desk_robot_turn_superseded": True}
+    if route == "look" and started_cont is not None:
+        try:
+            now_mono, now_cont = time.monotonic(), continuous_monotonic()
+        except OSError:
+            return {"error": "Visual receipt clock unavailable", "retried": False}
+        elapsed = elapsed_with_sleep(
+            started_mono, started_cont, now_mono=now_mono, now_cont=now_cont,
+        )
+        if elapsed is None or elapsed > _READONLY_TIMEOUTS["look"]:
+            return {"error": "Visual receipt expired across suspend", "retried": False}
     return _format_receipt(response, route, robot, readonly)
 
 

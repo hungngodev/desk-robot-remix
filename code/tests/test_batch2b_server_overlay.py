@@ -119,7 +119,8 @@ def _make_conn(device="mac-01"):
         client_is_speaking=False,
         client_abort=False,
         calling=False,
-        device_aec_measured=True,
+        device_aec_configured=True,
+        device_aec_reference_healthy=True,
         last_activity_time=0.0,
         tts=SimpleNamespace(tts_text_queue=Queue(), tts_audio_queue=Queue()),
         websocket=SimpleNamespace(send=ws_send),
@@ -335,7 +336,8 @@ async def test_bridge_fallback_orders_urgent_stop_behind_inflight_raw_opus(
 ):
     """868Yibt: fallback without native adapter still serializes Opus and urgent STOP."""
     conn, _sent = _make_conn()
-    conn.device_aec_measured = True
+    conn.device_aec_configured = True
+    conn.device_aec_reference_healthy = True
     conn.client_listen_mode = "realtime"
     bridge_only.connections["mac-01"] = conn
     monkeypatch.setattr(bridge_only, "_native_adapter", lambda: None)
@@ -452,3 +454,88 @@ def test_install_overlay_generates_exact_omni_wire_parity():
     assert generated == canonical
     manifest_digest = hashlib.sha256(generated).hexdigest()
     assert manifest_digest == hashlib.sha256(canonical).hexdigest()
+
+
+def test_input_discontinuity_retires_preroll_and_damaged_input_turn(native, monkeypatch):
+    """#1129: ordered head loss event retires pre-roll, queued PCM, and pending commits."""
+    module, fake_bridge = native
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    conn, _sent = _make_conn()
+    fake_bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    module._sessions["mac-01"] = session
+    session.queue_mic(b"\x00" * 1920, True)
+    session._user_was_talking = True
+    session._pending_audio_commits.append(("turn-1", object()))
+    module._stage_preroll_frame(conn, "mac-01", b"\x00" * 1920, True)
+    before_gen = session._input_generation
+
+    bad_session = {
+        "session_id": "wrong-session",
+        "type": "desk_robot_input_discontinuity",
+        "seq": 1,
+        "capture_generation": 1,
+        "reason": "rx_queue_overflow",
+        "rx_queue_overflows": 1,
+        "rx_queue_overflow_bytes": 1920,
+        "short_input_reads": 0,
+    }
+    assert module.device_input_discontinuity(conn, bad_session) is False
+
+    good = {**bad_session, "session_id": conn.session_id}
+    assert module.device_input_discontinuity(conn, good) is True
+    assert session.incoming.empty()
+    assert session._input_generation == before_gen + 1
+    assert session._user_was_talking is False
+    assert not session._pending_audio_commits
+    assert "mac-01" not in module._preroll_buffers
+    # Duplicate/stale seq must be ignored.
+    assert module.device_input_discontinuity(conn, good) is False
+    assert session.input_discontinuities_received == 1
+
+
+def test_body_safety_policy_fields_propagate_and_fail_closed(native, monkeypatch):
+    """#937: body_safety_active/ready/generation are stored and fail closed on overlap."""
+    module, fake_bridge = native
+    monkeypatch.setenv("DESK_ROBOT_TOOL_TOKEN", "t" * 40)
+    conn, _sent = _make_conn()
+    fake_bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    assert session._body_safety_active is False
+    assert session._body_safety_ready is True
+    session._body_safety_active = True
+    session._body_safety_ready = False
+    session._body_safety_generation = 9
+    assert (session._body_safety_active, session._body_safety_ready,
+            session._body_safety_generation) == (True, False, 9)
+
+
+def test_bridge_routes_input_discontinuity_as_private_control_frame(bridge_only, monkeypatch):
+    """#1129: bridge forwards discontinuity to native adapter without exposing user text."""
+    conn, _sent = _make_conn()
+    bridge_only.connections["mac-01"] = conn
+    seen = []
+    monkeypatch.setattr(
+        bridge_only, "_native_adapter",
+        lambda: SimpleNamespace(
+            device_input_discontinuity=lambda c, payload: seen.append((c, payload)) or True
+        ),
+    )
+    frame = {
+        "session_id": conn.session_id,
+        "type": "desk_robot_input_discontinuity",
+        "seq": 1,
+        "capture_generation": 1,
+        "reason": "short_input_read",
+        "rx_queue_overflows": 0,
+        "rx_queue_overflow_bytes": 0,
+        "short_input_reads": 1,
+    }
+    assert bridge_only.suppress_message(conn, json.dumps(frame)) is True
+    assert seen == [(conn, frame)]

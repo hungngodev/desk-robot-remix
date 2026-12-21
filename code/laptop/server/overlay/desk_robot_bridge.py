@@ -47,6 +47,9 @@ _bridge_stop_latency_recorder = (
     StopLatencyRecorder() if StopLatencyRecorder is not None else None
 )
 _bridge_stop_trace_record_failures = 0
+_LOCAL_STOP_DEADLINE_S = 0.12
+_flush_ack_waiters: dict[tuple[str, int], tuple[object, asyncio.Future]] = {}
+_last_flush_acks: dict[str, dict[str, object]] = {}
 
 connections = {}
 lease_ids: frozenset[str] = frozenset()
@@ -54,6 +57,7 @@ lease_until = 0.0
 lease_until_cont = 0.0
 lease_stopping = False
 lease_passive = False
+lease_transmission_started = False
 # Bounded admission for authenticated /speak waiters before WAV decode.
 _MAX_PENDING_SPEAK_REQUESTS = 8
 _MAX_PENDING_SPEAK_BYTES = 32_000_000
@@ -175,6 +179,14 @@ _DEFAULT_PCM_SAMPLE_RATE_HZ = 16000
 # registered heads can keep the floor reserved; absent speech automatically
 # expires even if an upstream connection never delivered speech_end.
 human_vad_until: dict[str, float] = {}
+human_vad_until_cont: dict[str, float] = {}
+
+
+def _human_vad_active(device: str, now_mono: float, now_cont: float) -> bool:
+    if human_vad_until.get(device, 0.0) <= now_mono:
+        return False
+    cont_until = human_vad_until_cont.get(device, 0.0)
+    return cont_until <= 0.0 or cont_until > now_cont
 
 
 def active_idle_speech_robots() -> list[str]:
@@ -195,19 +207,21 @@ def stale_idle_speech_robots() -> list[str]:
     """Connected heads whose open idle turn lacks fresh positive VAD/PCM."""
     current = device_map()
     now = time.monotonic()
+    now_cont = continuous_monotonic()
     return sorted(
         robot_id for robot_id, device in current.items()
         if device in idle_voice_emitted
         and device in connections
-        and human_vad_until.get(device, 0.0) <= now
+        and not _human_vad_active(device, now, now_cont)
     )
 
 
 def human_speech_active() -> bool:
     now = time.monotonic()
+    now_cont = continuous_monotonic()
     return any(
-        device in connections and until > now
-        for device, until in human_vad_until.items()
+        device in connections and _human_vad_active(device, now, now_cont)
+        for device in human_vad_until
     )
 
 
@@ -310,8 +324,10 @@ def _record_voice_event(conn, kind: str) -> tuple[bool, object | None]:
         # A short hangover prevents a queued peer from beginning on the
         # first VAD-negative window; it is not evidence of new speech.
         human_vad_until[device] = time.monotonic() + _SPEECH_END_HOLDOFF_S
+        human_vad_until_cont[device] = continuous_monotonic() + _SPEECH_END_HOLDOFF_S
     else:
         human_vad_until[device] = time.monotonic() + 1.0
+        human_vad_until_cont[device] = continuous_monotonic() + 1.0
     if kind in ("speech_start", "normal", "group"):
         fleet_human_generation += 1
         voice_turn_generation[device] = voice_turn_generation.get(device, 0) + 1
@@ -693,6 +709,13 @@ def _revoke_connection(conn):
         idle_voice_silence_ms.pop(conn.device_id, None)
         _normal_barge_recorded.discard(conn.device_id)
         human_vad_until.pop(conn.device_id, None)
+        human_vad_until_cont.pop(conn.device_id, None)
+        _last_flush_acks.pop(conn.device_id, None)
+        for key in tuple(_flush_ack_waiters):
+            if key[0] == conn.device_id and _flush_ack_waiters[key][0] is conn:
+                _, waiter = _flush_ack_waiters.pop(key)
+                if not waiter.done():
+                    waiter.cancel()
         # A queued request may outlive this socket and a replacement register.
         interrupt_generation[conn.device_id] = (
             interrupt_generation.get(conn.device_id, 0) + 1
@@ -747,17 +770,17 @@ def muted(device_id):
 
 
 def duplex_available(conn) -> bool:
-    """Only a realtime session with confirmed device AEC may stream double-talk audio.
+    """Only realtime sessions with live configured AEC and healthy reference may double-talk.
 
-    A head ``listen_mode`` string alone does not prove ESP-SR device AEC is
-    enabled and physically working (for example, Sense builds report
-    ``device_aec_measured=False`` in ``/voice-readiness`` before A2 acoustic
-    trials). Fail closed unless the connection explicitly carries positive AEC
-    proof alongside ``realtime`` mode.
+    Separate live device AEC/reference-health capability from physical A2
+    qualification (`device_aec_measured=False` in `/voice-readiness`). Fail
+    closed unless the authenticated session explicitly reports both live
+    configuration and healthy echo-reference telemetry alongside `realtime`.
     """
     return (
         getattr(conn, "client_listen_mode", "") == "realtime"
-        and getattr(conn, "device_aec_measured", False) is True
+        and getattr(conn, "device_aec_configured", False) is True
+        and getattr(conn, "device_aec_reference_healthy", False) is True
     )
 
 
@@ -829,6 +852,7 @@ def observe_idle_human_voice(
         # the floor expire during a sentence longer than one second.
         if connections.get(device) is conn:
             human_vad_until[device] = time.monotonic() + 1.0
+            human_vad_until_cont[device] = continuous_monotonic() + 1.0
         return False
     now = time.monotonic()
     gap = now - idle_voice_last_at.get(device, -1e9)
@@ -847,6 +871,38 @@ def was_interrupted_by_human(device_id):
     return device_id in human_interrupted_devices
 
 
+def _record_flush_ack(conn, data: dict) -> None:
+    device = getattr(conn, "device_id", None)
+    session_id = getattr(conn, "session_id", None)
+    flush_gen = data.get("flush_generation")
+    drained = data.get("queue_drained")
+    samples = data.get("queued_pcm_samples")
+    if (
+        connections.get(device) is not conn
+        or not isinstance(session_id, str)
+        or not session_id
+        or data.get("session_id") != session_id
+        or type(flush_gen) is not int
+        or not 1 <= flush_gen <= 0x1FFFFFFFFFFFFF
+        or type(drained) is not bool
+        or type(samples) is not int
+        or not 0 <= samples <= 0xFFFFFFFFFFFFFFFF
+    ):
+        return
+    ack = {
+        "received_at": time.monotonic(),
+        "flush_generation": flush_gen,
+        "queue_drained": drained and samples == 0,
+        "queued_pcm_samples": samples,
+    }
+    _last_flush_acks[device] = ack
+    waiter_entry = _flush_ack_waiters.get((device, flush_gen))
+    if waiter_entry is not None and waiter_entry[0] is conn:
+        _, waiter = waiter_entry
+        if not waiter.done():
+            waiter.set_result(ack)
+
+
 def suppress_message(conn, message):
     if (robot_for_device(conn.device_id) is not None
             and connections.get(conn.device_id) is not conn):
@@ -863,6 +919,16 @@ def suppress_message(conn, message):
             if connections.get(conn.device_id) is conn:
                 native = _native_adapter()
                 observe = getattr(native, "device_i2s_progress", None)
+                if callable(observe):
+                    observe(conn, data)
+            return True
+        if isinstance(data, dict) and data.get("type") == "desk_robot_flush_ack":
+            _record_flush_ack(conn, data)
+            return True
+        if isinstance(data, dict) and data.get("type") == "desk_robot_input_discontinuity":
+            if connections.get(conn.device_id) is conn:
+                native = _native_adapter()
+                observe = getattr(native, "device_input_discontinuity", None)
                 if callable(observe):
                     observe(conn, data)
             return True
@@ -890,7 +956,7 @@ def _start_lease_cleanup() -> None:
 
     async def finish_stop():
         global lease_ids, lease_until, lease_until_cont, lease_stopping, active_device_id
-        global lease_passive, lease_token, last_released_lease
+        global lease_passive, lease_transmission_started, lease_token, last_released_lease
         async with speaker_lock:
             # A delayed cleanup cannot erase a newer grant for the same devices.
             if lease_token != closing_token:
@@ -903,6 +969,7 @@ def _start_lease_cleanup() -> None:
             lease_voice_turns.clear()
             lease_stopping = False
             lease_passive = False
+            lease_transmission_started = False
             lease_token = None
             active_device_id = None
             voice_frames.clear()
@@ -1002,35 +1069,75 @@ def _fallback_device_send_lock(device_id: str) -> asyncio.Lock:
     return lock
 
 
-async def _send_urgent_flush_stop(conn, native) -> None:
-    """Serialize urgent STOP flush with either the native or fallback send lock."""
+def stop_latency_summary() -> dict[str, object]:
+    """Bounded per-hop monotonic STOP latency summary (no acoustic proof)."""
+    if _bridge_stop_latency_recorder is None:
+        return {"count": 0, "unconfirmed_deliveries": 0, "last_hops_ms": None,
+                "record_failures": _bridge_stop_trace_record_failures}
+    recent = _bridge_stop_latency_recorder.recent()
+    return {
+        "count": _bridge_stop_latency_recorder.total_recorded,
+        "unconfirmed_deliveries": _bridge_stop_latency_recorder.unconfirmed_deliveries,
+        "last_hops_ms": recent[-1].hop_durations_ms() if recent else None,
+        "record_failures": _bridge_stop_trace_record_failures,
+    }
+
+
+async def _send_urgent_flush_stop(
+    conn,
+    native,
+    *,
+    flush_generation: int | None = None,
+    deadline: float | None = None,
+) -> None:
+    """Serialize urgent STOP flush under one shared local monotonic deadline."""
     global _bridge_stop_trace_record_failures
     enqueued_at = time.monotonic()
+    effective_deadline = (
+        enqueued_at + _LOCAL_STOP_DEADLINE_S if deadline is None else deadline
+    )
     device = getattr(conn, "device_id", None)
     turn_gen = voice_turn_generation.get(device)
-    stop_gen = interrupt_generation.get(device)
+    stop_gen = (
+        flush_generation if flush_generation is not None else interrupt_generation.get(device)
+    )
     conn_id = getattr(conn, "session_id", None)
     robot_id = robot_for_device(device) if device is not None else None
     sent_at: float | None = None
     try:
+        remaining = max(0.0, effective_deadline - time.monotonic())
         urgent = getattr(native, "send_external_urgent_stop", None)
         if callable(urgent):
-            await urgent(conn)
+            await asyncio.wait_for(
+                urgent(conn, flush_generation=stop_gen, deadline=effective_deadline)
+                if "deadline" in getattr(getattr(urgent, "__code__", None), "co_varnames", ())
+                else urgent(conn),
+                timeout=remaining,
+            )
             sent_at = time.monotonic()
             return
 
+        payload = {
+            "type": "tts", "state": "stop",
+            "session_id": conn.session_id, "flush": True,
+        }
+        if type(stop_gen) is int and stop_gen >= 1:
+            payload["flush_generation"] = stop_gen
+
         async def _locked_stop():
             async with _fallback_device_send_lock(conn.device_id):
-                await conn.websocket.send(json.dumps({
-                    "type": "tts", "state": "stop",
-                    "session_id": conn.session_id, "flush": True,
-                }))
+                await conn.websocket.send(json.dumps(payload))
 
-        await asyncio.wait_for(_locked_stop(), timeout=0.4)
+        await asyncio.wait_for(_locked_stop(), timeout=remaining)
         sent_at = time.monotonic()
     finally:
         if _bridge_stop_latency_recorder is not None and StopLatencyTrace is not None:
             try:
+                ack = _last_flush_acks.get(device) if device is not None else None
+                matched_ack = (
+                    ack if (ack is not None and ack.get("flush_generation") == stop_gen)
+                    else None
+                )
                 _bridge_stop_latency_recorder.record(
                     StopLatencyTrace(
                         robot_id=robot_id,
@@ -1040,11 +1147,17 @@ async def _send_urgent_flush_stop(conn, native) -> None:
                         stop_gen=stop_gen,
                         onset_at=None,
                         vad_commit_at=None,
-                        fence_at=None,
+                        fence_at=enqueued_at,
                         stop_enqueued_at=enqueued_at,
                         stop_sent_at=sent_at,
-                        # Socket completion proves neither a head receipt nor
-                        # a decoder cutoff. No STOP ACK exists on this path.
+                        head_received_at=(
+                            matched_ack["received_at"] if matched_ack is not None else None
+                        ),
+                        confirmed_delivery=matched_ack is not None,
+                        confirmed_drain=(
+                            matched_ack["queue_drained"] is True
+                            if matched_ack is not None else False
+                        ),
                     )
                 )
             except Exception:
@@ -1286,7 +1399,9 @@ async def transmit(
         )
 
     async def stream():
+        global lease_transmission_started
         # Even a failed START send may have reached the decoder.
+        lease_transmission_started = True
         await send_control("start")
         if passive:
             record_passive = getattr(native, "record_external_passive_start", None)
@@ -1448,10 +1563,53 @@ def _parse_session_request(body: object) -> tuple[bool, frozenset[str], bool, st
     return enabled, selected, passive, token
 
 
+def retire_idle_passive_lease() -> bool:
+    """Retire an idle passive Mac reservation before transmission starts.
+
+    Preserves turn generations for pending native P2 work while keeping active,
+    stopping, direct, or speaking leases strictly fenced.
+    """
+    global lease_ids, lease_until, lease_until_cont, lease_passive
+    global lease_transmission_started, lease_token, last_released_lease
+    if (
+        not lease_ids
+        or not lease_passive
+        or lease_stopping
+        or lease_transmission_started
+        or speaker_lock.locked()
+        or active_device_id is not None
+        or human_speech_active()
+    ):
+        return False
+    for device in lease_ids:
+        conn = connections.get(device)
+        if conn is None:
+            continue
+        tts = getattr(conn, "tts", None)
+        if (
+            getattr(conn, "client_is_speaking", False)
+            or getattr(conn, "calling", False)
+            or (tts is not None and (
+                not tts.tts_text_queue.empty()
+                or not tts.tts_audio_queue.empty()
+            ))
+        ):
+            return False
+    if lease_token is not None:
+        last_released_lease = (lease_token, lease_ids, lease_passive)
+    lease_ids = frozenset()
+    lease_until = 0.0
+    lease_until_cont = 0.0
+    lease_passive = False
+    lease_transmission_started = False
+    lease_token = None
+    return True
+
+
 def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) -> None:
     """Admit a coordinated speech lease when acoustic and native gates allow."""
     global lease_ids, lease_until, lease_until_cont
-    global lease_passive, lease_token, lease_human_generation
+    global lease_passive, lease_transmission_started, lease_token, lease_human_generation
     global lease_voice_turns
     if last_released_lease is not None and token == last_released_lease[0]:
         raise RuntimeError("Previously released lease identity reused")
@@ -1504,6 +1662,7 @@ def _grant_session_lease(selected: frozenset[str], passive: bool, token: str) ->
     lease_until = time.monotonic() + 305
     lease_until_cont = continuous_monotonic() + 305
     lease_passive = passive
+    lease_transmission_started = False
     lease_token = token
     lease_human_generation = fleet_human_generation
     # The device ID can outlive its connection while the Mac synthesizes a line.
@@ -1662,47 +1821,86 @@ async def _handle_interrupt(request):
     if connection is None:
         raise RuntimeError("Robot is offline")
     interrupt_generation[device] = interrupt_generation.get(device, 0) + 1
+    flush_gen = interrupt_generation[device]
     connection.client_abort = True
     if revoke or monitor_lost:
         _invalidate_tool_turn(device)
+    deadline = time.monotonic() + _LOCAL_STOP_DEADLINE_S
+    waiter_key = (device, flush_gen)
+    ack_future: asyncio.Future = asyncio.get_running_loop().create_future()
+    _flush_ack_waiters[waiter_key] = (connection, ack_future)
     # A normal VAD barge cancels just this response generation. An
     # operator explicitly revokes future unsolicited initiative. These
     # intents must never share a hidden quiet-mode side effect.
     stopped_native = False
     native = None
+    ack = None
     try:
-        native = _native_adapter()
-        if native is not None:
-            action = getattr(
-                native,
-                "suspend_proactive_for_operator" if revoke else
-                "suspend_proactive_for_monitor_loss" if monitor_lost else
-                "on_barge",
-                None,
+        try:
+            native = _native_adapter()
+            if native is not None:
+                action = getattr(
+                    native,
+                    "suspend_proactive_for_operator" if revoke else
+                    "suspend_proactive_for_monitor_loss" if monitor_lost else
+                    "on_barge",
+                    None,
+                )
+                if callable(action):
+                    varnames = getattr(getattr(action, "__code__", None), "co_varnames", ())
+                    kwargs = {}
+                    if "flush_generation" in varnames:
+                        kwargs["flush_generation"] = flush_gen
+                    if "deadline" in varnames:
+                        kwargs["deadline"] = deadline
+                    stopped_native = await action(connection, **kwargs) is True
+        except Exception as exc:
+            # An unavailable native module, broken model connection or
+            # failed remote cancel is NEVER allowed to suppress the physical
+            # XIAO STOP fallback. Sending STOP twice is safer than sending
+            # none; its decoder flush is an idempotent safety action.
+            _log_optional_failure("operator_interrupt", exc)
+            stopped_native = False
+        if not stopped_native:
+            # A Mac Opus packet can still be in flight when the native model
+            # session is absent. Use its shared physical device lock before
+            # requesting DMA flush, not an unordered direct WebSocket STOP.
+            await _send_urgent_flush_stop(
+                connection, native, flush_generation=flush_gen, deadline=deadline,
             )
-            if callable(action):
-                stopped_native = await action(connection) is True
-    except Exception as exc:
-        # An unavailable native module, broken model connection or
-        # failed remote cancel is NEVER allowed to suppress the physical
-        # XIAO STOP fallback. Sending STOP twice is safer than sending
-        # none; its decoder flush is an idempotent safety action.
-        _log_optional_failure("operator_interrupt", exc)
-        stopped_native = False
-    if not stopped_native:
-        # A Mac Opus packet can still be in flight when the native model
-        # session is absent. Use its shared physical device lock before
-        # requesting DMA flush, not an unordered direct WebSocket STOP.
-        await _send_urgent_flush_stop(connection, native)
-    return web.json_response({
+        remaining = max(0.0, deadline - time.monotonic())
+        if ack_future.done() and not ack_future.cancelled():
+            ack = ack_future.result()
+        elif remaining > 0.0:
+            try:
+                ack = await asyncio.wait_for(asyncio.shield(ack_future), timeout=remaining)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                ack = None
+    finally:
+        current_entry = _flush_ack_waiters.get(waiter_key)
+        if current_entry is not None and current_entry[1] is ack_future:
+            _flush_ack_waiters.pop(waiter_key, None)
+        if not ack_future.done():
+            ack_future.cancel()
+    valid_ack = (
+        isinstance(ack, dict)
+        and connections.get(device) is connection
+        and ack.get("flush_generation") == flush_gen
+    )
+    payload: dict[str, object] = {
         "interrupted": True,
         "device_id": device,
         "head_flush_requested": True,
-        "head_flush_acknowledged": False,
-        "head_queue_drained": False,
-        "flush_generation": interrupt_generation[device],
+        "head_flush_acknowledged": valid_ack,
+        "head_queue_drained": bool(
+            valid_ack and ack["queue_drained"] is True and ack["queued_pcm_samples"] == 0
+        ),
+        "flush_generation": flush_gen,
         "audible_stop_verified": False,
-    })
+    }
+    if valid_ack:
+        payload["queued_pcm_samples"] = ack["queued_pcm_samples"]
+    return web.json_response(payload)
 
 
 async def _handle_voice_readiness(request):
@@ -1734,10 +1932,17 @@ async def _handle_voice_readiness(request):
         "reported_listen_mode": mode,
         "realtime_audio_path_available": connected and mode == "realtime",
         "speaking": bool(getattr(conn, "client_is_speaking", False)) if connected else False,
+        "device_aec_configured": (
+            getattr(conn, "device_aec_configured", False) is True if connected else False
+        ),
+        "device_aec_reference_healthy": (
+            getattr(conn, "device_aec_reference_healthy", False) is True if connected else False
+        ),
         "device_aec_measured": False,
         "microphone_double_talk_measured": False,
         "audible_flush_measured": False,
         "natural_barge_in_certified": False,
+        "stop_latency": stop_latency_summary(),
         "native_omni": native_info,
     })
 
