@@ -17,7 +17,7 @@ _IMU_FRAMES = count(1)
 
 def status(acc=(0, 0, 16384), gyro=(0, 0, 0)):
     return {
-        "left": 0, "right": 0, "drive_ms": 0,
+        "motor": {"m0": 0, "m1": 0}, "drive_ms": 0,
         "imu": {
             "family": 4, "gyro_id": 0x68, "aux_id": 0,
             "valid": True, "age_ms": 30,
@@ -240,7 +240,6 @@ async def test_body_poll_counts_transport_age_before_handling_memory(tmp_path):
     def body(acc=(0, 0, 16384)):
         data = status(acc=acc)
         data["robot_id"] = "robot-01"
-        data["motor"] = {"m0": data.pop("left"), "m1": data.pop("right")}
         return data
 
     try:
@@ -314,7 +313,6 @@ async def test_body_poll_charges_imu_admission_once(
         for acc in [(0, 0, 16384)] * 8 + [(12551, 0, 10531)] * 2:
             frame = status(acc=acc)
             frame["robot_id"] = "robot-01"
-            frame["motor"] = {"m0": frame.pop("left"), "m1": frame.pop("right")}
             frame["imu"]["age_ms"] = age_ms
             await pet._touch_from_body("robot-01", state.generation)
         assert [item.kind for item in memory.recent("robot-01")] == ["handling_tilt"] * expected

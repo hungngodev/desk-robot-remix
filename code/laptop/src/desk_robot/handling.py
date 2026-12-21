@@ -49,31 +49,18 @@ def _stationary_servo_body(body: dict) -> bool:
 
 
 def _stationary_body(body: object) -> bool:
-    """Consume canonical WROOM motor.m0/m1 and servo state, with legacy motor fallback.
-
-    Reject contradictory dual representations rather than trusting the
-    quieter pair during a real motor command or an out-of-order callback.
-    """
+    """Consume canonical WROOM motor.m0/m1 and servo state (no legacy left/right fallback)."""
     if (not isinstance(body, dict) or type(body.get("drive_ms")) is not int
             or body["drive_ms"] != 0):
         return False
     if not _stationary_servo_body(body):
         return False
     motors = body.get("motor")
-    if motors is not None:
-        if (not isinstance(motors, dict)
-                or type(motors.get("m0")) is not int
-                or type(motors.get("m1")) is not int):
-            return False
-        if (("left" in body and
-             (type(body["left"]) is not int or body["left"] != motors["m0"]))
-                or ("right" in body and
-                    (type(body["right"]) is not int or
-                     body["right"] != motors["m1"]))):
-            return False
-        return motors["m0"] == 0 and motors["m1"] == 0
-    return (type(body.get("left")) is int and body["left"] == 0 and
-            type(body.get("right")) is int and body["right"] == 0)
+    if (not isinstance(motors, dict)
+            or type(motors.get("m0")) is not int
+            or type(motors.get("m1")) is not int):
+        return False
+    return motors["m0"] == 0 and motors["m1"] == 0
 
 
 def raw_mpu6050(

@@ -599,9 +599,10 @@ def test_signed_yaw_and_unsigned_handling_rate(tmp_path):
         # Match the wire unit/truncation in WheelPoseIntegrator; this test
         # does not claim to execute wheel fusion or real UART serialization.
         pose = decode_pose({
-            "robot_id": "robot-01", "v": 1, "body_boot": 1, "origin": 1,
+            "robot_id": "robot-01", "v": 2, "body_boot": 1, "origin": 1,
             "seq": 1, "sample_us": 200000, "x_mm": 0, "y_mm": 0,
             "yaw_mrad": math.trunc(yaw_urad / 1000), "quality": "valid",
+            "heading_quality": "valid", "xy_quality": "valid",
             "head_boot": 1,
         }, "robot-01", 1.0)
         assert pose.yaw_rad == pytest.approx(direction * 0.157)

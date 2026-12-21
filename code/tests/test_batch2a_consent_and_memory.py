@@ -502,7 +502,8 @@ async def test_invalid_gauge_cell_mv_stays_diagnostic_and_preserves_siblings(tmp
             "present": False, "valid": False, "part_id": 0x15, "red": 0, "ir": 0,
             "age_ms": 0, "bpm": None, "medical": False,
         },
-        "angles": {"present_mask": 0, "valid_mask": 0, "raw": [0, 0, 0], "magnet": [0, 0, 0]},
+        "angles": {"present_mask": 0, "valid_mask": 0, "raw": [0, 0, 0],
+                   "magnet": [0, 0, 0], "seq": [0, 0, 0], "age_ms": [0, 0, 0]},
         "force": {
             "adc": [100, 100], "valid": False, "calibrated": False,
             "jaw_seq": 1, "boot_id": 1,

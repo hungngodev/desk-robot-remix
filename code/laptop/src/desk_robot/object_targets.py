@@ -146,10 +146,9 @@ def valid_object_evidence(e: object) -> bool:
             or e.projection_qualified is not True and e.projection_qualified is not False):
         return False
     if e.source == "user_reported":
-        # A human report never silently acquires a camera, pose or metric proof.
+        # A human report requires host ordering and never acquires camera/metric proof.
         ordered = (_identity(e.host_boot_id) and type(e.reported_us) is int and e.reported_us >= 0)
-        legacy = e.host_boot_id is None and e.reported_us is None
-        return ((ordered or legacy) and e.receipt_us is None and e.captured_us is None
+        return (ordered and e.receipt_us is None and e.captured_us is None
                 and e.captured_earliest_us is None and e.captured_latest_us is None
                 and e.camera_boot is None and e.camera_grant is None
                 and e.frame_seq is None and e.floor_mm is None
