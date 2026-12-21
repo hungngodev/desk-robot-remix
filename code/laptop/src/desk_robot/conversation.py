@@ -1122,7 +1122,14 @@ class Conversation:
                 transmission_started=mark_transmission,
             )
             # Capture the send, not the next stream read or SQLite completion.
-            return time.monotonic(), continuous_monotonic()
+            sent_clocks = time.monotonic(), continuous_monotonic()
+            completed_segments.append(text)
+            record["sent_segments"] += 1
+            stamp_activity(record)
+            record_sent_attention(robot.id, text)
+            if origin == "autonomous_social" and segment_sent is not None:
+                segment_sent(robot.id)
+            return sent_clocks
 
         owner = asyncio.current_task()
         prior_cancellations = owner.cancelling()
@@ -1334,13 +1341,6 @@ class Conversation:
                                                 "Group conversation consent revoked"
                                             )
                                         sent_clocks = await say_group(robot, segment)
-                                        completed_segments.append(segment)
-                                        record["sent_segments"] += 1
-                                        stamp_activity(record)
-                                        record_sent_attention(robot.id, segment)
-                                        if (origin == "autonomous_social"
-                                                and segment_sent is not None):
-                                            segment_sent(robot.id)
                                     exhausted, reply_stream = reply_stream, None
                                     await exhausted.finish()
                                     if not completed_segments:
@@ -1361,13 +1361,6 @@ class Conversation:
                                             "Group conversation consent revoked"
                                         )
                                     sent_clocks = await say_group(robot, text)
-                                    completed_segments.append(text)
-                                    record["sent_segments"] += 1
-                                    stamp_activity(record)
-                                    record_sent_attention(robot.id, text)
-                                    if (origin == "autonomous_social"
-                                            and segment_sent is not None):
-                                        segment_sent(robot.id)
                             if not consent_still_valid():
                                 raise RuntimeError("Group conversation consent revoked")
                             # A new fleet opt-in cannot backfill peer SQLite
