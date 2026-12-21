@@ -192,6 +192,7 @@ async def test_jaw_candidate_preserves_existing_grasp_step(tmp_path, monkeypatch
     source = tmp_path / "grasp.json"
     original = json.loads((ROOT / "config/calibration.example.json").read_text())
     original["measured"] = True
+    original["robot_id"] = "robot-01"
     if step is not None:
         original["grip_step_deg"] = step
     source.write_text(json.dumps(original), encoding="utf-8")
