@@ -35,3 +35,19 @@ sensor/return cases for each divider. Zero can also be a legitimate unloaded
 value. Where fault and legitimate force values overlap, establish an independent
 validity check or document the restricted operating claim. Retain the existing
 force ceilings and jaw qualification gate during this characterization.
+
+### No-motion 3.3 V AIN0 belly FSR commissioning step
+
+Before enabling belly-squeeze reactions on real hardware (`force.calibrated`
+remains `false` until physically measured), run a disarmed, **no-motion**
+commissioning check on ADS1115 `AIN0`:
+
+1. Record repeated unloaded baseline samples and operator-applied squeezed
+   samples with fresh same-boot `belly_seq` and `belly_age_ms` under 500 ms.
+2. Document raw polarity, unloaded baseline noise/spread, and loaded separation
+   against the baseline; verify both readings stay unambiguous relative to
+   open/short divider faults.
+3. Confirm the chosen `squeeze_raw_threshold` stays strictly below the 3.3 V
+   rail count (`< 26,400` counts at 125 µV/count, i.e., `<= 26399`). Values at
+   or above `26,400` counts cannot be distinguished from a stuck 3.3 V rail and
+   are rejected.
