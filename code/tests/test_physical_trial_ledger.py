@@ -979,7 +979,7 @@ def test_ledger_rejects_missing_declared_archive_unless_zero_attempt(tmp_path):
         "run-a5-001.json": _run_manifest(
             run_id="run-a5-001", assembly_id="pet1-revA",
             firmware="wroom-rev1", calibration="jaw-cal-1",
-            csv_sha256="a" * 64,
+            csv_sha256="a" * 64, acceptance_state=" bench_passed ",
         ),
         "run-a5-002.json": _run_manifest(
             run_id="run-a5-002", assembly_id="pet1-revB",
@@ -1009,6 +1009,15 @@ def test_ledger_rejects_missing_declared_archive_unless_zero_attempt(tmp_path):
     ok_summary["physical_trial_count"] = len(rows)
     (ok_dir / "docs/records/reports/physical-summary.json").write_text(
         json.dumps(ok_summary), encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="zero-attempt A5 archive cannot have a bench_passed"):
+        ledger.validate_canonical_ledger(ok_dir, check_trials.summarize)
+
+    # Correct only the archived manifest; the measured current run remains unchanged.
+    archived_manifest = ok_dir / selector["archived_runs"][0]["manifest_path"]
+    archived_manifest.write_text(
+        json.dumps({**manifests["run-a5-001.json"], "acceptance_state": "hold"}),
+        encoding="utf-8",
     )
     assert ledger.validate_canonical_ledger(ok_dir, check_trials.summarize) == len(rows)
 
