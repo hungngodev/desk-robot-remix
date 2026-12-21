@@ -3503,7 +3503,10 @@ using esp_err_t = int;
 constexpr int ESP_OK = 0, ESP_FAIL = -1;
 #define CONFIG_DESK_ROBOT_ID "robot-01"
 #define pdMS_TO_TICKS(x) (x)
-struct httpd_req_t { void* user_ctx; const char* uri = "/api/status"; };
+using httpd_handle_t = void*;
+struct httpd_req_t { void* user_ctx; const char* uri = "/api/status"; httpd_handle_t handle = nullptr; };
+int httpd_req_to_sockfd(httpd_req_t*) { return -1; }
+int httpd_sess_trigger_close(httpd_handle_t, int) { return ESP_OK; }
 int calls = 0, fail_at = 0, completed_req = 0, errors = 0;
 std::int64_t now = 100;
 int result() { return ++calls == fail_at ? ESP_FAIL : ESP_OK; }
@@ -3545,7 +3548,7 @@ struct Bridge {
     std::atomic<int> command_workers_{4};
     struct Reply { bool ok; int status; std::string text; };
     Reply Transact(const char*, bool) { return {true, 200, "{}"}; }
-    void HandleCommandBody(httpd_req_t*) {}
+    esp_err_t HandleCommandBody(httpd_req_t*) { return ESP_OK; }
     void Json(httpd_req_t*, int, const std::string&) { ++errors; }
     static void BodyReadTask(void*);
     static void CommandTask(void*);

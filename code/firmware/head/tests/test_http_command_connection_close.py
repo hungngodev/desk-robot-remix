@@ -76,10 +76,12 @@ def test_async_command_rejection_sets_connection_close_before_httpd_send(tmp_pat
 #define CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3 1
 
 using esp_err_t = int;
+using httpd_handle_t = void*;
 constexpr esp_err_t ESP_OK = 0;
 constexpr esp_err_t ESP_FAIL = -1;
 
 struct httpd_req_t {
+    httpd_handle_t handle = reinterpret_cast<httpd_handle_t>(1);
     void* user_ctx = nullptr;
     const char* uri = "/api/command";
     std::size_t content_len = 0;
@@ -94,7 +96,16 @@ struct httpd_req_t {
     bool async_completed = false;
     bool connection_closed_after_send = false;
     bool session_reusable = true;
+    bool trigger_close_called = false;
 };
+
+static httpd_req_t* g_active_req = nullptr;
+int httpd_req_to_sockfd(httpd_req_t* req) { g_active_req = req; return 42; }
+esp_err_t httpd_sess_trigger_close(httpd_handle_t, int fd) {
+    assert(fd == 42);
+    if (g_active_req) g_active_req->trigger_close_called = true;
+    return ESP_OK;
+}
 
 esp_err_t httpd_resp_set_status(httpd_req_t* req, const char* status) {
     assert(!req->response_sent);
@@ -114,12 +125,13 @@ esp_err_t httpd_resp_set_hdr(httpd_req_t* req, const char* field, const char* va
     req->staged_headers.emplace_back(field, value);
     return ESP_OK;
 }
+static bool g_fail_resp_send = false;
 esp_err_t httpd_resp_send(httpd_req_t* req, const char* buf, ssize_t buf_len) {
     assert(!req->response_sent);
     req->response_sent = true;
     req->sent_headers = req->staged_headers;
     req->sent_body.assign(buf, static_cast<std::size_t>(buf_len));
-    return ESP_OK;
+    return g_fail_resp_send ? ESP_FAIL : ESP_OK;
 }
 int httpd_req_recv(httpd_req_t* req, char* buf, std::size_t buf_len) {
     const std::size_t remaining = req->raw_body.size() - req->read_offset;
@@ -259,6 +271,19 @@ int main() {
         assert(unsupported_face.sent_body.find("unsupported face event") != std::string::npos);
         assert(!unsupported_face.connection_closed_after_send);
         assert(unsupported_face.session_reusable);
+    }
+
+    // When HandleCommandBody returns non-OK (send failed), CommandTask must
+    // trigger an explicit socket close on the captured (hd, sockfd).
+    {
+        auto req = run_async(bridge, "/api/command", R"({"command":"status"})", 20);
+        assert(!req.trigger_close_called);
+    }
+    {
+        g_fail_resp_send = true;
+        auto req = run_async(bridge, "/api/command", R"({"command":"status"})", 20);
+        g_fail_resp_send = false;
+        assert(req.trigger_close_called);
     }
     return 0;
 }

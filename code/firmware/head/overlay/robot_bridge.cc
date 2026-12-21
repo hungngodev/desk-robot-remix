@@ -555,6 +555,8 @@ Reply Bridge::ReadBodyReply(const Command& command,
         const int received = uart_read_bytes(kUart, &c, 1, pdMS_TO_TICKS(10));
         if (received < 0) return {503, false, "body UART read failed; command outcome uncertain"};
         if (received != 1) continue;
+        if (esp_timer_get_time() >= deadline)
+            return {504, false, "body ACK timeout; command outcome uncertain"};
         if (urgency.preempted())
             return {503, false, "body response superseded by urgent stop"};
         if (!BodyWireByteValid(body_cr_pending, c))
@@ -586,11 +588,18 @@ Reply Bridge::ReadBodyReply(const Command& command,
                              StatusValid(json.get()) : command.verb == "aux" ?
                              AuxValid(json.get()) : command.verb == "ir" ?
                              IrValid(json.get()) : command.verb == "pose" ?
-                             PoseValid(json.get()) : OpticsValid(json.get())))
+                             PoseValid(json.get()) : OpticsValid(json.get()))) {
+                    if (esp_timer_get_time() >= deadline)
+                        return {504, false, "body ACK timeout; command outcome uncertain"};
                     return {200, true, line};
+                }
                 if (command.verb == "pose" && !line.empty() && line.front() == '{')
                     return {503, false, "malformed or unsupported pose response"};
-            } else if (line == ExpectedAck(command)) return {200, true, line};
+            } else if (line == ExpectedAck(command)) {
+                if (esp_timer_get_time() >= deadline)
+                    return {504, false, "body ACK timeout; command outcome uncertain"};
+                return {200, true, line};
+            }
             line.clear();  // Unmatched payload is never success.
         } else {
             if (c < 32 || c > 126 || line.size() >= kMaxReply) return {503, false, "malformed body response"};
@@ -774,8 +783,13 @@ void Bridge::CommandTask(void* context) {
     // a slow POST recv or ordinary UART read never delays urgent STOP ingress.
     auto* req = static_cast<httpd_req_t*>(context);
     auto* bridge = static_cast<Bridge*>(req->user_ctx);
-    bridge->HandleCommandBody(req);
+    httpd_handle_t hd = req->handle;
+    const int sockfd = httpd_req_to_sockfd(req);
+    const esp_err_t rc = bridge->HandleCommandBody(req);
     httpd_req_async_handler_complete(req);
+    if (rc != ESP_OK && hd != nullptr && sockfd >= 0) {
+        httpd_sess_trigger_close(hd, sockfd);
+    }
     bridge->command_workers_.fetch_sub(1, std::memory_order_release);
     vTaskDelete(nullptr);
 }
@@ -785,7 +799,7 @@ void Bridge::CommandTask(void* context) {
 esp_err_t Bridge::HandleCameraPermission(httpd_req_t* req) {
     if (!camera_) return Json(req, 503, Envelope(false, "camera unavailable"));
     auto& permission = camera_->CapturePermission();
-    auto ticket = permission.Read(esp_timer_get_time());
+    auto ticket = permission.Read();
     if (req->method == HTTP_POST) {
         char boot[16] = {}, generation[16] = {}, action[16] = {};
         const auto expected_boot = std::to_string(boot_nonce_);
@@ -804,9 +818,9 @@ esp_err_t Bridge::HandleCameraPermission(httpd_req_t* req) {
         else if (strcmp(action, "renew") == 0) selected = CameraPermission::Action::Renew;
         else if (strcmp(action, "revoke") == 0) selected = CameraPermission::Action::Revoke;
         else return Json(req, 400, Envelope(false, "invalid camera permission action"));
-        if (!permission.Update(ticket.generation, selected, esp_timer_get_time()))
+        if (!permission.Update(ticket.generation, selected))
             return Json(req, 409, Envelope(false, "camera grant expired or retired"));
-        ticket = permission.Read(esp_timer_get_time());
+        ticket = permission.Read();
     }
     JsonPtr data(cJSON_CreateObject(), cJSON_Delete);
     cJSON_AddStringToObject(data.get(), "robot_id", CONFIG_DESK_ROBOT_ID);
@@ -823,7 +837,7 @@ void Bridge::CameraTask(void* context) {
     auto* bridge = static_cast<Bridge*>(req->user_ctx);
     {
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
-        const auto grant = bridge->camera_->CapturePermission().Read(esp_timer_get_time());
+        const auto grant = bridge->camera_->CapturePermission().Read();
 #endif
         auto jpeg = bridge->camera_->SnapshotJpeg();
         const auto completed = esp_timer_get_time();
@@ -831,7 +845,7 @@ void Bridge::CameraTask(void* context) {
             bridge->Json(req, 503, Envelope(false, jpeg.error()));
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
         } else if (!grant.enabled || !bridge->camera_->CapturePermission().Allowed(
-                       grant.generation, esp_timer_get_time())) {
+                       grant.generation)) {
             bridge->Json(req, 403, Envelope(false, "camera permission retired"));
 #endif
         } else if (!CompleteJpeg(jpeg->data(), jpeg->size())) {
@@ -861,7 +875,7 @@ void Bridge::CameraTask(void* context) {
                 header_status = httpd_resp_set_hdr(req, "X-Desk-Camera-Complete-Us", completed_us.c_str());
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
             if (!bridge->camera_->CapturePermission().Allowed(
-                    grant.generation, esp_timer_get_time())) header_status = ESP_FAIL;
+                    grant.generation)) header_status = ESP_FAIL;
 #endif
             if (header_status != ESP_OK) {
                 bridge->Json(req, 503, Envelope(false, "camera provenance headers unavailable"));
@@ -890,7 +904,7 @@ void Bridge::CameraStreamTask(void* context) {
     auto* bridge = static_cast<Bridge*>(req->user_ctx);
     constexpr char kBoundary[] = "--deskrobotframe\r\n";
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
-    const auto grant = bridge->camera_->CapturePermission().Read(esp_timer_get_time());
+    const auto grant = bridge->camera_->CapturePermission().Read();
     const auto permitted = [&]() {
         return grant.enabled && bridge->camera_->CapturePermission().Allowed(
             grant.generation, esp_timer_get_time());
@@ -1073,7 +1087,7 @@ esp_err_t Bridge::Handle(httpd_req_t* req) {
         return HandleCameraPermission(req);
     if ((strcmp(req->uri, "/api/camera.jpg") == 0 ||
          strcmp(req->uri, "/api/camera.mjpg") == 0) &&
-        (!camera_ || !camera_->CapturePermission().Read(esp_timer_get_time()).enabled))
+        (!camera_ || !camera_->CapturePermission().Read().enabled))
         return Json(req, 403, Envelope(false, "camera permission disabled or expired"));
 #endif
 

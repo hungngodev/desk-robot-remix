@@ -52,7 +52,7 @@ std::string Encode(const cJSON* data) {
 }
 std::string Envelope(bool, const std::string&) { return "{}"; }
 struct Camera {
-    CameraPermission permission;
+    CameraPermission permission{esp_timer_get_time};
     CameraPermission& CapturePermission() { return permission; }
 };
 struct Bridge {

@@ -13,6 +13,16 @@ import wave
 from pathlib import Path
 
 REJECTED_DATAGRAM_BACKOFF = 0.001
+POLL_SLICE_S = 0.25
+
+
+def _suspend_inclusive_monotonic() -> float:
+    """Return a suspend-inclusive monotonic clock when the OS exposes one."""
+    for name in ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC_RAW", "CLOCK_MONOTONIC"):
+        clock_id = getattr(time, name, None)
+        if clock_id is not None:
+            return time.clock_gettime(clock_id)
+    return time.monotonic()
 
 
 def _private_opener(path, flags):
@@ -54,27 +64,33 @@ def capture(
         raise ValueError("invalid capture limits: duration below one PCM frame")
     written = 0
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
-        # Start the budget before the socket can queue any audio.
-        deadline = time.monotonic() + duration
+        # Start both awake and suspend-inclusive clocks before bind().
+        awake_deadline = time.monotonic() + duration
+        boot_deadline = _suspend_inclusive_monotonic() + duration
         receiver.bind((bind, port))
         with open(output, "xb", opener=_private_opener) as raw, wave.open(raw, "wb") as wav:
             wav.setparams((channels, 2, samplerate, 0, "NONE", "not compressed"))
             while remaining:
-                timeout = deadline - time.monotonic()
+                timeout = min(
+                    awake_deadline - time.monotonic(),
+                    boot_deadline - _suspend_inclusive_monotonic(),
+                )
                 if timeout <= 0:
                     break
-                receiver.settimeout(timeout)
+                receiver.settimeout(min(timeout, POLL_SLICE_S))
                 try:
                     data, address = receiver.recvfrom(65535)
                 except socket.timeout:
-                    break
-                # A receive may return after the deadline if the process was descheduled.
-                received_at = time.monotonic()
-                if received_at >= deadline:
+                    continue
+                # Recheck both clocks after recvfrom() in case of process suspend.
+                now_awake = time.monotonic()
+                now_boot = _suspend_inclusive_monotonic()
+                left = min(awake_deadline - now_awake, boot_deadline - now_boot)
+                if left <= 0:
                     break
                 if address[0] != peer or not data or len(data) % frame_bytes:
                     # Bound rejected-packet processing without delaying valid PCM.
-                    time.sleep(min(REJECTED_DATAGRAM_BACKOFF, deadline - received_at))
+                    time.sleep(min(REJECTED_DATAGRAM_BACKOFF, left))
                     continue
                 data = data[:remaining]
                 wav.writeframesraw(data)

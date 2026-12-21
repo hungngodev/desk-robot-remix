@@ -105,7 +105,9 @@ void wait_until(Predicate ready) {
     }
 }
 
+using httpd_handle_t = void*;
 struct httpd_req_t {
+    httpd_handle_t handle = reinterpret_cast<httpd_handle_t>(1);
     void* user_ctx = nullptr;
     int method = HTTP_POST;
     const char* uri = "/api/command";
@@ -163,6 +165,8 @@ int httpd_req_recv(httpd_req_t* req, char* buf, std::size_t buf_len) {
     return static_cast<int>(take);
 }
 
+inline int httpd_req_to_sockfd(httpd_req_t*) { return 42; }
+inline esp_err_t httpd_sess_trigger_close(httpd_handle_t, int) { return ESP_OK; }
 esp_err_t httpd_resp_set_hdr(httpd_req_t* req, const char* field, const char* value) {
     if (strcmp(field, "Connection") == 0) req->connection_hdr = value;
     return ESP_OK;

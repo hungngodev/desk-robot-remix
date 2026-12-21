@@ -25,7 +25,7 @@ std::expected<std::vector<uint8_t>, std::string> Esp32Camera::SnapshotJpeg() {
             return std::unexpected("Invalid camera JPEG frame");
         std::vector<uint8_t> result(buf, buf + len);
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
-        if (!CapturePermission().Allowed(camera_frame_grant_, esp_timer_get_time()))
+        if (!CapturePermission().Allowed(camera_frame_grant_))
             return std::unexpected("Camera permission retired during snapshot");
 #endif
         return result;
@@ -48,7 +48,7 @@ std::expected<std::vector<uint8_t>, std::string> Esp32Camera::SnapshotJpeg() {
     std::vector<uint8_t> result(jpeg, jpeg + len);
     free(jpeg);
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
-    if (!CapturePermission().Allowed(camera_frame_grant_, esp_timer_get_time()))
+    if (!CapturePermission().Allowed(camera_frame_grant_))
         return std::unexpected("Camera permission retired during snapshot");
 #endif
     return result;

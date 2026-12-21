@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -647,6 +648,57 @@ def _waveshare_files(target: Path) -> dict[str, bytes]:
         "depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ESP32_S3_BOX_3",
         "depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_DESK_ROBOT_WAVESHARE_S3_CAM || BOARD_TYPE_ESP32_S3_BOX_3",
     ).encode()
+    codec_path = "main/audio/codecs/box_audio_codec.cc"
+    codec_src = (target / codec_path).read_text()
+    codec_src = replace_once(
+        codec_src,
+        """int BoxAudioCodec::Read(int16_t* dest, int samples) {
+    if (input_enabled_) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
+    }
+    return samples;
+}""",
+        """int BoxAudioCodec::Read(int16_t* dest, int samples) {
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_WAVESHARE_S3_CAM
+    if (!input_enabled_ || !dest || samples <= 0) {
+        return 0;
+    }
+    const auto err = esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(err);
+    return err == ESP_OK ? samples : 0;
+#else
+    if (input_enabled_) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
+    }
+    return samples;
+#endif
+}""",
+    )
+    codec_src = replace_once(
+        codec_src,
+        """int BoxAudioCodec::Write(const int16_t* data, int samples) {
+    if (output_enabled_) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+    }
+    return samples;
+}""",
+        """int BoxAudioCodec::Write(const int16_t* data, int samples) {
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_WAVESHARE_S3_CAM
+    if (!output_enabled_ || !data || samples <= 0) {
+        return 0;
+    }
+    const auto err = esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(err);
+    return err == ESP_OK ? samples : 0;
+#else
+    if (output_enabled_) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));
+    }
+    return samples;
+#endif
+}""",
+    )
+    files[codec_path] = codec_src.encode()
     return files
 
 
@@ -778,14 +830,24 @@ def _gate_sense_camera(header: str, source: str, files: dict[str, bytes]) -> str
     )
     capture = replace_once(
         capture, "    if (encoder_thread_.joinable()) {",
-        gate + "    const auto camera_grant = CapturePermission().Read(esp_timer_get_time());\n"
+        gate + "    const auto camera_grant = CapturePermission().Read();\n"
         "    if (!camera_grant.enabled) return false;\n#endif\n"
         "    if (encoder_thread_.joinable()) {",
     )
     capture = replace_once(
+        capture, "        current_fb_ = esp_camera_fb_get();",
+        gate +
+        "        if (!CapturePermission().Allowed(camera_grant.generation)) {\n"
+        "            return false;\n        }\n#endif\n"
+        "        current_fb_ = esp_camera_fb_get();\n" + gate +
+        "        if (current_fb_ && !CapturePermission().Allowed(camera_grant.generation)) {\n"
+        "            esp_camera_fb_return(current_fb_);\n            current_fb_ = nullptr;\n"
+        "            return false;\n        }\n#endif",
+    )
+    capture = replace_once(
         capture, "    return true;",
         gate +
-        "    if (!CapturePermission().Allowed(camera_grant.generation, esp_timer_get_time())) {\n"
+        "    if (!CapturePermission().Allowed(camera_grant.generation)) {\n"
         "        esp_camera_fb_return(current_fb_);\n        current_fb_ = nullptr;\n"
         "        return false;\n    }\n"
         "    camera_frame_grant_ = camera_grant.generation;\n#endif\n    return true;",
@@ -796,14 +858,14 @@ def _gate_sense_camera(header: str, source: str, files: dict[str, bytes]) -> str
                      "    std::lock_guard<std::recursive_mutex> camera_lock(AccessMutex());\n#endif")
     source = replace_once(
         source, locked_anchor, locked_anchor + "\n" + gate +
-        "    if (!CapturePermission().Allowed(camera_frame_grant_, esp_timer_get_time()))\n"
+        "    if (!CapturePermission().Allowed(camera_frame_grant_))\n"
         "        return std::unexpected(\"Camera permission unavailable\");\n#endif",
     )
     return replace_once(
         source, "auto write_or_fail = [&http](const char* data, size_t size) -> bool {",
         "auto write_or_fail = [\n" + gate + "this,\n#endif\n"
         "&http](const char* data, size_t size) -> bool {\n" + gate +
-        "        if (!CapturePermission().Allowed(camera_frame_grant_, esp_timer_get_time()))\n"
+        "        if (!CapturePermission().Allowed(camera_frame_grant_))\n"
         "            return true;\n#endif",
     )
 
@@ -2150,17 +2212,26 @@ def main() -> None:
         ).returncode:
             parser.error(f"Cannot read pinned Xiaozhi commit {PIN} in --upstream; restore it first")
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                "git",
-                "clone",
-                "--no-hardlinks",
-                str(upstream),
-                str(args.output.resolve()),
-            ],
-            check=True,
-        )
-        subprocess.run(["git", "checkout", "--detach", PIN], cwd=args.output, check=True)
+        out_resolved = args.output.resolve()
+        stage = Path(tempfile.mkdtemp(
+            prefix=f".{out_resolved.name}.stage.", dir=out_resolved.parent,
+        ))
+        try:
+            subprocess.run(
+                [
+                    "git",
+                    "clone",
+                    "--no-hardlinks",
+                    str(upstream),
+                    str(stage),
+                ],
+                check=True,
+            )
+            subprocess.run(["git", "checkout", "--detach", PIN], cwd=stage, check=True)
+            os.rename(stage, out_resolved)
+        except BaseException:
+            shutil.rmtree(stage, ignore_errors=True)
+            raise
         target = args.output
     elif args.target:
         if args.upstream:
