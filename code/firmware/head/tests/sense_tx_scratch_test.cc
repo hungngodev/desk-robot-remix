@@ -31,6 +31,7 @@ static int64_t mock_now_us = 1000000;
 static int64_t chunk_cost_us = 0;
 static uint32_t last_wait_ms = 0;
 static std::vector<uint32_t> wait_ms_history;
+static bool record_wait_history = false;
 static std::function<void(unsigned)> on_i2s_write_chunk;
 using esp_err_t = int;
 constexpr int ESP_OK = 0;
@@ -48,7 +49,7 @@ static int64_t esp_timer_get_time() { return mock_now_us; }
 static int i2s_channel_write(int, const void* buf, std::size_t bytes, std::size_t* accepted, uint32_t ticks) {
     if (ticks == 0 || ticks > 120) std::abort();
     last_wait_ms = ticks;
-    wait_ms_history.push_back(ticks);
+    if (record_wait_history) wait_ms_history.push_back(ticks);
     ++calls;
     if (calls == 1 || first_sample == 0)
         first_sample = static_cast<const int32_t*>(buf)[0];
@@ -184,6 +185,7 @@ static int CheckTxGainRails() {
     constexpr GainCase cases[] = {{-1, 0}, {101, 65536}, {INT32_MIN, 0},
         {INT32_MAX, 65536}, {0, 0}, {1, 6}, {50, 16384}, {100, 65536}};
     for (const auto& entry : cases) {
+        calls = 0;
         codec.SetOutputVolume(entry.volume);
         CHECK(codec.Write(pcm.data(), pcm.size()) == static_cast<int>(pcm.size()));
         for (std::size_t i = 0; i < pcm.size(); ++i) {
@@ -292,6 +294,7 @@ int main() {
     const auto sense_allocations = allocations;
     const auto sense_startup_allocations = startup_allocations;
     change_volume = &sense;
+    calls = 0;
     CHECK(sense.Write(pcm, 64) == 64);
     CHECK(first_sample == INT32_MIN);
     CHECK(sense.output_volume() == 10);
@@ -320,6 +323,7 @@ int main() {
         std::fill_n(pcm, 1920, 1000);
         calls = 0;
         wait_ms_history.clear();
+        record_wait_history = true;
         mock_now_us = 2000000;
         chunk_cost_us = 0;
         written.reset();
@@ -347,6 +351,7 @@ int main() {
         CHECK(timed.Write(pcm, 1920) == 0);
         CHECK(calls == 2);
         CHECK(timed.stale_publish_discards_ == 1);
+        record_wait_history = false;
         on_i2s_write_chunk = nullptr;
     }
     std::cout << "PASS actual accepted PCM gain across mid-write volume change\n";

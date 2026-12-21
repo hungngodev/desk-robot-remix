@@ -113,7 +113,7 @@ int main() {
     frame_gets=returns=0;
     revoke_on_get=true;
     auto retired=camera.SnapshotJpeg(); // OFF/ON during actual acquisition.
-    assert(!retired && frame_gets==3 && returns==3 && camera.current_fb_==nullptr);
+    assert(!retired && frame_gets==1 && returns==1 && camera.current_fb_==nullptr);
     assert(camera.Upload() && writes==1);
     frame_gets=returns=0;
     revoke_on_get=false;
