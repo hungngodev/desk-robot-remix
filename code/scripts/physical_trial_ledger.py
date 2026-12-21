@@ -45,7 +45,9 @@ _SELECTOR_ALLOWED_KEYS = _SELECTOR_REQUIRED_KEYS | frozenset({
     "manifest_path", "archived_runs",
 })
 _ARCHIVED_ENTRY_REQUIRED_KEYS = frozenset({"run_id", "assembly_id"})
-_ARCHIVED_ENTRY_ALLOWED_KEYS = _ARCHIVED_ENTRY_REQUIRED_KEYS | frozenset({"manifest_path"})
+_ARCHIVED_ENTRY_ALLOWED_KEYS = _ARCHIVED_ENTRY_REQUIRED_KEYS | frozenset({
+    "manifest_path", "zero_attempt_archive",
+})
 _finite_json_float = make_finite_float_parser("Nonfinite physical ledger number: ")
 
 
@@ -216,11 +218,15 @@ def load_current_run_selector(
                     raise ValueError(
                         f"Archived A5 manifest {key} disagrees with archived_runs entry"
                     )
+        zero_attempt = entry.get("zero_attempt_archive", False)
+        if type(zero_attempt) is not bool:
+            raise ValueError("Current-run selector zero_attempt_archive must be a boolean")
         archived_runs.append({
             "run_id": entry["run_id"],
             "assembly_id": entry["assembly_id"],
             "manifest_path": arch_manifest_rel,
             "manifest": arch_manifest,
+            "zero_attempt_archive": zero_attempt,
         })
 
     return {
@@ -354,6 +360,15 @@ def score_selected_current_run(
             raise ValueError(
                 "Unarchived A5 runs exist in CSV for selected robot: " + ", ".join(unlisted)
             )
+        missing_archived = sorted(
+            rid
+            for rid in (declared_archived - present_archived)
+            if archived_by_run_id[rid].get("zero_attempt_archive") is not True
+        )
+        if missing_archived:
+            raise ValueError(
+                "Declared archived A5 runs missing from CSV: " + ", ".join(missing_archived)
+            )
         score = summarize(
             rows,
             robot_id,
@@ -385,6 +400,17 @@ def score_selected_current_run(
             raise ValueError(
                 "Unarchived A5 assemblies exist in CSV for selected robot: "
                 + ", ".join(unlisted)
+            )
+        zero_attempt_asm = {
+            entry["assembly_id"]
+            for entry in selector["archived_runs"]
+            if entry.get("zero_attempt_archive") is True
+        }
+        missing_archived = sorted(seen_arch_assemblies - present_archived - zero_attempt_asm)
+        if missing_archived:
+            raise ValueError(
+                "Declared archived A5 assemblies missing from CSV: "
+                + ", ".join(missing_archived)
             )
         score = summarize(
             rows,

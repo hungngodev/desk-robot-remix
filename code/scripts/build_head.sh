@@ -57,14 +57,24 @@ if [[ ! -x "$tools_root/sdk-bootstrap/bin/python" || ! -f "$tools_root/esp-idf/e
   exit 1
 fi
 # Check the SDK before its export script or build can run.
+sdk_git() {
+  local vars=()
+  while IFS= read -r name; do
+    [[ -n "$name" ]] && vars+=(-u "$name")
+  done < <(git rev-parse --local-env-vars)
+  env "${vars[@]}" git "$@"
+}
+sdk_real="$(cd "$tools_root/esp-idf" && pwd -P)"
 if ! expected_idf="$("$tools_root/sdk-bootstrap/bin/python" -c 'import json; print(json.load(open("toolchain-lock.json"))["esp_idf"]["commit"])')" ||
-   ! actual_idf="$(git -C "$tools_root/esp-idf" rev-parse HEAD)" ||
+   ! sdk_top="$(sdk_git -C "$sdk_real" rev-parse --show-toplevel)" ||
+   [[ "$(cd "$sdk_top" && pwd -P)" != "$sdk_real" ]] ||
+   ! actual_idf="$(sdk_git -C "$sdk_real" rev-parse HEAD)" ||
    [[ "$actual_idf" != "$expected_idf" ]]; then
   echo "ESP-IDF revision differs from toolchain-lock.json or cannot be verified; inspect the existing SDK checkout." >&2
   exit 1
 fi
 # A pinned commit does not account for edits to tracked SDK inputs.
-if ! sdk_changes="$(git --no-optional-locks -C "$tools_root/esp-idf" status \
+if ! sdk_changes="$(sdk_git --no-optional-locks -C "$sdk_real" status \
         --porcelain=v1 --untracked-files=no --ignore-submodules=untracked)" ||
    [[ -n "$sdk_changes" ]]; then
   echo "ESP-IDF checkout is not verified clean. Preserve local changes and use a clean pinned checkout." >&2

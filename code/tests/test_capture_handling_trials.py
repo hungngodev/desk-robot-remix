@@ -547,3 +547,16 @@ def test_interrupted_trial_write_removes_partial_file(tmp_path, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         save_private_trial_rows(output, [{"label": "upright"}])
     assert not output.exists()
+
+
+def test_save_private_trial_rows_enforces_300kb_utf8_bound(tmp_path):
+    # #662: exact 300000-byte UTF-8 JSONL writes; 300001 bytes fails without creating output.
+    base_len = len(json.dumps({"p": ""}, separators=(",", ":")) + "\n")
+    ok_path = tmp_path / "ok.jsonl"
+    save_private_trial_rows(ok_path, [{"p": "a" * (300000 - base_len)}])
+    assert len(ok_path.read_bytes()) == 300000
+
+    bad_path = tmp_path / "bad.jsonl"
+    with pytest.raises(ValueError, match="Oversized handling trial log"):
+        save_private_trial_rows(bad_path, [{"p": "a" * (300001 - base_len)}])
+    assert not bad_path.exists()

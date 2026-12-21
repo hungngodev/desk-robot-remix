@@ -293,6 +293,12 @@ async def main() -> None:
     existing = Calibration.model_validate(source)
     if existing.simulation_only:
         raise ValueError("Simulation-only geometry cannot calibrate a physical jaw")
+    if existing.robot_id is not None and existing.robot_id != args.robot:
+        raise ValueError(
+            f"Source robot_id {existing.robot_id!r} does not match --robot {args.robot!r}"
+        )
+    if existing.robot_id is None and existing.measured:
+        raise ValueError("Ownerless measured calibration cannot be bound to a physical robot")
     readings = {}
     boot_state = {}  # shared WROOM identity across all three manual phases
     async with httpx.AsyncClient() as client:

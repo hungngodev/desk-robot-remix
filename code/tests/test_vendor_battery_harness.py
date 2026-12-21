@@ -27,6 +27,12 @@ def complete_paper_pack(monkeypatch):
         "size_mm": (60.0, 30.0, 8.0),
         "continuous_a": 3.0, "max_discharge_a": 4.0,
         "pcm": True, "ntc": "10k", "connector": "TEST-3P",
+        "ntc_curve": {
+            "part_id": "SEMITEC-103AT-2",
+            "r25_ohm": 10000,
+            "b25_85_k": 3435,
+            "tolerance_pct": 1.0,
+        },
         "connector_continuous_a": 4.0, "lead_continuous_a": 4.0,
         "terminal_roles": (("1", "positive"), ("2", "negative_ntc_return"), ("3", "ntc")),
     }
@@ -535,3 +541,12 @@ def test_cli_propagates_exact_selected_harness(monkeypatch, capsys):
     assert all(r["connector_matches_selected_harness_on_paper"] is False for r in reports)
     assert all("selected_connector_variant_mismatch" in r["blocking_reasons"] for r in reports)
     assert not any(r["complete_power_path_safe_to_buy"] for r in reports)
+
+
+def test_nominal_10k_ntc_without_curve_is_blocked_on_paper(complete_paper_pack):
+    # #642: nominal '10k' alone does not identify R-T curve or tolerance.
+    screen, model, pack, demand, selected = complete_paper_pack
+    pack.pop("ntc_curve")
+    result = screen.evaluate(model, demand, tray_mm=(90, 46, 25), **selected)
+    assert result["pack_purchase_eligible_from_published_specs"] is False
+    assert "pack_ntc_curve_or_tolerance_unknown" in result["pack_purchase_spec_blockers"]

@@ -311,7 +311,10 @@ def calibrate_images(folder: Path, *, columns: int, rows: int,
     # symlink and can silently import an unrelated JPEG as measured evidence.
     # Check the entire lexical directory chain, not only the final folder.
     if any(part.is_symlink() for part in (folder, *folder.parents)):
-        raise ValueError("Checkerboard capture directory must not use symlinks")
+        raise ValueError(
+            "Checkerboard capture directory must not use symlinks "
+            "(on macOS, pass the physical path such as /private/var/... instead of /var/...)"
+        )
     # Preload the original bytes through held descriptors before native
     # decoding; a swapped file or parent must not replace checked evidence.
     files = _original_camera_jpegs(folder)

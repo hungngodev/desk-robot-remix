@@ -250,3 +250,53 @@ def test_documented_sense_build_modes_forward_exact_arguments(head_build):
         )
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout.splitlines()[-1]) == arguments
+
+
+def test_build_head_ignores_ambient_git_env_vars(tmp_path):
+    # #935: GIT_DIR / GIT_WORK_TREE must not spoof the pinned ESP-IDF check.
+    code = tmp_path / "code"
+    sdk = tmp_path / ".tools/esp-idf"
+    boot = tmp_path / ".tools/sdk-bootstrap/bin"
+    build = code / "firmware/head/build/xiaozhi-sense"
+    (code / "scripts").mkdir(parents=True)
+    (build / "scripts").mkdir(parents=True)
+    boot.mkdir(parents=True)
+    sdk.mkdir(parents=True)
+    (code / "scripts/build_head.sh").write_text(
+        (Path(__file__).resolve().parents[3] / "scripts/build_head.sh").read_text(),
+        encoding="utf-8",
+    )
+    (code / "firmware/head/dependencies.lock").write_text("lock\n", encoding="utf-8")
+    (build / "dependencies.lock").write_text("lock\n", encoding="utf-8")
+    (build / "scripts/build.py").write_text("print('ok')\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=sdk, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=sdk, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=sdk, check=True)
+    (sdk / "export.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=sdk, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=sdk, check=True)
+    real_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=sdk, text=True).strip()
+    (code / "toolchain-lock.json").write_text(
+        json.dumps({"esp_idf": {"commit": real_sha}}), encoding="utf-8",
+    )
+    fake_repo = tmp_path / "fake_repo"
+    fake_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=fake_repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=fake_repo, check=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=fake_repo, check=True)
+    (fake_repo / "f").write_text("x", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=fake_repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "fake"], cwd=fake_repo, check=True)
+    py_shim = boot / "python"
+    py_shim.write_text("#!/bin/sh\nexec python3 \"$@\"\n", encoding="utf-8")
+    py_shim.chmod(0o755)
+    import os
+
+    env = dict(os.environ)
+    env["GIT_DIR"] = str(fake_repo / ".git")
+    env["GIT_WORK_TREE"] = str(fake_repo)
+    res = subprocess.run(
+        ["bash", "scripts/build_head.sh", "--board", "sense"],
+        cwd=code, env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert res.returncode == 0, res.stderr

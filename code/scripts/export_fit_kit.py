@@ -480,6 +480,7 @@ def export_kit(
         raise FileNotFoundError(f"OpenSCAD is not installed: {openscad}")
     out.mkdir(parents=True, exist_ok=True)
     rendered: list[dict] = []
+    hw_projection = selected_hardware_projection(root)
     # No incomplete candidate part gets published if any SCAD render fails.
     with tempfile.TemporaryDirectory(prefix="desk-fit-", dir=out) as folder:
         stage = Path(folder)
@@ -516,7 +517,10 @@ def export_kit(
                     "bbox_mm": mesh_bounds_mm(target),
                     # This number describes how many provisional candidates
                     # to export for layout, NOT approved installed inventory.
-                    "quantity_per_robot": 8 if name == "tof_adjustable" else 1,
+                    "quantity_per_robot": (
+                        _tof_quantity_from_projection(hw_projection)
+                        if name == "tof_adjustable" else 1
+                    ),
                     "installed_quantity_per_robot": 0,
                     "temporary_fit_coupon": is_temporary_fit_coupon(name),
                 })
@@ -542,6 +546,7 @@ def export_kit(
             "source_chassis_battery_footprint": reference_body_footprint_screen(
                 root, out,
             ),
+            "selected_hardware_projection": hw_projection,
             "parts": rendered,
         }
         staged_manifest = stage / "fit_kit_manifest.json"
@@ -553,6 +558,43 @@ def export_kit(
                 raise ValueError(f"SCAD source changed during export: {source.name}")
         os.replace(staged_manifest, out / "fit_kit_manifest.json")
     return report
+
+
+_FIT_PROJECTION_ROLES = ("cliff_obstacle", "fsr", "mg90s", "speaker")
+
+
+def selected_hardware_projection(root: Path) -> dict[str, object]:
+    """Narrow geometry-selection projection from full-feature-plan.json (no pricing)."""
+    plan_path = root / "docs/hardware/full-feature-plan.json"
+    if not plan_path.is_file():
+        return {"plan_present": False, "roles": []}
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    by_id = {
+        part["id"]: part
+        for part in plan.get("parts", [])
+        if isinstance(part, dict) and isinstance(part.get("id"), str)
+    }
+    roles: list[dict[str, object]] = []
+    for role_id in _FIT_PROJECTION_ROLES:
+        part = by_id.get(role_id)
+        if part is None:
+            continue
+        review = part.get("order_review") if isinstance(part.get("order_review"), dict) else {}
+        roles.append({
+            "id": role_id,
+            "per_robot": part.get("per_robot"),
+            "sku": review.get("sku"),
+            "vendor": review.get("vendor"),
+        })
+    return {"plan_present": True, "roles": roles}
+
+
+def _tof_quantity_from_projection(projection: dict[str, object]) -> int:
+    for role in projection.get("roles", []):
+        if (isinstance(role, dict) and role.get("id") == "cliff_obstacle"
+                and type(role.get("per_robot")) is int and role["per_robot"] > 0):
+            return role["per_robot"]
+    return 8
 
 
 def _validate_build_volume(bed_xyz_mm: list[float] | tuple[float, float, float]) -> None:
@@ -672,7 +714,8 @@ def verify_fit_kit(root: Path = ROOT, *, output_dir: Path | None = None) -> dict
         "provisional_fit_parts_only", "source_geometry_rendered",
         "hardware_fit_verified", "full_printable_assembly_verified",
         "dock_charge_contacts_approved", "commercial_manufacture_authorized",
-        "fdm_print_guidance", "power_fit_scope", "source_chassis_battery_footprint", "parts",
+        "fdm_print_guidance", "power_fit_scope", "source_chassis_battery_footprint",
+        "selected_hardware_projection", "parts",
     }:
         raise ValueError("Unexpected fit kit manifest fields")
     # Generated STLs are only reversible coupons. A hand-edited manifest
@@ -698,6 +741,10 @@ def verify_fit_kit(root: Path = ROOT, *, output_dir: Path | None = None) -> dict
         reference_body_footprint_screen(root, output),
     ):
         raise ValueError("Source chassis / battery tray footprint screen changed")
+    expected_projection = selected_hardware_projection(root)
+    if not same_json_evidence(report.get("selected_hardware_projection"), expected_projection):
+        raise ValueError("Selected hardware projection changed")
+    tof_quantity = _tof_quantity_from_projection(expected_projection)
     expected = {}
     for folder, filename, names in (
         ("adapter_stls", "one_robot_adapter_kit.scad", ADAPTERS),
@@ -733,7 +780,7 @@ def verify_fit_kit(root: Path = ROOT, *, output_dir: Path | None = None) -> dict
         # Sources and mesh bytes cannot validate a hand-edited label, unit
         # system or quoted build quantity. Keep source-first prototypes
         # from being mistaken for final install or procurement instructions.
-        quantity = 8 if name == "tof_adjustable" else 1
+        quantity = tof_quantity if name == "tof_adjustable" else 1
         if (item.get("part") != name or item.get("units") != "mm"
                 or type(item.get("quantity_per_robot")) is not int
                 or item["quantity_per_robot"] != quantity):

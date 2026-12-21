@@ -1870,3 +1870,33 @@ def test_fit_kit_real_renderer_manifest_bytes_repeat(determinism_checkout, tmp_p
     assert source.verify_fit_kit(determinism_checkout, output_dir=first) == (
         source.verify_fit_kit(determinism_checkout, output_dir=second)
     )
+
+
+def test_fit_kit_projection_tracks_sku_and_qty_not_prices(tmp_path):
+    # #1090: narrow geometry projection binds SKU/vendor/per_robot and ignores price changes.
+    source = module()
+    plan_path = tmp_path / "docs/hardware/full-feature-plan.json"
+    plan_path.parent.mkdir(parents=True)
+    plan = {
+        "parts": [{
+            "id": "cliff_obstacle",
+            "per_robot": 8,
+            "order_review": {"sku": "CJVL53L0XV2", "vendor": "TENSTAR", "unit_usd": 1.50},
+        }],
+    }
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    base = source.selected_hardware_projection(tmp_path)
+    assert base["plan_present"] is True
+    assert source._tof_quantity_from_projection(base) == 8
+
+    # Price-only change leaves projection identical.
+    plan["parts"][0]["order_review"]["unit_usd"] = 9.99
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    assert source.selected_hardware_projection(tmp_path) == base
+
+    # SKU or quantity change alters projection.
+    plan["parts"][0]["per_robot"] = 6
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    changed = source.selected_hardware_projection(tmp_path)
+    assert changed != base
+    assert source._tof_quantity_from_projection(changed) == 6
