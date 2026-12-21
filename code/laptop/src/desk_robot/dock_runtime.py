@@ -133,17 +133,32 @@ async def detect_bounded(jpeg: bytes, calibration: DockCameraCalibration, *,
     return await _DETECTOR_POOL.detect(jpeg, calibration, captured_at=captured_at)
 
 
-def unpack_dock_frame(observation) -> tuple[bytes, float]:
+def classify_dock_receipt(observation) -> str:
+    """Distinguish authenticated 4-field live stream receipts from compat forms."""
+    if isinstance(observation, tuple) and len(observation) == 4:
+        return "authenticated_live_4tuple"
+    if isinstance(observation, tuple) and len(observation) == 2:
+        return "compat_2tuple"
+    if isinstance(observation, bytes):
+        return "compat_bare_bytes"
+    raise ValueError("Invalid or stale dock camera receipt")
+
+
+def unpack_dock_frame(
+    observation, *, require_full_provenance: bool = False,
+) -> tuple[bytes, float]:
     """Keep authenticated JPEG paired with its original Mac receipt clock.
 
-    Legacy simulation heads return bare JPEG bytes. Real HttpHead returns an
-    immutable (JPEG, received_at) pair from its camera condition lock.
+    Hardware callers pass ``require_full_provenance=True`` to reject bare bytes
+    or 2-tuple compatibility receipts lacking Sense identity and generation.
     """
     now = time.monotonic()
-    if isinstance(observation, bytes):
+    provenance = classify_dock_receipt(observation)
+    if require_full_provenance and provenance != "authenticated_live_4tuple":
+        raise ValueError("Invalid or stale dock camera receipt")
+    if provenance == "compat_bare_bytes":
         return observation, now
-    if (not isinstance(observation, tuple) or len(observation) not in (2, 4)
-            or not isinstance(observation[0], bytes)
+    if (not isinstance(observation[0], bytes)
             or type(observation[1]) not in (int, float)):
         raise ValueError("Invalid or stale dock camera receipt")
     if not is_finite_number(observation[1]):
@@ -178,10 +193,26 @@ def _camera_metadata_read(consent_valid, read, *args):
     return read_if_current()
 
 
+def _consent_checker(consent_valid: Callable[[], bool] | None) -> Callable[[], None] | None:
+    if consent_valid is None:
+        return None
+
+    def check() -> None:
+        if not consent_valid():
+            raise PermissionError("Camera consent revoked")
+
+    return check
+
+
 async def verify_selected_dock_frame(
     head, observation, *, consent_valid: Callable[[], bool] | None = None,
+    require_full_provenance: bool = False,
 ) -> None:
     """Reject stream replacement after an awaited dock vision or body call."""
+    if require_full_provenance and (
+        not isinstance(observation, tuple) or len(observation) != 4
+    ):
+        raise ValueError("Invalid or stale dock camera receipt")
     if isinstance(observation, tuple) and len(observation) == 4:
         verify = getattr(head, "dock_receipt_current", None)
         if not callable(verify):
@@ -190,13 +221,20 @@ async def verify_selected_dock_frame(
         # adapter. Its deadline is the original frame's remaining lifetime,
         # not a new timeout that would extend stale camera evidence.
 
-        _, received_at = unpack_dock_frame(observation)
+        _, received_at = unpack_dock_frame(
+            observation, require_full_provenance=require_full_provenance,
+        )
         remaining = dock_time_remaining(time.monotonic() - received_at)
         if remaining <= 0:
             raise ValueError("Invalid or stale dock camera receipt")
+        reply_kwargs = (
+            {"validity_check": _consent_checker(consent_valid)}
+            if consent_valid is not None else {}
+        )
         verdict = await _bounded_head_reply(
             _camera_metadata_read(consent_valid, verify, observation), seconds=remaining,
             timeout_message="Dock frame source verification timed out",
+            **reply_kwargs,
         )
         # HttpHead has an exception-based, None-on-success contract. A
         # false or otherwise unexpected verdict must never authorize motion.
@@ -204,11 +242,12 @@ async def verify_selected_dock_frame(
             raise ValueError("Dock frame source verification denied")
         # Even an apparently successful reply can arrive after the receipt
         # expired (for example while the event loop was busy).
-        unpack_dock_frame(observation)
+        unpack_dock_frame(observation, require_full_provenance=require_full_provenance)
 
 
 async def observe_actual_dock(
     head, robot, *, consent_valid: Callable[[], bool] | None = None,
+    require_full_provenance: bool = False,
 ) -> dict:
     """Real head JPEG in, real marker pose out. No movement is possible here.
 
@@ -262,9 +301,14 @@ async def observe_actual_dock(
             capture_dock = getattr(head, "snapshot_for_dock", head.snapshot)
             return await capture_dock()
 
+        reply_kwargs = (
+            {"validity_check": _consent_checker(consent_valid)}
+            if consent_valid is not None else {}
+        )
         observation = await _bounded_head_reply(
             capture_current_dock_frame(), seconds=3.0,
             timeout_message="Dock diagnostic camera snapshot timeout",
+            **reply_kwargs,
         )
     except (OSError, ConnectionError, TimeoutError, RuntimeError, ValueError) as exc:
         if consent_denied():
@@ -278,7 +322,10 @@ async def observe_actual_dock(
         return _hold(robot.id, reason="Camera consent revoked",
                      source="camera_consent_revoked")
     try:
-        jpeg, received_at = unpack_dock_frame(observation)
+        provenance = classify_dock_receipt(observation)
+        jpeg, received_at = unpack_dock_frame(
+            observation, require_full_provenance=require_full_provenance,
+        )
     except ValueError:
         return _hold(robot.id, reason="Invalid or stale dock camera receipt",
                      source="head_snapshot_invalid")
@@ -307,6 +354,7 @@ async def observe_actual_dock(
         observed_pid = await _bounded_head_reply(
             _camera_metadata_read(consent_valid, read_identity, *args), seconds=remaining,
             timeout_message="Dock camera live sensor identity timeout",
+            **reply_kwargs,
         )
     except Exception as exc:
         # Cancellation propagates; asyncio.CancelledError is BaseException.
@@ -361,7 +409,10 @@ async def observe_actual_dock(
                      source="camera_consent_revoked")
     # The native detector can finish after a same-PID stream reconnect.
     try:
-        await verify_selected_dock_frame(head, observation, consent_valid=consent_valid)
+        await verify_selected_dock_frame(
+            head, observation, consent_valid=consent_valid,
+            require_full_provenance=require_full_provenance,
+        )
     except Exception as exc:
         if isinstance(exc, PermissionError) and consent_denied():
             return _hold(robot.id, reason="Camera consent revoked",
@@ -442,10 +493,16 @@ async def observe_actual_dock(
         assessed_at - pose.captured_at, DOCK_OBSERVATION_MAX_AGE_S,
     ):
         pose = None
+    live_verified = provenance == "authenticated_live_4tuple"
     return {
         "robot_id": robot.id, "phase": assessment.phase,
         "reason": assessment.reason,
-        "source": "head_jpeg_observed_on_mac_receipt",
+        "source": (
+            "head_jpeg_observed_on_mac_receipt" if live_verified
+            else "head_jpeg_compat_unverified"
+        ),
+        "receipt_provenance": provenance,
+        "authenticated_live_receipt": live_verified,
         "pose": (
             {
                 "x_mm": pose.x_mm, "y_mm": pose.y_mm, "z_mm": pose.z_mm,

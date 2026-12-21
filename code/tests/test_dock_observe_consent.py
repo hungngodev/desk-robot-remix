@@ -25,7 +25,7 @@ def test_dock_observe_never_publishes_old_grant_pose(
         "motor_authorized": False, "charging_authorized": False,
     }
 
-    async def observe(head, robot, *, consent_valid=None):
+    async def observe(head, robot, *, consent_valid=None, require_full_provenance=False):
         assert consent_valid is not None and consent_valid()
         calls.append(robot.id)
         if grant_change in {"revoke", "regrant"}:
@@ -221,7 +221,7 @@ def test_revoking_consent_cancels_running_observation(
     robot_id = settings.robots[0].id
     cancelled = []
 
-    async def observe(head, robot, *, consent_valid=None):
+    async def observe(head, robot, *, consent_valid=None, require_full_provenance=False):
         assert consent_valid is not None and consent_valid()
         settings.voice_vision_tools_enabled = False
         if regrant:
@@ -263,7 +263,7 @@ async def test_passive_observation_lifetime(
     entered, finish = asyncio.Event(), asyncio.Event()
     observation = None
 
-    async def observe(head, robot, *, consent_valid):
+    async def observe(head, robot, *, consent_valid, require_full_provenance=False):
         nonlocal observation
         observation = asyncio.current_task()
         entered.set()

@@ -171,3 +171,25 @@ async def test_completed_child_after_deadline_is_not_accepted(monkeypatch, clock
 
     with pytest.raises(TimeoutError, match="expired"):
         await _bounded_head_reply(adapter(), seconds=1, timeout_message="expired")
+
+
+@pytest.mark.asyncio
+async def test_validity_predicate_rejects_uncancelled_revoked_child():
+    valid = True
+
+    async def sneaky():
+        nonlocal valid
+        valid = False
+        child = asyncio.current_task()
+        if child is not None:
+            child.uncancel()
+        return {"ok": True}
+
+    def check() -> None:
+        if not valid:
+            raise PermissionError("caller revoked authority")
+
+    with pytest.raises(PermissionError, match="revoked"):
+        await _bounded_head_reply(
+            sneaky(), seconds=1, timeout_message="timeout", validity_check=check,
+        )

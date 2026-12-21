@@ -82,10 +82,11 @@ def test_dock_observe_failure_contract(monkeypatch, source, status):
         "physical_acceptance_pass": False,
     }
 
-    async def observe(actual_head, actual_robot, *, consent_valid):
+    async def observe(actual_head, actual_robot, *, consent_valid, require_full_provenance=False):
         assert actual_head is head
         assert actual_robot is robot
         assert consent_valid()
+        assert require_full_provenance is True
         return diagnostic
 
     monkeypatch.setattr("desk_robot.api_dock_routes.observe_actual_dock", observe)
@@ -112,6 +113,7 @@ def test_dock_observe_rejects_consent_cycle_during_admission(monkeypatch):
     calls = []
 
     class CyclingSettings:
+        mode = "hardware"
         camera_consent_generation = 1
         switched = False
 
@@ -127,9 +129,10 @@ def test_dock_observe_rejects_consent_cycle_during_admission(monkeypatch):
         def register_camera_revocation(self, _listener):
             pass
 
-    async def observe(actual_head, actual_robot, *, consent_valid):
+    async def observe(actual_head, actual_robot, *, consent_valid, require_full_provenance=False):
         calls.append((actual_head, actual_robot))
         assert consent_valid()
+        assert require_full_provenance is True
         return {"source": "not_calibrated"}
 
     monkeypatch.setattr("desk_robot.api_dock_routes.observe_actual_dock", observe)
