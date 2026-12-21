@@ -1203,7 +1203,10 @@ def test_coercible_nonreal_dock_corners_never_reach_pnp(monkeypatch, dtype):
     ("view_name", "tx", "ty", "tz", "yaw_deg", "max_xyz_err_mm"),
     [
         ("near", 0.0, 0.0, 160.0, 0.0, 6.0),
-        ("far", 15.0, -5.0, 650.0, 0.0, 35.0),
+        # Keep far view clear of the default 15.0 mm lateral_tolerance_mm
+        # boundary so dual-IPPE tilt under sub-pixel noise does not
+        # legitimately straddle approach vs align and hold (#426).
+        ("far", 25.0, -5.0, 650.0, 0.0, 35.0),
         ("oblique_pos25", -10.0, 5.0, 320.0, 25.0, 18.0),
         ("oblique_neg25", 10.0, -5.0, 320.0, -25.0, 18.0),
         ("edge_frame", -195.0, -115.0, 320.0, 5.0, 15.0),
@@ -1301,6 +1304,10 @@ def test_detect_apriltag_noisy_corners_across_range_oblique_and_edge_views(
         ([(5.0, 0.0, 300.0), (22.0, 0.0, 300.0)], 120.0, False),
         # Disagree across approach vs hold distance boundary -> hold (None).
         ([(0.0, 0.0, 118.0), (0.0, 0.0, 130.0)], 120.0, False),
+        # Even sub-millimeter spread straddling lateral_tolerance_mm (15.0 mm)
+        # holds with and without target_distance_mm (#426).
+        ([(14.728, -5.0, 646.5), (15.05, -5.09, 646.6)], None, False),
+        ([(14.728, -5.0, 646.5), (15.05, -5.09, 646.6)], 120.0, False),
         # Without target_distance_mm, spread > 5 mm still fails closed -> None.
         ([(0.0, 0.0, 290.0), (0.0, 0.0, 300.0)], None, False),
     ],
