@@ -77,3 +77,15 @@ def test_ads1115_rejects_lower_spec_or_fewer_channel_siblings(bad_adc):
         "ads1115", SELECTED_SENSOR_NAMES["ads1115"],
         {"model": bad_adc.upper(), "sku": f"cand-{bad_adc}"},
     )
+
+
+@pytest.mark.parametrize("bad_mux", ["PCA9548A", "PD548A", "COM-05-067"])
+def test_i2c_mux_rejects_historical_or_noncanonical_identities(bad_mux):
+    assert not selected_sensor_identity_matches(
+        "i2c_mux", SELECTED_SENSOR_NAMES["i2c_mux"],
+        {"sku": bad_mux},
+    )
+    assert selected_sensor_identity_matches(
+        "i2c_mux", SELECTED_SENSOR_NAMES["i2c_mux"],
+        {"vendor": "SparkFun", "sku": "BOB-16784"},
+    )

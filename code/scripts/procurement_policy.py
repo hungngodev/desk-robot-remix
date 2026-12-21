@@ -7,6 +7,7 @@ from urllib.parse import unquote
 
 SELECTED_SENSOR_NAMES = {
     "cliff_obstacle": "VL53L0X GY-530 double-hole carrier candidate TENSTAR CJVL53L0XV2",
+    "i2c_mux": "TCA9548A 8 channel 3.3V compatible I2C multiplexer",
     "imu": "MPU6050 GY521 compatible six axis breakout",
     "ads1115": "ADS1115 4 channel ADC breakout",
     "wroom": "ESP32 WROOM32 development board",
@@ -14,6 +15,7 @@ SELECTED_SENSOR_NAMES = {
 }
 _REJECTED_SENSOR_IDENTITIES = {
     "cliff_obstacle": ("vl53l4cd", "vl6180x", "tcrt5000", "sen19006", "sen19018"),
+    "i2c_mux": ("pca9548a", "pd548a", "com05067"),
     "imu": ("berryimu",),
     "ads1115": ("ads1015", "ads1113", "ads1114"),
     "wroom": ("esp32c3", "c3supermini"),

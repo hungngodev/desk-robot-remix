@@ -48,6 +48,7 @@ from verify_system import source_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 SHA = re.compile(r"^[0-9a-f]{40}$")
+CANONICAL_PURCHASE_BRANCH = "codex/initial-remix"
 
 
 # Keep the existing procurement API backed by the shared procedure verifier.
@@ -68,8 +69,8 @@ def checkout_sha(lookup=None) -> str:
             or snapshot.get("tracked_clean") is not True
             or snapshot.get("root_tree_intact") is not True):
         raise ValueError("A clean exact commit and full repository tree are required for ordering")
-    # Source authority is the existing PR branch. A clean main checkout,
-    # stale fork or detached synthetic merge is not the purchase baseline.
+    # Source authority is the canonical default branch on hungngodev/desk-robot-remix.
+    # A retired PR branch, stale fork or detached synthetic merge is not the baseline.
     try:
         current_branch = subprocess.check_output(
             ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
@@ -78,36 +79,37 @@ def checkout_sha(lookup=None) -> str:
         ).strip()
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         current_branch = ""
-    if current_branch != "impl/mac-hardware-safety-preflight-2026-11-10":
-        raise ValueError("Purchasing requires the canonical PR #17 branch")
-    # A local branch name does not prove that the checkout is the live
-    # reviewed draft. Ordering from an old clean SHA could bypass newer
-    # power, charger, BOM or CAD blockers introduced on PR #17.
+    if current_branch != CANONICAL_PURCHASE_BRANCH:
+        raise ValueError(
+            f"Purchasing requires canonical branch {CANONICAL_PURCHASE_BRANCH}"
+        )
+    # A local branch name does not prove that the checkout matches the live
+    # canonical remote tip. Ordering from a stale clean SHA could bypass newer
+    # power, charger, BOM or CAD blockers merged onto the default branch.
     from verify_playbook_receipts import github_json
     live_lookup = github_json if lookup is None else lookup
     try:
-        pr = live_lookup(
-            "https://api.github.com/repos/"
-            "hungngodev/desk-robot-remix/pulls/17"
+        branch = live_lookup(
+            f"https://api.github.com/repos/{REPO}/branches/{CANONICAL_PURCHASE_BRANCH}"
         )
     except (HTTPError, URLError, ValueError, TimeoutError, OSError) as exc:
-        raise ValueError("Cannot verify live PR #17 purchasing revision") from exc
-    if not isinstance(pr, dict):
-        raise ValueError("Invalid live PR #17 purchasing revision")
-    head = pr.get("head")
-    base = pr.get("base")
-    head_repo = head.get("repo") if isinstance(head, dict) else None
-    base_repo = base.get("repo") if isinstance(base, dict) else None
-    if (type(pr.get("number")) is not int or pr["number"] != 17
-            or pr.get("state") != "open" or pr.get("draft") is not True
-            or not isinstance(head, dict)
-            or head.get("sha") != sha
-            or head.get("ref") != current_branch
-            or not isinstance(head_repo, dict)
-            or head_repo.get("full_name") != "hungngodev/desk-robot-remix"
-            or not isinstance(base_repo, dict)
-            or base_repo.get("full_name") != "hungngodev/desk-robot-remix"):
-        raise ValueError("Local checkout does not match live draft PR #17 head")
+        raise ValueError(
+            f"Cannot verify live canonical branch {CANONICAL_PURCHASE_BRANCH} revision"
+        ) from exc
+    if not isinstance(branch, dict):
+        raise ValueError(
+            f"Invalid live canonical branch {CANONICAL_PURCHASE_BRANCH} revision"
+        )
+    commit = branch.get("commit")
+    expected_commit_url = f"https://api.github.com/repos/{REPO}/commits/{sha}"
+    if (branch.get("name") != CANONICAL_PURCHASE_BRANCH
+            or not isinstance(commit, dict)
+            or commit.get("sha") != sha
+            or commit.get("url") != expected_commit_url):
+        raise ValueError(
+            f"Local checkout does not match live canonical branch "
+            f"{CANONICAL_PURCHASE_BRANCH} head"
+        )
     return sha
 
 
@@ -817,7 +819,7 @@ def procurement_review_statement(receipt: dict) -> str | None:
 
 
 def verified_procurement_review(receipt: dict, lookup) -> bool:
-    """Require a deliberate PR #17 comment from the actual claimed reviewer."""
+    """Require a deliberate repo issue/PR comment from the actual claimed reviewer."""
     if type(receipt) is not dict:
         return False
     url = receipt.get("review_url")
@@ -825,12 +827,15 @@ def verified_procurement_review(receipt: dict, lookup) -> bool:
     if type(url) is not str or type(reviewer) is not str:
         return False
     match = re.fullmatch(
-        rf"https://github\.com/{REPO}/pull/17#issuecomment-([0-9]+)", url,
+        rf"https://github\.com/{REPO}/(issues|pull)/([1-9][0-9]*)#issuecomment-([0-9]+)",
+        url,
     )
-    expected = procurement_review_statement(receipt)
-    if match is None or expected is None:
+    if match is None or (match[1] == "pull" and match[2] == "17"):
         return False
-    comment = lookup(f"https://api.github.com/repos/{REPO}/issues/comments/{match[1]}")
+    expected = procurement_review_statement(receipt)
+    if expected is None:
+        return False
+    comment = lookup(f"https://api.github.com/repos/{REPO}/issues/comments/{match[3]}")
     if type(comment) is not dict:
         return False
     actor = comment.get("user")

@@ -525,10 +525,26 @@ def test_candidate_buy_register_matches_exact_selected_bom_without_premium_pilot
             report["remaining_if_reported_stock_works"],
         )
         actual = tuple(int(value) for value in cells[2:8])
-        assert actual == expected, (
-            f"{ident}: register per/total/owned/estimate/ordered/gap "
-            f"{actual} disagrees with machine ledger {expected}"
-        )
+        if ident == "pir":
+            # #498: PIR is profile-gated off in default esp32_full (remaining=0)
+            # and active only in esp32_full_interaction_lab (remaining=4).
+            assert actual[:5] == expected[:5]
+            assert report["remaining_if_reported_stock_works"] == 0
+            assert report["excluded_from_order_as_profile_gated"] is True
+            lab_machine = {
+                row["id"]: row
+                for row in mod.generate(
+                    plan, firmware_profile="esp32_full_interaction_lab"
+                )["robots"]
+            }
+            assert lab_machine["pir"]["remaining_if_reported_stock_works"] == 4
+            assert lab_machine["pir"]["excluded_from_order_as_profile_gated"] is False
+            assert actual[5] == 4
+        else:
+            assert actual == expected, (
+                f"{ident}: register per/total/owned/estimate/ordered/gap "
+                f"{actual} disagrees with machine ledger {expected}"
+            )
         assert int(cells[8]) >= 0, ident
         assert int(cells[8]) <= report["remaining_if_reported_stock_works"], (
             f"{ident}: pilot count cannot exceed recorded shortage"
@@ -2753,10 +2769,16 @@ def test_separate_dock_pieces_are_costed_once_and_station_aliases_are_not():
 def test_dock_kit_and_station_aliases_require_exact_parent_binding():
     carrier = {"vendor": "generic", "sku": "parent", "pcb_revision": "A"}
     child = {"id": "dock_5v_adapter", "quantity_per_kit": 1, **carrier}
+    c13 = {"id": "dock_c13_mains_cord", "quantity_per_kit": 1, **carrier}
+    p1j = {"id": "dock_p1j_dc_harness", "quantity_per_kit": 1, **carrier}
     dock = {"id": child["id"], "parent_role": "dock_fixture", "disposition": "selected"}
     station = {"id": "room_scd40", "parent_role": "scd40", "disposition": "selected"}
     report = {"supplemental_decisions": [dock, station]}
     line = {"role_key": "dock:dock_fixture", "kit_components": []}
+    adapter_line = {
+        "role_key": "dock:dock_5v_adapter",
+        "kit_components": [c13, p1j],
+    }
     evidence = {
         "parts": {"dock_fixture": dict(carrier)},
         "room_pod": {"scd40": dict(carrier)},
@@ -2764,7 +2786,7 @@ def test_dock_kit_and_station_aliases_require_exact_parent_binding():
             dock["id"]: {"replacement_sku": "parent"},
             station["id"]: dict(carrier),
         },
-        "costs": {"lines": [line]},
+        "costs": {"lines": [line, adapter_line]},
     }
     assert mod.linked_parent_checkout_failures(report, evidence) == []
     line["kit_components"] = [child]
@@ -2772,10 +2794,12 @@ def test_dock_kit_and_station_aliases_require_exact_parent_binding():
         report, evidence
     ))
     dock["disposition"] = "included_in_parent"
+    line["kit_components"] = [child, c13, p1j]
+    evidence["costs"]["lines"] = [line]
     assert mod.linked_parent_checkout_failures(report, evidence) == []
-    line["kit_components"] = [child, child]
+    line["kit_components"] = [child, child, c13, p1j]
     assert mod.linked_parent_checkout_failures(report, evidence)
-    line["kit_components"] = [{**child, "quantity_per_kit": 2}]
+    line["kit_components"] = [{**child, "quantity_per_kit": 2}, c13, p1j]
     assert any("unverified included dock component" in e
                for e in mod.linked_parent_checkout_failures(report, evidence))
 
@@ -2783,6 +2807,7 @@ def test_dock_kit_and_station_aliases_require_exact_parent_binding():
     # even when the checkout lines row itself contains no duplicate entry.
     dock["disposition"] = "selected"
     line["kit_components"] = []
+    evidence["costs"]["lines"] = [line, adapter_line]
     evidence["costs"]["inventory"] = [
         {"role_key": "dock:dock_fixture", "kit_components": [child]},
     ]
@@ -2791,11 +2816,51 @@ def test_dock_kit_and_station_aliases_require_exact_parent_binding():
 
     dock["disposition"] = "included_in_parent"
     evidence["costs"]["inventory"] = []
-    line["kit_components"] = [child]
+    evidence["costs"]["lines"] = [line]
+    line["kit_components"] = [child, c13, p1j]
     evidence["supplemental_decisions"]["room_scd40"]["pcb_revision"] = "B"
     assert any("station alias" in e for e in mod.linked_parent_checkout_failures(
         report, evidence
     ))
+
+
+def test_dock_power_cord_and_p1j_harness_missing_included_and_separate():
+    """#509: each powered dock tracks grounded C13 cord and P1J DC harness."""
+    carrier = {"vendor": "MEAN WELL", "sku": "GST18A05-P1J", "pcb_revision": "A"}
+    c13 = {"id": "dock_c13_mains_cord", "quantity_per_kit": 1, **carrier}
+    p1j = {"id": "dock_p1j_dc_harness", "quantity_per_kit": 1, **carrier}
+    dock = {"id": "dock_5v_adapter", "parent_role": "dock_fixture", "disposition": "selected"}
+    report = {"supplemental_decisions": [dock]}
+    base = {
+        "parts": {"dock_fixture": dict(carrier)},
+        "room_pod": {},
+        "supplemental_decisions": {"dock_5v_adapter": {"replacement_sku": "GST18A05-P1J"}},
+    }
+    missing = {**base, "costs": {"lines": [
+        {"role_key": "dock:dock_fixture", "kit_components": []},
+        {"role_key": "dock:dock_5v_adapter", "kit_components": []},
+    ]}}
+    errs = mod.linked_parent_checkout_failures(report, missing)
+    assert any("dock_c13_mains_cord: missing" in e for e in errs)
+    assert any("dock_p1j_dc_harness: missing" in e for e in errs)
+
+    separate = {**base, "costs": {"lines": [
+        {"role_key": "dock:dock_fixture", "kit_components": []},
+        {"role_key": "dock:dock_5v_adapter", "kit_components": []},
+        {"role_key": "dock:dock_c13_mains_cord", **carrier},
+        {"role_key": "dock:dock_p1j_dc_harness", **carrier},
+    ]}}
+    assert mod.linked_parent_checkout_failures(report, separate) == []
+
+    dup = {**base, "costs": {"lines": [
+        {"role_key": "dock:dock_fixture", "kit_components": []},
+        {"role_key": "dock:dock_5v_adapter", "kit_components": [c13, p1j]},
+        {"role_key": "dock:dock_c13_mains_cord", **carrier},
+    ]}}
+    assert any(
+        "dock_c13_mains_cord: duplicate included and separate" in e
+        for e in mod.linked_parent_checkout_failures(report, dup)
+    )
 
 
 @pytest.mark.parametrize("stage", [
@@ -3345,3 +3410,87 @@ def test_paid_in_flight_power_kit_requires_all_component_identities(scope, valid
             False if scope == "first_robot" else None
         )
         assert any("complete power kit lacks exact" in error for error in cost["errors"])
+
+
+def test_rgb_paired_addon_enabled_disabled_and_unreviewed_dispositions():
+    """#505: reviewed disabled RGB excludes rgb+logic_level and preserves haptic/A12 gates."""
+    import json
+
+    plan = json.loads(mod.PLAN.read_text(encoding="utf-8"))
+    default = mod.generate(plan)
+    assert default["rgb_enabled"] is True
+    assert mod.RGB_HAPTIC_COMBINED_GATE in default["missing_system_evidence"]
+    by_id = {row["id"]: row for row in default["robots"]}
+    assert by_id["rgb"]["remaining_if_reported_stock_works"] == 5
+    assert by_id["logic_level"]["remaining_if_reported_stock_works"] == 5
+
+    receipt_ok = {
+        "result": "pass",
+        "evidence_url": "https://example.org/rgb-disabled-review",
+        "tested_on": "2026-12-04",
+        "reviewer": "alice",
+    }
+    disabled = mod.generate(plan, {"system": {"rgb_feature_disposition": {
+        "enabled": False, "reviewed": True, "receipt": receipt_ok,
+        "excluded_roles": ["rgb", "logic_level"],
+    }}})
+    assert disabled["rgb_enabled"] is False
+    assert mod.RGB_HAPTIC_COMBINED_GATE not in disabled["missing_system_evidence"]
+    assert mod.HAPTIC_ONLY_GATE in disabled["missing_system_evidence"]
+    assert "haptic_hc123_one_shot_stuck_i2c_and_motor_thermal_trial" in disabled[
+        "missing_system_evidence"
+    ]
+    assert "first_robot_a12_sound_lighting_acceptance" in disabled["missing_system_evidence"]
+    d_by_id = {row["id"]: row for row in disabled["robots"]}
+    assert d_by_id["rgb"]["remaining_if_reported_stock_works"] == 0
+    assert d_by_id["logic_level"]["remaining_if_reported_stock_works"] == 0
+    assert d_by_id["rgb"]["excluded_from_order_as_disabled_rgb"] is True
+    assert d_by_id["logic_level"]["excluded_from_order_as_disabled_rgb"] is True
+
+    bad_single = mod.generate(plan, {"system": {"rgb_feature_disposition": {
+        "enabled": False, "reviewed": True, "receipt": receipt_ok,
+        "excluded_roles": ["rgb"],
+    }}})
+    assert bad_single["rgb_enabled"] is True
+    assert "invalid_rgb_feature_disposition" in bad_single["missing_system_evidence"]
+
+
+@pytest.mark.parametrize("field,replacement", [
+    (1, "OtherVendor"),
+    (2, "OTHER-SKU"),
+    (3, "https://www.sparkfun.com/other-mux.html"),
+])
+def test_pilot_mux_identity_mutation_clears_brand_and_bench_scope(
+    monkeypatch, field, replacement,
+):
+    """#912: bind brand & bench scope metadata to exact canonical vendor/SKU/URL."""
+    import json
+
+    plan = json.loads(mod.PLAN.read_text(encoding="utf-8"))
+    report = mod.generate(plan)
+    orig = list(mod.PILOT_SAMPLE_PRODUCTS["i2c_mux"])
+    orig[field] = replacement
+    monkeypatch.setitem(mod.PILOT_SAMPLE_PRODUCTS, "i2c_mux", tuple(orig))
+    pilot = mod.first_robot_pilot_samples(report)
+    mux = next(row for row in pilot["roles"] if row["id"] == "i2c_mux")
+    assert mux["manufacturer_or_brand"] is None
+    assert mux["pilot_scope_requirements"] is None
+    cart_md = mod.render_pilot_supplier_cart(report)
+    samples_md = mod.render_first_robot_pilot_samples(report)
+    assert "Selected mux BOB-16784" not in cart_md
+    assert "Selected mux BOB-16784" not in samples_md
+    assert "bench-scope metadata held" in cart_md
+    assert "bench-scope metadata held" in samples_md
+
+
+@pytest.mark.parametrize("owned,expected_qty", [(2, 0), (1, 1), (0, 2)])
+def test_pilot_mux_remaining_quantities_zero_one_two(owned, expected_qty):
+    """#912: pilot sample quantity respects 0/1/2 remaining mux slots."""
+    import json
+
+    plan = json.loads(mod.PLAN.read_text(encoding="utf-8"))
+    next(p for p in plan["parts"] if p["id"] == "i2c_mux")["reported_owned_total"] = owned
+    report = mod.generate(plan)
+    pilot = mod.first_robot_pilot_samples(report)
+    mux = next(r for r in pilot["roles"] if r["id"] == "i2c_mux")
+    assert mux["pilot_sample_quantity"] == expected_qty

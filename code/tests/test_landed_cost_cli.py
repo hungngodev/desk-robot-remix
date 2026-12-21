@@ -249,3 +249,111 @@ def test_incompatible_release_format_is_rejected_before_input_io(
     assert result.stdout == ""
     assert message in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_evaluation_cli_classifies_selected_vs_historical_wrong_seller_and_paired_qty(tmp_path):
+    """#614: distinguish selected BOB-16784 single-lane eval from historical fixtures."""
+    selected = {
+        "costs": {
+            "scope": "evaluation",
+            "currency": "USD",
+            "paid_orders_complete": True,
+            "lines": [
+                {
+                    "role_key": "robot:cliff_obstacle",
+                    "seller": "AliExpress",
+                    "sku": "CJVL53L0XV2",
+                    "quantity_packages": 1,
+                    "units_per_package": 1,
+                    "package_price_usd": "1.50",
+                    "quote_reference": "sel-tof",
+                    "quoted_at": "2026-12-04",
+                    "stock_evidence_url": "https://www.aliexpress.com/item/1005008660297436.html",
+                },
+                {
+                    "role_key": "robot:i2c_mux",
+                    "seller": "SparkFun",
+                    "sku": "BOB-16784",
+                    "quantity_packages": 1,
+                    "units_per_package": 1,
+                    "package_price_usd": "6.95",
+                    "quote_reference": "sel-mux",
+                    "quoted_at": "2026-12-04",
+                    "stock_evidence_url": (
+                        "https://www.sparkfun.com/"
+                        "sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html"
+                    ),
+                },
+            ],
+            "seller_charges": [
+                {"seller": "AliExpress", "shipping_usd": "0.00", "tax_usd": "0.00",
+                 "duties_usd": "0.00", "discount_usd": "0.00"},
+                {"seller": "SparkFun", "shipping_usd": "5.00", "tax_usd": "0.00",
+                 "duties_usd": "0.00", "discount_usd": "0.00"},
+            ],
+            "paid_orders": [{
+                "order_reference": "already-paid",
+                "total_paid_usd": "13.67",
+                "allocations": [{"role_key": "robot:xiao_sense", "quantity": 1}],
+            }],
+        }
+    }
+    sel_path = tmp_path / "selected.json"
+    sel_path.write_text(json.dumps(selected), encoding="utf-8")
+    res_json = run_cost("--evidence", str(sel_path), "--format", "landed-cost-json")
+    assert res_json.returncode == 0
+    data = json.loads(res_json.stdout)
+    assert data["evaluation_identity_disposition"] == "SELECTED_SINGLE_LANE_EVALUATION"
+    assert data["selected_for_active_evaluation"] is True
+    res_md = run_cost("--evidence", str(sel_path), "--format", "landed-cost-markdown")
+    assert "SELECTED_SINGLE_LANE_EVALUATION" in res_md.stdout
+    assert "selected_for_active_evaluation=yes" in res_md.stdout
+
+    hist_path = tmp_path / "historical.json"
+    hist_path.write_text(json.dumps(sample_quote()), encoding="utf-8")
+    hist_data = json.loads(
+        run_cost("--evidence", str(hist_path), "--format", "landed-cost-json").stdout
+    )
+    assert hist_data["evaluation_identity_disposition"] == (
+        "HISTORICAL_COMPARISON_FIXTURE_NOT_SELECTED"
+    )
+    assert hist_data["selected_for_active_evaluation"] is False
+    assert hist_data["payable_now_cents"] == 655
+    hist_md = run_cost("--evidence", str(hist_path), "--format", "landed-cost-markdown").stdout
+    assert "HISTORICAL_COMPARISON_FIXTURE_NOT_SELECTED" in hist_md
+
+    wrong = json.loads(json.dumps(selected))
+    wrong["costs"]["lines"][1]["seller"] = "ElectroPeak"
+    wrong_path = tmp_path / "wrong.json"
+    wrong_path.write_text(json.dumps(wrong), encoding="utf-8")
+    wrong_data = json.loads(
+        run_cost("--evidence", str(wrong_path), "--format", "landed-cost-json").stdout
+    )
+    assert wrong_data["evaluation_identity_disposition"] == (
+        "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY"
+    )
+    assert wrong_data["selected_for_active_evaluation"] is False
+
+    bad_url = json.loads(json.dumps(selected))
+    bad_url["costs"]["lines"][1]["stock_evidence_url"] = (
+        "https://www.sparkfun.com:8443/"
+        "sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html?variant=other"
+    )
+    bad_url_path = tmp_path / "bad-url.json"
+    bad_url_path.write_text(json.dumps(bad_url), encoding="utf-8")
+    bad_url_data = json.loads(
+        run_cost("--evidence", str(bad_url_path), "--format", "landed-cost-json").stdout
+    )
+    assert bad_url_data["evaluation_identity_disposition"] == (
+        "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY"
+    )
+    assert bad_url_data["selected_for_active_evaluation"] is False
+
+    paired = json.loads(json.dumps(selected))
+    paired["costs"]["lines"][1]["quantity_packages"] = 2
+    paired_path = tmp_path / "paired.json"
+    paired_path.write_text(json.dumps(paired), encoding="utf-8")
+    paired_data = json.loads(
+        run_cost("--evidence", str(paired_path), "--format", "landed-cost-json").stdout
+    )
+    assert paired_data["calculation_complete_not_physical_approval"] is False

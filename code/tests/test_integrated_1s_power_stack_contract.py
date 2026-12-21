@@ -196,3 +196,24 @@ def test_sensor_3v3_regulator_has_explicit_vin_and_aggregate_load_contract():
         assert token in register
     assert "VIN from protected regulated 5V logic rail" in circuit
     assert "physical HOLD until rail sequencing" in circuit
+
+
+def test_power_docs_and_plan_agree_on_bq24075_and_shunt_profile_parity():
+    """#1068/#1069: keep charger selection, shunt profiles, and #2873 VIN aligned."""
+    import json
+
+    charging = (HW / "charging-design-and-validation.md").read_text(encoding="utf-8")
+    shopping = (HW / "modular-priority-shopping-guide.md").read_text(encoding="utf-8")
+    plan = json.loads((HW / "full-feature-plan.json").read_text(encoding="utf-8"))
+    ina = next(p for p in plan["parts"] if p["id"] == "ina226")
+
+    assert "Historical / non-selected (superseded by BQ24075 above)" in charging
+    assert "Retain only as a provisional measured-load candidate" not in charging
+    assert "esp32_full_shunt_lab" in charging
+    assert "esp32_full_shunt_lab" in shopping
+    assert "as one assembly" in shopping
+    assert "10 mOhm" in ina["notes"] and "esp32_full_shunt_lab" in ina["notes"]
+    assert "5 mOhm" in ina["notes"]
+    assert "esp32_full_shunt_lab" in ina["order_review"]["selection_summary"]
+    assert "protected regulated 5V logic rail (upstream of actuator cutoff)" in charging
+    assert "Pololu #2873" in charging

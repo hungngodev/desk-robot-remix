@@ -79,10 +79,10 @@ Demand is separate from whole packages and their projected contents. Projected s
 | robot:max17048 | 1 | 1 | 7Semi BO-10143 MAX17048 LiPoly/LiIon Fuel Gauge Mini Breakout; single standalone 0x36 fuel gauge with no second charger-integrated BQ27441/MAX17048 gauge. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:cap_power | 1 | 1 | Protected 1S pack with real 10k NTC to BQ24075 TS, Pololu #4082 fixed 5V and one MAX17048; separate components. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:sensor_3v3 | 1 | 1 | Pololu #2873 S9V11F3S5C3 for the dedicated 3.3 V expansion sensor rail. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
-| robot:switch_power | 1 | 1 | One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, and Kapton insulating backing for touch foil. | SUBASSEMBLY_COMPONENTS_REQUIRED |
+| robot:switch_power | 1 | 1 | One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, per-profile actuator reset-bias pulldowns, and Kapton insulating backing for touch foil. | SUBASSEMBLY_COMPONENTS_REQUIRED |
 | robot:bumper | 2 | 2 | Two exact D2F-01L3 low-current SPDT simulated-roller switches. Wire COM and NC in the GPIO35 series loop. | INDEXED_QUOTE_RECONFIRM |
 | robot:reed | 1 | 0 | One owned; optional read-only MCP23017 GPIOB0 active-low reed input on mux 0x71 lane 5. WROOM GPIO36 is reserved exclusively for left terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
-| robot:pir | 1 | 0 | One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. WROOM GPIO39 is reserved exclusively for right terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
+| robot:pir | 1 | 0 | One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. Gated on explicit esp32_full_interaction_lab (-DDESK_ROBOT_ENABLE_PIR=1). WROOM GPIO39 is reserved exclusively for right terminal IR receiver. | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:bmp280 | 1 | 0 | One photographed; do not mistake for humidity sensor | REPORTED_STOCK_INSPECTION_PENDING |
 | robot:sht41 | 1 | 1 | 7Semi ES-13522 SHT41 Digital Humidity and Temperature Sensor Tiny Breakout I2C Qwiic (14.35 × 6.12 mm, fixed 0x44) for opt-in local temperature and humidity changes. Deliberate breath interaction remains an unqualified expansion. | SOURCE_REVIEWED_CONFIRM_CHECKOUT |
 | robot:pn532 | 1 | 1 | Seeed Grove NFC PN532 113020006, set the carrier to I2C mode for accessory lane 5. | INDEXED_QUOTE_RECONFIRM |
@@ -279,6 +279,11 @@ The ~19 × 18 mm purple MAX98357A module accepts 2.5–5.5 V supply, defaults to
 - [Compatibility source 1](https://www.aliexpress.com/item/1005008660121858.html)
 - [Compatibility source 2](https://www.analog.com/media/en/technical-documentation/data-sheets/MAX98357A-MAX98357B.pdf)
 - Sourcing: Minimum listing pack is 3 pieces ($2.59 total, $0.86/pc on AliExpress); confirm MAX98357A (+AKM BGA/WLP or +AKK QFN) and avoid MAX98357B.
+- Required subcomponents (INCOMPLETE (HOLD)):
+  - `amp_vin_shared_5v_rail`: Shared regulated 5 V rail feed (Pololu S13V30F5 #4082) (first-unit 1, fleet 5, binding `linked_existing_decision`, price unknown, HOLD)
+  - `amp_vin_branch_leads_connector`: MAX98357A VIN branch >=22 AWG leads and keyed connector (first-unit 1, fleet 5, binding `linked_existing_role`, price unknown, HOLD)
+  - `amp_vin_branch_protection`: MAX98357A VIN branch overcurrent protection (first-unit 1, fleet 5, binding `linked_existing_role`, price unknown, HOLD)
+  - `amp_local_decoupling`: Local MAX98357A 0.1 uF + 10 uF 5 V bypass capacitors (first-unit 1, fleet 5, binding `linked_existing_role`, price unknown, HOLD)
 - After delivery: Verify chip mark (+AKM/+AKK), measure SD pull-up resistor ('105' 1 MOhm vs '501' 500 Ohm), floating GAIN (9 dB), 0.1 uF + 10 uF local 5V decoupling, head cavity clearance, load, SPL and thermal/AEC response.
 
 ### robot:speaker
@@ -291,7 +296,7 @@ State: **INDEXED_QUOTE_RECONFIRM**. Vendor/SKU: Challenge Electronics / CS20-02P
 
 Listed unit price $4.44 observed 2026-12-04: DigiKey 2603-CS20-02P110-04-1X-ND indexed live stock (~999 in stock at $4.44 qty 1 / $3.38 qty 10); reconfirm checkout shipping.. Reconfirm the actual variant, quantity and checkout total.
 
-Exact rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W speaker locked to the head CAD pocket and MAX98357A 5 V / 1.8 W nominal output. Reject 2030 4 Ω speakers (up to 3.2 W peak load and incompatible 20 × 30 mm enclosure).
+Exact rectangular 20 × 16 × 4.7 mm, 8 Ω speaker with a separate 2 W speaker power rating, locked to the head CAD pocket. MAX98357A typical output at VDD=5 V, 8 Ω + 68 μH, f=1 kHz, 12 dB gain: 1.4 W @ 1% THD+N (clean speech headroom) vs 1.8 W @ 10% THD+N (max-load thermal/power); proposed floating carrier GAIN is +9 dB nominal and unmeasured. Reject 2030 4 Ω speakers (up to 3.2 W peak load and incompatible 20 × 30 mm enclosure).
 
 - Source owner: [docs/cad/remixes/speaker_rect_fit_gauge.scad](../../docs/cad/remixes/speaker_rect_fit_gauge.scad)
 - Verification source: [code/tests/test_export_fit_kit.py](../../code/tests/test_export_fit_kit.py)
@@ -299,7 +304,7 @@ Exact rectangular 20 × 16 × 4.7 mm, 8 Ω, 2 W speaker locked to the head CAD p
 - [Compatibility source 1](https://www.digikey.com/en/products/detail/challenge-electronics/CS20-02P110-04-1X/30407069)
 - [Compatibility source 2](https://www.challengeelectronics.com/speakers/pdf/CS20-02P110-04-1X.pdf)
 - Sourcing: Reconfirm live DigiKey qty-1 price ($4.44 observed 2026-12-04, ~$3.38 at qty 10) and shipping/tax at checkout; confirm final enclosure baffle around rectangular frame.
-- After delivery: Check printed rectangular pocket and lead exit, keep both speaker terminals differential, and qualify fitted SPL, temperature and echo.
+- After delivery: Check printed rectangular pocket and lead exit, keep both speaker terminals differential, qualify clean speech headroom (<=1% THD+N, 1.4 W typ @ 8 Ω + 68 μH, 12 dB gain) separately from max-load thermal/power testing (up to 10% THD+N, 1.8 W typ) against the 2 W speaker rating, and measure fitted SPL, temperature and echo.
 
 ### robot:cap1188
 
@@ -369,6 +374,9 @@ Interlink identifies the exact MPN as FSR402 short tail with a 12.7 mm active ci
 - [Compatibility source 1](https://www.digikey.com/en/products/detail/interlink-electronics/34-00015/5416350)
 - [Compatibility source 2](https://www.interlinkelectronics.com/downloads/datasheets/fsr-400-series-datasheet.pdf#page=7)
 - Sourcing: Direct DigiKey page fetch returned 403; reconfirm live single-unit price ($9.35 indexed on DigiKey 1027-1018-ND), stock, and mating two-pin termination/breakout at checkout.
+- Required subcomponents (INCOMPLETE (HOLD)):
+  - `fsr_divider_belly_ain0`: 3.3 V FSR resistance-divider assembly (belly AIN0) (first-unit 1, fleet 5, binding `separate_unresolved`, price unknown, HOLD, 3.3 V AIN0 single_ended_to_gnd, resistor UNQUALIFIED_HOLD)
+  - `fsr_divider_jaw_ain1`: 3.3 V FSR resistance-divider assembly (jaw AIN1) (first-unit 1, fleet 5, binding `separate_unresolved`, price unknown, HOLD, 3.3 V AIN1 single_ended_to_gnd, resistor UNQUALIFIED_HOLD)
 - After delivery: Verify both mounts and tail routing on the fitted parts, then record independent baseline and loaded calibration.
 
 ### robot:ads1115
@@ -462,6 +470,7 @@ State: **EXACT_CARRIER_REQUIRED**. Vendor/SKU: unselected / unselected.
 - Source classification: `passive_bom_geometry_only`. These are source references; this generator does not run tests or qualify the received part.
 - Sourcing: Confirm included magnet diameter, thickness and diametric polarization. Choose a separately priced replacement only if the included magnets do not fit.
 - Sourcing: Exact purchasable vendor/SKU/carrier and its current quote required.
+- Kit-bundled magnet candidates (not verified stock): unknown=3, kit_covered=0, rejected=0, separate_sku_required=None.
 
 ### robot:ina226
 
@@ -528,14 +537,19 @@ Use the default 3.3 V output and the protected regulated 5 V input already alloc
 
 ### robot:switch_power
 
-One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, and Kapton insulating backing for touch foil.
+One rated assembly kit; no high current DuPont wires. Must include: 1N5817 Schottky (head 5V backfeed block), 470uF >=10V servo bulk cap, MAX98357A 0.1uF + 10uF bypass caps, main power switch, fuse + holder, GPIO35 bumper pull-up resistor, per-profile actuator reset-bias pulldowns, and Kapton insulating backing for touch foil.
 
 State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 
 - Source owner: [code/scripts/emit_wiring_manifest.py](../../code/scripts/emit_wiring_manifest.py)
 - Verification source: [code/tests/test_xiao_power_integrity.py](../../code/tests/test_xiao_power_integrity.py)
 - Source classification: `power_harness_signal_only`. These are source references; this generator does not run tests or qualify the received part.
-- Sourcing: Source missing passives kit: 470uF >=10V servo bulk cap, 0.1uF + 10uF MAX98357A decoupling, 1N5817 Schottky, main power switch, rated fuse/holder, 10k bumper pull-up, Kapton backing, and >=22AWG keyed power leads.
+- Sourcing: Source missing passives kit: 470uF >=10V servo bulk cap, 0.1uF + 10uF MAX98357A decoupling, 1N5817 Schottky, main power switch, rated fuse/holder, 10k bumper pull-up (separate from actuator bias), per-profile actuator LOW pulldowns (unqualified 10k candidates), Kapton backing, and >=22AWG keyed power leads.
+- Required subcomponents (INCOMPLETE (HOLD)):
+  - `amp_vin_branch_leads_connector`: MAX98357A VIN branch >=22 AWG leads and keyed connector (from Pololu #4082 5 V rail) (first-unit 1, fleet 5, binding `separate_unresolved`, price unknown, HOLD)
+  - `amp_vin_branch_protection`: MAX98357A VIN branch overcurrent protection (first-unit 1, fleet 5, binding `separate_unresolved`, price unknown, HOLD)
+  - `amp_local_decoupling`: Local MAX98357A 0.1 uF + 10 uF 5 V bypass capacitors (first-unit 1, fleet 5, binding `separate_unresolved`, price unknown, HOLD)
+- Active actuator reset-bias profile (`stepper`, GPIO23=`right_stepper_in4`, first-unit=10, fleet=50, carriers_verified=False): GPIO35 10 kOhm pull-up to 3.3 V is for the NC bumper safety loop only and MUST NOT substitute for actuator LOW pulldowns.
 
 ### robot:bumper
 
@@ -569,7 +583,7 @@ State: **REPORTED_STOCK_INSPECTION_PENDING**. Vendor/SKU: unselected / unselecte
 
 ### robot:pir
 
-One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. WROOM GPIO39 is reserved exclusively for right terminal IR receiver.
+One owned; optional read-only MCP23017 GPIOB1 active-high PIR input on mux 0x71 lane 5, level verified <=3.3V. Gated on explicit esp32_full_interaction_lab (-DDESK_ROBOT_ENABLE_PIR=1). WROOM GPIO39 is reserved exclusively for right terminal IR receiver.
 
 State: **REPORTED_STOCK_INSPECTION_PENDING**. Vendor/SKU: unselected / unselected.
 
@@ -761,6 +775,7 @@ State: **SUBASSEMBLY_COMPONENTS_REQUIRED**. Vendor/SKU: unselected / unselected.
 - Verification source: [code/tests/test_fusion_scaffold.py](../../code/tests/test_fusion_scaffold.py)
 - Source classification: `cad_scaffold_not_assembly`. These are source references; this generator does not run tests or qualify the received part.
 - Sourcing: Name the printable revisions, mounting screws and inserts, encoder brackets, connectors and consumable quantities.
+- Active actuator reset-bias profile (`stepper`, GPIO23=`right_stepper_in4`, first-unit=10, fleet=50, carriers_verified=False): GPIO35 10 kOhm pull-up to 3.3 V is for the NC bumper safety loop only and MUST NOT substitute for actuator LOW pulldowns.
 
 ### station:scd40
 
@@ -779,6 +794,7 @@ Manufacturer lists 2.4-5.5V supply and I2C; use 3.3V pod logic and ventilated en
 - Source classification: `station_read_only_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://7semi.com/7semi-scd40-co2-temperature-and-humidity-sensor-breakout-mini/)
 - After delivery: Inspect exact carrier/pullups and current; apply warmup, altitude/pressure and ambient exposure calibration after assembly.
+- After delivery: SCD40 ASC policy (#530): room-pod stationary carrier ASC mode must be read back on startup/recovery/restart without routine EEPROM writes; CO2 readings remain unverified until firmware readback and physical fresh-air exposure check pass.
 
 ### station:bme688
 
@@ -867,6 +883,11 @@ Listed unit price $10.99 observed 2026-12-04: Seeed Studio official store lists 
 - [Compatibility source 1](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html)
 - [Compatibility source 2](https://wiki.seeedstudio.com/XIAO_BLE/)
 - Sourcing: Include an external >=500 mA 3.3 V regulator (e.g., AMS1117-3.3/buck off USB 5 V) and USB-C data cable in the room station assembly BOM; confirm shipping at checkout.
+- Required subcomponents (INCOMPLETE (HOLD)):
+  - `room_ext_3v3_regulator`: External >=500 mA 3.3 V regulator off USB 5 V (for SCD40/BME688) (first-unit 1, fleet 1, binding `separate_unresolved`, price unknown, HOLD)
+  - `room_power_branch_parts`: Room station power branch decoupling, terminals and >200 mA 5 V VBUS wiring for LD2410C (first-unit 1, fleet 1, binding `separate_unresolved`, price unknown, HOLD)
+  - `room_usb_c_data_cable`: Data-capable USB-C cable (not charge-only) (first-unit 1, fleet 1, binding `separate_unresolved`, price unknown, HOLD)
+  - `room_ventilated_enclosure`: Ventilated stationary USB enclosure (first-unit 1, fleet 1, binding `separate_unresolved`, price unknown, HOLD)
 - After delivery: Verify XIAO nRF52840 pinout (D4/D5 I2C, D6/D7 Serial1, A0), external 3.3 V regulator rail during SCD40 205 mA peaks, 5 V LD2410C branch, resets, and USB CDC continuity.
 
 ### n20_motor_candidate
@@ -960,6 +981,9 @@ Manufacturer identifies 5V variant as 3A/15W and Class I C14 input. Source the a
 - [Compatibility source 1](https://www.meanwell.com/Upload/PDF/GST18A/GST18A-SPEC.PDF)
 - [Compatibility source 2](https://www.trcelectronics.com/products/mean-well-gst18a05-p1j)
 - Sourcing: Add a US-compatible grounded NEMA 5-15P to IEC320-C13 mains cord (e.g., TRC-C13-03-3-NA) and matching center-positive DC jack/harness; shipping and tax require checkout quote.
+- Required subcomponents (INCOMPLETE (HOLD)):
+  - `dock_c13_mains_cord`: Grounded NEMA 5-15P to IEC320-C13 mains cord (per powered dock) (first-unit 1, fleet 5, binding `separate_unresolved`, price unknown, HOLD)
+  - `dock_p1j_dc_harness`: P1J-compatible center-positive rated DC inlet/harness (>=3 A, per powered dock) (first-unit 1, fleet 5, binding `separate_unresolved`, price unknown, HOLD)
 - After delivery: Verify received polarity/marking, dock input protection and loaded voltage/current before energizing contacts.
 
 ### dock_ir_transistor_channels
@@ -1000,6 +1024,11 @@ Listed unit price $10.99 observed 2026-12-04: Seeed Studio official store lists 
 - [Compatibility source 1](https://www.seeedstudio.com/Seeed-XIAO-BLE-nRF52840-p-5201.html)
 - [Compatibility source 2](https://wiki.seeedstudio.com/XIAO_BLE/)
 - Sourcing: Include an external >=500 mA 3.3 V regulator (e.g., AMS1117-3.3/buck off USB 5 V) and USB-C data cable in the room station assembly BOM; confirm shipping at checkout.
+- Required subcomponents (INCOMPLETE (HOLD)):
+  - `room_ext_3v3_regulator`: External >=500 mA 3.3 V regulator off USB 5 V (for SCD40/BME688) (first-unit 1, fleet 1, binding `separate_unresolved`, price unknown, HOLD)
+  - `room_power_branch_parts`: Room station power branch decoupling, terminals and >200 mA 5 V VBUS wiring for LD2410C (first-unit 1, fleet 1, binding `separate_unresolved`, price unknown, HOLD)
+  - `room_usb_c_data_cable`: Data-capable USB-C cable (not charge-only) (first-unit 1, fleet 1, binding `separate_unresolved`, price unknown, HOLD)
+  - `room_ventilated_enclosure`: Ventilated stationary USB enclosure (first-unit 1, fleet 1, binding `separate_unresolved`, price unknown, HOLD)
 - After delivery: Verify XIAO nRF52840 pinout (D4/D5 I2C, D6/D7 Serial1, A0), external 3.3 V regulator rail during SCD40 205 mA peaks, 5 V LD2410C branch, resets, and USB CDC continuity.
 
 ### room_scd40
@@ -1019,6 +1048,7 @@ Manufacturer lists 2.4-5.5V supply and I2C; use 3.3V pod logic and ventilated en
 - Source classification: `station_read_only_source`. These are source references; this generator does not run tests or qualify the received part.
 - [Compatibility source 1](https://7semi.com/7semi-scd40-co2-temperature-and-humidity-sensor-breakout-mini/)
 - After delivery: Inspect exact carrier/pullups and current; apply warmup, altitude/pressure and ambient exposure calibration after assembly.
+- After delivery: SCD40 ASC policy (#530): room-pod stationary carrier ASC mode must be read back on startup/recovery/restart without routine EEPROM writes; CO2 readings remain unverified until firmware readback and physical fresh-air exposure check pass.
 
 ### room_bme688
 

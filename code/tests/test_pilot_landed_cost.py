@@ -31,19 +31,28 @@ def pilot():
 
 def quoted_evidence(cart):
     now = date.today().isoformat()
-    lines = [{
-        "role_key": "pilot:" + item["id"],
-        "seller": item["checkout_seller_candidate"],
-        "sku": item["sku"],
-        "quantity_packages": item["quantity"],
-        "units_per_package": 1,
-        "package_price_usd": format(item["historical_unit_quote_usd"], ".2f"),
-        "quote_reference": "synthetic quoted SKU " + item["sku"],
-        "quoted_at": now,
-        "stock_checked_at": now,
-        "stock_availability": "in_stock",
-        "stock_evidence_url": item["product_url"],
-    } for item in cart["items"]]
+    lines = []
+    for item in cart["items"]:
+        line = {
+            "role_key": "pilot:" + item["id"],
+            "seller": item["checkout_seller_candidate"],
+            "sku": item["sku"],
+            "quantity_packages": item["quantity_packages"],
+            "units_per_package": item["units_per_package"],
+            "package_price_usd": format(item["package_price_usd"], ".2f"),
+            "quote_reference": "synthetic quoted SKU " + item["sku"],
+            "quoted_at": now,
+            "stock_checked_at": now,
+            "stock_availability": "in_stock",
+            "stock_evidence_url": item["product_url"],
+        }
+        if item["surplus_quantity"]:
+            line["minimum_pack_review"] = {
+                "extra_units": item["surplus_quantity"],
+                "seller_minimum_pack_url": item["product_url"],
+                "reviewed": True,
+            }
+        lines.append(line)
     sellers = sorted({item["checkout_seller_candidate"] for item in cart["items"]})
     charges = [{
         "seller": seller,
@@ -76,11 +85,11 @@ def test_full_pilot_sample_landed_cost_accounts_for_sellers_and_prior_spend(pilo
     assert result["exact_sample_skus"] == 13
     assert result["sample_component_quantity"] == 17
     assert result["calculation_complete_not_physical_approval"] is True
-    assert result["payable_now_cents"] == 5089
+    assert result["payable_now_cents"] == 5411
     assert result["prior_paid_orders_cents"] == 1367
     assert result["documented_prior_paid_minimum_cents"] == 1367
     assert "Previously paid: $13.67" in procurement.cost_quote_markdown(result)
-    assert result["prototype_cumulative_cents"] == 6456
+    assert result["prototype_cumulative_cents"] == 6778
     assert result["within_prototype_cap"] is True
     assert result["full_first_robot_purchase_approved"] is False
     assert result["motor_or_lithium_charge_authorized"] is False
@@ -115,11 +124,26 @@ def test_pilot_cli_distinguishes_quote_from_unquoted_bench_needs(
         assert result["unquoted_pilot_bench_requirements"] == [{
             "sku": selected["sku"], "sample_quantity": selected["quantity"], **requirements,
         }]
+        mux_req = result["unquoted_pilot_bench_requirements"][0]
+        assert mux_req["jumper_and_pullup_inventory"]["board_revision_verified"] is False
+        assert mux_req["related_physical_trial_gate"] == (
+            "sixteen_mux_channel_400khz_pullups_rise_and_sink_trials"
+        )
+        assert mux_req["related_physical_trial_measured"] is False
+        assert len(mux_req["accessory_cost_and_stock_status"]) == 2
+        assert all(
+            not acc["included_in_quote"] and acc["unit_price_usd"] is None
+            for acc in mux_req["accessory_cost_and_stock_status"]
+        )
     else:
         assert selected["sku"] in text
         assert "1 for a single lane, 2 for paired evaluation" in text
         assert "outside this quote (stock and cost not verified)" in text
         assert all(accessory in text for accessory in requirements["required_accessories"])
+        assert "sixteen_mux_channel_400khz_pullups_rise_and_sink_trials" in text
+        assert "measured=NO (unmeasured)" in text
+        assert "Jumper/pull-up inventory" in text
+        assert "Accessory cost/stock status:" in text
         assert "pull-up configuration" in text
         assert "COM-05-067" not in text
 
@@ -246,6 +270,16 @@ def test_pilot_cli_invalid_zero_payment_reports_known_floor_not_zero(tmp_path, p
         (lambda u: u.rstrip("/") + "/", True),
         (lambda u: "https://" + u.split("/")[2] + "/", False),
         (lambda u: "https://" + u.split("/")[2] + "/products/BOB-13282", False),
+        (lambda u: u + "?variant=other", False),
+        (lambda u: u + "#section", False),
+        (lambda u: u.replace("https://", "https://user:pass@", 1), False),
+        (
+            lambda u: u.replace(
+                u.split("/")[2], u.split("/")[2] + ":8443", 1,
+            ),
+            False,
+        ),
+        (lambda u: u + "\\bypass", False),
         (lambda u: "https://evil.example/products/BOB-16784", False),
         (lambda u: "https://[broken", False),
     ],
@@ -257,3 +291,28 @@ def test_pilot_stock_evidence_url_binds_to_canonical_product_url(pilot, url_muta
     evidence["pilot_costs"]["lines"][0]["stock_evidence_url"] = url_mutator(original)
     result = procurement.pilot_landed_cost(report, evidence)
     assert result["calculation_complete_not_physical_approval"] is should_pass
+
+
+def test_pilot_rejects_one_piece_quote_for_two_piece_tof_pack_unless_reviewed(pilot):
+    report, cart = pilot
+    evidence = quoted_evidence(cart)
+    tof_line = next(
+        line for line in evidence["pilot_costs"]["lines"]
+        if line["role_key"] == "pilot:cliff_obstacle"
+    )
+    tof_line["units_per_package"] = 1
+    tof_line["package_price_usd"] = "1.50"
+    tof_line.pop("minimum_pack_review", None)
+    rejected = procurement.pilot_landed_cost(report, evidence)
+    assert rejected["calculation_complete_not_physical_approval"] is False
+    assert any("units_per_package" in err for err in rejected["errors"])
+
+    tof_line["pack_variant_review"] = {
+        "reviewed": True,
+        "reviewer": "bench-reviewer",
+        "reviewed_on": date.today().isoformat(),
+        "units_per_package": 1,
+        "evidence_url": tof_line["stock_evidence_url"],
+    }
+    accepted = procurement.pilot_landed_cost(report, evidence)
+    assert accepted["calculation_complete_not_physical_approval"] is True

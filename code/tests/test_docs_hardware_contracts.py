@@ -428,7 +428,12 @@ def test_reported_accessory_counts_agree(registers, role, inventory_name):
     assert estimated == part.get("estimated_owned_total", 0)
     remaining = max(0, required - max(reported, estimated))
     assert f"| {part['name']} | {reported} | {estimated} | 0 |" in checklist
-    assert f"| pet or dock | {part['name']} | {required} | {remaining} | HOLD |" in checklist
+    expected_total = 0 if role == "pir" else required
+    expected_remaining = 0 if role == "pir" else remaining
+    assert (
+        f"| pet or dock | {part['name']} | {expected_total} | {expected_remaining} | HOLD |"
+        in checklist
+    )
 
 
 def test_historical_payment_and_range_candidate_agree(registers):
