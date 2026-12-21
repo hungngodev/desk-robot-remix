@@ -580,11 +580,11 @@
       "name": "INA226 current voltage monitor with rated external shunt",
       "per_robot": 1,
       "reported_owned_total": 0,
-      "notes": "Existing INA226 0x40 firmware now has a dedicated signed pack-line current source in opt-in esp32_dc_integrated_lab for EXACT five milliohm Kelvin shunt. Candidate resistor Vishay WSL25125L000FEA18, 0.005 ohm 1 percent 2 watt 2512, LCSC C844694 around $0.52 each before shipping versus DigiKey around $1.78 each. Exact resistor pinout and rating source https://www.lcsc.com/product-detail/C844694.html. This selects the low-cost RESISTOR VALUE and reference SKU, not an electrically qualified generic INA226 breakout or charger board. Check actual installed shunt, proper Kelvin layout, high current 2W copper dissipation, connector, source calibration and polarity before installing battery.",
+      "notes": "Default INA226 0x40 firmware expects a 10 mOhm shunt; opt-in esp32_full_shunt_lab targets an EXACT 5 mOhm Kelvin shunt. Candidate resistor Vishay WSL25125L000FEA18, 0.005 ohm 1 percent 2 watt 2512, LCSC C844694 around $0.52 each before shipping versus DigiKey around $1.78 each. Exact resistor pinout and rating source https://www.lcsc.com/product-detail/C844694.html. This selects the low-cost RESISTOR VALUE and reference SKU, not an electrically qualified generic INA226 breakout or charger board. Check actual installed shunt, proper Kelvin layout, high current 2W copper dissipation, connector, source calibration and polarity before installing battery.",
       "group": "pet",
       "order_review": {
         "disposition": "exact_carrier_required",
-        "selection_summary": "Existing INA226 0x40 firmware now has a dedicated signed pack-line current source in opt-in esp32_dc_integrated_lab for EXACT five milliohm Kelvin shunt. Candidate resistor Vishay WSL25125L000FEA18, 0.005 ohm 1 percent 2 watt 2512, LCSC C844694 around $0.52 each before shipping versus DigiKey around $1.78 each. Exact resistor pinout and rating source https://www.lcsc.com/product-detail/C844694.html. This selects the low-cost RESISTOR VALUE and reference SKU, not an electrically qualified generic INA226 breakout or charger board. Check actual installed shunt, proper Kelvin layout, high current 2W copper dissipation, connector, source calibration and polarity before installing battery.",
+        "selection_summary": "Default INA226 0x40 firmware expects a 10 mOhm shunt; opt-in esp32_full_shunt_lab targets an EXACT 5 mOhm Kelvin shunt. Candidate resistor Vishay WSL25125L000FEA18, 0.005 ohm 1 percent 2 watt 2512, LCSC C844694 around $0.52 each before shipping versus DigiKey around $1.78 each. Exact resistor pinout and rating source https://www.lcsc.com/product-detail/C844694.html. This selects the low-cost RESISTOR VALUE and reference SKU, not an electrically qualified generic INA226 breakout or charger board. Check actual installed shunt, proper Kelvin layout, high current 2W copper dissipation, connector, source calibration and polarity before installing battery.",
         "sourcing_blockers": [
           "Find a documented INA226 board with a true 5 m\u03a9 Kelvin shunt and rated current path, or finalize the carrier and external WSL25125L000FEA18 shunt as one assembly. The shunt SKU alone does not specify the board."
         ]
@@ -1523,8 +1523,8 @@
         "cost_binding": "additional_component",
         "sourcing_blockers": [
           "Existing manufacturer variants do not establish assembled envelope, continuous plus transient current (>=5 A PCM), connector ampacity, Semitec 103AT-2 (10 kOhm @ 25 C, B25/85 = 3435 K) NTC characteristic and polarity together.",
-          "Cylindrical 18650 cells (18.2 mm OD) fail the 86 x 35 x 14 mm CAD cavity; either source a <=14 mm protected 3-wire pouch (103AT-2 3435 K) or deliberately redesign the CAD tray to >=22 mm depth with >=5 A 1S PCM and Kapton-taped 103AT-2 NTC.",
-          "Compare the complete protected pack, connector and bend relief with the current 86 \u00d7 35 \u00d7 14 mm CAD cavity. The 86 mm LPHD7430085 already uses the full cavity length before lead exit and clearance."
+          "Cylindrical 18650 cells (18.2 mm OD) fail the nominal provisional 86 x 35 x 14 mm fit-coupon parameters (not a final cavity); either source a <=14 mm protected 3-wire pouch (103AT-2 3435 K) or deliberately redesign the CAD tray to >=22 mm depth with >=5 A 1S PCM and Kapton-taped 103AT-2 NTC.",
+          "Compare the complete protected pack, connector and bend relief with the nominal provisional 86 \u00d7 35 \u00d7 14 mm fit-coupon parameters (not a final cavity). The 86 mm LPHD7430085 already uses the full provisional length before lead exit and clearance."
         ],
         "post_delivery_checks": [
           "Inspect actual dimensions, protection, lead/connector identity and Semitec 103AT-2 (B25/85 = 3435 K) NTC resistance vs temperature; qualify current, thermal limits and clearance."

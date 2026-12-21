@@ -1016,7 +1016,7 @@
       "title": "Generate pilot sample cart distinctly",
       "phase": "10 Purchasing and part qualification",
       "source_owner": "code/scripts/procurement_release.py",
-      "verification_command": "cd code && python -m pytest -q tests/test_procurement_release.py tests/test_landed_cost.py tests/test_full_purchase_register_integrity.py tests/test_landed_cost_cli.py",
+      "verification_command": "cd code && uv run --no-sync pytest -q tests/test_procurement_release.py tests/test_landed_cost.py tests/test_full_purchase_register_integrity.py tests/test_landed_cost_cli.py tests/test_landed_cost_phases.py",
       "gate": "OPEN",
       "last_verified_sha": null,
       "executed_test_receipt": null,

@@ -572,6 +572,10 @@ def _qualified_trial_gate(
         if (phase_count > measurement["sample_count"]
                 or values["independent_ammeter_fault_direction_checks"] < fault_count):
             return False
+    if gate == "haptic_hc123_one_shot_stuck_i2c_and_motor_thermal_trial":
+        if (values["normal_operation_trials"] + values["stuck_i2c_fault_trials"]
+                > measurement["sample_count"]):
+            return False
     return True
 
 

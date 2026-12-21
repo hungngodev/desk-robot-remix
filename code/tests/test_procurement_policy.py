@@ -69,3 +69,11 @@ def test_ads1115_generic_candidate_is_not_a_frozen_supplier():
         "ads1115", "ADS1115 4 channel ADC breakout",
         {"sku": "COM-05-045", "model": "ADS1115", "notes": "ADS1015 rejected"},
     )
+
+
+@pytest.mark.parametrize("bad_adc", ["ads1015", "ads1113", "ads1114"])
+def test_ads1115_rejects_lower_spec_or_fewer_channel_siblings(bad_adc):
+    assert not selected_sensor_identity_matches(
+        "ads1115", SELECTED_SENSOR_NAMES["ads1115"],
+        {"model": bad_adc.upper(), "sku": f"cand-{bad_adc}"},
+    )
