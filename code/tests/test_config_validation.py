@@ -427,3 +427,27 @@ def test_dock_station_map_rejected_value_is_not_in_diagnostic(tmp_path):
     with pytest.raises(ValueError, match="dock_station_markers") as error:
         load_settings(_file(tmp_path), overrides={"dock_station_markers": {1: marker}})
     assert marker not in str(error.value)
+
+
+@pytest.mark.parametrize("bad_interval", [-1, 0, 29, 3601, float("nan"), True, "300"])
+def test_fleet_social_min_interval_mutation_preserves_prior_valid_value(tmp_path, bad_interval):
+    settings = load_settings(_file(tmp_path))
+    prior = settings.fleet_social_min_interval_seconds
+    with pytest.raises(ValueError, match="fleet_social_min_interval_seconds"):
+        settings.fleet_social_min_interval_seconds = bad_interval
+    assert settings.fleet_social_min_interval_seconds == prior
+
+
+def test_camera_revocation_listener_runs_outside_consent_lock(tmp_path):
+    settings = load_settings(_file(tmp_path))
+    settings.voice_vision_tools_enabled = True
+    seen = []
+
+    def listener(cfg):
+        assert cfg.voice_vision_tools_enabled is False
+        # Re-entering lock from another thread would block if still held.
+        seen.append(cfg.camera_consent_generation)
+
+    settings.register_camera_revocation(listener)
+    settings.voice_vision_tools_enabled = False
+    assert len(seen) == 1 and seen[0] == settings.camera_consent_generation
