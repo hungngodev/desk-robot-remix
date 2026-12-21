@@ -246,7 +246,7 @@ Two independent legacy ESP-IDF 4.4 RMT receivers and a strict 34-symbol classic 
 
 ## Read-only terminal NEC calibration, after the actual receiver hardware exists
 
-The WROOM now includes two independent legacy RMT receiver channels only in the `esp32_full` profile. The simple five-range `esp32_stepper` staging build does not initialize these channels. Its `ir` UART command, the XIAO `/api/ir` route and the authenticated Mac `/v1/robots/{robot_id}/dock/ir` endpoint all remain **read-only**. The strict 34-symbol classic NEC checksum decoder accepts only complete non-repeat frames, and the Mac rejects claimed charger or motor permission. Source protocol tests and a separate C++ mirror smoke exist; actual WROOM flash and real 38kHz optical receiver tests are not recorded.
+The WROOM now includes two independent legacy RMT receiver channels in the `esp32_full` and `esp32_dc_full` profiles. The simple five-range `esp32_stepper` staging build does not initialize these channels. Its `ir` UART command, the XIAO `/api/ir` route and the authenticated Mac `/v1/robots/{robot_id}/dock/ir` endpoint all remain **read-only**. The strict 34-symbol classic NEC checksum decoder accepts only complete non-repeat frames, and the Mac rejects claimed charger or motor permission. Source protocol tests and a separate C++ mirror smoke exist; actual WROOM flash and real 38kHz optical receiver tests are not recorded.
 
 Once the receiver **signal lines only** are powered from a bench-qualified 3.3V rail and the dock's charge contacts are physically isolated from any source, a human can hold the assembled but **motor-disconnected** robot left, centered and right of a test beacon and record optical evidence with existing authorized Mac API.
 

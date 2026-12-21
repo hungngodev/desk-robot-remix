@@ -79,8 +79,19 @@ def test_guide_identity_table_matches_hardware_examples():
         with (ROOT / "config" / example).open("rb") as stream:
             robots = tomllib.load(stream)["robots"]
         assert rows == [
-            (robot["id"], robot["name"], robot["token_env"], robot["voice"]) for robot in robots
+            (
+                robot["id"],
+                robot["name"],
+                robot["token_env"],
+                robot["voice"],
+                robot["personality_profile"],
+            )
+            for robot in robots
         ], example
+    with (ROOT / "config/fleet.simulation.toml").open("rb") as stream:
+        sim_robots = tomllib.load(stream)["robots"]
+    assert all("personality_profile" not in robot for robot in sim_robots)
+    assert "defaults to `balanced`" in guide
 
 
 def test_hardware_template_uses_selected_station_soil_pin():

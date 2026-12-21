@@ -1,6 +1,6 @@
 # Desk Robot Remix spatial first-unit plan
 
-Give each worker this contract and one numbered guide. Each guide defines an independently verifiable piece of the first complete robot, dock or shared station. The workers use the same draft pull request, separate worktrees and explicit claims. A worker can start with a recorded fixture while another worker supplies the live interface.
+Give each worker this contract and one numbered guide. Each guide defines an independently verifiable piece of the first complete robot, dock or shared station. Workers use separate worktrees, focused pull requests targeting the default branch (`codex/initial-remix`), and explicit claims. A worker can start with a recorded fixture while another worker supplies the live interface.
 
 ## Assignments
 
@@ -17,7 +17,7 @@ Give each worker this contract and one numbered guide. Each guide defines an ind
 
 ## Start from the current repository
 
-The reference snapshot is commit `904d1cd155f0a9e77ea99904a92a677b24df5d57` of draft PR #17 in `hungngodev/desk-robot-remix`. The live head may advance. Check the actual head, review threads, branch rules and checks before work. Review relevant old PRs for reusable behavior and confirm its presence in source. The uploaded spatial architecture is research input. The user approved spatial navigation and return to remembered objects for the first complete unit. Guide 10 records that scope update in the canonical product brief. [Draft PR #17](https://github.com/hungngodev/desk-robot-remix/pull/17), [Pinned product brief](https://github.com/hungngodev/desk-robot-remix/blob/904d1cd155f0a9e77ea99904a92a677b24df5d57/docs/product-definition.md)
+The historical reference snapshot for this plan packet is commit `904d1cd155f0a9e77ea99904a92a677b24df5d57` from merged/historical PR #17 in `hungngodev/desk-robot-remix`. Live work targets the default branch (`codex/initial-remix`). Check the actual default-branch head, active focused PRs, branch rules and Actions checks before work. Review relevant old PRs for reusable behavior and confirm its presence in source. The uploaded spatial architecture is research input. The user approved spatial navigation and return to remembered objects for the first complete unit. Guide 10 records that scope update in the canonical product brief. [Historical PR #17](https://github.com/hungngodev/desk-robot-remix/pull/17), [Pinned historical product brief](https://github.com/hungngodev/desk-robot-remix/blob/904d1cd155f0a9e77ea99904a92a677b24df5d57/docs/product-definition.md)
 
 Read the active [repository instructions](../../../AGENTS.md), [product definition](../../product-definition.md), [build plan](../../PLAN.md), [source map](../../source-map.md) and [decision log](../../decision-log.md). Read related current source and tests. Check the exact release, license and hardware fit of any upstream reuse. Record the input versions, source commit and local adaptations with the change. Keep secrets, personal location or conversation data, and private hardware captures out of commits.
 

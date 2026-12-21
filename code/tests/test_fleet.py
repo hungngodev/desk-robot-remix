@@ -101,6 +101,22 @@ def test_fleet_guide_matches_hardware_memory_paths(example):
     assert any(f"`{example}`" in line and f"`{folder}`" in line for line in guide.splitlines())
 
 
+def test_hardware_templates_share_memory_store_continuity(tmp_path):
+    """#456: all three hardware templates resolve the same memory_dir and reopen SQLite."""
+    dirs = set()
+    for example in ("robots.example.toml", "fleet.example.toml", "fleet.hardware.example.toml"):
+        config = ROOT / "config" / example
+        dirs.add(load_settings(config).memory_dir.resolve())
+    assert len(dirs) == 1
+    first = MemoryStore(tmp_path / "shared", IDS)
+    assert first.remember(
+        IDS[0], "continuity_key", "saved under robots.example", kind="note",
+        source_robot=IDS[0], witnessed=True,
+    )
+    reopened = MemoryStore(tmp_path / "shared", IDS)
+    assert reopened.get_episode(IDS[0], "continuity_key").summary == "saved under robots.example"
+
+
 def test_fleet_display_labels_do_not_select_private_memory(fleet, tmp_path):
     config = fleet.model_dump()
     config["robots"][0]["name"] = IDS[1]
