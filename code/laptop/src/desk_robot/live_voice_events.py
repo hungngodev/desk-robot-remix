@@ -62,12 +62,6 @@ def _callback_accepts_event(cb: Any) -> bool:
     )
 
 
-def _int_or_none(value: object) -> int | None:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    return None
-
-
 class VoiceEventListener:
     def __init__(
         self, client: httpx.AsyncClient, *, url: str, token: str,
@@ -475,10 +469,9 @@ class VoiceEventListener:
                     accepts = _callback_accepts_event(self.on_interrupt)
                     self._accepts_event_arg = accepts
                 if accepts:
-                    seq = _int_or_none(event.get("seq"))
                     voice_event = VoiceInterruptEvent(
                         robot_id=event["robot_id"], kind=event["kind"], seq=seq,
-                        voice_turn_generation=_int_or_none(event.get("voice_turn_generation")),
+                        voice_turn_generation=event.get("voice_turn_generation"),
                         bridge_session_id=data["_bridge_session_id"],
                         source_event_at_us=event.get(
                             "source_event_at_us", data["_event_timestamps_us"].get(seq),
