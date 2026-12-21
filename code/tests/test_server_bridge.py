@@ -4518,7 +4518,7 @@ def test_cloud_streaming_profile_rejected_before_mapped_fleet_startup(
     bridge.unregister(head)
     local_cfg.write_text(yaml.safe_dump(example, sort_keys=False), encoding="utf-8")
     runner.verified_xiaozhi_auth_config(local_cfg)
-    runner.verified_xiaozhi_fleet_tts_config(local_cfg, {"robot-01": "mac-01"})
+    runner.verified_xiaozhi_fleet_tts_config(local_cfg)
     local_head = SimpleNamespace(device_id="mac-01", config=example)
     bridge.register(local_head)
     resolved = bridge.native_tts_config(local_head)
