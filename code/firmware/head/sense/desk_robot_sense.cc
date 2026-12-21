@@ -8,6 +8,7 @@
 #include "button.h"
 #include "config.h"
 #include "esp32_camera.h"
+#include "esp_camera.h"
 #include "robot_bridge.h"
 #include "stackchan_behavior.hpp"
 #include "face_eye_display.hpp"
@@ -150,6 +151,7 @@ private:
     // A 350 ms UART timeout cannot block the OLED animation task.
     // Keep one actual bridge UART owner; only read-only polling moves tasks.
     BodyFaceState body_face_state_;
+    desk_robot::FaceWakeLatch face_wake_latch_{};
     std::mutex network_tasks_mutex_;
     TaskHandle_t face_task_ = nullptr;
     TaskHandle_t body_poll_task_ = nullptr;
@@ -215,9 +217,13 @@ private:
                 const uint64_t at_ms =
                     static_cast<uint64_t>(esp_timer_get_time() / 1000);
                 board->body_face_state_.Publish({true, body.fault, body.dock_lockout, at_ms});
-                // WROOM/CAP touch counters remain available to the Mac's
-                // unified sensor timeline. They must not force a local
-                // happy face or nod before the contextual mood owner decides.
+                // Coalesced touch/lift wake is cosmetic only (idle dwell reset
+                // and sleep wake), never a forced smile/nod or safety override.
+                if (!body.fault &&
+                    (body.touch_events > 0 || body.cap_touch_events > 0 || body.lifted)) {
+                    board->face_wake_latch_.Post(
+                        desk_robot::FaceWakeKind::kTouchOrLift, at_ms);
+                }
             } else {
                 // A timeout or malformed status cannot leave healthy eyes.
                 board->body_face_state_.Publish({});
@@ -299,6 +305,21 @@ private:
 #else
             const bool voice_link_lost = false;
 #endif
+            auto* sense_codec = static_cast<SenseReferenceCodec*>(board->GetAudioCodec());
+            if (sense_codec->HasSenseInputDiscontinuity()) {
+                app.FlushSenseInputDiscontinuity();
+            }
+            const uint8_t audio_wake_bits = sense_codec->TakeCosmeticAudioWake();
+            if (audio_wake_bits != 0 && device_state != kDeviceStateSpeaking) {
+                if (audio_wake_bits & static_cast<uint8_t>(desk_robot::FaceWakeKind::kVadOnset)) {
+                    board->face_wake_latch_.Post(
+                        desk_robot::FaceWakeKind::kVadOnset, uptime_ms);
+                }
+                if (audio_wake_bits & static_cast<uint8_t>(desk_robot::FaceWakeKind::kLoudImpulse)) {
+                    board->face_wake_latch_.Post(
+                        desk_robot::FaceWakeKind::kLoudImpulse, uptime_ms);
+                }
+            }
             const bool speaking = device_state == kDeviceStateSpeaking;
             if (speaking && !board->face_was_speaking_) {
                 board->face_behavior_.pushEvent(Event(EventType::kSpeakRequest, ""));
@@ -347,6 +368,27 @@ private:
                     body_unhealthy, dock_lockout, mic_privacy_on, voice_link_lost);
                 const bool priority_active = desk_robot::FaceStatusBlocksExpression(local_status);
                 if (priority_active || !face_available) model_mood_active = false;
+                // Drain coalesced cosmetic wakes even when suppressed so stale
+                // wakes cannot replay after fault, privacy, or link recovery.
+                const bool wake_allowed = !priority_active && !mic_privacy_on &&
+                    !voice_link_lost && !speaking && face_available && render_lock;
+                const uint8_t wake_mask = board->face_wake_latch_.Consume(
+                    render_uptime_ms, wake_allowed);
+                if (wake_mask != 0) {
+                    const auto wake_state = board->face_behavior_.state();
+                    if (wake_mask & static_cast<uint8_t>(desk_robot::FaceWakeKind::kLoudImpulse)) {
+                        if (wake_state == State::kSleeping ||
+                            wake_state == State::kIdle ||
+                            wake_state == State::kAttentive) {
+                            board->face_behavior_.pushEvent(Event(EventType::kLoudSound));
+                        }
+                    } else if (wake_state == State::kSleeping) {
+                        board->face_behavior_.pushEvent(Event(EventType::kPersonDetected));
+                    }
+                    if (board->local_eye_display_ != nullptr) {
+                        board->local_eye_display_->NoteWake(render_uptime_ms);
+                    }
+                }
                 // Retain the newest unexpired cue during transient OLED lock
                 // contention. Drain suppressed cues even if the lock is busy,
                 // so safety, speech or link recovery cannot replay stale moods.
@@ -560,6 +602,26 @@ private:
         config.fb_location = CAMERA_FB_IN_PSRAM;
         config.grab_mode = CAMERA_GRAB_LATEST;
         camera_ = new Esp32Camera(config);
+        const sensor_t* sensor = esp_camera_sensor_get();
+        const char* model = sensor == nullptr ? "unknown" :
+            sensor->id.PID == OV2640_PID ? "OV2640" :
+            sensor->id.PID == OV3660_PID ? "OV3660" :
+            sensor->id.PID == OV5640_PID ? "OV5640" : "unsupported";
+        const bool mirror_ok = camera_->SetHMirror(CAMERA_HMIRROR);
+        const bool flip_ok = camera_->SetVFlip(CAMERA_VFLIP);
+        if (!mirror_ok || !flip_ok) {
+            ESP_LOGE("SenseBoard",
+                     "Camera orientation config failed (sensor=%s hmirror=%d/%d vflip=%d/%d)",
+                     model, CAMERA_HMIRROR, mirror_ok, CAMERA_VFLIP, flip_ok);
+        } else if (sensor != nullptr && sensor->id.PID == OV3660_PID &&
+                   !CAMERA_HMIRROR && !CAMERA_VFLIP) {
+            ESP_LOGW("SenseBoard",
+                     "Camera OV3660 using default hmirror=0 vflip=0; verify mount orientation physically");
+        } else if (sensor == nullptr || (sensor->id.PID != OV2640_PID &&
+                                         sensor->id.PID != OV3660_PID &&
+                                         sensor->id.PID != OV5640_PID)) {
+            ESP_LOGW("SenseBoard", "Camera sensor PID unverified: %s", model);
+        }
     }
 
 public:

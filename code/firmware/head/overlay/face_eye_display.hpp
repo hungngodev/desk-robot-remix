@@ -156,6 +156,14 @@ public:
         OledDisplay::RemoveChatMessage(role, content);
     }
 
+    // Cosmetic wake starts a fresh idle dwell at the wake time when allowed.
+    // Callers with !can_rest still take precedence on the next Update().
+    void NoteWake(uint64_t now) {
+        DisplayLockGuard lock(this);
+        if (!lock || local_status_ != FaceStatus::kNormal) return;
+        idle_power_.NoteWake(now);
+    }
+
     // Keep actual panel I/O under the existing LVGL lock. A subtitle,
     // notification or battery popup is never eligible for idle blanking.
     template <typename Apply>

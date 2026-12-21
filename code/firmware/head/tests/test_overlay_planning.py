@@ -48,6 +48,23 @@ def test_alternate_board_plan_preserves_order_and_isolation(board_sources, monke
         assert selected == "modular"
         return original
 
+    if board == "waveshare":
+        codec = board_sources / "main/audio/codecs/box_audio_codec.cc"
+        codec.parent.mkdir(parents=True, exist_ok=True)
+        codec.write_text(
+            "int BoxAudioCodec::Read(int16_t* dest, int samples) {\n"
+            "    if (input_enabled_) {\n"
+            "        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));\n"
+            "    }\n"
+            "    return samples;\n"
+            "}\n\n"
+            "int BoxAudioCodec::Write(const int16_t* data, int samples) {\n"
+            "    if (output_enabled_) {\n"
+            "        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));\n"
+            "    }\n"
+            "    return samples;\n"
+            "}\n"
+        )
     monkeypatch.setattr(overlay, "planned_files", modular_plan)
     plan = (overlay._sense_base_files if board == "sense" else overlay._waveshare_files)(board_sources)
     prefix = overlay.BOARDS[board]
@@ -122,7 +139,7 @@ def test_modular_camera_patch_keeps_bounds_and_lock_order(board_sources):
         'jpeg_src_len = encode_buf_size_;\n'
         'bool Esp32Camera::Capture() {\n'
         '    if (encoder_thread_.joinable()) {\n    }\n'
-        '    for (int i = 0; i < 2; i++) {\n    }\n    return true;\n}\n'
+        '    for (int i = 0; i < 2; i++) {\n        current_fb_ = esp_camera_fb_get();\n    }\n    return true;\n}\n'
         '\nbool Esp32Camera::SetHMirror(bool enabled) {\n}\n'
         'bool Esp32Camera::SetVFlip(bool enabled) {\n}\n'
         'bool Esp32Camera::SetSwapBytes(bool enabled) {\n}\n'

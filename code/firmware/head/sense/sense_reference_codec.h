@@ -35,6 +35,7 @@ public:
     // Urgent output reset is driven by the application playback flush event.
     // i2s_channel_disable()/enable() remains owned by the inherited codec.
     void ClearReference();
+    void EnableInput(bool enable) override;
     void EnableOutput(bool enable) override;
 
     // Physical BOOT consent wins before queued Xiaozhi audio tasks unwind.
@@ -45,12 +46,47 @@ public:
         if (previous != muted) {
             microphone_privacy_epoch_.fetch_add(1, std::memory_order_acq_rel);
         }
+        if (muted) {
+            cosmetic_audio_wake_bits_.store(0, std::memory_order_release);
+        }
 #ifdef CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED
         // A physical mute also destroys any private raw-PDM bench recording.
         // The atomic flag is set BEFORE waiting for its bounded RAM owner.
         if (muted) AbortBenchPcmCapture();
 #endif
     }
+
+    // Consume pending cosmetic audio wake bits (FaceWakeKind bitmask).
+    uint8_t TakeCosmeticAudioWake() noexcept {
+        return cosmetic_audio_wake_bits_.exchange(0, std::memory_order_acq_rel);
+    }
+
+    // Ordered connection-scoped input loss notification (#1129).
+    // Discontinuities coalesce within one unconsumed capture generation.
+    struct InputDiscontinuity {
+        uint64_t sequence = 0;
+        uint64_t capture_generation = 0;
+        bool rx_queue_overflow = false;
+        bool short_input_read = false;
+        uint32_t rx_queue_overflows = 0;
+        uint32_t rx_queue_overflow_bytes = 0;
+        uint32_t short_input_reads = 0;
+        const char* ReasonString() const noexcept {
+            if (rx_queue_overflow && short_input_read)
+                return "rx_queue_overflow+short_input_read";
+            if (rx_queue_overflow) return "rx_queue_overflow";
+            if (short_input_read) return "short_input_read";
+            return "none";
+        }
+    };
+    bool HasSenseInputDiscontinuity() const noexcept override {
+        return input_discontinuity_pending_atomic_.load(std::memory_order_acquire);
+    }
+    bool TakeInputDiscontinuity(InputDiscontinuity& out) noexcept;
+    bool TakeSenseInputDiscontinuity(
+        uint64_t& sequence, uint64_t& capture_generation, const char*& reason,
+        uint32_t& rx_queue_overflows, uint32_t& rx_queue_overflow_bytes,
+        uint32_t& short_input_reads) noexcept override;
 
     // Read-only integrity counters for A2 diagnostics, not an acoustic pass.
     // Counters persist across speech cancellation. A physical qualification
@@ -160,6 +196,10 @@ private:
                   "Sense AEC ring must fit the delay and maximum read window");
     std::atomic<bool> microphone_privacy_muted_{false};
     std::atomic<uint32_t> microphone_privacy_epoch_{0};
+    std::atomic<uint8_t> cosmetic_audio_wake_bits_{0};
+    uint32_t rx_dma_synced_epoch_ = 0;  // guarded by input_read_mutex_
+    bool vad_active_ = false;           // guarded by input_read_mutex_
+    uint8_t vad_hits_ = 0;              // guarded by input_read_mutex_
     std::mutex input_read_mutex_;
     // Retain exclusive ownership of submitted PCM through reference publication.
     // Cancellation never waits on this mutex; it fences the generation instead.
@@ -197,7 +237,14 @@ private:
     std::atomic<uint32_t> rx_queue_overflows_{0};
     std::atomic<uint32_t> rx_queue_overflow_bytes_{0};
     std::atomic<bool> rx_overflow_pending_{false};
+    std::atomic<bool> input_discontinuity_pending_atomic_{false};
     uint32_t observed_rx_queue_overflows_ = 0;
+    uint64_t input_capture_generation_ = 1;
+    uint64_t input_discontinuity_seq_ = 0;
+    uint64_t pending_discontinuity_generation_ = 0;
+    bool input_discontinuity_pending_ = false;
+    bool pending_rx_overflow_ = false;
+    bool pending_short_read_ = false;
     // Driver read/write progress, not proof of microphone acoustic quality
     // or speaker playback. Persist across cancellation for a live bench.
     uint64_t microphone_frames_read_ = 0;
@@ -217,6 +264,9 @@ private:
     void PushLocked(int16_t sample);
     void PublishAcceptedLocked(const int32_t* source, int samples, int64_t now_us);
     bool ReadReferenceLocked(int16_t* dest, int frames, int64_t now_us);
+    bool SyncRxDmaForConsentLocked(uint32_t privacy_epoch);
+    void LatchInputDiscontinuityLocked(bool rx_overflow, bool short_read) noexcept;
+    void RecordCosmeticAudioWake(const int16_t* mic, int frames) noexcept;
     static bool OnRxQueueOverflowIsr(
         i2s_chan_handle_t handle, i2s_event_data_t* event, void* user_ctx);
 };

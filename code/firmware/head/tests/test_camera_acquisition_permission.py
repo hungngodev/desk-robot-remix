@@ -50,18 +50,18 @@ uint8_t bytes[3][5] = {{255,216,11,255,217},{255,216,22,255,217},{255,216,33,255
 camera_fb_t frames[3] = {{bytes[0],5,1,1,0},{bytes[1],5,1,1,0},{bytes[2],5,1,1,0}};
 int frame_gets=0, returns=0, writes=0;
 bool revoke_on_get=false;
-desk_robot::CameraPermission permission;
 int64_t now=100;
 int64_t esp_timer_get_time() { return now; }
+desk_robot::CameraPermission permission(esp_timer_get_time);
 void esp_camera_fb_return(camera_fb_t* fb) { assert(fb); ++returns; }
 camera_fb_t* esp_camera_fb_get() {
     ++frame_gets;
     if (revoke_on_get && frame_gets == 1) {
-        const auto ticket = permission.Read(now);
+        const auto ticket = permission.Read();
         assert(permission.Update(ticket.generation,
-               desk_robot::CameraPermission::Action::Revoke, now));
+               desk_robot::CameraPermission::Action::Revoke));
         assert(permission.Update(ticket.generation + 1,
-               desk_robot::CameraPermission::Action::Grant, now));
+               desk_robot::CameraPermission::Action::Grant));
     }
     return &frames[(frame_gets-1)%3];
 }
@@ -102,18 +102,18 @@ int main() {
     Esp32Camera camera;
     assert(!camera.SnapshotJpeg());
     assert(frame_gets==0 && returns==0 && camera.current_fb_==nullptr);
-    assert(permission.Update(0,Action::Grant,now));
+    assert(permission.Update(0,Action::Grant));
     auto first=camera.SnapshotJpeg();
     assert(first && (*first)[2]==33); // Both pre-grant queued buffers discarded.
     assert(frame_gets==3 && returns==3 && camera.current_fb_==nullptr);
     assert(!camera.Upload() && writes==1);
-    assert(permission.Update(1,Action::Revoke,now));
+    assert(permission.Update(1,Action::Revoke));
     assert(camera.Upload() && writes==1); // Real Explain writer cannot send old JPEG.
-    assert(permission.Update(2,Action::Grant,now));
+    assert(permission.Update(2,Action::Grant));
     frame_gets=returns=0;
     revoke_on_get=true;
     auto retired=camera.SnapshotJpeg(); // OFF/ON during actual acquisition.
-    assert(!retired && frame_gets==3 && returns==3 && camera.current_fb_==nullptr);
+    assert(!retired && frame_gets==1 && returns==1 && camera.current_fb_==nullptr);
     assert(camera.Upload() && writes==1);
     frame_gets=returns=0;
     revoke_on_get=false;

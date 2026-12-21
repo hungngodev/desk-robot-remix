@@ -44,6 +44,7 @@ class SenseOverlayTests(unittest.TestCase):
                  'main/audio/audio_codec.cc', 'main/audio/audio_codec.h',
                  'main/audio/audio_service.cc', 'main/audio/audio_service.h',
                  'main/audio/codecs/no_audio_codec.cc',
+                 'main/audio/codecs/box_audio_codec.cc',
                  'main/protocols/protocol.cc', 'main/protocols/protocol.h',
                  'main/protocols/websocket_protocol.cc',
                  'main/protocols/websocket_protocol.h',
@@ -657,7 +658,10 @@ int main() {
         reader = codec.split('int NoAudioCodecSimplexPdm::Read(', 1)[1]
         self.assertIn('#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3', reader)
         sense_read = reader.split('#else', 1)[0]
-        self.assertIn('&bytes_read,\n        120);', sense_read)
+        self.assertIn('kSenseRxChunkSamples', sense_read)
+        self.assertIn('kSenseI2sDeadlineUs', sense_read)
+        self.assertIn('&chunk_read, wait_ms);', sense_read)
+        self.assertIn('std::fill_n(dest, samples, 0);', sense_read)
         self.assertNotIn('pdMS_TO_TICKS', sense_read)
         self.assertIn('read_status != ESP_OK', reader)
         sense_error = reader.split('// All Sense read errors return no samples.', 1)[1]
@@ -1062,22 +1066,26 @@ int main() {
         writer = writer.split("void SenseReferenceCodec::ClearReference()", 1)[0]
         self.assertLess(
             writer.index("started_generation = speaker_activity_.generation();"),
-            writer.index("NoAudioCodec::Write(data, samples)"),
+            writer.index("NoAudioCodec::Write(data + total_accepted, chunk)"),
         )
         self.assertLess(
-            writer.index("NoAudioCodec::Write(data, samples)"),
+            writer.index("NoAudioCodec::Write(data + total_accepted, chunk)"),
             writer.index("speaker_activity_.RecordAccepted("),
         )
         self.assertLess(
             writer.index("speaker_activity_.RecordAccepted("),
             writer.index("started_generation == speaker_activity_.generation()"),
         )
-        self.assertIn("started_generation, accepted, accepted_at_us);", writer)
-        self.assertIn("if (stale_publish_discards_ != UINT32_MAX) ++stale_publish_discards_;", writer)
+        self.assertIn("started_generation, accepted_chunk, chunk_accepted_at_us);", writer)
+        self.assertIn("++stale_publish_discards_;", writer)
         self.assertIn("stale_write = true;", writer)
-        self.assertIn("return stale_write ? 0 : accepted;", writer)
+        self.assertIn("return stale_write ? 0 : total_accepted;", writer)
         self.assertIn("reference_integrity_failed_ = true;", writer)
-        self.assertIn("PublishAcceptedLocked(sense_tx_scratch_, accepted, accepted_at_us)", writer)
+        self.assertIn(
+            "PublishAcceptedLocked(\n"
+            "                    sense_tx_scratch_, accepted_chunk, chunk_accepted_at_us);",
+            writer,
+        )
         clear = code.split("void SenseReferenceCodec::ClearReference()", 1)[1]
         self.assertLess(
             clear.index("speaker_activity_.Reset();"),
@@ -1090,19 +1098,21 @@ int main() {
             "int SenseReferenceCodec::Write(", 1
         )[1].split("void SenseReferenceCodec::ClearReference()", 1)[0]
         installer = (HEAD / "install_overlay.py").read_text()
-        assert "NoAudioCodec::Write(data, samples)" in writer
+        assert "NoAudioCodec::Write(data + total_accepted, chunk)" in writer
         assert "std::lock_guard<std::mutex> output_lock(output_write_mutex_);" in writer
         assert "output_volume_" not in writer
-        assert "PublishAcceptedLocked(sense_tx_scratch_, accepted, accepted_at_us)" in writer
+        assert "PublishAcceptedLocked(\n                    sense_tx_scratch_, accepted_chunk, chunk_accepted_at_us);" in writer
         assert "i2s_channel_write(" not in writer
         tx = installer.split("const esp_err_t err = i2s_channel_write(", 1)[1].split(
             "#else", 1
         )[0]
-        assert "&bytes_written, 120);" in tx
+        assert "&chunk_written, wait_ms);" in tx
         assert "pdMS_TO_TICKS" not in tx
+        assert "kSenseTxChunkSamples" in installer
+        assert "kSenseI2sDeadlineUs" in installer
         assert "bytes_written = 0;" in installer
-        assert "bytes_written % sizeof(int32_t) != 0" in installer
-        assert "bytes_written > static_cast<size_t>(samples)" in installer
+        assert "chunk_written % sizeof(int32_t) != 0" in installer
+        assert "chunk_written > chunk_bytes" in installer
 
     def test_partial_i2s_speaker_output_is_a_sticky_integrity_failure(self):
         """An I2S timeout is not a completed spoken turn or valid AEC frame."""
@@ -1117,10 +1127,10 @@ int main() {
         self.assertIn("uint64_t speaker_frames_accepted_ = 0;", header)
         self.assertIn("microphone_frames_read_ += std::min(", code)
         self.assertIn("speaker_frames_accepted_ += std::min(", writer)
-        self.assertIn("if (accepted != samples)", writer)
+        self.assertIn("if (accepted_chunk != chunk)", writer)
         self.assertLess(
-            writer.index("if (accepted != samples)"),
-            writer.index("if (accepted > 0 && started_generation"),
+            writer.index("if (accepted_chunk > 0 &&"),
+            writer.index("if (accepted_chunk != chunk)"),
         )
         self.assertIn("if (short_output_writes_ != UINT32_MAX)", writer)
         self.assertIn("reference_integrity_failed_ = true;", writer)
@@ -3503,7 +3513,10 @@ using esp_err_t = int;
 constexpr int ESP_OK = 0, ESP_FAIL = -1;
 #define CONFIG_DESK_ROBOT_ID "robot-01"
 #define pdMS_TO_TICKS(x) (x)
-struct httpd_req_t { void* user_ctx; const char* uri = "/api/status"; };
+using httpd_handle_t = void*;
+struct httpd_req_t { void* user_ctx; const char* uri = "/api/status"; httpd_handle_t handle = nullptr; };
+int httpd_req_to_sockfd(httpd_req_t*) { return -1; }
+int httpd_sess_trigger_close(httpd_handle_t, int) { return ESP_OK; }
 int calls = 0, fail_at = 0, completed_req = 0, errors = 0;
 std::int64_t now = 100;
 int result() { return ++calls == fail_at ? ESP_FAIL : ESP_OK; }
@@ -3545,7 +3558,7 @@ struct Bridge {
     std::atomic<int> command_workers_{4};
     struct Reply { bool ok; int status; std::string text; };
     Reply Transact(const char*, bool) { return {true, 200, "{}"}; }
-    void HandleCommandBody(httpd_req_t*) {}
+    esp_err_t HandleCommandBody(httpd_req_t*) { return ESP_OK; }
     void Json(httpd_req_t*, int, const std::string&) { ++errors; }
     static void BodyReadTask(void*);
     static void CommandTask(void*);
@@ -3764,6 +3777,7 @@ int main(int, char** argv) {
         subprocess.run([str(binary), first], check=True, timeout=30, env=native_cpp_env())
 
 
+@pytest.mark.skipif(not UPSTREAM.is_dir(), reason="Pinned upstream fixture unavailable")
 def test_generated_audio_output_task_rejects_flushed_popped_task_before_reenable(
     tmp_path,
 ):
@@ -3863,6 +3877,7 @@ struct Callbacks {
         [this](uint32_t, uint32_t) { ++committed_calls; };
     std::function<void(void)> on_playback_drained =
         [this]() { ++drained_calls; };
+    std::function<void(bool, uint64_t)> on_desk_flush_ack;
 };
 struct ServiceHarness {
     FakeCodec codec_obj;
@@ -3995,7 +4010,7 @@ def test_sense_dma_callbacks_never_log_synchronously():
     assert "++short_input_reads_" in callbacks
     assert "++short_output_writes_" in callbacks
     assert "++stale_publish_discards_" in callbacks
-    assert "return stale_write ? 0 : accepted;" in callbacks
+    assert "return stale_write ? 0 : total_accepted;" in callbacks
 
 
 def test_sense_optional_display_failures_keep_a_usable_head(tmp_path):
@@ -4144,6 +4159,42 @@ def test_sense_headless_face_task_skips_lvgl_and_null_status(tmp_path, standard)
 #include <mutex>
 #include "face_speech_envelope.hpp"
 #include "face_presence.hpp"
+#if __cplusplus >= 201703L
+#include "face_idle_power.hpp"
+#else
+namespace desk_robot {
+enum class FacePanelMode { kAwake, kSoftDim, kDim, kOff };
+enum class FaceWakeKind : uint8_t {
+    kNone = 0, kVadOnset = 1u << 0, kLoudImpulse = 1u << 1, kTouchOrLift = 1u << 2,
+};
+class FaceWakeLatch {
+public:
+    static constexpr uint64_t kCoalesceMs = 250;
+    static constexpr uint64_t kMaxAgeMs = 1500;
+    void Post(FaceWakeKind kind, uint64_t now_ms) noexcept {
+        const uint8_t bit = static_cast<uint8_t>(kind);
+        if (!bit) return;
+        const uint64_t seen = newest_ms_.load(std::memory_order_acquire);
+        if (seen != 0 && now_ms < seen) return;
+        newest_ms_.store(now_ms, std::memory_order_release);
+        pending_.fetch_or(bit, std::memory_order_acq_rel);
+    }
+    uint8_t Consume(uint64_t now_ms, bool allowed) noexcept {
+        const uint8_t mask = pending_.exchange(0, std::memory_order_acq_rel);
+        const uint64_t at_ms = newest_ms_.load(std::memory_order_acquire);
+        if (!mask || !allowed) return 0;
+        if (at_ms != 0 && (now_ms < at_ms || now_ms - at_ms > kMaxAgeMs)) return 0;
+        if (emitted_ && now_ms >= last_emit_ms_ && now_ms - last_emit_ms_ < kCoalesceMs) return 0;
+        emitted_ = true; last_emit_ms_ = now_ms; return mask;
+    }
+private:
+    std::atomic<uint8_t> pending_{0};
+    std::atomic<uint64_t> newest_ms_{0};
+    uint64_t last_emit_ms_ = 0;
+    bool emitted_ = false;
+};
+}
+#endif
 #define pdMS_TO_TICKS(x) (x)
 #define ESP_LOGW(...) ((void)0)
 #define ESP_LOGE(...) ((void)0)
@@ -4173,16 +4224,30 @@ static bool lvgl_port_lock(int) {
 }
 static void lvgl_port_unlock() {}
 namespace stackchan { namespace behavior {
-enum class EventType { kPersonDetected, kSpeakRequest, kSpeechFinished };
-enum class State { kIdle, kSleeping };
-struct Event { explicit Event(EventType, const char* = "") {} };
+enum class EventType { kPersonDetected, kSpeakRequest, kSpeechFinished, kLoudSound };
+enum class State { kIdle, kSleeping, kAttentive };
+struct Event {
+    EventType type;
+    explicit Event(EventType t, const char* = "") : type(t) {}
+};
 struct Observation { uint32_t now_ms; bool device_speaking; };
 enum class Motion { kNone };
 struct Action { Motion motion = Motion::kNone; bool set_mood = false; };
 struct HsmBehavior {
-    void pushEvent(const Event&) {}
+    State current = State::kIdle;
+    int loud_events = 0;
+    int person_events = 0;
+    void pushEvent(const Event& e) {
+        if (e.type == EventType::kLoudSound) {
+            ++loud_events;
+            if (current == State::kSleeping) current = State::kIdle;
+        } else if (e.type == EventType::kPersonDetected) {
+            ++person_events;
+            if (current == State::kSleeping) current = State::kAttentive;
+        }
+    }
     Action update(const Observation&) { return {}; }
-    State state() const { return State::kIdle; }
+    State state() const { return current; }
     const char* mood() const { return "neutral"; }
 };
 inline bool isAwake(State s) { return s != State::kSleeping; }
@@ -4190,7 +4255,6 @@ inline const char* MoodName(const char* m) { return m; }
 } }
 namespace desk_robot {
 enum class CosmeticMood { kNone, kHappy };
-enum class FacePanelMode { kOff, kDim, kSoftDim, kBright };
 struct FaceEyes { static int mouth_height; bool visible = true; };
 int FaceEyes::mouth_height = 0;
 struct FaceMoodMorph { int Step(uint32_t, const char*, bool, bool = true) { return 0; } };
@@ -4202,7 +4266,10 @@ struct FacePanelFlushRecovery {
 struct LocalEyeDisplay {
     FaceStatus status = FaceStatus::kFaceUnavailable;
     uint64_t last_idle_update_ms = 0;
+    uint64_t last_wake_ms = 0;
+    int wake_calls = 0;
     void SetLocalStatus(FaceStatus current) { status = current; }
+    void NoteWake(uint64_t at_ms) { last_wake_ms = at_ms; ++wake_calls; }
     stackchan::behavior::Motion IdleMotionLocked(stackchan::behavior::Motion motion) const {
         return motion;
     }
@@ -4211,7 +4278,17 @@ struct LocalEyeDisplay {
     void UpdateIdlePower(uint64_t at_ms, bool, bool, Fn) { last_idle_update_ms = at_ms; }
 };
 struct Bridge {
-    struct BodyInteraction { bool valid; bool fault; bool dock_lockout; };
+    struct BodyInteraction {
+        bool valid;
+        bool fault;
+        bool dock_lockout;
+        int touch_events;
+        int cap_touch_events;
+        bool lifted;
+        BodyInteraction(bool v, bool f, bool d, int t = 0, int c = 0, bool l = false)
+            : valid(v), fault(f), dock_lockout(d),
+              touch_events(t), cap_touch_events(c), lifted(l) {}
+    };
     BodyInteraction interaction{true, false, false};
     BodyInteraction PollInteraction() const { return interaction; }
     bool TakePersonCue() { return false; }
@@ -4243,12 +4320,20 @@ struct Application {
     bool GetSenseAudioLinkUnavailable() { return false; }
     AecMode GetAecMode() { return kAecOnDeviceSide; }
     void ToggleChatState() { ++toggle_calls; }
+    void FlushSenseInputDiscontinuity() {}
 };
 struct WifiManager {
     static WifiManager& GetInstance() { static WifiManager w; return w; }
     bool IsConnected() { return true; }
 };
 struct SenseReferenceCodec {
+    uint8_t next_audio_wake = 0;
+    bool HasSenseInputDiscontinuity() const { return false; }
+    uint8_t TakeCosmeticAudioWake() {
+        const auto bits = next_audio_wake;
+        next_audio_wake = 0;
+        return bits;
+    }
     desk_robot::SpeechLevel ReadSpeechLevel(int64_t now) { ++samples; return level.Read(now); }
 };
 class FaceRenderGuard {
@@ -4270,6 +4355,7 @@ struct DeskRobotSenseBoard {
     bool face_was_speaking_ = false;
     desk_robot::Bridge* body_bridge_ = nullptr;
     BodyFaceState body_face_state_;
+    desk_robot::FaceWakeLatch face_wake_latch_{};
     bool continuous_audio_started_ = false;
     uint32_t last_audio_failure_epoch_seen_ = 0;
     uint64_t last_audio_listen_attempt_ms_ = 0;
@@ -4368,6 +4454,37 @@ int main() {
     assert(paint([] { mock_time_us += 1000; }) == FaceStatus::kBodyFault);
     assert(display.last_idle_update_ms == expected_render_ms);
     assert(board.panel_flush_recovery_.last_retry_ms == expected_render_ms);
+
+    // #343: Wake events drain under body fault without replaying, and wake a
+    // sleeping face with fresh idle-dwell reset when healthy (never kTouched).
+    mock_time_us = 20000000ULL;
+    bridge.interaction = {true, true, false, 1, 0, true};
+    poll_once();
+    assert(paint(nullptr) == FaceStatus::kBodyFault);
+    assert(display.wake_calls == 0);
+    bridge.interaction = {true, false, false, 0, 0, false};
+    poll_once();
+    board.face_behavior_.current = stackchan::behavior::State::kSleeping;
+    assert(paint(nullptr) == FaceStatus::kNormal);
+    assert(display.wake_calls == 0);  // no replay after fault cleared
+    assert(board.face_behavior_.state() == stackchan::behavior::State::kSleeping);
+    mock_time_us += 1000000ULL;
+    bridge.interaction = {true, false, false, 1, 0, false};
+    poll_once();
+    assert(paint(nullptr) == FaceStatus::kNormal);
+    assert(display.wake_calls == 1);
+    assert(board.face_behavior_.state() == stackchan::behavior::State::kAttentive);
+    assert(board.face_behavior_.person_events == 1);
+    mock_time_us += 1000000ULL;
+    bridge.interaction = {true, false, false, 0, 0, false};
+    poll_once();
+    board.face_behavior_.current = stackchan::behavior::State::kSleeping;
+    board.GetAudioCodec()->next_audio_wake =
+        static_cast<uint8_t>(desk_robot::FaceWakeKind::kLoudImpulse);
+    assert(paint(nullptr) == FaceStatus::kNormal);
+    assert(display.wake_calls == 2);
+    assert(board.face_behavior_.state() == stackchan::behavior::State::kIdle);
+    assert(board.face_behavior_.loud_events == 1);
 }
 """
     probe = tmp_path / "headless_face_task.cc"
@@ -4382,3 +4499,149 @@ int main() {
     subprocess.run(
         [str(binary)], check=True, capture_output=True, env=native_cpp_env(), timeout=10,
     )
+
+
+def test_sense_camera_orientation_config_parity():
+    """#1120: config.json build_options, config.h macros, and PID/setter checks align."""
+    cfg_json = json.loads((HEAD / "sense/config.json").read_text())
+    build_opts = cfg_json["builds"][0]["build_options"]
+    cfg_h = (HEAD / "sense/config.h").read_text()
+    board = (HEAD / "sense/desk_robot_sense.cc").read_text()
+    hmirror = "true" if build_opts["camera_hmirror"] else "false"
+    vflip = "true" if build_opts["camera_vflip"] else "false"
+    assert f"#define CAMERA_HMIRROR {hmirror}" in cfg_h
+    assert f"#define CAMERA_VFLIP {vflip}" in cfg_h
+    init = board.split("void InitializeCamera()", 1)[1].split("public:", 1)[0]
+    assert "esp_camera_sensor_get()" in init
+    assert "OV2640_PID" in init and "OV3660_PID" in init and "OV5640_PID" in init
+    assert "const bool mirror_ok = camera_->SetHMirror(CAMERA_HMIRROR);" in init
+    assert "const bool flip_ok = camera_->SetVFlip(CAMERA_VFLIP);" in init
+    assert "if (!mirror_ok || !flip_ok)" in init
+
+
+def test_sense_cumulative_i2s_deadline_native(tmp_path):
+    """#1128: generated TX/RX chunk loops stop at one absolute deadline."""
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler unavailable")
+    installer = (HEAD / "install_overlay.py").read_text()
+    tx_body = installer.split("const int64_t override_deadline =", 1)[1].split(
+        "#else", 1
+    )[0]
+    tx_body = "const int64_t override_deadline =" + tx_body
+    rx_body = "esp_err_t read_status = ESP_OK;" + installer.split(
+        "esp_err_t read_status = ESP_OK;", 1
+    )[1].split("#else", 1)[0]
+    probe = tmp_path / "i2s_deadline.cc"
+    exe = tmp_path / "i2s_deadline"
+    probe.write_text(
+        r"""
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <vector>
+using esp_err_t = int;
+constexpr int ESP_OK = 0;
+constexpr int ESP_ERR_TIMEOUT = 0x107;
+constexpr int ESP_ERR_INVALID_ARG = 0x102;
+constexpr int ESP_ERR_INVALID_SIZE = 0x104;
+static constexpr int kSenseTxChunkSamples = 320;
+static constexpr int kSenseRxChunkSamples = 160;
+static constexpr int64_t kSenseI2sDeadlineUs = 120000;
+static int64_t mock_now = 1000000;
+static std::atomic<int64_t> sense_tx_deadline_us_{0};
+static int64_t esp_timer_get_time() { return mock_now; }
+static std::vector<uint32_t> tx_waits, rx_waits;
+static int tx_fail_at = -1, rx_fail_at = -1;
+static int64_t tx_step_us = 0, rx_step_us = 0;
+static esp_err_t i2s_channel_write(int, const void*, size_t bytes, size_t* out, uint32_t wait_ms) {
+    tx_waits.push_back(wait_ms);
+    mock_now += tx_step_us;
+    if (static_cast<int>(tx_waits.size()) == tx_fail_at) { *out = 0; return ESP_ERR_TIMEOUT; }
+    *out = bytes;
+    return ESP_OK;
+}
+static esp_err_t i2s_channel_read(int, void* dst, size_t bytes, size_t* out, uint32_t wait_ms) {
+    rx_waits.push_back(wait_ms);
+    mock_now += rx_step_us;
+    if (static_cast<int>(rx_waits.size()) == rx_fail_at) { *out = 0; return ESP_ERR_TIMEOUT; }
+    std::fill_n(static_cast<int16_t*>(dst), bytes / sizeof(int16_t), 77);
+    *out = bytes;
+    return ESP_OK;
+}
+static int run_tx(int32_t* buffer, int samples) {
+    int tx_handle_ = 0;
+    size_t bytes_written = 0;
+""" + tx_body + r"""
+    return static_cast<int>(bytes_written / sizeof(int32_t));
+}
+static size_t run_rx(int16_t* dest, int samples) {
+    int rx_handle_ = 0;
+    size_t bytes_read = 0;
+""" + rx_body + r"""
+    return read_status == ESP_OK ? bytes_read : 0;
+}
+int main() {
+    std::vector<int32_t> tx_buf(1920, 1);
+    mock_now = 1000000; tx_step_us = 45000; tx_fail_at = 3; tx_waits.clear();
+    assert(run_tx(tx_buf.data(), 1920) == 640);
+    assert(tx_waits.size() == 3);
+    assert(tx_waits[0] == 120 && tx_waits[1] == 75 && tx_waits[2] == 30);
+
+    std::vector<int16_t> rx_buf(960, 5);
+    mock_now = 2000000; rx_step_us = 50000; rx_fail_at = 3; rx_waits.clear();
+    assert(run_rx(rx_buf.data(), 960) == 0);
+    assert(rx_waits.size() == 3);
+    assert(rx_waits[0] == 120 && rx_waits[1] == 70 && rx_waits[2] == 20);
+    assert(std::all_of(rx_buf.begin(), rx_buf.end(), [](int16_t v) { return v == 0; }));
+    // Deadline already spent stops before calling chunk 4.
+    mock_now = 3000000; rx_step_us = 60000; rx_fail_at = -1; rx_waits.clear();
+    assert(run_rx(rx_buf.data(), 960) == 0);
+    assert(rx_waits.size() == 2);
+}
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(probe), "-o", str(exe)],
+        check=True, env=native_cpp_env(), timeout=30,
+    )
+    subprocess.run([str(exe)], check=True, env=native_cpp_env(), timeout=10)
+
+
+def test_sense_flush_ack_and_input_discontinuity_contract():
+    """#1129 + #301: exact WebSocket wire contracts and ordering before SendAudio."""
+    installer = (HEAD / "install_overlay.py").read_text()
+    assert "void Protocol::SendInputDiscontinuity(" in installer
+    assert 'desk_robot_input_discontinuity' in installer
+    assert '"capture_generation":' in installer.replace('\\"', '"')
+    assert '"rx_queue_overflows":' in installer.replace('\\"', '"')
+    assert '"rx_queue_overflow_bytes":' in installer.replace('\\"', '"')
+    assert '"short_input_reads":' in installer.replace('\\"', '"')
+    send_block = installer.split("if (bits & MAIN_EVENT_SEND_AUDIO)", 1)[1].split(
+        "while (auto packet = audio_service_.PopPacketFromSendQueue())", 1
+    )[0]
+    assert "FlushSenseInputDiscontinuityNow();" not in send_block
+    send_patch = installer.split('            """        if (bits & MAIN_EVENT_SEND_AUDIO) {', 2)
+    assert len(send_patch) == 3
+    clean_old = send_patch[1].split('""",\n', 1)[0]
+    patched_new = send_patch[2].split('""",\n', 1)[0]
+    assert "FlushSenseInputDiscontinuityNow" not in clean_old
+    assert "FlushSenseInputDiscontinuityNow();" in patched_new
+    upstream_sample = (
+        "        if (bits & MAIN_EVENT_SEND_AUDIO) {\n"
+        "            while (auto packet = audio_service_.PopPacketFromSendQueue()) {\n"
+        "                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {"
+    )
+    assert overlay.replace_once(upstream_sample, clean_old.lstrip(), patched_new.lstrip())
+    assert "void Protocol::SendFlushAck(" in installer
+    assert "desk_robot_flush_ack" in installer
+    assert '"flush_generation":' in installer.replace('\\"', '"')
+    assert '"queue_drained":' in installer.replace('\\"', '"')
+    assert '"queued_pcm_samples":' in installer.replace('\\"', '"')
+    assert "DeskFlushReporter" in installer
+    assert "for (const auto& queued : self->audio_playback_queue_)" not in installer
+    assert "desk_flush_reporter.captured = audio_playback_queue_.empty();" in installer
+    assert "decoder_lock.unlock();\n        timestamp_queue_.clear();" in installer
+    assert "Board::GetInstance().GetAudioCodec()->EnableInput(false);" in installer

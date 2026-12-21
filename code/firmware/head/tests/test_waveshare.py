@@ -38,7 +38,7 @@ class WaveshareOverlayTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         names = ["main/Kconfig.projbuild", "main/CMakeLists.txt", "main/mcp_server.cc",
-                 "main/audio/audio_service.cc"]
+                 "main/audio/audio_service.cc", "main/audio/codecs/box_audio_codec.cc"]
         names += [
             f"main/boards/common/{name}"
             for name in (
@@ -675,3 +675,80 @@ int main() {{
         self.assertIn("PIXFORMAT_RGB565", init)
         self.assertIn("config.fb_count = 1;", init)
         self.assertNotIn("config.fb_count = 2;", init)
+
+    def test_waveshare_box_audio_codec_reports_zero_on_disabled_or_failed_io(self):
+        compiler = shutil.which("c++")
+        if not compiler:
+            self.skipTest("host C++ compiler unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td)
+            codec_dir = target / "main/audio/codecs"
+            codec_dir.mkdir(parents=True)
+            kconfig = target / "main/Kconfig.projbuild"
+            kconfig.write_text("depends on USE_AUDIO_PROCESSOR && (BOARD_TYPE_ESP32_S3_BOX_3")
+            codec_file = codec_dir / "box_audio_codec.cc"
+            codec_file.write_text(
+                "int BoxAudioCodec::Read(int16_t* dest, int samples) {\n"
+                "    if (input_enabled_) {\n"
+                "        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));\n"
+                "    }\n"
+                "    return samples;\n"
+                "}\n\n"
+                "int BoxAudioCodec::Write(const int16_t* data, int samples) {\n"
+                "    if (output_enabled_) {\n"
+                "        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_write(output_dev_, (void*)data, samples * sizeof(int16_t)));\n"
+                "    }\n"
+                "    return samples;\n"
+                "}\n"
+            )
+            fake_modular = {
+                "main/Kconfig.projbuild": kconfig.read_bytes(),
+                "main/boards/desk-robot/desk-robot-modular-s3/x": b"",
+            }
+            orig_planned = overlay.planned_files
+            overlay.planned_files = lambda t, b="cores3": fake_modular
+            try:
+                out = overlay._waveshare_files(target)
+            finally:
+                overlay.planned_files = orig_planned
+            patched = out["main/audio/codecs/box_audio_codec.cc"].decode()
+            harness = (
+                "#include <cassert>\n#include <cstdint>\n#include <cstddef>\n"
+                "#define CONFIG_BOARD_TYPE_DESK_ROBOT_WAVESHARE_S3_CAM 1\n"
+                "using esp_err_t = int;\nconstexpr esp_err_t ESP_OK = 0, ESP_FAIL = -1;\n"
+                "#define ESP_ERROR_CHECK_WITHOUT_ABORT(x) ((void)(x))\n"
+                "int g_read_err = ESP_OK, g_write_err = ESP_OK;\n"
+                "int g_read_calls = 0, g_write_calls = 0;\n"
+                "int esp_codec_dev_read(void*, void*, size_t) { ++g_read_calls; return g_read_err; }\n"
+                "int esp_codec_dev_write(void*, void*, size_t) { ++g_write_calls; return g_write_err; }\n"
+                "struct BoxAudioCodec {\n"
+                "  bool input_enabled_ = false, output_enabled_ = false;\n"
+                "  void* input_dev_ = nullptr; void* output_dev_ = nullptr;\n"
+                "  int Read(int16_t* dest, int samples);\n"
+                "  int Write(const int16_t* data, int samples);\n"
+                "};\n" + patched + "\n"
+                "int main() {\n"
+                "  BoxAudioCodec c; int16_t buf[4] = {};\n"
+                "  assert(c.Read(buf, 4) == 0 && g_read_calls == 0);\n"
+                "  assert(c.Write(buf, 4) == 0 && g_write_calls == 0);\n"
+                "  c.input_enabled_ = true; c.output_enabled_ = true;\n"
+                "  assert(c.Read(nullptr, 4) == 0 && c.Read(buf, 0) == 0 && g_read_calls == 0);\n"
+                "  assert(c.Write(nullptr, 4) == 0 && c.Write(buf, -1) == 0 && g_write_calls == 0);\n"
+                "  g_read_err = ESP_FAIL; g_write_err = ESP_FAIL;\n"
+                "  assert(c.Read(buf, 4) == 0 && g_read_calls == 1);\n"
+                "  assert(c.Write(buf, 4) == 0 && g_write_calls == 1);\n"
+                "  g_read_err = ESP_OK; g_write_err = ESP_OK;\n"
+                "  assert(c.Read(buf, 4) == 4 && g_read_calls == 2);\n"
+                "  assert(c.Write(buf, 4) == 4 && g_write_calls == 2);\n"
+                "}\n"
+            )
+            probe = target / "codec_probe.cc"
+            probe.write_text(harness)
+            binary = target / "codec_probe"
+            subprocess.run(
+                [compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                 str(probe), "-o", str(binary)],
+                check=True, capture_output=True, text=True, env=native_cpp_env(), timeout=60,
+            )
+            subprocess.run([str(binary)], check=True, capture_output=True,
+                           env=native_cpp_env(), timeout=10)

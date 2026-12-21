@@ -299,11 +299,46 @@ static void signed_origin_pause_and_projection_are_bounded() {
   CHECK(clock.future_reference_frames(lo, 16384) == 16384);
 }
 
+static void interleaved_60ms_chunked_write_and_10ms_reads() {
+  // #1134: six 10 ms (320-sample @ 32 kHz) TX chunks publish incrementally
+  // during one 60 ms write so interleaved 10 ms RX reads never underflow.
+  PlaybackReferenceClock clock;
+  constexpr int kChunkOutSamples = 320;
+  constexpr std::uint64_t kChunkRefFrames = 160;
+  std::uint64_t total_published = 0;
+  std::uint64_t total_silence = 0;
+  for (int i = 0; i < 6; ++i) {
+    const std::int64_t now_us = static_cast<std::int64_t>(i) * 10000;
+    const auto silence = clock.silence_frames(now_us, 16384);
+    CHECK(silence == 0ULL);
+    total_silence += silence;
+    clock.accepted_output_frames(kChunkOutSamples);
+    total_published += kChunkRefFrames;
+    CHECK(clock.represented_end_us() == now_us + 10000);
+    CHECK(clock.future_reference_frames(now_us + 10000, 16384) == 0);
+  }
+  CHECK(total_silence == 0);
+  CHECK(total_published == 960ULL);
+  // Burst DMA acceptance (all 6 chunks accepted in 10 ms starting at t=0)
+  // still projects ahead rather than exposing premature future speaker audio.
+  clock.reset();
+  CHECK(clock.silence_frames(0, 16384) == 0);
+  for (int i = 0; i < 6; ++i) {
+    const std::int64_t accept_us = static_cast<std::int64_t>(i) * 2000;
+    CHECK(clock.silence_frames(accept_us, 16384) == 0);
+    clock.accepted_output_frames(kChunkOutSamples);
+    CHECK(clock.future_reference_frames(accept_us, 16384) ==
+          static_cast<std::uint64_t>(((i + 1) * 10000 - i * 2000) * 16 / 1000));
+  }
+  CHECK(clock.represented_end_us() == 60000);
+}
+
 int main() {
   try {
     for (int cadence_ms : {10, 20, 30, 60}) {
       continuous_speech_keeps_one_to_one_time(cadence_ms);
     }
+    interleaved_60ms_chunked_write_and_10ms_reads();
     idle_gap_and_interrupt_are_never_double_counted();
     decoder_ahead_of_playback_preserves_queued_reference();
     queued_output_is_not_premature_microphone_reference();

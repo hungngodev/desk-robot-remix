@@ -369,6 +369,9 @@ struct SenseReferenceCodec {
     uint64_t microphone_frames_read_ = 0;
     uint32_t short_input_reads_ = 0;
     bool reference_integrity_failed_ = false;
+    bool SyncRxDmaForConsentLocked(uint32_t) { return true; }
+    void LatchInputDiscontinuityLocked(bool, bool) noexcept {}
+    void RecordCosmeticAudioWake(const int16_t*, int) noexcept {}
     std::mutex input_read_mutex_, reference_mutex_, bench_mutex_;
     std::array<int16_t, kMaxReadFrames> microphone_frame_{};
     std::array<int16_t, kMaxReadFrames> reference_frame_{};

@@ -420,8 +420,25 @@ def _validate_camera_byte_limit(max_bytes: int) -> None:
         raise ValueError("Bounded JPEG scene evidence required")
 
 
+def _validate_encoded_raster_orientation(candidate: Image.Image) -> None:
+    """Enforce one encoded-raster convention on camera geometry paths.
+
+    Absent EXIF orientation or canonical value 1 (upright encoded raster) is
+    allowed. Rotated/mirrored or malformed orientation tags are rejected so
+    bounding boxes and dimensions cannot disagree with decoded pixels.
+    """
+    exif = candidate.getexif()
+    if 274 not in exif:
+        return
+    orientation = exif[274]
+    if type(orientation) is not int or orientation != 1:
+        raise ValueError("Noncanonical EXIF orientation on camera raster")
+
+
 @contextmanager
-def _open_camera_jpeg(frame: bytes, *, max_bytes: int) -> Iterator[Image.Image]:
+def _open_camera_jpeg(
+    frame: bytes, *, max_bytes: int, allow_noncanonical_exif: bool = False,
+) -> Iterator[Image.Image]:
     """Own one bounded camera JPEG decoder for the caller's entire inspection."""
     _validate_camera_byte_limit(max_bytes)
     if (not isinstance(frame, bytes) or not 12 <= len(frame) <= max_bytes
@@ -439,6 +456,8 @@ def _open_camera_jpeg(frame: bytes, *, max_bytes: int) -> Iterator[Image.Image]:
                 if (candidate.format != "JPEG" or not 1 <= candidate.width <= 4096
                         or not 1 <= candidate.height <= 4096):
                     raise ValueError("Camera dimensions invalid")
+                if not allow_noncanonical_exif:
+                    _validate_encoded_raster_orientation(candidate)
                 yield candidate
     except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise ValueError("Camera dimensions invalid") from exc
@@ -446,10 +465,12 @@ def _open_camera_jpeg(frame: bytes, *, max_bytes: int) -> Iterator[Image.Image]:
 
 def check_camera_jpeg(
     frame: bytes, *, max_bytes: int = 1_000_000, decode: bool = False,
-    require_detail: bool = False,
+    require_detail: bool = False, allow_noncanonical_exif: bool = False,
 ) -> tuple[int, int]:
     """Reject unbounded camera images and optionally validate their pixel data."""
-    with _open_camera_jpeg(frame, max_bytes=max_bytes) as candidate:
+    with _open_camera_jpeg(
+        frame, max_bytes=max_bytes, allow_noncanonical_exif=allow_noncanonical_exif,
+    ) as candidate:
         if decode:
             candidate.load()
         if require_detail:

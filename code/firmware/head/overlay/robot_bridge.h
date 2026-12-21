@@ -24,6 +24,7 @@ struct BodyInteraction {
     bool fault = false;
     bool dock_lockout = false; // source-latched WROOM contact, never charging proof
     bool valid = false;
+    bool lifted = false; // conservative IMU delta edge, cosmetic wake only
 };
 
 class Bridge {
@@ -67,6 +68,9 @@ private:
     // Owned by the one Sense face task, not shared with HTTP handlers.
     RealTouchEdges head_touch_edges_{};
     RealTouchEdges body_cap_edges_{};
+    std::uint32_t imu_wake_boot_id_ = 0;
+    bool has_imu_wake_baseline_ = false;
+    int imu_wake_base_acc_[3] = {};
     static void BodyReadTask(void* context);
     static void CommandTask(void* context);
     static void StopTask(void* context);

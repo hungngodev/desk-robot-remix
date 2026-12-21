@@ -55,6 +55,9 @@ struct SenseReferenceCodec : NoAudioCodecSimplexPdm {
     std::atomic<bool> rx_overflow_pending_{false};
     uint32_t observed_rx_queue_overflows_ = 0;
     bool reference_integrity_failed_ = false;
+    bool SyncRxDmaForConsentLocked(uint32_t) { return true; }
+    void LatchInputDiscontinuityLocked(bool, bool) noexcept {}
+    void RecordCosmeticAudioWake(const int16_t*, int) noexcept {}
     bool revoke_on_reference = false;
     int reference_calls = 0;
     void FillSilenceLocked(int64_t) {}

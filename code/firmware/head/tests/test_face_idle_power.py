@@ -123,6 +123,52 @@ int main() {
     assert(writes.back() == FacePanelMode::kSoftDim);
     tick(0, true, true);
     assert(writes.size() == 13 && writes.back() == FacePanelMode::kAwake);
+
+    // Cosmetic wake resets idle dwell cleanly while preserving !can_rest precedence.
+    FaceIdlePower woken;
+    writes.clear();
+    succeed = true;
+    woken.Update(1000, true, true, apply);
+    woken.Update(61000, true, true, apply);
+    assert(writes.size() == 2 && writes.back() == FacePanelMode::kSoftDim);
+    woken.NoteWake(61500);
+    woken.Update(61500, true, true, apply);
+    assert(writes.size() == 3 && writes.back() == FacePanelMode::kAwake);
+    // Dwell restarts at exact wake timestamp (61500 + 60000 = 121500).
+    woken.Update(121499, true, true, apply);
+    assert(writes.size() == 3);
+    woken.Update(121500, true, true, apply);
+    assert(writes.size() == 4 && writes.back() == FacePanelMode::kSoftDim);
+    // !can_rest (fault/privacy/voice) still wins even right after NoteWake.
+    woken.NoteWake(121600);
+    woken.Update(121600, false, true, apply);
+    assert(writes.size() == 5 && writes.back() == FacePanelMode::kAwake);
+    woken.Update(181600, false, true, apply);
+    assert(writes.size() == 5);
+
+    // Bounded coalescing wake latch fences stale and suppressed wakes.
+    FaceWakeLatch latch;
+    latch.Post(FaceWakeKind::kVadOnset, 1000);
+    latch.Post(FaceWakeKind::kTouchOrLift, 1050);
+    // Out-of-order timestamp is dropped without displacing newer wake.
+    latch.Post(FaceWakeKind::kLoudImpulse, 900);
+    const uint8_t coalesced = latch.Consume(1100, true);
+    assert(coalesced == (static_cast<uint8_t>(FaceWakeKind::kVadOnset) |
+                         static_cast<uint8_t>(FaceWakeKind::kTouchOrLift)));
+    // Cooldown suppresses immediate burst re-emit while still draining.
+    latch.Post(FaceWakeKind::kLoudImpulse, 1200);
+    assert(latch.Consume(1250, true) == 0);
+    assert(latch.Consume(1500, true) == 0);  // already drained
+    // Suppressed wake (fault/privacy/offline) is drained and never replays.
+    latch.Post(FaceWakeKind::kLoudImpulse, 1600);
+    assert(latch.Consume(1650, false) == 0);
+    assert(latch.Consume(2000, true) == 0);
+    // Stale wake older than kMaxAgeMs is discarded.
+    latch.Post(FaceWakeKind::kTouchOrLift, 3000);
+    assert(latch.Consume(3000 + FaceWakeLatch::kMaxAgeMs + 1, true) == 0);
+    // Fresh wake after cooldown fires cleanly.
+    latch.Post(FaceWakeKind::kLoudImpulse, 5000);
+    assert(latch.Consume(5050, true) == static_cast<uint8_t>(FaceWakeKind::kLoudImpulse));
 }
 """)
     pie_flags = [] if sys.platform == "darwin" else ["-fno-pie", "-no-pie"]
