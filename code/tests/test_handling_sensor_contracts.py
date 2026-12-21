@@ -388,7 +388,7 @@ def test_haptic_trigger_does_not_claim_a_servo_pin_or_adc_channel():
     assert "Action::TurnOn ? 0x04U : 0x00U" in source
     assert "write8(0x20, 0x15, expected)" in source
     assert "CH5 MCP23017 0x20 (GPIOA mandatory dock, GPB0/GPB1 slow reed/PIR," in docs
-    assert "GPB2 lab-only haptic edge)" in docs
+    assert "GPB2 lab-only haptic edge, GPB3 DC-only nFAULT)" in docs
     assert "CD74HC123/AO3400" in docs
     assert "DRV2605L is not allocated" in docs
 
