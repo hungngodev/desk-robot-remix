@@ -615,12 +615,14 @@ BodyInteraction Bridge::PollInteraction() {
     if (!reply.ok) {
         head_touch_edges_.Reset();
         body_cap_edges_.Reset();
+        has_imu_wake_baseline_ = false;
         return observation;
     }
     auto json = Parse(reply.text);
     if (!json) {
         head_touch_edges_.Reset();
         body_cap_edges_.Reset();
+        has_imu_wake_baseline_ = false;
         return observation;
     }
     auto touch = cJSON_GetObjectItemCaseSensitive(json.get(), "touch");
@@ -637,6 +639,7 @@ BodyInteraction Bridge::PollInteraction() {
         !cJSON_IsBool(required) || !cJSON_IsBool(ready)) {
         head_touch_edges_.Reset();
         body_cap_edges_.Reset();
+        has_imu_wake_baseline_ = false;
         return observation;
     }
     const auto current = static_cast<std::uint32_t>(count->valuedouble);
@@ -676,6 +679,43 @@ BodyInteraction Bridge::PollInteraction() {
             : 0;
     } else {
         body_cap_edges_.Reset();
+    }
+    // Conservative IMU delta wake: cosmetic only, never a lift/safety proof.
+    auto imu_valid = cJSON_GetObjectItemCaseSensitive(imu, "valid");
+    auto imu_acc = cJSON_GetObjectItemCaseSensitive(imu, "acc");
+    if (cJSON_IsTrue(imu_valid) && cJSON_IsArray(imu_acc) &&
+        cJSON_GetArraySize(imu_acc) == 3) {
+        int acc[3] = {};
+        bool acc_ok = true;
+        for (int i = 0; i < 3; ++i) {
+            auto* axis = cJSON_GetArrayItem(imu_acc, i);
+            if (!cJSON_IsNumber(axis) || !std::isfinite(axis->valuedouble) ||
+                axis->valuedouble < -32768 || axis->valuedouble > 32767) {
+                acc_ok = false;
+                break;
+            }
+            acc[i] = static_cast<int>(axis->valuedouble);
+        }
+        if (acc_ok) {
+            if (!has_imu_wake_baseline_ || imu_wake_boot_id_ != body_boot_id) {
+                imu_wake_boot_id_ = body_boot_id;
+                has_imu_wake_baseline_ = true;
+                for (int i = 0; i < 3; ++i) imu_wake_base_acc_[i] = acc[i];
+            } else {
+                const int manhattan =
+                    std::abs(acc[0] - imu_wake_base_acc_[0]) +
+                    std::abs(acc[1] - imu_wake_base_acc_[1]) +
+                    std::abs(acc[2] - imu_wake_base_acc_[2]);
+                if (manhattan >= 4000) {
+                    observation.lifted = true;
+                }
+                for (int i = 0; i < 3; ++i) imu_wake_base_acc_[i] = acc[i];
+            }
+        } else {
+            has_imu_wake_baseline_ = false;
+        }
+    } else {
+        has_imu_wake_baseline_ = false;
     }
     // A valid status without a REQUIRED and READY WROOM safety profile
     // cannot justify a happy/normal OLED face. Keep sensory events intact,
@@ -906,8 +946,7 @@ void Bridge::CameraStreamTask(void* context) {
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
     const auto grant = bridge->camera_->CapturePermission().Read();
     const auto permitted = [&]() {
-        return grant.enabled && bridge->camera_->CapturePermission().Allowed(
-            grant.generation, esp_timer_get_time());
+        return grant.enabled && bridge->camera_->CapturePermission().Allowed(grant.generation);
     };
 #endif
     esp_err_t status = httpd_resp_set_type(

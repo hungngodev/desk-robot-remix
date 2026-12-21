@@ -213,6 +213,10 @@ int SenseReferenceCodec::Read(int16_t* dest, int samples) {
         std::fill_n(dest, samples, 0);
         return 0;
     }
+    if (!SyncRxDmaForConsentLocked(privacy_epoch)) {
+        std::fill_n(dest, samples, 0);
+        return 0;
+    }
     // Keep microphone/I2S read outside reference_mutex_: it can block for
     // samples and must never prevent output publishing an AEC reference.
     const int mic_read = NoAudioCodecSimplexPdm::Read(microphone_frame_.data(), frames);
@@ -242,6 +246,7 @@ int SenseReferenceCodec::Read(int16_t* dest, int samples) {
             std::lock_guard<std::mutex> diagnostics_lock(reference_mutex_);
             if (short_input_reads_ != UINT32_MAX) ++short_input_reads_;
             reference_integrity_failed_ = true;
+            LatchInputDiscontinuityLocked(false, true);
         }
         // An error or short PDM read can still have written raw microphone PCM.
         std::fill_n(microphone_frame_.begin(), frames, 0);
@@ -272,6 +277,7 @@ int SenseReferenceCodec::Read(int16_t* dest, int samples) {
             observed_rx_queue_overflows_ = current_rx_overflows;
             reference_integrity_failed_ = true;
             rx_overflow_detected = true;
+            LatchInputDiscontinuityLocked(true, false);
         }
         // Only successful, complete microphone reads advance actual input
         // activity. Counting attempted reads would fake an active PDM stream.
@@ -283,7 +289,10 @@ int SenseReferenceCodec::Read(int16_t* dest, int samples) {
             reference_frame_.data(), frames, capture_end_us);
     }
     (void)reference_ready;
+#ifndef CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED
     (void)rx_overflow_detected;
+#endif
+    RecordCosmeticAudioWake(microphone_frame_.data(), frames);
     // Integrity counters are exposed by GetReferenceDiagnostics(). Never
     // synchronously log on the microphone task, even outside the ring lock.
     for (int i = 0; i < frames; ++i) {
@@ -363,55 +372,88 @@ int SenseReferenceCodec::Write(const int16_t* data, int samples) {
         std::lock_guard<std::mutex> lock(reference_mutex_);
         started_generation = speaker_activity_.generation();
     }
-    // Retain the exact TX scratch until reference publication; the base
-    // data_if_mutex_ alone ends before this wrapper can consume its PCM.
+    // Retain the exact TX scratch until each chunk's reference publication;
+    // the base data_if_mutex_ alone ends before this wrapper can consume PCM.
     std::lock_guard<std::mutex> output_lock(output_write_mutex_);
     {
         std::lock_guard<std::mutex> lock(reference_mutex_);
         if (started_generation != speaker_activity_.generation()) return 0;
     }
-    // The selected Sense overlay already bounds the pinned Xiaozhi writer's
-    // I2S wait. Preserve its mutex, squared-volume PCM conversion and sole
-    // speaker owner rather than maintaining a second codec implementation.
-    const int accepted = NoAudioCodec::Write(data, samples);
-    // Timestamp the I2S return before waiting for reference publication.
-    // Lock contention must not move an old digital accept into a new MIC window.
-    const int64_t accepted_at_us = esp_timer_get_time();
+    // Share one absolute monotonic deadline across DMA-sized TX chunks and
+    // publish each confirmed chunk immediately rather than once on full return.
+    const int64_t deadline_us = esp_timer_get_time() + kSenseI2sDeadlineUs;
+    int total_accepted = 0;
     bool stale_write = false;
-    {
-        std::lock_guard<std::mutex> lock(reference_mutex_);
-        // Accepted into I2S does not establish audible playback or DMA
-        // drain. It is only a required software activity signal for A2.
-        if (accepted > 0) {
-            const uint64_t spk_room = ((1ULL << 53) - 1ULL) - speaker_frames_accepted_;
-            speaker_frames_accepted_ += std::min(
-                static_cast<uint64_t>(accepted), spk_room);
+    bool incomplete = false;
+    while (total_accepted < samples) {
+        if (esp_timer_get_time() >= deadline_us) {
+            incomplete = true;
+            break;
         }
-        // The pinned AudioCodec::OutputData discards Write's return value.
+        {
+            std::lock_guard<std::mutex> lock(reference_mutex_);
+            if (started_generation != speaker_activity_.generation()) {
+                stale_write = total_accepted > 0;
+                break;
+            }
+        }
+        const int chunk = std::min(samples - total_accepted, kSenseTxChunkSamples);
+        sense_tx_deadline_us_.store(deadline_us, std::memory_order_release);
+        const int accepted_chunk = NoAudioCodec::Write(data + total_accepted, chunk);
+        sense_tx_deadline_us_.store(0, std::memory_order_release);
+        // Timestamp the I2S chunk return before waiting for reference publication.
+        // Lock contention must not move an old digital accept into a new MIC window.
+        const int64_t chunk_accepted_at_us = esp_timer_get_time();
+        bool stop_loop = false;
+        {
+            std::lock_guard<std::mutex> lock(reference_mutex_);
+            // Accepted into I2S does not establish audible playback or DMA
+            // drain. It is only a required software activity signal for A2.
+            if (accepted_chunk > 0) {
+                const uint64_t spk_room =
+                    ((1ULL << 53) - 1ULL) - speaker_frames_accepted_;
+                speaker_frames_accepted_ += std::min(
+                    static_cast<uint64_t>(accepted_chunk), spk_room);
+            }
+            speaker_activity_.RecordAccepted(
+                started_generation, accepted_chunk, chunk_accepted_at_us);
+            if (accepted_chunk > 0 &&
+                started_generation == speaker_activity_.generation()) {
+                PublishAcceptedLocked(
+                    sense_tx_scratch_, accepted_chunk, chunk_accepted_at_us);
+                total_accepted += accepted_chunk;
+            } else if (accepted_chunk > 0) {
+                // Physical TX DMA may have accepted some old audio. It must
+                // NOT be relabeled as current-generation echo reference.
+                stale_write = true;
+                if (stale_publish_discards_ != UINT32_MAX) {
+                    ++stale_publish_discards_;
+                }
+                reference_integrity_failed_ = true;
+                stop_loop = true;
+            }
+            if (accepted_chunk != chunk) {
+                incomplete = true;
+                stop_loop = true;
+            }
+        }
+        if (stop_loop) break;
+    }
+    if (incomplete || (total_accepted == 0 && !stale_write)) {
+        std::lock_guard<std::mutex> lock(reference_mutex_);
         // Never let a timed-out/partial Sense TX masquerade as complete
         // speech or a qualified echo reference, even on a clean generation.
-        if (accepted != samples) {
+        if (incomplete) {
             if (short_output_writes_ != UINT32_MAX) ++short_output_writes_;
             reference_integrity_failed_ = true;
         }
-        speaker_activity_.RecordAccepted(
-            started_generation, accepted, accepted_at_us);
-        if (accepted > 0 && started_generation == speaker_activity_.generation()) {
-            PublishAcceptedLocked(sense_tx_scratch_, accepted, accepted_at_us);
-        } else if (accepted > 0) {
-            // The physical TX DMA may have accepted some old audio. It must
-            // NOT be relabeled as current-generation echo reference.
-            stale_write = true;
-            if (stale_publish_discards_ != UINT32_MAX) ++stale_publish_discards_;
-            reference_integrity_failed_ = true;
-        } else if (started_generation == speaker_activity_.generation()) {
+        if (total_accepted == 0 && !stale_write &&
+            started_generation == speaker_activity_.generation()) {
             speech_level_.Reset();
         }
     }
-    // The authenticated diagnostic reader observes these sticky counters;
-    // serial console backpressure must not delay the speaker task.
     // An obsolete write cannot extend the current media receipt prefix.
-    return stale_write ? 0 : accepted;
+    return stale_write ? 0 : total_accepted;
 }
 
 void SenseReferenceCodec::ClearReference() {
@@ -463,6 +505,141 @@ void SenseReferenceCodec::EnableOutput(bool enable) {
     // or amplifier supply switch is wired in this profile. It cannot prove
     // acoustic silence, pop-free shutdown, or removal of amplifier power.
     NoAudioCodec::EnableOutput(enable);
+}
+
+void SenseReferenceCodec::LatchInputDiscontinuityLocked(
+    bool rx_overflow, bool short_read) noexcept {
+    if (!rx_overflow && !short_read) return;
+    if (!input_discontinuity_pending_) {
+        input_discontinuity_pending_ = true;
+        pending_discontinuity_generation_ = input_capture_generation_;
+        pending_rx_overflow_ = rx_overflow;
+        pending_short_read_ = short_read;
+        if (input_discontinuity_seq_ < kMaxExactJsonCount) {
+            ++input_discontinuity_seq_;
+        }
+        input_discontinuity_pending_atomic_.store(true, std::memory_order_release);
+    } else {
+        pending_rx_overflow_ = pending_rx_overflow_ || rx_overflow;
+        pending_short_read_ = pending_short_read_ || short_read;
+    }
+}
+
+bool SenseReferenceCodec::TakeInputDiscontinuity(
+    InputDiscontinuity& out) noexcept {
+    std::lock_guard<std::mutex> lock(reference_mutex_);
+    if (!input_discontinuity_pending_) return false;
+    out.sequence = input_discontinuity_seq_;
+    out.capture_generation = pending_discontinuity_generation_;
+    out.rx_queue_overflow = pending_rx_overflow_;
+    out.short_input_read = pending_short_read_;
+    out.rx_queue_overflows = rx_queue_overflows_.load(std::memory_order_acquire);
+    out.rx_queue_overflow_bytes =
+        rx_queue_overflow_bytes_.load(std::memory_order_acquire);
+    out.short_input_reads = short_input_reads_;
+    input_discontinuity_pending_ = false;
+    pending_rx_overflow_ = false;
+    pending_short_read_ = false;
+    input_discontinuity_pending_atomic_.store(false, std::memory_order_release);
+    if (input_capture_generation_ < kMaxExactJsonCount) {
+        ++input_capture_generation_;
+    }
+    return true;
+}
+
+bool SenseReferenceCodec::TakeSenseInputDiscontinuity(
+    uint64_t& sequence, uint64_t& capture_generation, const char*& reason,
+    uint32_t& rx_queue_overflows, uint32_t& rx_queue_overflow_bytes,
+    uint32_t& short_input_reads) noexcept {
+    InputDiscontinuity event{};
+    if (!TakeInputDiscontinuity(event)) return false;
+    sequence = event.sequence;
+    capture_generation = event.capture_generation;
+    reason = event.ReasonString();
+    rx_queue_overflows = event.rx_queue_overflows;
+    rx_queue_overflow_bytes = event.rx_queue_overflow_bytes;
+    short_input_reads = event.short_input_reads;
+    return true;
+}
+
+bool SenseReferenceCodec::SyncRxDmaForConsentLocked(uint32_t privacy_epoch) {
+    if (rx_dma_synced_epoch_ == privacy_epoch) {
+        if (!input_enabled_) {
+            NoAudioCodecSimplexPdm::EnableInput(true);
+        }
+        return input_enabled_;
+    }
+    // Retire any PCM buffered in RX DMA before/during a privacy mute cycle.
+    NoAudioCodecSimplexPdm::EnableInput(false);
+    // Do not re-enable RX DMA if a concurrent mute arrived mid-transition.
+    if (microphone_privacy_muted_.load(std::memory_order_acquire) ||
+        privacy_epoch != microphone_privacy_epoch_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    NoAudioCodecSimplexPdm::EnableInput(true);
+    if (!input_enabled_) {
+        return false;
+    }
+    rx_dma_synced_epoch_ = privacy_epoch;
+    vad_active_ = false;
+    vad_hits_ = 0;
+    cosmetic_audio_wake_bits_.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> ref_lock(reference_mutex_);
+        if (input_capture_generation_ < kMaxExactJsonCount) {
+            ++input_capture_generation_;
+        }
+    }
+    return true;
+}
+
+void SenseReferenceCodec::EnableInput(bool enable) {
+    std::lock_guard<std::mutex> input_lock(input_read_mutex_);
+    if (!enable) {
+        NoAudioCodecSimplexPdm::EnableInput(false);
+        return;
+    }
+    const uint32_t privacy_epoch =
+        microphone_privacy_epoch_.load(std::memory_order_acquire);
+    if (microphone_privacy_muted_.load(std::memory_order_acquire)) {
+        NoAudioCodecSimplexPdm::EnableInput(false);
+        return;
+    }
+    (void)SyncRxDmaForConsentLocked(privacy_epoch);
+}
+
+void SenseReferenceCodec::RecordCosmeticAudioWake(
+    const int16_t* mic, int frames) noexcept {
+    if (mic == nullptr || frames <= 0) return;
+    // Provisional cosmetic wake thresholds only; NOT acoustic calibration or VAD.
+    uint64_t abs_sum = 0;
+    int loud_samples = 0;
+    for (int i = 0; i < frames; ++i) {
+        const int32_t s = mic[i];
+        const int32_t mag = s < 0 ? -s : s;
+        abs_sum += static_cast<uint64_t>(mag);
+        if (mag >= 16384) ++loud_samples;
+    }
+    uint8_t wake_bits = 0;
+    if (loud_samples >= 4) {
+        wake_bits |= (1u << 1);  // FaceWakeKind::kLoudImpulse
+    }
+    const uint64_t mean_abs = abs_sum / static_cast<uint64_t>(frames);
+    if (mean_abs >= 600U) {
+        if (!vad_active_) {
+            if (vad_hits_ < 2) ++vad_hits_;
+            if (vad_hits_ >= 2) {
+                vad_active_ = true;
+                wake_bits |= (1u << 0);  // FaceWakeKind::kVadOnset
+            }
+        }
+    } else {
+        vad_hits_ = 0;
+        if (mean_abs < 350U) vad_active_ = false;
+    }
+    if (wake_bits != 0) {
+        cosmetic_audio_wake_bits_.fetch_or(wake_bits, std::memory_order_acq_rel);
+    }
 }
 
 #ifdef CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -26,8 +27,14 @@ static std::optional<std::size_t> written;
 static int err = 0;
 static unsigned calls = 0;
 static int32_t first_sample = 0;
+static int64_t mock_now_us = 1000000;
+static int64_t chunk_cost_us = 0;
+static uint32_t last_wait_ms = 0;
+static std::vector<uint32_t> wait_ms_history;
+static std::function<void(unsigned)> on_i2s_write_chunk;
 using esp_err_t = int;
 constexpr int ESP_OK = 0;
+constexpr int ESP_ERR_TIMEOUT = 0x107;
 #define CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3 1
 #define pdMS_TO_TICKS(x) (x)
 template<class... Args> void ignored_log(Args&&...) {}
@@ -37,12 +44,17 @@ template<class... Args> void ignored_log(Args&&...) {}
 static constexpr const char* TAG = "native";
 static void change_volume_during_write();
 static void change_volume_before_conversion();
-static int64_t esp_timer_get_time() { return 1000000; }
-static int i2s_channel_write(int, const void* buf, std::size_t bytes, std::size_t* accepted, int ticks) {
-    if (ticks != 120) std::abort();
+static int64_t esp_timer_get_time() { return mock_now_us; }
+static int i2s_channel_write(int, const void* buf, std::size_t bytes, std::size_t* accepted, uint32_t ticks) {
+    if (ticks == 0 || ticks > 120) std::abort();
+    last_wait_ms = ticks;
+    wait_ms_history.push_back(ticks);
     ++calls;
-    first_sample = static_cast<const int32_t*>(buf)[0];
+    if (calls == 1 || first_sample == 0)
+        first_sample = static_cast<const int32_t*>(buf)[0];
     *accepted = written.value_or(bytes);
+    mock_now_us += chunk_cost_us;
+    if (on_i2s_write_chunk) on_i2s_write_chunk(calls);
     change_volume_during_write();
     return err;
 }
@@ -75,7 +87,11 @@ public:
     int output_volume() const { return output_volume_; }
     void SetOutputVolume(int volume);
     static constexpr int kSenseTxScratchSamples = 32000;
+    static constexpr int kSenseTxChunkSamples = 320;
+    static constexpr int kSenseRxChunkSamples = 160;
+    static constexpr int64_t kSenseI2sDeadlineUs = 120000;
     int32_t* sense_tx_scratch_ = nullptr;
+    std::atomic<int64_t> sense_tx_deadline_us_{0};
 };
 #include "lifecycle.inc"
 #include "volume.inc"
@@ -296,5 +312,42 @@ int main() {
     CHECK(startup_allocations == sense_startup_allocations);
     CHECK(CheckVolumeBoundaries() == 0);
     CHECK(CheckTxGainRails() == 0);
+    // #1128 cumulative callback deadline across DMA-sized TX chunks:
+    // chunk 1 burns 70 ms, chunk 2 burns 45 ms, chunk 3 gets only 5 ms remaining
+    // and times out without attempting chunk 4.
+    {
+        SenseReferenceCodec timed;
+        std::fill_n(pcm, 1920, 1000);
+        calls = 0;
+        wait_ms_history.clear();
+        mock_now_us = 2000000;
+        chunk_cost_us = 0;
+        written.reset();
+        err = ESP_OK;
+        on_i2s_write_chunk = [&](unsigned n) {
+            if (n == 1) mock_now_us += 70000;
+            else if (n == 2) mock_now_us += 45000;
+            else if (n == 3) { mock_now_us += 5000; err = ESP_ERR_TIMEOUT; }
+        };
+        CHECK(timed.Write(pcm, 1920) == 640);
+        CHECK(calls == 3);
+        CHECK(wait_ms_history.size() == 3);
+        CHECK(wait_ms_history[0] == 120 && wait_ms_history[1] == 50 && wait_ms_history[2] == 5);
+        CHECK(mock_now_us - 2000000 == 120000);
+        CHECK(timed.speaker_frames_accepted_ == 640);
+        CHECK(timed.short_output_writes_ == 1);
+        CHECK(timed.reference_integrity_failed_);
+        // #1134 cancellation between chunks halts subsequent DMA submissions.
+        err = ESP_OK;
+        calls = 0;
+        wait_ms_history.clear();
+        on_i2s_write_chunk = [&](unsigned n) {
+            if (n == 2) timed.speaker_activity_.Reset();
+        };
+        CHECK(timed.Write(pcm, 1920) == 0);
+        CHECK(calls == 2);
+        CHECK(timed.stale_publish_discards_ == 1);
+        on_i2s_write_chunk = nullptr;
+    }
     std::cout << "PASS actual accepted PCM gain across mid-write volume change\n";
 }

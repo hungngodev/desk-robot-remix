@@ -50,6 +50,10 @@
 #define CAMERA_PIN_RESET GPIO_NUM_NC
 #define CAMERA_SCCB_I2C_PORT I2C_NUM_0
 #define XCLK_FREQ_HZ 20000000
+// Canonical Sense sensor orientation matching sense/config.json build_options.
+// Verify actual OV2640 vs OV3660 mount orientation physically on each unit.
+#define CAMERA_HMIRROR false
+#define CAMERA_VFLIP false
 
 #define ROBOT_UART_TX GPIO_NUM_2
 #define ROBOT_UART_RX GPIO_NUM_1

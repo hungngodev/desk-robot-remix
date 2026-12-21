@@ -25,6 +25,9 @@ def test_rx_queue_overflow_isr_latches_integrity_and_invalidates_bench_window(tm
             "void IRAM_ATTR SenseReferenceCodec::RecordRxQueueOverflowFromIsr(", 1
         )[1].split("bool IRAM_ATTR SenseReferenceCodec::OnRxQueueOverflowIsr(", 1)[0]
     )
+    discontinuity_methods = codec_src.split(
+        "void SenseReferenceCodec::LatchInputDiscontinuityLocked(", 1
+    )[1].split("#ifdef CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED\nvoid SenseReferenceCodec::ReleaseBenchPcmCapture(", 1)[0]
     read_method = "int SenseReferenceCodec::Read(" + codec_src.split(
         "int SenseReferenceCodec::Read(", 1
     )[1].split("int SenseReferenceCodec::Write(", 1)[0]
@@ -46,15 +49,19 @@ def test_rx_queue_overflow_isr_latches_integrity_and_invalidates_bench_window(tm
 #include <cassert>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #define IRAM_ATTR
 #define ESP_LOGW(...) ((void)0)
 int64_t esp_timer_get_time() { return 50000; }
 
 struct NoAudioCodecSimplexPdm {
+    bool short_read = false;
+    bool input_enabled_ = true;
+    void EnableInput(bool enable) { input_enabled_ = enable; }
     int Read(int16_t* dest, int frames) {
         // Returns a complete valid frame even though an earlier DMA overflow occurred.
         std::fill_n(dest, frames, 77);
-        return frames;
+        return short_read ? frames - 1 : frames;
     }
 };
 
@@ -100,11 +107,41 @@ public:
         int64_t sample_time_us = 0;
     };
     static constexpr uint64_t kMaxExactJsonCount = (1ULL << 53) - 1ULL;
+    struct InputDiscontinuity {
+        uint64_t sequence = 0;
+        uint64_t capture_generation = 0;
+        bool rx_queue_overflow = false;
+        bool short_input_read = false;
+        uint32_t rx_queue_overflows = 0;
+        uint32_t rx_queue_overflow_bytes = 0;
+        uint32_t short_input_reads = 0;
+        const char* ReasonString() const noexcept {
+            if (rx_queue_overflow && short_input_read)
+                return "rx_queue_overflow+short_input_read";
+            if (rx_queue_overflow) return "rx_queue_overflow";
+            if (short_input_read) return "short_input_read";
+            return "none";
+        }
+    };
+    bool TakeInputDiscontinuity(InputDiscontinuity& out) noexcept;
+    bool TakeSenseInputDiscontinuity(
+        uint64_t& sequence, uint64_t& capture_generation, const char*& reason,
+        uint32_t& rx_queue_overflows, uint32_t& rx_queue_overflow_bytes,
+        uint32_t& short_input_reads) noexcept;
+    void LatchInputDiscontinuityLocked(bool rx_overflow, bool short_read) noexcept;
+    bool SyncRxDmaForConsentLocked(uint32_t privacy_epoch);
+    void EnableInput(bool enable);
+    void RecordCosmeticAudioWake(const int16_t* mic, int frames) noexcept;
     ReferenceDiagnostics GetReferenceDiagnostics();
     void RecordRxQueueOverflowFromIsr(size_t dropped_bytes) noexcept;
     int Read(int16_t* dest, int samples);
     std::atomic<bool> microphone_privacy_muted_{false};
     std::atomic<uint32_t> microphone_privacy_epoch_{0};
+    std::atomic<uint8_t> cosmetic_audio_wake_bits_{0};
+    std::atomic<bool> input_discontinuity_pending_atomic_{false};
+    uint32_t rx_dma_synced_epoch_ = 0;
+    bool vad_active_ = false;
+    uint8_t vad_hits_ = 0;
     std::mutex input_read_mutex_, reference_mutex_, bench_mutex_;
     std::array<int16_t, kMaxReadFrames> microphone_frame_{}, reference_frame_{};
     FakeBenchWindow bench_window_{};
@@ -124,6 +161,12 @@ public:
     std::atomic<uint32_t> rx_queue_overflow_bytes_{0};
     std::atomic<bool> bench_contention_fault_{false};
     uint32_t observed_rx_queue_overflows_ = 0;
+    uint64_t input_capture_generation_ = 1;
+    uint64_t input_discontinuity_seq_ = 0;
+    uint64_t pending_discontinuity_generation_ = 0;
+    bool input_discontinuity_pending_ = false;
+    bool pending_rx_overflow_ = false;
+    bool pending_short_read_ = false;
     bool reference_integrity_failed_ = false;
     void ApplyPendingBenchContentionFaultLocked(int64_t now_us) {
         if (bench_contention_fault_.exchange(false, std::memory_order_acq_rel)) {
@@ -139,6 +182,7 @@ public:
 #define CONFIG_DESK_ROBOT_AEC_PCM_CAPTURE_ENABLED 1
 """
         + isr_method
+        + "void SenseReferenceCodec::LatchInputDiscontinuityLocked(" + discontinuity_methods
         + read_method
         + diag_method
         + r"""
@@ -171,6 +215,16 @@ int main() {
     assert(codec.bench_window_.invalidated);
     assert(!codec.bench_window_.offering);
 
+    // #1129: Discontinuity is latched once per capture generation and consumed once.
+    SenseReferenceCodec::InputDiscontinuity disc{};
+    assert(codec.input_discontinuity_pending_atomic_.load());
+    assert(codec.TakeInputDiscontinuity(disc));
+    assert(disc.sequence == 1 && disc.capture_generation == 1);
+    assert(disc.rx_queue_overflow && !disc.short_input_read);
+    assert(disc.rx_queue_overflows == 2 && disc.rx_queue_overflow_bytes == 768);
+    assert(!codec.TakeInputDiscontinuity(disc));
+    assert(!codec.input_discontinuity_pending_atomic_.load());
+
     // #845: saturation at UINT32_MAX must still propagate new ISR overflows to Read().
     codec.bench_window_.invalidated = false;
     codec.observed_rx_queue_overflows_ = UINT32_MAX;
@@ -178,6 +232,16 @@ int main() {
     codec.RecordRxQueueOverflowFromIsr(128);
     assert(codec.Read(out.data(), static_cast<int>(out.size())) == 64);
     assert(codec.bench_window_.invalidated);
+    // Coalesce an overflow + short read inside the same unconsumed generation.
+    codec.short_read = true;
+    assert(codec.Read(out.data(), static_cast<int>(out.size())) == 0);
+    assert(codec.Read(out.data(), static_cast<int>(out.size())) == 0);
+    assert(codec.TakeInputDiscontinuity(disc));
+    assert(disc.sequence == 2 && disc.capture_generation == 2);
+    assert(disc.rx_queue_overflow && disc.short_input_read);
+    assert(disc.short_input_reads == 2);
+    assert(std::string(disc.ReasonString()) == "rx_queue_overflow+short_input_read");
+    assert(!codec.TakeInputDiscontinuity(disc));
     return 0;
 }
 """,

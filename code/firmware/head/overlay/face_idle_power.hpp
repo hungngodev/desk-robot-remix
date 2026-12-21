@@ -1,10 +1,57 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <optional>
 
 namespace desk_robot {
 enum class FacePanelMode { kAwake, kSoftDim, kDim, kOff };
+
+// Bounded cosmetic wake reasons coalesced into a single latch without heap use.
+// Wake events never grant microphone consent or override safety/privacy status.
+enum class FaceWakeKind : uint8_t {
+    kNone = 0,
+    kVadOnset = 1u << 0,
+    kLoudImpulse = 1u << 1,
+    kTouchOrLift = 1u << 2,
+};
+
+// Producer/consumer latch for cosmetic wake events. Pending bits coalesce in
+// O(1); stale or suppressed wakes are always drained so they cannot replay
+// once a fault, privacy mute, or link outage clears.
+class FaceWakeLatch {
+public:
+    static constexpr uint64_t kCoalesceMs = 250;
+    static constexpr uint64_t kMaxAgeMs = 1500;
+
+    void Post(FaceWakeKind kind, uint64_t now_ms) noexcept {
+        const uint8_t bit = static_cast<uint8_t>(kind);
+        if (bit == 0) return;
+        const uint64_t seen = newest_ms_.load(std::memory_order_acquire);
+        if (seen != 0 && now_ms < seen) return;
+        newest_ms_.store(now_ms, std::memory_order_release);
+        pending_.fetch_or(bit, std::memory_order_acq_rel);
+    }
+
+    uint8_t Consume(uint64_t now_ms, bool allowed) noexcept {
+        const uint8_t mask = pending_.exchange(0, std::memory_order_acq_rel);
+        const uint64_t at_ms = newest_ms_.load(std::memory_order_acquire);
+        if (mask == 0 || !allowed) return 0;
+        if (at_ms != 0 && (now_ms < at_ms || now_ms - at_ms > kMaxAgeMs)) return 0;
+        if (emitted_ && now_ms >= last_emit_ms_ && now_ms - last_emit_ms_ < kCoalesceMs) {
+            return 0;
+        }
+        emitted_ = true;
+        last_emit_ms_ = now_ms;
+        return mask;
+    }
+
+private:
+    std::atomic<uint8_t> pending_{0};
+    std::atomic<uint64_t> newest_ms_{0};
+    uint64_t last_emit_ms_ = 0;
+    bool emitted_ = false;
+};
 
 // Display-only policy. Never infer that HSM sleep means microphone consent
 // or that continuous listening can safely be treated as ordinary idle.
@@ -16,6 +63,10 @@ public:
 
     // A subtitle or notice may disappear between power polls.
     void NoteActivity() { idle_since_.reset(); }
+
+    // Cosmetic wake starts a fresh idle dwell at the wake time when allowed.
+    // Callers with !can_rest still take precedence on the next Update().
+    void NoteWake(uint64_t now) { idle_since_ = now; }
 
     template <typename Apply>
     void Update(uint64_t now, bool can_rest, bool sleeping, Apply apply) {

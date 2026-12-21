@@ -931,7 +931,7 @@ public:
         codec_source = replace_once(
             codec_source,
             '#include "no_audio_codec.h"',
-            '#include "no_audio_codec.h"\\n#include <algorithm>\\n#include "sdkconfig.h"'.replace('\\n', '\n'),
+            '#include "no_audio_codec.h"\\n#include <algorithm>\\n#include <esp_timer.h>\\n#include "sdkconfig.h"'.replace('\\n', '\n'),
         )
         codec_source = replace_once(
             codec_source,
@@ -940,25 +940,48 @@ public:
             '    return bytes_written / sizeof(int32_t);'.replace('\\n', '\n'),
             '''    size_t bytes_written = 0;
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
-    // Bound urgent-stop latency when the underlying TX channel does not
-    // drain. ESP-IDF takes milliseconds, not FreeRTOS ticks.
-    // A 120 ms ceiling reserves time for VAD, bridge dispatch and
-    // decoder flush within the 500 ms acoustic interruption budget.
-    // Physical trials must still measure underruns and audible STOP.
+    // Bound urgent-stop latency across DMA-sized chunks under one absolute
+    // monotonic callback deadline. ESP-IDF takes milliseconds, not ticks.
+    // A 120 ms ceiling reserves time for VAD, bridge dispatch and decoder
+    // flush within the 500 ms acoustic interruption budget.
     // Do not ESP_ERROR_CHECK(timeout): a transient stalled TX must not
     // reboot the face or erase evidence from the microphone task.
-    const esp_err_t err = i2s_channel_write(
-        tx_handle_, buffer.data(), samples * sizeof(int32_t),
-        &bytes_written, 120);
-    if (err != ESP_OK) {
-        // SenseReferenceCodec counts this failure without serial I/O.
-        // The driver may have queued a partial frame before its error.
-        // Do not publish uncertain PCM as a confirmed AEC reference.
-        bytes_written = 0;
+    const int64_t override_deadline = sense_tx_deadline_us_.load(std::memory_order_acquire);
+    const int64_t deadline_us = override_deadline > 0
+        ? override_deadline : esp_timer_get_time() + kSenseI2sDeadlineUs;
+    int offset = 0;
+    while (offset < samples) {
+        const int64_t remaining_us = deadline_us - esp_timer_get_time();
+        if (remaining_us <= 0) {
+            break;
+        }
+        const int chunk_samples = std::min(samples - offset, kSenseTxChunkSamples);
+        const size_t chunk_bytes = static_cast<size_t>(chunk_samples) * sizeof(int32_t);
+        const uint32_t wait_ms = static_cast<uint32_t>(
+            std::min<int64_t>(kSenseI2sDeadlineUs / 1000, (remaining_us + 999) / 1000));
+        size_t chunk_written = 0;
+        const esp_err_t err = i2s_channel_write(
+            tx_handle_, buffer + offset, chunk_bytes,
+            &chunk_written, wait_ms);
+        if (err != ESP_OK) {
+            // SenseReferenceCodec counts this failure without serial I/O.
+            // The driver may have queued a partial chunk before its error.
+            // Do not publish uncertain PCM as a confirmed AEC reference.
+            break;
+        }
+        if (chunk_written > chunk_bytes ||
+            chunk_written % sizeof(int32_t) != 0) {
+            // The wrapper records the rejected write in its integrity counters.
+            break;
+        }
+        bytes_written += chunk_written;
+        offset += static_cast<int>(chunk_written / sizeof(int32_t));
+        if (chunk_written < chunk_bytes) {
+            break;
+        }
     }
     if (bytes_written > static_cast<size_t>(samples) * sizeof(int32_t) ||
         bytes_written % sizeof(int32_t) != 0) {
-        // The wrapper records the rejected write in its integrity counters.
         bytes_written = 0;
     }
 #else
@@ -989,12 +1012,41 @@ public:
             codec_source,
             '    if (i2s_channel_read(rx_handle_, dest, samples * sizeof(int16_t), &bytes_read, portMAX_DELAY) != ESP_OK) {',
             '''#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
-    // Sense PDM read timeout: bound a missing microphone DMA period while
-    // retaining the stock 16 kHz PDM capture and AEC ownership. This is
-    // a software fault fence, not a measured acoustic interruption time.
-    const esp_err_t read_status = i2s_channel_read(
-        rx_handle_, dest, samples * sizeof(int16_t), &bytes_read,
-        120);
+    // Sense PDM read timeout: split into bounded DMA-sized chunks under one
+    // absolute monotonic callback deadline while retaining 16 kHz capture.
+    esp_err_t read_status = ESP_OK;
+    bytes_read = 0;
+    if (dest == nullptr || samples <= 0) {
+        read_status = ESP_ERR_INVALID_ARG;
+    } else {
+        const int64_t deadline_us = esp_timer_get_time() + kSenseI2sDeadlineUs;
+        int offset = 0;
+        while (offset < samples) {
+            const int64_t remaining_us = deadline_us - esp_timer_get_time();
+            if (remaining_us <= 0) {
+                read_status = ESP_ERR_TIMEOUT;
+                break;
+            }
+            const int chunk_samples = std::min(samples - offset, kSenseRxChunkSamples);
+            const size_t chunk_bytes = static_cast<size_t>(chunk_samples) * sizeof(int16_t);
+            const uint32_t wait_ms = static_cast<uint32_t>(
+                std::min<int64_t>(kSenseI2sDeadlineUs / 1000, (remaining_us + 999) / 1000));
+            size_t chunk_read = 0;
+            read_status = i2s_channel_read(
+                rx_handle_, dest + offset, chunk_bytes, &chunk_read, wait_ms);
+            if (read_status != ESP_OK || chunk_read != chunk_bytes) {
+                if (read_status == ESP_OK) read_status = ESP_ERR_INVALID_SIZE;
+                break;
+            }
+            bytes_read += chunk_read;
+            offset += chunk_samples;
+        }
+        if (read_status != ESP_OK ||
+            bytes_read != static_cast<size_t>(samples) * sizeof(int16_t)) {
+            std::fill_n(dest, samples, 0);
+            if (read_status == ESP_OK) read_status = ESP_ERR_INVALID_SIZE;
+        }
+    }
 #else
     const esp_err_t read_status = i2s_channel_read(
         rx_handle_, dest, samples * sizeof(int16_t), &bytes_read, portMAX_DELAY);
@@ -1027,13 +1079,6 @@ public:
     std::vector<int32_t> buffer(samples);
 #endif''',
         )
-        codec_source = replace_once(
-            codec_source,
-            "        tx_handle_, buffer.data(), samples * sizeof(int32_t),\n"
-            "        &bytes_written, 120);",
-            "        tx_handle_, buffer, samples * sizeof(int32_t),\n"
-            "        &bytes_written, 120);",
-        )
         # Lock the actual PDM codec TX framing, not the Opus transport rate.
         # Keep mono DMA samples and the pinned 32-bit I2S wire format.
         codec_source = replace_once(
@@ -1064,12 +1109,27 @@ public:
         codec_header = replace_once(
             codec_header,
             "    virtual void OutputData(std::vector<int16_t>& data);",
-            "    virtual int OutputData(std::vector<int16_t>& data);",
+            """    virtual int OutputData(std::vector<int16_t>& data);
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    virtual bool HasSenseInputDiscontinuity() const noexcept { return false; }
+    virtual bool TakeSenseInputDiscontinuity(
+        uint64_t& sequence, uint64_t& capture_generation, const char*& reason,
+        uint32_t& rx_queue_overflows, uint32_t& rx_queue_overflow_bytes,
+        uint32_t& short_input_reads) noexcept {
+        (void)sequence;
+        (void)capture_generation;
+        (void)reason;
+        (void)rx_queue_overflows;
+        (void)rx_queue_overflow_bytes;
+        (void)short_input_reads;
+        return false;
+    }
+#endif""",
         )
         codec_header = replace_once(
             codec_header,
             '#include "board.h"',
-            '#include "board.h"\n#include "sdkconfig.h"\n#include <atomic>',
+            '#include "board.h"\n#include "sdkconfig.h"\n#include <atomic>\n#include <cstdint>',
         )
         codec_header = replace_once(
             codec_header,
@@ -1088,7 +1148,11 @@ public:
 #ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
     // Preserve the Sense wrapper's existing maximum of one second at 32 kHz.
     static constexpr int kSenseTxScratchSamples = 32000;
+    static constexpr int kSenseTxChunkSamples = 320;       // 10 ms at 32 kHz
+    static constexpr int kSenseRxChunkSamples = 160;       // 10 ms at 16 kHz
+    static constexpr int64_t kSenseI2sDeadlineUs = 120000; // 120 ms callback budget
     int32_t* sense_tx_scratch_ = nullptr;
+    std::atomic<int64_t> sense_tx_deadline_us_{0};
 #endif""",
         )
         files[path] = codec_header.encode()
@@ -1172,7 +1236,9 @@ AudioCodec::~AudioCodec() {
             """    std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
     // Selected Sense progress after a complete blocking I2S transmit.
     // This proves digital output progress, not acoustic diaphragm playback.
-    std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_committed;""",
+    std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_committed;
+    // Reported truthfully by ResetDecoder() after releasing queue locks.
+    std::function<void(bool queue_drained, uint64_t queued_pcm_samples)> on_desk_flush_ack;""",
         )
         service_header = replace_once(
             service_header,
@@ -1234,7 +1300,13 @@ struct DebugStatistics {""",
             protocol_header,
             "    virtual void SendMcpMessage(const std::string& message);",
             """    virtual void SendMcpMessage(const std::string& message);
-    void SendI2sProgress(uint32_t playback_id, uint32_t media_position_ms);""",
+    void SendI2sProgress(uint32_t playback_id, uint32_t media_position_ms);
+    void SendInputDiscontinuity(uint64_t sequence, uint64_t capture_generation,
+                                const char* reason, uint32_t rx_queue_overflows,
+                                uint32_t rx_queue_overflow_bytes,
+                                uint32_t short_input_reads);
+    void SendFlushAck(uint64_t flush_generation, bool queue_drained,
+                      uint64_t queued_pcm_samples);""",
         )
         files[path] = protocol_header.encode()
 
@@ -1264,6 +1336,38 @@ void Protocol::SendI2sProgress(uint32_t playback_id, uint32_t media_position_ms)
         "\",\"type\":\"desk_robot_i2s_progress\",\"playback_id\":" +
         std::to_string(playback_id) + ",\"committed_ms\":" +
         std::to_string(media_position_ms) + "}";
+    SendText(message);
+}
+
+void Protocol::SendInputDiscontinuity(uint64_t sequence, uint64_t capture_generation,
+                                      const char* reason, uint32_t rx_queue_overflows,
+                                      uint32_t rx_queue_overflow_bytes,
+                                      uint32_t short_input_reads) {
+    if (sequence == 0 || capture_generation == 0 || reason == nullptr) {
+        return;
+    }
+    std::string message =
+        "{\"session_id\":\"" + session_id_ +
+        "\",\"type\":\"desk_robot_input_discontinuity\",\"seq\":" +
+        std::to_string(sequence) + ",\"capture_generation\":" +
+        std::to_string(capture_generation) + ",\"reason\":\"" + reason +
+        "\",\"rx_queue_overflows\":" + std::to_string(rx_queue_overflows) +
+        ",\"rx_queue_overflow_bytes\":" + std::to_string(rx_queue_overflow_bytes) +
+        ",\"short_input_reads\":" + std::to_string(short_input_reads) + "}";
+    SendText(message);
+}
+
+void Protocol::SendFlushAck(uint64_t flush_generation, bool queue_drained,
+                            uint64_t queued_pcm_samples) {
+    if (flush_generation == 0) {
+        return;
+    }
+    std::string message =
+        "{\"session_id\":\"" + session_id_ +
+        "\",\"type\":\"desk_robot_flush_ack\",\"flush_generation\":" +
+        std::to_string(flush_generation) + ",\"queue_drained\":" +
+        (queue_drained ? "true" : "false") + ",\"queued_pcm_samples\":" +
+        std::to_string(queued_pcm_samples) + "}";
     SendText(message);
 }
 
@@ -1563,6 +1667,22 @@ static bool ParseDeskAudioFrame(int version, const char* data, size_t len,
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);""",
             """void AudioService::ResetDecoder() {
+    struct DeskFlushReporter {
+        AudioService* self;
+        ~DeskFlushReporter() {
+            if (!self->callbacks_.on_desk_flush_ack) return;
+            bool drained = false;
+            uint64_t queued_pcm = 0;
+            {
+                std::lock_guard<std::mutex> guard(self->audio_queue_mutex_);
+                drained = self->IsPlaybackDrainedLocked();
+                for (const auto& queued : self->audio_playback_queue_) {
+                    queued_pcm += queued.pcm.size();
+                }
+            }
+            self->callbacks_.on_desk_flush_ack(drained, queued_pcm);
+        }
+    } desk_flush_reporter{this};
     bool notify_drained = false;
     {
         // Serialize urgent generation advance with AudioOutputTask admission
@@ -1593,6 +1713,13 @@ static bool ParseDeskAudioFrame(int version, const char* data, size_t len,
             }
         });
     };
+    callbacks.on_desk_flush_ack = [this](bool queue_drained, uint64_t queued_pcm_samples) {
+        if (desk_active_flush_generation_ != 0) {
+            desk_last_flush_drained_ = queue_drained;
+            desk_last_flush_queued_pcm_ = queued_pcm_samples;
+            desk_flush_callback_fired_ = true;
+        }
+    };
     audio_service_.SetCallbacks(callbacks);""",
         )
         text = replace_once(
@@ -1602,10 +1729,29 @@ static bool ParseDeskAudioFrame(int version, const char* data, size_t len,
                     if (GetDeviceState() == kDeviceStateSpeaking) {""",
             """} else if (strcmp(state->valuestring, "stop") == 0) {
                 const bool urgent_flush = cJSON_IsTrue(cJSON_GetObjectItem(root, "flush"));
-                Schedule([this, urgent_flush]() {
+                uint64_t flush_generation = 0;
+                if (urgent_flush) {
+                    auto gen_item = cJSON_GetObjectItemCaseSensitive(root, "flush_generation");
+                    if (cJSON_IsNumber(gen_item) &&
+                        gen_item->valuedouble >= 1.0 &&
+                        gen_item->valuedouble <= 9007199254740991.0 &&
+                        gen_item->valuedouble == static_cast<double>(
+                            static_cast<uint64_t>(gen_item->valuedouble))) {
+                        flush_generation = static_cast<uint64_t>(gen_item->valuedouble);
+                    }
+                }
+                Schedule([this, urgent_flush, flush_generation]() {
                     if (urgent_flush) {
+                        desk_active_flush_generation_ = flush_generation;
+                        desk_flush_callback_fired_ = false;
                         audio_service_.ResetDecoder();
                         Board::GetInstance().GetAudioCodec()->EnableOutput(false);
+                        if (flush_generation != 0 && protocol_ && desk_flush_callback_fired_) {
+                            protocol_->SendFlushAck(
+                                flush_generation, desk_last_flush_drained_,
+                                desk_last_flush_queued_pcm_);
+                        }
+                        desk_active_flush_generation_ = 0;
                     }
                     if (GetDeviceState() == kDeviceStateSpeaking) {""",
         )
@@ -1663,9 +1809,15 @@ void Application::HandleStartListeningEvent() {""",
         text = replace_once(
             text,
             """        if (bits & MAIN_EVENT_SEND_AUDIO) {
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+            FlushSenseInputDiscontinuityNow();
+#endif
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {""",
             """        if (bits & MAIN_EVENT_SEND_AUDIO) {
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+            FlushSenseInputDiscontinuityNow();
+#endif
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
 #ifdef CONFIG_DESK_ROBOT_CONTINUOUS_AUDIO_ENABLED
                 if (sense_microphone_privacy_muted_.load(std::memory_order_acquire)) {
@@ -1706,6 +1858,7 @@ void Application::HandleStartListeningEvent() {""",
         // Physical BOOT has already gated PDM. Drop encoded packets that
         // were in the original Xiaozhi queue before the button event.
         while (audio_service_.PopPacketFromSendQueue()) {}
+        Board::GetInstance().GetAudioCodec()->EnableInput(false);
         if (state == kDeviceStateSpeaking) {
             AbortSpeaking(kAbortReasonNone);
             audio_service_.ResetDecoder();
@@ -1854,6 +2007,11 @@ void Application::HandleStartListeningEvent() {""",
         return sense_audio_link_unavailable_.load(std::memory_order_acquire);
     }
 #endif
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    void FlushSenseInputDiscontinuity() {
+        Schedule([this]() { FlushSenseInputDiscontinuityNow(); });
+    }
+#endif
 
     /**""",
         )
@@ -1866,6 +2024,33 @@ void Application::HandleStartListeningEvent() {""",
     std::atomic<bool> sense_microphone_privacy_muted_{false};
     std::atomic<uint32_t> sense_audio_failure_epoch_{0};
     std::atomic<bool> sense_audio_link_unavailable_{false};
+#endif
+#ifdef CONFIG_BOARD_TYPE_DESK_ROBOT_SENSE_S3
+    uint64_t desk_active_flush_generation_ = 0;
+    uint64_t desk_last_flush_queued_pcm_ = 0;
+    bool desk_last_flush_drained_ = false;
+    bool desk_flush_callback_fired_ = false;
+    void FlushSenseInputDiscontinuityNow() {
+        if (!protocol_ || !protocol_->IsAudioChannelOpened()) return;
+#ifdef CONFIG_DESK_ROBOT_CONTINUOUS_AUDIO_ENABLED
+        if (sense_microphone_privacy_muted_.load(std::memory_order_acquire)) return;
+#endif
+        auto* desk_codec = Board::GetInstance().GetAudioCodec();
+        if (!desk_codec) return;
+        uint64_t disc_seq = 0;
+        uint64_t disc_gen = 0;
+        const char* disc_reason = "none";
+        uint32_t disc_ovf = 0;
+        uint32_t disc_ovf_bytes = 0;
+        uint32_t disc_short = 0;
+        if (desk_codec->TakeSenseInputDiscontinuity(
+                disc_seq, disc_gen, disc_reason,
+                disc_ovf, disc_ovf_bytes, disc_short)) {
+            protocol_->SendInputDiscontinuity(
+                disc_seq, disc_gen, disc_reason,
+                disc_ovf, disc_ovf_bytes, disc_short);
+        }
+    }
 #endif
     NotifyPlayer notify_player_;""",
         )

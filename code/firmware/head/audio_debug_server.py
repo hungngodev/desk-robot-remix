@@ -18,7 +18,7 @@ POLL_SLICE_S = 0.25
 
 def _suspend_inclusive_monotonic() -> float:
     """Return a suspend-inclusive monotonic clock when the OS exposes one."""
-    for name in ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC_RAW", "CLOCK_MONOTONIC"):
+    for name in ("CLOCK_BOOTTIME", "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW"):
         clock_id = getattr(time, name, None)
         if clock_id is not None:
             return time.clock_gettime(clock_id)

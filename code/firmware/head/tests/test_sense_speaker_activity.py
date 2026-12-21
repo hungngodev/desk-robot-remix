@@ -199,12 +199,14 @@ def test_selected_codec_requires_current_generation_activity_for_bench_capture()
     source = (SENSE / "sense_reference_codec.cc").read_text()
     header = (SENSE / "sense_reference_codec.h").read_text()
     assert "speaker_activity_.RecordAccepted(" in source
-    assert "started_generation, accepted, accepted_at_us);" in source
+    assert "started_generation, accepted_chunk, chunk_accepted_at_us);" in source
     # Source seam: the executable helper regression above distinguishes
     # an I2S return timestamp from a delayed mutex acquisition timestamp.
     write = source[source.index("int SenseReferenceCodec::Write("):]
-    returned = write.index("const int accepted = NoAudioCodec::Write(data, samples);")
-    timestamp = write.index("const int64_t accepted_at_us = esp_timer_get_time();")
+    returned = write.index(
+        "const int accepted_chunk = NoAudioCodec::Write(data + total_accepted, chunk);"
+    )
+    timestamp = write.index("const int64_t chunk_accepted_at_us = esp_timer_get_time();")
     publish_lock = write.index(
         "std::lock_guard<std::mutex> lock(reference_mutex_);", returned
     )

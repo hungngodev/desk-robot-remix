@@ -67,6 +67,48 @@ def test_yolo_still_accepts_bounded_real_jpeg_without_model_download(tmp_path):
     assert image_size(frame()) == (128, 96)
 
 
+def _asymmetric_jpeg_with_exif(orientation: object) -> bytes:
+    picture = Image.new("RGB", (128, 96), (20, 40, 60))
+    # Asymmetric corner marker so any transpose/flip would move pixel coordinates.
+    picture.paste((240, 200, 10), (4, 6, 28, 22))
+    out = BytesIO()
+    if orientation is None:
+        picture.save(out, "JPEG")
+    else:
+        exif = picture.getexif()
+        exif[274] = orientation
+        picture.save(out, "JPEG", exif=exif)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("orientation", [None, 1])
+def test_camera_geometry_accepts_canonical_encoded_raster_exif(orientation, tmp_path):
+    jpeg = _asymmetric_jpeg_with_exif(orientation)
+    assert image_size(jpeg) == (128, 96)
+    weights = tmp_path / "local-model.pt"
+    weights.write_bytes(b"fixture only")
+    detector = YoloWorldVision(weights)
+    detector.model = CountingModel()
+    assert detector._detect(jpeg, "key") == []
+    assert detector.model.calls == 2
+
+
+@pytest.mark.parametrize("orientation", [2, 3, 6, 8, 0, 9])
+def test_camera_geometry_rejects_noncanonical_exif_orientation(orientation, tmp_path):
+    jpeg = _asymmetric_jpeg_with_exif(orientation)
+    with pytest.raises(ValueError, match="Noncanonical EXIF orientation"):
+        image_size(jpeg)
+    with pytest.raises(ValueError, match="Noncanonical EXIF orientation"):
+        VisualChangeGate._reduced(jpeg)
+    weights = tmp_path / "local-model.pt"
+    weights.write_bytes(b"fixture only")
+    detector = YoloWorldVision(weights)
+    detector.model = CountingModel()
+    with pytest.raises(ValueError, match="Noncanonical EXIF orientation"):
+        detector._detect(jpeg, "key")
+    assert detector.model.calls == 0
+
+
 def test_camera_size_helper_rejects_oversized_declared_raster():
     with pytest.raises(ValueError, match="Camera dimensions invalid"):
         image_size(overlarge_header())
