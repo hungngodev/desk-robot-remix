@@ -139,11 +139,11 @@ shared historical prompt labels the originating pet and includes observation
 age and confidence; a camera classification remains an unverified model guess.
 
 Relative `memory_dir` paths start at the configuration file’s directory.
-The hardware examples do not all select the same folder:
+All three shipped hardware examples select the same private folder:
 
 | Hardware template | Top-level `memory_dir` |
 | --- | --- |
-| `robots.example.toml` | `../data/private/pet-memory` |
+| `robots.example.toml` | `../data/private/memory` |
 | `fleet.example.toml` | `../data/private/memory` (setting omitted; uses the default) |
 | `fleet.hardware.example.toml` | `../data/private/memory` |
 
@@ -210,13 +210,16 @@ without deleting them. If both folders contain histories or earlier demos
 may have used the same folder, stop and identify the intended store before
 starting the fleet. Do not overwrite the setup or combine histories.
 
-| Robot | Example name | Head token environment name | Native Kokoro voice |
-| --- | --- | --- | --- |
-| robot-01 | Pip | DESK_ROBOT_HEAD_01_TOKEN | `af_heart` |
-| robot-02 | Dot | DESK_ROBOT_HEAD_02_TOKEN | `am_adam` |
-| robot-03 | Chip | DESK_ROBOT_HEAD_03_TOKEN | `af_bella` |
-| robot-04 | Byte | DESK_ROBOT_HEAD_04_TOKEN | `am_michael` |
-| robot-05 | Bob | DESK_ROBOT_HEAD_05_TOKEN | `af_nicole` |
+| Robot | Example name | Head token environment name | Native Kokoro voice | Hardware `personality_profile` |
+| --- | --- | --- | --- | --- |
+| robot-01 | Pip | DESK_ROBOT_HEAD_01_TOKEN | `af_heart` | `curious` |
+| robot-02 | Dot | DESK_ROBOT_HEAD_02_TOKEN | `am_adam` | `calm` |
+| robot-03 | Chip | DESK_ROBOT_HEAD_03_TOKEN | `af_bella` | `dramatic` |
+| robot-04 | Byte | DESK_ROBOT_HEAD_04_TOKEN | `am_michael` | `calm` |
+| robot-05 | Bob | DESK_ROBOT_HEAD_05_TOKEN | `af_nicole` | `balanced` |
+
+The `fleet.simulation.toml` fixture omits `personality_profile` so every simulated
+robot defaults to `balanced`.
 
 Names/personas may change without changing the core. Keep each configured
 `id` stable: it selects the robot in CLI/API requests and private memory.

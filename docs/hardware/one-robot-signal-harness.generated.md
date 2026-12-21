@@ -23,7 +23,7 @@ contact rating or wire gauge is approved by this signal allocation.
 | WROOM GPIO23 | right ULN2003 IN4 | 3.3V phase control | Source allocated |
 | WROOM GPIO25 + GPIO26 | left DRV8833 AIN1/AIN2 (DC FULL only) | 3.3V motor PWM signals, alternative to left ULN2003 | Guarded DC profile; physical load unqualified |
 | WROOM GPIO27 + GPIO32 | right DRV8833 BIN1/BIN2 (DC FULL only) | 3.3V motor PWM signals, alternative to right ULN2003 | Guarded DC profile; physical load unqualified |
-| WROOM GPIO23 (DC only; same as STEP right coil 4) | CD74HC123 channel 2 B rising-edge input | CPU-only 15ms toggles, 3.3V; no LEDC, pull LOW at boot | Source in esp32_dc_watchdog_lab and esp32_dc_integrated_lab; nSLEEP gate unqualified |
+| WROOM GPIO23 (DC only; same as STEP right coil 4) | CD74HC123 channel 2 B rising-edge input | CPU-only 15ms toggles, 3.3V; no LEDC, pull LOW at boot | Source in esp32_dc_full (and inheriting DC profiles), esp32_dc_watchdog_lab and esp32_dc_integrated_lab; nSLEEP gate unqualified |
 | WROOM GPIO18 | MG90S lift signal | 3.3V PWM signal only | Source allocated |
 | WROOM GPIO19 | MG90S jaw signal | 3.3V PWM signal only | Source allocated |
 | XIAO GPIO2 TX | WROOM GPIO16 RX | UART 115200, 3.3V | Source allocated |
@@ -34,6 +34,7 @@ contact rating or wire gauge is approved by this signal allocation.
 | BQ24075 BAT pins 2/3, through 5mOhm >=2W Kelvin shunt | Protected 1S battery PACK+ at removable rated connector | INA226 IN+ on CHARGER BAT side; IN- on PACK+ side | Positive current = PACK CHARGE; real thermal/PCM/wire fit UNQUALIFIED |
 | Protected PACK- and 10k NTC lead (Semitec 103AT-2, B25/85=3435 K) | Charger VSS and TS pin 1 respectively | NTC returns to PACK-; no 10k fixed TS bypass in active charge circuit | Semitec 103AT-2 (10k @ 25 C, B25/85=3435 K) specified; pack pin order and TS open/short abort fault TEST REQUIRED |
 | INA226 0x40 on accessory TCA9548A 0x71 CH4 | Kelvin sense across protected pack current shunt | Opt-in signed 5mOhm current, fresh I2C seq, 3.3V logic | Not physical calibration; NO software charge enable or approval |
+| MCP23017 0x20 power, address straps and RESET | Accessory bus 0x71 lane 5 expander rail | VDD 3.3V, VSS GND, A0/A1/A2 LOW (0x20), active-low RESET pulled HIGH to 3.3V, local bypass capacitor; internal GPA pullups do NOT bias RESET or address pins; charger status pullups must be 3.3V (never 5V) | Verify carrier strapping, RESET pullup and 3.3V-only pullups before power-up |
 | Two independent normally closed dock stop switches | MCP23017 0x20 GPA0/GPA1 via 3.3V pullups | Each closes to GND; open/HIGH on either input blocks motion | Mandatory source interlock; actual switches and fault behavior HOLD |
 | BQ24075 open drain PGOOD and CHG | MCP23017 0x20 GPA2/GPA3 via 3.3V pullups | Read-only; PGOOD=LOW input good, CHG=LOW charge indicated | Indicator not battery current, status HIGH-Z when disconnected |
 | CAP1188 ALERT (0x71 CH0) | No WROOM GPIO | No MCU signal allocation; do not share IRQ lines | I2C polling only; exact carrier reset/bias requirements HOLD |
@@ -50,7 +51,7 @@ contact rating or wire gauge is approved by this signal allocation.
 | 3.3V logic via appropriate pullups | Both TCA9548A active-LOW RESET inputs | Passive HIGH; no WROOM GPIO4 or other MCU RESET drive | Exact breakout and startup levels HOLD |
 | TCA9548A address straps | 0x70 ranges and 0x71 accessories | 0x70 A2/A1/A0 LOW; 0x71 A2/A1 LOW, A0 HIGH | Verify actual board address straps before power-up |
 | AT42QT1010 OUT | WROOM GPIO34 | 3.3V active-HIGH push-pull CMOS output to GPIO34 input (no external pull resistor required per AT42QT1010 datasheet; do not blindly copy bumper pullup due to datasheet §3.9 Hi-Z heartbeat) | Source polled; OUT/3.3V/GND connector-loss safe state and §3.9 trials HOLD |
-| 3.3V external pullup node + two NC bumper switches in series -> GND | WROOM GPIO35 | 3.3V passive NC input (HIGH on open/fault, LOW when seated); external bias required on GPIO34 through GPIO39 | Source allocated |
+| 3.3V external pullup node + two NC bumper switches in series -> GND | WROOM GPIO35 | 3.3V passive NC input (HIGH on open/fault, LOW when seated); external 3.3V pullup required on GPIO35 (input-only GPIO34-GPIO39 lack internal pulls) | Source allocated |
 | Optional reed switch to GND (with external 3.3V pullup) | MCP23017 GPB0 | 3.3V input; closes LOW to GND | Source polled; physically unqualified |
 | Optional PIR output | MCP23017 GPB1 | 3.3V input; active HIGH | Source polled; physically unqualified |
 | DRV8833 nFAULT (DC only) | MCP23017 GPB3 | Open drain active LOW; 4.7k 3.3V pullup at driver, 100k pulldown at expander | Disconnected lead must read LOW/fault; carrier and fault response HOLD |
@@ -61,10 +62,11 @@ contact rating or wire gauge is approved by this signal allocation.
 | 180kOhm timing resistor to 3.3V | CD74HC123 1RxCx pin 15 | 1uF candidate capacitor between pin 15 and 1Cx pin 14 | Timing at actual 3.3V NOT measured |
 | CD74HC123 1Q pin 13 | AO3400 gate through series resistor | External gate pulldown; inverted Q pin 4 unused | Haptic bench candidate only |
 | Rated regulated 3V motor supply | Coin motor positive; motor negative to AO3400 drain | Flyback diode cathode to motor positive, anode to drain | Current limit, stall, heat and independent pulse termination HOLD |
-| left 38kHz IR demodulator | WROOM GPIO36 reserved | Demodulated NEC burst input, external bias; ESP32 erratum | Bounded RMT decoder in source; NO physical receiver acceptance, do NOT wire yet |
-| right 38kHz IR demodulator | WROOM GPIO39 reserved | Demodulated NEC burst input, external bias; ESP32 erratum | Bounded RMT decoder in source; NO physical receiver acceptance, do NOT wire yet |
-| XIAO GPIO5 | SSD1306 SDA | 3.3V head signal | Source allocated |
-| XIAO GPIO6 | SSD1306 SCL | 3.3V head signal | Source allocated |
+| left 38kHz IR demodulator | WROOM GPIO36 reserved | Bare TSOP38438: Pin 1 OUT, Pin 2 GND, Pin 3 3.3V (NOT Nano 5V) with local decoupling; idle-HIGH / active-LOW demodulated NEC burst input; external 3.3V pullup at WROOM end (ESP32 GPIO36/39 erratum) | Bounded RMT decoder in source (esp32_full and esp32_dc_full); NO physical receiver acceptance, do NOT wire yet |
+| right 38kHz IR demodulator | WROOM GPIO39 reserved | Bare TSOP38438: Pin 1 OUT, Pin 2 GND, Pin 3 3.3V (NOT Nano 5V) with local decoupling; idle-HIGH / active-LOW demodulated NEC burst input; external 3.3V pullup at WROOM end (ESP32 GPIO36/39 erratum) | Bounded RMT decoder in source (esp32_full and esp32_dc_full); NO physical receiver acceptance, do NOT wire yet |
+| Regulated 3.3V head rail and GND | SSD1306 OLED VCC and GND | Verified 3.3V-compatible carrier ONLY; effective Fast-mode 400 kHz pullups to 3.3V (no 5V VCC-tied pullups; do not blindly double pullup resistors) | Verify carrier regulator/pullups and bus rise time before power-up |
+| XIAO GPIO5 | SSD1306 SDA | 3.3V head signal (Fast-mode 400 kHz, 3.3V pullup verified) | Source allocated |
+| XIAO GPIO6 | SSD1306 SCL | 3.3V head signal (Fast-mode 400 kHz, 3.3V pullup verified) | Source allocated |
 | XIAO GPIO4 | MAX98357A BCLK | 3.3V head signal | Source allocated |
 | XIAO GPIO7 | MAX98357A LRC | 3.3V head signal | Source allocated |
 | XIAO GPIO8 | MAX98357A DIN | 3.3V head signal | Source allocated |

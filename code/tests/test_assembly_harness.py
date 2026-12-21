@@ -517,7 +517,8 @@ def test_at42qt1010_gpio34_omits_external_pull_while_bumper_gpio35_retains_bias(
     assert "external bias required on GPIO34 through GPIO39" not in at42_row
     assert "no external pull resistor required per AT42QT1010 datasheet" in at42_row
     assert "§3.9" in at42_row and "OUT/3.3V/GND connector-loss safe state" in at42_row
-    assert "external bias required on GPIO34 through GPIO39" in bumper_row
+    assert "external 3.3V pullup required on GPIO35" in bumper_row
+    assert "input-only GPIO34-GPIO39 lack internal pulls" in bumper_row
 
     body_pins = (ROOT / "code/firmware/body/include/BodyPins.h").read_text(encoding="utf-8")
     wiring = (ROOT / "docs/hardware/wiring.md").read_text(encoding="utf-8")
@@ -544,3 +545,29 @@ def test_at42qt1010_gpio34_omits_external_pull_while_bumper_gpio35_retains_bias(
         assert loss_case in power_gate
         assert loss_case in interaction
     assert "OUT`/`3.3 V`/`GND`" in guide
+
+
+def test_harness_wave6a_oled_ir_dc_and_mcp23017_contracts():
+    harness_md = (
+        ROOT / "docs/hardware/one-robot-signal-harness.generated.md"
+    ).read_text(encoding="utf-8")
+    charging = (
+        ROOT / "docs/hardware/charging-design-and-validation.md"
+    ).read_text(encoding="utf-8")
+    wiring = (ROOT / "docs/hardware/wiring.md").read_text(encoding="utf-8")
+
+    # #1116: OLED VCC/GND + Fast-mode 3.3V pullups
+    assert "SSD1306 OLED VCC and GND" in harness_md
+    assert "Fast-mode 400 kHz pullups to 3.3V" in harness_md
+    assert "no 5V VCC-tied pullups" in harness_md
+    # #1170: bare TSOP38438 pinout, 3.3V, idle-HIGH active-LOW, esp32_dc_full
+    assert "Bare TSOP38438: Pin 1 OUT, Pin 2 GND, Pin 3 3.3V (NOT Nano 5V)" in harness_md
+    assert "idle-HIGH / active-LOW" in harness_md
+    assert "esp32_full` and `esp32_dc_full`" in charging
+    # #1180: GPIO23 lists esp32_dc_full; wiring.md lane 5 lists GPB3 nFAULT
+    assert "Source in esp32_dc_full (and inheriting DC profiles)" in harness_md
+    assert "GPB3 DC-only nFAULT" in wiring
+    # #1184: MCP23017 0x20 power, address straps, RESET pullup
+    assert "MCP23017 0x20 power, address straps and RESET" in harness_md
+    assert "active-low RESET pulled HIGH to 3.3V" in harness_md
+    assert "internal GPA pullups do NOT bias RESET or address pins" in harness_md

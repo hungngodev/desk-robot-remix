@@ -846,3 +846,24 @@ def test_historical_zero_price_placeholder_is_unknown(price):
     assert out["quoted_total_usd"] is None
     assert out["remaining_under_cap_usd"] is None
     assert not out["purchase_ready"]
+
+
+def test_spatial_first_unit_docs_mark_pr17_historical_and_links_valid():
+    """#879: all nine spatial-first-unit docs point to default branch with historical PR #17."""
+    spatial_dir = ROOT.parent / "docs/plans/spatial-first-unit"
+    docs = sorted(spatial_dir.glob("*.md"))
+    assert len(docs) == 9
+    for doc in docs:
+        text = doc.read_text(encoding="utf-8")
+        assert "same draft pull request" not in text, doc.name
+        assert "Record the active PR SHA" not in text, doc.name
+        for target in re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", text):
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            _assert_local_link(doc, target)
+    contract = (spatial_dir / "00-contract.md").read_text(encoding="utf-8")
+    assert "merged/historical PR #17" in contract
+    assert "codex/initial-remix" in contract
+    guide90 = (spatial_dir / "90-integration-and-release-evidence.md").read_text(encoding="utf-8")
+    assert "codex/initial-remix" in guide90
+    assert "PR #17" in guide90 and "conversation comment" in guide90

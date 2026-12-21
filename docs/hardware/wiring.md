@@ -76,7 +76,7 @@ WROOM GPIO21/22 -> selected MPU6050 0x68/0x69 on the UPSTREAM body I2C bus
      CH3 SHT41 0x44 + BMP280 0x76 (verify breakout)
      CH4 INA226 0x40 + MAX17048 0x36
      CH5 MCP23017 0x20 (GPIOA mandatory dock, GPB0/GPB1 slow reed/PIR,
-         GPB2 lab-only haptic edge)
+         GPB2 lab-only haptic edge, GPB3 DC-only nFAULT)
          + PN532 0x24 toy NFC only
      CH6 AS5600 left wheel 0x36
      CH7 AS5600 right wheel 0x36

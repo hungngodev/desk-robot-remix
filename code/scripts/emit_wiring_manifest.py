@@ -611,7 +611,8 @@ def render(
     row(f"WROOM GPIO23 (DC only; same as STEP right coil {heartbeat_phase})",
         "CD74HC123 channel 2 B rising-edge input",
         "CPU-only 15ms toggles, 3.3V; no LEDC, pull LOW at boot",
-        "Source in esp32_dc_watchdog_lab and esp32_dc_integrated_lab; nSLEEP gate unqualified")
+        "Source in esp32_dc_full (and inheriting DC profiles), esp32_dc_watchdog_lab "
+        "and esp32_dc_integrated_lab; nSLEEP gate unqualified")
     for signal, target in (("lift_servo", "MG90S lift signal"),
                            ("grip_servo", "MG90S jaw signal")):
         row(f"WROOM GPIO{bus['body_gpio'][signal]}", target, "3.3V PWM signal only")
@@ -639,6 +640,12 @@ def render(
         "Kelvin sense across protected pack current shunt",
         "Opt-in signed 5mOhm current, fresh I2C seq, 3.3V logic",
         "Not physical calibration; NO software charge enable or approval")
+    row("MCP23017 0x20 power, address straps and RESET",
+        "Accessory bus 0x71 lane 5 expander rail",
+        "VDD 3.3V, VSS GND, A0/A1/A2 LOW (0x20), active-low RESET pulled HIGH to 3.3V, "
+        "local bypass capacitor; internal GPA pullups do NOT bias RESET or address pins; "
+        "charger status pullups must be 3.3V (never 5V)",
+        "Verify carrier strapping, RESET pullup and 3.3V-only pullups before power-up")
     row("Two independent normally closed dock stop switches",
         "MCP23017 0x20 GPA0/GPA1 via 3.3V pullups",
         "Each closes to GND; open/HIGH on either input blocks motion",
@@ -682,7 +689,7 @@ def render(
     row("3.3V external pullup node + two NC bumper switches in series -> GND",
         f"WROOM GPIO{bus['body_gpio']['bumper_nc_series']}",
         "3.3V passive NC input (HIGH on open/fault, LOW when seated); "
-        "external bias required on GPIO34 through GPIO39")
+        "external 3.3V pullup required on GPIO35 (input-only GPIO34-GPIO39 lack internal pulls)")
     row("Optional reed switch to GND (with external 3.3V pullup)", "MCP23017 GPB0",
         "3.3V input; closes LOW to GND", "Source polled; physically unqualified")
     row("Optional PIR output", "MCP23017 GPB1",
@@ -714,16 +721,31 @@ def render(
         "Current limit, stall, heat and independent pulse termination HOLD")
     row("left 38kHz IR demodulator",
         f"WROOM GPIO{bus['body_gpio']['terminal_ir_left_reserved']} reserved",
-        "Demodulated NEC burst input, external bias; ESP32 erratum",
-        "Bounded RMT decoder in source; NO physical receiver acceptance, do NOT wire yet")
+        "Bare TSOP38438: Pin 1 OUT, Pin 2 GND, Pin 3 3.3V (NOT Nano 5V) with local decoupling; "
+        "idle-HIGH / active-LOW demodulated NEC burst input; "
+        "external 3.3V pullup at WROOM end (ESP32 GPIO36/39 erratum)",
+        "Bounded RMT decoder in source (esp32_full and esp32_dc_full); "
+        "NO physical receiver acceptance, do NOT wire yet")
     row("right 38kHz IR demodulator",
         f"WROOM GPIO{bus['body_gpio']['terminal_ir_right_reserved']} reserved",
-        "Demodulated NEC burst input, external bias; ESP32 erratum",
-        "Bounded RMT decoder in source; NO physical receiver acceptance, do NOT wire yet")
+        "Bare TSOP38438: Pin 1 OUT, Pin 2 GND, Pin 3 3.3V (NOT Nano 5V) with local decoupling; "
+        "idle-HIGH / active-LOW demodulated NEC burst input; "
+        "external 3.3V pullup at WROOM end (ESP32 GPIO36/39 erratum)",
+        "Bounded RMT decoder in source (esp32_full and esp32_dc_full); "
+        "NO physical receiver acceptance, do NOT wire yet")
+    row("Regulated 3.3V head rail and GND",
+        "SSD1306 OLED VCC and GND",
+        "Verified 3.3V-compatible carrier ONLY; effective Fast-mode 400 kHz pullups to 3.3V "
+        "(no 5V VCC-tied pullups; do not blindly double pullup resistors)",
+        "Verify carrier regulator/pullups and bus rise time before power-up")
     for signal, target in (("oled_sda", "SSD1306 SDA"), ("oled_scl", "SSD1306 SCL"),
                            ("amp_bclk", "MAX98357A BCLK"), ("amp_lrclk", "MAX98357A LRC"),
                            ("amp_din", "MAX98357A DIN")):
-        row(f"XIAO GPIO{bus['sense_gpio'][signal]}", target, "3.3V head signal")
+        extra = (
+            " (Fast-mode 400 kHz, 3.3V pullup verified)"
+            if signal.startswith("oled_") else ""
+        )
+        row(f"XIAO GPIO{bus['sense_gpio'][signal]}", target, f"3.3V head signal{extra}")
     row("Rated, isolated 5V audio power rail", "MAX98357A VDD/VIN",
         "5V for current 2W speaker; never parallel unisolated USB VBUS",
         "Design allocation only; audio rail peaks, clipping and heat HOLD")
