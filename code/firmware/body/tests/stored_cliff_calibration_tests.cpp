@@ -141,10 +141,11 @@ void valid_legacy_record_still_requires_rearm() {
     config.floor[3].max_mm = 1300U;
     config.front_max_mm = 1300U;
     const auto good = encode_stored_calibration(config);
-    auto legacy = good;
-    legacy[9] = legacy[30] = legacy[31] = 0xff;
+    auto nonzero_pad = good;
+    nonzero_pad[9] = nonzero_pad[30] = nonzero_pad[31] = 0xff;
     CliffConfig decoded{};
-    CHECK(decode_stored_calibration(legacy, decoded));
+    CHECK(!decode_stored_calibration(nonzero_pad, decoded));
+    CHECK(decode_stored_calibration(good, decoded));
     CHECK(encode_stored_calibration(decoded) == good);
     CliffGuard guard;
     CHECK(guard.configure(decoded));

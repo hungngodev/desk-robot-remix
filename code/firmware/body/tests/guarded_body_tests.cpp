@@ -189,7 +189,7 @@ static void usb_rearm_refuses_unsafe_physical_interlocks() {
   CHECK(guard.configure(config()));
   fresh(guard, 100);
   desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
-  body.sample_touch_input(true, 100);
+  body.sample_touch_input(true, 100, true);
   CHECK(send(body, "rearm", 100, true) == "ERR rearm touch_active");
   CHECK(send(body, "arm", 100) == "ERR arm touch_active");
   body.sample_touch_input(false, 100, false); // boot release not yet qualified
@@ -264,8 +264,8 @@ static void contact_cannot_hide_expired_host_lease() {
             const std::uint32_t now = start + limit - (expired ? 0U : 1U);
             fresh(guard, now);
             if (contact == 0) {
-              body.sample_touch_input(true, now);
-              body.sample_touch_input(false, now + 1);
+              body.sample_touch_input(true, now, true);
+              body.sample_touch_input(false, now + 1, true);
             } else if (contact == 1) {
               body.set_touch(true, now);
               body.set_touch(false, now + 1);
@@ -879,7 +879,7 @@ static void measured_local_calibration_is_atomic_and_never_arms() {
   CHECK(send(body, "arm", 2) == "OK arm");
   CHECK(send(body, "calfloor 0 40 60", 3, true) ==
         "ERR calibration disarm_first");
-  body.sample_touch_input(true, 3);
+  body.sample_touch_input(true, 3, true);
   CHECK(!body.state().armed && body.state().servos_attached);
   const auto held_grip = body.state().grip;
   CHECK(send(body, "calcommit", 3, true) == "ERR calibration disarm_first");
@@ -1331,7 +1331,7 @@ static void raw_touch_trip_preempts_debounce_without_forging_a_tap() {
   body.tick(20);
   const int commanded_hold = body.state().grip;
   CHECK(body.state().left != 0 && body.state().armed);
-  body.sample_touch_input(true, 20);  // one raw GPIO high, gesture state still false
+  body.sample_touch_input(true, 20, true);  // one raw GPIO high, gesture state still false
   CHECK(!body.state().armed && body.state().left == 0);
   CHECK(body.state().right == 0);
   CHECK(body.state().servos_attached);
@@ -1351,7 +1351,7 @@ static void raw_touch_trip_preempts_debounce_without_forging_a_tap() {
   CHECK(!body.state().armed && body.state().left == 0);
   CHECK(send(body, "arm", 75) == "ERR arm touch_active");
   body.set_touch(false, 160);
-  body.sample_touch_input(false, 160);  // one raw low still requires explicit arm
+  body.sample_touch_input(false, 160, true);  // one raw low still requires explicit arm
   CHECK(!body.state().armed);
   CHECK(send(body, "keepalive", 160) == "ERR keepalive disarmed");
 }
@@ -3783,11 +3783,11 @@ static void guarded_dc_has_identical_cliff_touch_and_usb_rearm_contract() {
   CHECK(send(dc, "drive 40 40 250", 0) ==
         "OK drive left=40 right=40 ms=250");
   CHECK(dc.state().left == 40 && dc.state().armed);
-  dc.sample_touch_input(true, 1);
+  dc.sample_touch_input(true, 1, true);
   dc.tick(1);
   CHECK(dc.state().left == 0 && dc.state().right == 0 && !dc.state().armed);
   CHECK(send(dc, "arm", 2) == "ERR arm touch_active");
-  dc.sample_touch_input(false, 3);
+  dc.sample_touch_input(false, 3, true);
   fresh(guard, 3);
   CHECK(send(dc, "rearm", 3, true) == "OK rearm");
   CHECK(send(dc, "arm", 3) == "OK arm");
@@ -3946,12 +3946,12 @@ static void status_readiness_matches_local_arm_interlocks() {
   desk_robot::BodyControl body(desk_robot::BodyProfile::StepperGuarded, &guard);
   CHECK(send(body, "rearm", 0, true) == "OK rearm");
   CHECK(send(body, "status", 0).find("\"ready\":true") != std::string::npos);
-  body.sample_touch_input(true, 1);
+  body.sample_touch_input(true, 1, true);
   CHECK(send(body, "status", 1).find("\"ready\":false") != std::string::npos);
   CHECK(send(body, "status", 1).find("\"fault\":\"touch_active\"") !=
         std::string::npos);
   CHECK(send(body, "arm", 1) == "ERR arm touch_active");
-  body.sample_touch_input(false, 1);
+  body.sample_touch_input(false, 1, true);
 
   body.sample_optional_inputs(1U, true, false, false);
   CHECK(send(body, "status", 2).find("\"fault\":\"bumper_active\"") !=
@@ -3971,7 +3971,7 @@ static void status_readiness_matches_local_arm_interlocks() {
   CHECK(send(body, "arm", 3) == "ERR arm imu_missing_or_stale");
   // Even if both a missing IMU and a touch are present, retain the true
   // high priority local cliff fault in the shared safety context.
-  body.sample_touch_input(true, 4);
+  body.sample_touch_input(true, 4, true);
   guard.bus_fault();
   CHECK(send(body, "status", 4).find("\"fault\":\"bus_failure\"") !=
         std::string::npos);
@@ -4681,9 +4681,9 @@ static void combined_cliff_attitude_watchdog_and_uart_backpressure() {
 
         const auto recovery = start + 201U;
         fresh(guard, recovery);
-        body.sample_touch_input(true, recovery);
+        body.sample_touch_input(true, recovery, true);
         CHECK(send(body, "rearm", recovery, true) == "ERR rearm touch_active");
-        body.sample_touch_input(false, recovery + 1U);
+        body.sample_touch_input(false, recovery + 1U, true);
         for (char c : std::string("rearm\n"))
           head.feed(c, recovery + 1U, body, reply, sizeof(reply));
         CHECK(std::string(reply) == "ERR rearm local_only");

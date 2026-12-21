@@ -66,34 +66,13 @@ void stored_cliff_calibration_v1() {
   config.front_max_mm = 1200;
   config.freshness_ms = 100;
   const auto bytes = encode_stored_calibration(config);
-  // Independently reproduce the previous native v1 record and checksum.
-  struct Legacy {
-    std::uint32_t magic, version;
-    CliffConfig config;
-    std::uint32_t checksum;
-  };
-  Legacy old{};
-  old.magic = 0x434C4635U;
-  old.version = 1;
-  old.config = config;
-  std::uint32_t hash = 2166136261U;
-  auto add = [&hash](std::uint8_t b) { hash = (hash ^ b) * 16777619U; };
-  auto half = [&add](std::uint16_t v) { add(v); add(v >> 8); };
-  add(1);
-  for (auto f : config.floor) { half(f.min_mm); half(f.max_mm); }
-  half(config.front_obstacle_mm);
-  half(config.front_max_mm);
-  for (unsigned i = 0; i < 32; i += 8) add(config.freshness_ms >> i);
-  old.checksum = hash;
-  static_assert(sizeof(old) == 40, "legacy layout");
-  StoredCliffCalibration legacy{};
-  std::memcpy(legacy.data(), &old, legacy.size());
-  for (unsigned i : {9U, 30U, 31U}) legacy[i] = 0xff;
+  StoredCliffCalibration canonical = bytes;
+  for (unsigned i : {9U, 30U, 31U}) canonical[i] = 0xff;
   CliffConfig decoded{};
-  CHECK(decode_stored_calibration(legacy, decoded));
+  CHECK(!decode_stored_calibration(canonical, decoded));
+  CHECK(decode_stored_calibration(bytes, decoded));
   CHECK(encode_stored_calibration(decoded) == bytes);
   for (unsigned i = 0; i < bytes.size(); ++i) {
-    if (i == 9 || i == 30 || i == 31) continue;
     auto corrupted = bytes;
     corrupted[i] ^= 1;
     CHECK(!decode_stored_calibration(corrupted, decoded));

@@ -188,8 +188,8 @@ class BodyControl {
   // Un-debounced local reflex: even one sensed high stops wheels and ramp,
   // without fabricating a recognized gesture or releasing servo holding PWM.
   void touch_trip();
-  // The GPIO adapter supplies baseline readiness; legacy direct callers default ready.
-  void sample_touch_input(bool active, std::uint32_t now_ms, bool baseline_ready = true);
+  // GPIO adapter supplies explicit baseline readiness (no implicit legacy default).
+  void sample_touch_input(bool active, std::uint32_t now_ms, bool baseline_ready);
   // Optional multi-zone petting. No movement authority and no fabricated reads.
   void set_cap(bool valid, std::uint8_t zones);
   // Raw optical paw telemetry; never infer BPM or heartbeat from one FIFO read.

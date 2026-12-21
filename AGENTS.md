@@ -23,6 +23,14 @@ The [source map](docs/source-map.md) identifies implementation owners and upstre
   evidence for its recorded revision.
 - Update the canonical record when a fact changes. Retired source material remains
   available through pinned history links in the decision log and coverage record.
+- **One canonical implementation per feature.** Remove superseded v1/v2/legacy paths
+  instead of keeping them side-by-side.
+- **No unsolicited backward-compatibility shims.** This project has not shipped yet;
+  delete dead flags, aliases, and legacy format branches and update callers and tests
+  in the same change.
+- **Subtract before you add.** Remove dead code and redundant checks first; validate
+  external data once at the seam into typed models and prefer early returns or
+  dispatch tables over deep `if/elif` trees.
 
 ## Runtime ownership
 
