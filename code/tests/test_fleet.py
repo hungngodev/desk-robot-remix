@@ -1419,3 +1419,29 @@ async def test_shared_room_group_speech_stays_out_of_all_five_private_databases(
     ordinary = await conversation.run(IDS, "Play a word game", 1)
     assert ordinary[0]["text"] == "A new unrelated topic."
     assert all(memory.count(robot_id) == 1 for robot_id in IDS)
+
+
+def test_simulation_calibration_pins_explicit_endpoints_and_signs():
+    import json
+    from pathlib import Path
+
+    from desk_robot.calibration import Calibration
+    from desk_robot.simulator import SimulatedHead
+
+    cal_path = Path(__file__).resolve().parents[1] / "config/calibration.simulation.json"
+    raw = json.loads(cal_path.read_text(encoding="utf-8"))
+    for key in (
+        "grip_open", "grip_closed", "lift_down", "lift_up",
+        "turn_sign", "forward_sign", "grip_force_sign",
+    ):
+        assert key in raw, f"missing {key} in calibration.simulation.json"
+    cal = Calibration.model_validate(raw)
+    assert cal.grip_open != cal.grip_closed and cal.lift_down != cal.lift_up
+    head = SimulatedHead(
+        "sim-1",
+        grip_open=cal.grip_open,
+        grip_closed=cal.grip_closed,
+        lift_down=cal.lift_down,
+        lift_up=cal.lift_up,
+    )
+    assert head.grip_open == cal.grip_open and head.lift_up == cal.lift_up

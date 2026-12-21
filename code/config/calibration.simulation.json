@@ -1,13 +1,68 @@
 {
   "simulation_only": true,
   "measured": true,
-  "image_width": 200, "image_height": 200,
-  "pixel_points": [[0,0],[199,0],[199,199],[0,199]],
-  "ground_points_mm": [[0,0],[199,0],[199,199],[0,199]],
-  "work_area_mm": [20,90,180,180],
-  "grip_ground_mm": [100,100],
-  "lifted_roi_px": [75,40,125,80],
+  "image_width": 200,
+  "image_height": 200,
+  "pixel_points": [
+    [
+      0,
+      0
+    ],
+    [
+      199,
+      0
+    ],
+    [
+      199,
+      199
+    ],
+    [
+      0,
+      199
+    ]
+  ],
+  "ground_points_mm": [
+    [
+      0,
+      0
+    ],
+    [
+      199,
+      0
+    ],
+    [
+      199,
+      199
+    ],
+    [
+      0,
+      199
+    ]
+  ],
+  "work_area_mm": [
+    20,
+    90,
+    180,
+    180
+  ],
+  "grip_ground_mm": [
+    100,
+    100
+  ],
+  "lifted_roi_px": [
+    75,
+    40,
+    125,
+    80
+  ],
   "alignment_tolerance_mm": 8,
   "servo_settle_seconds": 0.5,
-  "hold_seconds": 0.5
+  "hold_seconds": 0.5,
+  "grip_open": 60,
+  "grip_closed": 110,
+  "lift_down": 60,
+  "lift_up": 110,
+  "turn_sign": 1,
+  "forward_sign": 1,
+  "grip_force_sign": 1
 }

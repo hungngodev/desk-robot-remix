@@ -37,8 +37,21 @@ def _append_bounded(history: list, item: object, max_history: int | None) -> Non
 
 
 class SimulatedHead:
-    def __init__(self, robot_id: str, *, max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY):
+    def __init__(
+        self,
+        robot_id: str,
+        *,
+        max_history: int | None = DEFAULT_MAX_SIMULATOR_HISTORY,
+        grip_open: int = 60,
+        grip_closed: int = 110,
+        lift_down: int = 60,
+        lift_up: int = 110,
+    ):
         self.id = robot_id
+        self.grip_open = grip_open
+        self.grip_closed = grip_closed
+        self.lift_down = lift_down
+        self.lift_up = lift_up
         self.armed = False
         self.servos_attached = False
         self.lift_attached = False
@@ -215,9 +228,12 @@ class SimulatedHead:
             self._motor = (left, right)
             self._drive_deadline_ms = now + duration
         elif op == "grip":
-            self.gripped = int(command.split()[1]) > 90
+            self.gripped = int(command.split()[1]) > (self.grip_open + self.grip_closed) / 2
         elif op == "lift":
-            self.lifted = self.gripped and int(command.split()[1]) > 90
+            self.lifted = (
+                self.gripped
+                and int(command.split()[1]) > (self.lift_down + self.lift_up) / 2
+            )
         return {"ok": True, "reply": expected_ack(command), "robot_id": self.id}
 
     async def snapshot(self):
