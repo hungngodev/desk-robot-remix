@@ -155,10 +155,33 @@ def _superseded_result():
     }
 
 
-async def _await_readonly(request_mac, signal, timeout):
+_MAX_RETIRED_READONLY_TASKS_PER_SCOPE = 2
+_MAX_RETIRED_READONLY_TASKS = 4
+_RETIRED_READONLY_TASKS: dict[object, set[asyncio.Task]] = {}
+
+
+def _prune_retired_readonly_tasks() -> int:
+    total = 0
+    for key in tuple(_RETIRED_READONLY_TASKS):
+        bucket = _RETIRED_READONLY_TASKS[key]
+        bucket.difference_update({task for task in bucket if task.done()})
+        if not bucket:
+            del _RETIRED_READONLY_TASKS[key]
+        else:
+            total += len(bucket)
+    return total
+
+
+async def _await_readonly(request_mac, signal, timeout, *, scope: object = "default"):
     # Only optional read-only work is cancelled on a newer human turn.
     if signal.is_set():
         return _SUPERSEDED
+    total = _prune_retired_readonly_tasks()
+    bucket = _RETIRED_READONLY_TASKS.get(scope)
+    if total >= _MAX_RETIRED_READONLY_TASKS or (
+        bucket is not None and len(bucket) >= _MAX_RETIRED_READONLY_TASKS_PER_SCOPE
+    ):
+        raise asyncio.TimeoutError("Read-only tool retirement capacity reached")
     request_task = asyncio.create_task(request_mac())
     turn_task = asyncio.create_task(signal.wait())
     # Observe both child outcomes, including failures during teardown.
@@ -189,6 +212,18 @@ async def _await_readonly(request_mac, signal, timeout):
             await asyncio.wait(
                 pending, timeout=0.2, return_when=asyncio.ALL_COMPLETED
             )
+        if not request_task.done():
+            retired = _RETIRED_READONLY_TASKS.setdefault(scope, set())
+            retired.add(request_task)
+
+            def _discard(done_task: asyncio.Task, _scope: object = scope) -> None:
+                tasks = _RETIRED_READONLY_TASKS.get(_scope)
+                if tasks is not None:
+                    tasks.discard(done_task)
+                    if not tasks:
+                        _RETIRED_READONLY_TASKS.pop(_scope, None)
+
+            request_task.add_done_callback(_discard)
 
 
 def _valid_plan_receipt(result):
@@ -500,6 +535,7 @@ async def call(conn, route, payload=None):
             )
             response = await _await_readonly(
                 request_mac, signal, _READONLY_TIMEOUTS.get(route, 5),
+                scope=(robot, conn.device_id, id(conn)),
             )
             if response is _SUPERSEDED:
                 return _superseded_result()

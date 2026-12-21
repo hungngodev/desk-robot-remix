@@ -25,6 +25,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from io import BytesIO
+from types import MappingProxyType as _MappingProxyType
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -1144,6 +1145,9 @@ def _valid_claim_clock(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(float(value)) and float(value) >= 0.0
 
 
+_CLAIM_KIND_MAX_AGE_S = _MappingProxyType({"fuel_receipt": 0.5})
+
+
 def validated_claim_grant(
     raw: object, *, device_id: str, lease_id: str | None,
 ) -> dict[str, object]:
@@ -1154,8 +1158,9 @@ def validated_claim_grant(
     if keys - _ALLOWED_CLAIM_GRANT_KEYS or not (_REQUIRED_CLAIM_GRANT_KEYS <= keys):
         raise ValueError("Invalid speech claim_grant fields")
     kind = raw["claim_kind"]
-    if type(kind) is not str or not kind:
-        raise ValueError("Invalid speech claim_grant kind")
+    if type(kind) is not str or kind not in _CLAIM_KIND_MAX_AGE_S:
+        raise ValueError("Unsupported speech claim_grant kind")
+    kind_ceiling = _CLAIM_KIND_MAX_AGE_S[kind]
     if raw["device_id"] != device_id:
         raise RuntimeError("Speech claim_grant device mismatch")
     if type(raw["lease_id"]) is not str or not raw["lease_id"] or raw["lease_id"] != lease_id:
@@ -1169,7 +1174,7 @@ def validated_claim_grant(
     if (
         not _valid_claim_clock(source_age_s)
         or not _valid_claim_clock(max_age_s)
-        or not 0.0 < float(max_age_s) <= _MAX_CLAIM_GRANT_AGE_S
+        or not 0.0 < float(max_age_s) <= min(_MAX_CLAIM_GRANT_AGE_S, kind_ceiling)
         or not _valid_claim_clock(started_mono)
     ):
         raise ValueError("Invalid or non-finite speech claim_grant timing")

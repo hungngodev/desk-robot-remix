@@ -1,9 +1,11 @@
 """Local, non-actuating installation setup using the existing WROOM USB protocol."""
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import re
+import sys
 import time
 from dataclasses import dataclass
 
@@ -12,6 +14,13 @@ from .handling import ACC_COUNTS_PER_G, raw_mpu6050, trial_low_g_counter
 from .serial_device import require_local_serial_device
 
 USB_REPLY_CAPACITY = 1920
+_BOOT_ERR_PREFIXES = (
+    "ERR sensor_init ",
+    "ERR required_max17048_missing_motor_locked",
+    "ERR required_dock_gpio_missing_motor_locked",
+    "ERR calibration_missing_or_invalid ",
+    "ERR boot pwm_unavailable",
+)
 _ZERO_ARG_CAL_OPS = frozenset({
     "calimucommit", "calimuabort", "calimureset",
     "calcommit", "calabort",
@@ -170,7 +179,13 @@ def _require_disarmed_detached(port) -> dict:
 
 
 def configure_imu(port, *, pause=time.sleep) -> dict:
-    """Measure the installed upright vector; policy limits are factory defaults."""
+    """Measure the installed upright vector; policy limits are factory defaults.
+
+    WROOM stages calimu/calimubounds separately after calimureset erases NVS.
+    If USB setup is interrupted before calimucommit completes, motors stay
+    disarmed/locked with no saved IMU calibration until `setup --stage imu`
+    succeeds again; never retry calimucommit blindly after an uncertain reply.
+    """
     transact_serial(port, "disarm")
     samples = []
     previous = None
@@ -194,7 +209,7 @@ def configure_imu(port, *, pause=time.sleep) -> dict:
             if native != old_native:
                 raise ValueError("A native low-g event occurred during IMU setup")
             if step == 0:
-                if (imu["acc"], imu["gyro"]) != old_axes or native != old_native:
+                if (imu["acc"], imu["gyro"]) != old_axes:
                     raise ValueError("Conflicting repeated IMU acquisition")
                 pause(0.05)
                 continue
@@ -364,12 +379,62 @@ def _open_local_serial(port_name: str):
         raise ValueError("Install USB setup support with uv sync --extra setup --locked") from exc
     import termios
 
+    options: dict[str, object] = {"timeout": 0.03, "write_timeout": 0.15}
+    if sys.platform != "win32":
+        try:
+            params = inspect.signature(serial.Serial).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "exclusive" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            options["exclusive"] = True
     try:
-        return serial.Serial(port_name, 115200, timeout=0.03, write_timeout=0.15)
+        return serial.Serial(port_name, 115200, **options)
     except (OSError, termios.error) as exc:
         raise ValueError(
             "Cannot open WROOM USB setup port; check the connection and permissions"
         ) from exc
+
+
+def _sync_boot_ready(port, *, timeout_s: float = 3.0) -> None:
+    """Wait boundedly for a responsive WROOM status reply after USB reset.
+
+    Only known unsolicited boot diagnostics (and non-ASCII ROM boot noise) are
+    discarded here; once a command session starts, `ERR ` replies remain fatal.
+    """
+    now = time.monotonic()
+    deadline = now + timeout_s
+    next_probe = now
+    while now < deadline:
+        if now >= next_probe:
+            if port.write(b"status\n") != 7:
+                raise RuntimeError("Short USB write; command delivery uncertain, no retry")
+            next_probe = now + 0.25
+        raw = port.read_until(b"\n", size=USB_REPLY_CAPACITY)
+        now = time.monotonic()
+        if not raw:
+            time.sleep(0.05)
+            now = time.monotonic()
+            continue
+        if not raw.endswith(b"\n"):
+            continue
+        try:
+            line = bytes(raw[:-1]).removesuffix(b"\r").decode("ascii", errors="strict")
+        except UnicodeDecodeError:
+            continue
+        if line.startswith(_BOOT_ERR_PREFIXES):
+            continue
+        if line.startswith("ERR "):
+            raise USBReplyError(line)
+        if line.startswith("{"):
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                return
+    raise TimeoutError("WROOM USB setup readiness timed out")
 
 
 def run_setup(
@@ -385,8 +450,10 @@ def run_setup(
     if stage not in valid_stages:
         raise ValueError(f"Unsupported setup stage: {stage}")
     require_local_serial_device(port_name)
-    if stage in {"lift", "all"} and lift_limits is None:
-        raise ValueError("Lift setup requires measured --lift-min and --lift-max degrees")
+    if stage in {"lift", "all"}:
+        if lift_limits is None:
+            raise ValueError("Lift setup requires measured --lift-min and --lift-max degrees")
+        _local_setup_ack(f"callift {lift_limits.min_deg} {lift_limits.max_deg}")
     if stage in {"jaw", "all"} and jaw_limits is None:
         raise ValueError("Jaw setup requires --jaw-open, --jaw-closed, --jaw-sign, --jaw-max-delta")
     prompt = (
@@ -395,8 +462,7 @@ def run_setup(
     )
     input(prompt)
     with _open_local_serial(port_name) as port:
-        time.sleep(2)
-        port.reset_input_buffer()
+        _sync_boot_ready(port)
         if stage == "imu":
             return configure_imu(port)
         if stage == "floor":
@@ -427,6 +493,5 @@ def run_imu_setup(port_name: str) -> dict:
     with _open_local_serial(port_name) as port:
         input("Place the empty robot upright on a flat support, clear its actuators, "
               "and press Enter to measure and save its installed IMU orientation: ")
-        time.sleep(2)
-        port.reset_input_buffer()
+        _sync_boot_ready(port)
         return configure_imu(port)

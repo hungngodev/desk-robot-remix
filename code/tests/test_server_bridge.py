@@ -5818,9 +5818,15 @@ async def test_group_speak_flushes_only_interrupted_audio(
     lock = (omni._external_device_send_lock(a) if native
             else bridge._fallback_device_send_lock(a.device_id))
     await session(body_request({"device_ids": [a.device_id, b.device_id], "enabled": True}))
+    now = 500.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(bridge, "time", clock)
+    if omni is not None:
+        monkeypatch.setattr(omni, "time", clock)
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: now)
     grant = _make_claim_grant(
-        bridge, device_id=a.device_id, lease_id=bridge.lease_token, max_age_s=10,
-        started_mono=time.monotonic(), started_cont=bridge.continuous_monotonic(),
+        bridge, device_id=a.device_id, lease_id=bridge.lease_token, max_age_s=0.5,
+        started_mono=now, started_cont=now,
     )
     gate, resume = asyncio.Event(), asyncio.Event()
     timeout = asyncio.timeout
@@ -5859,9 +5865,8 @@ async def test_group_speak_flushes_only_interrupted_audio(
                 deadline.reschedule(0)
             else:
                 if reason == "expired":
-                    monkeypatch.setattr(bridge, "time", SimpleNamespace(
-                        monotonic=lambda: time.monotonic() + 11, time=time.time,
-                    ))
+                    now += 11.0
+                    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: now)
                 if reason == "human":
                     a.client_abort = True
                 if reason == "replaced":
@@ -6113,3 +6118,29 @@ async def test_events_snapshot_flags_stale_idle_vad_after_pcm_gap(bridge, monkey
     snap2 = json.loads((await bridge._handle_voice_events(SimpleNamespace(query={}))).text)
     assert snap2["active_human_robots"] == ["robot-01"]
     assert snap2["stale_human_robots"] == ["robot-01"]
+
+
+@pytest.mark.parametrize(
+    ("claim_kind", "max_age_s", "should_pass"),
+    [
+        ("fuel_receipt", 0.5, True),
+        ("fuel_receipt", 0.51, False),
+        ("unknown_kind", 0.1, False),
+    ],
+)
+def test_claim_grant_enforces_per_kind_immutable_ceiling(
+    bridge, claim_kind, max_age_s, should_pass,
+):
+    now = time.monotonic()
+    cont = bridge.continuous_monotonic() if bridge.continuous_clock_supported() else None
+    payload = _make_claim_grant(
+        bridge, device_id="dev-1", lease_id="lease-1",
+        started_mono=now, started_cont=cont, max_age_s=max_age_s,
+    )
+    payload["claim_kind"] = claim_kind
+    if should_pass:
+        got = bridge.validated_claim_grant(payload, device_id="dev-1", lease_id="lease-1")
+        assert got["claim_kind"] == claim_kind
+    else:
+        with pytest.raises(ValueError, match="claim_grant"):
+            bridge.validated_claim_grant(payload, device_id="dev-1", lease_id="lease-1")
