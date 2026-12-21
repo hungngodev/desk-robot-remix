@@ -119,3 +119,25 @@ def test_historical_builder_table_uses_current_eight_ranges_and_two_muxes():
     assert "0x71 accessory mux" in mux_rows[0]
     assert "eight matching carriers in all" in parts
     assert "fallback only if the selected MPU6050 is proven unsuitable" in parts
+
+
+def test_xiao_station_ownership_and_build_order_contracts():
+    """#897 & #1009: XIAO ownership pointer and preinstall->compile->verify->upload sequence."""
+    wiring = (ROOT / "docs/hardware/full-feature-wiring-and-shopping.md").read_text(
+        encoding="utf-8"
+    )
+    assert "reported-owned Feather" not in wiring
+    assert "reported owned Feather" not in wiring
+    assert "code/firmware/room_station/README.md" in wiring
+    ini = (ROOT / "code/firmware/room_station/platformio.ini").read_text(encoding="utf-8")
+    assert "REUSE the user's reported owned Feather" not in ini
+    readme = (ROOT / "code/firmware/room_station/README.md").read_text(encoding="utf-8")
+    selected = readme.split("## Selected XIAO build and test sequence", 1)[1].split(
+        "### Legacy Feather analog reference", 1,
+    )[0]
+    for env in ("xiao_nrf52840_room_bench", "xiao_nrf52840_room_full"):
+        pre = selected.index(f"--environment {env} --install-transitives")
+        comp = selected.index(f"pio run -d code/firmware/room_station -e {env}")
+        ver = selected.index(f"--environment {env} --verify-adapted-drivers")
+        up = selected.index(f"pio run -d code/firmware/room_station -e {env} -t upload")
+        assert pre < comp < ver < up

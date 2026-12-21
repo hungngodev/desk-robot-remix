@@ -248,19 +248,24 @@ The report explicitly keeps those physical flags `false`.
 
 1. Use the selected XIAO nRF52840 alone on USB (confirm the exact local `/dev/`
    port and DFU/UF2 bootloader readiness; keep EXP-033 bootloader HOLD intact and
-   do **not** assume OTA rollback or PCB revision). Build with
-   `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_bench`.
+   do **not** assume OTA rollback or PCB revision). Preinstall pinned
+   dependencies with
+   `uv run --project code --no-sync python code/firmware/room_station/verify_room_station_dependencies.py --environment xiao_nrf52840_room_bench --install-transitives`,
+   compile with
+   `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_bench`,
+   and verify adapted drivers with
+   `uv run --project code --no-sync python code/firmware/room_station/verify_room_station_dependencies.py --environment xiao_nrf52840_room_bench --verify-adapted-drivers`.
    Run the committed C++ soil host test and thermal tests first, then flash the
    bench profile to the verified board with
    `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_bench -t upload --upload-port <CONFIRMED_PORT>`
-   (STOP immediately on upload/bootloader error). Observe post-boot firmware
+   (STOP immediately on upload/bootloader error, or on any preinstall, compile, or driver-verification failure). Observe post-boot firmware
    banner and USB CDC enumeration before any sensor reads.
 2. Check the actual I2C carrier rails/pullups and address scan, then validate
    SCD40 and BME688 one module at a time. The selected XIAO bench/full profiles leave AMG8833 disabled. The thermal
    profiles below remain legacy Feather references. Add LD2410C configured to
    `115200` 8N1 (`ROOM_RADAR_BAUD`, matching pinned Seeed nRF52840 UARTE; factory
    default is `256000` 8N1) on UART1 after confirming board supply and logic levels.
-3. Soil remains **OFF** in the safe default `xiao_nrf52840_room_bench`; the optional soil profile `xiao_nrf52840_room_full` now compiles the actual A0 ADC code with `ROOM_SOIL_FITTED=1`. Select the full build ONLY when the installed probe is fed from the 3.3V rail, its AOUT maximum is under 3.3V across its operating conditions, its ground is common and no 5V output reaches A0, and explicitly reflash it with `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>` (optional/deferred under Wave 1 `D351`) after stopping on any failed port/upload check.
+3. Soil remains **OFF** in the safe default `xiao_nrf52840_room_bench`; the optional soil profile `xiao_nrf52840_room_full` now compiles the actual A0 ADC code with `ROOM_SOIL_FITTED=1`. Select the full build ONLY when the installed probe is fed from the 3.3V rail, its AOUT maximum is under 3.3V across its operating conditions, its ground is common and no 5V output reaches A0, then preinstall (`uv run --project code --no-sync python code/firmware/room_station/verify_room_station_dependencies.py --environment xiao_nrf52840_room_full --install-transitives`), compile (`uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full`), verify adapted drivers (`uv run --project code --no-sync python code/firmware/room_station/verify_room_station_dependencies.py --environment xiao_nrf52840_room_full --verify-adapted-drivers`), and explicitly reflash it with `uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full -t upload --upload-port <CONFIRMED_PORT>` (optional/deferred under Wave 1 `D351`) after stopping on any failed preinstall, compile, verification, port, or upload check.
    Reject saturated and unstable ADC readings; floating A0 can still look
    plausible, so software alone does not prove a connected probe.
 4. Measure the **same probe** in physically dry and wet reference media.

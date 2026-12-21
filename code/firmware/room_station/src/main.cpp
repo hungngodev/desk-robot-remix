@@ -329,16 +329,38 @@ class RadarUartReader {
   explicit RadarUartReader(Stream& source) : source_(source) {}
   bool poll(uint32_t now_ms) {
     gate_.expire_partial(now_ms, kRadarStaleMs);
+    const bool service_gap =
+        has_last_poll_ && (now_ms - last_poll_ms_ > kRadarStaleMs);
+    last_poll_ms_ = now_ms;
+    has_last_poll_ = true;
+    if (service_gap) {
+      gate_.reset_partial();
+      backlog_discarded_ = true;
+      for (int remaining = kReadBudget;
+           remaining > 0 && source_.available() > 0; --remaining) {
+        if (source_.read() < 0) break;
+      }
+      return false;
+    }
+    backlog_discarded_ = false;
     bool completed = false;
     for (int remaining = kReadBudget;
          remaining > 0 && source_.available() > 0; --remaining) {
       const int value = source_.read();
       if (value < 0) break;
-      if (gate_.consume_at(static_cast<uint8_t>(value), now_ms, kRadarStaleMs))
+      if (gate_.consume_at(static_cast<uint8_t>(value), now_ms, kRadarStaleMs)) {
         completed = true;
+        completed_sample_ms_ = gate_.completed_start_ms();
+      }
     }
     return completed;
   }
+  bool take_service_gap() {
+    const bool gap = backlog_discarded_;
+    backlog_discarded_ = false;
+    return gap;
+  }
+  uint32_t completed_sample_ms() const { return completed_sample_ms_; }
   const desk_robot_room::RadarTargetSample& completed_sample() const {
     return gate_.completed_sample();
   }
@@ -347,6 +369,10 @@ class RadarUartReader {
   static constexpr int kReadBudget = 128;
   Stream& source_;
   desk_robot_room::RadarDataFrameGate gate_;
+  bool has_last_poll_ = false;
+  bool backlog_discarded_ = false;
+  uint32_t last_poll_ms_ = 0;
+  uint32_t completed_sample_ms_ = 0;
 };
 RadarUartReader radar_uart(Serial1);
 desk_robot_room::RadarSampleClock radar_sample_clock;
@@ -361,6 +387,9 @@ uint32_t scd_stop_ms = 0;
 uint32_t scd_started_ms = 0;
 bool bme_started = false;
 bool bme_pending = false;
+uint8_t bme_address = 0;
+uint8_t bme_variant_id = 0;
+bool bme_variant_known = false;
 uint32_t bme_last_start_ms = 0;
 desk_robot_room::BmeCompletedSample bme_completed;
 bool amg_started = false;
@@ -500,6 +529,12 @@ void bme_observation(uint32_t now) {
   const bool fresh = bme_completed.fresh(now, kBmeStaleMs);
   telemetry.print(F("\"bme688\":{\"valid\":")); jsbool(fresh);
   if (fresh) {
+    if (bme_address != 0) {
+      telemetry.print(F(",\"address\":")); telemetry.print(bme_address);
+    }
+    if (bme_variant_known) {
+      telemetry.print(F(",\"variant_id\":")); telemetry.print(bme_variant_id);
+    }
     telemetry.print(F(",\"sample_ms\":")); telemetry.print(bme_completed.sample_ms);
     telemetry.print(F(",\"temp_c\":")); number(bme_completed.temperature_c);
     telemetry.print(F(",\"humidity_pct\":")); number(bme_completed.humidity_pct);
@@ -653,13 +688,44 @@ void thermal_observation(uint32_t now) {
 // attempt uses an independent bounded backoff, including millis() rollover.
 // Wait phases are split across passes. The pinned Wire core still has
 // synchronous hardware event waits without an I2C transaction timeout.
+bool read_bme_variant(uint8_t address, uint8_t* variant_out) {
+  // BME688 datasheet register 0xF0 (variant_id): 0x01 for BME688, 0x00 for BME680.
+  Wire.beginTransmission(address);
+  Wire.write(0xF0U);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(address, static_cast<uint8_t>(1U)) != 1) return false;
+  const int value = Wire.read();
+  if (value < 0) return false;
+  *variant_out = static_cast<uint8_t>(value);
+  return true;
+}
 bool begin_bme() {
   // Retire the previous generation even if probing/configuration fails.
   bme_pending = false;
   bme_last_start_ms = 0;
+  bme_address = 0;
+  bme_variant_id = 0;
+  bme_variant_known = false;
   bme_completed.invalidate();
-  if (!bme.begin(kBmePrimary) && !bme.begin(kBmeAlternate))
+  uint8_t chosen = 0;
+  if (bme.begin(kBmePrimary)) {
+    chosen = kBmePrimary;
+  } else if (bme.begin(kBmeAlternate)) {
+    chosen = kBmeAlternate;
+  } else {
     return false;
+  }
+  bme_address = chosen;
+  uint8_t variant = 0;
+  if (!read_bme_variant(chosen, &variant)) {
+    return false;
+  }
+  bme_variant_id = variant;
+  bme_variant_known = true;
+  if (variant != 0x01U) {
+    // Do not qualify BME680 (0x00) or unknown variant as BME688; keep siblings running.
+    return false;
+  }
   // The pinned driver's setters return I2C configuration status. A
   // responding chip is not evidence that the requested profile was applied.
   return bme.setTemperatureOversampling(BME680_OS_8X) &&
@@ -771,7 +837,9 @@ void loop() {
   // Only a complete protocol-validated *data* packet can renew acquisition.
   if (radar_uart.poll(now)) {
     radar_completed = radar_uart.completed_sample();
-    radar_sample_clock.observe(true, true, now);
+    radar_sample_clock.observe(true, true, radar_uart.completed_sample_ms());
+  } else if (radar_uart.take_service_gap()) {
+    radar_sample_clock.invalidate();
   }
   recover_sensors(now);
   now = millis();

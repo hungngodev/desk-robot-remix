@@ -44,11 +44,14 @@ struct Sync {
 } usb_epoch_sync, thermal_consent;
 struct RadarUart {
   bool poll(uint32_t) { return false; }
+  bool take_service_gap() { return false; }
+  uint32_t completed_sample_ms() { return clock_ms; }
   int completed_sample() { return 0; }
 } radar_uart;
 int radar_completed;
 struct RadarClock {
   void observe(bool, bool, uint32_t) {}
+  void invalidate() {}
 } radar_sample_clock;
 int usb_port;
 unsigned sends = 0, reports = 0;

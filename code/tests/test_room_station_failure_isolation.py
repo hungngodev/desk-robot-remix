@@ -87,10 +87,15 @@ struct EpochSync {
 } usb_epoch_sync;
 struct RadarUart {
   bool poll(uint32_t) { return true; }
+  bool take_service_gap() { return false; }
+  uint32_t completed_sample_ms() { return clock_ms; }
   desk_robot_room::RadarTargetSample completed_sample() {
     return {true, false, true, 0, static_cast<uint16_t>(49 + clock_ms / 1000)};
   }
 } radar_uart;
+uint8_t bme_address = 0;
+uint8_t bme_variant_id = 0;
+bool bme_variant_known = false;
 struct Watchdog {
   void completed_pass(int&) { ++passes; }
 } room_watchdog;

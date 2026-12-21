@@ -23,6 +23,7 @@ class RadarSampleClock {
     if (has_sample_ && now_ms - sample_ms_ > max_age_ms) has_sample_ = false;
     return has_sample_;
   }
+  void invalidate() { has_sample_ = false; }
   uint32_t sample_ms() const { return sample_ms_; }
 
  private:
