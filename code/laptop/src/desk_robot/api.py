@@ -790,6 +790,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(404, "Robot not found") from exc
         owner = requested_tool_context(request, robot_id)
+        if request.headers.get("x-desk-robot-tool-receipt") == "1":
+            current_tool_context(owner, robot_id, "Voice tool receipt missing or superseded")
         matches = [
             job for job in coordinator().jobs.values()
             if job.robot_id == robot_id and job.kind == "pickup"

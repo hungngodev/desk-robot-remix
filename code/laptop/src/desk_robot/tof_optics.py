@@ -6,6 +6,8 @@ calibration or a source of instructions.
 """
 from __future__ import annotations
 
+import math
+
 from .sensor_event_contract import is_uint
 
 # Wire diagnostic limits, checked against the compiled WROOM helpers.
@@ -15,7 +17,7 @@ _SIDE_EXPIRY_MS = 351
 _MIN_SIGNAL_97 = 32
 
 
-def validate_optics(data: object, robot_id: str) -> dict:
+def validate_optics(data: object, robot_id: str, *, elapsed_ms: float | None = None) -> dict:
     if (type(robot_id) is not str or not robot_id.strip()
             or robot_id.strip() != robot_id or not isinstance(data, dict)
             or type(data.get("robot_id")) is not str
@@ -62,12 +64,33 @@ def validate_optics(data: object, robot_id: str) -> dict:
         # Match the pinned WROOM driver minimum: 0.25 Mcps in Q9.7.
         if valid & (1 << channel) and raw["signal_97"][channel] < _MIN_SIGNAL_97:
             raise ValueError("Weak optical sample marked valid")
+    extra: dict[str, object] = {}
+    if elapsed_ms is not None:
+        clock_valid = (
+            type(elapsed_ms) in (int, float)
+            and math.isfinite(elapsed_ms)
+            and elapsed_ms >= 0
+        )
+        host_valid = 0
+        host_ages: list[int] = []
+        for channel, age in enumerate(raw["age_ms"]):
+            expiry_ms = _CRITICAL_EXPIRY_MS if channel < 5 else _SIDE_EXPIRY_MS
+            if clock_valid:
+                bounded = min(4294967295, age + math.ceil(elapsed_ms))
+                host_ages.append(bounded)
+                if (valid & (1 << channel)) and age + elapsed_ms < expiry_ms:
+                    host_valid |= 1 << channel
+            else:
+                host_ages.append(4294967295)
+        extra["host_valid_mask"] = host_valid
+        extra["host_age_ms"] = tuple(host_ages)
     return {
         "robot_id": robot_id,
         "optics": {
             **raw,
             "present_mask": present,
             "valid_mask": valid,
+            **extra,
             "physical_qualified": False,
             "motor_authorized": False,
             "raw_97_mcps_not_calibrated": True,

@@ -249,3 +249,53 @@ def test_durable_anti_rollback_survives_process_restart_before_and_after_expiry(
     wall = datetime(2099, 1, 1, 0, 0, 5, tzinfo=UTC)
     with pytest.raises(ValueError, match="corrupt"):
         Calibration.load(path).verify_ready(robot_id="robot-01")
+
+
+@pytest.mark.parametrize(
+    "incomplete",
+    [
+        {"version": 1},
+        {"version": 1, "high_water_utc": "2099-01-01T00:00:00+00:00"},
+        {"version": 1, "expired_digests": []},
+        {"version": 1, "high_water_utc": None, "expired_digests": []},
+    ],
+)
+def test_incomplete_expiry_sidecar_is_rejected(tmp_path, incomplete):
+    from desk_robot.calibration import verify_durable_calibration_expiry
+
+    path = tmp_path / "cal.json"
+    sidecar = path.with_name(f".{path.name}.expiry_state.json")
+    sidecar.write_text(json.dumps(incomplete), encoding="utf-8")
+    sidecar.chmod(0o600)
+    with pytest.raises(ValueError, match="corrupt"):
+        verify_durable_calibration_expiry(
+            path, "a" * 64, datetime(2099, 1, 2, tzinfo=UTC),
+            now_utc=datetime(2099, 1, 1, tzinfo=UTC),
+        )
+
+
+def test_monotonic_expiry_persists_digest_even_when_wall_time_stalls(tmp_path):
+    from desk_robot.calibration import verify_durable_calibration_expiry
+
+    path = tmp_path / "cal.json"
+    digest = "b" * 64
+    early = datetime(2099, 1, 1, tzinfo=UTC)
+    exp = datetime(2099, 1, 2, tzinfo=UTC)
+    with pytest.raises(ValueError, match="expired"):
+        verify_durable_calibration_expiry(
+            path, digest, exp, now_utc=early, monotonic_expired=True,
+        )
+    sidecar = json.loads(path.with_name(f".{path.name}.expiry_state.json").read_text())
+    assert digest in sidecar["expired_digests"]
+
+
+def test_calibration_rejects_non_int_and_equal_lift_endpoints():
+    from pathlib import Path
+
+    raw = json.loads(
+        (Path(__file__).resolve().parents[1] / "config/calibration.simulation.json").read_text()
+    )
+    with pytest.raises(ValueError):
+        Calibration.model_validate({**raw, "lift_down": 60.0})
+    with pytest.raises(ValueError, match="identical"):
+        Calibration.model_validate({**raw, "lift_down": 90, "lift_up": 90})
