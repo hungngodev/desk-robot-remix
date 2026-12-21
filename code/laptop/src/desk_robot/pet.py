@@ -2392,7 +2392,10 @@ class PetController:
         if isinstance(habituation, HabituationWindow):
             # Context only: rejection or decay never blocks sensor delivery.
             key = f"{kind}:{side}" if kind == "side_object" and side in SIDE_NAMES else kind
-            recorded = habituation.record(key, received_at, continuous_at=received_continuous_at)
+            recorded = habituation.record(
+                key, received_at,
+                continuous_at=None if kind in TOUCH_EVENT_KINDS else received_continuous_at,
+            )
         if kind in {"handling_tilt", "handling_shake", "safety_fault"}:
             spatial = getattr(self, "spatial", None)
             if spatial is not None:
@@ -2402,7 +2405,9 @@ class PetController:
         # safety authority or mandatory speech response is introduced.
         attention = getattr(self, "attention", None)
         if attention is not None:
-            if kind in {"handling_tilt", "handling_shake"} and received_continuous_at is not None:
+            if received_continuous_at is not None and (
+                kind in TOUCH_EVENT_KINDS or kind in {"handling_tilt", "handling_shake"}
+            ):
                 # The body batch may publish the edge after an awaited fault or write.
                 attention.sensor(
                     robot_id, kind, received_at, detail=detail,
@@ -2483,7 +2488,10 @@ class PetController:
                 state.touch_burst_generation = generation
         change = SceneChange(kind, description, 1.0)
         if kind in TOUCH_EVENT_KINDS:
-            self._notify_sensor(robot_id, kind, received_at=received_at)
+            self._notify_sensor(
+                robot_id, kind, received_at=received_at,
+                received_continuous_at=batch.received_continuous_at if batch is not None else None,
+            )
         state.events += 1
         state.last_event = (
             f"{description} ({touch_burst_summary(state.touch_burst_counts)})"

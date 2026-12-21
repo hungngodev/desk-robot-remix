@@ -244,6 +244,67 @@ def test_attention_ledger_expires_windows_across_suspend(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("typed", "kind"), [(True, "touch_tap"), (False, "touch")])
+@pytest.mark.parametrize(
+    ("delay", "visible"), [(0.125, True), (1.5, True), (120.0, True), (120.001, False)],
+)
+async def test_body_touch_attention_keeps_original_suspend_clock(
+    monkeypatch, typed, kind, delay, visible,
+):
+    robot = "robot-01"
+    mono, suspended = [100.0], [1000.0]
+    clock = SimpleNamespace(monotonic=lambda: mono[0])
+    monkeypatch.setattr(pet_mod, "time", clock)
+    monkeypatch.setattr(pet_mod, "continuous_monotonic", lambda: suspended[0])
+    monkeypatch.setattr("desk_robot.attention.time", clock)
+    monkeypatch.setattr("desk_robot.attention.continuous_monotonic", lambda: suspended[0])
+
+    touch = {"count": 1}
+    state = pet_mod.PetState(enabled=True, generation=4, last_touch_count=0)
+    if typed:
+        touch.update(tap_count=1, double_count=0, hold_count=0)
+        state.last_touch_events = {"tap_count": 0, "double_count": 0, "hold_count": 0}
+
+    async def status():
+        return {"robot_id": robot, "touch": touch}
+
+    async def no_io(*_args, **_kwargs):
+        pass
+
+    async def after_receipt(*_args, **_kwargs):
+        mono[0] += 0.125
+        suspended[0] += delay
+
+    pet = PetController.__new__(PetController)
+    pet.settings = SimpleNamespace(mode="simulation")
+    pet._states = {robot: state}
+    pet._closed = False
+    pet.heads = {robot: SimpleNamespace(status=status)}
+    pet.multimodal = None
+    pet.attention = AttentionLedger([robot])
+    pet.attention.begin_topic(robot, "Resume conversation", 99.0, continuous_at=999.0)
+    pet._observe_imu = no_io
+    pet._observe_body_safety = after_receipt
+    pet._observe_optional = no_io
+    pet._observe_side_ranges = no_io
+    pet._notify_touch_safety_stop = no_io
+    pet._store_observation = no_io
+    published = []
+    pet._consider_speech = lambda *_args, **receipt: published.append(receipt)
+
+    await pet._touch_from_body(robot, 4)
+
+    assert state.events == 1
+    assert published[0]["received_continuous_at"] == 1000.0
+    assert state.session_habituation._entries[kind] == (100.0, None, 1)
+    context = pet.attention.timeline(robot, mono[0], now_continuous=suspended[0])[0]
+    assert (f"WROOM {kind} edge" in context["content"]) is visible
+    if visible:
+        assert f"{int(delay)}s ago" in context["content"]
+    assert context["motor_authorized"] is False
+
+
+@pytest.mark.asyncio
 async def test_conversation_run_deadline_expires_across_host_sleep(monkeypatch):
     fleet = load_settings(ROOT / "config/fleet.simulation.toml")
     mono_now = 100.0
