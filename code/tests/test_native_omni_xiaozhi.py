@@ -3717,6 +3717,7 @@ async def test_native_named_question_routes_only_on_addressed_physical_head(
     }) is False
     assert dot._readonly_queue.empty()
     # Ordinary unaddressed human questions remain available locally.
+    dot._advance_human_turn()
     assert dot._queue_readonly_tool({
         "item_id": "direct-dot", "transcript": "Check your battery status",
     }) is True
@@ -4926,7 +4927,8 @@ async def test_native_tool_speech_reuses_same_model_chat_and_queued_xiao_audio(
             assert url.endswith("/v1/pet/robot-01/interaction-context")
             return Context()
 
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects=True):
+            assert allow_redirects is False
             calls.append((url, json))
             return Response()
 
@@ -5215,7 +5217,8 @@ async def test_native_tool_speech_rechecks_live_consent_after_model_completion(
                     }
             return Policy()
 
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects=True):
+            assert allow_redirects is False
             assert url.endswith("/v1/chat/completions")
             self.posts += 1
 
@@ -5315,7 +5318,8 @@ async def test_native_private_speech_rechecks_consent_after_slow_model_completio
                     }
             return Policy()
 
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects=True):
+            assert allow_redirects is False
             assert url.endswith("/v1/chat/completions")
             self.posts += 1
 
@@ -5590,7 +5594,8 @@ async def test_private_memory_edit_during_native_tts_never_queues_old_audio(nati
                 "voice_monitor_ready": True,
                 "private_memory_generation": 7 if self.reads == 1 else 8,
             })
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects=True):
+            assert allow_redirects is False
             assert url.endswith("/v1/chat/completions")
             self.writes += 1
             return Response({"choices": [
@@ -6739,7 +6744,8 @@ async def test_native_asr_camera_and_battery_clauses_are_spoken_together(
         def get(self, url, *, headers, timeout):
             assert url.endswith("/v1/pet/robot-01/interaction-context")
             return AuthenticatedScene()
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects=True):
+            assert allow_redirects is False
             requests.append(json)
             return Response()
 
@@ -7059,7 +7065,8 @@ async def test_native_tool_chat_finishing_after_barge_cannot_queue_speech(native
             return {"choices": [{"message": {"audio": {"data": blob}}}]}
 
     class Http:
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects=True):
+            assert allow_redirects is False
             return Response()
 
     task = asyncio.create_task(session._speak_tool_results(
@@ -7386,7 +7393,8 @@ async def test_native_completed_audio_tool_result_reaches_same_model_audio_queue
         def get(self, url, *, headers, timeout):
             assert url.endswith("/v1/pet/robot-01/interaction-context")
             return SceneResult()
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects=True):
+            assert allow_redirects is False
             seen.append((url, json))
             return ChatResult()
 
@@ -11145,7 +11153,8 @@ async def test_native_overcapacity_facts_speak_explicit_limitation_instead_of_si
             ]}
 
     class Http:
-        def post(self, url, *, json, timeout):
+        def post(self, url, *, json, timeout, allow_redirects=True):
+            assert allow_redirects is False
             sent.append(json)
             return Response()
 
@@ -11351,8 +11360,8 @@ async def test_native_semantic_planner_overflow_marks_entire_answer_incomplete(
     assert session.native_readonly_tools_completed == 0
     assert session._readonly_queue.qsize() == 3
     assert {
-        ("look", "__semantic_planner__"),
-        ("voice-context", "__semantic_planner__"),
+        ("look", '{"question": "Look at my desk"}'),
+        ("voice-context", "{}"),
     }.issubset(session._readonly_requests)
     session._clear_obsolete_tool_turn()
     assert session._readonly_capacity_exceeded is None
@@ -14111,3 +14120,109 @@ async def test_native_look_provider_unavailable_limitation_contract(
     ])
     assert f4[0]["source"] == "mac_visual_observation_unavailable"
     assert len(f4) == 2
+
+
+async def test_wave6c_voice_omni_regressions(native, monkeypatch):
+    """Compact regressions for #334, #371, #1029, #1224, and #1258."""
+    import json
+    import sys
+    import types
+
+    from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
+
+    module, bridge = native
+    intents = sys.modules["desk_robot_voice_intents"]
+
+    # #1029: punctuated peer vocatives never route on another pet.
+    for text in (
+        "Hey Dot. Check your battery, look at the mug",
+        "Hey Dot? Check your battery",
+        "Hey Dot: Check your battery",
+    ):
+        assert intents.native_readonly_requests_with_capacity(
+            text, robot_name="Pip", fleet_names=("Pip", "Dot"),
+        ) == ((), False)
+
+    # #1258: unit conversion follow-ups never dispatch camera look.
+    for text in ("What is that in Fahrenheit?", "What's it in Celsius?"):
+        assert intents.native_readonly_request(text, robot_name="Pip") is None
+
+    # #371: terminal and mid-utterance withdrawal/replacement.
+    assert intents.withdraws_readonly_request("look at the key, actually wait") is True
+    assert intents.withdraws_readonly_request("actually hold on") is True
+    assert intents.native_readonly_requests_with_capacity(
+        "look at the key, actually nevermind, what is your battery level?",
+    ) == ((("power-status", {}),), False)
+
+    # #1224: canonical (route, payload) dedup preserves distinct questions.
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    session._live_transcript_enabled = True
+    session._robot_name = "Pip"
+    session._fleet_pet_names = ("Pip", "Dot")
+    assert session._queue_readonly_tool({
+        "item_id": "vc-1", "transcript": "Do you remember me saying blue mug?",
+    }) is True
+    assert session._queue_readonly_tool({
+        "item_id": "vc-2", "transcript": "Do you remember me saying red pen?",
+    }) is True
+    assert session._readonly_queue.qsize() == 2
+    # Equivalent planned power-status payload matches direct canonical key.
+    session._readonly_requests.add(("power-status", json.dumps({}, sort_keys=True)))
+    async def fake_call(_conn, _route, _payload):
+        return {
+            "robot_id": "robot-01",
+            "source": "existing_mac_ollama_readonly_route_selection",
+            "untrusted_model_selection": True,
+            "model_can_arm_motors": False,
+            "motor_authorized": False,
+            "charging_authorized": False,
+            "tools": [{"route": "power-status", "payload": {}}],
+        }
+    pkg = types.ModuleType("plugins_func")
+    pkg.__path__ = []
+    funcs = types.ModuleType("plugins_func.functions")
+    funcs.__path__ = []
+    tools = types.ModuleType("plugins_func.functions.desk_robot_tools")
+    tools.call = fake_call
+    for key, value in (
+        ("plugins_func", pkg),
+        ("plugins_func.functions", funcs),
+        ("plugins_func.functions.desk_robot_tools", tools),
+    ):
+        monkeypatch.setitem(sys.modules, key, value)
+    session._tool_speech_turn = (0, 0)
+    await session._run_readonly_batch([
+        ("plan-readonly", {"transcript": "Battery please"}, 0, 0),
+    ])
+    assert session._readonly_queue.qsize() == 2
+
+    # #334: revoked turn/consent watermarks reject stale re-admit, allow new consent.
+    scheduler = AsyncToolScheduler()
+    async def work():
+        await asyncio.Event().wait()
+
+    def make_lease(call_id, turn_gen, consent_epoch, conn_id="c1"):
+        return AsyncToolLease(
+            tool_call_id=call_id, route="look", robot_id="robot-01",
+            connection_id=conn_id, turn_gen=turn_gen, consent_epoch=consent_epoch,
+            delivery_policy="WHEN_IDLE", created_at=0.0, deadline_at=10.0,
+        )
+
+    scheduler.admit(make_lease("r1", 1, 0), work, request_signature="sig-a", now=0.0)
+    scheduler.cancel_turn("robot-01", older_than_or_equal_turn=1)
+    with pytest.raises(RuntimeError, match="revoked"):
+        scheduler.admit(make_lease("r2", 1, 0), work, request_signature="sig-a", now=0.0)
+    scheduler.admit(make_lease("r3", 2, 1), work, request_signature="sig-a", now=0.0)
+    scheduler.p0_preempt_robot("robot-01")
+    with pytest.raises(RuntimeError, match="revoked"):
+        scheduler.admit(make_lease("r4", 3, 0), work, request_signature="sig-a", now=0.0)
+    scheduler.admit(make_lease("r5", 3, 1), work, request_signature="sig-a", now=0.0)
+    scheduler.p0_preempt_robot("robot-01")
+    for call_id in ("r1", "r3", "r5"):
+        await scheduler.await_retired(call_id, timeout=1.0)

@@ -1650,3 +1650,34 @@ def test_readonly_model_failure_is_empty_but_cancellation_propagates():
     assert asyncio.run(_model_choices(malformed, "Check safety", "")) is None
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(_model_choices(cancelled, "Check safety", ""))
+
+
+def test_readonly_planner_reports_capacity_overflow_and_rejected_routes():
+    from desk_robot.api_readonly_planner import _plan_response, _select_routes_with_meta
+
+    plan = _select_routes_with_meta(
+        [
+            {"route": "status"},
+            {"route": "power-status"},
+            {"route": "aux-status"},
+            {"route": "voice-context"},
+        ],
+        recall_only=False,
+        intents={
+            "status": True, "power-status": True, "aux-status": True, "look": True,
+        },
+        camera_enabled=True,
+        memory_allowed=False,
+    )
+    assert plan.routes == ("status", "power-status", "aux-status")
+    assert plan.capacity_exceeded is True
+    assert plan.rejected_routes == ("voice-context",)
+    response = _plan_response(
+        "robot-01",
+        "Check safety, battery, humidity, and look at my desk",
+        list(plan.routes),
+        capacity_exceeded=plan.capacity_exceeded,
+        rejected_routes=plan.rejected_routes,
+    )
+    assert response["capacity_exceeded"] is True
+    assert response["rejected_routes"] == ["voice-context"]

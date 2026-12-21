@@ -149,6 +149,8 @@ class AsyncToolScheduler:
         self._active_fleet = active_fleet if active_fleet is not None else set()
         self._active: dict[str, _TrackedToolWork] = {}
         self._retired: dict[str, _TrackedToolWork] = {}
+        self._revoked_turns: dict[tuple[str, str], int] = {}
+        self._revoked_consent: dict[tuple[str, str], int] = {}
         self._sealed = False
 
     def seal(self) -> None:
@@ -226,7 +228,19 @@ class AsyncToolScheduler:
             raise ValueError("Invalid async tool lease")
 
         sig = request_signature or lease.tool_call_id
-        dedup_key = (lease.robot_id, lease.turn_gen, lease.route, sig)
+        dedup_key = (
+            lease.robot_id,
+            lease.connection_id,
+            lease.consent_epoch,
+            lease.turn_gen,
+            lease.route,
+            sig,
+        )
+        scope = (lease.robot_id, lease.connection_id)
+        if lease.turn_gen <= self._revoked_turns.get(scope, -1):
+            raise RuntimeError("Async tool lease turn was revoked")
+        if lease.consent_epoch < self._revoked_consent.get(scope, 0):
+            raise RuntimeError("Async tool lease consent epoch was revoked")
         for owner in tuple(self._active_fleet):
             for existing in tuple(owner._active.values()):
                 owner._reconcile_terminal(existing)
@@ -315,14 +329,20 @@ class AsyncToolScheduler:
     ) -> list[str]:
         """Cancel turn-scoped work; coordinator jobs survive unless requested."""
         cancelled: list[str] = []
+        seen_scopes: set[tuple[str, str]] = set()
         for item in (*self._active.values(), *self._retired.values()):
             if (
                 item.lease.robot_id == robot_id
                 and item.lease.turn_gen <= older_than_or_equal_turn
                 and (include_coordinator_jobs or not item.lease.coordinator_owned)
             ):
+                seen_scopes.add((item.lease.robot_id, item.lease.connection_id))
                 if self._revoke(item):
                     cancelled.append(item.lease.tool_call_id)
+        for scope in seen_scopes:
+            prev = self._revoked_turns.get(scope, -1)
+            if older_than_or_equal_turn > prev:
+                self._revoked_turns[scope] = older_than_or_equal_turn
         return cancelled
 
     def p0_preempt_robot(self, robot_id: str) -> list[str]:
@@ -330,6 +350,13 @@ class AsyncToolScheduler:
         cancelled: list[str] = []
         for item in (*self._active.values(), *self._retired.values()):
             if item.lease.robot_id == robot_id and not item.lease.coordinator_owned:
+                scope = (item.lease.robot_id, item.lease.connection_id)
+                prev = self._revoked_turns.get(scope, -1)
+                if item.lease.turn_gen > prev:
+                    self._revoked_turns[scope] = item.lease.turn_gen
+                prev_c = self._revoked_consent.get(scope, 0)
+                if item.lease.consent_epoch > prev_c:
+                    self._revoked_consent[scope] = item.lease.consent_epoch
                 if self._revoke(item):
                     cancelled.append(item.lease.tool_call_id)
         return cancelled
@@ -455,6 +482,17 @@ def validate_readonly_observation_plan(
             capacity_exceeded = True
             continue
         picked.append(route)
+    eligible_count = sum(
+        1
+        for route, requested in intents.items()
+        if requested
+        and route in _ALLOWED_READONLY_ROUTES
+        and (not recall_only or route == "voice-context")
+        and (route != "look" or camera_enabled)
+        and (route != "voice-context" or memory_allowed)
+    )
+    if eligible_count > max_routes:
+        capacity_exceeded = True
     return ValidatedObservationPlan(
         routes=tuple(picked),
         capacity_exceeded=capacity_exceeded,
