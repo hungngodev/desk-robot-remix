@@ -2168,7 +2168,10 @@ class NativeOmniSession:
         model_started = time.monotonic()
         try:
             async with http.post(
-                endpoint, json=payload, timeout=aiohttp.ClientTimeout(total=24),
+                endpoint,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=24),
+                allow_redirects=False,
             ) as response:
                 if response.status != 200:
                     raise RuntimeError("Model chat completion unavailable")
@@ -2375,12 +2378,10 @@ class NativeOmniSession:
             if observational is None or interrogative is None:
                 return False
             requests = (("plan-readonly", {"transcript": transcript}),)
-        signature_text = " ".join(
-            event["transcript"].casefold().split()
-        ).strip(" ?!.")
         queued = False
         for route, payload in requests:
-            signature = (route, signature_text)
+            payload_key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+            signature = (route, payload_key)
             if signature in self._readonly_requests:
                 continue
             try:
@@ -2487,13 +2488,14 @@ class NativeOmniSession:
                 seq = self._tool_call_seq
                 created_at = started_mono
                 conn_id = str(getattr(self, "_head_session_id", None) or id(self))
+                consent_epoch = int(getattr(self.conn, "microphone_privacy_epoch", 0))
                 lease = AsyncToolLease(
                     tool_call_id=f"{self.robot}:{epoch}:{request_turn}:{seq}:{route}",
                     route=route,
                     robot_id=self.robot,
                     connection_id=conn_id,
                     turn_gen=request_turn,
-                    consent_epoch=0,
+                    consent_epoch=consent_epoch,
                     delivery_policy="WHEN_IDLE",
                     created_at=created_at,
                     deadline_at=created_at + 24.0,
@@ -2541,7 +2543,7 @@ class NativeOmniSession:
                     now=time.monotonic(),
                     current_turn_gen=self._readonly_turn,
                     current_connection_id=conn_id,
-                    current_consent_epoch=0,
+                    current_consent_epoch=int(getattr(self.conn, "microphone_privacy_epoch", 0)),
                 ):
                     cancel_call = getattr(scheduler, "cancel_call", None)
                     if callable(cancel_call):
@@ -2779,12 +2781,14 @@ class NativeOmniSession:
                             # even if another layer already validates it.
                             self.native_readonly_tools_dropped += 1
                             continue
+                        if result.get("capacity_exceeded") is True:
+                            self._readonly_capacity_exceeded = (epoch, request_turn)
                         for subindex, planned in enumerate(intents):
                             route, payload = planned["route"], planned["payload"]
                             slot = route
                             if route == "voice-context" and payload:
                                 slot += ":" + payload["question"].strip()
-                            key = (slot, "__semantic_planner__")
+                            key = (route, json.dumps(payload, sort_keys=True, ensure_ascii=False))
                             if key in self._readonly_requests:
                                 continue
                             try:

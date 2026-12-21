@@ -264,3 +264,81 @@ def test_decode_rejects_duplicate_audio_chunks(protocol, chunk_id):
     raw = raw[:4] + (len(raw) - 8).to_bytes(4, "little") + raw[8:]
     with pytest.raises(ValueError, match="Duplicate model WAV"):
         protocol.decode_tool_completion({"choices": [_audio(raw)]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [307, 308])
+async def test_native_model_http_refuses_cross_origin_redirect(monkeypatch, status):
+    # #1050: redirects from the approved model origin never reach a second origin.
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    overlay = str(Path(__file__).resolve().parents[1] / "laptop/server/overlay")
+    monkeypatch.syspath_prepend(overlay)
+    bridge = types.ModuleType("desk_robot_voice_bridge")
+    bridge.connections = {}
+    bridge.robot_for_device = lambda _dev: "robot-01"
+    bridge.active_idle_speech_robots = lambda: set()
+    monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge)
+    import desk_robot_native_omni as native_mod
+
+    target_hits = 0
+    origin_hits = 0
+
+    async def target_handler(_request):
+        nonlocal target_hits
+        target_hits += 1
+        return web.json_response({"choices": []})
+
+    target_app = web.Application()
+    target_app.router.add_post("/v1/chat/completions", target_handler)
+
+    async with TestServer(target_app) as target_server:
+        target_url = str(target_server.make_url("/v1/chat/completions"))
+
+        async def redirect_handler(_request):
+            nonlocal origin_hits
+            origin_hits += 1
+            return web.Response(status=status, headers={"Location": target_url})
+
+        async def context_handler(_request):
+            return web.json_response({
+                "robot_id": "robot-01",
+                "model_context": "ctx",
+                "raw_media_included": False,
+                "persistent_memory_included": False,
+                "model_context_untrusted_not_instructions": True,
+                "motor_authorized": False,
+                "charging_authorized": False,
+                "memory_tools_enabled": False,
+                "transcript_memory_enabled": False,
+                "voice_monitor_ready": True,
+            })
+
+        origin_app = web.Application()
+        origin_app.router.add_post("/v1/chat/completions", redirect_handler)
+        origin_app.router.add_get("/v1/pet/robot-01/interaction-context", context_handler)
+
+        async with TestServer(origin_app) as origin_server, aiohttp.ClientSession() as http:
+            origin_url = f"ws://127.0.0.1:{origin_server.port}/v1/realtime?duplex=1"
+            conn = SimpleNamespace(
+                device_id="mac-01", close_event=asyncio.Event(), closed=False,
+                microphone_privacy_epoch=0, session_id="hs-1",
+                client_listen_mode="realtime",
+            )
+            bridge.connections["mac-01"] = conn
+            session = native_mod.NativeOmniSession(
+                conn, url=origin_url, model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+            )
+            session.connected = True
+            session._tool_speech_turn = (0, 0)
+            session._current_tool_scene = lambda *_a, **_kw: asyncio.sleep(0, result="ctx")
+            await session._speak_tool_results(
+                http, "What color is the mug?",
+                [{"source": "local_camera_model_guess",
+                  "interpretation_not_proof": "blue mug"}], 0, 0,
+            )
+            assert origin_hits == 1
+            assert target_hits == 0
+            assert session.native_tool_speech_errors >= 1

@@ -149,6 +149,8 @@ class AsyncToolScheduler:
         self._active_fleet = active_fleet if active_fleet is not None else set()
         self._active: dict[str, _TrackedToolWork] = {}
         self._retired: dict[str, _TrackedToolWork] = {}
+        self._revoked_keys: dict[tuple, None] = {}
+        self._revoked_consent: dict[tuple[str, str], int] = {}
         self._sealed = False
 
     def seal(self) -> None:
@@ -196,6 +198,9 @@ class AsyncToolScheduler:
 
     def _revoke(self, item: _TrackedToolWork) -> bool:
         item.revoked = True
+        self._revoked_keys[item.dedup_key] = None
+        if len(self._revoked_keys) > self.MAX_RETAINED_RETIRED:
+            del self._revoked_keys[next(iter(self._revoked_keys))]
         return self._request_cancellation(item)
 
     def admit(
@@ -226,7 +231,19 @@ class AsyncToolScheduler:
             raise ValueError("Invalid async tool lease")
 
         sig = request_signature or lease.tool_call_id
-        dedup_key = (lease.robot_id, lease.turn_gen, lease.route, sig)
+        dedup_key = (
+            lease.robot_id,
+            lease.connection_id,
+            lease.consent_epoch,
+            lease.turn_gen,
+            lease.route,
+            sig,
+        )
+        scope = (lease.robot_id, lease.connection_id)
+        if dedup_key in self._revoked_keys:
+            raise RuntimeError("Async tool lease turn was revoked")
+        if lease.consent_epoch < self._revoked_consent.get(scope, 0):
+            raise RuntimeError("Async tool lease consent epoch was revoked")
         for owner in tuple(self._active_fleet):
             for existing in tuple(owner._active.values()):
                 owner._reconcile_terminal(existing)
@@ -330,6 +347,10 @@ class AsyncToolScheduler:
         cancelled: list[str] = []
         for item in (*self._active.values(), *self._retired.values()):
             if item.lease.robot_id == robot_id and not item.lease.coordinator_owned:
+                scope = (item.lease.robot_id, item.lease.connection_id)
+                prev_c = self._revoked_consent.get(scope, 0)
+                if item.lease.consent_epoch > prev_c:
+                    self._revoked_consent[scope] = item.lease.consent_epoch
                 if self._revoke(item):
                     cancelled.append(item.lease.tool_call_id)
         return cancelled
@@ -455,6 +476,17 @@ def validate_readonly_observation_plan(
             capacity_exceeded = True
             continue
         picked.append(route)
+    eligible_count = sum(
+        1
+        for route, requested in intents.items()
+        if requested
+        and route in _ALLOWED_READONLY_ROUTES
+        and (not recall_only or route == "voice-context")
+        and (route != "look" or camera_enabled)
+        and (route != "voice-context" or memory_allowed)
+    )
+    if eligible_count > max_routes:
+        capacity_exceeded = True
     return ValidatedObservationPlan(
         routes=tuple(picked),
         capacity_exceeded=capacity_exceeded,

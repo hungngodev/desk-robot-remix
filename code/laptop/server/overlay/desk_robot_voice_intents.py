@@ -34,7 +34,7 @@ def _leading_address(text: str, keys: set[str | None]) -> tuple[str | None, str]
     # Prefer the longest whole name. A normalized key can have a different
     # length from the actual address; slice only at the original boundary.
     for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
-        if end < len(tail) and tail[end] not in " ,!":
+        if end < len(tail) and tail[end] not in " ,!.?:":
             continue
         key = pet_name_key(tail[:end])
         if key == "robot" or (key is not None and key in keys):
@@ -148,6 +148,12 @@ def withdraws_readonly_request(
         polite,
     ):
         return True
+    if re.search(
+        r"(?:[,.!?;]\s*|\s+)(?:actually\s+)?(?:wait(?: a (?:second|minute|moment))?|hold on)"
+        r"(?:[, ]+please)?$",
+        polite,
+    ):
+        return True
     return re.fullmatch(
         r"(?:stop(?: (?:talking|speaking|singing|moving))?|hush|shush|be quiet|"
         r"(?:actually )?(?:wait(?: a (?:second|minute|moment))?|hold on))(?:[, ]+please)?",
@@ -181,9 +187,18 @@ def _advice_only_request(text: str, *, robot_name: str | None = None,
     ))
 
 
+_UNIT_CONVERSION_FOLLOWUP = re.compile(
+    r"^what(?:'s| is) (?:that|this|it)(?: [a-z]+)? in "
+    r"(?:fahrenheit|celsius|centigrade|kelvin|deg(?:rees?)?(?: [fc])?)\b",
+    re.I,
+)
+
+
 def _match_look(
     text: str, spoken: str, polite: str,
 ) -> dict[str, str] | None:
+    if _UNIT_CONVERSION_FOLLOWUP.match(polite):
+        return None
     look = (
         r"(?:look (?:at|around|over|toward|for)\b|"
         r"what (?:can|do) you see\b|"
@@ -550,6 +565,26 @@ def routed_question_text(
 
 
 
+_MID_WITHDRAWAL_PIVOT = re.compile(
+    r"[,.;!?]\s*(?:actually\s+)?"
+    r"(?:never\s*mind|cancel that|forget it|"
+    r"wait(?: a (?:second|minute|moment))?|hold on)"
+    r"\s*[,.;!?]+\s*(?=\S)",
+    re.I,
+)
+
+
+def _strip_withdrawn_prefix(transcript: str) -> str:
+    """Keep only the replacement clause after an unquoted withdrawal pivot."""
+    last_end = 0
+    for match in _MID_WITHDRAWAL_PIVOT.finditer(transcript):
+        prefix = transcript[:match.start()]
+        if re.search(r"""["“”‘']""", prefix):
+            continue
+        last_end = match.end()
+    return transcript[last_end:] if last_end else transcript
+
+
 def native_readonly_requests_with_capacity(
     transcript: str, *, robot_name: str | None = None,
     fleet_names: tuple[str, ...] = (),
@@ -571,6 +606,7 @@ def native_readonly_requests_with_capacity(
     )
     if not transcript:
         return (), False
+    transcript = _strip_withdrawn_prefix(transcript)
     truncated_requested_read = False
     if len(transcript) > 280:
         # Human ASR often contains a long introduction followed by one

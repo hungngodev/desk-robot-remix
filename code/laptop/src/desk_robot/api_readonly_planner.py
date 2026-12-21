@@ -292,16 +292,30 @@ def _request_intents(transcript: str) -> tuple[bool, dict[str, bool]]:
     }
 
 
+def _select_routes_with_meta(
+    choices: object, recall_only: bool, intents: dict[str, bool], *,
+    camera_enabled: bool, memory_allowed: bool,
+):
+    """Filter bounded untrusted proposals while retaining capacity telemetry."""
+    return validate_readonly_observation_plan(
+        choices,
+        recall_only=recall_only,
+        intents=intents,
+        camera_enabled=camera_enabled,
+        memory_allowed=memory_allowed,
+    )
+
+
 def _select_routes(
     choices: object, recall_only: bool, intents: dict[str, bool], *,
     camera_enabled: bool, memory_allowed: bool,
 ) -> list[str]:
     """Filter bounded untrusted proposals without performing any tool call."""
     return list(
-        validate_readonly_observation_plan(
+        _select_routes_with_meta(
             choices,
-            recall_only=recall_only,
-            intents=intents,
+            recall_only,
+            intents,
             camera_enabled=camera_enabled,
             memory_allowed=memory_allowed,
         ).routes
@@ -401,8 +415,15 @@ def _bounded_recall_question(transcript: str, limit: int = 240) -> str:
     return cleaned[:limit].rstrip()
 
 
-def _plan_response(robot_id: str, transcript: str, picked: list[str]) -> dict:
-    return {
+def _plan_response(
+    robot_id: str,
+    transcript: str,
+    picked: list[str],
+    *,
+    capacity_exceeded: bool = False,
+    rejected_routes: tuple[str, ...] = (),
+) -> dict:
+    response = {
         "robot_id": robot_id,
         "tools": [
             {"route": route, "payload": (
@@ -417,6 +438,11 @@ def _plan_response(robot_id: str, transcript: str, picked: list[str]) -> dict:
         "motor_authorized": False,
         "charging_authorized": False,
     }
+    if capacity_exceeded:
+        response["capacity_exceeded"] = True
+    if rejected_routes:
+        response["rejected_routes"] = list(rejected_routes)
+    return response
 
 
 def _validate_request(
@@ -620,7 +646,7 @@ def register_readonly_planner_routes(
         _revalidate_context(app, settings, robot_id, snapshot)
         recall_only, intents = _request_intents(transcript)
         _revalidate_selected_grants(settings, snapshot, choices, intents)
-        picked = _select_routes(
+        plan = _select_routes_with_meta(
             choices, recall_only, intents,
             camera_enabled=settings.voice_vision_tools_enabled,
             memory_allowed=(
@@ -629,4 +655,10 @@ def register_readonly_planner_routes(
                 and settings.voice_memory_consent_generation == snapshot.memory_consent_generation
             ),
         )
-        return _plan_response(robot_id, transcript, picked)
+        return _plan_response(
+            robot_id,
+            transcript,
+            list(plan.routes),
+            capacity_exceeded=plan.capacity_exceeded,
+            rejected_routes=plan.rejected_routes,
+        )
