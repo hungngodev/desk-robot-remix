@@ -5258,3 +5258,74 @@ async def test_look_validates_non_ollama_scene_adapter_outputs(bad_output):
             await valid_service.close()
     finally:
         await service.close()
+
+
+async def test_sensor_event_and_offer_proactive_respect_closed_and_scheduled_quiet(monkeypatch):
+    """#390: closed orchestrator and scheduled quiet gate proactive and sensor ingress."""
+    service = MultimodalOrchestrator(
+        config(), {"robot-01": Head(), "robot-02": Head()}, Vision(), asyncio.Lock(),
+    )
+    try:
+        # Quiet before decode blocks offer_proactive immediately.
+        monkeypatch.setattr(service, "_scheduled_camera_quiet", lambda kind: True)
+        await service.offer_proactive("robot-01", image(), time.monotonic())
+        assert not service.hub.frames["robot-01"]
+
+        # Quiet toggled during off-thread decode prevents offer_prepared.
+        quiet_state = {"on": False}
+        monkeypatch.setattr(
+            service, "_scheduled_camera_quiet", lambda kind: quiet_state["on"]
+        )
+        orig_prepare = service._prepare_bounded
+
+        async def flip_quiet(*args, **kwargs):
+            quiet_state["on"] = True
+            return await orig_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(service, "_prepare_bounded", flip_quiet)
+        await service.offer_proactive("robot-01", image(), time.monotonic())
+        assert not service.hub.frames["robot-01"]
+
+        # Closed orchestrator drops both proactive frames and sensor events
+        # before mutating hub history or metrics.
+        quiet_state["on"] = False
+        await service.close()
+        before_events = list(service.hub.event_history["robot-01"])
+        before_triggers = service._metrics["robot-01"]["sensor_triggers"]
+        service.sensor_event("robot-01", "touch_tap")
+        assert list(service.hub.event_history["robot-01"]) == before_events
+        assert service._metrics["robot-01"]["sensor_triggers"] == before_triggers
+        await service.offer_proactive("robot-01", image(), time.monotonic())
+        assert not service.hub.frames["robot-01"]
+    finally:
+        await service.close()
+
+
+async def test_look_emits_oldest_frame_dual_clock_provenance_and_room_ttl_uses_continuous(
+    monkeypatch,
+):
+    """#365 + #414: emit oldest-frame dual-clock ages and expire room cues across suspend."""
+    from desk_robot.multimodal import _room_receipt_fresh
+
+    service = MultimodalOrchestrator(
+        config(), {"robot-01": Head(), "robot-02": Head()}, Vision(), asyncio.Lock(),
+    )
+    try:
+        reply = await service.look("robot-01", "What is on my desk?")
+        assert reply["oldest_frame_max_age_s"] == 6.0
+        assert 0 <= reply["oldest_frame_age_ms"] <= 6000
+        assert 0 <= reply["oldest_frame_continuous_age_ms"] <= 6000
+        assert reply["oldest_frame_age_ms"] >= reply["latest_frame_age_ms"]
+    finally:
+        await service.close()
+
+    # Suspend-inclusive room TTL rejects a sample aged >12s on continuous clock
+    # even when awake monotonic clock advanced only 1s.
+    room = SimpleNamespace(received_at=100.0, received_continuous_at=200.0)
+    assert _room_receipt_fresh(room, 101.0, continuous_now=212.0) is True
+    assert _room_receipt_fresh(room, 101.0, continuous_now=212.1) is False
+    assert _room_receipt_fresh(room, 101.0, continuous_now=199.9) is False
+    # Awake-only RoomObservation stays valid until room_station emits continuous time.
+    awake_only = SimpleNamespace(received_at=100.0)
+    assert _room_receipt_fresh(awake_only, 112.0, continuous_now=500.0) is True
+    assert _room_receipt_fresh(awake_only, 112.1, continuous_now=500.0) is False
