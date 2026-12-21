@@ -67,9 +67,14 @@ def test_sync_and_private_mode_precede_publication(tmp_path, monkeypatch):
     calls = []
 
     def inspect_sync(fd):
-        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o600
-        assert Calibration.load(path) == old
-        calls.append("sync")
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            assert calls == ["sync", "replace"]
+            calls.append("dir_sync")
+        else:
+            assert stat.S_IMODE(mode) == 0o600
+            assert Calibration.load(path) == old
+            calls.append("sync")
         sync(fd)
 
     def inspect_replace(source, destination):
@@ -84,7 +89,7 @@ def test_sync_and_private_mode_precede_publication(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fsync", inspect_sync)
     monkeypatch.setattr(os, "replace", inspect_replace)
     new.save(path)
-    assert calls == ["sync", "replace"]
+    assert calls == ["sync", "replace", "dir_sync"]
     assert Calibration.load(path) == new
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert list(tmp_path.iterdir()) == [path]

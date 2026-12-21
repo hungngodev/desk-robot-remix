@@ -135,14 +135,14 @@ def _verify_durable_calibration_expiry_unlocked(
             "version": 1,
             "high_water_utc": new_hw.isoformat(),
             "expired_digests": updated,
-        }))
+        }), fsync_dir=True)
         raise ValueError(f"{label} expired; re-calibrate this robot before use")
     if high_water is None or now_utc > high_water:
         replace_private_text(sidecar, json.dumps({
             "version": 1,
             "high_water_utc": new_hw.isoformat(),
             "expired_digests": expired,
-        }))
+        }), fsync_dir=True)
 
 
 def check_expiry_deadline(
@@ -375,6 +375,6 @@ class Calibration(BaseModel):
 
     def save(self, path: Path) -> None:
         serialized = json.dumps(self.model_dump(mode="json"), indent=2) + "\n"
-        replace_private_text(path, serialized)
+        replace_private_text(path, serialized, fsync_dir=True)
         self._source_path = path
         self._source_digest = calibration_digest(serialized)

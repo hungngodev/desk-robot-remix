@@ -80,15 +80,16 @@ def test_cached_side_calibration_does_not_rewrite_high_water_each_poll(tmp_path,
     writes = []
     replace = calibration_module.replace_private_text
 
-    def record(target, contents):
-        writes.append(target)
-        replace(target, contents)
+    def record(target, contents, **kwargs):
+        writes.append((target, kwargs.get("fsync_dir", False)))
+        return replace(target, contents, **kwargs)
 
     monkeypatch.setattr(calibration_module, "replace_private_text", record)
     calibration.verify_ready(robot_id="robot-01")
     calibration.verify_ready(robot_id="robot-01")
     calibration.verify_ready(robot_id="robot-01")
     assert len(writes) == 1
+    assert writes[0][1] is True
 
 
 def test_expired_calibration_blocks_pickup_admission(tmp_path):
@@ -299,3 +300,34 @@ def test_calibration_rejects_non_int_and_equal_lift_endpoints():
         Calibration.model_validate({**raw, "lift_down": 60.0})
     with pytest.raises(ValueError, match="identical"):
         Calibration.model_validate({**raw, "lift_down": 90, "lift_up": 90})
+
+
+def test_expiry_state_fsyncs_directory_and_preserves_prior_on_write_failure(tmp_path, monkeypatch):
+    import os
+
+    from desk_robot.calibration import verify_durable_calibration_expiry
+
+    path = tmp_path / "cal.json"
+    sidecar = path.with_name(f".{path.name}.expiry_state.json")
+    t1 = datetime(2099, 1, 1, 0, 0, 1, tzinfo=UTC)
+    t2 = datetime(2099, 1, 1, 0, 0, 5, tzinfo=UTC)
+    exp = datetime(2099, 1, 2, tzinfo=UTC)
+    calls = []
+    real_replace = calibration_module.replace_private_text
+
+    def spy_replace(target, contents, **kwargs):
+        calls.append((target, kwargs.get("fsync_dir", False)))
+        return real_replace(target, contents, **kwargs)
+
+    monkeypatch.setattr(calibration_module, "replace_private_text", spy_replace)
+    verify_durable_calibration_expiry(path, "a" * 64, exp, now_utc=t1)
+    assert calls == [(sidecar, True)]
+    before = sidecar.read_text(encoding="utf-8")
+
+    def fail_os_replace(src, dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_os_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        verify_durable_calibration_expiry(path, "a" * 64, exp, now_utc=t2)
+    assert sidecar.read_text(encoding="utf-8") == before
