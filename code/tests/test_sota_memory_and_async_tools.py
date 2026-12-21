@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import math
 import threading
 import time
 from dataclasses import replace
@@ -29,7 +28,7 @@ from desk_robot.async_tool_scheduler import (
     validate_readonly_observation_plan,
 )
 from desk_robot.config import secret
-from desk_robot.memory import MemoryStore, actr_activation
+from desk_robot.memory import MemoryStore
 from desk_robot.memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 from desk_robot.runtime import Runtime
 from fastapi import FastAPI
@@ -173,13 +172,8 @@ async def test_async_tool_scheduler_delivery_dedup_exit_and_progress():
     ) is False
 
 
-def test_semantic_consolidation_triggers_actr_and_curated_slot_lookup(tmp_path):
-    """#213: provenance-scoped semantic consolidation, triggers, ACT-R & older slot >8."""
-    assert actr_activation([10.0, 20.0]) > actr_activation([10.0])
-    assert math.isfinite(actr_activation([0.0]))
-    with pytest.raises(ValueError):
-        actr_activation([])
-
+def test_semantic_consolidation_triggers_and_curated_slot_lookup(tmp_path):
+    """#213: provenance-scoped consolidation, invalidation, and older curated facts."""
     store = MemoryStore(tmp_path / "mem", ["robot-01", "robot-02"])
     store.remember(
         "robot-01",

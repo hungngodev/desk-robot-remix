@@ -248,18 +248,6 @@ class SemanticFact:
     superseded_by: str | None = None
 
 
-def actr_activation(ages_s: list[float] | tuple[float, ...], *, decay: float = 0.5) -> float:
-    """Compute ACT-R base-level activation ln(sum(age_i^-d)) over distinct observations."""
-    if not ages_s or type(decay) not in (int, float) or not 0 < decay < 2:
-        raise ValueError("Nonempty observations and valid decay rate required")
-    total = 0.0
-    for age in ages_s:
-        if type(age) not in (int, float) or not math.isfinite(age) or age < 0:
-            raise ValueError("Observation ages must be finite and non-negative")
-        total += max(float(age), 1e-3) ** (-float(decay))
-    return math.log(total)
-
-
 _INVALID_MEMORY_CHARACTER = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
