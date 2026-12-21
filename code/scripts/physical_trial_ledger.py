@@ -221,6 +221,10 @@ def load_current_run_selector(
         zero_attempt = entry.get("zero_attempt_archive", False)
         if type(zero_attempt) is not bool:
             raise ValueError("Current-run selector zero_attempt_archive must be a boolean")
+        if zero_attempt and arch_manifest is not None:
+            state = arch_manifest.get("acceptance_state")
+            if isinstance(state, str) and state.strip() == "bench_passed":
+                raise ValueError("A zero-attempt A5 archive cannot have a bench_passed manifest")
         archived_runs.append({
             "run_id": entry["run_id"],
             "assembly_id": entry["assembly_id"],
