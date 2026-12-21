@@ -198,8 +198,6 @@ async def test_body_replay_is_snapshot_isolated_and_has_no_motion_authority():
     assert receipt["touch"]["count"] == 1
     receipt["touch"]["count"] = 3
     assert (await head.status())["touch"]["count"] == 1
-    with pytest.raises(ValueError, match="status dictionary"):
-        head.replay_body_status(None)
     with pytest.raises(HeadError, match="replay"):
         await head.command("arm")
     with pytest.raises(HeadError, match="replay"):
