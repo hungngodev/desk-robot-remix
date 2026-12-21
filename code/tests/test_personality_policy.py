@@ -202,6 +202,20 @@ def test_power_and_humidity_claims_still_require_matching_receipt(claim):
     assert proactive_battery_claim_violates_receipt(claim, None)
 
 
+def test_percentage_paired_with_voltage_requires_matching_soc_receipt():
+    receipt = {
+        "source": "authenticated_wroom_read_only_aux_status",
+        "data": {"fuel_gauge": {"soc_centi": 7850, "cell_mv": 3980}},
+    }
+    assert proactive_battery_claim_violates_receipt(
+        "About 60 percent at 3.98 volts.", receipt,
+    )
+    assert proactive_battery_claim_violates_receipt("60% at 3.98 V.", receipt)
+    assert not proactive_battery_claim_violates_receipt(
+        "About 78.5 percent at 3.98 volts.", receipt,
+    )
+
+
 @pytest.mark.parametrize("text,blocked", [
     ("Stepping carefully around the desk edge.", True),
     ("I'm moving forward now.", True),

@@ -12,7 +12,8 @@ PersonalityProfile = Literal["balanced", "calm", "curious", "dramatic"]
 
 _POWER_TERM_RE = re.compile(
     r"\b(?:battery|batteries|charge|charged|charging|soc|cell|cells"
-    r"|fuel|voltage|voltages|power|gauge|juice|recharge|recharging|drained|discharged)\b",
+    r"|fuel|volt|volts|voltage|voltages|mv|millivolt|millivolts"
+    r"|power|gauge|juice|recharge|recharging|drained|discharged)\b",
     re.IGNORECASE,
 )
 _POWER_PERCENT_SUFFIX_RE = re.compile(
@@ -230,8 +231,10 @@ def proactive_battery_claim_violates_receipt(
     for pattern in (_DIGIT_PERCENT_RE, _WORD_PERCENT_RE):
         for match in pattern.finditer(normalized):
             explicit_humidity = bool(match.group(2))
-            power_context = has_power_term or bool(
-                _POWER_PERCENT_SUFFIX_RE.match(normalized, match.end())
+            power_context = (
+                has_power_term
+                or bool(voltage_claims)
+                or bool(_POWER_PERCENT_SUFFIX_RE.match(normalized, match.end()))
             )
             value = _claim_number(match)
             percent_claims.append((value, explicit_humidity, power_context))
