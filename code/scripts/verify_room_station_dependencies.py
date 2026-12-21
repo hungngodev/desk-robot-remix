@@ -22,6 +22,12 @@ def package_metadata(directory):
     return json.loads(metadata.read_text())
 
 
+def _git_package_revision(actual, version):
+    prefix = f'{version}+sha.'
+    revision = actual.removeprefix(prefix)
+    return revision if actual.startswith(prefix) and len(revision) >= 7 else None
+
+
 def verify_xiao_toolchain(core_directory, target):
     """Check installed source pins and the reviewed board/peripheral definitions."""
     def find_package(storage, name, version, uri=None):
@@ -37,10 +43,8 @@ def verify_xiao_toolchain(core_directory, target):
             if uri is None:
                 correct = actual == version and spec.get('owner') == 'platformio'
             else:
-                prefix = f'{version}+sha.'
-                revision = actual.removeprefix(prefix)
-                correct = (actual.startswith(prefix) and len(revision) >= 7
-                           and uri.rsplit('#', 1)[1].startswith(revision))
+                revision = _git_package_revision(actual, version)
+                correct = revision is not None and uri.rsplit('#', 1)[1].startswith(revision)
             if correct:
                 matches.append(directory)
         if len(matches) != 1:
@@ -102,14 +106,9 @@ def verify_inventory(directory, lock):
         pinned = expected[name]
         if isinstance(pinned, dict):
             uri = f"git+{pinned['url']}#{pinned['commit']}"
-            prefix = f"{pinned['version']}+sha."
-            version = item['version']
-            revision = version.removeprefix(prefix)
-            if (item.get('spec') or {}).get('uri') != uri or not (
-                version.startswith(prefix)
-                and len(revision) >= 7
-                and pinned['commit'].startswith(revision)
-            ):
+            revision = _git_package_revision(item['version'], pinned['version'])
+            if ((item.get('spec') or {}).get('uri') != uri
+                    or revision is None or not pinned['commit'].startswith(revision)):
                 raise ValueError(f'Incorrect Git source or revision for {name}: {item}')
         else:
             actual_owner = (item.get('spec') or {}).get('owner')
