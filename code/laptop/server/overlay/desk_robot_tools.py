@@ -24,7 +24,25 @@ try:
 except ModuleNotFoundError:
     from desk_robot.realtime_omni_protocol import coordinator_base_url
 
-from desk_robot_voice_intents import continuous_monotonic, elapsed_with_sleep
+try:
+    from desk_robot_voice_intents import continuous_monotonic, elapsed_with_sleep
+except ModuleNotFoundError:
+    from desk_robot.sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
+
+    def elapsed_with_sleep(
+        started_mono: float,
+        started_cont: float | None = None,
+        *,
+        now_mono: float | None = None,
+        now_cont: float | None = None,
+    ) -> float | None:
+        elapsed, error = validate_elapsed_with_sleep(
+            started_mono,
+            started_cont,
+            now_monotonic=now_mono,
+            now_continuous=now_cont,
+        )
+        return None if error is not None else elapsed
 
 # HTTPX timeouts bound individual network operations, not total elapsed time.
 # Keep these existing route budgets for optional tools; STOP/pickup keep

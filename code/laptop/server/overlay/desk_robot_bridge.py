@@ -11,6 +11,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -1083,6 +1084,23 @@ def stop_latency_summary() -> dict[str, object]:
     }
 
 
+def _accepted_kwargs(fn: object, **candidates: object) -> dict[str, object]:
+    """Pass only keyword arguments explicitly accepted by fn's signature."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return candidates
+    return {
+        name: value
+        for name, value in candidates.items()
+        if name in params
+        and params[name].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+
+
 async def _send_urgent_flush_stop(
     conn,
     native,
@@ -1109,9 +1127,12 @@ async def _send_urgent_flush_stop(
         urgent = getattr(native, "send_external_urgent_stop", None)
         if callable(urgent):
             await asyncio.wait_for(
-                urgent(conn, flush_generation=stop_gen, deadline=effective_deadline)
-                if "deadline" in getattr(getattr(urgent, "__code__", None), "co_varnames", ())
-                else urgent(conn),
+                urgent(
+                    conn,
+                    **_accepted_kwargs(
+                        urgent, flush_generation=stop_gen, deadline=effective_deadline,
+                    ),
+                ),
                 timeout=remaining,
             )
             sent_at = time.monotonic()
@@ -1847,12 +1868,9 @@ async def _handle_interrupt(request):
                     None,
                 )
                 if callable(action):
-                    varnames = getattr(getattr(action, "__code__", None), "co_varnames", ())
-                    kwargs = {}
-                    if "flush_generation" in varnames:
-                        kwargs["flush_generation"] = flush_gen
-                    if "deadline" in varnames:
-                        kwargs["deadline"] = deadline
+                    kwargs = _accepted_kwargs(
+                        action, flush_generation=flush_gen, deadline=deadline,
+                    )
                     stopped_native = await action(connection, **kwargs) is True
         except Exception as exc:
             # An unavailable native module, broken model connection or
