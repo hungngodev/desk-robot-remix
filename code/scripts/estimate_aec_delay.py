@@ -24,30 +24,28 @@ MIN_SIGNAL_RMS = 1e-4
 
 def read_wav(path: Path) -> tuple[np.ndarray, int]:
     try:
-        return _read_pcm_wav(path)
+        if not path.is_file() or path.stat().st_size > 12_000_000:
+            raise ValueError("WAV file missing or too large")
+        with wave.open(str(path), "rb") as file:
+            rate = file.getframerate()
+            count = file.getnframes()
+            if (file.getnchannels() != 1 or file.getsampwidth() != 2
+                    or rate not in (16000, 24000, 32000)
+                    or not rate // 50 <= count <= 10 * rate):
+                raise ValueError(
+                    "WAV needs mono PCM16 at 16, 24 or 32 kHz, from 20 ms to ten seconds"
+                )
+            # wave rounds an odd data-chunk byte count down to whole frames.
+            # Read one extra frame to detect a trailing incomplete PCM16 sample.
+            pcm = file.readframes(count + 1)
+            if len(pcm) < 2 * count:
+                raise ValueError("WAV file truncated: header frame count exceeds PCM data")
+            if len(pcm) != 2 * count:
+                raise ValueError("WAV contains incomplete PCM16 sample")
+            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+        return samples / 32768, rate
     except (wave.Error, EOFError) as exc:
         raise ValueError("Invalid or incomplete WAV header") from exc
-
-
-def _read_pcm_wav(path: Path) -> tuple[np.ndarray, int]:
-    if not path.is_file() or path.stat().st_size > 12_000_000:
-        raise ValueError("WAV file missing or too large")
-    with wave.open(str(path), "rb") as file:
-        rate = file.getframerate()
-        count = file.getnframes()
-        if (file.getnchannels() != 1 or file.getsampwidth() != 2
-                or rate not in (16000, 24000, 32000)
-                or not rate // 50 <= count <= 10 * rate):
-            raise ValueError("WAV needs mono PCM16 at 16, 24 or 32 kHz, from 20 ms to ten seconds")
-        # wave rounds an odd data-chunk byte count down to whole frames.
-        # Read one extra frame to detect a trailing incomplete PCM16 sample.
-        pcm = file.readframes(count + 1)
-        if len(pcm) < 2 * count:
-            raise ValueError("WAV file truncated: header frame count exceeds PCM data")
-        if len(pcm) != 2 * count:
-            raise ValueError("WAV contains incomplete PCM16 sample")
-        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
-    return samples / 32768, rate
 
 
 def validate_capture_report(
