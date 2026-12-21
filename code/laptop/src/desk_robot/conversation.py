@@ -285,9 +285,21 @@ class Conversation:
                     item.exception()
 
     async def _run_tracked_memory_read(self, fn, *args, **kwargs):
-        task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
-        self._track_memory_read(task)
-        return await asyncio.shield(task)
+        sem = getattr(self, "_memory_read_sem", None)
+        if sem is None:
+            sem = asyncio.Semaphore(4)
+            self._memory_read_sem = sem
+        pending = getattr(self, "_memory_read_pending", 0)
+        if pending >= 16:
+            raise RuntimeError("Memory read admission capacity reached")
+        self._memory_read_pending = pending + 1
+        try:
+            async with sem:
+                task = asyncio.create_task(asyncio.to_thread(fn, *args, **kwargs))
+                self._track_memory_read(task)
+                return await asyncio.shield(task)
+        finally:
+            self._memory_read_pending -= 1
 
     @property
     def active(self) -> asyncio.Task | None:
@@ -1438,13 +1450,11 @@ class Conversation:
                             self.histories.pop(robot.id, None)
                         if robot.id in attention_tokens:
                             try:
-                                if revoked:
-                                    attention.clear(robot.id)
-                                else:
-                                    attention.finish_topic(
-                                        robot.id, attention_tokens[robot.id],
-                                        time.monotonic(), interrupted=outcome != "completed",
-                                    )
+                                attention.finish_topic(
+                                    robot.id, attention_tokens[robot.id],
+                                    time.monotonic(),
+                                    interrupted=revoked or outcome != "completed",
+                                )
                             except (KeyError, ValueError):
                                 # Optional context failure is not speaker
                                 # delivery failure and must not mask an abort.

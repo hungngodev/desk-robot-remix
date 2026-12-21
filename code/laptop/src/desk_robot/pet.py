@@ -6418,7 +6418,22 @@ class PetController:
         if is_battery_trigger:
             fields["battery_low"] = True
             fields["charge_state"] = "low"
+        source_boot: int | None = None
+        acquisition_id: int | str = generation
+        field_expires_at = offered_at + self.max_observation_age
         if isinstance(fresh_receipt, Mapping):
+            raw_boot = fresh_receipt.get("source_boot")
+            if type(raw_boot) is int and raw_boot > 0:
+                source_boot = raw_boot
+            raw_acq = fresh_receipt.get("acquisition_id")
+            if type(raw_acq) in (int, str) and raw_acq not in ("",):
+                acquisition_id = raw_acq
+            raw_acq_at = fresh_receipt.get("acquired_at")
+            if type(raw_acq_at) in (int, float) and raw_acq_at <= offered_at:
+                acquired_at = float(raw_acq_at)
+            raw_exp = fresh_receipt.get("expires_at")
+            if type(raw_exp) in (int, float) and raw_exp >= acquired_at:
+                field_expires_at = min(field_expires_at, float(raw_exp))
             data = fresh_receipt.get("data")
             if isinstance(data, Mapping):
                 battery = data.get("battery")
@@ -6437,15 +6452,15 @@ class PetController:
             return None
         return EvidenceClaimGrant(
             robot_id=robot_id,
-            evidence_id=f"proactive:{robot_id}:{generation}",
+            evidence_id=f"proactive:{robot_id}:{acquisition_id}",
             kind=kind,
-            source_boot=None,
-            acquisition_id=generation,
+            source_boot=source_boot,
+            acquisition_id=acquisition_id,
             acquired_at=acquired_at,
-            field_expires_at=offered_at + self.max_observation_age,
+            field_expires_at=field_expires_at,
             consent_epoch=self.settings.camera_consent_generation,
             logical_turn_id=generation,
-            qualified=is_battery_trigger,
+            qualified=is_battery_trigger or bool(fields.get("qualified") is True),
             measured_fields=fields,
         )
 

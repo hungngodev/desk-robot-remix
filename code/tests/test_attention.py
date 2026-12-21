@@ -192,7 +192,7 @@ def test_confirmed_safety_fault_outweighs_optional_attention_in_small_budget(mon
     transcript = ledger.timeline("pet", 35)
     current_fault = {
         "channel": "sensor", "kind": "safety_fault",
-        "source": "wroom_event", "content": None,
+        "source": "wroom_event", "age_ms": 0, "content": None,
         "physical_action_verified": False,
     }
     context = compose_brain_context([], [], [*transcript, current_fault])

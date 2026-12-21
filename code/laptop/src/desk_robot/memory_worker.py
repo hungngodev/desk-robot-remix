@@ -208,7 +208,6 @@ class MemoryAdmissionController:
                 and 0.0 <= now - existing.observed_at <= self._coalesce_max_age_s
                 and observed_at >= existing.observed_at
             ):
-                existing.observed_at = observed_at
                 existing.pending_write = write
                 self.coalesced_optional_count += 1
                 return MemoryCommitReceipt(
@@ -239,7 +238,7 @@ class MemoryAdmissionController:
             try:
                 OptionalMemoryWriter._execute(write)
                 if slot is not None:
-                    while True:
+                    for _ in range(8):
                         with self._lock:
                             next_write = slot.pending_write
                             if next_write is None:
@@ -355,13 +354,13 @@ class MemoryAdmissionController:
                 )
             with self._lock:
                 self._pending_futures.discard(done)
-                self._required_receipts[req_key] = receipt
-                while len(self._required_receipts) > 256:
-                    oldest = next(iter(self._required_receipts))
-                    del self._required_receipts[oldest]
-                self._required_futures.pop(req_key, None)
                 if receipt.committed:
+                    self._required_receipts[req_key] = receipt
+                    while len(self._required_receipts) > 256:
+                        oldest = next(iter(self._required_receipts))
+                        del self._required_receipts[oldest]
                     self.committed_required_count += 1
+                self._required_futures.pop(req_key, None)
             self._required_slots.release()
             loop.call_soon_threadsafe(
                 lambda: wait_fut.set_result(receipt) if not wait_fut.done() else None
@@ -394,16 +393,20 @@ class MemoryAdmissionController:
             if extra_drain is not None:
                 await extra_drain()
 
+        drain_task = asyncio.create_task(_drain_all())
+        self._active_drain_task = drain_task
         if timeout_s is None:
-            await asyncio.shield(_drain_all())
+            await asyncio.shield(drain_task)
             return not self.has_pending()
         try:
-            await asyncio.wait_for(asyncio.shield(_drain_all()), timeout=timeout_s)
+            await asyncio.wait_for(asyncio.shield(drain_task), timeout=timeout_s)
         except asyncio.TimeoutError:
             return False
         return not self.has_pending()
 
     def close(self) -> None:
+        with self._lock:
+            self._sealed = True
         self._optional_executor.shutdown(wait=True)
         self._required_executor.shutdown(wait=True)
 

@@ -360,10 +360,10 @@ def _fresh_valid_safety_fault(item: object) -> bool:
             or channel != "sensor" or kind != "safety_fault"):
         return False
     source = item.get("source")
-    if source is not None and (type(source) is not str or source != "wroom_event"):
+    if type(source) is not str or source != "wroom_event":
         return False
     age = item.get("age_ms")
-    return age is None or (type(age) is int and 0 <= age <= 8000)
+    return type(age) is int and 0 <= age <= 8000
 
 
 def _valid_host_stop_entry(item: object) -> bool:
@@ -597,7 +597,7 @@ def _sensor_cue(item: dict, kind: str, tap_order: str) -> str:
         detail = item.get("fault_detail")
         cause = (
             f" ({detail})"
-            if (item.get("source") in (None, "wroom_event")
+            if (item.get("source") == "wroom_event"
                 and isinstance(detail, str)
                 and re.fullmatch(r"[a-z0-9_]{1,64}", detail))
             else ""

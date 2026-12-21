@@ -1018,6 +1018,8 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
     from desk_robot.simulator import SimulatedSpeaker
 
     fleet.memory_dir = tmp_path / "mem"
+    fleet.mode = "hardware"
+    fleet.voice_vision_tools_enabled = True
     app = create_app(fleet)
     async with (
         app.router.lifespan_context(app),
@@ -1027,9 +1029,11 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
         ) as client,
     ):
         rt = app.state.runtime
+        rt.coordinator.shutdown_stop_failures = {}
+        from unittest.mock import AsyncMock
+
+        rt.coordinator.close = AsyncMock()
         settings = rt.settings
-        settings.mode = "hardware"
-        settings.voice_vision_tools_enabled = True
         consent_gen = settings.camera_consent_generation
         rt._voice_turn_generations = {"robot-01": 1}
         pet = rt.pet
@@ -1338,6 +1342,10 @@ async def _run_drx3218_schedule(
         ) as client,
     ):
         rt = app.state.runtime
+        rt.coordinator.shutdown_stop_failures = {}
+        from unittest.mock import AsyncMock
+
+        rt.coordinator.close = AsyncMock()
         settings = rt.settings
         settings.mode = "hardware"
         settings.voice_vision_tools_enabled = True
@@ -2008,3 +2016,102 @@ async def test_drx3218_pet_cross_loop_persist_and_close_regression(fleet, tmp_pa
     assert cooldown_file.is_file()
     persisted = json_mod.loads(cooldown_file.read_text(encoding="utf-8"))
     assert "group_last_spoken_wall" in persisted
+
+
+@pytest.mark.asyncio
+async def test_wave7b_memory_conv_brain_regressions(tmp_path):
+    """Compact regressions for #270, #332, #380, #820, #955, #980, and #1085."""
+    from types import MappingProxyType, SimpleNamespace
+
+    from desk_robot.api_memory_routes import _filter_voice_cues
+    from desk_robot.brain_arbiter import EvidenceClaimGrant, claim_grant_allows
+    from desk_robot.brain_context import _fresh_valid_safety_fault
+    from desk_robot.memory import FICTIONAL_MEMORY_KINDS, MemoryStore
+    from desk_robot.memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
+    from desk_robot.proactive_brain import proactive_memory_recall_receipt
+
+    # Zero-compat: only canonical fictional_dream remains.
+    assert FICTIONAL_MEMORY_KINDS == ("fictional_dream",)
+
+    # #270: EvidenceClaimGrant snapshots measured_fields immutably and rejects bad boot/id.
+    raw_fields = {"percent": 50}
+    grant = EvidenceClaimGrant(
+        robot_id="robot-01", evidence_id="ev-1", kind="status", source_boot=1,
+        acquisition_id="acq-1", acquired_at=10.0, field_expires_at=20.0,
+        consent_epoch=1, logical_turn_id=2, qualified=True, measured_fields=raw_fields,
+    )
+    assert isinstance(grant.measured_fields, MappingProxyType)
+    raw_fields["percent"] = 99
+    assert grant.measured_fields["percent"] == 50
+    assert claim_grant_allows(
+        grant, robot_id="robot-01", now=15.0, consent_epoch=1, logical_turn_id=2,
+    ) is True
+    bad_grant = EvidenceClaimGrant(
+        robot_id="robot-01", evidence_id="ev-1", kind="status", source_boot=0,
+        acquisition_id="acq-1", acquired_at=10.0, field_expires_at=20.0,
+        consent_epoch=1, logical_turn_id=2, qualified=True, measured_fields={},
+    )
+    assert claim_grant_allows(
+        bad_grant, robot_id="robot-01", now=15.0, consent_epoch=1, logical_turn_id=2,
+    ) is False
+
+    # #980: safety_fault requires source=="wroom_event" and int age_ms 0..8000.
+    assert _fresh_valid_safety_fault({"channel": "sensor", "kind": "safety_fault"}) is False
+    assert _fresh_valid_safety_fault({
+        "channel": "sensor", "kind": "safety_fault", "source": "wroom_event",
+    }) is False
+    assert _fresh_valid_safety_fault({
+        "channel": "sensor", "kind": "safety_fault", "source": "wroom_event", "age_ms": 100,
+    }) is True
+
+    # #1085: mutable robot_ids list is snapshotted once before DB initialization.
+    ids = ["robot-01"]
+    store = MemoryStore(tmp_path / "mem", ids)
+    ids.append("robot-02")
+    assert store.robot_ids == frozenset({"robot-01"})
+
+    # #820: core_fact_mutations enforces 4096-row cap.
+    with store._connect("robot-01") as db:
+        db.executemany(
+            "INSERT INTO core_fact_mutations(slot, generation) VALUES (?, 1)",
+            [(f"s_{i}",) for i in range(4096)],
+        )
+        with pytest.raises(ValueError, match="ledger capacity reached"):
+            store._advance_core_mutation(db, "overflow_slot")
+
+    # #332: pending memory mutation aborts proactive recall before read.
+    owner = SimpleNamespace(
+        memory=store,
+        settings=SimpleNamespace(
+            mode="simulation", voice_memory_tools_enabled=True,
+            voice_memory_consent_generation=0, fleet_text_sharing_enabled=False,
+            fleet_sharing_consent_generation=0,
+        ),
+        conversation=SimpleNamespace(_private_memory_generation={"robot-01": 0}),
+        _has_pending_memory_mutations=lambda rid: rid == "robot-01",
+    )
+    with pytest.raises(RuntimeError, match="mutation in progress"):
+        await proactive_memory_recall_receipt(owner, "robot-01")
+
+    # #380: close() seals admission immediately.
+    adm = MemoryAdmissionController()
+    adm.close()
+    with pytest.raises(MemoryWriteBackpressure, match="sealed"):
+        await adm.submit_optional(
+            request_id="req-1", robot_id="robot-01", source="mac", kind="status",
+            consent_epoch=0, observed_at=0.0, write=lambda: None,
+        )
+
+    # #955: _filter_voice_cues accepts voice_turn_generations & robot_id cleanly.
+    s_cfg = SimpleNamespace(
+        camera_consent_generation=0, voice_vision_tools_enabled=True,
+        camera_consent_started_at=0.0, room_station_context_enabled=False,
+        room_station_consent_generation=0,
+    )
+    v_grant = SimpleNamespace(
+        camera_consent_gen_at_start=0, vision_at_start=True,
+        room_at_start=False, room_consent_gen_at_start=0,
+    )
+    assert _filter_voice_cues(
+        s_cfg, v_grant, ([], [], []), voice_turn_generations={"robot-01": 3}, robot_id="robot-01",
+    ) == ([], [], [])

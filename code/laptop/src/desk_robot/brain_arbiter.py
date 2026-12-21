@@ -670,6 +670,11 @@ class EvidenceClaimGrant:
     qualified: bool
     measured_fields: Mapping[str, object] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        from types import MappingProxyType
+
+        object.__setattr__(self, "measured_fields", MappingProxyType(dict(self.measured_fields)))
+
 
 def claim_grant_allows(
     grant: EvidenceClaimGrant | None,
@@ -691,6 +696,10 @@ def claim_grant_allows(
         return False
     if (
         grant.robot_id != robot_id
+        or not grant.evidence_id
+        or grant.acquisition_id in (None, "")
+        or (grant.source_boot is not None
+            and (type(grant.source_boot) is not int or grant.source_boot <= 0))
         or grant.consent_epoch != consent_epoch
         or grant.logical_turn_id != logical_turn_id
         or not grant.acquired_at <= now <= grant.field_expires_at

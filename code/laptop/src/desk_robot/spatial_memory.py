@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING
 
 from .memory import FICTIONAL_MEMORY_KINDS
 
+_FICTIONAL_MARKS = ",".join("?" for _ in FICTIONAL_MEMORY_KINDS)
+
 if TYPE_CHECKING:
     from .memory import MemoryStore
 
@@ -161,7 +163,7 @@ class SpatialMemory:
         with self.memory._connect(robot_id) as db:
             db.execute("BEGIN IMMEDIATE")
             episode = db.execute(
-                """SELECT m.source_robot, m.witnessed, m.observed_at,
+                f"""SELECT m.source_robot, m.witnessed, m.observed_at,
                           p.device_boot, p.device_frame, p.device_complete_us,
                           COALESCE(e.generation,0), p.mac_received_at
                    FROM memories AS m
@@ -172,7 +174,7 @@ class SpatialMemory:
                      AND p.mac_received_at <= p.interpreted_at
                      AND p.interpreted_at < 1e12
                    LEFT JOIN episode_mutations AS e ON e.event_id=m.event_id
-                   WHERE m.event_id=? AND m.kind NOT IN (?,?)
+                   WHERE m.event_id=? AND m.kind NOT IN ({_FICTIONAL_MARKS})
                    AND typeof(m.observed_at) IN ('integer','real')
                    AND m.observed_at >= 0 AND m.observed_at < 1e12""",
                 (event_id, *FICTIONAL_MEMORY_KINDS),
@@ -261,7 +263,7 @@ class SpatialMemory:
             _validate_camera_tuple(current_camera)
         with self.memory._connect(robot_id) as db:
             row = db.execute(
-                """SELECT s.event_id,s.object_key,s.observed_at,s.body_boot,
+                f"""SELECT s.event_id,s.object_key,s.observed_at,s.body_boot,
                           s.origin_id,s.pose_seq,s.pose_sample_us,s.camera_boot,
                           s.camera_seq,s.camera_complete_us,s.calibration_id,
                           s.x_mm,s.y_mm,s.yaw_mrad,s.uncertainty_mm,
@@ -276,7 +278,7 @@ class SpatialMemory:
                      AND p.interpreted_at < 1e12
                    LEFT JOIN episode_mutations AS e ON e.event_id=m.event_id
                    WHERE s.object_key=? AND m.source_robot=? AND m.witnessed=1
-                   AND m.kind NOT IN (?,?)
+                   AND m.kind NOT IN ({_FICTIONAL_MARKS})
                    AND typeof(m.observed_at) IN ('integer','real')
                    AND m.observed_at >= 0 AND m.observed_at < 1e12
                    AND COALESCE(e.generation,0)=0
@@ -358,7 +360,7 @@ class SpatialMemory:
             _validate_camera_tuple(current_camera)
         with self.memory._connect(robot_id) as db:
             row = db.execute(
-                """SELECT s.event_id,s.object_key,s.observed_at,s.body_boot,
+                f"""SELECT s.event_id,s.object_key,s.observed_at,s.body_boot,
                           s.origin_id,s.pose_seq,s.pose_sample_us,s.camera_boot,
                           s.camera_seq,s.camera_complete_us,s.calibration_id,
                           s.x_mm,s.y_mm,s.yaw_mrad,s.uncertainty_mm,
@@ -373,7 +375,7 @@ class SpatialMemory:
                      AND p.interpreted_at < 1e12
                    LEFT JOIN episode_mutations AS e ON e.event_id=m.event_id
                    WHERE s.object_key=? AND m.source_robot=? AND m.witnessed=1
-                   AND m.kind NOT IN (?,?)
+                   AND m.kind NOT IN ({_FICTIONAL_MARKS})
                    AND typeof(m.observed_at) IN ('integer','real')
                    AND m.observed_at >= 0 AND m.observed_at < 1e12
                    AND COALESCE(e.generation,0)=0
