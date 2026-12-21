@@ -343,3 +343,15 @@ class LiveTurns:
             return False
         self._pending_observation = None
         return True
+
+    def observation_is_current_and_fresh(
+        self, request: ObservationRequest, *, now: float,
+    ) -> bool:
+        """Pure recheck for post-flush freshness and epoch currency."""
+        now = _seconds(now)
+        if not isinstance(request, ObservationRequest):
+            return False
+        if not self.is_current(request.flush.epoch):
+            return False
+        age = now - request.captured_at
+        return 0.0 <= age <= self.frame_max_age
