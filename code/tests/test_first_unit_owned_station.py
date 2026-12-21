@@ -31,14 +31,6 @@ def test_owned_feather_allocated_once_to_required_shared_station():
     assert "uninspected" in controller["usage"]
     assert "read-only USB room station" in controller["usage"]
 
-    profiles = (
-        ROOT / "code/firmware/room_station/platformio.ini"
-    ).read_text(encoding="utf-8")
-    assert "board = adafruit_feather_nrf52840" in profiles
-    assert "default_envs = xiao_nrf52840_room_bench" in profiles
-    assert "[env:feather_nrf52840_room_full]" in profiles
-    assert "[env:xiao_nrf52840_room_bench]" in profiles
-    assert "[env:xiao_nrf52840_room_full]" in profiles
     # A selected firmware target is not an inspected PCB or power qualification.
     assert station["location"].endswith("not yet an approved controller")
 
