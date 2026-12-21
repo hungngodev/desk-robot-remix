@@ -122,10 +122,8 @@ def verified_xiaozhi_auth_config(path: Path) -> None:
         raise ValueError("Set a private non-placeholder Xiaozhi auth_key")
 
 
-def verified_xiaozhi_fleet_tts_config(path: Path, devices: dict[str, str]) -> None:
-    """Reject cloud streaming TTS profiles when mapped fleet devices are configured."""
-    if not devices:
-        return
+def verified_xiaozhi_fleet_tts_config(path: Path) -> None:
+    """Reject cloud streaming TTS profiles for the configured fleet."""
     try:
         config = yaml.safe_load(read_private_text(path))
     except (OSError, UnicodeError, yaml.YAMLError):
@@ -244,7 +242,7 @@ def main() -> None:
         p.error("Create data/.config.yaml using config/xiaozhi.local.example.yaml first")
     try:
         verified_xiaozhi_auth_config(local_config)
-        verified_xiaozhi_fleet_tts_config(local_config, mapping)
+        verified_xiaozhi_fleet_tts_config(local_config)
         from install_overlay import verify_installed_overlay
 
         verify_installed_overlay(
