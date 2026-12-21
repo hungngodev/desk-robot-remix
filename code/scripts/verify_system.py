@@ -419,7 +419,8 @@ def main() -> int:
     checkout_before = source_snapshot()
     # A workspace or remote environment failing before pytest/cmake/Pio is
     # explicitly INCOMPLETE. Never manufacture a green CI result.
-    records = run_stages(steps(args.suite, args.build_dir))
+    jobs = steps(args.suite, args.build_dir)
+    records = run_stages(jobs)
     checkout_after = source_snapshot()
     clean_same_commit = (
         checkout_before["sha"] is not None
@@ -433,8 +434,9 @@ def main() -> int:
         "checkout_after": checkout_after,
         "same_commit_clean_checkout": clean_same_commit,
         "suite": args.suite, "stages": records,
-        "source_suite_pass": bool(records) and len(records) == len(steps(
-            args.suite, args.build_dir)) and all(r["pass"] for r in records),
+        "source_suite_pass": (
+            bool(records) and len(records) == len(jobs) and all(r["pass"] for r in records)
+        ),
         "physical_hardware_verified": False,
         # Seeed XIAO ESP32S3 Sense SD connector shares GPIO7/8/9 with
         # selected speaker and optional RGB. A firmware build cannot prove
