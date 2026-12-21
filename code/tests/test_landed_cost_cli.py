@@ -334,6 +334,21 @@ def test_evaluation_cli_classifies_selected_vs_historical_wrong_seller_and_paire
     )
     assert wrong_data["selected_for_active_evaluation"] is False
 
+    bad_url = json.loads(json.dumps(selected))
+    bad_url["costs"]["lines"][1]["stock_evidence_url"] = (
+        "https://www.sparkfun.com:8443/"
+        "sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html?variant=other"
+    )
+    bad_url_path = tmp_path / "bad-url.json"
+    bad_url_path.write_text(json.dumps(bad_url), encoding="utf-8")
+    bad_url_data = json.loads(
+        run_cost("--evidence", str(bad_url_path), "--format", "landed-cost-json").stdout
+    )
+    assert bad_url_data["evaluation_identity_disposition"] == (
+        "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY"
+    )
+    assert bad_url_data["selected_for_active_evaluation"] is False
+
     paired = json.loads(json.dumps(selected))
     paired["costs"]["lines"][1]["quantity_packages"] = 2
     paired_path = tmp_path / "paired.json"

@@ -1320,7 +1320,12 @@ def first_robot_order_review(
                             else part["quantity_per_room"], ident)
             optional = (scope == "station" and ident in CONDITIONAL_ROOM_PER_STATION
                         and part.get("purchase_status") == "conditional_optional")
-            if optional:
+            rgb_disabled = (
+                scope == "robot"
+                and ident in RGB_PAIRED_ROLES
+                and report.get("rgb_enabled") is False
+            )
+            if optional or rgb_disabled:
                 target = 0
             metadata = _order_review_metadata(part)
             binding = metadata.get("selected_linked_decision")
@@ -1353,6 +1358,10 @@ def first_robot_order_review(
                 source["sourcing_blockers"] = []
             if optional:
                 source["order_review_status"] = "DEFERRED_OPTIONAL"
+            elif rgb_disabled:
+                source["order_review_status"] = "DISABLED_PAIRED_RGB_NOT_ORDERED"
+                source["sourcing_blockers"] = []
+                available = 0
             if ident == "encoder_magnets":
                 magnet_alloc = resolve_encoder_magnet_positions(
                     part, position_fits=magnet_position_fits,
@@ -1480,6 +1489,7 @@ def first_robot_order_review(
         "source": "full-feature-plan.json order_review metadata; existing pilot references only",
         "reviewed_on": contract["reviewed_on"],
         "selected_motor_variant_for_order_review": "stepper", "fuel_gauge_count": 1,
+        "rgb_enabled": report.get("rgb_enabled", True),
         "prototype_cap_usd": f"{PROTOTYPE_CAP_CENTS / 100:.2f}",
         "budget_change_approved": contract["budget_change_approved"],
         "complete_robot_purchase_approved": False,
@@ -2414,6 +2424,31 @@ def pilot_supplier_cart(report: dict) -> dict:
 
 
 
+def _canonical_listing_url(raw: object) -> tuple[str, str, int, str] | None:
+    """Normalize a strict http(s) listing URL without userinfo, query, fragment or backslash."""
+    if not isinstance(raw, str) or "\\" in raw:
+        return None
+    try:
+        parts = urlsplit(raw.strip())
+    except ValueError:
+        return None
+    if (parts.scheme not in ("http", "https")
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment):
+        return None
+    default_port = 443 if parts.scheme.lower() == "https" else 80
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    effective_port = default_port if port is None else port
+    path = parts.path.rstrip("/") or "/"
+    return (parts.scheme.lower(), parts.hostname.lower(), effective_port, path)
+
+
 def pilot_landed_cost(report: dict, evidence: dict) -> dict:
     """Price ALL exact pilot samples, not the separate ToF evaluation scope.
 
@@ -2452,6 +2487,7 @@ def pilot_landed_cost(report: dict, evidence: dict) -> dict:
     cost["full_first_robot_purchase_approved"] = False
     cost["motor_or_lithium_charge_authorized"] = False
     problems = []
+    today = date.today()
     if claimed.get("scope") != "pilot_samples":
         problems.append("Missing distinct pilot_samples quote scope")
     lines = claimed.get("lines")
@@ -2470,30 +2506,8 @@ def pilot_landed_cost(report: dict, evidence: dict) -> dict:
                 continue
             seen.add(role)
             stock_url = item.get("stock_evidence_url")
-            def _canonical_url(raw: object) -> tuple[str, str, int, str] | None:
-                if not isinstance(raw, str) or "\\" in raw:
-                    return None
-                try:
-                    parts = urlsplit(raw.strip())
-                except ValueError:
-                    return None
-                if (parts.scheme not in ("http", "https")
-                        or not parts.hostname
-                        or parts.username is not None
-                        or parts.password is not None
-                        or parts.query
-                        or parts.fragment):
-                    return None
-                default_port = 443 if parts.scheme.lower() == "https" else 80
-                try:
-                    port = parts.port
-                except ValueError:
-                    return None
-                effective_port = default_port if port is None else port
-                path = parts.path.rstrip("/") or "/"
-                return (parts.scheme.lower(), parts.hostname.lower(), effective_port, path)
-            stock_key = _canonical_url(stock_url)
-            expected_key = _canonical_url(selected["product_url"])
+            stock_key = _canonical_listing_url(stock_url)
+            expected_key = _canonical_listing_url(selected["product_url"])
             if (item.get("sku") != selected["sku"]
                     or item.get("seller") != selected["checkout_seller_candidate"]
                     or stock_key is None
@@ -2518,7 +2532,7 @@ def pilot_landed_cost(report: dict, evidence: dict) -> dict:
                         parsed_date = date.fromisoformat(reviewed_on)
                         valid_date = (
                             parsed_date.isoformat() == reviewed_on
-                            and parsed_date <= date.today()
+                            and parsed_date <= today
                         )
                     except ValueError:
                         valid_date = False
@@ -3714,19 +3728,10 @@ def _evaluation_identity_assessment(values: dict, required: dict) -> dict:
             if selected_source is not None else None
         )
         stock_ok = False
-        if selected_source is not None and isinstance(stock_url, str):
-            try:
-                stock_parts = urlsplit(stock_url.strip())
-                expected_parts = urlsplit(selected_source[3])
-                stock_ok = (
-                    stock_parts.scheme.lower() == expected_parts.scheme.lower()
-                    and (stock_parts.hostname or "").lower()
-                    == (expected_parts.hostname or "").lower()
-                    and (stock_parts.path.rstrip("/") or "/")
-                    == (expected_parts.path.rstrip("/") or "/")
-                )
-            except ValueError:
-                stock_ok = False
+        if selected_source is not None:
+            stock_key = _canonical_listing_url(stock_url)
+            expected_key = _canonical_listing_url(selected_source[3])
+            stock_ok = stock_key is not None and stock_key == expected_key
         if (
             selected_source is not None
             and sku == selected_source[2]

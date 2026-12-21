@@ -748,3 +748,28 @@ def test_actuator_reset_bias_profile_separation_and_bumper_non_substitution():
     assert dc_bias["first_unit_bias_count"] == 7
     assert dc_bias["fleet_bias_count"] == 35
     assert dc_bias["bumper_pullup_separate_from_actuator_bias"] is True
+
+
+def test_order_review_excludes_paired_rgb_lines_when_rgb_disabled():
+    """#505: reviewed disabled RGB removes robot:rgb ($1.50) and robot:logic_level ($0.12)."""
+    source = plan()
+    receipt_ok = {
+        "result": "pass",
+        "evidence_url": "https://example.org/rgb-disabled-review",
+        "tested_on": "2026-12-04",
+        "reviewer": "alice",
+    }
+    report = release.generate(source, {"system": {"rgb_feature_disposition": {
+        "enabled": False, "reviewed": True, "receipt": receipt_ok,
+        "excluded_roles": ["rgb", "logic_level"],
+    }}})
+    disabled_review = release.first_robot_order_review(source, report)
+    assert disabled_review["rgb_enabled"] is False
+    by_id = {row["id"]: row for row in disabled_review["roles"]}
+    for ident in ("rgb", "logic_level"):
+        assert by_id[ident]["required_first_unit_quantity"] == 0
+        assert by_id[ident]["new_purchase_quantity_if_reported_stock_works"] == 0
+        assert by_id[ident]["order_review_status"] == "DISABLED_PAIRED_RGB_NOT_ORDERED"
+    line_ids = {line["id"] for line in disabled_review["priced_purchase_lines"]}
+    assert "rgb" not in line_ids and "logic_level" not in line_ids
+    assert disabled_review["listed_priced_partial_subtotal_usd"] == "231.73"
