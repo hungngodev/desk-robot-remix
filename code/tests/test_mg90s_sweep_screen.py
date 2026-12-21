@@ -170,3 +170,27 @@ def test_nonfinite_geometry_never_returns_receipt(tmp_path, number):
     assert result.returncode == 2
     assert result.stdout == ""
     assert "HOLD" in result.stderr
+
+
+def test_sweep_bounds_encloses_60_to_120_tangency_outward():
+    # At 60..120 deg with pivot=(0,0), reach=10, margin=0.5, upper Y = 10.5 and X in [-5.5, 5.5].
+    low, high = sweep_bounds((0, 0), 10, 60, 120, (0, 2), 0.5)
+    assert low[0] <= -5.5 and high[0] >= 5.5
+    assert high[1] >= 10.5
+    keepouts = {f"tof_{i}": [[100, 100, 100], [101, 101, 101]] for i in range(8)}
+    keepouts["battery_cover"] = [[-5.5, 10.5, 0], [5.5, 12.0, 2]]
+    assert overlapping_keepouts((low, high), keepouts) == ("battery_cover",)
+
+
+def test_oversized_and_deeply_nested_records_hold_exit_2(tmp_path):
+    big = tmp_path / "big.json"
+    big.write_bytes(b" " * (MODULE["MAX_RECORD_BYTES"] + 1))
+    res = subprocess.run([sys.executable, str(SOURCE), str(big)],
+                         capture_output=True, text=True, check=False)
+    assert res.returncode == 2 and "HOLD" in res.stderr
+
+    nested = tmp_path / "nested.json"
+    nested.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    res = subprocess.run([sys.executable, str(SOURCE), str(nested)],
+                         capture_output=True, text=True, check=False)
+    assert res.returncode == 2 and "HOLD" in res.stderr
