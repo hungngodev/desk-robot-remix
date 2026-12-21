@@ -22,6 +22,7 @@ def _settings(**overrides):
         "robots": [SimpleNamespace(id="pet", motion_enabled=False, calibration=None)],
         "room_station_enabled": False,
         "room_station_port": None,
+        "trials_file": Path("physical-trials.csv"),
         **overrides,
     })
 
@@ -48,13 +49,25 @@ def test_doctor_missing_serial_has_next_action(monkeypatch, capsys, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_doctor_disabled_station_does_not_probe(monkeypatch, capsys):
+def test_doctor_disabled_station_does_not_probe(monkeypatch, capsys, tmp_path):
     def unexpected_probe(port):
         pytest.fail("Disabled room station must not be probed")
 
     monkeypatch.setattr(cli, "require_local_serial_device", unexpected_probe)
-    _invoke(monkeypatch, _settings(), "doctor")
-    assert json.loads(capsys.readouterr().out)["room_station"]["status"] == "disabled"
+    trials_file = tmp_path / "physical-trials.csv"
+    settings = _settings(trials_file=trials_file)
+    _invoke(monkeypatch, settings, "doctor")
+    missing = json.loads(capsys.readouterr().out)
+    assert missing["room_station"]["status"] == "disabled"
+    assert missing["physical_test_status"] == "not run"
+    assert missing["trials_file"] == str(trials_file)
+    assert missing["trials_file_present"] is False
+    assert not trials_file.exists()
+
+    trials_file.touch()
+    _invoke(monkeypatch, settings, "doctor")
+    present = json.loads(capsys.readouterr().out)
+    assert present == {**missing, "trials_file_present": True}
 
 
 def test_doctor_present_device_does_not_claim_hardware_verification(monkeypatch, capsys):

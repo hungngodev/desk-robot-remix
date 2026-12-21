@@ -367,6 +367,7 @@ def test_cli_doctor_uses_custom_url(monkeypatch, tmp_path):
         tools_token_env="TEST_TOOLS", robots=[SimpleNamespace(
             id="robot-01", motion_enabled=False, calibration=None,
         )],
+        trials_file=tmp_path / "physical-trials.csv",
     )
     monkeypatch.setattr(cli, "load_settings", lambda path: settings)
     seen = []
@@ -391,11 +392,12 @@ def test_cli_doctor_uses_custom_url(monkeypatch, tmp_path):
     ["vision", "missing"],
     ["power", "missing"],
 ])
-def test_cli_unknown_robot_is_clean_error(command, monkeypatch, capsys):
+def test_cli_unknown_robot_is_clean_error(command, monkeypatch, capsys, tmp_path):
     import desk_robot.cli as cli
 
     settings = configured()
     settings.tools_token_env = "DESK_ROBOT_TOOL_TOKEN"
+    settings.trials_file = tmp_path / "physical-trials.csv"
     settings.robots = [SimpleNamespace(
         id="robot-01", motion_enabled=False, calibration=None,
     )]
