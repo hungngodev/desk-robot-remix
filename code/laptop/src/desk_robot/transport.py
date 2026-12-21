@@ -318,6 +318,8 @@ class HttpHead:
     async def _request(
         self, method: str, path: str, *, extra_headers: dict[str, str] | None = None, **kwargs,
     ) -> httpx.Response:
+        loop = asyncio.get_running_loop()
+        continuous_deadline = sleep_clock.continuous_monotonic() + _REQUEST_DEADLINE_SECONDS
         try:
             async with asyncio.timeout(_REQUEST_DEADLINE_SECONDS) as deadline:
                 response = await self.client.request(
@@ -335,14 +337,19 @@ class HttpHead:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise asyncio.CancelledError
-            # A cancellation-resistant adapter can swallow the timeout signal.
-            if deadline.expired():
+            # A cancellation-resistant adapter or host suspend can outlast the budget.
+            when = deadline.when()
+            if (
+                deadline.expired()
+                or (when is not None and loop.time() >= when)
+                or sleep_clock.continuous_monotonic() >= continuous_deadline
+            ):
                 raise TimeoutError("Head request deadline expired")
             response.raise_for_status()
             if response.headers.get("X-Desk-Urgent-Stop") == "1":
                 self._urgent_stop_supported = True
             return response
-        except (httpx.HTTPError, ValueError, OSError) as exc:
+        except (httpx.HTTPError, ValueError, OSError, TimeoutError) as exc:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise asyncio.CancelledError from exc
@@ -569,9 +576,14 @@ class HttpHead:
     async def optics_status(self) -> dict:
         """Same conversion VL53L0X ambient/signal diagnostics, read only."""
         async with self.lock:
+            started = time.monotonic()
+            continuous = sleep_clock.continuous_monotonic()
             data = _response_object(await self._request("GET", "/api/optics"))
             try:
-                return validate_optics(data, self.config.id)
+                return validate_optics(
+                    data, self.config.id,
+                    elapsed_ms=sleep_clock.elapsed_with_sleep(started, continuous) * 1000,
+                )
             except ValueError as exc:
                 raise HeadError(str(exc)) from exc
 
@@ -708,8 +720,10 @@ class HttpHead:
         # never interpret an absolute ESP32 timestamp as Mac wall time.
         clock_reference_identity = None
         clock_reference_received = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _MJPEG_FRAME_TIMEOUT_SECONDS
         try:
-            async with self.client.stream(
+            stream_cm = self.client.stream(
                 "GET", url, headers=headers,
                 # Four frames per second is the head ceiling. A stalled
                 # stream must not retain a raw camera lease for the default
@@ -718,7 +732,13 @@ class HttpHead:
                 timeout=httpx.Timeout(5, connect=1, read=1.5),
                 # Camera media and its bearer never move to another URL.
                 follow_redirects=False,
-            ) as response:
+            )
+            try:
+                async with asyncio.timeout_at(deadline):
+                    response = await stream_cm.__aenter__()
+            except TimeoutError as exc:
+                raise HeadError("No complete MJPEG frame before deadline") from exc
+            try:
                 response.raise_for_status()
                 if not response.headers.get("content-type", "").lower().startswith(
                     "multipart/x-mixed-replace; boundary=deskrobotframe"
@@ -731,8 +751,6 @@ class HttpHead:
                     self._stream_connected = True
                     self._stream_condition.notify_all()
                 chunks = response.aiter_bytes()
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + _MJPEG_FRAME_TIMEOUT_SECONDS
                 while True:
                     if generation != self._stream_generation:
                         raise HeadError("Superseded camera permission stream")
@@ -799,6 +817,8 @@ class HttpHead:
                         deadline = loop.time() + _MJPEG_FRAME_TIMEOUT_SECONDS
                 if reader.buffer:
                     raise HeadError("Truncated MJPEG part at end of stream")
+            finally:
+                await stream_cm.__aexit__(None, None, None)
         except (httpx.HTTPError, ValueError) as exc:
             raise HeadError(f"XIAO authenticated camera stream unavailable: {exc}") from exc
         finally:

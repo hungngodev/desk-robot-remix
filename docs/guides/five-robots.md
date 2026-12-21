@@ -48,7 +48,7 @@ turns in order. A failed pickup still leaves the group transcript available for 
 
 A session supports two to five distinct IDs. Defaults and hard limits are six
 utterances for two/three, eight for four, ten for five, with a five-minute overall
-timeout. One rolling five-minute allowance is shared by all group sessions,
+timeout. One awake-only monotonic rolling five-minute allowance (does not reset across host sleep) is shared by all group sessions,
 including autonomous peer dialogue. Each logical utterance consumes one slot at
 its first speaker attempt, even if interrupted; audio chunks do not each consume
 a slot. Changing topics or participants does not reset the counter. The current

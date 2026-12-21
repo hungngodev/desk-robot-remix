@@ -152,3 +152,32 @@ def test_optics_validates_the_snapshot_it_returns(monkeypatch, replacement):
     receipt = validate_optics(data, "robot-01")["optics"]
     assert ambient != list(expected)
     assert receipt["ambient_97"] == expected
+
+
+@pytest.mark.parametrize(
+    ("elapsed_ms", "expect_critical", "expect_side"),
+    [
+        (199 - 10, True, True),
+        (200 - 10, False, True),
+        (201 - 10, False, True),
+        (350 - 10, False, True),
+        (351 - 10, False, False),
+        (352 - 10, False, False),
+        (-1, False, False),
+        (float("nan"), False, False),
+    ],
+)
+def test_optics_host_valid_mask_expires_critical_and_side_separately(
+    elapsed_ms, expect_critical, expect_side,
+):
+    data = sample()
+    data["optics"]["present_mask"] = (1 << 0) | (1 << 5)
+    data["optics"]["valid_mask"] = (1 << 0) | (1 << 5)
+    data["optics"]["age_ms"] = [10, 0, 0, 0, 0, 10, 0, 0]
+    data["optics"]["ambient_97"] = [10, 0, 0, 0, 0, 10, 0, 0]
+    data["optics"]["signal_97"] = [64, 0, 0, 0, 0, 64, 0, 0]
+    receipt = validate_optics(data, "robot-01", elapsed_ms=elapsed_ms)["optics"]
+    # Source-time valid_mask is preserved; host_valid_mask ages conservatively.
+    assert receipt["valid_mask"] == ((1 << 0) | (1 << 5))
+    assert bool(receipt["host_valid_mask"] & (1 << 0)) is expect_critical
+    assert bool(receipt["host_valid_mask"] & (1 << 5)) is expect_side

@@ -63,14 +63,13 @@ def _read_expiry_state(
     if (not isinstance(state, dict) or type(state.get("version")) is not int
             or state["version"] != 1):
         raise ValueError(f"{label} expiry state is corrupt")
-    if not set(state).issubset({"version", "high_water_utc", "expired_digests"}):
+    if set(state) != {"version", "high_water_utc", "expired_digests"}:
         raise ValueError(f"{label} expiry state is corrupt")
-    hw_raw = state.get("high_water_utc")
-    high_water = (
-        parse_aware_utc_datetime(hw_raw, label=f"{label} high_water_utc")
-        if hw_raw is not None else None
-    )
-    digests = state.get("expired_digests", [])
+    hw_raw = state["high_water_utc"]
+    if hw_raw is None:
+        raise ValueError(f"{label} expiry state is corrupt")
+    high_water = parse_aware_utc_datetime(hw_raw, label=f"{label} high_water_utc")
+    digests = state["expired_digests"]
     if (
         not isinstance(digests, list)
         or len(digests) > _MAX_EXPIRED_DIGESTS
@@ -87,6 +86,7 @@ def verify_durable_calibration_expiry(
     *,
     now_utc: datetime,
     label: str = "Calibration",
+    monotonic_expired: bool = False,
 ) -> None:
     """Serialize the complete state transaction across processes and threads."""
     lock_path = path.with_name(f".{path.name}.expiry_state.lock")
@@ -99,6 +99,7 @@ def verify_durable_calibration_expiry(
         fcntl.flock(fd, fcntl.LOCK_EX)
         _verify_durable_calibration_expiry_unlocked(
             path, digest, expires_at, now_utc=now_utc, label=label,
+            monotonic_expired=monotonic_expired,
         )
     finally:
         os.close(fd)
@@ -111,6 +112,7 @@ def _verify_durable_calibration_expiry_unlocked(
     *,
     now_utc: datetime,
     label: str = "Calibration",
+    monotonic_expired: bool = False,
 ) -> None:
     """Enforce persistent high-water UTC and expired-digest latching on disk."""
     sidecar = path.with_name(f".{path.name}.expiry_state.json")
@@ -123,7 +125,11 @@ def _verify_durable_calibration_expiry_unlocked(
             "re-calibrate before use"
         )
     new_hw = now_utc if high_water is None or now_utc > high_water else high_water
-    if now_utc >= expires_at or (high_water is not None and high_water >= expires_at):
+    if (
+        monotonic_expired
+        or now_utc >= expires_at
+        or (high_water is not None and high_water >= expires_at)
+    ):
         updated = [*[d for d in expired if d != digest], digest][-_MAX_EXPIRED_DIGESTS:]
         replace_private_text(sidecar, json.dumps({
             "version": 1,
@@ -165,6 +171,7 @@ def check_expiry_deadline(
     if source_path is not None and source_digest is not None and (durable or expired):
         verify_durable_calibration_expiry(
             source_path, source_digest, expires_at, now_utc=now_utc, label=label,
+            monotonic_expired=now_mono >= new_deadline,
         )
     if expired:
         raise ValueError(f"{label} expired; re-calibrate this robot before use")
@@ -205,8 +212,8 @@ class Calibration(BaseModel):
     # WROOM permits at most four servo degrees per completed jaw conversion.
     # Do not let the Mac assume a larger physical angle than firmware moved.
     grip_step_deg: int = Field(default=4, strict=True, ge=1, le=4)
-    lift_down: int = Field(default=60, ge=60, le=120)
-    lift_up: int = Field(default=110, ge=60, le=120)
+    lift_down: int = Field(default=60, strict=True, ge=60, le=120)
+    lift_up: int = Field(default=110, strict=True, ge=60, le=120)
     alignment_tolerance_mm: float = Field(default=8, gt=0, le=30)
     min_confidence: float = Field(default=0.45, ge=0.1, le=1)
     min_lift_displacement_px: float = Field(default=20, ge=5)
@@ -246,6 +253,8 @@ class Calibration(BaseModel):
             raise ValueError("Gripper force ceiling must exceed contact threshold")
         if self.grip_open == self.grip_closed:
             raise ValueError("Gripper open and close cannot be identical")
+        if self.lift_down == self.lift_up:
+            raise ValueError("Lift down and up cannot be identical")
         if self.turn_sign not in {-1, 1} or self.forward_sign not in {-1, 1}:
             raise ValueError("Motor polarity signs must be -1 or 1")
         for field_name in ("robot_id", "head_device_id"):
@@ -281,6 +290,11 @@ class Calibration(BaseModel):
         h = np.append(np.linalg.lstsq(design, target.reshape(-1), rcond=None)[0], 1).reshape(3, 3)
         if not np.isfinite(h).all() or abs(np.linalg.det(h)) < 1e-12:
             raise ValueError("Invalid homography")
+        # A linear denominator w(x, y) crosses or approaches zero inside the
+        # convex hull iff its min and max at correspondence vertices do.
+        ws = h[2, 0] * source[:, 0] + h[2, 1] * source[:, 1] + h[2, 2]
+        if not np.isfinite(ws).all() or (float(ws.min()) <= 1e-6 and float(ws.max()) >= -1e-6):
+            raise ValueError("Degenerate homography denominator across calibration hull")
         projected = np.c_[source, np.ones(len(source))] @ h.T
         if np.any(np.abs(projected[:, 2]) < 1e-9):
             raise ValueError("Singular calibration projection")

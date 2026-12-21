@@ -215,7 +215,9 @@ async def test_ir_tool_rejects_receipt_when_post_reply_clock_is_unavailable(
     assert reads == ["/api/ir"]
     if clock_failed:
         assert result.status_code == 503
-        assert result.json() == {"error": "Invalid NEC elapsed request age"}
+        assert result.json() == {
+            "error": "robot-01: head request failed; no retry: OS clock temporarily unavailable",
+        }
     else:
         assert result.status_code == 200
         assert result.json() == reading
