@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .api_ingress import require_configured_robot
 from .brain_context import (
+    UNTRACKED_VOICE_GENERATIONS,
     is_camera_derived_timeline_item,
     live_asr_in_current_grant,
     memory_provenance_label,
@@ -503,7 +504,12 @@ def _validate_voice_memory_consent(settings, grant):
 
 
 def _filter_voice_cues(
-    settings, grant, cues, *, voice_turn_generations=None, robot_id: str | None = None,
+    settings,
+    grant,
+    cues,
+    *,
+    voice_turn_generations=UNTRACKED_VOICE_GENERATIONS,
+    robot_id: str | None = None,
 ):
     sensor_cues, tool_cues, timeline = cues
     # String-only recall receipts cannot prove the source memory still exists.
@@ -690,7 +696,9 @@ def register_voice_context_route(
             grant,
             cues,
             voice_turn_generations=getattr(
-                getattr(app.state, "runtime", None), "_voice_turn_generations", None,
+                getattr(app.state, "runtime", None),
+                "_voice_turn_generations",
+                UNTRACKED_VOICE_GENERATIONS,
             ),
             robot_id=robot_id,
         )

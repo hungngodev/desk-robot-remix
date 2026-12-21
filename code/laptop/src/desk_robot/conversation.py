@@ -1611,8 +1611,6 @@ class Conversation:
                                 except BaseException:
                                     pass
                         raise
-            if not permitted():
-                return False
             return True
 
     async def stop(self):
