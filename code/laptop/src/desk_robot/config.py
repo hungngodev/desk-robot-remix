@@ -180,6 +180,9 @@ class RobotConfig(BaseModel):
         return self
 
 
+_CONSENT_LOCK_INIT = threading.RLock()
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     # Global live camera grant covers every configured pet. Private Pydantic
@@ -391,18 +394,39 @@ class Settings(BaseModel):
             raise ValueError("Qualified dock approach requires assigned beacon ID")
         return self
 
+    def _ensure_consent_lock(self) -> threading.RLock:
+        """Return this instance's persistent RLock without throwaway fallbacks."""
+        try:
+            private = object.__getattribute__(self, "__pydantic_private__")
+        except AttributeError:
+            private = None
+        if private is None:
+            with _CONSENT_LOCK_INIT:
+                try:
+                    private = object.__getattribute__(self, "__pydantic_private__")
+                except AttributeError:
+                    private = None
+                if private is None:
+                    private = {}
+                    object.__setattr__(self, "__pydantic_private__", private)
+        lock = private.get("_consent_lock")
+        if lock is None:
+            with _CONSENT_LOCK_INIT:
+                lock = private.get("_consent_lock")
+                if lock is None:
+                    lock = threading.RLock()
+                    private["_consent_lock"] = lock
+        return lock
+
     def __setattr__(self, name: str, value: object) -> None:
         _require_boolean_assignment(self, name, value)
         if name == "fleet_social_min_interval_seconds" and (
             type(value) is not int or not 30 <= value <= 3600
         ):
             raise ValueError("fleet_social_min_interval_seconds must be an int in 30..3600")
-        lock = self.__dict__.get("_consent_lock") or (
-            getattr(self, "__pydantic_private__", None) or {}
-        ).get("_consent_lock")
         camera_listeners: tuple[ReferenceType[Callable[[Settings], None]], ...] = ()
         room_listeners: tuple[ReferenceType[Callable[[Settings], None]], ...] = ()
-        with lock if lock is not None else threading.RLock():
+        with self._ensure_consent_lock():
             was_granted = (
                 name == "voice_vision_tools_enabled"
                 and getattr(self, "voice_vision_tools_enabled", False) is True

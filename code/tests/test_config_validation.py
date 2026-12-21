@@ -439,15 +439,38 @@ def test_fleet_social_min_interval_mutation_preserves_prior_valid_value(tmp_path
 
 
 def test_camera_revocation_listener_runs_outside_consent_lock(tmp_path):
+    import threading
+
     settings = load_settings(_file(tmp_path))
     settings.voice_vision_tools_enabled = True
+    lock = settings._ensure_consent_lock()
     seen = []
+    worker_acquired = []
+    worker_error = []
 
     def listener(cfg):
         assert cfg.voice_vision_tools_enabled is False
-        # Re-entering lock from another thread would block if still held.
+        assert cfg._ensure_consent_lock() is lock
+
+        def other_thread():
+            try:
+                acquired = lock.acquire(timeout=1.0)
+                worker_acquired.append(acquired)
+                if acquired:
+                    lock.release()
+                cfg.voice_memory_tools_enabled = True
+            except Exception as exc:  # pragma: no cover
+                worker_error.append(exc)
+
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join(timeout=2.0)
+        assert not thread.is_alive(), "listener deadlocked holding _consent_lock"
         seen.append(cfg.camera_consent_generation)
 
     settings.register_camera_revocation(listener)
     settings.voice_vision_tools_enabled = False
+    assert not worker_error
+    assert worker_acquired == [True]
+    assert settings.voice_memory_tools_enabled is True
     assert len(seen) == 1 and seen[0] == settings.camera_consent_generation

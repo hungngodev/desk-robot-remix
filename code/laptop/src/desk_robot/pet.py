@@ -5002,7 +5002,7 @@ class PetController:
         )
         veto = check_receipt(
             offered_at=offered_at, received_continuous_at=offered_continuous_at,
-            offered_turn_epoch=offered_turn_gen,
+            offered_turn_epoch=baseline_turn_gen,
             offered_quiet_revision=baseline_quiet_rev,
         )
         if veto is not None:
