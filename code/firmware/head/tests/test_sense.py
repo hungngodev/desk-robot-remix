@@ -44,6 +44,7 @@ class SenseOverlayTests(unittest.TestCase):
                  'main/audio/audio_codec.cc', 'main/audio/audio_codec.h',
                  'main/audio/audio_service.cc', 'main/audio/audio_service.h',
                  'main/audio/codecs/no_audio_codec.cc',
+                 'main/audio/codecs/box_audio_codec.cc',
                  'main/protocols/protocol.cc', 'main/protocols/protocol.h',
                  'main/protocols/websocket_protocol.cc',
                  'main/protocols/websocket_protocol.h',
@@ -1076,11 +1077,15 @@ int main() {
             writer.index("started_generation == speaker_activity_.generation()"),
         )
         self.assertIn("started_generation, accepted_chunk, chunk_accepted_at_us);", writer)
-        self.assertIn("if (stale_publish_discards_ != UINT32_MAX) ++stale_publish_discards_;", writer)
+        self.assertIn("++stale_publish_discards_;", writer)
         self.assertIn("stale_write = true;", writer)
-        self.assertIn("return stale_write ? 0 : accepted;", writer)
+        self.assertIn("return stale_write ? 0 : total_accepted;", writer)
         self.assertIn("reference_integrity_failed_ = true;", writer)
-        self.assertIn("PublishAcceptedLocked(sense_tx_scratch_, accepted, accepted_at_us)", writer)
+        self.assertIn(
+            "PublishAcceptedLocked(\n"
+            "                    sense_tx_scratch_, accepted_chunk, chunk_accepted_at_us);",
+            writer,
+        )
         clear = code.split("void SenseReferenceCodec::ClearReference()", 1)[1]
         self.assertLess(
             clear.index("speaker_activity_.Reset();"),

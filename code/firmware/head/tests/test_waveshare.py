@@ -38,7 +38,7 @@ class WaveshareOverlayTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         names = ["main/Kconfig.projbuild", "main/CMakeLists.txt", "main/mcp_server.cc",
-                 "main/audio/audio_service.cc"]
+                 "main/audio/audio_service.cc", "main/audio/codecs/box_audio_codec.cc"]
         names += [
             f"main/boards/common/{name}"
             for name in (
