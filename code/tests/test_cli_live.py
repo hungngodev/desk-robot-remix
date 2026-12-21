@@ -527,6 +527,29 @@ def test_cli_malformed_arguments_prevent_side_effects(command, diagnostic, monke
     assert calls == []
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
+
+def test_simulation_power_refuses_before_token_or_http(monkeypatch, capsys):
+    import desk_robot.cli as cli
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Simulation power must not look up a token or create an HTTP client")
+
+    settings = SimpleNamespace(mode="simulation", coordinator_token_env="TOKEN")
+    monkeypatch.setattr(cli, "load_settings", lambda path: settings)
+    monkeypatch.setattr(cli, "load_env", lambda path: None)
+    monkeypatch.setattr(cli, "secret", unexpected)
+    monkeypatch.setattr(cli.httpx, "AsyncClient", unexpected)
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "power", "robot-01"])
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert captured.err == "Power status requires hardware mode for the WROOM fuel gauge\n"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", [
     {"mode": "hardware", "runtime_ready": True},
