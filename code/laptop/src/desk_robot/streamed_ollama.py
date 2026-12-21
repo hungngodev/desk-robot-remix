@@ -19,8 +19,9 @@ class _SpeechSegment(str):
     """Speak trimmed text, but retain the original gap before it for turn history."""
 
     def __new__(cls, raw: str):
-        segment = super().__new__(cls, raw.strip())
-        segment.separator = raw[:len(raw) - len(raw.lstrip())]
+        left_trimmed = raw.lstrip()
+        segment = super().__new__(cls, left_trimmed.rstrip())
+        segment.separator = raw[:len(raw) - len(left_trimmed)]
         return segment
 
 
@@ -130,17 +131,15 @@ async def ollama_speech_segments(
             continue
         while (piece := _cut(buffered, target)) is not None:
             sentence, buffered = piece
-            if sentence.strip():
-                emitted = True
-                yield _SpeechSegment(sentence)
+            emitted = True
+            yield _SpeechSegment(sentence)
     if not done:
         raise RuntimeError("Ollama streaming response ended without done marker")
     while (piece := _cut(buffered, target)) is not None:
         sentence, buffered = piece
-        if sentence.strip():
-            emitted = True
-            yield _SpeechSegment(sentence)
-    if buffered.strip():
-        yield _SpeechSegment(buffered)
+        emitted = True
+        yield _SpeechSegment(sentence)
+    if tail := _SpeechSegment(buffered):
+        yield tail
     elif not emitted:
         raise RuntimeError("Ollama returned empty streamed speech")
