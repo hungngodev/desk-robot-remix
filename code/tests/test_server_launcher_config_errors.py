@@ -143,17 +143,6 @@ def test_launcher_rejects_nonstring_unmapped_device(launcher, device_id):
         launcher.fleet_device_and_voice_maps(robots)
 
 
-@pytest.mark.parametrize("unmapped", [{}, {"device_id": ""}])
-def test_launcher_accepts_unprovisioned_sibling(launcher, unmapped):
-    robots = [
-        {"id": "robot-01", "device_id": "head-01", "voice": "af_heart"},
-        {"id": "robot-02", "voice": "af_bella", **unmapped},
-    ]
-    assert launcher.fleet_device_and_voice_maps(robots) == (
-        {"robot-01": "head-01"}, {"robot-01": "af_heart"},
-    )
-
-
 @pytest.mark.parametrize("bad_id", ["", " ", "../robot", "robot/01", "robot 01", "robot.01"])
 def test_launcher_rejects_invalid_private_robot_ids(launcher, bad_id):
     robots = [{"id": bad_id, "device_id": "head-01", "voice": "af_heart"}]
@@ -188,10 +177,11 @@ def test_launcher_rejects_normalized_device_collisions(launcher, first_device, s
         launcher.fleet_device_and_voice_maps(robots)
 
 
-def test_launcher_preserves_exact_routing_ids_and_unprovisioned_siblings(launcher):
+@pytest.mark.parametrize("unmapped", [{}, {"device_id": ""}])
+def test_launcher_preserves_exact_routing_ids_and_unprovisioned_siblings(launcher, unmapped):
     robots = [
         {"id": "Desk_Bot-01", "device_id": "AA:BB:CC:11:22:33", "voice": "af_heart"},
-        {"id": "Desk_Bot-02", "device_id": "", "voice": "af_bella"},
+        {"id": "Desk_Bot-02", "voice": "af_bella", **unmapped},
         {"id": "Desk_Bot-03", "device_id": "  Head_Mac-03  ", "voice": "am_adam"},
     ]
     assert launcher.fleet_device_and_voice_maps(robots) == (
