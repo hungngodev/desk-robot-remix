@@ -9,14 +9,12 @@
 
 namespace desk_robot {
 
-// Preserve the original WROOM v1 NVS layout, including its unused padding,
-// without reading untrusted bytes into a native bool or struct.
+// Single canonical WROOM cliff calibration payload (40 bytes inside the 50-byte
+// owner-bound NVS record). Reserved padding bytes must be zero.
 using StoredCliffCalibration = std::array<std::uint8_t, 40>;
 constexpr std::uint32_t kCalibrationMagic = 0x434C4635U;
 constexpr std::uint32_t kCalibrationVersion = 1U;
-// The v1 front fields start immediately after four floor intervals.
-// A different floor count needs an explicit storage format migration.
-static_assert(kFloorSensorCount == 4U, "v1 cliff calibration requires four floor intervals");
+static_assert(kFloorSensorCount == 4U, "cliff calibration requires four floor intervals");
 
 template <std::size_t N>
 inline std::uint32_t read_calibration_le(const std::array<std::uint8_t, N>& bytes,
@@ -39,8 +37,7 @@ inline void write_calibration_le(std::array<std::uint8_t, N>& bytes, std::size_t
 }
 
 inline std::uint32_t stored_calibration_checksum(const StoredCliffCalibration& bytes) noexcept {
-  // Original v1 FNV-1a order: flag, four intervals, front limits, freshness.
-  // Padding was never checksummed; do not reject legacy nonzero padding.
+  // FNV-1a over flag, four intervals, front limits, and freshness.
   std::uint32_t value = 2166136261U;
   auto add = [&value](std::uint8_t byte) { value = (value ^ byte) * 16777619U; };
   add(bytes[8]);
@@ -70,7 +67,7 @@ inline bool decode_stored_calibration(const StoredCliffCalibration& bytes,
   if (read_calibration_le(bytes, 0, 4) != kCalibrationMagic ||
       read_calibration_le(bytes, 4, 4) != kCalibrationVersion ||
       read_calibration_le(bytes, 36, 4) != stored_calibration_checksum(bytes) ||
-      bytes[8] != 1U) return false;
+      bytes[8] != 1U || bytes[9] != 0U || bytes[30] != 0U || bytes[31] != 0U) return false;
   CliffConfig decoded{};
   decoded.calibrated = true;
   for (std::size_t i = 0; i < kFloorSensorCount; ++i) {
@@ -86,9 +83,8 @@ inline bool decode_stored_calibration(const StoredCliffCalibration& bytes,
   return true;
 }
 
-// The production NVS record wraps the original payload with the factory
-// WROOM eFuse MAC and an outer checksum. Never auto-adopt an unbound v1 blob:
-// its thresholds might have been measured on a different physical unit.
+// Canonical 50-byte NVS record bound to the factory WROOM eFuse MAC.
+// Shorter or unbound blobs fail closed and require local recalibration.
 using CliffCalibrationOwner = std::array<std::uint8_t, 6>;
 constexpr std::size_t kCliffOwnerOffset = StoredCliffCalibration{}.size();
 constexpr std::size_t kCliffOwnerChecksumOffset = kCliffOwnerOffset + CliffCalibrationOwner{}.size();
@@ -128,8 +124,7 @@ inline bool decode_bound_calibration(const BoundStoredCliffCalibration& bytes,
   return decode_stored_calibration(payload, config);
 }
 
-// Production NVS requires exact 50-byte owner-bound length; legacy 40-byte v1
-// records fail closed and require a one-time local physical recalibration.
+// Require exact 50-byte owner-bound NVS record length.
 inline bool decode_nvs_bound_calibration(const std::uint8_t* bytes,
                                          std::size_t length,
                                          const CliffCalibrationOwner& owner,
