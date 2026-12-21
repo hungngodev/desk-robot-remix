@@ -333,7 +333,7 @@ def test_lift_setup_cli_validates_limits_before_serial_commands(
         out, err = capsys.readouterr()
         assert not err
         assert json.loads(out) == {"stage": "lift", "saved": True, "min_deg": lo, "max_deg": hi}
-        assert port.writes == ["disarm", "status", "calliftreset",
+        assert port.writes == ["status", "disarm", "status", "calliftreset",
                                f"callift {lo} {hi}", "calliftcommit"]
     else:
         with pytest.raises(SystemExit) as exc:
@@ -406,7 +406,45 @@ def test_setup_cli_reports_failed_usb_open_without_retry(monkeypatch, capsys, fa
         cli.main()
 
     assert exc.value.code == 1
-    assert attempts == [("/dev/cu.usbserial0", 115200, {"timeout": 0.03, "write_timeout": 0.15})]
+    assert attempts == [
+        ("/dev/cu.usbserial0", 115200, {
+            "timeout": 0.03, "write_timeout": 0.15, "exclusive": True,
+        }),
+    ]
     out, err = capsys.readouterr()
     assert not out
     assert err.strip() == "Cannot open WROOM USB setup port; check the connection and permissions"
+
+
+def test_sync_boot_ready_ignores_known_boot_diagnostics_and_times_out(monkeypatch):
+    from desk_robot import body_setup
+
+    replies = iter([
+        b"\xff\xfeboot\n",
+        b"ERR calibration_missing_or_invalid use_local_usb_calfloor\n",
+        b"WARN imu_setup_required\n",
+        b'{"armed": false}\n',
+    ])
+
+    class BootPort:
+        def __init__(self):
+            self.writes = []
+
+        def write(self, data):
+            self.writes.append(data)
+            return len(data)
+
+        def read_until(self, delimiter, size):
+            return next(replies, b"")
+
+    ticks = count(step=0.05)
+    monkeypatch.setattr(body_setup, "time", SimpleNamespace(
+        monotonic=lambda: next(ticks), sleep=lambda _: None,
+    ))
+    port = BootPort()
+    body_setup._sync_boot_ready(port, timeout_s=1.0)
+    assert port.writes == [b"status\n"]
+
+    silent = BootPort()
+    with pytest.raises(TimeoutError, match="readiness timed out"):
+        body_setup._sync_boot_ready(silent, timeout_s=0.3)

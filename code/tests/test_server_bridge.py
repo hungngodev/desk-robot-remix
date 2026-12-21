@@ -1055,9 +1055,11 @@ async def test_transmit_clears_speaking_status_when_final_stop_fails(bridge, mon
 def test_only_current_duplex_speaker_passes_microphone_while_group_talks(bridge):
     one, two = conn("mac-01"), conn("mac-02")
     one.client_listen_mode = "realtime"
-    one.device_aec_measured = True
+    one.device_aec_configured = True
+    one.device_aec_reference_healthy = True
     two.client_listen_mode = "realtime"
-    two.device_aec_measured = True
+    two.device_aec_configured = True
+    two.device_aec_reference_healthy = True
     bridge.register(one)
     bridge.register(two)
     bridge.lease_ids = frozenset(["mac-01", "mac-02"])
@@ -1066,13 +1068,17 @@ def test_only_current_duplex_speaker_passes_microphone_while_group_talks(bridge)
     assert not bridge.suppress_message(one, b"live clean microphone PCM")
     retired = conn("mac-01")
     retired.client_listen_mode = "realtime"
-    retired.device_aec_measured = True
+    retired.device_aec_configured = True
+    retired.device_aec_reference_healthy = True
     assert bridge.suppress_message(retired, b"retired socket audio")
     assert bridge.suppress_message(two, b"the other robot heard robot 1")
     assert bridge.suppress_message(one, '{"type":"listen","state":"start"}')
-    one.device_aec_measured = False  # realtime string without measured AEC: fail closed
+    one.device_aec_reference_healthy = False  # unhealthy reference: fail closed
     assert bridge.suppress_message(one, b"unverified realtime PCM")
-    one.device_aec_measured = True
+    one.device_aec_reference_healthy = True
+    one.device_aec_configured = False  # realtime string without configured AEC: fail closed
+    assert bridge.suppress_message(one, b"unconfigured realtime PCM")
+    one.device_aec_configured = True
     one.client_listen_mode = "auto"  # no confirmed head AEC: fail closed
     assert bridge.suppress_message(one, b"echo-only unclean PCM")
 
@@ -1425,6 +1431,7 @@ async def test_normal_xiaozhi_realtime_listening_barges_into_its_own_tts(bridge)
     assert sent == [{
         "type": "tts", "state": "stop",
         "session_id": "head-user-dialogue", "flush": True,
+        "flush_generation": 1,
     }]
     assert not await bridge.interrupt_for_normal_voice(one, True)
 
@@ -1546,7 +1553,8 @@ async def test_group_human_barge_failed_head_stop_keeps_voice_and_aborts_mac(
     second = conn("mac-02")
     first.session_id = "group-head"
     first.client_listen_mode = "realtime"
-    first.device_aec_measured = True
+    first.device_aec_configured = True
+    first.device_aec_reference_healthy = True
     first.clearSpeakStatus = lambda: None
     bridge.register(first)
     bridge.register(second)
@@ -1608,7 +1616,8 @@ async def test_missing_native_model_cannot_block_authenticated_physical_barge(
     bridge.register(first)
     interrupt = bridge.interrupt_for_normal_voice
     if kind == "group":
-        first.device_aec_measured = True
+        first.device_aec_configured = True
+        first.device_aec_reference_healthy = True
         bridge.lease_ids = frozenset({first.device_id})
         bridge.lease_until = time.monotonic() + 15
         bridge.active_device_id = first.device_id
@@ -1627,7 +1636,7 @@ async def test_missing_native_model_cannot_block_authenticated_physical_barge(
     assert previous.is_set()
     assert frames == [{
         "type": "tts", "state": "stop", "flush": True,
-        "session_id": "physical-stop-first",
+        "session_id": "physical-stop-first", "flush_generation": 1,
     }]
     assert bridge.voice_event_cursor == 1
     assert bridge.voice_event_history[-1]["kind"] == kind
@@ -1693,9 +1702,11 @@ async def test_real_time_user_double_talk_aborts_peer_speech_with_immediate_dma_
     first.session_id = "private-session"
     first.clearSpeakStatus = lambda: None
     first.client_listen_mode = "realtime"
-    first.device_aec_measured = True
+    first.device_aec_configured = True
+    first.device_aec_reference_healthy = True
     second.client_listen_mode = "realtime"
-    second.device_aec_measured = True
+    second.device_aec_configured = True
+    second.device_aec_reference_healthy = True
     bridge.register(first)
     bridge.register(second)
     bridge.lease_ids = frozenset(["mac-01", "mac-02"])
@@ -1714,7 +1725,7 @@ async def test_real_time_user_double_talk_aborts_peer_speech_with_immediate_dma_
         assert sent == [
             {
                 "type": "tts", "state": "stop", "flush": True,
-                "session_id": "private-session",
+                "session_id": "private-session", "flush_generation": 1,
             }
         ]
         assert not await bridge.interrupt_for_user_voice(first, True)
@@ -1923,7 +1934,7 @@ async def test_authenticated_device_interrupt_restored_from_pr7(bridge):
     assert first.client_abort is True
     assert sent == [{
         "type": "tts", "state": "stop", "session_id": "private-01",
-        "flush": True,
+        "flush": True, "flush_generation": 1,
     }]
 
 
@@ -1966,7 +1977,7 @@ async def test_interrupt_fences_previously_queued_speech_without_waiting_for_loc
         assert not bridge.connections[ids[1]].client_abort
         assert sent == [{
             "type": "tts", "state": "stop",
-            "session_id": "session", "flush": True,
+            "session_id": "session", "flush": True, "flush_generation": 1,
         }]
     finally:
         bridge.speaker_lock.release()
@@ -2046,7 +2057,8 @@ async def test_live_stream_interrupt_fences_remaining_opus_packets(bridge, monke
     bridge.register(connection)
     connection.conn_from_mqtt_gateway = False
     connection.client_listen_mode = "realtime"
-    connection.device_aec_measured = True
+    connection.device_aec_configured = True
+    connection.device_aec_reference_healthy = True
     connection.session_id = "session"
     connection.last_activity_time = 0
     connection.clearSpeakStatus = lambda: cleared.append(True)
@@ -2296,6 +2308,7 @@ async def test_physical_normal_barge_in_emits_only_from_live_registered_connecti
     }]
     assert sent == [{
         "type": "tts", "state": "stop", "session_id": "live-device", "flush": True,
+        "flush_generation": 1,
     }]
     assert not await bridge.interrupt_for_normal_voice(one, True)
     assert bridge.voice_event_cursor == 1
@@ -2440,7 +2453,8 @@ async def test_urgent_barge_in_is_immediate_independent_of_speech_end_silence_ga
 
     head = conn("mac-01")
     head.client_listen_mode = "realtime"
-    head.device_aec_measured = True
+    head.device_aec_configured = True
+    head.device_aec_reference_healthy = True
     head.session_id = "live-device"
     head.websocket = Socket()
     head.clear_queues = lambda: None
@@ -2572,7 +2586,7 @@ async def test_broken_native_voice_cannot_block_operator_physical_speaker_stop(
         assert body["head_flush_acknowledged"] is False
     assert sent == [{
         "type": "tts", "state": "stop",
-        "session_id": "physical-private-01", "flush": True,
+        "session_id": "physical-private-01", "flush": True, "flush_generation": 1,
     }]
     assert bridge.interrupt_generation["mac-01"] == 1
     assert first.client_abort is True
@@ -4321,7 +4335,8 @@ async def test_group_barge_orders_stop_after_inflight_opus(bridge, monkeypatch):
     current = conn("mac-01")
     current.session_id = "group-head"
     current.client_listen_mode = "realtime"
-    current.device_aec_measured = True
+    current.device_aec_configured = True
+    current.device_aec_reference_healthy = True
     bridge.register(current)
     bridge.lease_ids = frozenset({current.device_id})
     bridge.lease_until = time.monotonic() + 15
@@ -4827,9 +4842,11 @@ async def test_lease_isolates_nonparticipant_heads_and_holds_until_stop_cleanup(
     )
     one, two, three = conn("mac-01"), conn("mac-02"), conn("mac-03")
     one.client_listen_mode = "realtime"
-    one.device_aec_measured = True
+    one.device_aec_configured = True
+    one.device_aec_reference_healthy = True
     three.client_listen_mode = "realtime"
-    three.device_aec_measured = True
+    three.device_aec_configured = True
+    three.device_aec_reference_healthy = True
     bridge.register(one)
     bridge.register(two)
     bridge.register(three)
@@ -4910,7 +4927,8 @@ async def test_realtime_mode_without_measured_aec_keeps_duplex_suppressed(bridge
     assert not await bridge.interrupt_for_user_voice(speaker, True)
     assert not await bridge.interrupt_for_user_voice(speaker, True)
     assert not bridge.lease_stopping
-    speaker.device_aec_measured = True
+    speaker.device_aec_configured = True
+    speaker.device_aec_reference_healthy = True
     assert bridge.duplex_available(speaker)
     assert not bridge.suppress_message(speaker, b"qualified realtime audio")
 
@@ -5350,6 +5368,7 @@ async def test_coordinated_lease_expires_under_native_send_lock(
     monkeypatch.setitem(sys.modules, "core.handle.sendAudioHandle",
                         SimpleNamespace(send_tts_message=control))
     head = conn("mac-01")
+    head.client_listen_mode = "realtime"
     head.conn_from_mqtt_gateway = False
     head.websocket = SimpleNamespace(send=send)
     head.clearSpeakStatus = lambda: None
@@ -5751,7 +5770,8 @@ async def test_b03_expired_claim_stop_failure_retains_owner_and_preserves_peer_p
     peer._tool_speech_turn = None
     sent.clear()
     c1.client_listen_mode = "realtime"
-    c1.device_aec_measured = True
+    c1.device_aec_configured = True
+    c1.device_aec_reference_healthy = True
     assert bridge.record_human_voice(c1, "speech_start")
     offsets[0] += 0.45
     offsets[1] += 0.45
@@ -5818,9 +5838,15 @@ async def test_group_speak_flushes_only_interrupted_audio(
     lock = (omni._external_device_send_lock(a) if native
             else bridge._fallback_device_send_lock(a.device_id))
     await session(body_request({"device_ids": [a.device_id, b.device_id], "enabled": True}))
+    now = 500.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=lambda: now)
+    monkeypatch.setattr(bridge, "time", clock)
+    if omni is not None:
+        monkeypatch.setattr(omni, "time", clock)
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: now)
     grant = _make_claim_grant(
-        bridge, device_id=a.device_id, lease_id=bridge.lease_token, max_age_s=10,
-        started_mono=time.monotonic(), started_cont=bridge.continuous_monotonic(),
+        bridge, device_id=a.device_id, lease_id=bridge.lease_token, max_age_s=0.5,
+        started_mono=now, started_cont=now,
     )
     gate, resume = asyncio.Event(), asyncio.Event()
     timeout = asyncio.timeout
@@ -5859,9 +5885,8 @@ async def test_group_speak_flushes_only_interrupted_audio(
                 deadline.reschedule(0)
             else:
                 if reason == "expired":
-                    monkeypatch.setattr(bridge, "time", SimpleNamespace(
-                        monotonic=lambda: time.monotonic() + 11, time=time.time,
-                    ))
+                    now += 11.0
+                    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: now)
                 if reason == "human":
                     a.client_abort = True
                 if reason == "replaced":
@@ -6018,9 +6043,10 @@ async def test_barge_in_flushes_head_even_when_native_hooks_fail(bridge, monkeyp
     monkeypatch.setattr(bridge, "_native_adapter", fail_adapter)
     monkeypatch.setattr(bridge, "sustained_voice", lambda _d, have: bool(have))
     assert await bridge.interrupt_for_normal_voice(head, True) is True
-    assert {"type": "tts", "state": "stop", "session_id": head.session_id, "flush": True} in (
-        head.sent
-    )
+    assert {
+        "type": "tts", "state": "stop", "session_id": head.session_id,
+        "flush": True, "flush_generation": 1,
+    } in head.sent
 
     # Group barge with broken preroll + background preempt task logs error without crashing.
     head.sent.clear()
@@ -6032,9 +6058,10 @@ async def test_barge_in_flushes_head_even_when_native_hooks_fail(bridge, monkeyp
     monkeypatch.setattr(bridge, "_native_adapter", lambda: BrokenPreemptNative())
     assert await bridge.interrupt_for_user_voice(head, True) is True
     await asyncio.sleep(0)
-    assert {"type": "tts", "state": "stop", "session_id": head.session_id, "flush": True} in (
-        head.sent
-    )
+    assert {
+        "type": "tts", "state": "stop", "session_id": head.session_id,
+        "flush": True, "flush_generation": 2,
+    } in head.sent
 
 
 async def test_coordinated_lease_expires_across_suspend_clock(bridge, monkeypatch):
@@ -6113,3 +6140,161 @@ async def test_events_snapshot_flags_stale_idle_vad_after_pcm_gap(bridge, monkey
     snap2 = json.loads((await bridge._handle_voice_events(SimpleNamespace(query={}))).text)
     assert snap2["active_human_robots"] == ["robot-01"]
     assert snap2["stale_human_robots"] == ["robot-01"]
+
+
+@pytest.mark.parametrize(
+    ("claim_kind", "max_age_s", "should_pass"),
+    [
+        ("fuel_receipt", 0.5, True),
+        ("fuel_receipt", 0.51, False),
+        ("unknown_kind", 0.1, False),
+    ],
+)
+def test_claim_grant_enforces_per_kind_immutable_ceiling(
+    bridge, claim_kind, max_age_s, should_pass,
+):
+    now = time.monotonic()
+    cont = bridge.continuous_monotonic() if bridge.continuous_clock_supported() else None
+    payload = _make_claim_grant(
+        bridge, device_id="dev-1", lease_id="lease-1",
+        started_mono=now, started_cont=cont, max_age_s=max_age_s,
+    )
+    payload["claim_kind"] = claim_kind
+    if should_pass:
+        got = bridge.validated_claim_grant(payload, device_id="dev-1", lease_id="lease-1")
+        assert got["claim_kind"] == claim_kind
+    else:
+        with pytest.raises(ValueError, match="claim_grant"):
+            bridge.validated_claim_grant(payload, device_id="dev-1", lease_id="lease-1")
+
+
+async def test_interrupt_waits_for_authenticated_head_flush_ack_and_fails_closed(
+    bridge, monkeypatch,
+):
+    """#301 + #233 + #1159: matching ACK proves drain; stale/missing fails closed."""
+    ids, _ = fleet_handlers(bridge, monkeypatch)
+    head = bridge.connections[ids[0]]
+    head.client_listen_mode = "realtime"
+    head.device_aec_configured = True
+    head.device_aec_reference_healthy = True
+    head.session_id = "sess-flush-1"
+    monkeypatch.setattr(bridge, "_native_adapter", lambda: None)
+    sent = []
+
+    async def ws_send(raw):
+        msg = json.loads(raw)
+        sent.append(msg)
+        if msg.get("flush") is True and len(sent) == 1:
+            assert bridge.suppress_message(
+                head,
+                json.dumps({
+                    "session_id": head.session_id,
+                    "type": "desk_robot_flush_ack",
+                    "flush_generation": msg["flush_generation"],
+                    "queue_drained": True,
+                    "queued_pcm_samples": 0,
+                }),
+            ) is True
+        elif msg.get("flush") is True and len(sent) == 2:
+            # Contradictory ACK (queue_drained=True with nonzero samples) fails closed.
+            bridge.suppress_message(
+                head,
+                json.dumps({
+                    "session_id": head.session_id,
+                    "type": "desk_robot_flush_ack",
+                    "flush_generation": msg["flush_generation"],
+                    "queue_drained": True,
+                    "queued_pcm_samples": 128,
+                }),
+            )
+
+    head.websocket = SimpleNamespace(send=ws_send)
+    app = bridge.create_app()
+    headers = {"Authorization": "Bearer " + bridge.os.environ["DESK_ROBOT_SPEECH_TOKEN"]}
+    async with TestClient(TestServer(app)) as client:
+        r1 = await client.post("/interrupt", headers=headers, json={"device_id": ids[0]})
+        assert r1.status == 200
+        body1 = await r1.json()
+        assert body1["head_flush_acknowledged"] is True
+        assert body1["head_queue_drained"] is True
+        assert body1["queued_pcm_samples"] == 0
+        assert body1["audible_stop_verified"] is False
+
+        r2 = await client.post("/interrupt", headers=headers, json={"device_id": ids[0]})
+        assert r2.status == 200
+        body2 = await r2.json()
+        assert body2["head_flush_acknowledged"] is True
+        assert body2["head_queue_drained"] is False
+        assert body2["queued_pcm_samples"] == 128
+
+        r3 = await client.post("/interrupt", headers=headers, json={"device_id": ids[0]})
+        assert r3.status == 200
+        body3 = await r3.json()
+        assert body3["head_flush_acknowledged"] is False
+        assert body3["head_queue_drained"] is False
+        assert "queued_pcm_samples" not in body3
+
+        vr = await client.get("/voice-readiness", headers=headers, params={"device_id": ids[0]})
+        assert vr.status == 200
+        readiness = await vr.json()
+        assert readiness["device_aec_configured"] is True
+        assert readiness["device_aec_reference_healthy"] is True
+        assert readiness["device_aec_measured"] is False
+        assert readiness["stop_latency"]["count"] >= 3
+
+
+def test_human_vad_expires_across_suspend(bridge, monkeypatch):
+    """#365: paired continuous clock expires stale human VAD leases after sleep."""
+    mono = 100.0
+    cont = 100.0
+    monkeypatch.setattr(
+        bridge, "time",
+        SimpleNamespace(
+            monotonic=lambda: mono,
+            monotonic_ns=lambda: int(mono * 1_000_000_000),
+            time=lambda: mono,
+        ),
+    )
+    monkeypatch.setattr(bridge, "continuous_monotonic", lambda: cont)
+    head = conn("mac-01")
+    bridge.register(head)
+    assert bridge.record_human_voice(head, "speech_start")
+    assert bridge.human_speech_active() is True
+    cont += 2.0  # Mac slept while awake monotonic barely moved.
+    assert bridge.human_speech_active() is False
+
+
+async def test_claim_speaker_retires_idle_passive_mac_lease_without_losing_turn(
+    bridge, monkeypatch,
+):
+    """#1034: idle passive Mac reservation yields to native P2 while keeping turn gen."""
+    omni = _load_real_native_omni_for_bridge(monkeypatch)
+    head = conn("mac-01")
+    head.client_listen_mode = "realtime"
+    head.conn_from_mqtt_gateway = False
+    head.client_is_speaking = False
+    head.calling = False
+    head.tts = SimpleNamespace(tts_text_queue=asyncio.Queue(), tts_audio_queue=asyncio.Queue())
+    bridge.register(head)
+    bridge.voice_turn_generation["mac-01"] = 7
+    bridge._grant_session_lease(frozenset({"mac-01"}), True, "b" * 32)
+    omni._external_speaker_owner = "mac-01"
+    omni._external_speaker_connection = head
+    omni._external_speaker_passive = True
+    session = omni.NativeOmniSession(
+        head, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    omni._sessions["mac-01"] = session
+    assert await omni.claim_speaker(session, passive=False) is True
+    assert bridge.voice_turn_generation["mac-01"] == 7
+    assert not bridge.lease_ids
+    assert omni._external_speaker_owner is None
+    assert omni._output_owner == "mac-01"
+
+    # Active non-passive reservation stays strictly fenced.
+    omni._output_owner = None
+    omni._sessions.pop("mac-01", None)
+    bridge._grant_session_lease(frozenset({"mac-01"}), False, "c" * 32)
+    omni._sessions["mac-01"] = session
+    assert await omni.claim_speaker(session, passive=False) is False

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import uuid
@@ -317,10 +318,15 @@ class KokoroHeadSpeaker:
             raise ValueError("Head drain receipt policy must be a boolean")
         self.settings, self.client = settings, client
         self.supports_head_drain_receipt = require_head_drain_receipt
+        self._uncertain_lease_retirement: str | None = None
         self._lease_context: ContextVar[str | None] = ContextVar(
             f"xiaozhi_lease_{id(self)}",
             default=None,
         )
+
+    @property
+    def lease_retirement_uncertain(self) -> bool:
+        return self._uncertain_lease_retirement is not None
 
     async def _bridge(self, route: str, payload: dict):
         response = await self.client.post(
@@ -358,6 +364,8 @@ class KokoroHeadSpeaker:
                 and (not passive or receipt.get("passive") is True)
             )
 
+        if self._uncertain_lease_retirement is not None:
+            raise RuntimeError("Prior Xiaozhi speaker lease retirement unconfirmed")
         # Generate before the request: an uncertain timeout can only
         # release this exact grant, never a successor's matching device IDs.
         lease_id = uuid.uuid4().hex
@@ -375,6 +383,32 @@ class KokoroHeadSpeaker:
         }
         if passive:
             release_request["passive"] = True
+
+        async def _bounded_release() -> bool:
+            release_task = asyncio.create_task(self._bridge("/session", release_request))
+            done, pending = await asyncio.wait({release_task}, timeout=2.0)
+            if pending:
+                release_task.cancel()
+                release_task.add_done_callback(
+                    lambda task: None if task.cancelled() else task.exception()
+                )
+                self._uncertain_lease_retirement = lease_id
+                return False
+            if release_task.cancelled():
+                self._uncertain_lease_retirement = lease_id
+                return False
+            exc = release_task.exception()
+            if exc is not None:
+                self._uncertain_lease_retirement = lease_id
+                return False
+            released = release_task.result()
+            if not matches(released, False) or released.get("lease_id") != lease_id:
+                self._uncertain_lease_retirement = lease_id
+                return False
+            if self._uncertain_lease_retirement == lease_id:
+                self._uncertain_lease_retirement = None
+            return True
+
         try:
             # The bridge may have applied a lease even when its grant
             # response times out or the caller is cancelled. Relinquish
@@ -392,26 +426,22 @@ class KokoroHeadSpeaker:
                 409,
                 422,
             }
-            if not rejected:
-                try:
-                    await self._bridge("/session", release_request)
-                except Exception:
-                    pass
+            if not rejected and not await _bounded_release():
+                exc.add_note("Xiaozhi speaker lease retirement unconfirmed")
             raise
         if not matches(granted, True) or granted.get("lease_id") != lease_id:
             # A damaged or misdirected receipt cannot prove lease authority.
-            try:
-                await self._bridge("/session", release_request)
-            except Exception:
-                pass
-            raise RuntimeError("Xiaozhi speaker session grant identity unconfirmed")
+            released_ok = await _bounded_release()
+            err = RuntimeError("Xiaozhi speaker session grant identity unconfirmed")
+            if not released_ok:
+                err.add_note("Xiaozhi speaker lease retirement unconfirmed")
+            raise err
         context_token = self._lease_context.set(lease_id)
         try:
             yield
         finally:
             try:
-                released = await self._bridge("/session", release_request)
-                if not matches(released, False) or released.get("lease_id") != lease_id:
+                if not await _bounded_release():
                     raise RuntimeError("Xiaozhi speaker session release unconfirmed")
             finally:
                 self._lease_context.reset(context_token)

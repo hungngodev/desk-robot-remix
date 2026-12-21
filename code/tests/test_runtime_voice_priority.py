@@ -183,7 +183,7 @@ async def test_voice_accounting_failure_still_preempts_and_preserves_retry(fleet
     with monkeypatch.context() as m:
         error = OSError("voice accounting")
         if fault == "clock":
-            m.setattr("desk_robot.attention.continuous_monotonic", Mock(side_effect=error))
+            m.setattr("desk_robot.runtime.continuous_monotonic", Mock(side_effect=error))
         elif fault == "end":
             m.setattr(runtime.attention, "human_ended", Mock(side_effect=error))
         else:

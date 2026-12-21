@@ -24,6 +24,26 @@ try:
 except ModuleNotFoundError:
     from desk_robot.realtime_omni_protocol import coordinator_base_url
 
+try:
+    from desk_robot_voice_intents import continuous_monotonic, elapsed_with_sleep
+except ModuleNotFoundError:
+    from desk_robot.sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
+
+    def elapsed_with_sleep(
+        started_mono: float,
+        started_cont: float | None = None,
+        *,
+        now_mono: float | None = None,
+        now_cont: float | None = None,
+    ) -> float | None:
+        elapsed, error = validate_elapsed_with_sleep(
+            started_mono,
+            started_cont,
+            now_monotonic=now_mono,
+            now_continuous=now_cont,
+        )
+        return None if error is not None else elapsed
+
 # HTTPX timeouts bound individual network operations, not total elapsed time.
 # Keep these existing route budgets for optional tools; STOP/pickup keep
 # their separate physical acknowledgment and job ownership semantics.
@@ -155,10 +175,33 @@ def _superseded_result():
     }
 
 
-async def _await_readonly(request_mac, signal, timeout):
+_MAX_RETIRED_READONLY_TASKS_PER_SCOPE = 2
+_MAX_RETIRED_READONLY_TASKS = 4
+_RETIRED_READONLY_TASKS: dict[object, set[asyncio.Task]] = {}
+
+
+def _prune_retired_readonly_tasks() -> int:
+    total = 0
+    for key in tuple(_RETIRED_READONLY_TASKS):
+        bucket = _RETIRED_READONLY_TASKS[key]
+        bucket.difference_update({task for task in bucket if task.done()})
+        if not bucket:
+            del _RETIRED_READONLY_TASKS[key]
+        else:
+            total += len(bucket)
+    return total
+
+
+async def _await_readonly(request_mac, signal, timeout, *, scope: object = "default"):
     # Only optional read-only work is cancelled on a newer human turn.
     if signal.is_set():
         return _SUPERSEDED
+    total = _prune_retired_readonly_tasks()
+    bucket = _RETIRED_READONLY_TASKS.get(scope)
+    if total >= _MAX_RETIRED_READONLY_TASKS or (
+        bucket is not None and len(bucket) >= _MAX_RETIRED_READONLY_TASKS_PER_SCOPE
+    ):
+        raise asyncio.TimeoutError("Read-only tool retirement capacity reached")
     request_task = asyncio.create_task(request_mac())
     turn_task = asyncio.create_task(signal.wait())
     # Observe both child outcomes, including failures during teardown.
@@ -189,6 +232,18 @@ async def _await_readonly(request_mac, signal, timeout):
             await asyncio.wait(
                 pending, timeout=0.2, return_when=asyncio.ALL_COMPLETED
             )
+        if not request_task.done():
+            retired = _RETIRED_READONLY_TASKS.setdefault(scope, set())
+            retired.add(request_task)
+
+            def _discard(done_task: asyncio.Task, _scope: object = scope) -> None:
+                tasks = _RETIRED_READONLY_TASKS.get(_scope)
+                if tasks is not None:
+                    tasks.discard(done_task)
+                    if not tasks:
+                        _RETIRED_READONLY_TASKS.pop(_scope, None)
+
+            request_task.add_done_callback(_discard)
 
 
 def _valid_plan_receipt(result):
@@ -219,7 +274,7 @@ def _valid_plan_receipt(result):
 
 
 def _valid_visual_receipt(result):
-    return not (
+    if (
         result.get("source") != "authenticated_xiao_camera_and_local_vlm"
         or type(result.get("frames_used")) is not int
         or not 1 <= result["frames_used"] <= 2
@@ -227,7 +282,33 @@ def _valid_visual_receipt(result):
         or not 1 <= len(result["answer"].strip()) <= 2000
         or result.get("motor_authorized") is not False
         or result.get("charging_authorized") is not False
-    )
+    ):
+        return False
+    # Validate dual-clock oldest-frame receipt provenance when emitted (#365).
+    max_age_s = result.get("oldest_frame_max_age_s")
+    if max_age_s is not None and (
+        type(max_age_s) not in (int, float)
+        or not 0.0 < float(max_age_s) <= float(_READONLY_TIMEOUTS["look"])
+    ):
+        return False
+    oldest_mono = result.get("oldest_frame_age_ms")
+    oldest_cont = result.get("oldest_frame_continuous_age_ms")
+    if oldest_mono is not None or oldest_cont is not None:
+        if (
+            type(oldest_mono) not in (int, float)
+            or type(oldest_cont) not in (int, float)
+            or oldest_mono < 0
+            or oldest_cont < 0
+        ):
+            return False
+        limit_ms = (
+            float(max_age_s) * 1000.0
+            if max_age_s is not None
+            else float(_READONLY_TIMEOUTS["look"]) * 1000.0
+        )
+        if max(float(oldest_mono), float(oldest_cont)) > limit_ms:
+            return False
+    return True
 
 
 _MAX_TOOL_RESPONSE_BYTES = 65536
@@ -492,6 +573,11 @@ async def call(conn, route, payload=None):
             or (signal is not None and signal.is_set())
         )
 
+    started_mono = time.monotonic()
+    try:
+        started_cont = continuous_monotonic()
+    except OSError:
+        started_cont = None
     try:
         if readonly:
             signal = (
@@ -500,6 +586,7 @@ async def call(conn, route, payload=None):
             )
             response = await _await_readonly(
                 request_mac, signal, _READONLY_TIMEOUTS.get(route, 5),
+                scope=(robot, conn.device_id, id(conn)),
             )
             if response is _SUPERSEDED:
                 return _superseded_result()
@@ -528,6 +615,16 @@ async def call(conn, route, payload=None):
     # the job receipt; never expose its old payload to a newer voice turn.
     if turn_superseded:
         return {"_desk_robot_turn_superseded": True}
+    if route == "look" and started_cont is not None:
+        try:
+            now_mono, now_cont = time.monotonic(), continuous_monotonic()
+        except OSError:
+            return {"error": "Visual receipt clock unavailable", "retried": False}
+        elapsed = elapsed_with_sleep(
+            started_mono, started_cont, now_mono=now_mono, now_cont=now_cont,
+        )
+        if elapsed is None or elapsed > _READONLY_TIMEOUTS["look"]:
+            return {"error": "Visual receipt expired across suspend", "retried": False}
     return _format_receipt(response, route, robot, readonly)
 
 

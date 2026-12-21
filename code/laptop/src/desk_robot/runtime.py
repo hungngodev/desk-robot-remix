@@ -27,6 +27,7 @@ from .simulator import (
     SimulatedSpeaker,
     SimulationVision,
 )
+from .sleep_clock import continuous_monotonic
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
 from .transport import HttpHead
@@ -303,6 +304,12 @@ class Runtime:
                 self._room_dispatch_pending = None
                 return
             conn_epoch = getattr(self, "_room_connection_epoch", 0)
+            acq_gen = getattr(observation, "acquisition_consent_generation", None)
+            acq_epoch = getattr(observation, "acquisition_connection_epoch", None)
+            if (acq_gen is not None and acq_gen != grant_after) or (
+                acq_epoch is not None and acq_epoch != conn_epoch
+            ):
+                return
             self._room_dispatch_pending = (
                 observation, grant_after, True, conn_epoch,
             )
@@ -851,15 +858,19 @@ class Runtime:
         sync_voice = getattr(coord, "set_voice_state", None)
         visual = getattr(self, "multimodal", None)
         reports: list[BaseException] = []
+        critical_failed = False
 
         @contextmanager
-        def report():
+        def report(*, optional: bool = False):
+            nonlocal critical_failed
             # Only synchronous notifications. An error must reach the listener
             # for replay, but cannot skip another owner or prevent urgent STOP.
             try:
                 yield
             except (Exception, asyncio.CancelledError) as exc:
                 reports.append(exc)
+                if not optional:
+                    critical_failed = True
 
         def raise_failures(urgent=()):
             errors = [*urgent, *reports]
@@ -918,12 +929,13 @@ class Runtime:
                 sync_voice(active_robots=speech_active, voice_stop_unconfirmed=True)
             published = True
         if attention is not None and kind in ("speech_start", "normal", "group"):
-            with report():
+            with report(optional=True):
                 attention.human_started(
                     robot_id,
                     time.monotonic(),
                     source_turn_gen=source_turn_gen,
                     bridge_session_id=bridge_session_id,
+                    continuous_at=continuous_monotonic(),
                 )
         outcomes = await asyncio.gather(
             self._preempt_audio_floor(),
@@ -939,9 +951,9 @@ class Runtime:
                 if callable(sync_voice):
                     sync_voice(voice_stop_unconfirmed=False)
                 self._confirm_voice_stop(stop_attempt)
-        # Authenticated camera work can proceed after an audio failure, but
-        # never after a failed turn notification or shutdown.
-        if (visual is not None and not reports and not getattr(self, "_closed", False)
+        # Authenticated camera work can proceed after an audio or optional
+        # attention failure, never after a failed critical turn fence/shutdown.
+        if (visual is not None and not critical_failed and not getattr(self, "_closed", False)
                 and kind in ("speech_start", "normal", "group")):
             with report():
                 if type(prepared_epoch) is int:

@@ -10,6 +10,7 @@ import unicodedata
 import uuid
 from contextlib import asynccontextmanager
 from logging import getLogger
+from pathlib import Path
 from typing import Callable, Protocol
 
 from . import memory_worker
@@ -24,6 +25,7 @@ from .conversation_consent import GroupContextConsent
 from .fleet_dialogue_budget import RollingGroupBudget, group_utterance_limit
 from .memory import Memory, MemoryStore, MemoryWriteSealed
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
+from .private_files import read_private_text, replace_private_text
 from .sensor_event_contract import is_external_sound_report
 from .sleep_clock import (
     continuous_monotonic,
@@ -256,6 +258,85 @@ class Conversation:
         self._reply_owners: set[asyncio.Task] = set()
         self._unsettled_speaker_aborts: set[asyncio.Task] = set()
         self._in_flight_memory_reads: set[asyncio.Future] = set()
+        self._last_group_media_read_status: dict[str, object] = {
+            "status": "idle", "error_type": None, "count": 0,
+        }
+        self._timed_quiet_until_wall: float | None = None
+        self._timed_quiet_corrupt: bool = False
+        self._restore_timed_quiet()
+
+    def _timed_quiet_path(self) -> Path | None:
+        memory_dir = getattr(self.settings, "memory_dir", None)
+        if memory_dir is None:
+            return None
+        return Path(memory_dir) / "timed_quiet.json"
+
+    def _restore_timed_quiet(self) -> None:
+        path = self._timed_quiet_path()
+        if path is None:
+            return
+        try:
+            raw = read_private_text(path, missing_ok=True)
+        except (OSError, ValueError):
+            self._timed_quiet_corrupt = True
+            return
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            self._timed_quiet_corrupt = True
+            return
+        until = data.get("quiet_until_wall") if isinstance(data, dict) else None
+        if (
+            type(until) not in (int, float)
+            or not math.isfinite(float(until))
+            or float(until) <= 0.0
+        ):
+            self._timed_quiet_corrupt = True
+            return
+        self._timed_quiet_until_wall = float(until)
+
+    def set_timed_quiet(self, duration_s: float) -> float:
+        """Persist a bounded timed-quiet wall expiry without clearing manual quiet."""
+        if (
+            type(duration_s) not in (int, float)
+            or not math.isfinite(float(duration_s))
+            or not 0.0 < float(duration_s) <= 86400.0
+        ):
+            raise ValueError("Timed quiet duration must be finite and in (0, 86400] seconds")
+        expiry = time.time() + float(duration_s)
+        path = self._timed_quiet_path()
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            replace_private_text(
+                path,
+                json.dumps({"quiet_until_wall": expiry}, separators=(",", ":")) + "\n",
+            )
+        self._timed_quiet_corrupt = False
+        self._timed_quiet_until_wall = expiry
+        return expiry
+
+    def timed_quiet_active(self, now_wall: float | None = None) -> bool:
+        """True while timed quiet is active or persisted state is corrupt."""
+        if getattr(self, "_timed_quiet_corrupt", False):
+            return True
+        until = getattr(self, "_timed_quiet_until_wall", None)
+        if until is None:
+            return False
+        now = time.time() if now_wall is None else now_wall
+        if type(now) not in (int, float) or not math.isfinite(float(now)):
+            return True
+        if float(now) < until:
+            return True
+        self._timed_quiet_until_wall = None
+        path = self._timed_quiet_path()
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
 
     def _track_memory_read(self, future: asyncio.Future) -> asyncio.Future:
         reads = self.__dict__.setdefault("_in_flight_memory_reads", set())
@@ -821,20 +902,39 @@ class Conversation:
         atomic_stamp: tuple[float, int] | None = None
         used_atomic = False
         # Optional context failure must not strand the speaker lease.
+        read_mode = "missing_adapter"
+        error_type: str | None = None
         try:
             read_limit = remaining if live_media_allowed else 16
             if callable(atomic_read):
+                read_mode = "atomic"
                 raw, atomic_stamp = atomic_read(
                     robot_id, time.monotonic(), limit=read_limit,
                 )
                 used_atomic = True
             elif callable(read_timeline):
+                read_mode = "legacy"
                 raw = read_timeline(robot_id, time.monotonic(), limit=read_limit)
             else:
                 raw = []
-        except Exception:
+        except Exception as exc:
             raw = []
             atomic_stamp = None
+            error_type = type(exc).__name__
+            self._last_group_media_read_status = {
+                "status": "atomic_error" if read_mode == "atomic" else "legacy_error",
+                "error_type": error_type,
+                "count": 0,
+            }
+        else:
+            self._last_group_media_read_status = {
+                "status": (
+                    "missing_adapter" if read_mode == "missing_adapter"
+                    else "ok" if raw else "empty"
+                ),
+                "error_type": None,
+                "count": len(raw) if isinstance(raw, list) else 0,
+            }
         if live_media_allowed:
             timeline = consent.filter_camera_items(raw, robot_id=robot_id)
             # Record admission only after filtering pre-regrant visual evidence.

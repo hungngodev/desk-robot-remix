@@ -246,3 +246,75 @@ async def test_tool_receipt_is_bound_to_current_robot(
             "error_code": "robot_identity_mismatch",
             "retried": False,
         }
+
+
+@pytest.mark.asyncio
+async def test_await_readonly_retains_unfinished_tasks_and_bounds_admission(tools):
+    import asyncio
+
+    module, _head = tools
+    module._RETIRED_READONLY_TASKS.clear()
+    release = asyncio.Event()
+
+    async def stubborn():
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass
+        return {"ok": True}
+
+    # Per-scope limit blocks one wedged connection without starving peers.
+    for _ in range(module._MAX_RETIRED_READONLY_TASKS_PER_SCOPE):
+        with pytest.raises(asyncio.TimeoutError):
+            await module._await_readonly(stubborn, asyncio.Event(), 0.01, scope="robot-a")
+    with pytest.raises(asyncio.TimeoutError, match="retirement capacity"):
+        await module._await_readonly(stubborn, asyncio.Event(), 0.01, scope="robot-a")
+
+    # Repeated barge-in on a second scope consumes the remaining global capacity.
+    for _ in range(
+        module._MAX_RETIRED_READONLY_TASKS - module._MAX_RETIRED_READONLY_TASKS_PER_SCOPE
+    ):
+        barge = asyncio.Event()
+        barge.set()
+        assert (
+            await module._await_readonly(stubborn, barge, 0.05, scope="robot-b")
+            is module._SUPERSEDED
+        )
+        active_barge = asyncio.Event()
+        asyncio.get_running_loop().call_later(0.01, active_barge.set)
+        assert (
+            await module._await_readonly(stubborn, active_barge, 0.5, scope="robot-b")
+            is module._SUPERSEDED
+        )
+
+    assert module._prune_retired_readonly_tasks() == module._MAX_RETIRED_READONLY_TASKS
+    with pytest.raises(asyncio.TimeoutError, match="retirement capacity"):
+        await module._await_readonly(stubborn, asyncio.Event(), 0.01, scope="robot-c")
+    release.set()
+    pending = [task for bucket in module._RETIRED_READONLY_TASKS.values() for task in bucket]
+    await asyncio.gather(*pending)
+    await asyncio.sleep(0)
+    assert not module._RETIRED_READONLY_TASKS
+
+
+def test_visual_receipt_rejects_expired_dual_clock_oldest_frame(tools):
+    """#365: reject look receipts whose dual-clock oldest frame age exceeds bound."""
+    module, _head = tools
+    base = {
+        "source": "authenticated_xiao_camera_and_local_vlm",
+        "frames_used": 1,
+        "answer": "A mug on the desk.",
+        "motor_authorized": False,
+        "charging_authorized": False,
+        "oldest_frame_max_age_s": 5.0,
+        "oldest_frame_age_ms": 1000.0,
+        "oldest_frame_continuous_age_ms": 1200.0,
+    }
+    assert module._valid_visual_receipt(base) is True
+    assert module._valid_visual_receipt(
+        {**base, "oldest_frame_continuous_age_ms": 5100.0}
+    ) is False
+    assert module._valid_visual_receipt(
+        {**base, "oldest_frame_continuous_age_ms": None}
+    ) is False
