@@ -1004,3 +1004,21 @@ def test_continuous_provenance_false_fails_closed_under_require_continuous():
         require_continuous=True, continuous_provenance=False,
     )
     assert elapsed is None and err == "suspend_clock_unavailable"
+
+
+def test_continuous_sample_fallback_and_oserror_fail_closed(monkeypatch):
+    from desk_robot import sleep_clock as sc
+
+    monkeypatch.setattr(sc, "continuous_monotonic_sample", lambda: (10.5, False))
+    elapsed, err = sc.validate_elapsed_with_sleep(
+        10.0, 10.0, now_monotonic=10.5, require_continuous=True,
+    )
+    assert elapsed is None and err == "suspend_clock_unavailable"
+
+    def boom():
+        raise OSError("clock unavailable")
+
+    monkeypatch.setattr(sc, "continuous_monotonic_sample", boom)
+    elapsed, err = sc.validate_elapsed_with_sleep(10.0, 10.0, now_monotonic=10.5)
+    assert elapsed is None and err == "suspend_clock_unavailable"
+    assert math.isinf(sc.elapsed_with_sleep(10.0, 10.0, now_monotonic=10.5))

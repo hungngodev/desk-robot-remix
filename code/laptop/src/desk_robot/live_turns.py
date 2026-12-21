@@ -53,8 +53,10 @@ class VideoFrame:
 class ObservationRequest:
     """Deliver flush before dispatching this request or any of its audio.
 
-    Recheck ``is_current(epoch)`` after awaiting external delivery; another event
-    may have interrupted the request while the adapter was suspended.
+    Recheck ``observation_is_current_and_fresh(request, now=...)`` after awaiting
+    flush or external delivery; another event or elapsed frame age may have
+    invalidated the request while the adapter was suspended. Retire expired
+    reservations explicitly with ``finish_observation(request.epoch)``.
     """
 
     flush: FlushPlayback

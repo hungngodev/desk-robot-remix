@@ -66,6 +66,10 @@ A direct human battery question is not subject to this unsolicited speech budget
    Keep the new utterance. Observe actual silence latency at the speaker.
    Forward `ObservationRequest.flush` before dispatching a new idle observation,
    and forward flushes returned by connection, turn, quiet and opt-out changes.
+   After awaiting the flush or transport send, recheck both epoch identity and
+   original `captured_at` age with `observation_is_current_and_fresh(request, now=...)`;
+   retire any expired or superseded reservation with `finish_observation(request.epoch)`
+   instead of dispatching stale video.
 4. Keep the model busy through generation **and device playback completion**.
    Keep tool activity busy until it stops. Clear busy state only for the current
    work; an obsolete completion must not declare a newer turn idle.

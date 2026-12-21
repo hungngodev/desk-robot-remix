@@ -534,6 +534,9 @@ def test_observation_is_current_and_fresh_checks_epoch_and_age():
     req = value.poll_observation(now=10.5)
     assert req is not None
     assert value.observation_is_current_and_fresh(req, now=10.5)
+    assert value.observation_is_current_and_fresh(req, now=10.0 + value.frame_max_age)
+    assert not value.observation_is_current_and_fresh(req, now=9.9)
     assert not value.observation_is_current_and_fresh(req, now=10.0 + value.frame_max_age + 0.1)
+    assert value.finish_observation(req.epoch)
     value.disable_proactivity()
     assert not value.observation_is_current_and_fresh(req, now=10.5)

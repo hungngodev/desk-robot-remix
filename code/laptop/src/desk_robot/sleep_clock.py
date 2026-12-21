@@ -87,7 +87,12 @@ def validate_elapsed_with_sleep(
         if not is_valid_clock_sample(start_continuous):
             return None, "invalid_continuous_clock"
         try:
-            cont_now = continuous_monotonic() if now_continuous is None else now_continuous
+            if now_continuous is None:
+                cont_now, live_continuous = continuous_monotonic_sample()
+                if require_continuous and not live_continuous:
+                    return None, "suspend_clock_unavailable"
+            else:
+                cont_now = now_continuous
         except OSError:
             return None, "suspend_clock_unavailable"
         if not is_valid_clock_sample(cont_now):
