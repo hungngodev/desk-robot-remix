@@ -291,6 +291,8 @@ async def _request_live_read(
 
 async def request(args: argparse.Namespace, settings: Settings) -> object:
     mode = settings.mode
+    if args.action == "power" and mode != "hardware":
+        raise ValueError("Power status requires hardware mode for the WROOM fuel gauge")
     headers = {"Authorization": f"Bearer {secret(settings.coordinator_token_env)}"}
     # Explicit Mac API bearer credentials must not transit env HTTP proxies.
     async with httpx.AsyncClient(
