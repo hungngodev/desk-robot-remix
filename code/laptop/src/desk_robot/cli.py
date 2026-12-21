@@ -461,15 +461,15 @@ def _doctor_calibration(robot: RobotConfig, *, simulation: bool) -> dict[str, ob
 
 
 def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, object]:
-    trials_file = getattr(settings, "trials_file", None)
+    trials_file = settings.trials_file
     result: dict[str, object] = {
         "mode": settings.mode,
         "python_env": True,
         "ollama_installed": shutil.which("ollama") is not None,
         "ffmpeg_installed": shutil.which("ffmpeg") is not None,
         "physical_test_status": "not run",
-        "trials_file": str(trials_file) if trials_file is not None else None,
-        "trials_file_present": Path(trials_file).is_file() if trials_file is not None else False,
+        "trials_file": str(trials_file),
+        "trials_file_present": trials_file.is_file(),
         "room_station": _doctor_room_station(settings),
         "credentials_present": all(
             os.environ.get(n)

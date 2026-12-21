@@ -236,12 +236,12 @@ def test_doctor_only_requests_live_media_when_requested(
     ],
 )
 def test_doctor_reports_degraded_optional_subsystems_without_hardware(
-    enabled, port, available, expected, monkeypatch, capsys,
+    enabled, port, available, expected, monkeypatch, capsys, tmp_path,
 ):
     settings = SimpleNamespace(
         mode="hardware", coordinator_token_env="DRX_TEST_OPERATOR",
         tools_token_env="DRX_TEST_TOOLS", robots=[], room_station_enabled=enabled,
-        room_station_port=port,
+        room_station_port=port, trials_file=tmp_path / "physical-trials.csv",
     )
     probes = []
 
