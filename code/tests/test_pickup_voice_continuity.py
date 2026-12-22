@@ -608,8 +608,12 @@ def test_group_media_timeline_status_and_timed_quiet_persistence(settings, tmp_p
     assert not (tmp_path / "timed_quiet.json").exists()
 
     for bad in ("{corrupt", json.dumps({"quiet_until_wall": 9999.0})):
-        (tmp_path / "timed_quiet.json").write_text(bad, encoding="utf-8")
-        (tmp_path / "timed_quiet.json").chmod(0o600)
+        path = tmp_path / "timed_quiet.json"
+        path.write_text(bad, encoding="utf-8")
+        path.chmod(0o600)
         corrupt = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+        with pytest.raises(RuntimeError, match="corrupt"):
+            corrupt.set_timed_quiet(60.0, robot_id="robot-01", event_id="ev-corrupt")
+        assert path.read_text(encoding="utf-8") == bad
         assert corrupt.timed_quiet_active("robot-01") is True
         assert corrupt.timed_quiet_active("robot-02") is True

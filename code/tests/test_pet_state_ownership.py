@@ -582,5 +582,14 @@ async def test_api_safety_policy_sound_limit_timed_quiet_and_ain0_bound(settings
             assert ok.json()["timed_quiet_until"] == 9999.0
             assert ok.json()["manual_quiet_cleared"] is False
             assert seen_quiet == [("robot-01", 300.0, None)]
+
+            def fail_corrupt(_d, *, robot_id, event_id=None):
+                raise RuntimeError("corrupt")
+
+            runtime.conversation.set_timed_quiet = fail_corrupt
+            err = client.post(
+                "/v1/pet/robot-01/timed-quiet", headers=tool, json={"duration_s": 300},
+            )
+            assert err.status_code == 503
     finally:
         await runtime.pet.close()

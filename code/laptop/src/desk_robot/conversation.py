@@ -357,6 +357,10 @@ class Conversation:
             raise ValueError("Timed quiet duration must be finite and in (0, 86400] seconds")
         if event_id is not None and (not isinstance(event_id, str) or not event_id.strip()):
             raise ValueError("Timed quiet event_id must be a non-empty string")
+        if self._timed_quiet_corrupt:
+            raise RuntimeError(
+                "Persisted timed quiet state is corrupt; refusing partial overwrite"
+            )
         existing = self._timed_quiet_by_robot.get(robot_id)
         if existing is not None and event_id is not None and event_id in existing[1]:
             return existing[0]
@@ -364,11 +368,12 @@ class Conversation:
         if event_id is not None:
             event_ids.append(event_id)
         expiry = time.time() + float(duration_s)
+        if existing is not None:
+            expiry = max(existing[0], expiry)
         candidate = dict(self._timed_quiet_by_robot)
         candidate[robot_id] = (expiry, event_ids)
         self._persist_timed_quiet(candidate)
         self._timed_quiet_by_robot = candidate
-        self._timed_quiet_corrupt = False
         return expiry
 
     def timed_quiet_active(self, robot_id: str, *, now_wall: float | None = None) -> bool:

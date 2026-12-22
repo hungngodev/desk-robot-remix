@@ -783,3 +783,19 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(setting
         })
         assert replay.status_code == 200
         assert reloaded._timed_quiet_by_robot[robot_id][0] == first_expiry
+        # Corrupt persisted state fails closed without 500 or un-quieting peers.
+        persisted_path.write_text("{corrupt", encoding="utf-8")
+        persisted_path.chmod(0o600)
+        corrupt = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+        app.state.runtime.conversation = corrupt
+        during_corrupt = client.post(url, json={
+            "event_id": "omni_" + "c" * 12 + "_" + "2" * 20,
+            "transcript": f"hey {settings.robots[0].name}, be quiet for 5 minutes",
+            "accepted_at_us": stamp,
+            "audio_committed_at_us": stamp,
+            "voice_turn_generation": 2,
+        })
+        assert during_corrupt.status_code == 200
+        assert persisted_path.read_text(encoding="utf-8") == "{corrupt"
+        assert corrupt.timed_quiet_active(robot_id) is True
+        assert corrupt.timed_quiet_active(peer_id) is True

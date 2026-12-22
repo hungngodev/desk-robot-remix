@@ -440,7 +440,11 @@ def register_native_omni_routes(
                     spoken, robot_name=robot_cfg.name, fleet_names=fleet_names,
                 )
                 if duration_s is not None:
-                    setter(duration_s, robot_id=robot_id, event_id=request.event_id)
+                    try:
+                        setter(duration_s, robot_id=robot_id, event_id=request.event_id)
+                    except RuntimeError:
+                        # Corrupt persisted state already fails closed for every robot.
+                        pass
         memory_opt_in = (
             settings.voice_transcript_memory_enabled
             and settings.voice_memory_tools_enabled
@@ -805,7 +809,10 @@ def register_native_omni_routes(
         setter = getattr(conv, "set_timed_quiet", None)
         if not callable(setter):
             raise HTTPException(503, "Timed quiet owner unavailable")
-        expiry = setter(request.duration_s, robot_id=robot_id)
+        try:
+            expiry = setter(request.duration_s, robot_id=robot_id)
+        except RuntimeError as exc:
+            raise HTTPException(503, "Persisted timed quiet state is corrupt") from exc
         return {
             "robot_id": robot_id,
             "timed_quiet_until": expiry,
