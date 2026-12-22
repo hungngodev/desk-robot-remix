@@ -26,6 +26,7 @@ from .sleep_clock import (
     continuous_monotonic,
     elapsed_with_sleep,
     is_valid_clock_sample,
+    validate_elapsed_with_sleep,
 )
 
 
