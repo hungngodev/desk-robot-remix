@@ -85,10 +85,11 @@ def install(env) -> None:
     generated.mkdir(parents=True, exist_ok=True)
     env.Append(CPPPATH=[str(project / "src")])
 
+    adapters = {"Wire_nRF52.cpp": adapt_wire, "Adafruit_BME680.cpp": adapt_bme}
+
     def middleware(build_env, node):
         path = Path(node.srcnode().get_abspath())
-        adapter = {"Wire_nRF52.cpp": adapt_wire,
-                   "Adafruit_BME680.cpp": adapt_bme}.get(path.name)
+        adapter = adapters.get(path.name)
         if adapter is None:
             return node
         original = path.read_text()
@@ -102,5 +103,5 @@ def install(env) -> None:
         # The generated file retains upstream copyright/license headers.
         return build_env.Object(str(target), CPPPATH=build_env.get("CPPPATH", []) + [str(path.parent)])
 
-    env.AddBuildMiddleware(middleware, "*Wire_nRF52.cpp")
-    env.AddBuildMiddleware(middleware, "*Adafruit_BME680.cpp")
+    for filename in adapters:
+        env.AddBuildMiddleware(middleware, "*" + filename)
