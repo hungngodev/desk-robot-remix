@@ -8,6 +8,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from logging import getLogger
 from pathlib import Path
@@ -261,7 +262,7 @@ class Conversation:
         self._last_group_media_read_status: dict[str, object] = {
             "status": "idle", "error_type": None, "count": 0,
         }
-        self._timed_quiet_until_wall: float | None = None
+        self._timed_quiet_by_robot: dict[str, tuple[float, deque[str]]] = {}
         self._timed_quiet_corrupt: bool = False
         self._restore_timed_quiet()
 
@@ -270,6 +271,28 @@ class Conversation:
         if memory_dir is None:
             return None
         return Path(memory_dir) / "timed_quiet.json"
+
+    def _persist_timed_quiet(
+        self, by_robot: dict[str, tuple[float, deque[str]]] | None = None,
+    ) -> None:
+        path = self._timed_quiet_path()
+        if path is None:
+            return
+        state = self._timed_quiet_by_robot if by_robot is None else by_robot
+        if not state:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        payload = {
+            "by_robot": {
+                rid: {"until_wall": until, "event_ids": list(ids)}
+                for rid, (until, ids) in state.items()
+            }
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        replace_private_text(path, json.dumps(payload, separators=(",", ":")) + "\n")
 
     def _restore_timed_quiet(self) -> None:
         path = self._timed_quiet_path()
@@ -287,55 +310,84 @@ class Conversation:
         except ValueError:
             self._timed_quiet_corrupt = True
             return
-        until = data.get("quiet_until_wall") if isinstance(data, dict) else None
-        if (
-            type(until) not in (int, float)
-            or not math.isfinite(float(until))
-            or float(until) <= 0.0
-        ):
+        if not isinstance(data, dict) or set(data) != {"by_robot"}:
             self._timed_quiet_corrupt = True
             return
-        self._timed_quiet_until_wall = float(until)
+        by_robot = data["by_robot"]
+        if not isinstance(by_robot, dict):
+            self._timed_quiet_corrupt = True
+            return
+        restored: dict[str, tuple[float, deque[str]]] = {}
+        for rid, entry in by_robot.items():
+            if not isinstance(rid, str) or not rid or not isinstance(entry, dict):
+                self._timed_quiet_corrupt = True
+                return
+            if set(entry) != {"until_wall", "event_ids"}:
+                self._timed_quiet_corrupt = True
+                return
+            until = entry["until_wall"]
+            event_ids = entry["event_ids"]
+            if (
+                type(until) not in (int, float)
+                or not math.isfinite(float(until))
+                or float(until) <= 0.0
+                or not isinstance(event_ids, list)
+                or len(event_ids) > 32
+                or any(not isinstance(eid, str) or not eid.strip() for eid in event_ids)
+            ):
+                self._timed_quiet_corrupt = True
+                return
+            restored[rid] = (float(until), deque(event_ids, maxlen=32))
+        self._timed_quiet_by_robot = restored
 
-    def set_timed_quiet(self, duration_s: float) -> float:
-        """Persist a bounded timed-quiet wall expiry without clearing manual quiet."""
+    def set_timed_quiet(
+        self, duration_s: float, *, robot_id: str, event_id: str | None = None,
+    ) -> float:
+        """Persist per-robot timed-quiet wall expiry without clearing manual/scheduled quiet."""
+        if (
+            not isinstance(robot_id, str)
+            or robot_id not in {robot.id for robot in self.settings.robots}
+        ):
+            raise ValueError("Unknown robot_id for timed quiet")
         if (
             type(duration_s) not in (int, float)
             or not math.isfinite(float(duration_s))
             or not 0.0 < float(duration_s) <= 86400.0
         ):
             raise ValueError("Timed quiet duration must be finite and in (0, 86400] seconds")
+        if event_id is not None and (not isinstance(event_id, str) or not event_id.strip()):
+            raise ValueError("Timed quiet event_id must be a non-empty string")
+        existing = self._timed_quiet_by_robot.get(robot_id)
+        if existing is not None and event_id is not None and event_id in existing[1]:
+            return existing[0]
+        event_ids = deque(existing[1], maxlen=32) if existing is not None else deque(maxlen=32)
+        if event_id is not None:
+            event_ids.append(event_id)
         expiry = time.time() + float(duration_s)
-        path = self._timed_quiet_path()
-        if path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            replace_private_text(
-                path,
-                json.dumps({"quiet_until_wall": expiry}, separators=(",", ":")) + "\n",
-            )
+        candidate = dict(self._timed_quiet_by_robot)
+        candidate[robot_id] = (expiry, event_ids)
+        self._persist_timed_quiet(candidate)
+        self._timed_quiet_by_robot = candidate
         self._timed_quiet_corrupt = False
-        self._timed_quiet_until_wall = expiry
         return expiry
 
-    def timed_quiet_active(self, now_wall: float | None = None) -> bool:
-        """True while timed quiet is active or persisted state is corrupt."""
+    def timed_quiet_active(self, robot_id: str, *, now_wall: float | None = None) -> bool:
+        """True while this robot's timed quiet is active or persisted state is corrupt."""
         if getattr(self, "_timed_quiet_corrupt", False):
             return True
-        until = getattr(self, "_timed_quiet_until_wall", None)
-        if until is None:
+        by_robot = getattr(self, "_timed_quiet_by_robot", None)
+        if not by_robot:
+            return False
+        entry = by_robot.get(robot_id)
+        if entry is None:
             return False
         now = time.time() if now_wall is None else now_wall
         if type(now) not in (int, float) or not math.isfinite(float(now)):
             return True
-        if float(now) < until:
+        if float(now) < entry[0]:
             return True
-        self._timed_quiet_until_wall = None
-        path = self._timed_quiet_path()
-        if path is not None:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
+        del by_robot[robot_id]
+        self._persist_timed_quiet()
         return False
 
     def _track_memory_read(self, future: asyncio.Future) -> asyncio.Future:

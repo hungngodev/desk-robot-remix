@@ -491,15 +491,41 @@ async def test_pet_state_snapshots_are_immutable_and_feed_api_policy(
 
 async def test_api_safety_policy_sound_limit_timed_quiet_and_ain0_bound(settings, tokens, tmp_path):
     from desk_robot.api import create_app
-    from desk_robot.config import RobotConfig
+    from desk_robot.config import BellySqueezeCommissioning, RobotConfig
     from desk_robot.runtime import Runtime
     from fastapi.testclient import TestClient
     from pydantic import ValidationError
 
-    # #761: AIN0 3.3 V rail limit is ~26400 counts at 125 uV/count.
-    RobotConfig(id="robot-01", name="Pip", token_env="A", squeeze_raw_threshold=26399)
+    # #761: AIN0 3.3 V rail limit (<26400) + strict commissioning bands & gap.
+    rail_comm = BellySqueezeCommissioning(
+        unloaded_min_raw=24000, unloaded_max_raw=24000,
+        squeezed_min_raw=26399, squeezed_max_raw=26399,
+        polarity=1, max_noise_spread_raw=100,
+        fitted_span_min_raw=0, fitted_span_max_raw=26399,
+    )
+    RobotConfig(
+        id="robot-01", name="Pip", token_env="A",
+        squeeze_raw_threshold=26399, squeeze_raw_commissioning=rail_comm,
+    )
     with pytest.raises(ValidationError):
-        RobotConfig(id="robot-01", name="Pip", token_env="A", squeeze_raw_threshold=26400)
+        RobotConfig(
+            id="robot-01", name="Pip", token_env="A",
+            squeeze_raw_threshold=26400, squeeze_raw_commissioning=rail_comm,
+        )
+    with pytest.raises(ValidationError):
+        RobotConfig(id="robot-01", name="Pip", token_env="A", squeeze_raw_threshold=8000)
+    with pytest.raises(ValidationError):
+        RobotConfig(
+            id="robot-01", name="Pip", token_env="A",
+            squeeze_raw_threshold=24000, squeeze_raw_commissioning=rail_comm,
+        )
+    with pytest.raises(ValidationError):
+        BellySqueezeCommissioning(
+            unloaded_min_raw=100, unloaded_max_raw=400,
+            squeezed_min_raw=350, squeezed_max_raw=600,
+            polarity=1, max_noise_spread_raw=300,
+            fitted_span_min_raw=0, fitted_span_max_raw=1000,
+        )
 
     settings.memory_dir = tmp_path / "memory"
     settings.trials_file = tmp_path / "trials.jsonl"
@@ -510,7 +536,12 @@ async def test_api_safety_policy_sound_limit_timed_quiet_and_ain0_bound(settings
     runtime.pet.voice_monitor_ready = True
     runtime.pet.states["robot-01"].enabled = True
     seen_quiet = []
-    runtime.conversation.set_timed_quiet = lambda d: (seen_quiet.append(d), 9999.0)[1]
+
+    def record_quiet(d, *, robot_id, event_id=None):
+        seen_quiet.append((robot_id, d, event_id))
+        return 9999.0
+
+    runtime.conversation.set_timed_quiet = record_quiet
     runtime.close = lambda: asyncio.sleep(0)
     app = create_app(settings, runtime=runtime)
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
@@ -550,6 +581,6 @@ async def test_api_safety_policy_sound_limit_timed_quiet_and_ain0_bound(settings
             assert ok.status_code == 200
             assert ok.json()["timed_quiet_until"] == 9999.0
             assert ok.json()["manual_quiet_cleared"] is False
-            assert seen_quiet == [300.0]
+            assert seen_quiet == [("robot-01", 300.0, None)]
     finally:
         await runtime.pet.close()

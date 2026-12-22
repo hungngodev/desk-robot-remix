@@ -580,14 +580,36 @@ def test_group_media_timeline_status_and_timed_quiet_persistence(settings, tmp_p
     assert conv._group_media_timeline("robot-01", 4, consent) == []
     assert conv._last_group_media_read_status["status"] == "missing_adapter"
 
-    expiry = conv.set_timed_quiet(60.0)
-    assert conv.timed_quiet_active(now_wall=expiry - 1.0) is True
+    import json
+
+    expiry = conv.set_timed_quiet(300.0, robot_id="robot-01", event_id="ev-1")
+    raw = json.loads((tmp_path / "timed_quiet.json").read_text(encoding="utf-8"))
+    assert set(raw) == {"by_robot"}
+    assert set(raw["by_robot"]) == {"robot-01"}
+    assert raw["by_robot"]["robot-01"]["event_ids"] == ["ev-1"]
+    assert conv.timed_quiet_active("robot-01", now_wall=expiry - 170.0) is True
+    assert conv.timed_quiet_active("robot-01", now_wall=expiry - 1.0) is True
+    assert conv.timed_quiet_active("robot-02", now_wall=expiry - 1.0) is False
     reloaded = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
-    assert reloaded.timed_quiet_active(now_wall=expiry - 1.0) is True
-    assert reloaded.timed_quiet_active(now_wall=expiry + 1.0) is False
+    assert reloaded.timed_quiet_active("robot-01", now_wall=expiry - 1.0) is True
+    # Duplicate event_id cannot extend deadline even across restart.
+    assert reloaded.set_timed_quiet(600.0, robot_id="robot-01", event_id="ev-1") == expiry
+    assert reloaded.timed_quiet_active("robot-02", now_wall=expiry - 1.0) is False
+    # Failed persist leaves in-memory state unchanged.
+    with pytest.raises(OSError, match="disk full"):
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                reloaded, "_persist_timed_quiet",
+                lambda *_a: (_ for _ in ()).throw(OSError("disk full")),
+            )
+            reloaded.set_timed_quiet(60.0, robot_id="robot-02", event_id="ev-2")
+    assert reloaded.timed_quiet_active("robot-02", now_wall=expiry - 1.0) is False
+    assert reloaded.timed_quiet_active("robot-01", now_wall=expiry) is False
     assert not (tmp_path / "timed_quiet.json").exists()
 
-    (tmp_path / "timed_quiet.json").write_text("{corrupt", encoding="utf-8")
-    (tmp_path / "timed_quiet.json").chmod(0o600)
-    corrupt = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
-    assert corrupt.timed_quiet_active() is True
+    for bad in ("{corrupt", json.dumps({"quiet_until_wall": 9999.0})):
+        (tmp_path / "timed_quiet.json").write_text(bad, encoding="utf-8")
+        (tmp_path / "timed_quiet.json").chmod(0o600)
+        corrupt = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+        assert corrupt.timed_quiet_active("robot-01") is True
+        assert corrupt.timed_quiet_active("robot-02") is True

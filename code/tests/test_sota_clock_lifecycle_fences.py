@@ -724,16 +724,29 @@ def test_cooldown_writer_only_publishes_complete_snapshots(tmp_path, monkeypatch
 @pytest.mark.asyncio
 @pytest.mark.parametrize("age", [None, 0])
 async def test_belly_pressure_transition_edges_and_aux_paths(tmp_path, age):
+    from desk_robot.config import BellySqueezeCommissioning
+
     assert _belly_pressure_transition(500, 500, None) == (True, None)
     squeezed, ev = _belly_pressure_transition(500, 500, False)
     assert squeezed is True
     assert ev is not None and ev.kind == "squeeze"
     assert _belly_pressure_transition(499, 500, True) == (False, None)
     assert _belly_pressure_transition(600, 500, True) == (True, None)
+    inv_squeezed, inv_ev = _belly_pressure_transition(500, 500, False, polarity=-1)
+    assert inv_squeezed is True and inv_ev is not None and inv_ev.kind == "squeeze"
+    assert _belly_pressure_transition(501, 500, True, polarity=-1) == (False, None)
 
     fleet = load_settings(ROOT / "config/fleet.simulation.toml")
     fleet.mode = "hardware"
+    comm = BellySqueezeCommissioning(
+        unloaded_min_raw=100, unloaded_max_raw=250,
+        squeezed_min_raw=500, squeezed_max_raw=650,
+        polarity=1, max_noise_spread_raw=200,
+        fitted_span_min_raw=0, fitted_span_max_raw=1000,
+    )
+    fleet.robots[0].squeeze_raw_commissioning = comm
     fleet.robots[0].squeeze_raw_threshold = 500
+    fleet.robots[1].squeeze_raw_commissioning = comm
     fleet.robots[1].squeeze_raw_threshold = 500
     heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
     memory = MemoryStore(tmp_path, list(heads))

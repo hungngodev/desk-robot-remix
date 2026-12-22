@@ -51,3 +51,9 @@ commissioning check on ADS1115 `AIN0`:
    rail count (`< 26,400` counts at 125 µV/count, i.e., `<= 26399`). Values at
    or above `26,400` counts cannot be distinguished from a stuck 3.3 V rail and
    are rejected.
+4. Record `squeeze_raw_commissioning` alongside `squeeze_raw_threshold` in
+   `RobotConfig` (`unloaded_min_raw`, `unloaded_max_raw`, `squeezed_min_raw`,
+   `squeezed_max_raw`, `polarity` `1` or `-1`, `max_noise_spread_raw`,
+   `fitted_span_min_raw`, and `fitted_span_max_raw`). Without valid
+   commissioning evidence whose separated bands cover `squeeze_raw_threshold`,
+   belly squeeze stays disabled at both config validation and runtime.

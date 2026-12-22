@@ -664,3 +664,122 @@ def test_omni_heard_rejects_stale_and_midwrite_disconnected_generation(
         assert store.count(robot_id) == 0
         assert store.get_episode(robot_id, midwrite_id) is None
         assert not hub.heard_history[robot_id]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("be quiet for five minutes", 300.0),
+        ("hey pip, be quiet for 5 minutes", 300.0),
+        ("hush for half an hour", 1800.0),
+        ("stop talking for 30 seconds", 30.0),
+        ("please stay quiet for twenty-five mins", 1500.0),
+        ("hey dot, be quiet for 5 minutes", None),
+        ("be quiet", None),
+        ("not now", None),
+        ('"be quiet for 5 minutes"', None),
+        ("I said be quiet for 5 minutes", None),
+        ("be quiet for 5 minutes?", None),
+        ("be quiet for 25 hours", None),
+        ("be quiet for 0 minutes", None),
+        ("be quiet for 5 minutes" + " " * 230 + "?", None),
+        ("be quiet for 5 minutes" + " a" * 130, None),
+    ],
+)
+def test_parse_timed_quiet_duration_s_boundaries(text, expected):
+    from desk_robot.api_native_omni_routes import parse_timed_quiet_duration_s
+
+    assert parse_timed_quiet_duration_s(text, robot_name="Pip", fleet_names=("Dot",)) == expected
+
+
+def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(settings, tmp_path):
+    """#1245: /omni-heard sets per-robot timed quiet with no active bid and no raw transcript."""
+    import json
+
+    from desk_robot.conversation import Conversation
+    from desk_robot.multimodal import CameraFrameHub
+    from desk_robot.simulator import SimulatedChat, SimulatedSpeaker
+
+    settings.mode = "hardware"
+    settings.memory_dir = tmp_path / "private"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = False
+    settings.voice_transcript_memory_enabled = False
+    ids = [r.id for r in settings.robots]
+    robot_id, peer_id = ids[0], ids[1]
+    store = MemoryStore(settings.memory_dir, ids)
+    hub = CameraFrameHub(ids)
+    conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+
+    class AdmitAllAttention:
+        def heard_is_current(self, _rid, _audio_at):
+            return True
+
+        def heard(self, _rid, _eid, _text, _audio_at, *, consent_generation, continuous_at):
+            return True
+
+        def discard_heard(self, _rid, _eid):
+            pass
+
+    app = FastAPI()
+    app.state.runtime = SimpleNamespace(
+        memory=store,
+        multimodal=SimpleNamespace(hub=hub),
+        attention=AdmitAllAttention(),
+        conversation=conv,
+        _voice_turn_generations={robot_id: 2},
+    )
+    register_native_omni_routes(
+        app, settings, authorize=lambda: None,
+        coordinator=lambda: SimpleNamespace(robot=settings.robot),
+        native_pet_speech_policy=lambda _robot_id: {},
+    )
+    url = f"/v1/pet/{robot_id}/omni-heard"
+    stamp = time.monotonic_ns() // 1000
+    with TestClient(app) as client:
+        for idx, text in enumerate((
+            "be quiet",
+            "not now",
+            '"be quiet for 5 minutes"',
+            f"hey {settings.robots[1].name}, be quiet for 5 minutes",
+        )):
+            resp = client.post(url, json={
+                "event_id": f"omni_{'a' * 12}_{idx:020d}",
+                "transcript": text,
+                "accepted_at_us": stamp,
+                "audio_committed_at_us": stamp,
+                "voice_turn_generation": 2,
+            })
+            assert resp.status_code == 200
+        assert not (settings.memory_dir / "timed_quiet.json").exists()
+        assert conv.timed_quiet_active(robot_id) is False
+
+        eid = "omni_" + "b" * 12 + "_" + "1" * 20
+        ok = client.post(url, json={
+            "event_id": eid,
+            "transcript": f"hey {settings.robots[0].name}, be quiet for 5 minutes",
+            "accepted_at_us": stamp,
+            "audio_committed_at_us": stamp,
+            "voice_turn_generation": 2,
+        })
+        assert ok.status_code == 200
+        assert conv.timed_quiet_active(robot_id) is True
+        assert conv.timed_quiet_active(peer_id) is False
+        persisted_path = settings.memory_dir / "timed_quiet.json"
+        raw = persisted_path.read_text(encoding="utf-8")
+        assert "quiet" not in raw.lower()
+        assert set(json.loads(raw)["by_robot"]) == {robot_id}
+        first_expiry = conv._timed_quiet_by_robot[robot_id][0]
+        # Replay of the same event_id after hub reset cannot extend expiry.
+        hub.heard_history[robot_id].clear()
+        reloaded = Conversation(settings, SimulatedChat(), SimulatedSpeaker())
+        app.state.runtime.conversation = reloaded
+        replay = client.post(url, json={
+            "event_id": eid,
+            "transcript": f"hey {settings.robots[0].name}, be quiet for 10 minutes",
+            "accepted_at_us": stamp,
+            "audio_committed_at_us": stamp,
+            "voice_turn_generation": 2,
+        })
+        assert replay.status_code == 200
+        assert reloaded._timed_quiet_by_robot[robot_id][0] == first_expiry

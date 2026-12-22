@@ -4221,9 +4221,16 @@ async def test_selective_only_mode_copies_single_existing_eyewitness_event(fleet
 
 async def test_hardware_aux_sensors_react_only_to_real_calibrated_edges(fleet, tmp_path):
     from desk_robot.aux import validate_aux
+    from desk_robot.config import BellySqueezeCommissioning
 
     fleet.mode = "hardware"
     fleet.robots[0].nose_twist_threshold_counts = 500
+    fleet.robots[0].squeeze_raw_commissioning = BellySqueezeCommissioning(
+        unloaded_min_raw=50, unloaded_max_raw=300,
+        squeezed_min_raw=8000, squeezed_max_raw=10000,
+        polarity=1, max_noise_spread_raw=2000,
+        fitted_span_min_raw=0, fitted_span_max_raw=26399,
+    )
     fleet.robots[0].squeeze_raw_threshold = 8000
     fleet.robots[0].proximity_near_raw_threshold = 120
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
@@ -4324,8 +4331,15 @@ async def test_hardware_aux_sensors_react_only_to_real_calibrated_edges(fleet, t
 
 async def test_belly_squeeze_decoupled_from_jaw_clipping_staleness_and_recovery(fleet, tmp_path):
     from desk_robot.aux import validate_aux
+    from desk_robot.config import BellySqueezeCommissioning
 
     fleet.mode = "hardware"
+    fleet.robots[0].squeeze_raw_commissioning = BellySqueezeCommissioning(
+        unloaded_min_raw=50, unloaded_max_raw=300,
+        squeezed_min_raw=8000, squeezed_max_raw=10000,
+        polarity=1, max_noise_spread_raw=2000,
+        fitted_span_min_raw=0, fitted_span_max_raw=26399,
+    )
     fleet.robots[0].squeeze_raw_threshold = 8000
     memory = MemoryStore(tmp_path, [robot.id for robot in fleet.robots])
     chat = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
@@ -14859,7 +14873,9 @@ async def test_remember_touch_splits_burst_on_sleep_and_forwards_continuous_at(f
 
 
 async def test_unreachable_belly_threshold_above_3v3_rail_never_emits_squeeze(fleet, tmp_path):
-    """#761: squeeze_raw_threshold >= 26400 (3.3 V / 125 uV) is rejected."""
+    """#761: rail/uncommissioned/out-of-gap thresholds stay disabled; polarity=-1 works."""
+    from desk_robot.config import BellySqueezeCommissioning
+
     fleet.mode = "hardware"
     fleet.robots[0].squeeze_raw_threshold = 26400
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -14870,7 +14886,7 @@ async def test_unreachable_belly_threshold_above_3v3_rail_never_emits_squeeze(fl
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 1
 
-    def pkt(adc, seq):
+    def pkt(adc, seq, *, boot_id=9):
         return {
             "robot_id": "robot-01",
             "pulse": {"present": False, "valid": False, "part_id": 0,
@@ -14879,20 +14895,50 @@ async def test_unreachable_belly_threshold_above_3v3_rail_never_emits_squeeze(fl
                        "magnet": [0, 0, 0], "seq": [0, 0, 0], "age_ms": [0, 0, 0]},
             "force": {"adc": [adc, 0], "jaw_seq": 1, "belly_seq": seq,
                       "belly_age_ms": 10, "belly_valid": True, "valid": True,
-                      "calibrated": False, "boot_id": 9},
+                      "calibrated": False, "boot_id": boot_id},
             "climate": {"temp_centi": 2150, "rh_centi": 5000, "valid": True},
             "power": {"cell_mv": 3900, "soc_centi": 8000, "bus_mv": 5100, "shunt_uv": 5,
                       "fuel_valid": True, "fuel_seq": 1, "monitor_valid": True,
                       "current_calibrated": False},
             "proximity": {"raw": 20, "valid": True, "gesture": 0, "gesture_events": 0,
-                          "physically_qualified": False, "boot_id": 9},
+                          "physically_qualified": False, "boot_id": boot_id},
         }
 
     try:
+        # 1. >= 26400 rail count stays disabled.
         await pet._observe_aux("robot-01", 1, pkt(100, 1))
         await pet._observe_aux("robot-01", 1, pkt(27000, 2))
         assert state.last_force_squeeze is None
         assert not any(m.kind == "squeeze" for m in memory.recent("robot-01"))
+        # 2. Bare threshold without commissioning stays disabled at runtime.
+        fleet.robots[0].squeeze_raw_threshold = 8000
+        await pet._observe_aux("robot-01", 1, pkt(100, 3))
+        await pet._observe_aux("robot-01", 1, pkt(10000, 4))
+        assert state.last_force_squeeze is None
+        assert not any(m.kind == "squeeze" for m in memory.recent("robot-01"))
+        # 3. Mutated threshold outside the commissioning gap stays disabled.
+        inv_comm = BellySqueezeCommissioning(
+            unloaded_min_raw=9000, unloaded_max_raw=10000,
+            squeezed_min_raw=100, squeezed_max_raw=500,
+            polarity=-1, max_noise_spread_raw=1000,
+            fitted_span_min_raw=0, fitted_span_max_raw=12000,
+        )
+        fleet.robots[0].squeeze_raw_commissioning = inv_comm
+        fleet.robots[0].squeeze_raw_threshold = 9500
+        await pet._observe_aux("robot-01", 1, pkt(10000, 5))
+        await pet._observe_aux("robot-01", 1, pkt(200, 6))
+        assert state.last_force_squeeze is None
+        assert not any(m.kind == "squeeze" for m in memory.recent("robot-01"))
+        # 4. Falling-edge polarity=-1 emits squeeze only on drop into squeezed band.
+        fleet.robots[0].squeeze_raw_threshold = 500
+        await pet._observe_aux("robot-01", 1, pkt(9500, 7, boot_id=10))
+        assert state.last_force_squeeze is False
+        await pet._observe_aux("robot-01", 1, pkt(500, 8, boot_id=10))
+        assert state.last_force_squeeze is True
+        assert sum(m.kind == "squeeze" for m in memory.recent("robot-01")) == 1
+        await pet._observe_aux("robot-01", 1, pkt(9500, 9, boot_id=10))
+        assert state.last_force_squeeze is False
+        assert sum(m.kind == "squeeze" for m in memory.recent("robot-01")) == 1
     finally:
         state.enabled = False
         await pet.close()
@@ -14994,17 +15040,22 @@ async def test_observe_side_ranges_forwards_continuous_clock_to_tracker_and_noti
 async def test_timed_quiet_suppresses_unsolicited_speech_without_clearing_manual_quiet(
     fleet, tmp_path,
 ):
-    """#1245 (pet-side): conversation.timed_quiet_active gates unsolicited output cleanly."""
+    """#1245 (pet-side): per-robot timed_quiet_active gates output + Job.kind snapshot."""
+    from desk_robot.controller import Job
+
     active = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     conv = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
-    conv.timed_quiet_active = lambda: active
+    conv.timed_quiet_active = lambda rid: active and rid == "robot-01"
     pet = PetController(fleet, {}, conv, memory, KeyScene(), speech_cooldown=0)
+    pet.coordinator_jobs = {"j1": Job("j1", "robot-01", "navigate", state="running")}
     pet.set_voice_monitor_ready(True)
     state = pet.states["robot-01"]
     state.enabled, state.generation = True, 1
     try:
+        assert pet._coordinator_jobs_snapshot("robot-01") == (("j1", "navigate", "running"),)
         assert pet.is_quiet("robot-01") is True
+        assert pet.is_quiet("robot-02") is False
         assert state.quiet is False
         assert not pet._consider_speech(
             "robot-01", SceneChange("touch_tap", "Tap during timed quiet", 1.0), 1,

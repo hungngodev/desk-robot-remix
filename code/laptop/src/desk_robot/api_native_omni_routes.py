@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
+import re
 import sqlite3
 import time
 import uuid
@@ -22,11 +24,102 @@ from .api_ingress import require_configured_robot
 from .brain_context import compose_brain_context
 from .config import Settings
 from .controller import OperationError
+from .realtime_omni_protocol import MAX_PET_NAME_INPUT, pet_name_key
 from .sensor_event_contract import is_finite_number
 from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 
 _wall_time = time.time
 _UNTRACKED_GENERATIONS = object()
+
+_TIMED_QUIET_WORD_ONES = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+_TIMED_QUIET_WORD_TENS = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+}
+_TIMED_QUIET_NUM_PAT = (
+    r"(?:half\s+an?\s+(?P<half_unit>minute|hour)"
+    r"|(?P<num>(?:\d+(?:\.\d+)?|a|an|zero|one|two|three|four|five|six|seven|eight|nine|"
+    r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"(?:twenty|thirty|forty|fifty|sixty)(?:[-\s]+(?:one|two|three|four|five|six|seven|"
+    r"eight|nine))?))\s+(?P<unit>seconds?|secs?|minutes?|mins?|hours?|hrs?))"
+)
+_TIMED_QUIET_RE = re.compile(
+    rf"^(?:(?:can|could|would|will)\s+you\s+(?:please\s+)?|please\s+)?"
+    rf"(?:be\s+quiet|stay\s+quiet|quiet|hush|shush|stop\s+talking)"
+    rf"\s+for\s+{_TIMED_QUIET_NUM_PAT}(?:[,\s]+please)?$",
+    re.IGNORECASE,
+)
+
+
+def parse_timed_quiet_duration_s(
+    text: str, *, robot_name: str, fleet_names: tuple[str, ...] = (),
+) -> float | None:
+    """Parse an explicit, unquoted, addressed timed-quiet duration in (0, 86400] s."""
+    if not isinstance(text, str) or not text.strip() or "?" in text:
+        return None
+    if any(ch in text for ch in ('"', "“", "”", "‘", "’", "'")):
+        return None
+    collapsed = " ".join(text.split())
+    if not collapsed or len(collapsed) > 240:
+        return None
+    if collapsed[:4].casefold() == "hey ":
+        tail = collapsed[4:]
+        keys = {pet_name_key(name) for name in (robot_name, *fleet_names)}
+        matched = None
+        for end in range(min(len(tail), MAX_PET_NAME_INPUT), 0, -1):
+            if end < len(tail) and tail[end] not in " ,!.?:":
+                continue
+            key = pet_name_key(tail[:end])
+            if key == "robot" or (key is not None and key in keys):
+                matched = (key, tail[end + 1:].strip())
+                break
+        if matched is None:
+            return None
+        key, collapsed = matched
+        if key not in ("robot", pet_name_key(robot_name)):
+            return None
+    body = collapsed.strip(" .,!")
+    match = _TIMED_QUIET_RE.fullmatch(body)
+    if match is None:
+        return None
+    half_unit = match.group("half_unit")
+    if half_unit:
+        return 1800.0 if half_unit.lower() == "hour" else 30.0
+    raw_num = match.group("num").strip().lower()
+    if raw_num in ("a", "an"):
+        value = 1.0
+    elif raw_num[0].isdigit():
+        value = float(raw_num)
+    else:
+        tokens = [t for t in re.split(r"[-\s]+", raw_num) if t]
+        if len(tokens) == 1:
+            if tokens[0] in _TIMED_QUIET_WORD_ONES:
+                value = float(_TIMED_QUIET_WORD_ONES[tokens[0]])
+            elif tokens[0] in _TIMED_QUIET_WORD_TENS:
+                value = float(_TIMED_QUIET_WORD_TENS[tokens[0]])
+            else:
+                return None
+        elif (
+            len(tokens) == 2
+            and tokens[0] in _TIMED_QUIET_WORD_TENS
+            and tokens[1] in _TIMED_QUIET_WORD_ONES
+            and 1 <= _TIMED_QUIET_WORD_ONES[tokens[1]] <= 9
+        ):
+            value = float(_TIMED_QUIET_WORD_TENS[tokens[0]] + _TIMED_QUIET_WORD_ONES[tokens[1]])
+        else:
+            return None
+    unit = match.group("unit").lower()
+    scale = 3600.0 if unit.startswith(("hour", "hr")) else (
+        60.0 if unit.startswith(("minute", "min")) else 1.0
+    )
+    duration_s = value * scale
+    if not math.isfinite(duration_s) or not 0.0 < duration_s <= 86400.0:
+        return None
+    return duration_s
 
 
 def _voice_turn_generation_current(
@@ -338,6 +431,16 @@ def register_native_omni_routes(
             observe = getattr(pet, "observe_human_response", None)
             if callable(observe):
                 observe(robot_id, spoken[:240], now=audio_at)
+            conv = getattr(app.state.runtime, "conversation", None)
+            setter = getattr(conv, "set_timed_quiet", None)
+            if callable(setter):
+                robot_cfg = settings.robot(robot_id)
+                fleet_names = tuple(r.name for r in settings.robots if r.id != robot_id)
+                duration_s = parse_timed_quiet_duration_s(
+                    spoken, robot_name=robot_cfg.name, fleet_names=fleet_names,
+                )
+                if duration_s is not None:
+                    setter(duration_s, robot_id=robot_id, event_id=request.event_id)
         memory_opt_in = (
             settings.voice_transcript_memory_enabled
             and settings.voice_memory_tools_enabled
@@ -702,7 +805,7 @@ def register_native_omni_routes(
         setter = getattr(conv, "set_timed_quiet", None)
         if not callable(setter):
             raise HTTPException(503, "Timed quiet owner unavailable")
-        expiry = setter(request.duration_s)
+        expiry = setter(request.duration_s, robot_id=robot_id)
         return {
             "robot_id": robot_id,
             "timed_quiet_until": expiry,
