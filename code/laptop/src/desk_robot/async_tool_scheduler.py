@@ -179,6 +179,8 @@ class AsyncToolScheduler:
             item.state = "failed"
             item.error = type(failure).__name__
         self._remove_active(tool_id)
+        # History retains the outcome, not ended tasks and their traceback frames.
+        item.task = item.execution = None
         self._retired[tool_id] = item
         if len(self._retired) > self.MAX_RETAINED_RETIRED:
             del self._retired[next(iter(self._retired))]

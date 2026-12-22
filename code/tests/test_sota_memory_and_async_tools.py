@@ -6,11 +6,13 @@ No real hardware, external LLMs, or network calls.
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import hmac
 import json
 import threading
 import time
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -1025,6 +1027,30 @@ async def test_expired_before_start_skips_factory_and_p0_revokes_uncancellable_w
         "resilient-1", now=102.0, current_turn_gen=1,
         current_connection_id="connection", current_consent_epoch=1,
     )
+
+
+@pytest.mark.asyncio
+async def test_failed_tool_history_does_not_retain_worker_temporaries():
+    scheduler = AsyncToolScheduler(clock=lambda: 100.0)
+    lease = AsyncToolLease(
+        "failed", "status", "robot-01", "connection", 1, 1, "SILENT", 100.0, 110.0,
+    )
+    refs = []
+
+    class WorkLocal:
+        pass
+
+    async def work():
+        temporary = WorkLocal()
+        refs.append(weakref.ref(temporary))
+        raise ValueError("synthetic read failure")
+
+    scheduler.admit(lease, work)
+    assert await scheduler.await_retired(lease.tool_call_id)
+    assert scheduler.state(lease.tool_call_id) == "failed"
+    assert scheduler.result(lease.tool_call_id) is None
+    gc.collect()
+    assert len(refs) == 1 and refs[0]() is None
 
 
 @pytest.mark.asyncio
