@@ -471,6 +471,22 @@ def main() -> int:
     finally:
         os.close(report_dir)
     print("Machine-readable verification: " + str(args.report))
+    if receipt["source_suite_pass"] and not clean_same_commit:
+        snapshots = (checkout_before, checkout_after)
+        if any(snapshot["sha"] is None or snapshot.get("error") for snapshot in snapshots):
+            reason = "could not read checkout identity"
+        elif checkout_before["sha"] != checkout_after["sha"]:
+            reason = "checkout commit changed during verification"
+        elif any(snapshot["tracked_clean"] is not True for snapshot in snapshots):
+            reason = "tracked checkout was not clean"
+        elif any(snapshot["root_tree_intact"] is not True for snapshot in snapshots):
+            reason = "tracked checkout was incomplete"
+        else:
+            reason = "checkout evidence changed during verification"
+        print(
+            f"INCOMPLETE: {reason}. See checkout_before and checkout_after in the report.",
+            file=sys.stderr,
+        )
     return 0 if receipt["source_suite_pass"] and clean_same_commit else 1
 
 

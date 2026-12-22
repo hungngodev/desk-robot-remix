@@ -371,7 +371,7 @@ def test_timeout_preserves_bounded_partial_compiler_logs(monkeypatch, tmp_path):
 
 
 def test_passing_source_checks_never_clear_commercial_or_physical_batch_gates(
-    monkeypatch, tmp_path,
+    monkeypatch, tmp_path, capsys,
 ):
     import json
 
@@ -390,6 +390,7 @@ def test_passing_source_checks_never_clear_commercial_or_physical_batch_gates(
         "verify_system.py", "--suite", "all", "--report", str(report),
     ])
     assert verify.main() == 0  # source program succeeded, NOT a product release
+    assert capsys.readouterr().err == ""
     receipt = json.loads(report.read_text())
     assert receipt["source_suite_pass"] is True
     assert receipt["commercial_cad_rights_verified"] is False
@@ -404,10 +405,14 @@ def test_passing_source_checks_never_clear_commercial_or_physical_batch_gates(
     assert receipt["checkout_before"]["sha"] == "a" * 40
 
 
-@pytest.mark.parametrize("fault", ["changed_commit", "dirty_tree", "missing_git",
-                                   "partial_tree"])
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("changed_commit", "checkout commit changed during verification"),
+    ("dirty_tree", "tracked checkout was not clean"),
+    ("missing_git", "could not read checkout identity"),
+    ("partial_tree", "tracked checkout was incomplete"),
+])
 def test_successful_test_stages_do_not_certify_unpinned_checkout(
-    monkeypatch, tmp_path, fault,
+    monkeypatch, tmp_path, capsys, fault, reason,
 ):
     stages = [("stage", ["true"], tmp_path, 1)]
     monkeypatch.setattr(verify, "steps", lambda suite, build: stages)
@@ -425,7 +430,7 @@ def test_successful_test_stages_do_not_certify_unpinned_checkout(
         final = {**clean, "root_tree_intact": False}
     else:
         final = {"sha": None, "tracked_clean": None,
-                 "root_tree_intact": False, "error": "git unavailable"}
+                 "root_tree_intact": False, "error": "raw git diagnostic private-marker"}
     snapshots = iter((clean, final))
     monkeypatch.setattr(verify, "source_snapshot", lambda: next(snapshots))
     report = tmp_path / "pin-receipt.json"
@@ -433,6 +438,9 @@ def test_successful_test_stages_do_not_certify_unpinned_checkout(
         "verify_system.py", "--suite", "all", "--report", str(report),
     ])
     assert verify.main() == 1
+    assert capsys.readouterr().err.strip() == (
+        f"INCOMPLETE: {reason}. See checkout_before and checkout_after in the report."
+    )
     import json
     receipt = json.loads(report.read_text())
     assert receipt["source_suite_pass"] is True
