@@ -24,7 +24,6 @@ from .soil_calibration import SoilCalibration
 
 STATION = "room-pod-01"
 ROOM_OBSERVATION_SOURCE = "local_usb_shared_station_observation_not_identity"
-SENSORS = ("scd40", "bme688", "ld2410c", "soil", "amg8833")
 MAX_FRAME_BYTES = 4096
 # Per-port unpredictable causal marker. A delayed USB JSON frame written
 # before this challenge must never inherit a fresh Mac receive timestamp.
@@ -38,6 +37,7 @@ MAX_STATION_CLOCK_LEAD_S = 3.0
 STATION_CLOCK_DRIFT_RATIO = 0.001
 MAX_AGES_MS = {"scd40": 8500, "bme688": 3000, "ld2410c": 3000,
                "soil": 3000, "amg8833": 3000}
+SENSORS = tuple(MAX_AGES_MS)
 
 
 @dataclass(frozen=True)
