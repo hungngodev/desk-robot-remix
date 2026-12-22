@@ -214,6 +214,7 @@ class APIIngress:
                 delivered = True
                 return {"type": "http.request", "body": bytes(body), "more_body": False}
 
+            scope["desk_robot_raw_body_sha256"] = hashlib.sha256(body).hexdigest()
             await self.app(scope, replay, send)
         finally:
             if not exempt:

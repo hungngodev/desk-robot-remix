@@ -107,8 +107,16 @@ async def test_real_xiaozhi_tool_failure_returns_bounded_no_retry_error(
         issued_us = int(request.headers["x-desk-robot-tool-receipt-at-us"])
         assert issued_us > 0
         signed_fields = [
-            1, "robot-01", "mac-head-01", 0, request.method,
-            request.url.path, issued_us, receipt_id,
+            2,
+            "robot-01",
+            "mac-head-01",
+            0,
+            request.method,
+            request.url.path,
+            request.url.query.decode("ascii"),
+            hashlib.sha256(request.content).hexdigest(),
+            issued_us,
+            receipt_id,
         ]
         signing_input = json.dumps(
             signed_fields, separators=(",", ":"), ensure_ascii=True,

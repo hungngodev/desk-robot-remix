@@ -67,12 +67,25 @@ def _tool_receipt_message(
     generation: int,
     method: str,
     path: str,
+    raw_query: str,
+    body_sha256: str,
     issued_us: int,
     receipt_id: str,
 ) -> bytes:
-    """Canonical bridge to Mac receipt payload, never model supplied text."""
+    """Canonical bridge to Mac HMAC v2 receipt payload, never model supplied text."""
     return json.dumps(
-        [1, robot_id, device_id, generation, method.upper(), path, issued_us, receipt_id],
+        [
+            2,
+            robot_id,
+            device_id,
+            generation,
+            method.upper(),
+            path,
+            raw_query,
+            body_sha256,
+            issued_us,
+            receipt_id,
+        ],
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
@@ -300,6 +313,22 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             return None
         if secrets.compare_digest(signing_token, app.state.tool_token):
             return None
+        scope = getattr(request, "scope", None)
+        if not isinstance(scope, Mapping):
+            return None
+        raw_query_bytes = scope.get("query_string")
+        body_sha256 = scope.get("desk_robot_raw_body_sha256")
+        if (
+            not isinstance(raw_query_bytes, (bytes, bytearray))
+            or type(body_sha256) is not str
+            or len(body_sha256) != 64
+            or any(char not in "0123456789abcdef" for char in body_sha256)
+        ):
+            return None
+        try:
+            raw_query = bytes(raw_query_bytes).decode("ascii")
+        except UnicodeDecodeError:
+            return None
         expected = hmac.new(
             signing_token.encode("utf-8"),
             _tool_receipt_message(
@@ -308,6 +337,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 generation,
                 request.method,
                 request.url.path,
+                raw_query,
+                body_sha256,
                 issued_us,
                 receipt_id,
             ),

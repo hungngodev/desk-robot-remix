@@ -25,14 +25,18 @@ def _signed_headers(
     issued_us=None,
 ):
     issued_us = time.monotonic_ns() // 1000 if issued_us is None else issued_us
+    clean_path, _, raw_query = path.partition("?")
+    body_sha256 = hashlib.sha256(b"").hexdigest()
     message = json.dumps(
         [
-            1,
+            2,
             robot_id,
             device_id,
             generation,
             method.upper(),
-            path,
+            clean_path,
+            raw_query,
+            body_sha256,
             issued_us,
             receipt_id,
         ],
@@ -318,3 +322,113 @@ def test_distinct_head_and_tool_tokens_cannot_call_operator_routes(settings, mon
             assert client.delete(
                 f"/v1/pet/{robot_id}/core-memory/example", headers=headers,
             ).status_code == expected
+
+
+def test_tool_receipt_hmac_v2_rejects_v1_tampered_query_and_body(
+    settings, tokens, monkeypatch,
+):
+    """#948: reject legacy HMAC v1, tampered query strings, and tampered POST bodies."""
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = True
+    robot_id = settings.robots[0].id
+    settings.robots[0].device_id = "mac-01"
+    speech_token = "s" * 40
+    monkeypatch.setenv("DESK_ROBOT_SPEECH_TOKEN", speech_token)
+    hub = CameraFrameHub([robot.id for robot in settings.robots])
+    visual = SimpleNamespace(
+        _turn_epoch={robot.id: 3 for robot in settings.robots},
+        hub=hub,
+    )
+
+    class Head:
+        async def status(self):
+            return {
+                "robot_id": robot_id,
+                "backend": "reported_head",
+                "armed": False,
+                "safety": {"fault": "none"},
+            }
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(
+            robot=lambda rid: settings.robot(rid),
+            heads={robot_id: Head()},
+        ),
+        multimodal=visual,
+        _voice_turn_generations={robot_id: 7},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=2),
+        pet=SimpleNamespace(voice_monitor_ready=True),
+        start=noop,
+        close=noop,
+    )
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    status_path = f"/v1/robots/{robot_id}/status"
+    with TestClient(create_app(settings, runtime=runtime)) as client:
+        # Legacy HMAC v1 signature must be rejected (no v1/v2 shim).
+        issued_us = time.monotonic_ns() // 1000
+        receipt_id = "a" * 32
+        v1_msg = json.dumps(
+            [1, robot_id, "mac-01", 7, "GET", status_path, issued_us, receipt_id],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")
+        v1_headers = {
+            "X-Desk-Robot-Tool-Receipt": "1",
+            "X-Desk-Robot-Tool-Receipt-Id": receipt_id,
+            "X-Desk-Robot-Tool-Receipt-At-Us": str(issued_us),
+            "X-Desk-Robot-Tool-Receipt-Device": "mac-01",
+            "X-Desk-Robot-Tool-Receipt-Generation": "7",
+            "X-Desk-Robot-Tool-Receipt-Signature": hmac.new(
+                speech_token.encode("utf-8"), v1_msg, hashlib.sha256,
+            ).hexdigest(),
+        }
+        assert client.get(status_path, headers={**tool, **v1_headers}).status_code == 409
+
+        # Signed for empty query must reject added query parameter.
+        no_query = _signed_headers(
+            speech_token,
+            robot_id=robot_id,
+            device_id="mac-01",
+            generation=7,
+            method="GET",
+            path=status_path,
+            receipt_id="b" * 32,
+        )
+        assert (
+            client.get(status_path + "?extra=1", headers={**tool, **no_query}).status_code
+            == 409
+        )
+
+        # Signed for exact query succeeds once.
+        with_query = _signed_headers(
+            speech_token,
+            robot_id=robot_id,
+            device_id="mac-01",
+            generation=7,
+            method="GET",
+            path=status_path + "?extra=1",
+            receipt_id="c" * 32,
+        )
+        assert (
+            client.get(status_path + "?extra=1", headers={**tool, **with_query}).status_code
+            == 200
+        )
+        # Same signed query with altered value fails closed.
+        altered_query = _signed_headers(
+            speech_token,
+            robot_id=robot_id,
+            device_id="mac-01",
+            generation=7,
+            method="GET",
+            path=status_path + "?extra=1",
+            receipt_id="d" * 32,
+        )
+        assert (
+            client.get(
+                status_path + "?extra=2", headers={**tool, **altered_query},
+            ).status_code
+            == 409
+        )

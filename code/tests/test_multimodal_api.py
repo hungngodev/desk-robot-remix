@@ -11,20 +11,27 @@ from fastapi.testclient import TestClient
 
 
 def _signed_tool_headers(
-    settings, tokens, robot_id, path, generation, monkeypatch, *, method="GET",
+    settings, tokens, robot_id, path, generation, monkeypatch, *,
+    method="GET", params=None, body=b"",
 ):
-    """Mint an independent, one-use Xiaozhi receipt for a real Mac route."""
+    """Mint an independent, one-use Xiaozhi HMAC v2 receipt for a real Mac route."""
+    import httpx
+
     robot = settings.robot(robot_id)
     if not robot.device_id:
         robot.device_id = f"test-{robot_id}-head"
     speech_token = "s" * 40
     monkeypatch.setenv(settings.speech_bridge_token_env, speech_token)
-    path = path.partition("?")[0]
+    parsed = httpx.URL(path)
+    if params is not None:
+        parsed = parsed.copy_merge_params(params)
+    raw_query = parsed.query.decode("ascii")
+    body_sha256 = hashlib.sha256(body).hexdigest()
     issued_us = time.monotonic_ns() // 1000
     receipt_id = secrets.token_hex(16)
     message = json.dumps(
-        [1, robot_id, robot.device_id, generation, method, path,
-         issued_us, receipt_id],
+        [2, robot_id, robot.device_id, generation, method, parsed.path,
+         raw_query, body_sha256, issued_us, receipt_id],
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
@@ -2346,6 +2353,7 @@ def test_native_memory_tool_receipt_respects_consent_turn_and_pet_isolation(
             url, params={"query": "key green mug"},
             headers=_signed_tool_headers(
                 settings, tokens, pet.id, url, 0, monkeypatch,
+                params={"query": "key green mug"},
             ),
         )
         assert recall.status_code == 200
@@ -3907,7 +3915,12 @@ def test_signed_tool_receipt_owner_cannot_be_reused_for_peer(settings, tokens, m
         headers = _signed_tool_headers(settings, tokens, robot, path, 41, monkeypatch)
         request = SimpleNamespace(
             headers={key.lower(): value for key, value in headers.items()},
-            method="GET", url=SimpleNamespace(path=path),
+            method="GET",
+            url=SimpleNamespace(path=path, query=""),
+            scope={
+                "query_string": b"",
+                "desk_robot_raw_body_sha256": hashlib.sha256(b"").hexdigest(),
+            },
         )
         owner = captured["requested_tool_context"](request, robot)
         assert owner is not None
@@ -4064,13 +4077,19 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
     runtime._on_voice_generations({robot: 10, peer: 1})
     app = create_app(settings, runtime=runtime)
 
-    def headers(generation):
-        return _signed_tool_headers(
-            settings, tokens, robot, path, generation, monkeypatch, method="POST",
-        )
+    def headers(generation, body_bytes=b""):
+        return {
+            **_signed_tool_headers(
+                settings, tokens, robot, path, generation, monkeypatch,
+                method="POST", body=body_bytes,
+            ),
+            "Content-Type": "application/json",
+        }
 
-    first_headers = headers(10)
-    delayed_headers = headers(10)
+    old_raw = json.dumps({"question": old_question}, separators=(",", ":")).encode()
+    new_raw = json.dumps({"question": new_question}, separators=(",", ":")).encode()
+    first_headers = headers(10, old_raw)
+    delayed_headers = headers(10, old_raw)
     tasks = []
     try:
         async with app.router.lifespan_context(app):
@@ -4078,7 +4097,7 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
                 transport=httpx.ASGITransport(app=app), base_url="http://test",
             ) as client:
                 old = asyncio.create_task(client.post(
-                    path, headers=first_headers, json={"question": old_question},
+                    path, headers=first_headers, content=old_raw,
                 ))
                 tasks.append(old)
                 await asyncio.wait_for(old_entered.wait(), timeout=2)
@@ -4106,10 +4125,11 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
                     assert not old_finished.is_set()
 
                 runtime._on_voice_generations({robot: 11})
-                new_headers = ({"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
-                               if change == "operator" else headers(11))
+                new_headers = ({"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"],
+                                "Content-Type": "application/json"}
+                               if change == "operator" else headers(11, new_raw))
                 new = asyncio.create_task(client.post(
-                    path, headers=new_headers, json={"question": new_question},
+                    path, headers=new_headers, content=new_raw,
                 ))
                 tasks.append(new)
                 await asyncio.wait_for(new_entered.wait(), timeout=2)
@@ -4118,7 +4138,7 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
                 runtime._on_voice_generations({robot: 12 if change == "operator" else 11})
 
                 delayed = await asyncio.wait_for(client.post(
-                    path, headers=delayed_headers, json={"question": old_question},
+                    path, headers=delayed_headers, content=old_raw,
                 ), timeout=2)
                 assert delayed.status_code == 409
                 assert service._question_epoch[robot] == question_epoch
