@@ -53,8 +53,10 @@ class VideoFrame:
 class ObservationRequest:
     """Deliver flush before dispatching this request or any of its audio.
 
-    Recheck ``is_current(epoch)`` after awaiting external delivery; another event
-    may have interrupted the request while the adapter was suspended.
+    Recheck ``observation_is_current_and_fresh(request, now=...)`` after awaiting
+    flush or external delivery; another event or elapsed frame age may have
+    invalidated the request while the adapter was suspended. Retire expired
+    reservations explicitly with ``finish_observation(request.epoch)``.
     """
 
     flush: FlushPlayback
@@ -343,3 +345,15 @@ class LiveTurns:
             return False
         self._pending_observation = None
         return True
+
+    def observation_is_current_and_fresh(
+        self, request: ObservationRequest, *, now: float,
+    ) -> bool:
+        """Pure recheck for post-flush freshness and epoch currency."""
+        now = _seconds(now)
+        if not isinstance(request, ObservationRequest):
+            return False
+        if not self.is_current(request.flush.epoch):
+            return False
+        age = now - request.captured_at
+        return 0.0 <= age <= self.frame_max_age

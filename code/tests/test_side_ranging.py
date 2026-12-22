@@ -937,3 +937,15 @@ async def test_side_calibration_requires_verified_nonexpired_bound_artifact(
     finally:
         state.enabled = False
         await pet.close()
+
+
+def test_side_ranging_resets_votes_across_host_sleep_with_continuous_clock():
+    tracker = SideRangeEvents()
+    assert (
+        tracker.observe(body(mm=(600, 600, 600)), now=10.0, continuous_at=10.0, near_mm=170) == []
+    )
+    assert (
+        tracker.observe(body(mm=(100, 600, 600)), now=10.1, continuous_at=10.1, near_mm=170) == []
+    )
+    # Host slept 3s while awake clock barely moved.
+    assert tracker.observe(body(mm=(95, 600, 600)), now=10.2, continuous_at=13.2, near_mm=170) == []

@@ -993,3 +993,37 @@ async def test_599_engagement_clears_metadata_only_cooldowns_across_restart(tmp_
         assert not pet3.proactive_bids.has_persisted_state()
     finally:
         await pet3.close()
+
+
+def test_continuous_provenance_false_fails_closed_under_require_continuous():
+    from desk_robot.sleep_clock import validate_elapsed_with_sleep
+
+    elapsed, err = validate_elapsed_with_sleep(
+        10.0, 10.0,
+        now_monotonic=10.5, now_continuous=10.5,
+        require_continuous=True, continuous_provenance=False,
+    )
+    assert elapsed is None and err == "suspend_clock_unavailable"
+
+
+def test_continuous_sample_fallback_and_oserror_fail_closed(monkeypatch):
+    from types import SimpleNamespace
+
+    from desk_robot import sleep_clock as sc
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sc.sys, "platform", "win32")
+        mp.setattr(sc, "time", SimpleNamespace(monotonic=lambda: 10.5))
+        assert sc.continuous_monotonic_sample() == (10.5, False)
+        elapsed, err = sc.validate_elapsed_with_sleep(
+            10.0, 10.0, now_monotonic=10.5, require_continuous=True,
+        )
+        assert elapsed is None and err == "suspend_clock_unavailable"
+
+    def boom():
+        raise OSError("clock unavailable")
+
+    monkeypatch.setattr(sc, "continuous_monotonic", boom)
+    elapsed, err = sc.validate_elapsed_with_sleep(10.0, 10.0, now_monotonic=10.5)
+    assert elapsed is None and err == "suspend_clock_unavailable"
+    assert math.isinf(sc.elapsed_with_sleep(10.0, 10.0, now_monotonic=10.5))

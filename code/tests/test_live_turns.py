@@ -525,3 +525,18 @@ def test_pcm_noncontiguous_view_and_mutable_buffer_remain_supported():
     assert value.pop_audio().pcm == b"aceg"
     assert value.queued_audio_bytes == 0
     pcm.extend(b"more")  # The queue does not retain an exported buffer.
+
+
+def test_observation_is_current_and_fresh_checks_epoch_and_age():
+    value = connected(heartbeat_interval=5, frame_max_age=1.0)
+    value.enable_proactivity(now=5.0)
+    offer(value, b"jpg", captured_at=10.0)
+    req = value.poll_observation(now=10.5)
+    assert req is not None
+    assert value.observation_is_current_and_fresh(req, now=10.5)
+    assert value.observation_is_current_and_fresh(req, now=10.0 + value.frame_max_age)
+    assert not value.observation_is_current_and_fresh(req, now=9.9)
+    assert not value.observation_is_current_and_fresh(req, now=10.0 + value.frame_max_age + 0.1)
+    assert value.finish_observation(req.epoch)
+    value.disable_proactivity()
+    assert not value.observation_is_current_and_fresh(req, now=10.5)

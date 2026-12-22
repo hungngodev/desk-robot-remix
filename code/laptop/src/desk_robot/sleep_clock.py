@@ -32,13 +32,19 @@ def is_valid_clock_sample(value: object) -> bool:
     return math.isfinite(seconds) and seconds >= 0.0
 
 
+def continuous_monotonic_sample() -> tuple[float, bool]:
+    """Return ``(seconds, is_continuous)`` with explicit fallback provenance."""
+    if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):
+        return time.clock_gettime(time.CLOCK_MONOTONIC), True
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME), True
+    return time.monotonic(), False
+
+
 def continuous_monotonic() -> float:
     """Return a monotonic clock in seconds that includes host sleep when available."""
-    if sys.platform == "darwin" and hasattr(time, "CLOCK_MONOTONIC"):
-        return time.clock_gettime(time.CLOCK_MONOTONIC)
-    if hasattr(time, "CLOCK_BOOTTIME"):
-        return time.clock_gettime(time.CLOCK_BOOTTIME)
-    return time.monotonic()
+    sample, _ = continuous_monotonic_sample()
+    return sample
 
 
 def validate_elapsed_with_sleep(
@@ -48,6 +54,7 @@ def validate_elapsed_with_sleep(
     now_monotonic: float | None = None,
     now_continuous: float | None = None,
     require_continuous: bool = False,
+    continuous_provenance: bool | None = None,
 ) -> tuple[float | None, str | None]:
     """Return ``(elapsed_seconds, error_reason)`` across awake and sleep clocks.
 
@@ -71,6 +78,7 @@ def validate_elapsed_with_sleep(
 
     if require_continuous and (
         start_continuous is None
+        or continuous_provenance is False
         or (now_continuous is None and not continuous_clock_supported())
     ):
         return None, "suspend_clock_unavailable"

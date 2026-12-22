@@ -9,7 +9,7 @@ from typing import Awaitable, Callable, TypeVar
 
 from .command_framing import MAX_DRIVE_DURATION_MS, command_ack_matches, expected_ack
 from .sensor_event_contract import is_finite_number
-from .sleep_clock import continuous_monotonic
+from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 
 __all__ = [
     "OperationError",
@@ -43,22 +43,22 @@ async def dispatch_job_command(
     expected = expected_ack(command)
     # A queued drive must not gain a fresh body pulse after host scheduling stalls.
     # The WROOM independently enforces the duration of commands it receives.
-    deadline = (
-        monotonic() + MAX_DRIVE_DURATION_MS / 1000 if command.startswith("drive ") else None
-    )
-    cont_deadline = (
-        continuous_monotonic() + MAX_DRIVE_DURATION_MS / 1000
-        if command.startswith("drive ") else None
-    )
+    start_mono = monotonic() if command.startswith("drive ") else None
+    start_cont = continuous_monotonic() if command.startswith("drive ") else None
+    max_wait_s = MAX_DRIVE_DURATION_MS / 1000
 
     def at_dispatch() -> None:
         check()
         if dispatch_check is not None:
             dispatch_check()
-        if (deadline is not None and monotonic() >= deadline) or (
-            cont_deadline is not None and continuous_monotonic() >= cont_deadline
-        ):
-            raise OperationError("Drive dispatch expired before transport send")
+        if start_mono is not None:
+            elapsed, err = validate_elapsed_with_sleep(
+                start_mono, start_cont,
+                now_monotonic=monotonic(),
+                now_continuous=continuous_monotonic(),
+            )
+            if err is not None or elapsed is None or elapsed >= max_wait_s:
+                raise OperationError("Drive dispatch expired before transport send")
 
     check()
     req_id = _next_request_id()
@@ -116,8 +116,8 @@ async def _bounded_head_reply(
     try:
         if not is_finite_number(seconds) or seconds <= 0:
             raise TimeoutError(timeout_message)
-        deadline = monotonic() + seconds
-        cont_deadline = continuous_monotonic() + seconds
+        start_mono = monotonic()
+        start_cont = continuous_monotonic()
         task = asyncio.ensure_future(coro)
         done, _ = await asyncio.wait({task}, timeout=seconds)
         if not done:
@@ -130,7 +130,12 @@ async def _bounded_head_reply(
             raise asyncio.CancelledError
         # wait() may report a completed child after its timer or a Mac sleep.
         # Only publish outcomes while both deadline clocks remain live.
-        if monotonic() >= deadline or continuous_monotonic() >= cont_deadline:
+        elapsed, err = validate_elapsed_with_sleep(
+            start_mono, start_cont,
+            now_monotonic=monotonic(),
+            now_continuous=continuous_monotonic(),
+        )
+        if err is not None or elapsed is None or elapsed >= seconds:
             raise TimeoutError(timeout_message)
         if validity_check is not None:
             validity_check()
