@@ -1582,36 +1582,24 @@ class MemoryStore:
         if not expression:
             return []
         with self._connect(robot_id) as db:
+            owner_filter = ""
+            args: tuple[object, ...] = (expression,)
             if own_only:
-                rows = db.execute(
-                    """SELECT m.event_id,m.source_robot,m.witnessed,m.kind,m.summary,
-                              m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5),
-                              COALESCE(m.operator_edited,0)
-                       FROM memories_fts
-                       JOIN memories AS m ON m.rowid = memories_fts.rowid
-                       WHERE memories_fts MATCH ? AND m.witnessed=1 AND m.source_robot=?
-                       AND m.kind NOT IN (?,?,?)
-                       AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
-                       AND (? IS NULL OR m.kind='heard_human'
-                            OR (? AND m.kind IN ('own_utterance','peer_utterance'))) LIMIT 250""",
-                    (expression, robot_id, *PEER_MEMORY_KINDS,
-                     min_observed, before_observed, before_observed, speech_scope,
-                     speech_scope == "conversation"),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    """SELECT m.event_id,m.source_robot,m.witnessed,m.kind,m.summary,
-                              m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5),
-                              COALESCE(m.operator_edited,0)
-                       FROM memories_fts
-                       JOIN memories AS m ON m.rowid = memories_fts.rowid
-                       WHERE memories_fts MATCH ?
-                       AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
-                       AND (? IS NULL OR m.kind='heard_human'
-                            OR (? AND m.kind IN ('own_utterance','peer_utterance'))) LIMIT 250""",
-                    (expression, min_observed, before_observed, before_observed, speech_scope,
-                     speech_scope == "conversation"),
-                ).fetchall()
+                owner_filter = "AND m.witnessed=1 AND m.source_robot=? AND m.kind NOT IN (?,?,?)"
+                args += (robot_id, *PEER_MEMORY_KINDS)
+            rows = db.execute(
+                f"""SELECT m.event_id,m.source_robot,m.witnessed,m.kind,m.summary,
+                           m.observed_at,m.confidence,bm25(memories_fts,1.0,0.5),
+                           COALESCE(m.operator_edited,0)
+                    FROM memories_fts
+                    JOIN memories AS m ON m.rowid = memories_fts.rowid
+                    WHERE memories_fts MATCH ? {owner_filter}
+                    AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
+                    AND (? IS NULL OR m.kind='heard_human'
+                         OR (? AND m.kind IN ('own_utterance','peer_utterance'))) LIMIT 250""",
+                (*args, min_observed, before_observed, before_observed, speech_scope,
+                 speech_scope == "conversation"),
+            ).fetchall()
         rows = _filter_speech_rows(rows, expression, speech_scope)
         return _rank_search_rows(
             robot_id, rows, now=time.time(), limit=limit, own_only=own_only, query=query,
