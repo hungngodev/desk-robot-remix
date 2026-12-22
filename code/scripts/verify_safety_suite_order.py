@@ -23,8 +23,11 @@ def suite_orders(code: Path) -> tuple[tuple[str, list[str]], ...]:
     tests = code / "tests"
     memory = sorted(tests.glob("test_memory_*.py"))
     files = [tests / name for name in CORE] + memory
-    if not memory or not all(path.is_file() for path in files):
-        raise ValueError("Missing core safety or memory suites")
+    missing = [path.name for path in files if not path.is_file()]
+    if not memory:
+        missing.append("test_memory_*.py")
+    if missing:
+        raise ValueError(f"Missing required suites in tests/: {', '.join(missing)}")
     baseline = [path.relative_to(code).as_posix() for path in sorted(files)]
     shuffled = baseline.copy()
     random.Random(SEED).shuffle(shuffled)

@@ -71,6 +71,22 @@ def _assert_execution_orders(files, observed):
     assert len(set(process_ids)) == 3
 
 
+@pytest.mark.parametrize(("missing", "memory_files", "expected"), [
+    ("test_fleet.py", ["test_memory_a.py"], "test_fleet.py"),
+    (None, [], "test_memory_*.py"),
+])
+def test_safety_order_names_missing_inputs(tmp_path, missing, memory_files, expected):
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    for name in (*CORE, *memory_files):
+        if name != missing:
+            (tests / name).touch()
+    verify = runpy.run_path(str(SCRIPT))["verify"]
+    with pytest.raises(ValueError) as exc:
+        verify(tmp_path)
+    assert str(exc.value).endswith(f"tests/: {expected}")
+
+
 def test_safety_order_harness_runs_all_suites_in_three_orders(tmp_path):
     result, files, observed = _run_probe(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
