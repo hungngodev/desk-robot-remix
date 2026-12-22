@@ -24,8 +24,8 @@ from .sensor_event_contract import (
 )
 from .sleep_clock import (
     continuous_monotonic,
+    elapsed_with_sleep,
     is_valid_clock_sample,
-    validate_elapsed_with_sleep,
 )
 
 
@@ -48,13 +48,7 @@ def _within_window(
     max_age: float,
 ) -> bool:
     """Return True when start..now fits within max_age across awake & suspend clocks."""
-    elapsed, reason = validate_elapsed_with_sleep(
-        start_at,
-        start_cont_at if now_cont_at is not None else None,
-        now_monotonic=now_at,
-        now_continuous=now_cont_at,
-    )
-    return reason is None and elapsed is not None and elapsed <= max_age
+    return _age_seconds(start_at, start_cont_at, now_at, now_cont_at) <= max_age
 
 
 def _age_seconds(
@@ -64,15 +58,12 @@ def _age_seconds(
     now_cont_at: float | None,
 ) -> float:
     """Return suspend-inclusive non-negative age in seconds."""
-    elapsed, reason = validate_elapsed_with_sleep(
+    return elapsed_with_sleep(
         start_at,
         start_cont_at if now_cont_at is not None else None,
         now_monotonic=now_at,
         now_continuous=now_cont_at,
     )
-    if reason is not None or elapsed is None:
-        return math.inf
-    return elapsed
 
 
 def _text(value: str, max_length: int) -> str:
