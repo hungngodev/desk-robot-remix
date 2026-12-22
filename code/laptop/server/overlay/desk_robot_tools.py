@@ -571,8 +571,12 @@ async def call(conn, route, payload=None):
                 if readonly and (not connection_current() or turn_is_superseded()):
                     return _SUPERSEDED
                 send_kwargs = dict(kwargs)
+                if "content" in send_kwargs or "data" in send_kwargs:
+                    raise ValueError(
+                        "Signed tool requests require json payloads, not raw content/data"
+                    )
                 parsed = httpx.URL(path)
-                params = send_kwargs.get("params")
+                params = send_kwargs.pop("params", None)
                 if params is not None:
                     parsed = parsed.copy_merge_params(params)
                 raw_query = parsed.query.decode("ascii")
@@ -599,7 +603,7 @@ async def call(conn, route, payload=None):
                 if body_bytes:
                     req_headers["Content-Type"] = "application/json"
                 send = client.get if method == "GET" else client.post
-                return await send(path, headers=req_headers, **send_kwargs)
+                return await send(str(parsed), headers=req_headers, **send_kwargs)
 
             return await handler(signed_request, robot, payload)
 

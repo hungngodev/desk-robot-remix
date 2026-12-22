@@ -432,3 +432,39 @@ def test_tool_receipt_hmac_v2_rejects_v1_tampered_query_and_body(
             ).status_code
             == 409
         )
+
+        # Signed for one POST JSON body rejects a tampered body before route execution.
+        look_path = f"/v1/pet/{robot_id}/look"
+        desk_body = json.dumps({"question": "desk"}, separators=(",", ":")).encode("utf-8")
+        floor_body = json.dumps({"question": "floor"}, separators=(",", ":")).encode("utf-8")
+        post_issued_us = time.monotonic_ns() // 1000
+        post_receipt_id = "e" * 32
+        post_msg = json.dumps(
+            [
+                2,
+                robot_id,
+                "mac-01",
+                7,
+                "POST",
+                look_path,
+                "",
+                hashlib.sha256(desk_body).hexdigest(),
+                post_issued_us,
+                post_receipt_id,
+            ],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("ascii")
+        post_headers = {
+            **tool,
+            "Content-Type": "application/json",
+            "X-Desk-Robot-Tool-Receipt": "1",
+            "X-Desk-Robot-Tool-Receipt-Id": post_receipt_id,
+            "X-Desk-Robot-Tool-Receipt-At-Us": str(post_issued_us),
+            "X-Desk-Robot-Tool-Receipt-Device": "mac-01",
+            "X-Desk-Robot-Tool-Receipt-Generation": "7",
+            "X-Desk-Robot-Tool-Receipt-Signature": hmac.new(
+                speech_token.encode("utf-8"), post_msg, hashlib.sha256,
+            ).hexdigest(),
+        }
+        assert client.post(look_path, headers=post_headers, content=floor_body).status_code == 409
