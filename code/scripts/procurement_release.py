@@ -3975,18 +3975,12 @@ def attach_verified_checkout_evidence(
 
 def cost_quote_markdown(cost: dict) -> str:
     """Show accurate totals only when all needed quote inputs are present."""
-    def amount(value: int | None) -> str:
-        if value is None:
-            return "unknown"
-        sign = "-" if value < 0 else ""
-        absolute = abs(value)
-        return f"{sign}\u0024{absolute // 100}.{absolute % 100:02d}"
     complete = cost["calculation_complete_not_physical_approval"]
-    prior_paid = amount(cost["prior_paid_orders_cents"])
+    prior_paid = _checkout_money(cost["prior_paid_orders_cents"])
     if cost["scope"] != "fleet" and cost["prior_paid_orders_cents"] is None:
         minimum = cost.get("documented_prior_paid_minimum_cents")
         if type(minimum) is int:
-            prior_paid = "unknown (confirmed minimum " + amount(minimum) + ")"
+            prior_paid = "unknown (confirmed minimum " + _checkout_money(minimum) + ")"
     # Never let a partial or externally constructed report publish a payable
     # total or apparent remaining budget. The accountant returns None for
     # incomplete evidence; the presentation must independently fail closed.
@@ -4003,13 +3997,13 @@ def cost_quote_markdown(cost: dict) -> str:
         "Scope: " + cost["scope"],
         "Quote calculation complete: " +
         ("yes, not purchase approval" if complete else "NO"),
-        "Payable now: " + amount(payable),
+        "Payable now: " + _checkout_money(payable),
         "Previously paid: " + prior_paid,
         ("Cumulative fleet spending: " if fleet_scope
-         else "Cumulative prototype spending: ") + amount(cumulative),
+         else "Cumulative prototype spending: ") + _checkout_money(cumulative),
         (f"First-unit {cap_label} cap does not apply to a five-robot fleet quote."
          if fleet_scope else
-         f"Remaining under prototype {cap_label} cap: " + amount(remaining)),
+         f"Remaining under prototype {cap_label} cap: " + _checkout_money(remaining)),
         "These amounts are input calculations, not independently checked "
         "supplier stock, receipt, device fit or permission to buy.",
     ]
@@ -4087,7 +4081,7 @@ def cost_quote_markdown(cost: dict) -> str:
     for category, subtotal in cost["material_subtotals_cents"].items():
         # A missing quote can yield a numeric zero from an empty line list.
         # Never present that partial accounting as a fully priced category.
-        shown = (amount(subtotal)
+        shown = (_checkout_money(subtotal)
                  if complete
                  else "unknown (incomplete quote)")
         lines.append(category.capitalize() + " materials: " + shown)
@@ -4105,19 +4099,19 @@ def cost_quote_markdown(cost: dict) -> str:
         for category in ("robot", "dock", "station"):
             lines.append(
                 category.capitalize() + " allocated landed cost: "
-                + amount(allocated.get(category))
+                + _checkout_money(allocated.get(category))
             )
     if (not fleet_scope and cumulative is not None
             and not cost["within_prototype_cap"]):
         lines.append("HOLD: cumulative prototype spending exceeds the "
-                     + amount(cost["prototype_cap_cents"]) + " cap")
+                     + _checkout_money(cost["prototype_cap_cents"]) + " cap")
     if complete:
         lines.extend(_reviewed_pack_surplus_summary(cost))
     for supplier, total in cost["seller_payable_cents"].items():
         # Seller strings are evidence inputs, not trusted Markdown.
         safe_name = str(supplier).replace("\n", " ").replace("\r", " ").strip()
         prefix = "Supplier " if complete else "Partial supplier quote "
-        lines.append(prefix + safe_name + ": " + amount(total))
+        lines.append(prefix + safe_name + ": " + _checkout_money(total))
     for problem in cost["errors"]:
         lines.append("HOLD: " + problem)
     return "\n".join(lines) + "\n"
