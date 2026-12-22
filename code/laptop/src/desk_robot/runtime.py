@@ -71,7 +71,12 @@ class Runtime:
             def _sim_head(robot) -> SimulatedHead:
                 if robot.calibration is None:
                     return SimulatedHead(robot.id)
-                cal = Calibration.load(robot.calibration)
+                try:
+                    cal = Calibration.load(robot.calibration)
+                except (OSError, ValueError):
+                    # Defer missing/corrupt fixture diagnostics to Coordinator._pickup
+                    # and CLI doctor/demo instead of aborting API startup.
+                    return SimulatedHead(robot.id)
                 return SimulatedHead(
                     robot.id,
                     grip_open=cal.grip_open,
