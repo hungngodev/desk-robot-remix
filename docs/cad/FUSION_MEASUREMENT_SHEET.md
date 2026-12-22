@@ -147,9 +147,14 @@ the physical revision before releasing printed parts.
    against a 30 mm published minimum. *(Historical note: compact ElectroPeak SEN-19-006 at 10.5 by 13.3 mm was previously prototyped before switching to the double-hole CJVL53L0XV2 carrier.)*
 2. Selected mux: [SparkFun Qwiic Mux Breakout - 8 Channel (TCA9548A) BOB-16784](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html)
    (two per robot: range mux `0x70` and accessory mux `0x71`, per [full-feature-plan.json](../hardware/full-feature-plan.json)),
-   listed in the SparkFun Eagle dimensional drawing as **55.1 by 36.0 by 4.7 mm**
-   (**2.15 by 1.40 in** nominal PCB with four M3 mounting holes) before Qwiic/header/wire
-   clearance. It advertises 3.3 V Qwiic power, but the actual shipped PCB outline,
+   has a **bare PCB outline of 54.61 by 35.56 mm** (**2.15 by 1.40 in**) in the
+   [SparkFun v1.1 dimensional drawing](https://cdn.sparkfun.com/assets/5/4/1/3/9/Qwiic_Mux_Dimensions.pdf).
+   The [pinned SparkFun Eagle board](https://github.com/sparkfun/Qwiic_Mux_TCA9548A/blob/56dd001df74e9eb9a9dd2ba8cd68dbdd1274345b/Hardware/Qwiic%20Mux.brd)
+   gives **49.53 by 30.48 mm** hole-center pitch (long axis by short axis).
+   The [Adafruit assembled-product listing](https://www.adafruit.com/product/4704) separately reports
+   **55.1 by 36.0 by 4.7 mm**; treat that as a provisional envelope, not a SparkFun
+   drawing datum or installed clearance. The drawing gives no assembled height.
+   It advertises 3.3 V Qwiic power, but the actual shipped PCB outline,
    connector/header clearance, installed fit, and breakout pullups must be measured
    on the delivered 3.3 V bus. *(Historical note: ElectroPeak COM-05-067 at 30 by 21 by 2 mm is rejected/historical due to a conflicting PCA9548A board listing image and must not be used for final CAD mounts.)*
 3. [Pololu S13V30F5 #4082](https://www.pololu.com/product/4082) is a
