@@ -155,3 +155,15 @@ def test_malformed_completion_flags_fail_closed(invalid, field) -> None:
     assert tracker.blocked()
     tracker.finish("a", tracker.begin("a"), acknowledged=True)
     assert not tracker.blocked("a")
+
+
+def test_pending_stop_generations_are_bounded_per_robot() -> None:
+    from desk_robot.motion_authority import MAX_PENDING_GENERATIONS_PER_ROBOT
+
+    tracker = StopConfirmationTracker(["a"])
+    gens = [tracker.begin("a") for _ in range(MAX_PENDING_GENERATIONS_PER_ROBOT)]
+    assert tracker.pending_limit_reached("a")
+    with pytest.raises(RuntimeError, match="Too many pending STOP"):
+        tracker.begin("a")
+    tracker.finish("a", gens[0], acknowledged=True)
+    assert not tracker.pending_limit_reached("a")

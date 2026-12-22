@@ -103,8 +103,13 @@ def _require_command_receipt(
     return {"ok": True, "robot_id": robot_id, "reply": expected}
 
 
-async def _bounded_head_reply(coro: Awaitable[_T], *, seconds: float,
-                              timeout_message: str) -> _T:
+async def _bounded_head_reply(
+    coro: Awaitable[_T],
+    *,
+    seconds: float,
+    timeout_message: str,
+    validity_check: Callable[[], None] | None = None,
+) -> _T:
     """Bound even adapters that suppress task cancellation; ignore late replies."""
     # Callers may already own a cancellable snapshot task for VAD preemption.
     task = coro if isinstance(coro, asyncio.Future) else None
@@ -127,6 +132,8 @@ async def _bounded_head_reply(coro: Awaitable[_T], *, seconds: float,
         # Only publish outcomes while both deadline clocks remain live.
         if monotonic() >= deadline or continuous_monotonic() >= cont_deadline:
             raise TimeoutError(timeout_message)
+        if validity_check is not None:
+            validity_check()
         return await task
     finally:
         if task is None:

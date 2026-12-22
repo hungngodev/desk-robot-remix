@@ -300,6 +300,7 @@ def proactive_spatial_recall_receipt(owner: Any, robot_id: str) -> ProactiveCont
         seen[label] = {
             "label": label,
             "floor_mm": list(ev.floor_mm) if ev.floor_mm is not None else None,
+            "uncertainty_mm": ev.uncertainty_mm,
             "projection_qualified": ev.projection_qualified,
             "confidence": round(ev.confidence, 3),
             "seen_at_wall_s": ev.seen_at_wall_s,

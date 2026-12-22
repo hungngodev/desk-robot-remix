@@ -41,6 +41,7 @@ constexpr unsigned AMG88xx_PIXEL_ARRAY_SIZE = 64;
 uint32_t clock_ms, scd_started_ms, last_scd_ms, sequence, thermal_sample_ms;
 uint32_t millis() { return clock_ms; }
 bool scd_started = true, scd_valid, thermal_valid;
+bool scd_asc_known = false, scd_asc_enabled = false;
 uint16_t co2_ppm;
 float scd_temp, scd_humidity, thermal[64];
 bool finite_temperature(float t) { return isfinite(t) && t >= -40 && t <= 125; }

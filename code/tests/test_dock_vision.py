@@ -396,6 +396,7 @@ def test_corrupt_or_off_frame_tag_corners_cannot_reach_pnp(monkeypatch, bad_corn
 
     monkeypatch.setattr(cv2.aruco, "ArucoDetector", BadDetector)
     monkeypatch.setattr(cv2, "solvePnP", forbidden_pnp)
+    monkeypatch.setattr(cv2, "solvePnPGeneric", forbidden_pnp)
     ok, jpeg = cv2.imencode(".jpg", np.zeros((480, 640), dtype=np.uint8))
     assert ok
     assert detect_apriltag(jpeg.tobytes(), calibration(), captured_at=5) is None
@@ -427,6 +428,7 @@ def test_malformed_detector_corner_shape_never_reaches_pnp(monkeypatch, bad_poin
 
     monkeypatch.setattr(cv2.aruco, "ArucoDetector", MalformedDetector)
     monkeypatch.setattr(cv2, "solvePnP", forbidden_pnp)
+    monkeypatch.setattr(cv2, "solvePnPGeneric", forbidden_pnp)
     ok, jpeg = cv2.imencode(".jpg", np.zeros((480, 640), dtype=np.uint8))
     assert ok
     pose = detect_apriltag(jpeg.tobytes(), calibration(), captured_at=5)
@@ -490,13 +492,13 @@ def test_native_opencv_failure_fails_closed_without_pose_authority(monkeypatch, 
     def solve(*args, **kwargs):
         if failure_stage == "solve":
             raise cv2.error("simulated native solve failure")
-        return True, np.zeros((3, 1)), np.array([[0.], [0.], [400.]])
+        return 1, [np.zeros((3, 1))], [np.array([[0.], [0.], [400.]])], None
 
     def project(*args, **kwargs):
         raise cv2.error("simulated native projection failure")
 
     monkeypatch.setattr(cv2.aruco, "ArucoDetector", Detector)
-    monkeypatch.setattr(cv2, "solvePnP", solve)
+    monkeypatch.setattr(cv2, "solvePnPGeneric", solve)
     monkeypatch.setattr(cv2, "projectPoints", project)
     ok, jpeg = cv2.imencode(".jpg", np.zeros((480, 640), dtype=np.uint8))
     assert ok
@@ -801,10 +803,14 @@ def test_accurate_back_facing_or_overtilted_pose_does_not_retry(
 
     def solve(*args, flags):
         methods.append(flags)
-        return True, rvec, tvec
+        return 1, [rvec], [tvec], None
 
     monkeypatch.setattr(cv2.aruco, "ArucoDetector", Detector)
-    monkeypatch.setattr(cv2, "solvePnP", solve)
+    monkeypatch.setattr(cv2, "solvePnPGeneric", solve)
+    monkeypatch.setattr(
+        cv2, "solvePnP",
+        lambda *args, flags: (methods.append(flags), True, rvec, tvec)[1:],
+    )
     if native_corruption:
         monkeypatch.setattr(cv2, "projectPoints", lambda *args: (corners, None))
     ok, jpeg = cv2.imencode(".jpg", np.zeros((480, 640), dtype=np.uint8))
@@ -874,7 +880,10 @@ def test_apriltag_reprojection_limits_each_corner(monkeypatch, corner_error_px):
     projected = observed.astype(np.float64).reshape(4, 1, 2).copy()
     projected[0, 0, 0] += corner_error_px
     monkeypatch.setattr(cv2.aruco, "ArucoDetector", Detector)
-    monkeypatch.setattr(cv2, "solvePnP", lambda *a, **kw: (True, rotation, translation))
+    monkeypatch.setattr(
+        cv2, "solvePnPGeneric",
+        lambda *a, **kw: (1, [rotation], [translation], None),
+    )
     monkeypatch.setattr(cv2, "projectPoints", lambda *a: (projected, None))
     ok, jpeg = cv2.imencode(".jpg", np.zeros((480, 640), dtype=np.uint8))
     assert ok
@@ -1038,10 +1047,10 @@ def test_dock_tag_minimum_raster_footprint(
 
     def solve(*args, **kwargs):
         calls.append(True)
-        return False, None, None
+        return 0, (), (), None
 
     monkeypatch.setattr(cv2.aruco, "ArucoDetector", Detector)
-    monkeypatch.setattr(cv2, "solvePnP", solve)
+    monkeypatch.setattr(cv2, "solvePnPGeneric", solve)
     pose = detect_apriltag(_encoded_frame(), calibration(), captured_at=5)
     assert bool(calls) is reaches_pnp
     assert pose is None
@@ -1071,7 +1080,9 @@ def test_small_dock_tag_reprojection_is_bounded_by_cell_footprint(monkeypatch, e
     rvec = np.array([[math.pi], [0.], [0.]])
     tvec = np.array([[0.], [0.], [820.]])
     monkeypatch.setattr(cv2.aruco, "ArucoDetector", Detector)
-    monkeypatch.setattr(cv2, "solvePnP", lambda *a, **kw: (True, rvec, tvec))
+    monkeypatch.setattr(
+        cv2, "solvePnPGeneric", lambda *a, **kw: (1, [rvec], [tvec], None),
+    )
     monkeypatch.setattr(cv2, "projectPoints", lambda *a: (projected, None))
     pose = detect_apriltag(_encoded_frame(), camera, captured_at=0)
     assert (pose is not None) is accepted
@@ -1192,7 +1203,11 @@ def test_coercible_nonreal_dock_corners_never_reach_pnp(monkeypatch, dtype):
     ("view_name", "tx", "ty", "tz", "yaw_deg", "max_xyz_err_mm"),
     [
         ("near", 0.0, 0.0, 160.0, 0.0, 6.0),
-        ("far", 15.0, -5.0, 650.0, 0.0, 35.0),
+        # Stay clear of the default 15.0 mm lateral_tolerance_mm boundary so
+        # dual-IPPE tilt under noise does not straddle approach/align (#426),
+        # yet small enough that IPPE's clean radial bias stays < 0.05 px
+        # (analytic: 0.030 px at 10 mm, 0.043 px at 15 mm, 0.068 px at 25 mm).
+        ("far", 10.0, -5.0, 650.0, 0.0, 35.0),
         ("oblique_pos25", -10.0, 5.0, 320.0, 25.0, 18.0),
         ("oblique_neg25", 10.0, -5.0, 320.0, -25.0, 18.0),
         ("edge_frame", -195.0, -115.0, 320.0, 5.0, 15.0),
@@ -1279,3 +1294,76 @@ def test_detect_apriltag_noisy_corners_across_range_oblique_and_edge_views(
     hold_decision = assess_dock(rejected_pose, now=10.1, target_distance_mm=120)
     assert hold_decision.phase == "hold"
     assert not hold_decision.motor_authorized and not hold_decision.charging_authorized
+
+
+@pytest.mark.parametrize(
+    ("tvecs_mm", "target_distance_mm", "expect_pose"),
+    [
+        # Agree on approach phase and stay within 5 mm -> accepted (lowest error).
+        ([(0.0, 0.0, 300.0), (1.0, 0.0, 301.0)], 120.0, True),
+        # Disagree across approach vs align boundary -> hold (None).
+        ([(5.0, 0.0, 300.0), (22.0, 0.0, 300.0)], 120.0, False),
+        # Disagree across approach vs hold distance boundary -> hold (None).
+        ([(0.0, 0.0, 118.0), (0.0, 0.0, 130.0)], 120.0, False),
+        # Even sub-millimeter spread straddling lateral_tolerance_mm (15.0 mm)
+        # holds with and without target_distance_mm (#426).
+        ([(14.728, -5.0, 646.5), (15.05, -5.09, 646.6)], None, False),
+        ([(14.728, -5.0, 646.5), (15.05, -5.09, 646.6)], 120.0, False),
+        # Without target_distance_mm, spread > 5 mm still fails closed -> None.
+        ([(0.0, 0.0, 290.0), (0.0, 0.0, 300.0)], None, False),
+    ],
+)
+def test_solvepnp_generic_dual_candidate_ambiguity_holds(
+    monkeypatch, tvecs_mm, target_distance_mm, expect_pose,
+):
+    import sys
+    import types
+
+    import numpy as np
+
+    corners = np.array(
+        [[[260.0, 180.0], [380.0, 180.0], [380.0, 300.0], [260.0, 300.0]]],
+        dtype=np.float64,
+    )
+    rvec = np.array([[math.pi], [0.0], [0.0]])
+    tvecs = [np.array([[x], [y], [z]], dtype=np.float64) for x, y, z in tvecs_mm]
+    iterative_called = []
+
+    class FakeAruco:
+        DICT_APRILTAG_36h11 = 1
+
+        @staticmethod
+        def getPredefinedDictionary(_name):
+            return object()
+
+        class ArucoDetector:
+            def __init__(self, _dictionary):
+                pass
+
+            def detectMarkers(self, _frame):
+                return [corners], np.array([[12]], dtype=np.int32), []
+
+    fake_cv2 = types.SimpleNamespace(
+        error=RuntimeError,
+        IMREAD_GRAYSCALE=0,
+        IMREAD_IGNORE_ORIENTATION=128,
+        SOLVEPNP_IPPE_SQUARE=7,
+        SOLVEPNP_ITERATIVE=0,
+        aruco=FakeAruco,
+        imdecode=lambda _buf, _flags: np.zeros((480, 640), dtype=np.uint8),
+        solvePnPGeneric=lambda *a, **kw: (len(tvecs), [rvec] * len(tvecs), tvecs, None),
+        solvePnP=lambda *a, **kw: (iterative_called.append(True), (False, None, None))[1],
+        projectPoints=lambda *a: (corners.reshape(4, 1, 2), None),
+        Rodrigues=lambda _r: (np.diag([1.0, -1.0, -1.0]), None),
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    pose = detect_apriltag(
+        _encoded_frame(), calibration(), captured_at=1.0,
+        target_distance_mm=target_distance_mm,
+    )
+    assert (pose is not None) is expect_pose
+    assert not iterative_called
+    if not expect_pose:
+        decision = assess_dock(pose, now=1.05, target_distance_mm=120.0)
+        assert decision.phase == "hold"
+        assert not decision.motor_authorized and not decision.charging_authorized

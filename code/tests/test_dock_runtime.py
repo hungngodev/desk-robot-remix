@@ -286,7 +286,9 @@ async def test_dock_hold_only_reports_a_fresh_pose_without_motion(
         head, SimpleNamespace(id="robot-01", dock_calibration=calibration)
     )
     assert result["phase"] == "hold"
-    assert result["source"] == "head_jpeg_observed_on_mac_receipt"
+    assert result["source"] == "head_jpeg_compat_unverified"
+    assert result["receipt_provenance"] == "compat_bare_bytes"
+    assert result["authenticated_live_receipt"] is False
     if fresh:
         assert result["pose"]["z_mm"] == z_mm
         assert "limit" in result["reason"].lower()
@@ -738,7 +740,9 @@ async def test_dock_detector_delay_expires_original_receipt_without_motion(
         head, SimpleNamespace(id="robot-01", dock_calibration=calibration)
     )
     assert result["phase"] == "hold"
-    assert result["source"] == "head_jpeg_observed_on_mac_receipt"
+    assert result["source"] == "head_jpeg_compat_unverified"
+    assert result["receipt_provenance"] == "compat_2tuple"
+    assert result["authenticated_live_receipt"] is False
     assert result["pose"] is None
     assert "stale" in result["reason"].lower()
     assert not result["motor_authorized"] and not result["charging_authorized"]
@@ -1280,3 +1284,73 @@ def test_dock_calibration_expiry_and_durable_anti_rollback(tmp_path, monkeypatch
     wall = datetime(2099, 1, 1, 0, 0, 1, tzinfo=UTC)
     with pytest.raises(ValueError, match="expired"):
         dock_runtime.load_real_dock_calibration(path)
+
+
+@pytest.mark.parametrize("observation", [
+    b"\xff\xd8\xff\xd9",
+    (b"\xff\xd8\xff\xd9", 10.0),
+])
+async def test_require_full_provenance_rejects_downgraded_receipt_before_detection(
+    tmp_path, monkeypatch, observation,
+):
+    now = 10.0
+    monkeypatch.setattr(dock_runtime, "time", SimpleNamespace(monotonic=lambda: now))
+    path = tmp_path / "dock.json"
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "measured": True, "robot_id": "robot-01", "head_device_id": "xiaozhi-01",
+        "camera_sensor_pid": "OV5640", "fx": 410, "fy": 410, "cx": 320, "cy": 240,
+        "tag_side_mm": 60, "marker_id": 12, "target_distance_mm": 120,
+    }))
+
+    class DowngradedHead(Head):
+        async def snapshot_for_dock(self):
+            return observation
+
+    mock_dock_detector(
+        monkeypatch,
+        lambda *_a, **_kw: pytest.fail("Downgraded receipt entered detector"),
+    )
+    result = await dock_runtime.observe_actual_dock(
+        DowngradedHead(), SimpleNamespace(id="robot-01", dock_calibration=path),
+        require_full_provenance=True,
+    )
+    assert result["phase"] == "hold"
+    assert result["source"] == "head_snapshot_invalid"
+    assert result["pose"] is None
+    assert not result["motor_authorized"] and not result["charging_authorized"]
+
+
+async def test_authenticated_4tuple_receipt_classified_as_live(tmp_path, monkeypatch):
+    now = 10.0
+    monkeypatch.setattr(dock_runtime, "time", SimpleNamespace(monotonic=lambda: now))
+    path = tmp_path / "dock.json"
+    path.write_text(json.dumps({
+        "schema_version": 1,
+        "measured": True, "robot_id": "robot-01", "head_device_id": "xiaozhi-01",
+        "camera_sensor_pid": "OV5640", "fx": 410, "fy": 410, "cx": 320, "cy": 240,
+        "tag_side_mm": 60, "marker_id": 12, "target_distance_mm": 120,
+    }))
+
+    class LiveHead(Head):
+        async def snapshot_for_dock(self):
+            return (b"\xff\xd8\xff\xd9", now, (7, 1, 1000), 3)
+
+        async def camera_identity(self, _obs):
+            return self.sensor_pid
+
+        async def dock_receipt_current(self, _obs):
+            return None
+
+    mock_dock_detector(
+        monkeypatch,
+        lambda _jpeg, _cal, *, captured_at: DockPose(0, 0, 450, 0.5, captured_at),
+    )
+    result = await dock_runtime.observe_actual_dock(
+        LiveHead(), SimpleNamespace(id="robot-01", dock_calibration=path),
+        require_full_provenance=True,
+    )
+    assert result["source"] == "head_jpeg_observed_on_mac_receipt"
+    assert result["receipt_provenance"] == "authenticated_live_4tuple"
+    assert result["authenticated_live_receipt"] is True
+    assert result["pose"]["z_mm"] == 450

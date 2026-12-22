@@ -214,12 +214,109 @@ class DockFrameRejected(ValueError):
     """An unusable camera image, not a failure of the detector worker."""
 
 
+def _evaluate_pnp_candidate(
+    cv2,
+    np,
+    object_points,
+    image_points,
+    intrinsics,
+    distortion,
+    rvec,
+    tvec,
+    corner_error_budget_px: float,
+    captured_at: float,
+) -> tuple[str, DockPose | None]:
+    """Validate one planar PnP candidate against residual and physical ray bounds."""
+    try:
+        projected, _ = cv2.projectPoints(
+            object_points, rvec, tvec, intrinsics, distortion,
+        )
+        normal = cv2.Rodrigues(rvec)[0][:, 2]
+        projected = np.asarray(projected, dtype=np.float64).reshape(4, 2)
+        translation = np.asarray(tvec, dtype=np.float64).reshape(3)
+    except (cv2.error, ValueError, TypeError, IndexError, OverflowError):
+        return "geometry_fail", None
+    # A pooled RMS can hide one bad corner (5 px / sqrt(4) = 2.5 px).
+    # Every corner must satisfy the budget; retain RMS in the pose receipt.
+    residual = projected - image_points
+    corner_errors = np.hypot(residual[:, 0], residual[:, 1])
+    if (not np.isfinite(corner_errors).all()
+            or np.any(corner_errors > corner_error_budget_px)):
+        return "residual_fail", None
+    error = float(np.sqrt(np.mean(corner_errors ** 2)))
+    # The physical printed face must point toward the camera. A good
+    # reprojection is not permission to relax the existing angle gate.
+    if (normal.shape != (3,) or not np.isfinite(normal).all()
+            or normal[2] > -math.cos(math.radians(45))):
+        return "geometry_fail", None
+    x_mm, y_mm, z_mm = [float(v) for v in translation]
+    if (not all(_finite_number(v) for v in (x_mm, y_mm, z_mm))
+            or not 30 <= z_mm <= 2000):
+        return "geometry_fail", None
+    # Optical-axis tilt alone misses grazing views of off-center tags.
+    # Compare the printed-face normal with the actual ray to the lens.
+    incidence = -float(normal @ (translation / math.hypot(x_mm, y_mm, z_mm)))
+    if not math.isfinite(incidence) or incidence < math.cos(math.radians(45)):
+        return "geometry_fail", None
+    return "accepted", DockPose(x_mm, y_mm, z_mm, error, captured_at)
+
+
+def _select_unambiguous_pose(
+    accepted: list[DockPose],
+    calibration: DockCameraCalibration,
+    *,
+    captured_at: float,
+    target_distance_mm: float | None = None,
+    lateral_tolerance_mm: float = 15.0,
+) -> DockPose | None:
+    """Return a pose only when plausible planar candidates agree across bounds."""
+    if not accepted:
+        return None
+    if len(accepted) == 1:
+        return accepted[0]
+    transformed: list[DockPose] = []
+    for candidate in accepted:
+        try:
+            if calibration.mount_lateral_offset_mm is not None:
+                if calibration.mount_forward_offset_mm is not None:
+                    transformed.append(calibration.chassis_pose(candidate))
+                else:
+                    transformed.append(DockPose(
+                        calibration.chassis_lateral_mm(candidate),
+                        candidate.y_mm, candidate.z_mm,
+                        candidate.reprojection_error_px, candidate.captured_at,
+                    ))
+            else:
+                transformed.append(candidate)
+        except ValueError:
+            return None
+    if target_distance_mm is not None:
+        phases = {
+            assess_dock(
+                pose, now=captured_at, target_distance_mm=target_distance_mm,
+                lateral_tolerance_mm=lateral_tolerance_mm,
+            ).phase
+            for pose in transformed
+        }
+        if len(phases) > 1:
+            return None
+    else:
+        xs = [pose.x_mm for pose in transformed]
+        zs = [pose.z_mm for pose in transformed]
+        sides = {abs(x) > lateral_tolerance_mm for x in xs}
+        if len(sides) > 1 or (max(xs) - min(xs) > 5.0) or (max(zs) - min(zs) > 5.0):
+            return None
+    return min(accepted, key=lambda pose: pose.reprojection_error_px)
+
+
 def detect_apriltag(
     jpeg: bytes,
     calibration: DockCameraCalibration,
     *,
     captured_at: float,
     max_reprojection_error_px: float = 3.0,
+    target_distance_mm: float | None = None,
+    lateral_tolerance_mm: float = 15.0,
 ) -> DockPose | None:
     """Use OpenCV AprilTag 36h11 + square PnP, never a guessed distance.
 
@@ -353,48 +450,55 @@ def detect_apriltag(
     matrix, coefficients = calibration.opencv_parameters()
     intrinsics = np.array(matrix, dtype=np.float64)
     distortion = np.asarray(coefficients, dtype=np.float64).reshape(-1, 1)
-    # OpenCV #30402: IPPE's rotation-vector conversion can return a flipped
-    # high-error pose for a front-facing planar tag near 180 degrees. Retry
-    # once with OpenCV's planar iterative solver only when the reprojection
-    # is untrustworthy. A reliable but out-of-envelope pose must stay rejected.
-    for method in (cv2.SOLVEPNP_IPPE_SQUARE, cv2.SOLVEPNP_ITERATIVE):
-        try:
-            success, rvec, tvec = cv2.solvePnP(
-                object_points, image_points, intrinsics, distortion, flags=method,
-            )
-            if not success:
-                return None
-            projected, _ = cv2.projectPoints(object_points, rvec, tvec,
-                                             intrinsics, distortion)
-            normal = cv2.Rodrigues(rvec)[0][:, 2]
-            projected = np.asarray(projected, dtype=np.float64).reshape(4, 2)
-            translation = np.asarray(tvec, dtype=np.float64).reshape(3)
-        except (cv2.error, ValueError, TypeError, IndexError, OverflowError):
-            return None  # Native pose failure cannot authorize contact approach
-        # A pooled RMS can hide one bad corner (5 px / sqrt(4) = 2.5 px).
-        # Every corner must satisfy the budget; retain RMS in the pose receipt.
-        residual = projected - image_points
-        corner_errors = np.hypot(residual[:, 0], residual[:, 1])
-        if (not np.isfinite(corner_errors).all()
-                or np.any(corner_errors > corner_error_budget_px)):
-            continue
-        error = float(np.sqrt(np.mean(corner_errors ** 2)))
-        # The physical printed face must point toward the camera. A good
-        # reprojection is not permission to relax the existing angle gate.
-        if (normal.shape != (3,) or not np.isfinite(normal).all()
-                or normal[2] > -math.cos(math.radians(45))):
+    # Evaluate both planar IPPE_SQUARE solutions before accepting a pose.
+    # Only retry once with iterative PnP when every IPPE candidate fails
+    # corner reprojection (OpenCV #30402); reliable but ambiguous or
+    # out-of-envelope planar poses must hold rather than fall back.
+    try:
+        count, rvecs, tvecs, _reproj = cv2.solvePnPGeneric(
+            object_points, image_points, intrinsics, distortion,
+            flags=cv2.SOLVEPNP_IPPE_SQUARE,
+        )
+    except (cv2.error, ValueError, TypeError, IndexError, OverflowError):
+        return None
+    if (type(count) is not int or count <= 0
+            or not isinstance(rvecs, (list, tuple))
+            or not isinstance(tvecs, (list, tuple))
+            or len(rvecs) < count or len(tvecs) < count):
+        return None
+    accepted: list[DockPose] = []
+    saw_geometry_fail = False
+    for rvec, tvec in zip(rvecs[:count], tvecs[:count], strict=True):
+        verdict, pose = _evaluate_pnp_candidate(
+            cv2, np, object_points, image_points, intrinsics, distortion,
+            rvec, tvec, corner_error_budget_px, captured_at,
+        )
+        if verdict == "accepted" and pose is not None:
+            accepted.append(pose)
+        elif verdict == "geometry_fail":
+            saw_geometry_fail = True
+    if accepted:
+        return _select_unambiguous_pose(
+            accepted, calibration, captured_at=captured_at,
+            target_distance_mm=target_distance_mm,
+            lateral_tolerance_mm=lateral_tolerance_mm,
+        )
+    if saw_geometry_fail:
+        return None
+    try:
+        success, rvec, tvec = cv2.solvePnP(
+            object_points, image_points, intrinsics, distortion,
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+        if not success:
             return None
-        x_mm, y_mm, z_mm = [float(v) for v in translation]
-        if (not all(_finite_number(v) for v in (x_mm, y_mm, z_mm))
-                or not 30 <= z_mm <= 2000):
-            return None
-        # Optical-axis tilt alone misses grazing views of off-center tags.
-        # Compare the printed-face normal with the actual ray to the lens.
-        incidence = -float(normal @ (translation / math.hypot(x_mm, y_mm, z_mm)))
-        if not math.isfinite(incidence) or incidence < math.cos(math.radians(45)):
-            return None
-        return DockPose(x_mm, y_mm, z_mm, error, captured_at)
-    return None
+    except (cv2.error, ValueError, TypeError, IndexError, OverflowError):
+        return None
+    verdict, pose = _evaluate_pnp_candidate(
+        cv2, np, object_points, image_points, intrinsics, distortion,
+        rvec, tvec, corner_error_budget_px, captured_at,
+    )
+    return pose if verdict == "accepted" else None
 
 
 @dataclass(frozen=True)

@@ -345,14 +345,25 @@ class AsyncToolScheduler:
     def p0_preempt_robot(self, robot_id: str) -> list[str]:
         """Immediately cancel and revoke optional turn reads on P0 safety preemption."""
         cancelled: list[str] = []
+        failures = getattr(self, "preemption_failures", None)
+        if failures is None:
+            failures = {}
+            self.preemption_failures = failures
         for item in (*self._active.values(), *self._retired.values()):
             if item.lease.robot_id == robot_id and not item.lease.coordinator_owned:
                 scope = (item.lease.robot_id, item.lease.connection_id)
                 prev_c = self._revoked_consent.get(scope, 0)
                 if item.lease.consent_epoch > prev_c:
                     self._revoked_consent[scope] = item.lease.consent_epoch
-                if self._revoke(item):
-                    cancelled.append(item.lease.tool_call_id)
+                try:
+                    if self._revoke(item):
+                        cancelled.append(item.lease.tool_call_id)
+                except Exception as exc:
+                    prev = failures.get(robot_id, {"count": 0})
+                    failures[robot_id] = {
+                        "count": prev["count"] + 1,
+                        "last_error_class": type(exc).__name__,
+                    }
         return cancelled
 
     async def await_retired(self, tool_call_id: str, *, timeout: float = 1.0) -> bool:

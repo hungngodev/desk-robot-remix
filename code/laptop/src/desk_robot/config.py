@@ -103,7 +103,8 @@ class RobotConfig(BaseModel):
     exploration_qualified: StrictBool = False  # Real swept-path trial gate, not sim claim.
     # Optional physical sensor-triggered interactions. None means NOT calibrated.
     nose_twist_threshold_counts: int | None = Field(default=None, strict=True, ge=80, le=1800)
-    squeeze_raw_threshold: int | None = Field(default=None, strict=True, ge=100, le=30000)
+    # AIN0 3.3 V divider rail is ~26400 counts at 125 uV/count.
+    squeeze_raw_threshold: int | None = Field(default=None, strict=True, ge=100, le=26399)
     proximity_near_raw_threshold: int | None = Field(default=None, strict=True, ge=25, le=245)
     battery_low_percent: int = Field(default=20, strict=True, ge=5, le=40)
     # An actual measured optical contact threshold, NOT a heart-rate model.

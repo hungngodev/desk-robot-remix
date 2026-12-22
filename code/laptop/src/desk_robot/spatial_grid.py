@@ -353,7 +353,18 @@ class SpatialGrid:
             self.anchored = False
             self._last_source.clear()
 
-    def invalidate_origin(self, body_boot: int, origin_id: str) -> None:
+    def invalidate_clock_reference(self) -> None:
+        """Drop all timing baselines after host suspend or transport replacement."""
+        self.epoch += 1
+        self.anchored = False
+        self._cells.clear()
+        self._last_source.clear()
+        self._clock_reference.clear()
+        self._last_update_us = 0
+
+    def invalidate_origin(
+        self, body_boot: int, origin_id: str, *, clear_clock_reference: bool = False,
+    ) -> None:
         if (type(body_boot) is not int or not 0 <= body_boot <= 0xffffffff
                 or type(origin_id) is not str or not origin_id):
             raise ValueError("New body origin required")
@@ -364,7 +375,7 @@ class SpatialGrid:
         self.anchored = False
         self._cells.clear()
         self._last_source.clear()
-        if not same_body_boot:
+        if clear_clock_reference or not same_body_boot:
             self._clock_reference.clear()
         self._last_update_us = 0
 

@@ -1071,6 +1071,83 @@ def test_usb_reconnect_sync_discards_complete_buffered_old_sensor_frame(monkeypa
     assert reader.callback_failures == 0
 
 
+def test_scd40_asc_readback_status_and_no_self_verified_exposure():
+    payload = frame(seq=1, clock=5000)
+    payload["readings"]["scd40"]["asc_enabled"] = False
+    payload["readings"]["scd40"]["asc_exposure_verified"] = False
+    obs = accept(payload, now=5.0)
+    assert obs.scd40_asc_enabled is False
+    assert obs.scd40_asc_verified is False
+    assert "ASC off, exposure unverified" in obs.summary
+    bad = frame(seq=2, clock=6000)
+    bad["readings"]["scd40"]["asc_exposure_verified"] = True
+    with pytest.raises(ValueError, match="self-verify"):
+        accept(bad, now=6.0)
+
+
+def test_transport_delay_expires_short_ttl_sensors_keeping_fresh_scd40():
+    payload = frame(seq=1, clock=5000)
+    obs = RoomStationDecoder().accept(
+        json.dumps(payload).encode(), now=10.0, transport_delay_ms=3500,
+    )
+    assert obs.readings["scd40"]["valid"] is True
+    assert obs.readings["bme688"] == {"valid": False}
+    assert obs.readings["ld2410c"] == {"valid": False}
+    assert obs.readings["amg8833"] == {"valid": False}
+    assert "scd40" in obs.sensor_ages_ms and "bme688" not in obs.sensor_ages_ms
+
+
+def test_room_feed_captures_scope_before_sync_and_drops_changed_scope(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    scope = [1, 10]
+    observed = []
+    new_line = json.dumps(frame(seq=10, clock=5000)).encode() + b"\n"
+
+    class ScopedPort(SynchronizedFakePort):
+        def __init__(self, *args, **kwargs):
+            self.reads = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def readline(self, size):
+            self.reads += 1
+            if self.reads == 1:
+                return self._read_session_reply()
+            if self.reads == 2:
+                # Mutate consent generation while read is blocked.
+                scope[0] = 2
+                return new_line
+            if self.reads == 3:
+                return self._read_session_reply()
+            if self.reads == 4:
+                return json.dumps(frame(seq=11, clock=6000)).encode() + b"\n"
+            return b""
+
+    ports = []
+    def make_port(*a, **kw):
+        p = ScopedPort(*a, **kw)
+        ports.append(p)
+        return p
+
+    monkeypatch.setattr("desk_robot.room_station.require_local_serial_device", lambda _: None)
+    monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=make_port))
+    feed = RoomSerialFeed(
+        "/dev/cu.test", observed.append,
+        scope_provider=lambda: (scope[0], scope[1]),
+    )
+    feed._read_port(lambda: not ports or ports[0].reads < 5)
+    assert len(observed) == 1
+    assert observed[0].seq == 11
+    assert observed[0].acquisition_consent_generation == 2
+    assert observed[0].acquisition_connection_epoch == 10
+
+
 def test_room_station_missing_current_epoch_ack_never_delivers_old_json(monkeypatch):
     """An old or incompatible Feather firmware must not fabricate fresh data."""
     import sys

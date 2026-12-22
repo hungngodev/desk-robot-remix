@@ -209,6 +209,7 @@ class HttpHead:
         self._stream_condition = asyncio.Condition()
         self._stream_latest: bytes | None = None
         self._stream_received_at = 0.0
+        self._stream_received_continuous_at: float | None = None
         self._stream_version = 0
         self._snapshot_version = 0
 
@@ -485,6 +486,7 @@ class HttpHead:
         Old head firmware can omit this endpoint without breaking status.
         """
         async with self.lock:
+            expected_gen = self.pose_fence.generation
             try:
                 request_started_at = time.monotonic()
                 try:
@@ -504,7 +506,9 @@ class HttpHead:
                         and version not in (1, 2)):
                     raise PoseUnsupported("Pose unsupported wire version")
                 return self.pose_fence.observe(
-                    data, time.monotonic(), request_started_at=request_started_at,
+                    data, time.monotonic(),
+                    request_started_at=request_started_at,
+                    expected_generation=expected_gen,
                 )
             except PoseUnsupported:
                 self.pose_fence.invalidate("pose_unsupported")
@@ -646,10 +650,18 @@ class HttpHead:
         self, receipt: tuple, *, expected_boot: int | None = None
     ) -> None:
         """Check selected camera provenance without yielding the event loop."""
+        now_monotonic = time.monotonic()
         if (not isinstance(receipt, tuple) or len(receipt) != 4
                 or not isinstance(receipt[0], bytes)
                 or type(receipt[1]) not in (int, float)
-                or not 0 <= time.monotonic() - receipt[1] <= 0.20
+                or not 0 <= now_monotonic - receipt[1] <= 0.20
+                or (self._stream_received_continuous_at is not None
+                    and self._stream_received_at == receipt[1]
+                    and sleep_clock.elapsed_with_sleep(
+                        receipt[1],
+                        self._stream_received_continuous_at,
+                        now_monotonic=now_monotonic,
+                    ) > 0.20)
                 or not isinstance(receipt[2], tuple) or len(receipt[2]) != 3
                 or any(type(n) is not int for n in receipt[2])
                 or not 0 <= receipt[2][0] <= 0xffffffff
@@ -808,6 +820,9 @@ class HttpHead:
                                     clock_reference_received = received
                             self._stream_latest = latest
                             self._stream_received_at = received
+                            self._stream_received_continuous_at = (
+                                sleep_clock.continuous_monotonic()
+                            )
                             self._stream_version += 1
                             self._stream_condition.notify_all()
                     if latest is not None:
@@ -887,8 +902,11 @@ class HttpHead:
                                 or self._stream_version <= self._snapshot_version
                                 or (min_received_at is not None
                                     and self._stream_received_at < min_received_at)
-                                or not 0 <= time.monotonic() - self._stream_received_at
-                                    <= max_stream_age_seconds
+                                or sleep_clock.elapsed_with_sleep(
+                                    self._stream_received_at,
+                                    self._stream_received_continuous_at,
+                                    now_monotonic=time.monotonic(),
+                                ) > max_stream_age_seconds
                             )):
                                 await self._stream_condition.wait()
                             if not self._stream_connected:

@@ -74,6 +74,10 @@ def summarize_search_observation(
             target.seen_at_wall_s if target is not None
             and target.status == "last_seen" and target.source == "camera_seen" else None
         ),
+        "uncertainty_mm": (
+            target.uncertainty_mm if target is not None
+            and target.status in ("current_sighting", "last_seen") else None
+        ),
         "search_viewpoint_id": search.viewpoint_id if search is not None else None,
         "remaining_viewpoints": search.remaining_viewpoints if search is not None else None,
         "search_exhausted": exhausted,

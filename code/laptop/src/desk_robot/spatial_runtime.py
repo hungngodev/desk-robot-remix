@@ -29,6 +29,7 @@ from .object_targets import (
 )
 from .route_planner import GridSnapshot, RouteRequest, RouteResult, SafetyEnvelope, plan_route
 from .sensor_event_contract import is_finite_number
+from .sleep_clock import continuous_monotonic
 from .spatial_bracket import StationaryBracket, validate_stationary_bracket
 from .spatial_capture import bracket_matches_frame, bracket_matches_sighting
 from .spatial_frames import FrameError, PlanarTransform, odom_base_transform, wrap_yaw_rad
@@ -67,6 +68,8 @@ class RobotSpatialState:
     )
     floor_projection: FloorProjectionCalibration | None = None
     invalidated_reason: str | None = "unanchored"
+    sleep_offset_s: float | None = None
+    transport_generation: int | None = None
 
 
 def _sync_anchored_cliff_borders(state: RobotSpatialState, grid: SpatialGrid) -> None:
@@ -127,6 +130,7 @@ def _compute_navigation_plan(
     goal: tuple[int, int] | None,
     goal_heading: int | None,
     current_us: int,
+    now_continuous_us: int | None = None,
     horizon_us: int,
     clock_us: Callable[[], int],
     request_current: Callable[[], bool],
@@ -141,7 +145,10 @@ def _compute_navigation_plan(
     record_attempt = False
 
     if query is not None and owner is not None:
-        target_res = resolve_object_target(query, owner, observations, now_us=current_us)
+        target_res = resolve_object_target(
+            query, owner, observations,
+            now_us=current_us, now_continuous_us=now_continuous_us,
+        )
         if chosen_goal is None:
             if (
                 target_res.status == "current_sighting"
@@ -158,6 +165,7 @@ def _compute_navigation_plan(
                         None,
                         (clear_attempts, False),
                     )
+                route_deadline_us = min(current_us + horizon_us, query.deadline_us)
                 route_req = RouteRequest(
                     robot_id=robot_id,
                     origin_id=origin_id,
@@ -168,7 +176,7 @@ def _compute_navigation_plan(
                     start=start,
                     heading=heading,
                     goal=start,
-                    deadline_us=current_us + horizon_us,
+                    deadline_us=route_deadline_us,
                     goal_heading=goal_heading,
                 )
                 search_res = propose_object_search(
@@ -208,6 +216,10 @@ def _compute_navigation_plan(
             (clear_attempts, record_attempt),
         )
 
+    route_deadline_us = (
+        min(current_us + horizon_us, query.deadline_us)
+        if query is not None else current_us + horizon_us
+    )
     route_req = RouteRequest(
         robot_id=robot_id,
         origin_id=origin_id,
@@ -218,7 +230,7 @@ def _compute_navigation_plan(
         start=start,
         heading=heading,
         goal=chosen_goal,
-        deadline_us=current_us + horizon_us,
+        deadline_us=route_deadline_us,
         goal_heading=goal_heading,
     )
     route_res = plan_route(
@@ -278,14 +290,65 @@ class SpatialRuntime:
     def now_us() -> int:
         return int(time.monotonic() * 1_000_000)
 
+    @staticmethod
+    def now_continuous_us() -> int:
+        return int(continuous_monotonic() * 1_000_000)
+
+    def check_host_suspend(
+        self, robot_id: str, *, transport_generation: int | None = None,
+    ) -> bool:
+        """Invalidate cached grid/clock references on host suspend or transport change."""
+        state = self.states.get(robot_id)
+        if state is None:
+            return False
+        if (transport_generation is not None
+                and state.transport_generation is not None
+                and transport_generation != state.transport_generation):
+            state.transport_generation = transport_generation
+            self.invalidate_robot(
+                robot_id, reason="transport_generation_changed", clear_clock_reference=True,
+            )
+            return True
+        if transport_generation is not None:
+            state.transport_generation = transport_generation
+        try:
+            offset = continuous_monotonic() - time.monotonic()
+        except OSError:
+            self.invalidate_robot(
+                robot_id, reason="clock_discontinuity", clear_clock_reference=True,
+            )
+            return True
+        if not math.isfinite(offset):
+            self.invalidate_robot(
+                robot_id, reason="clock_discontinuity", clear_clock_reference=True,
+            )
+            return True
+        if state.sleep_offset_s is None:
+            state.sleep_offset_s = offset
+            return False
+        if offset - state.sleep_offset_s > 0.05:
+            state.sleep_offset_s = offset
+            self.invalidate_robot(
+                robot_id, reason="host_suspend", clear_clock_reference=True,
+            )
+            return True
+        if offset < state.sleep_offset_s:
+            state.sleep_offset_s = offset
+        return False
+
     def state(self, robot_id: str) -> RobotSpatialState:
         return self.states[robot_id]
 
-    def invalidate_robot(self, robot_id: str, *, reason: str) -> None:
+    def invalidate_robot(
+        self, robot_id: str, *, reason: str, clear_clock_reference: bool = False,
+    ) -> None:
         """Invalidate map continuity, viewpoints, and pose fence on pickup, STOP, or fault."""
         state = self.states.get(robot_id)
         if state is None:
             return
+        drop_clock = clear_clock_reference or reason in {
+            "host_suspend", "transport_generation_changed", "clock_discontinuity",
+        }
         state.epoch += 1
         state.invalidated_reason = reason
         state.pose_fence.invalidate(reason)
@@ -293,7 +356,9 @@ class SpatialRuntime:
         state.map_to_odom = None
         if state.grid is not None:
             _sync_anchored_cliff_borders(state, state.grid)
-            state.grid.invalidate_origin(state.body_boot, f"reset-{state.epoch}")
+            state.grid.invalidate_origin(
+                state.body_boot, f"reset-{state.epoch}", clear_clock_reference=drop_clock,
+            )
             state.grid.epoch = state.epoch
             state.origin_id = state.grid.origin_id
         else:
@@ -395,6 +460,8 @@ class SpatialRuntime:
         source_fence: PoseFence | None = None,
     ) -> PoseReceipt:
         """Validate pose stream continuity; reset spatial map epoch if origin/boot changes."""
+        if self.check_host_suspend(robot_id):
+            raise PoseError("Spatial evidence invalidated after host suspend")
         state = self.states[robot_id]
         stamp = time.monotonic() if received_at is None else received_at
         if type(payload) is PoseReceipt:
@@ -500,6 +567,8 @@ class SpatialRuntime:
     def record_range_batch(
         self, robot_id: str, batch: RangeCellBatch, *, now_us: int | None = None,
     ) -> None:
+        if self.check_host_suspend(robot_id):
+            raise GridEvidenceError("Range evidence invalidated after host suspend")
         state = self.states[robot_id]
         if state.grid is None:
             raise ValueError("Spatial grid not initialized for robot")
@@ -628,6 +697,8 @@ class SpatialRuntime:
         expected_camera_grant: int | None = None,
     ) -> tuple[StationaryBracket, ProjectedFloorPoint, ObjectEvidence]:
         """Validate a stationary capture bracket and project a pixel into anchored map mm."""
+        if self.check_host_suspend(robot_id):
+            raise ValueError("Spatial evidence invalidated after host suspend")
         state = self.states[robot_id]
         if state.grid is None or not state.grid.anchored or state.map_to_odom is None:
             raise ValueError("Anchored spatial map_to_odom required")
@@ -736,6 +807,7 @@ class SpatialRuntime:
             captured_us=mid_us,
             captured_earliest_us=earliest_us,
             captured_latest_us=latest_us,
+            uncertainty_mm=projected.uncertainty_mm,
         )
         return bracket, projected, evidence
 
@@ -856,6 +928,41 @@ class SpatialRuntime:
             return prior_count, "search_cooldown_active"
         return prior_count, None
 
+    def make_query(
+        self,
+        robot_id: str,
+        *,
+        label: str,
+        session_id: str = "operator-session",
+        turn_id: str = "operator-turn",
+        horizon_us: int = 1_500_000,
+        now_us: int | None = None,
+        now_continuous_us: int | None = None,
+    ) -> ObjectQuery:
+        """Capture an immutable ObjectQuery with paired admission clocks."""
+        state = self.states[robot_id]
+        created_us = self.now_us() if now_us is None else now_us
+        created_cont = (
+            self.now_continuous_us() if now_continuous_us is None else now_continuous_us
+        )
+        return ObjectQuery(
+            robot_id=robot_id,
+            label=label,
+            session_id=session_id,
+            turn_id=turn_id,
+            origin_id=state.origin_id,
+            epoch=state.epoch,
+            anchor_id=state.anchor_id,
+            calibration_id=state.calibration_id,
+            camera_boot=state.camera_boot,
+            host_boot_id=self.host_boot_id,
+            camera_grant=self.settings.camera_consent_generation,
+            created_us=created_us,
+            deadline_us=created_us + horizon_us,
+            created_continuous_us=created_cont,
+            deadline_continuous_us=created_cont + horizon_us,
+        )
+
     def plan_navigation(
         self,
         robot_id: str,
@@ -868,13 +975,20 @@ class SpatialRuntime:
         session_id: str = "operator-session",
         turn_id: str = "operator-turn",
         now_us: int | None = None,
+        now_continuous_us: int | None = None,
         horizon_us: int = 1_500_000,
+        query: ObjectQuery | None = None,
     ) -> tuple[RouteResult, ObjectTarget | None, ObjectSearchResult | None]:
         """Resolve optional target/search viewpoint and compute a bounded route proposal."""
+        if self.check_host_suspend(robot_id):
+            return RouteResult("rejected", "host_suspend"), None, None
         state = self.states[robot_id]
         if state.grid is None or state.envelope is None:
             return RouteResult("rejected", "unanchored_or_stale_map"), None, None
         current_us = self.now_us() if now_us is None else now_us
+        current_cont_us = (
+            self.now_continuous_us() if now_continuous_us is None else now_continuous_us
+        )
         if (type(current_us) is not int or current_us < 0
                 or type(horizon_us) is not int or horizon_us <= 0):
             return RouteResult("rejected", "invalid_budget"), None, None
@@ -902,27 +1016,24 @@ class SpatialRuntime:
 
         target_key = label.strip().lower() if label is not None else ""
         owner: ObjectOwner | None = None
-        query: ObjectQuery | None = None
+        active_query: ObjectQuery | None = None
         search_budget_reject: str | None = None
         prior_count = 0
         viewpoints: tuple[SearchViewpoint, ...] = ()
         if label is not None:
             owner = self.make_owner(robot_id, session_id=session_id, turn_id=turn_id)
-            query = ObjectQuery(
-                robot_id=robot_id,
-                label=label,
-                session_id=session_id,
-                turn_id=turn_id,
-                origin_id=state.origin_id,
-                epoch=state.epoch,
-                anchor_id=state.anchor_id,
-                calibration_id=state.calibration_id,
-                camera_boot=state.camera_boot,
-                host_boot_id=self.host_boot_id,
-                camera_grant=self.settings.camera_consent_generation,
-                created_us=current_us,
-                deadline_us=current_us + horizon_us,
-            )
+            if query is not None:
+                if (not isinstance(query, ObjectQuery)
+                        or query.robot_id != robot_id or query.label != label
+                        or query.session_id != session_id or query.turn_id != turn_id):
+                    return RouteResult("rejected", "query_identity_mismatch"), None, None
+                active_query = query
+            else:
+                active_query = self.make_query(
+                    robot_id, label=label, session_id=session_id, turn_id=turn_id,
+                    horizon_us=horizon_us, now_us=current_us,
+                    now_continuous_us=current_cont_us,
+                )
             viewpoints = _viewpoints_for_request(
                 state, session_id=session_id, turn_id=turn_id, target_key=target_key,
             )
@@ -941,7 +1052,7 @@ class SpatialRuntime:
                 observations=tuple(state.observations),
                 viewpoints=viewpoints,
                 owner=owner,
-                query=query,
+                query=active_query,
                 robot_id=robot_id,
                 origin_id=state.origin_id,
                 epoch=epoch,
@@ -953,6 +1064,7 @@ class SpatialRuntime:
                 goal=goal,
                 goal_heading=goal_heading,
                 current_us=current_us,
+                now_continuous_us=current_cont_us,
                 horizon_us=horizon_us,
                 clock_us=self.now_us,
                 request_current=request_current,
@@ -978,15 +1090,22 @@ class SpatialRuntime:
         session_id: str = "operator-session",
         turn_id: str = "operator-turn",
         now_us: int | None = None,
+        now_continuous_us: int | None = None,
         horizon_us: int = 1_500_000,
         extra_current: Callable[[], bool] | None = None,
         timeout_s: float = 1.5,
+        query: ObjectQuery | None = None,
     ) -> tuple[RouteResult, ObjectTarget | None, ObjectSearchResult | None]:
         """Run bounded planning off the event loop and fence queued preemptions."""
+        if self.check_host_suspend(robot_id):
+            return RouteResult("rejected", "host_suspend"), None, None
         state = self.states[robot_id]
         if state.grid is None or state.envelope is None:
             return RouteResult("rejected", "unanchored_or_stale_map"), None, None
         current_us = self.now_us() if now_us is None else now_us
+        current_cont_us = (
+            self.now_continuous_us() if now_continuous_us is None else now_continuous_us
+        )
         if (type(current_us) is not int or current_us < 0
                 or type(horizon_us) is not int or horizon_us <= 0
                 or type(timeout_s) not in (int, float) or not 0.01 <= timeout_s <= 5.0):
@@ -1021,27 +1140,24 @@ class SpatialRuntime:
 
         target_key = label.strip().lower() if label is not None else ""
         owner: ObjectOwner | None = None
-        query: ObjectQuery | None = None
+        active_query: ObjectQuery | None = None
         search_budget_reject: str | None = None
         prior_count = 0
         viewpoints: tuple[SearchViewpoint, ...] = ()
         if label is not None:
             owner = self.make_owner(robot_id, session_id=session_id, turn_id=turn_id)
-            query = ObjectQuery(
-                robot_id=robot_id,
-                label=label,
-                session_id=session_id,
-                turn_id=turn_id,
-                origin_id=origin_id,
-                epoch=epoch,
-                anchor_id=anchor_id,
-                calibration_id=state.calibration_id,
-                camera_boot=camera_boot,
-                host_boot_id=self.host_boot_id,
-                camera_grant=camera_grant,
-                created_us=current_us,
-                deadline_us=current_us + horizon_us,
-            )
+            if query is not None:
+                if (not isinstance(query, ObjectQuery)
+                        or query.robot_id != robot_id or query.label != label
+                        or query.session_id != session_id or query.turn_id != turn_id):
+                    return RouteResult("rejected", "query_identity_mismatch"), None, None
+                active_query = query
+            else:
+                active_query = self.make_query(
+                    robot_id, label=label, session_id=session_id, turn_id=turn_id,
+                    horizon_us=horizon_us, now_us=current_us,
+                    now_continuous_us=current_cont_us,
+                )
             viewpoints = _viewpoints_for_request(
                 state, session_id=session_id, turn_id=turn_id, target_key=target_key,
             )
@@ -1067,7 +1183,7 @@ class SpatialRuntime:
                 observations=observations,
                 viewpoints=viewpoints,
                 owner=owner,
-                query=query,
+                query=active_query,
                 robot_id=robot_id,
                 origin_id=origin_id,
                 epoch=epoch,
@@ -1079,6 +1195,7 @@ class SpatialRuntime:
                 goal=goal,
                 goal_heading=goal_heading,
                 current_us=current_us,
+                now_continuous_us=current_cont_us,
                 horizon_us=horizon_us,
                 clock_us=clock_us,
                 request_current=lambda: not cancel_event.is_set(),
@@ -1132,7 +1249,10 @@ class SpatialRuntime:
         safety_clear,
         request_is_current,
         stationary_bracket: StationaryBracket | None = None,
+        query: ObjectQuery | None = None,
     ) -> DetectorReceipt:
+        if self.check_host_suspend(frame.robot_id):
+            return DetectorReceipt("rejected", "host_suspend")
         if self.settings.mode == "hardware" and require_metric_projection:
             rejected = bracket_matches_frame(stationary_bracket, frame)
             if rejected is not None:
@@ -1140,13 +1260,27 @@ class SpatialRuntime:
         state = self.states[frame.robot_id]
         now_us = self.now_us()
         owner = self.make_owner(frame.robot_id, session_id=session_id, turn_id=turn_id)
-        query = ObjectQuery(
-            robot_id=frame.robot_id, label=label, session_id=session_id, turn_id=turn_id,
-            origin_id=state.origin_id, epoch=state.epoch, anchor_id=state.anchor_id,
-            calibration_id=state.calibration_id, camera_boot=state.camera_boot,
-            host_boot_id=self.host_boot_id, camera_grant=self.settings.camera_consent_generation,
-            created_us=min(now_us, frame.captured_us), deadline_us=now_us + 2_000_000,
-        )
+        if query is not None:
+            if (not isinstance(query, ObjectQuery)
+                    or query.robot_id != frame.robot_id or query.label != label
+                    or query.session_id != session_id or query.turn_id != turn_id):
+                return DetectorReceipt("rejected", "query_identity_mismatch")
+            if query.created_continuous_us is not None:
+                now_cont_us = self.now_continuous_us()
+                if (type(query.deadline_continuous_us) is not int
+                        or now_cont_us < query.created_continuous_us
+                        or now_cont_us >= query.deadline_continuous_us):
+                    return DetectorReceipt("rejected", "deadline_or_clock_invalid")
+            active_query = query
+        else:
+            active_query = ObjectQuery(
+                robot_id=frame.robot_id, label=label, session_id=session_id, turn_id=turn_id,
+                origin_id=state.origin_id, epoch=state.epoch, anchor_id=state.anchor_id,
+                calibration_id=state.calibration_id, camera_boot=state.camera_boot,
+                host_boot_id=self.host_boot_id,
+                camera_grant=self.settings.camera_consent_generation,
+                created_us=min(now_us, frame.captured_us), deadline_us=now_us + 2_000_000,
+            )
         def live_owner_current() -> bool:
             # An immutable admission snapshot is not a live owner. A caller's
             # job can still be running while its camera/map/grant was replaced.
@@ -1171,7 +1305,7 @@ class SpatialRuntime:
         return await detect_object_frame(
             detector,
             frame,
-            query,
+            active_query,
             owner,
             model_qualified=model_qualified,
             qualified_model_sha256=resolved_sha,

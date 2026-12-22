@@ -91,6 +91,13 @@ class NativeSpokenRequest(BaseModel):
     response_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
+class TimedQuietRequest(BaseModel):
+    """Explicit timed-quiet duration only; raw transcripts are never accepted."""
+
+    model_config = ConfigDict(extra="forbid")
+    duration_s: float = Field(gt=0, le=86400)
+
+
 
 def _native_frame_metadata(
     received_at: float,
@@ -684,4 +691,23 @@ def register_native_omni_routes(
                 "Cache-Control": "no-store",
             },
         )
+
+    @app.post("/v1/pet/{robot_id}/timed-quiet", dependencies=[Depends(authorize)])
+    async def pet_timed_quiet(robot_id: str, request: TimedQuietRequest):
+        """Persist only an explicit timed-quiet expiry timestamp on conversation owner."""
+        coordinator().robot(robot_id)
+        if not is_finite_number(request.duration_s) or not 0 < request.duration_s <= 86400:
+            raise HTTPException(400, "Invalid timed quiet duration")
+        conv = getattr(app.state.runtime, "conversation", None)
+        setter = getattr(conv, "set_timed_quiet", None)
+        if not callable(setter):
+            raise HTTPException(503, "Timed quiet owner unavailable")
+        expiry = setter(request.duration_s)
+        return {
+            "robot_id": robot_id,
+            "timed_quiet_until": expiry,
+            "manual_quiet_cleared": False,
+            "scheduled_quiet_cleared": False,
+            "motor_authorized": False,
+        }
 

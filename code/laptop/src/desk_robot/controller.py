@@ -317,6 +317,10 @@ class Coordinator:
         self._deferred_dispatch_task: asyncio.Task | None = None
         self._last_body_status: dict[str, dict] = {}
         self._pending_stop_acks: dict[str, int] = {}
+        self._owned_stop_tasks: set[asyncio.Task] = set()
+        self._active_stop_by_robot: dict[tuple[str, bool], asyncio.Task] = {}
+        self._stop_waiters: dict[str, int] = {}
+        self._optional_preemption_degraded: dict[str, dict[str, object]] = {}
         self.stationary_capture: Callable[[str, str, str], Awaitable[object | None]] | None = None
 
     def robot(self, robot_id):
@@ -487,15 +491,36 @@ class Coordinator:
             )
             self._notify_robot_stop(robot_id)
 
-    def _notify_robot_stop(self, robot_id: str) -> None:
+    def _notify_robot_stop(self, robot_id: str, *, generation: int | None = None) -> None:
         on_stop = getattr(self, "on_robot_stop", None)
         if callable(on_stop):
             try:
                 on_stop(robot_id)
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "Optional work revocation failed for %s", robot_id,
+            except (Exception, asyncio.CancelledError) as exc:
+                degraded = getattr(self, "_optional_preemption_degraded", None)
+                if degraded is None:
+                    degraded = {}
+                    self._optional_preemption_degraded = degraded
+                prev = degraded.get(robot_id, {"count": 0})
+                count = prev["count"] if type(prev.get("count")) is int else 0
+                degraded[robot_id] = {
+                    "count": count + 1,
+                    "last_error_class": type(exc).__name__,
+                    "last_generation": generation,
+                    "distinct_from_physical_stop": True,
+                }
+                logging.getLogger(__name__).warning(
+                    "Optional work revocation failed for %s (%s, gen=%s)",
+                    robot_id, type(exc).__name__, generation,
                 )
+
+    def optional_preemption_telemetry(self, robot_id: str) -> dict[str, object] | None:
+        """Bounded per-robot optional revocation failure metadata without raw error text."""
+        degraded = getattr(self, "_optional_preemption_degraded", None)
+        if not isinstance(degraded, dict):
+            return None
+        entry = degraded.get(robot_id)
+        return dict(entry) if isinstance(entry, dict) else None
 
     async def operator_arm(self, robot_id: str, *, require_low_battery: bool = False):
         robot = self.robot(robot_id)
@@ -582,21 +607,74 @@ class Coordinator:
         self, robot_id: str, *, explicit_recovery: bool, local_fault: bool = False,
     ):
         self.robot(robot_id)
+        if local_fault:
+            self._stop_confirmations.latch_fault(robot_id)
+        active_map = getattr(self, "_active_stop_by_robot", None)
+        owned = getattr(self, "_owned_stop_tasks", None)
+        waiters = getattr(self, "_stop_waiters", None)
+        if active_map is None:
+            active_map = {}
+            self._active_stop_by_robot = active_map
+        if owned is None:
+            owned = set()
+            self._owned_stop_tasks = owned
+        if waiters is None:
+            waiters = {}
+            self._stop_waiters = waiters
+        key = (robot_id, explicit_recovery)
+        if (
+            self._stop_confirmations.pending_limit_reached(robot_id)
+            and (active_task := active_map.get(key)) is not None
+            and not active_task.done()
+        ):
+            if waiters.get(robot_id, 0) >= 16:
+                raise OperationError("Too many concurrent STOP waiters for robot")
+            waiters[robot_id] = waiters.get(robot_id, 0) + 1
+            try:
+                return await asyncio.shield(active_task)
+            finally:
+                remaining = waiters.get(robot_id, 1) - 1
+                if remaining > 0:
+                    waiters[robot_id] = remaining
+                else:
+                    waiters.pop(robot_id, None)
         # Fence new permits and fleet admission even for an idle body.
-        generation = self._stop_confirmations.begin(robot_id, local_fault=local_fault)
-        self._notify_robot_stop(robot_id)
-        acknowledged = False
+        # If pending generation cap is reached on a storm, latch fault and
+        # wait on any active stop task for this robot.
         try:
-            acknowledgement = await self._stop(
-                robot_id, explicit_recovery=explicit_recovery,
+            generation = self._stop_confirmations.begin(
+                robot_id, local_fault=local_fault,
             )
-            acknowledged = True
-            return acknowledgement
-        finally:
-            self._stop_confirmations.finish(
-                robot_id, generation, acknowledged=acknowledged,
-                explicit_recovery=explicit_recovery,
-            )
+        except RuntimeError:
+            existing = active_map.get((robot_id, False)) or active_map.get((robot_id, True))
+            if existing is not None and not existing.done():
+                return await asyncio.shield(existing)
+            raise
+
+        async def _run_owned_stop():
+            acknowledged = False
+            try:
+                self._notify_robot_stop(robot_id, generation=generation)
+                acknowledgement = await self._stop(
+                    robot_id, explicit_recovery=explicit_recovery,
+                )
+                acknowledged = True
+                return acknowledgement
+            finally:
+                self._stop_confirmations.finish(
+                    robot_id, generation, acknowledged=acknowledged,
+                    explicit_recovery=explicit_recovery,
+                )
+                if active_map.get(key) is stop_task:
+                    active_map.pop(key, None)
+                owned.discard(stop_task)
+
+        stop_task = asyncio.create_task(_run_owned_stop())
+        active_map[key] = stop_task
+        owned.add(stop_task)
+        # Keep the coordinator-owned HALT running to bounded completion even if
+        # the calling observer task is cancelled mid-await.
+        return await asyncio.shield(stop_task)
 
     async def _stop(self, robot_id: str, *, explicit_recovery: bool = True):
         self.discard_deferred_motion(
@@ -1962,23 +2040,51 @@ class Coordinator:
             origin=origin,
         )
 
+    def _ir_elapsed_ms(self, ir_request_at: tuple[float, float | None]) -> float:
+        """Compute suspend-inclusive elapsed ms since head.ir_status() started."""
+        elapsed_s, reason = validate_elapsed_with_sleep(
+            ir_request_at[0],
+            ir_request_at[1],
+            now_monotonic=time.monotonic(),
+            now_continuous=continuous_monotonic(),
+            require_continuous=self.settings.mode == "hardware",
+        )
+        if reason is not None or elapsed_s is None:
+            raise ValueError(f"Invalid or suspended IR clock: {reason}")
+        return elapsed_s * 1000.0
+
     def _dock_dispatch_checks(
         self, job: Job, head: Head, *, camera_grant: int | None,
         expected_dock: int | None, observation: object, reading: object,
-        ir_request_at: float,
+        ir_request_at: tuple[float, float | None],
+        frame_clock_pair: tuple[float, float | None] | None = None,
     ) -> tuple[Callable[[], None], Callable[[], None]]:
         """Bind both checks to one approach attempt, even if an adapter retains them."""
         def verify_before_post() -> None:
             self._require_camera_motion_grant(camera_grant)
             try:
-                unpack_dock_frame(observation)
+                unpack_dock_frame(
+                    observation,
+                    require_full_provenance=self.settings.mode == "hardware",
+                )
             except ValueError as exc:
                 raise _DockCameraQueueExpired(str(exc)) from exc
+            if frame_clock_pair is not None:
+                elapsed_s, clock_reason = validate_elapsed_with_sleep(
+                    frame_clock_pair[0], frame_clock_pair[1],
+                    now_monotonic=time.monotonic(),
+                    now_continuous=continuous_monotonic(),
+                    require_continuous=(
+                        self.settings.mode == "hardware" and frame_clock_pair[1] is not None
+                    ),
+                )
+                if clock_reason is not None or elapsed_s is None or elapsed_s > 0.20:
+                    raise _DockCameraQueueExpired("Dock camera receipt expired across suspend")
             if expected_dock is not None:
                 try:
                     validate_motion_ir(
                         reading, job.robot_id, expected_dock_id=expected_dock,
-                        elapsed_ms=(time.monotonic() - ir_request_at) * 1000,
+                        elapsed_ms=self._ir_elapsed_ms(ir_request_at),
                         require_receiver_codes=True,
                     )
                 except ValueError as exc:
@@ -2062,9 +2168,18 @@ class Coordinator:
                     "Dock motion requires authenticated live camera stream receipt"
                 )
             try:
-                jpeg, received_at = unpack_dock_frame(observation)
+                jpeg, received_at = unpack_dock_frame(
+                    observation,
+                    require_full_provenance=self.settings.mode == "hardware",
+                )
             except ValueError as exc:
                 raise OperationError("Stale or invalid dock camera receipt") from exc
+            stream_cont = getattr(head, "_stream_received_continuous_at", None)
+            frame_clock_pair: tuple[float, float | None] = (
+                received_at,
+                stream_cont if getattr(head, "_stream_received_at", None) == received_at
+                else None,
+            )
             if min_frame_at is not None and received_at < min_frame_at:
                 return {
                     "phase": "hold",
@@ -2141,12 +2256,12 @@ class Coordinator:
             # the five local WROOM ranging and dock-contact interlocks still
             # own the physical STOP verdict.
             reading = None
-            ir_request_at = 0.0
+            ir_request_at: tuple[float, float | None] = (0.0, None)
             if expected_dock is not None:
                 getter = getattr(head, "ir_status", None)
                 if not callable(getter):
                     raise OperationError("Assigned dock IR receiver unavailable")
-                ir_request_at = time.monotonic()
+                ir_request_at = (time.monotonic(), continuous_monotonic())
                 reading = await _bounded_head_reply(
                     getter(), seconds=1.0,
                     timeout_message="Assigned dock IR status timeout",
@@ -2155,7 +2270,7 @@ class Coordinator:
                 try:
                     beacon = validate_motion_ir(
                         reading, job.robot_id, expected_dock_id=expected_dock,
-                        elapsed_ms=(time.monotonic() - ir_request_at) * 1000,
+                        elapsed_ms=self._ir_elapsed_ms(ir_request_at),
                         require_receiver_codes=True,
                     )
                 except ValueError as exc:
@@ -2225,7 +2340,7 @@ class Coordinator:
                 try:
                     validate_motion_ir(
                         reading, job.robot_id, expected_dock_id=expected_dock,
-                        elapsed_ms=(time.monotonic() - ir_request_at) * 1000,
+                        elapsed_ms=self._ir_elapsed_ms(ir_request_at),
                         require_receiver_codes=True,
                     )
                 except ValueError:
@@ -2241,6 +2356,7 @@ class Coordinator:
             _verify_before_post, _verify_at_dispatch = self._dock_dispatch_checks(
                 job, head, camera_grant=camera_grant, expected_dock=expected_dock,
                 observation=observation, reading=reading, ir_request_at=ir_request_at,
+                frame_clock_pair=frame_clock_pair,
             )
 
             try:
@@ -2294,7 +2410,7 @@ class Coordinator:
             "charging_authorized": False, "physical_acceptance_pass": False,
         }
 
-    def pickup(self, robot_id: str, target: str) -> Job:
+    def _load_pickup_calibration(self, robot_id: str, target: str) -> Calibration:
         robot = self.robot(robot_id)
         if target not in {"key", "candy"}:
             raise OperationError("Pickup target must be key or candy")
@@ -2311,6 +2427,14 @@ class Coordinator:
         except ValueError:
             raise OperationError("Invalid pickup calibration file") from None
         calibration.verify_ready(robot_id=robot_id)
+        return calibration
+
+    def _submit_pickup(self, robot_id: str, target: str, calibration: Calibration) -> Job:
+        robot = self.robot(robot_id)
+        if not robot.motion_enabled:
+            raise OperationError("Pickup requires motion_enabled=true and measured calibration")
+        if self.dock_inhibited(robot_id):
+            raise OperationError("Pickup refused: robot is seated or powered on dock")
         if calibration.simulation_only and self.settings.mode != "simulation":
             raise OperationError("Simulation calibration cannot be used on hardware")
         if calibration.robot_id is not None and calibration.robot_id != robot.id:
@@ -2340,6 +2464,15 @@ class Coordinator:
             ),
             requires_servos=True,
         )
+
+    def pickup(self, robot_id: str, target: str) -> Job:
+        calibration = self._load_pickup_calibration(robot_id, target)
+        return self._submit_pickup(robot_id, target, calibration)
+
+    async def pickup_async(self, robot_id: str, target: str) -> Job:
+        """Load and verify durable calibration off the event loop before pickup admission."""
+        calibration = await asyncio.to_thread(self._load_pickup_calibration, robot_id, target)
+        return self._submit_pickup(robot_id, target, calibration)
 
     def _pickup_live_media(
         self, robot_id: str, camera_grant: int | None = None,
@@ -2862,6 +2995,12 @@ class Coordinator:
         if label is None and goal is None:
             raise OperationError("Navigation refused: missing_goal_or_target")
 
+        admitted_query = (
+            spatial.make_query(
+                robot_id, label=label, session_id=session_id, turn_id=turn_id,
+            )
+            if label is not None else None
+        )
         require_localized_pose = self.settings.mode == "hardware" or st.map_to_odom is not None
         if require_localized_pose and (start is None or heading is None):
             if st.grid is None or not st.grid.anchored or st.envelope is None:
@@ -2886,6 +3025,7 @@ class Coordinator:
                     turn_id=turn_id,
                     target=None,
                     search=None,
+                    admitted_query=admitted_query,
                 ),
             )
 
@@ -2900,6 +3040,7 @@ class Coordinator:
             goal_heading=goal_heading,
             session_id=session_id,
             turn_id=turn_id,
+            query=admitted_query,
         )
         if (
             self.settings.mode == "hardware"
@@ -2933,6 +3074,7 @@ class Coordinator:
                 turn_id=turn_id,
                 target=target,
                 search=search,
+                admitted_query=admitted_query,
             ),
         )
 
@@ -2954,6 +3096,7 @@ class Coordinator:
         turn_id: str = "operator-turn",
         target: ObjectTarget | None = None,
         search: ObjectSearchResult | None = None,
+        admitted_query=None,
     ) -> dict:
         from .object_detector import DEFAULT_FRAME_FRESH_US, DetectorFrame
         from .route_planner import revalidate_route_step
@@ -3048,6 +3191,7 @@ class Coordinator:
                 goal_heading=goal_heading,
                 session_id=session_id,
                 turn_id=turn_id,
+                query=admitted_query,
                 extra_current=lambda: (
                     self.voice_blocks_motion() is None
                     and not self.dock_inhibited(job.robot_id)
@@ -3312,6 +3456,7 @@ class Coordinator:
                 turn_id=route.turn_id,
                 model_qualified=True,
                 stationary_bracket=bracket,
+                query=admitted_query,
                 safety_clear=lambda: (
                     spatial.state(job.robot_id).epoch == expected_epoch
                     and not self.dock_inhibited(job.robot_id)

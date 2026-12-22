@@ -31,6 +31,9 @@ class HostStopState(TypedDict):
     physical_stop_verified: Literal[False]
 
 
+MAX_PENDING_GENERATIONS_PER_ROBOT = 16
+
+
 class StopConfirmationTracker:
     """Fence the fleet until the latest explicit STOP attempt is confirmed.
 
@@ -46,12 +49,19 @@ class StopConfirmationTracker:
         self.local_faults: set[str] = set()
         self.recovered_generation: dict[str, int] = dict.fromkeys(self.generation, 0)
 
+    def pending_limit_reached(self, robot_id: str) -> bool:
+        return len(self._pending_generations.get(robot_id, ())) >= MAX_PENDING_GENERATIONS_PER_ROBOT
+
     def latch_fault(self, robot_id: str) -> None:
         # A new fault also fences any explicit recovery already in flight.
         self.generation[robot_id] += 1
         self.local_faults.add(robot_id)
 
     def begin(self, robot_id: str, *, local_fault: bool = False) -> int:
+        if self.pending_limit_reached(robot_id):
+            if local_fault:
+                self.latch_fault(robot_id)
+            raise RuntimeError("Too many pending STOP attempts for robot")
         if local_fault:
             self.latch_fault(robot_id)
         else:

@@ -43,6 +43,7 @@ def register_dock_routes(
         observation = asyncio.create_task(observe_actual_dock(
             coordinator().heads[robot_id], robot,
             consent_valid=original_camera_grant_valid,
+            require_full_provenance=settings.mode == "hardware",
         ))
 
         def cancel_observation() -> None:

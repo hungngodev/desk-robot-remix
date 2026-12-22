@@ -271,14 +271,18 @@ async def test_dock_queued_command_rechecks_ir_seat_and_consent_after_transport_
 @pytest.mark.parametrize("dispatch_elapsed", [0.124, 0.125, 0.126])
 def test_dock_dispatch_rechecks_each_receiver_at_exact_expiry(monkeypatch, side, dispatch_elapsed):
     clock = [0.124]
+    cont_clock = [100.124]
     monkeypatch.setattr(controller_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(controller_module, "continuous_monotonic", lambda: cont_clock[0])
     observation = (b"jpeg", time.monotonic(), (1234, 1, 1), 1)
     verified = []
     head = SimpleNamespace(dock_receipt_current_now=lambda receipt: verified.append(receipt))
     owner = SimpleNamespace(
+        settings=SimpleNamespace(mode="hardware"),
         _require_camera_motion_grant=lambda grant: None,
         dock_inhibited=lambda robot_id: False,
     )
+    owner._ir_elapsed_ms = lambda ir_at: Coordinator._ir_elapsed_ms(owner, ir_at)
     reading = {
         "robot_id": "robot-01", "left_valid": True, "right_valid": True,
         "match": True, "left_seq": 8, "right_seq": 9,
@@ -290,10 +294,11 @@ def test_dock_dispatch_rechecks_each_receiver_at_exact_expiry(monkeypatch, side,
     reading[f"{side}_age_ms"] = 75
     before_post, at_dispatch = Coordinator._dock_dispatch_checks(
         owner, SimpleNamespace(robot_id="robot-01"), head, camera_grant=None,
-        expected_dock=1, observation=observation, reading=reading, ir_request_at=0.0,
+        expected_dock=1, observation=observation, reading=reading, ir_request_at=(0.0, 100.0),
     )
     before_post()
     clock[0] = dispatch_elapsed
+    cont_clock[0] = 100.0 + dispatch_elapsed
     if dispatch_elapsed == 0.124:
         at_dispatch()
         assert verified == [observation]
@@ -301,3 +306,36 @@ def test_dock_dispatch_rechecks_each_receiver_at_exact_expiry(monkeypatch, side,
         with pytest.raises(_DockIrQueueExpired, match="remaining motion budget|Fresh NEC"):
             at_dispatch()
         assert verified == []
+
+
+def test_dock_dispatch_rejects_ir_expired_across_host_suspend(monkeypatch):
+    real_now = time.monotonic()
+    awake = [real_now]
+    cont = [100.05]
+    monkeypatch.setattr(controller_module, "time", SimpleNamespace(monotonic=lambda: awake[0]))
+    monkeypatch.setattr(controller_module, "continuous_monotonic", lambda: cont[0])
+    observation = (b"jpeg", real_now, (1234, 1, 1), 1)
+    head = SimpleNamespace(dock_receipt_current_now=lambda receipt: None)
+    owner = SimpleNamespace(
+        settings=SimpleNamespace(mode="hardware"),
+        _require_camera_motion_grant=lambda grant: None,
+        dock_inhibited=lambda robot_id: False,
+    )
+    owner._ir_elapsed_ms = lambda ir_at: Coordinator._ir_elapsed_ms(owner, ir_at)
+    reading = {
+        "robot_id": "robot-01", "left_valid": True, "right_valid": True,
+        "match": True, "left_seq": 8, "right_seq": 9,
+        "left_age_ms": 50, "right_age_ms": 50, "code": dock_beacon_code(1),
+        "left_code": dock_beacon_code(1), "right_code": dock_beacon_code(1),
+        "motor_authorized": False, "charging_authorized": False,
+        "physical_qualified": False,
+    }
+    before_post, _ = Coordinator._dock_dispatch_checks(
+        owner, SimpleNamespace(robot_id="robot-01"), head, camera_grant=None,
+        expected_dock=1, observation=observation, reading=reading,
+        ir_request_at=(real_now - 0.05, 100.0),
+    )
+    # Awake clock barely moves, while continuous clock advances across suspend.
+    cont[0] = 100.30
+    with pytest.raises(_DockIrQueueExpired, match="remaining motion budget|Fresh NEC"):
+        before_post()

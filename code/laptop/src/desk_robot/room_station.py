@@ -58,6 +58,10 @@ class RoomObservation:
     sensor_ages_ms: dict[str, int] | None = field(default=None, repr=False, compare=False)
     soil_calibration: SoilCalibration | None = field(default=None, repr=False, compare=False)
     sensor_deadlines: dict[str, float] = field(default_factory=dict, repr=False, compare=False)
+    acquisition_consent_generation: int | None = field(default=None, repr=False, compare=False)
+    acquisition_connection_epoch: int | None = field(default=None, repr=False, compare=False)
+    scd40_asc_enabled: bool | None = field(default=None, repr=False, compare=False)
+    scd40_asc_verified: bool = field(default=False, repr=False, compare=False)
 
 
 _pairs = make_unique_pairs_hook("Duplicate room station JSON property: ")
@@ -130,6 +134,19 @@ def _valid_reading(sensor: str, data: dict, clock: int) -> bool:
             type(data["variant_id"]) is not int or data["variant_id"] != 0x01
         ):
             raise ValueError("BME688 variant_id must be 0x01")
+    elif sensor == "scd40":
+        extra_scd = set(data) - ({"valid", "sample_ms"} | fields)
+        if not extra_scd <= {"asc_enabled", "asc_exposure_verified"}:
+            raise ValueError("Unknown or missing scd40 measurement field")
+        if not ({"valid", "sample_ms"} | fields) <= set(data):
+            raise ValueError("Unknown or missing scd40 measurement field")
+        if "asc_enabled" in data and type(data["asc_enabled"]) is not bool:
+            raise ValueError("SCD40 asc_enabled must be boolean")
+        if (
+            "asc_exposure_verified" in data
+            and data["asc_exposure_verified"] is not False
+        ):
+            raise ValueError("SCD40 firmware cannot self-verify physical fresh-air exposure")
     elif set(data) != {"valid", "sample_ms"} | fields:
         raise ValueError(f"Unknown or missing {sensor} measurement field")
     if sensor == "scd40":
@@ -182,8 +199,14 @@ def _summary(readings: dict, calibration: SoilCalibration | None = None) -> str:
     bits: list[str] = []
     scd = readings["scd40"]
     if scd["valid"]:
+        asc_note = ""
+        if "asc_enabled" in scd:
+            asc_note = (
+                " (ASC on, exposure unverified)" if scd["asc_enabled"]
+                else " (ASC off, exposure unverified)"
+            )
         bits.append(f"SCD40 CO2 {scd['co2_ppm']} ppm, "
-                    f"{scd['temp_c']:.1f} C, {scd['humidity_pct']:.0f}% RH")
+                    f"{scd['temp_c']:.1f} C, {scd['humidity_pct']:.0f}% RH{asc_note}")
     bme = readings["bme688"]
     if bme["valid"]:
         bits.append(f"BME688 {bme['temp_c']:.1f} C, {bme['humidity_pct']:.0f}% RH, "
@@ -291,7 +314,15 @@ class RoomStationDecoder:
         self._first_received_at: float | None = None
         self._last_received_at: float | None = None
 
-    def accept(self, line: bytes | str, *, now: float) -> RoomObservation:
+    def accept(
+        self,
+        line: bytes | str,
+        *,
+        now: float,
+        transport_delay_ms: int = 0,
+    ) -> RoomObservation:
+        if type(transport_delay_ms) is not int or transport_delay_ms < 0:
+            raise ValueError("Invalid room station transport delay")
         if type(now) not in (float, int):
             raise ValueError("Finite Mac receive clock is required")
         try:
@@ -367,8 +398,9 @@ class RoomStationDecoder:
             reading = readings[sensor]
             if _valid_reading(sensor, reading, clock):
                 age = (clock - reading["sample_ms"]) & UINT32
+                effective_age = age + transport_delay_ms
                 acquired = elapsed_ms - age
-                deadline = float(now) + (MAX_AGES_MS[sensor] - age) / 1000
+                deadline = float(now) + (MAX_AGES_MS[sensor] - effective_age) / 1000
                 previous = sensor_elapsed_ms.get(sensor)
                 if previous is not None and acquired < previous:
                     raise ValueError(f"Backwards {sensor} acquisition clock")
@@ -409,6 +441,8 @@ class RoomStationDecoder:
         self._sensor_deadlines = deadlines
         self._revoked_sensors = revoked
         self._last_received_at = float(now)
+        scd = readings["scd40"]
+        asc_enabled = scd.get("asc_enabled") if scd.get("valid") else None
         return RoomObservation(
             seq, clock, float(now), readings,
             _summary(readings, self._soil_calibration),
@@ -416,6 +450,8 @@ class RoomStationDecoder:
             sensor_ages_ms=sensor_ages_ms,
             sensor_deadlines={sensor: deadlines[sensor] for sensor in sensor_ages_ms},
             soil_calibration=self._soil_calibration,
+            scd40_asc_enabled=asc_enabled if type(asc_enabled) is bool else None,
+            scd40_asc_verified=False,
         )
 
 
@@ -436,13 +472,15 @@ class RoomSerialFeed:
     """
     def __init__(self, port: str, on_observation: Callable[[RoomObservation], None],
                  soil_calibration: SoilCalibration | None = None,
-                 on_disconnect: Callable[[], None] | None = None):
+                 on_disconnect: Callable[[], None] | None = None,
+                 scope_provider: Callable[[], tuple[int, int] | None] | None = None):
         if not is_local_serial_path(port):
             raise ValueError("Room station requires an explicit local serial device")
         self.port = port
         self.on_observation = on_observation
         self.soil_calibration = soil_calibration
         self.on_disconnect = on_disconnect
+        self.scope_provider = scope_provider
         self.last_error: str | None = None
         self.received = 0
         self.rejected = 0  # Invalid USB frames only, not application failures
@@ -475,9 +513,20 @@ class RoomSerialFeed:
             # The station accepts repeated SYNC challenges. Re-issue one
             # after each report to exclude stale USB frames after a stall.
             retrying_report = False
+            sync_started_at: tuple[float, float] | None = None
+            sync_scope: tuple[int, int] | None = None
+
+            def read_scope() -> tuple[int, int] | None:
+                if self.scope_provider is None:
+                    return None
+                scope = self.scope_provider()
+                if (not isinstance(scope, tuple) or len(scope) != 2
+                        or type(scope[0]) is not int or type(scope[1]) is not int):
+                    return None
+                return scope
 
             def request_sync(*, retry: bool = False) -> tuple[bytes, tuple[float, float]]:
-                nonlocal retrying_report
+                nonlocal retrying_report, sync_started_at, sync_scope
                 # A matching ACK alone is not progress. If re-sync still
                 # yields no accepted report, reopen with a new decoder epoch.
                 if retry and retrying_report:
@@ -488,8 +537,11 @@ class RoomSerialFeed:
                 # parser by an interrupted USB write. A stale ACK produced
                 # by that delimiter still cannot match the fresh nonce.
                 request = b"\nSYNC " + nonce + b"\n"
-                # The station may have queued its reply before write returns.
+                # Capture scope and clock before SYNC write so queued replies
+                # cannot outlive revocation or hide USB buffering delay.
+                sync_scope = read_scope()
                 started = checked_now()
+                sync_started_at = started
                 if port.write(request) != len(request):
                     raise RuntimeError("Room station SYNC write incomplete")
                 checked_now()
@@ -553,11 +605,42 @@ class RoomSerialFeed:
                             now[1] + USB_POST_SYNC_FRAME_TIMEOUT_S,
                         )
                     continue
+                delay_ms = 0
+                if sync_started_at is not None:
+                    delay_s = max(
+                        now[0] - sync_started_at[0],
+                        now[1] - sync_started_at[1],
+                    )
+                    if delay_s > 0:
+                        delay_ms = math.ceil(delay_s * 1000.0)
+                if self.scope_provider is not None and (
+                    sync_scope is None or read_scope() != sync_scope
+                ):
+                    expected, deadline = request_sync()
+                    synchronized = False
+                    continue
                 try:
-                    evidence = decoder.accept(line, now=now[0])
+                    evidence = decoder.accept(
+                        line, now=now[0], transport_delay_ms=delay_ms,
+                    )
                 except ValueError:
                     self.rejected += 1
                     continue
+                # Charge SYNC challenge-send latency to the first accepted
+                # receipt only; subsequent frames must not pay session uptime.
+                sync_started_at = None
+                if self.scope_provider is not None:
+                    if sync_scope is None or read_scope() != sync_scope:
+                        expected, deadline = request_sync()
+                        synchronized = False
+                        continue
+                    from dataclasses import replace as dc_replace
+
+                    evidence = dc_replace(
+                        evidence,
+                        acquisition_consent_generation=sync_scope[0],
+                        acquisition_connection_epoch=sync_scope[1],
+                    )
                 # A cancellation may arrive while the read is blocked. Never
                 # deliver that completed read into a retired connection epoch.
                 if not running():

@@ -572,6 +572,81 @@ class StopTransportFailureTests(unittest.IsolatedAsyncioTestCase):
                     if task is not None:
                         await asyncio.gather(task, return_exceptions=True)
 
+    async def test_cancelled_observer_preserves_owned_halt_and_retires_generation(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def slow_stop(_head, _robot_id):
+            entered.set()
+            await release.wait()
+            finished.set()
+            return {"ok": True, "robot_id": "robot-01", "reply": "OK halt"}
+
+        coordinator = _coordinator(object())
+        with patch("desk_robot.controller._bounded_body_stop", side_effect=slow_stop):
+            observer = asyncio.create_task(coordinator.stop_for_local_fault("robot-01"))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            observer.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await observer
+            self.assertFalse(finished.is_set())
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=1)
+            await asyncio.sleep(0)
+        state = coordinator.host_stop_state("robot-01")
+        self.assertFalse(state["stop_pending"])
+        self.assertTrue(state["local_fault_latched"])
+        self.assertFalse(coordinator._owned_stop_tasks)
+
+    async def test_revocation_callback_cancelled_error_still_runs_stop_and_telemetry(self):
+        coordinator = _coordinator(object())
+
+        def rogue_callback(_robot_id):
+            raise asyncio.CancelledError("secret raw message")
+
+        coordinator.on_robot_stop = rogue_callback
+        with patch(
+            "desk_robot.controller._bounded_body_stop",
+            return_value={"ok": True, "robot_id": "robot-01", "reply": "OK halt"},
+        ):
+            receipt = await coordinator.stop("robot-01")
+        self.assertEqual(receipt["reply"], "OK halt")
+        self.assertFalse(coordinator._stop_confirmations.blocked("robot-01"))
+        telem = coordinator.optional_preemption_telemetry("robot-01")
+        self.assertIsNotNone(telem)
+        self.assertEqual(telem["count"], 1)
+        self.assertEqual(telem["last_error_class"], "CancelledError")
+        self.assertNotIn("secret raw message", str(telem))
+
+    async def test_concurrent_stops_coalesce_onto_single_owned_halt(self):
+        from desk_robot.motion_authority import MAX_PENDING_GENERATIONS_PER_ROBOT
+
+        calls = 0
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_stop(_head, _robot_id):
+            nonlocal calls
+            calls += 1
+            entered.set()
+            await release.wait()
+            return {"ok": True, "robot_id": "robot-01", "reply": "OK halt"}
+
+        coordinator = _coordinator(object())
+        with patch("desk_robot.controller._bounded_body_stop", side_effect=slow_stop):
+            tasks = [
+                asyncio.create_task(coordinator.stop("robot-01"))
+                for _ in range(MAX_PENDING_GENERATIONS_PER_ROBOT + 3)
+            ]
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.gather(*tasks)
+        self.assertEqual(calls, MAX_PENDING_GENERATIONS_PER_ROBOT)
+        self.assertTrue(all(r["reply"] == "OK halt" for r in results))
+        self.assertFalse(coordinator._stop_confirmations.pending)
+
 
 if __name__ == "__main__":
     unittest.main()

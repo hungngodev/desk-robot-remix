@@ -315,6 +315,7 @@ struct Scd {
   }
 } scd;
 bool scd_started = true, scd_valid = false;
+bool scd_asc_known = false, scd_asc_enabled = false;
 uint32_t scd_started_ms = 0, last_scd_ms = 0;
 constexpr uint32_t kScdNoSampleMs = 15000;
 uint16_t co2_ppm = 0;
