@@ -67,41 +67,33 @@ def run_tests(station: Path, build: Path) -> None:
                 break
     for source in sources:
         executable = build / source.stem
+        standards = ("c++11", "c++17")
         if source.name == "soil_profile_tests.cpp":
             # Expected behavior is independent of the production macro. The
             # default case intentionally has no -DROOM_SOIL_FITTED argument.
-            for standard in ("c++11", "c++17"):
-                for profile, flags in (
-                    ("default", ["-DEXPECT_SOIL_ENABLED=0"]),
-                    ("bench", ["-DEXPECT_SOIL_ENABLED=0", "-DROOM_SOIL_FITTED=0"]),
-                    ("full", ["-DEXPECT_SOIL_ENABLED=1", "-DROOM_SOIL_FITTED=1"]),
-                ):
-                    print(f"Sanitizer test: {source.name} {standard} {profile}", flush=True)
-                    subprocess.run(
-                        [*cmd, f"-std={standard}", *flags, str(source), "-o", str(executable)],
-                        check=True, timeout=30,
-                    )
-                    subprocess.run([str(executable)], check=True, timeout=15)
-            continue
-        if source.name == "thermal_consent_tests.cpp":
-            for standard in ("c++11", "c++17"):
-                for profile, flags in (
-                    ("default", []),
-                    ("unfitted", ["-DROOM_AMG_FITTED=0"]),
-                    ("fitted", ["-DROOM_AMG_FITTED=1"]),
-                ):
-                    print(f"Sanitizer test: {source.name} {standard} {profile}", flush=True)
-                    subprocess.run(
-                        [*cmd, f"-std={standard}", *flags, str(source), "-o", str(executable)],
-                        check=True, timeout=30,
-                    )
-                    subprocess.run([str(executable)], check=True, timeout=15)
-            continue
-        print(f"Sanitizer test: {source.name}", flush=True)
-        subprocess.run(
-            [*cmd, "-std=c++17", str(source), "-o", str(executable)], check=True, timeout=30
-        )
-        subprocess.run([str(executable)], check=True, timeout=15)
+            profiles = (
+                ("default", ["-DEXPECT_SOIL_ENABLED=0"]),
+                ("bench", ["-DEXPECT_SOIL_ENABLED=0", "-DROOM_SOIL_FITTED=0"]),
+                ("full", ["-DEXPECT_SOIL_ENABLED=1", "-DROOM_SOIL_FITTED=1"]),
+            )
+        elif source.name == "thermal_consent_tests.cpp":
+            profiles = (
+                ("default", []),
+                ("unfitted", ["-DROOM_AMG_FITTED=0"]),
+                ("fitted", ["-DROOM_AMG_FITTED=1"]),
+            )
+        else:
+            standards = ("c++17",)
+            profiles = ((None, []),)
+        for standard in standards:
+            for profile, flags in profiles:
+                label = source.name if profile is None else f"{source.name} {standard} {profile}"
+                print(f"Sanitizer test: {label}", flush=True)
+                subprocess.run(
+                    [*cmd, f"-std={standard}", *flags, str(source), "-o", str(executable)],
+                    check=True, timeout=30,
+                )
+                subprocess.run([str(executable)], check=True, timeout=15)
 
 
 def main() -> None:
