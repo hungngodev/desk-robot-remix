@@ -14,14 +14,19 @@ from driver_adaptations import adapt_bme, adapt_wire
 
 
 def method(source, signature):
-    start = source.index(signature)
-    brace = source.index("{", start)
+    start = source.find(signature)
+    if start < 0:
+        raise RuntimeError(f"Missing verifier method: {signature}")
+    after_signature = start + len(signature)
+    brace = source.find("{", after_signature)
+    if brace < 0 or source[after_signature:brace].strip():
+        raise RuntimeError(f"Missing verifier method body: {signature}")
     depth = 1
-    end = brace + 1
-    while depth:
+    for end in range(brace + 1, len(source)):
         depth += (source[end] == "{") - (source[end] == "}")
-        end += 1
-    return source[start:end] + "\n"
+        if depth == 0:
+            return source[start:end + 1] + "\n"
+    raise RuntimeError(f"Unclosed verifier method body: {signature}")
 
 
 def compile_run(source, includes, folder, name):
