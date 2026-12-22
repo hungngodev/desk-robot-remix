@@ -5,9 +5,11 @@ receipt handoff. Robot telemetry is read only, never motion authority.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from collections.abc import Mapping
+from pathlib import Path
 from time import monotonic_ns
 
 import httpx
@@ -241,6 +243,7 @@ def _status_capabilities(
     body_status: Mapping[str, object] | None,
     host_stop: Mapping[str, object] | None,
     head_reachable: bool,
+    dock_calibration_present: bool = False,
 ) -> dict[str, dict[str, object]]:
     mode = str(getattr(settings, "mode", "hardware"))
     runtime = getattr(request.app.state, "runtime", None)
@@ -255,7 +258,7 @@ def _status_capabilities(
     )
     dock_setup_blockers: list[str] = []
     if mode == "hardware":
-        if getattr(robot_cfg, "dock_calibration", None) is None:
+        if not dock_calibration_present:
             dock_setup_blockers.append("dock_calibration_missing")
         if getattr(robot_cfg, "dock_beacon_id", None) is None:
             dock_setup_blockers.append("dock_beacon_unassigned")
@@ -289,7 +292,7 @@ def _register_status_route(
 ) -> None:
     @app.get("/v1/robots/{robot_id}/status", dependencies=[Depends(authorize)])
     async def status(robot_id: str, request: Request):
-        require_configured_robot(settings, robot_id)
+        robot_cfg = require_configured_robot(settings, robot_id)
         owner = coordinator()
         owner.robot(robot_id)
         context = requested_tool_context(request, robot_id)
@@ -338,7 +341,16 @@ def _register_status_route(
             return JSONResponse(payload, status_code=503)
         _require_current_voice_tool(request, robot_id, context, current_tool_context)
         _require_telemetry_identity(data, robot_id, "Head status robot identity mismatch")
-        # The host STOP latch may change while the telemetry read is suspended.
+        dock_calibration = getattr(robot_cfg, "dock_calibration", None)
+        dock_calibration_present = False
+        if settings.mode == "hardware" and dock_calibration is not None:
+            # Only check file presence here; the dock owner validates its contents.
+            try:
+                dock_calibration_present = await asyncio.to_thread(Path(dock_calibration).is_file)
+            except OSError:
+                pass
+            _require_current_voice_tool(request, robot_id, context, current_tool_context)
+        # The host STOP latch may change while the telemetry or file read is suspended.
         host_stop = stop_reader(robot_id) if callable(stop_reader) else None
         simulated = settings.mode == "simulation"
         health = _status_health(
@@ -352,6 +364,7 @@ def _register_status_route(
             "capabilities": _status_capabilities(
                 settings, request, owner, robot_id,
                 body_status=data, host_stop=host_stop, head_reachable=True,
+                dock_calibration_present=dock_calibration_present,
             ),
         }
         if host_stop is not None:
