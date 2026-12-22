@@ -1445,3 +1445,27 @@ def test_simulation_calibration_pins_explicit_endpoints_and_signs():
         lift_up=cal.lift_up,
     )
     assert head.grip_open == cal.grip_open and head.lift_up == cal.lift_up
+
+
+@pytest.mark.parametrize("source", ["simulation.toml", "fleet.simulation.toml"])
+def test_runtime_configures_simulated_heads_from_validated_calibration(source, tmp_path):
+    """#444: Runtime simulation mode applies Calibration endpoints to SimulatedHead."""
+    from desk_robot.calibration import Calibration
+    from desk_robot.config import load_settings
+    from desk_robot.runtime import Runtime
+
+    cfg = tmp_path / source
+    shutil.copy(ROOT / "config" / source, cfg)
+    shutil.copy(ROOT / "config/calibration.simulation.json", tmp_path)
+    settings = load_settings(cfg).model_copy(update={"memory_dir": tmp_path / "mem"})
+    runtime = Runtime(settings)
+    try:
+        for robot in settings.robots:
+            cal = Calibration.load(robot.calibration)
+            head = runtime.coordinator.heads[robot.id]
+            assert head.grip_open == cal.grip_open
+            assert head.grip_closed == cal.grip_closed
+            assert head.lift_down == cal.lift_down
+            assert head.lift_up == cal.lift_up
+    finally:
+        asyncio.run(runtime.close())

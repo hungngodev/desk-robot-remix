@@ -12,6 +12,7 @@ from .brain_context import (
     live_asr_in_current_grant,
 )
 from .sensor_event_contract import is_finite_number
+from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -33,6 +34,7 @@ class GroupContextConsent:
     camera_generation: int | None = None
     room_generation: int | None = None
     room_received_at: float | None = None
+    room_received_continuous_at: float | None = None
     room_connection_epoch: int | None = None
     voice_turn_generations: object = field(default=UNTRACKED_VOICE_GENERATIONS)
     _voice_generations_fn: Callable[[], Mapping[str, int] | None] | None = field(
@@ -96,12 +98,18 @@ class GroupContextConsent:
         self,
         *,
         received_at: float | None = None,
+        received_continuous_at: float | None = None,
         connection_epoch: int | None = None,
     ) -> None:
         if self.room_generation is None:
             self.room_generation = self.settings.room_station_consent_generation
         if self.room_received_at is None and received_at is not None:
             self.room_received_at = received_at
+        if (
+            self.room_received_continuous_at is None
+            and received_continuous_at is not None
+        ):
+            self.room_received_continuous_at = received_continuous_at
         if self.room_connection_epoch is None and connection_epoch is not None:
             self.room_connection_epoch = connection_epoch
 
@@ -245,6 +253,7 @@ class GroupContextConsent:
         *,
         private_memory_current: bool,
         now: float | None = None,
+        continuous_now: float | None = None,
         current_room_epoch: int | None = None,
         room_current: Callable[[], bool] | None = None,
     ) -> bool:
@@ -257,11 +266,27 @@ class GroupContextConsent:
         settings = self.settings
         room_stale = False
         if self.room_received_at is not None:
-            room_stale = not _valid_clock(self.room_received_at)
-            if now is not None:
+            room_stale = not _valid_clock(self.room_received_at) or (
+                self.room_received_continuous_at is not None
+                and not _valid_clock(self.room_received_continuous_at)
+            )
+            if not room_stale and now is not None:
+                cont_now = (
+                    continuous_monotonic()
+                    if self.room_received_continuous_at is not None
+                    and continuous_now is None
+                    else continuous_now
+                )
+                elapsed, reason = validate_elapsed_with_sleep(
+                    self.room_received_at,
+                    self.room_received_continuous_at,
+                    now_monotonic=now,
+                    now_continuous=cont_now,
+                )
                 room_stale = (
-                    room_stale or not _valid_clock(now)
-                    or not 0 <= now - self.room_received_at <= ROOM_EVIDENCE_MAX_AGE_S
+                    reason is not None
+                    or elapsed is None
+                    or elapsed > ROOM_EVIDENCE_MAX_AGE_S
                 )
         room_epoch_changed = (
             self.room_connection_epoch is not None

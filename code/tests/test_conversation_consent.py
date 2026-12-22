@@ -217,3 +217,18 @@ def test_invalid_room_stamp_revokes_even_during_prompt_cleanup():
     fence = GroupContextConsent.capture(grants(), has_multimodal=True)
     fence.admit_room(received_at=float("nan"))
     assert fence.revoked(private_memory_current=True)
+
+
+def test_room_consent_expires_across_suspend_on_continuous_clock():
+    """#414: GroupContextConsent evaluates room TTL using awake + continuous clocks."""
+    fence = GroupContextConsent.capture(grants(), has_multimodal=True)
+    fence.admit_room(received_at=100.0, received_continuous_at=200.0, connection_epoch=1)
+    assert not fence.revoked(
+        private_memory_current=True, now=101.0, continuous_now=212.0,
+    )
+    assert fence.revoked(
+        private_memory_current=True, now=101.0, continuous_now=212.1,
+    )
+    assert fence.revoked(
+        private_memory_current=True, now=101.0, continuous_now=199.9,
+    )

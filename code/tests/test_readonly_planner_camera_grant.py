@@ -257,3 +257,37 @@ def test_readonly_handling_context_survives_speech_frames(
         now += 61
         rows = client.get(path).json()["current_interaction_timeline"]
         assert not {"handling_tilt", "stable_putdown"} & {row["kind"] for row in rows}
+
+
+def test_readonly_planner_expires_room_evidence_across_suspend(monkeypatch):
+    """#414: _revalidate_context enforces dual-clock room TTL across host sleep."""
+    import desk_robot.api_readonly_planner as planner
+    from fastapi import HTTPException
+
+    settings = SimpleNamespace(
+        room_station_context_enabled=True,
+        room_station_consent_generation=3,
+    )
+    snapshot = planner._PlanContext(
+        visual=None,
+        turn_at_request=None,
+        camera_context_used=False,
+        camera_consent_generation=0,
+        camera_granted_at_request=False,
+        room_context_used=True,
+        room_consent_generation=3,
+        memory_granted_at_request=False,
+        memory_consent_generation=0,
+        context="",
+        room_received_at=100.0,
+        room_received_continuous_at=200.0,
+        room_connection_epoch=None,
+    )
+    app = SimpleNamespace(state=SimpleNamespace(runtime=SimpleNamespace(multimodal=None)))
+    monkeypatch.setattr(planner.time, "monotonic", lambda: 101.0)
+    monkeypatch.setattr(planner, "continuous_monotonic", lambda: 212.0)
+    planner._revalidate_context(app, settings, "robot-01", snapshot)
+    monkeypatch.setattr(planner, "continuous_monotonic", lambda: 212.1)
+    with pytest.raises(HTTPException) as exc:
+        planner._revalidate_context(app, settings, "robot-01", snapshot)
+    assert exc.value.status_code == 409

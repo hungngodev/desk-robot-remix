@@ -783,3 +783,71 @@ def test_shutdown_step_retirement_confirms_only_current_success(outcome, current
         replacement.cancel()
 
     asyncio.run(scenario())
+
+
+def test_runtime_room_acquisition_scope_and_outage_recovery_dual_clock(monkeypatch):
+    """#402 + #414: capture immutable scope atomically and recover only when dual-clock fresh."""
+    import threading
+    from types import SimpleNamespace
+
+    import desk_robot.runtime as rt
+    from desk_robot.room_station import RoomObservation
+
+    runtime = Runtime.__new__(Runtime)
+    runtime._closed = False
+    runtime._room_dispatch_lock = threading.Lock()
+    runtime._room_connection_epoch = 4
+    runtime.settings = SimpleNamespace(
+        room_station_context_enabled=True,
+        room_station_consent_generation=9,
+    )
+    assert runtime._room_acquisition_scope() == (9, 4)
+    runtime.settings.room_station_context_enabled = False
+    assert runtime._room_acquisition_scope() is None
+    runtime.settings.room_station_context_enabled = True
+    runtime._closed = True
+    assert runtime._room_acquisition_scope() is None
+
+    # Outage recovery stays latched if continuous clock expired during sleep.
+    runtime._closed = False
+    runtime._room_context_outage_active = True
+    runtime._last_room_context_error_log_at = 50.0
+    obs = RoomObservation(
+        seq=1,
+        at_ms=1000,
+        received_at=100.0,
+        readings={
+            "scd40": {"valid": False},
+            "bme688": {
+                "valid": True, "sample_ms": 1000, "temp_c": 24.0,
+                "humidity_pct": 44.0, "pressure_pa": 100830, "gas_ohms": 35000,
+            },
+            "ld2410c": {"valid": False},
+            "soil": {"valid": False},
+            "amg8833": {"valid": False},
+        },
+        summary="BME688 24.0 C, 44% RH, 100830 Pa",
+        sensor_ages_ms={"bme688": 0},
+        sensor_deadlines={"bme688": 103.0},
+        received_continuous_at=200.0,
+        sensor_continuous_deadlines={"bme688": 203.0},
+    )
+    admitted = {"stamp": None}
+
+    class FakeHub:
+        def admitted_room_stamp(self):
+            return admitted["stamp"]
+
+        def remember_room(self, observation, *, epoch=None, grant_generation=None):
+            admitted["stamp"] = (observation.received_at, epoch)
+
+    runtime.multimodal = SimpleNamespace(hub=FakeHub())
+    monkeypatch.setattr(rt.time, "monotonic", lambda: 100.5)
+    monkeypatch.setattr(rt, "continuous_monotonic", lambda: 203.5)
+    runtime._on_room_observation(obs, epoch=4, grant_generation=9)
+    assert runtime._room_context_outage_active is True
+
+    admitted["stamp"] = None
+    monkeypatch.setattr(rt, "continuous_monotonic", lambda: 202.0)
+    runtime._on_room_observation(obs, epoch=4, grant_generation=9)
+    assert runtime._room_context_outage_active is False
