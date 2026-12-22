@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import os
 import stat
 import subprocess
@@ -16,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from desk_robot.json_strict import is_finite_number
 from desk_robot.room_station import SENSORS, STATION, RoomObservation, RoomSerialFeed
 from desk_robot.serial_device import is_local_serial_path
 
@@ -52,15 +52,8 @@ def _git_sha() -> str | None:
 def _validate_capture_args(port: str, seconds: float) -> None:
     if not is_local_serial_path(port):
         raise ValueError("Explicit /dev/ room station USB port required")
-    if not _is_finite_number(seconds) or not 0.5 <= seconds <= 3600:
+    if not is_finite_number(seconds) or not 0.5 <= seconds <= 3600:
         raise ValueError("Bounded live station trial must last 0.5 to 3600 seconds")
-
-
-def _is_finite_number(value: object) -> bool:
-    try:
-        return type(value) in (int, float) and math.isfinite(value)
-    except OverflowError:
-        return False
 
 
 def _is_uint32(value: object) -> bool:
@@ -75,7 +68,7 @@ def _validate_observation(item: RoomObservation) -> None:
         raise ValueError("Invalid room station bench sequence")
     if not _is_uint32(item.at_ms):
         raise ValueError("Invalid room station bench source timestamp")
-    if not _is_finite_number(item.received_at):
+    if not is_finite_number(item.received_at):
         raise ValueError("Invalid room station bench receive clock")
 
 
@@ -204,14 +197,14 @@ def _one_hour_screen(
 
     # The observed rate is descriptive; the existing gate uses the count.
     rate = None
-    if timing.consistent and _is_finite_number(timing.elapsed) and timing.elapsed > 0:
+    if timing.consistent and is_finite_number(timing.elapsed) and timing.elapsed > 0:
         rate = len(sequence) / timing.elapsed
     return {
         "one_hour_usb_continuity_screen_pass": not failed,
         "one_hour_usb_uninterrupted": uninterrupted,
         "one_hour_minimum_frame_count_met": count_met,
         "one_hour_failed_checks": failed,
-        "observed_frames_per_second": rate if _is_finite_number(rate) else None,
+        "observed_frames_per_second": rate if is_finite_number(rate) else None,
     }
 
 
