@@ -62,7 +62,7 @@ def tetra_stl(*, flip_one_face: bool = False) -> bytes:
 
 
 def test_clean_checkout_verify_explains_how_to_generate_candidate_manifest(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, capsys,
 ):
     source = module()
     monkeypatch.chdir(tmp_path)
@@ -73,7 +73,7 @@ def test_clean_checkout_verify_explains_how_to_generate_candidate_manifest(
     checkout.mkdir()
     output = checkout / "rendered candidates"
     with pytest.raises(ValueError, match="Candidate fit kit manifest missing") as exc:
-        source.verify_fit_kit(checkout, output_dir=output)
+        source.verify_fit_kit(checkout.absolute(), output_dir=output.absolute())
     message = str(exc.value)
     assert "Install OpenSCAD" in message
     command = shlex.split(message.splitlines()[1])
@@ -90,6 +90,15 @@ def test_clean_checkout_verify_explains_how_to_generate_candidate_manifest(
     assert "--verify" in message
     assert "provisional" in message
     assert "power safety or dock charging" in message
+
+    monkeypatch.setattr(sys, "argv", [SCRIPT.name, *command[2:], "--verify"])
+    with pytest.raises(SystemExit) as failure:
+        source.main()
+    captured = capsys.readouterr()
+    assert failure.value.code == 2
+    assert not captured.out
+    assert message in captured.err
+    assert "Traceback" not in captured.err
     assert not output.exists()
 
 
