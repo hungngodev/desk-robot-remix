@@ -172,13 +172,17 @@ _CAMERA_SCENE_FILLER = frozenset({
     "were", "have", "has", "see", "saw", "seen", "notice", "noticed",
     "show", "shows", "showed", "appeared", "appears", "just", "now", "new",
 })
+_STATE_CHANGE_GUARDS = frozenset({
+    "not", "no", "never", "left", "right",
+    "vanished", "disappeared", "removed", "picked", "dropped", "fell",
+    "approached",
+})
 # Reordering these clauses or erasing spatial prepositions can change the
 # scene or reverse motion direction, while adjacency synonyms still match.
-_CAMERA_SCENE_ORDER_SENSITIVE = frozenset({
-    "not", "no", "left", "right", "behind", "front", "under", "over", "above", "below",
-    "inside", "outside", "before", "after", "moved", "moving", "approached",
-    "leaving", "turned", "rotated", "vanished", "disappeared", "removed",
-    "picked", "dropped", "fell", "on", "in", "at", "by", "near", "beside",
+_CAMERA_SCENE_ORDER_SENSITIVE = _STATE_CHANGE_GUARDS | frozenset({
+    "behind", "front", "under", "over", "above", "below",
+    "inside", "outside", "before", "after", "moved", "moving",
+    "leaving", "turned", "rotated", "on", "in", "at", "by", "near", "beside",
     "to", "from", "into", "onto", "toward", "towards", "away",
 })
 
@@ -321,11 +325,6 @@ def evaluate_activity_local_veto(
 _OSCILLATION_VERBS = frozenset({
     "moved", "moving", "swaying", "swayed", "shifting", "shifted",
     "fluttering", "fluttered", "waving", "waved", "rustling", "rustled",
-})
-_STATE_CHANGE_GUARDS = frozenset({
-    "not", "no", "never", "left", "right",
-    "vanished", "disappeared", "removed", "picked", "dropped", "fell",
-    "approached",
 })
 
 

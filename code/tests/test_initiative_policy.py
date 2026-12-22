@@ -13,6 +13,7 @@ from desk_robot.initiative_policy import (
     event_window_has_capacity,
     quiet_voice_reason,
     receipt_veto,
+    visual_episode_identity,
 )
 
 
@@ -90,6 +91,7 @@ def test_camera_paraphrases_share_budget_but_never_physical_identity():
     ("key left of candy", "candy left of key"),
     ("key moved near candy", "candy moved near key"),
     ("key not beside candy", "candy not beside key"),
+    ("red light blinks; blue light never blinks", "blue light blinks; red light never blinks"),
     ("钥匙 糖果", "糖果 钥匙"),
 ])
 def test_camera_signature_preserves_order_sensitive_evidence(left, right):
@@ -100,6 +102,7 @@ def test_camera_signature_preserves_order_sensitive_evidence(left, right):
         )[0]
 
     assert identity(left) != identity(right)
+    assert visual_episode_identity("scene", left) != visual_episode_identity("scene", right)
 
 
 def test_event_window_bounds_one_thousand_fresh_candidates_without_evicting_fences():
