@@ -46,8 +46,6 @@ def parse_trial_jsonl(contents: str) -> list[dict]:
 
 
 def _partition_records(records: list[dict]) -> tuple[list[dict], dict, dict]:
-    if not isinstance(records, list) or any(not isinstance(r, dict) for r in records):
-        raise ValueError("Trial log must contain objects")
     human = [r for r in records if r.get("kind") == "human"]
     alone = [r for r in records if r.get("kind") == "robot_only"]
     quiet = [r for r in records if r.get("kind") == "quiet"]
