@@ -49,9 +49,25 @@ def _signed_headers(
     path: str,
     receipt_id: str,
     issued_us: int,
+    raw_query: str = "",
+    body: bytes = b"",
 ) -> dict[str, str]:
+    clean_path, sep, inline_query = path.partition("?")
+    query = inline_query if sep else raw_query
+    body_sha256 = hashlib.sha256(body).hexdigest()
     message = json.dumps(
-        [1, robot_id, device_id, generation, method.upper(), path, issued_us, receipt_id],
+        [
+            2,
+            robot_id,
+            device_id,
+            generation,
+            method.upper(),
+            clean_path,
+            query,
+            body_sha256,
+            issued_us,
+            receipt_id,
+        ],
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
@@ -276,7 +292,14 @@ def test_tool_receipt_uses_monotonic_clock_immune_to_wall_steps(
     with TestClient(app) as client:
         # 1. Large forward wall-clock step between issue and verify still succeeds.
         hdrs1 = tools_mod._receipt_headers(
-            speech_token, robot_id, "mac-01", 7, "GET", url,
+            speech_token,
+            robot_id,
+            "mac-01",
+            7,
+            "GET",
+            url,
+            "",
+            hashlib.sha256(b"").hexdigest(),
         )
         clock.wall_ns += 3_600_000_000_000  # +1 hour NTP step
         clock.mono_ns += 100_000_000        # +0.1s monotonic

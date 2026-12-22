@@ -39,7 +39,8 @@ def test_xiaozhi_memory_tool_calls_only_scoped_readonly_mac_endpoint():
     signed_fn = bridge.split("async def signed_request(", 1)[1].split(
         "return await handler(signed_request, robot, payload)", 1,
     )[0]
-    assert "headers=_receipt_headers(" in signed_fn
+    assert "req_headers = _receipt_headers(" in signed_fn
+    assert "raw_query" in signed_fn and "body_sha256" in signed_fn
     assert 'receipt_token = os.environ.get("DESK_ROBOT_SPEECH_TOKEN", "")' in bridge
     assert '"X-Desk-Robot-Tool-Receipt-Signature": signature' in bridge
     assert '"desk_robot_memories"' in bridge

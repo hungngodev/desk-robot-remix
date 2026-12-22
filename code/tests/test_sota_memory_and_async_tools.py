@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import threading
 import time
 from dataclasses import replace
@@ -363,18 +364,25 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
     app.state.tool_token = tool_token
     signing_token = secret(settings.speech_bridge_token_env)
 
-    def _signed_headers(generation: int, receipt_hex: str) -> dict[str, str]:
+    def _signed_headers(
+        generation: int, receipt_hex: str, json_body: dict,
+    ) -> dict[str, str]:
         issued_us = time.monotonic_ns() // 1000
+        body_bytes = json.dumps(
+            json_body, separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")
+        body_sha256 = hashlib.sha256(body_bytes).hexdigest()
         sig = hmac.new(
             signing_token.encode("utf-8"),
             _tool_receipt_message(
                 robot_id, device_id, generation, "POST",
-                f"/v1/pet/{robot_id}/look", issued_us, receipt_hex,
+                f"/v1/pet/{robot_id}/look", "", body_sha256, issued_us, receipt_hex,
             ),
             hashlib.sha256,
         ).hexdigest()
         return {
             "Authorization": f"Bearer {tool_token}",
+            "Content-Type": "application/json",
             "x-desk-robot-tool-receipt": "1",
             "x-desk-robot-tool-receipt-id": receipt_hex,
             "x-desk-robot-tool-receipt-at-us": str(issued_us),
@@ -386,21 +394,25 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         # Stale generation (4 != 5) is rejected BEFORE visual.look is called.
+        stale_body = {"question": "what do you see"}
+        stale_raw = json.dumps(stale_body, separators=(",", ":"), ensure_ascii=False).encode()
         stale = await client.post(
             f"/v1/pet/{robot_id}/look",
-            headers=_signed_headers(4, "1" * 32),
-            json={"question": "what do you see"},
+            headers=_signed_headers(4, "1" * 32, stale_body),
+            content=stale_raw,
         )
         assert stale.status_code == 409
         assert look_calls == []
 
         # Current generation enters visual.look, pauses while source generation advances,
         # and rejects publication with 409 even though local Mac _turn_epoch did not move.
+        body2 = {"question": "what is on the desk"}
+        raw2 = json.dumps(body2, separators=(",", ":"), ensure_ascii=False).encode()
         req_task = asyncio.create_task(
             client.post(
                 f"/v1/pet/{robot_id}/look",
-                headers=_signed_headers(5, "2" * 32),
-                json={"question": "what is on the desk"},
+                headers=_signed_headers(5, "2" * 32, body2),
+                content=raw2,
             )
         )
         await entered_look.wait()
@@ -410,13 +422,25 @@ async def test_look_route_signed_turn_supersession_barrier(settings, monkeypatch
         assert res.status_code == 409
 
         # Fresh turn succeeds.
+        body3 = {"question": "what is on the desk now"}
+        raw3 = json.dumps(body3, separators=(",", ":"), ensure_ascii=False).encode()
         res_ok = await client.post(
             f"/v1/pet/{robot_id}/look",
-            headers=_signed_headers(6, "3" * 32),
-            json={"question": "what is on the desk now"},
+            headers=_signed_headers(6, "3" * 32, body3),
+            content=raw3,
         )
         assert res_ok.status_code == 200
         assert res_ok.json()["answer"] == "a blue mug"
+
+        # Tampered body fails closed with 409.
+        tampered = await client.post(
+            f"/v1/pet/{robot_id}/look",
+            headers=_signed_headers(6, "4" * 32, body3),
+            content=json.dumps(
+                {"question": "tampered question"}, separators=(",", ":"),
+            ).encode(),
+        )
+        assert tampered.status_code == 409
 
 
 @pytest.mark.asyncio

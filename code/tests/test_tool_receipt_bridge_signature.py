@@ -89,16 +89,23 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
         async def __aexit__(self, *_args):
             return False
 
-        async def get(self, path, *, headers, **_kwargs):
-            captured.append(("GET", path, {**self.base_headers, **headers}))
+        async def get(self, path, *, headers, params=None, **_kwargs):
+            raw_query = str(httpx.QueryParams(params)) if params is not None else ""
+            captured.append((
+                "GET", path, raw_query, hashlib.sha256(b"").hexdigest(),
+                {**self.base_headers, **headers},
+            ))
             return httpx.Response(200, json={
                 "robot_id": "robot-01",
                 "motor_authorized": False,
                 "charging_authorized": False,
             })
 
-        async def post(self, path, *, headers, **_kwargs):
-            captured.append(("POST", path, {**self.base_headers, **headers}))
+        async def post(self, path, *, headers, content=b"", **_kwargs):
+            captured.append((
+                "POST", path, "", hashlib.sha256(content).hexdigest(),
+                {**self.base_headers, **headers},
+            ))
             return httpx.Response(
                 200, json={"robot_id": "robot-01", "ok": True, "reply": "OK halt"}
             )
@@ -110,12 +117,12 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
     third = await module.call(connection, "stop", {})
     assert first["robot_id"] == second["robot_id"] == third["robot_id"] == "robot-01"
     assert len(captured) == 3
-    assert [method for method, _, _ in captured] == ["GET", "GET", "POST"]
-    first_id = captured[0][2]["X-Desk-Robot-Tool-Receipt-Id"]
-    second_id = captured[1][2]["X-Desk-Robot-Tool-Receipt-Id"]
+    assert [method for method, _, _, _, _ in captured] == ["GET", "GET", "POST"]
+    first_id = captured[0][4]["X-Desk-Robot-Tool-Receipt-Id"]
+    second_id = captured[1][4]["X-Desk-Robot-Tool-Receipt-Id"]
     assert first_id != second_id
 
-    for method, path, headers in captured:
+    for method, path, raw_query, body_sha256, headers in captured:
         assert headers["Authorization"] == "Bearer " + tool_token
         assert headers["X-Desk-Robot-Tool-Receipt"] == "1"
         assert headers["X-Desk-Robot-Tool-Receipt-Device"] == "mac-01"
@@ -126,12 +133,14 @@ async def test_bridge_signs_current_device_generation_and_unique_request(monkeyp
         assert abs(time.monotonic_ns() // 1000 - issued_us) < 5_000_000
         message = json.dumps(
             [
-                1,
+                2,
                 "robot-01",
                 "mac-01",
                 7,
                 method,
                 path,
+                raw_query,
+                body_sha256,
                 issued_us,
                 receipt_id,
             ],

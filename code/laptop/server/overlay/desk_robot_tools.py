@@ -56,11 +56,24 @@ def _receipt_message(
     generation: int,
     method: str,
     path: str,
+    raw_query: str,
+    body_sha256: str,
     issued_us: int,
     receipt_id: str,
 ) -> bytes:
     return json.dumps(
-        [1, robot_id, device_id, generation, method.upper(), path, issued_us, receipt_id],
+        [
+            2,
+            robot_id,
+            device_id,
+            generation,
+            method.upper(),
+            path,
+            raw_query,
+            body_sha256,
+            issued_us,
+            receipt_id,
+        ],
         separators=(",", ":"),
         ensure_ascii=True,
     ).encode("ascii")
@@ -73,6 +86,8 @@ def _receipt_headers(
     generation: int,
     method: str,
     path: str,
+    raw_query: str,
+    body_sha256: str,
 ) -> dict[str, str]:
     if type(generation) is not int or not 0 <= generation <= 0x7fffffffffffffff:
         raise ValueError("Invalid Xiaozhi tool turn generation")
@@ -82,7 +97,15 @@ def _receipt_headers(
     signature = hmac.new(
         signing_token.encode("utf-8"),
         _receipt_message(
-            robot_id, device_id, generation, method, path, issued_us, receipt_id
+            robot_id,
+            device_id,
+            generation,
+            method,
+            path,
+            raw_query,
+            body_sha256,
+            issued_us,
+            receipt_id,
         ),
         hashlib.sha256,
     ).hexdigest()
@@ -547,14 +570,40 @@ async def call(conn, route, payload=None):
             async def signed_request(method, path, **kwargs):
                 if readonly and (not connection_current() or turn_is_superseded()):
                     return _SUPERSEDED
-                send = client.get if method == "GET" else client.post
-                return await send(
-                    path,
-                    headers=_receipt_headers(
-                        receipt_token, robot, conn.device_id, generation, method, path,
-                    ),
-                    **kwargs,
+                send_kwargs = dict(kwargs)
+                if "content" in send_kwargs or "data" in send_kwargs:
+                    raise ValueError(
+                        "Signed tool requests require json payloads, not raw content/data"
+                    )
+                parsed = httpx.URL(path)
+                params = send_kwargs.pop("params", None)
+                if params is not None:
+                    parsed = parsed.copy_merge_params(params)
+                raw_query = parsed.query.decode("ascii")
+                body_bytes = b""
+                if "json" in send_kwargs:
+                    body_bytes = json.dumps(
+                        send_kwargs.pop("json"),
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ).encode("utf-8")
+                    send_kwargs["content"] = body_bytes
+                body_sha256 = hashlib.sha256(body_bytes).hexdigest()
+                req_headers = _receipt_headers(
+                    receipt_token,
+                    robot,
+                    conn.device_id,
+                    generation,
+                    method,
+                    parsed.path,
+                    raw_query,
+                    body_sha256,
                 )
+                if body_bytes:
+                    req_headers["Content-Type"] = "application/json"
+                send = client.get if method == "GET" else client.post
+                return await send(str(parsed), headers=req_headers, **send_kwargs)
 
             return await handler(signed_request, robot, payload)
 
