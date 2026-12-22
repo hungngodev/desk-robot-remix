@@ -5329,3 +5329,79 @@ async def test_look_emits_oldest_frame_dual_clock_provenance_and_room_ttl_uses_c
     awake_only = SimpleNamespace(received_at=100.0)
     assert _room_receipt_fresh(awake_only, 112.0, continuous_now=500.0) is True
     assert _room_receipt_fresh(awake_only, 112.1, continuous_now=500.0) is False
+
+
+def test_room_hub_enforces_acquisition_scope_and_continuous_sensor_expiry(monkeypatch):
+    """#402 + #414: reject mismatched scopes directly and pass continuous_now to summaries."""
+    import desk_robot.multimodal as mm
+    from desk_robot.room_station import RoomObservation
+
+    settings = config()
+    settings.mode = "hardware"
+    settings.room_station_context_enabled = True
+    settings.room_station_consent_generation = 7
+    hub = CameraFrameHub(["robot-01", "robot-02"], room_settings=settings)
+    base_now = 100.0
+    base_cont = 200.0
+    monkeypatch.setattr(mm.time, "monotonic", lambda: base_now)
+    monkeypatch.setattr(mm, "continuous_monotonic", lambda: base_cont)
+
+    obs = RoomObservation(
+        seq=1,
+        at_ms=1000,
+        received_at=base_now,
+        readings={
+            "scd40": {"valid": False},
+            "bme688": {
+                "valid": True, "sample_ms": 1000, "temp_c": 24.0,
+                "humidity_pct": 44.0, "pressure_pa": 100830, "gas_ohms": 35000,
+            },
+            "ld2410c": {"valid": False},
+            "soil": {"valid": False},
+            "amg8833": {"valid": False},
+        },
+        summary="BME688 24.0 C, 44% RH, 100830 Pa",
+        sensor_ages_ms={"bme688": 0},
+        sensor_deadlines={"bme688": base_now + 3.0},
+        received_continuous_at=base_cont,
+        sensor_continuous_deadlines={"bme688": base_cont + 3.0},
+        acquisition_consent_generation=6,
+        acquisition_connection_epoch=0,
+    )
+    # Wrong acquisition consent generation or connection epoch must not enter hub.
+    hub.remember_room(obs, epoch=0, grant_generation=7)
+    assert hub.shared_room is None
+    obs_bad_epoch = RoomObservation(
+        **{
+            **{f: getattr(obs, f) for f in obs.__dataclass_fields__},
+            "acquisition_consent_generation": 7,
+            "acquisition_connection_epoch": 99,
+        }
+    )
+    hub.remember_room(obs_bad_epoch, epoch=0, grant_generation=7)
+    assert hub.shared_room is None
+
+    # Matching acquisition scope is admitted and expires per continuous clock.
+    obs_ok = RoomObservation(
+        **{
+            **{f: getattr(obs, f) for f in obs.__dataclass_fields__},
+            "acquisition_consent_generation": 7,
+            "acquisition_connection_epoch": 0,
+        }
+    )
+    hub.remember_room(obs_ok, epoch=0, grant_generation=7)
+    stamp = hub.admitted_room_stamp()
+    assert stamp == (base_now, 0)
+    items: list[tuple[float, dict]] = []
+    hub._timeline_room(base_now + 0.5, items)
+    assert len(items) == 1
+    cue_live = hub.room_cue(stamp, items[0][1]["content"])
+    assert cue_live is not None and cue_live() is True
+
+    # Simulate 3.5s host suspend while awake monotonic advances only 0.5s.
+    base_now = 100.5
+    base_cont = 203.5
+    assert cue_live() is False
+    expired_items: list[tuple[float, dict]] = []
+    hub._timeline_room(base_now, expired_items)
+    assert expired_items == []

@@ -24,6 +24,7 @@ from .brain_context import (
 from .config import Settings
 from .controller import OperationError
 from .json_strict import loads_strict
+from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 
 
 class ReadonlyPlanRequest(BaseModel):
@@ -484,6 +485,7 @@ class _PlanContext:
     memory_consent_generation: int
     context: str
     room_received_at: float | None = None
+    room_received_continuous_at: float | None = None
     room_connection_epoch: int | None = None
 
 
@@ -521,17 +523,26 @@ def _capture_context(app: FastAPI, settings: Settings, robot_id: str) -> _PlanCo
     )
     room_consent_generation = settings.room_station_consent_generation
     room_received_at = None
+    room_received_continuous_at = None
     room_connection_epoch = None
     if room_context_used and visual is not None:
         hub = getattr(visual, "hub", None)
+        room_obj = getattr(hub, "_shared_room", None)
         stamp = getattr(hub, "admitted_room_stamp", None)
         if callable(stamp) and (info := stamp()) is not None:
             room_received_at, room_connection_epoch = info
         else:
-            room_obj = getattr(hub, "_shared_room", None)
             if room_obj is not None:
                 room_received_at = getattr(room_obj, "received_at", None)
             room_connection_epoch = getattr(hub, "_room_connection_epoch", None)
+        if (
+            room_obj is not None
+            and room_received_at is not None
+            and getattr(room_obj, "received_at", None) == room_received_at
+        ):
+            room_received_continuous_at = getattr(
+                room_obj, "received_continuous_at", None,
+            )
     memory_granted_at_request = settings.voice_memory_tools_enabled
     memory_consent_generation = settings.voice_memory_consent_generation
     context = compose_brain_context([], [], timeline).interaction[:280]
@@ -547,6 +558,7 @@ def _capture_context(app: FastAPI, settings: Settings, robot_id: str) -> _PlanCo
         memory_consent_generation=memory_consent_generation,
         context=context,
         room_received_at=room_received_at,
+        room_received_continuous_at=room_received_continuous_at,
         room_connection_epoch=room_connection_epoch,
     )
 
@@ -572,7 +584,15 @@ def _revalidate_context(
             and settings.room_station_consent_generation != snapshot.room_consent_generation):
         raise HTTPException(409, "Room station grant changed during planning")
     if snapshot.room_context_used and snapshot.room_received_at is not None:
-        if not 0 <= time.monotonic() - snapshot.room_received_at <= 12:
+        elapsed, reason = validate_elapsed_with_sleep(
+            snapshot.room_received_at,
+            snapshot.room_received_continuous_at,
+            now_monotonic=time.monotonic(),
+            now_continuous=continuous_monotonic()
+            if snapshot.room_received_continuous_at is not None
+            else None,
+        )
+        if reason is not None or elapsed is None or elapsed > 12:
             raise HTTPException(409, "Room station evidence expired during planning")
     if snapshot.room_context_used and snapshot.room_connection_epoch is not None:
         hub = getattr(getattr(app.state.runtime, "multimodal", None), "hub", None)

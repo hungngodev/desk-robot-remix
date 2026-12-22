@@ -952,8 +952,17 @@ class Conversation:
             info = atomic_stamp if used_atomic else (stamp() if callable(stamp) else None)
             if info is not None:
                 received_at, conn_epoch = info
+                room_obj = getattr(hub, "_shared_room", None)
+                received_cont = (
+                    getattr(room_obj, "received_continuous_at", None)
+                    if room_obj is not None
+                    and getattr(room_obj, "received_at", None) == received_at
+                    else None
+                )
                 consent.admit_room(
-                    received_at=received_at, connection_epoch=conn_epoch,
+                    received_at=received_at,
+                    received_continuous_at=received_cont,
+                    connection_epoch=conn_epoch,
                 )
             elif not has_stamp_api:
                 consent.admit_room()

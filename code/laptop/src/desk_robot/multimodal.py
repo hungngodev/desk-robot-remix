@@ -98,22 +98,35 @@ def _frame_is_fresh(
     return reason is None and elapsed is not None and elapsed <= float(max_age)
 
 
+def _room_receipt_age(
+    room: object, now: float, *, continuous_now: float | None = None,
+) -> float | None:
+    """Return dual-clock age in seconds for a room reading, or None if invalid/expired."""
+    received_at = getattr(room, "received_at", None)
+    if not is_valid_clock_sample(received_at):
+        return None
+    received_cont = getattr(room, "received_continuous_at", None)
+    cont_now = (
+        continuous_monotonic()
+        if received_cont is not None and continuous_now is None
+        else continuous_now
+    )
+    elapsed, reason = validate_elapsed_with_sleep(
+        received_at,
+        received_cont,
+        now_monotonic=now,
+        now_continuous=cont_now,
+    )
+    if reason is not None or elapsed is None or elapsed > 12:
+        return None
+    return elapsed
+
+
 def _room_receipt_fresh(
     room: object, now: float, *, continuous_now: float | None = None,
 ) -> bool:
     """Enforce dual-clock room TTL once RoomObservation carries continuous time."""
-    received_at = getattr(room, "received_at", None)
-    if not is_valid_clock_sample(received_at):
-        return False
-    received_cont = getattr(room, "received_continuous_at", None)
-    if received_cont is not None:
-        cont_now = continuous_monotonic() if continuous_now is None else continuous_now
-        elapsed, reason = validate_elapsed_with_sleep(
-            received_at, received_cont,
-            now_monotonic=now, now_continuous=cont_now,
-        )
-        return reason is None and elapsed is not None and elapsed <= 12
-    return 0 <= now - received_at <= 12
+    return _room_receipt_age(room, now, continuous_now=continuous_now) is not None
 
 
 def _admissible_mac_event_clock(value: float) -> bool:
@@ -393,6 +406,12 @@ class CameraFrameHub:
         allowed, grant = self._sync_room_consent()
         if not allowed or (grant_generation is not None and grant_generation != grant):
             return  # Never admit a shared observation under a different grant.
+        acq_gen = getattr(observation, "acquisition_consent_generation", None)
+        acq_epoch = getattr(observation, "acquisition_connection_epoch", None)
+        if (acq_gen is not None and acq_gen != grant) or (
+            acq_epoch is not None and acq_epoch != epoch
+        ):
+            return  # Drop mismatched acquisition scope without relabelling.
         previous = self._shared_room
         if previous is not None and observation.received_at <= previous.received_at:
             return  # An older asynchronous serial callback cannot regress state.
@@ -426,11 +445,14 @@ class CameraFrameHub:
         def current() -> bool:
             latest = self.admitted_room_stamp()
             now = time.monotonic()
+            cont_now = continuous_monotonic()
             return (
                 latest is not None and latest[1] == stamp[1]
                 and self._shared_room_grant == grant
-                and _room_receipt_fresh(room, now, continuous_now=continuous_monotonic())
-                and fresh_room_summary(room, now=now) == summary
+                and _room_receipt_fresh(room, now, continuous_now=cont_now)
+                and fresh_room_summary(
+                    room, now=now, continuous_now=cont_now,
+                ) == summary
             )
 
         return current
@@ -1216,21 +1238,14 @@ class CameraFrameHub:
         epoch_ok = getattr(self, "_shared_room_epoch", None) == getattr(
             self, "_room_connection_epoch", 0
         )
+        cont_now = continuous_monotonic()
         if (allowed and grant == self._shared_room_grant and epoch_ok
-                and room is not None
-                and _room_receipt_fresh(room, now, continuous_now=continuous_monotonic())):
-            content = fresh_room_summary(room, now=now)
+                and room is not None):
+            age_s = _room_receipt_age(room, now, continuous_now=cont_now)
+            if age_s is None:
+                return
+            content = fresh_room_summary(room, now=now, continuous_now=cont_now)
             if content is not None:
-                received_cont = getattr(room, "received_continuous_at", None)
-                age_s = now - room.received_at
-                if received_cont is not None:
-                    elapsed, reason = validate_elapsed_with_sleep(
-                        room.received_at, received_cont,
-                        now_monotonic=now, now_continuous=continuous_monotonic(),
-                    )
-                    if reason is not None or elapsed is None:
-                        return
-                    age_s = elapsed
                 items.append((room.received_at, {
                     "channel": "room_station",
                     "kind": "shared_room_raw_measurement",

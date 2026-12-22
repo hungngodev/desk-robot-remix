@@ -112,7 +112,9 @@ def test_partial_frame_disconnect_closes_before_reconnect(monkeypatch, partial):
             def __init__(self, *, soil_calibration):
                 self.epoch = len(ports)
 
-            def accept(self, line, *, now, transport_delay_ms=0):
+            def accept(
+                self, line, *, now, continuous_now=None, transport_delay_ms=0,
+            ):
                 accepted.append((self.epoch, line))
                 return line
 

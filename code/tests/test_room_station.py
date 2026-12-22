@@ -1798,3 +1798,46 @@ def test_room_summary_legacy_rejects_invalid_clock(now):
 
     observation = replace(accept(frame(), now=10.0), sensor_ages_ms=None)
     assert fresh_room_summary(observation, now=now) is None
+
+
+def test_continuous_deadlines_expire_across_sleep_without_clamping_new_samples():
+    """#414: new conversions keep fresh continuous deadlines; repeats only tighten."""
+    from desk_robot.room_station import fresh_room_summary
+
+    decoder = RoomStationDecoder()
+    first = frame(seq=1, clock=1000)
+    obs1 = decoder.accept(json.dumps(first).encode(), now=10.0, continuous_now=100.0)
+    assert obs1.received_continuous_at == 100.0
+    assert obs1.sensor_continuous_deadlines["bme688"] == pytest.approx(103.0)
+    # Awake clock advances 0.5s while continuous clock advances 3.1s (suspend).
+    assert fresh_room_summary(obs1, now=10.5, continuous_now=103.0) is not None
+    assert "BME688" not in fresh_room_summary(obs1, now=10.5, continuous_now=103.1)
+    assert fresh_room_summary(obs1, now=10.5, continuous_now=108.6) is None
+    assert fresh_room_summary(obs1, now=10.5, continuous_now=99.9) is None
+
+    # Repeated slow conversion (same acquired sample_ms) may tighten, never extend.
+    repeat = frame(seq=2, clock=2000)
+    repeat["readings"]["bme688"]["sample_ms"] = 1000
+    obs2 = decoder.accept(json.dumps(repeat).encode(), now=11.0, continuous_now=101.0)
+    assert obs2.sensor_continuous_deadlines["bme688"] == pytest.approx(103.0)
+
+    # After a 10s sleep, a brand-new conversion must NOT clamp to obs1's 103.0 deadline.
+    fresh = frame(seq=3, clock=12000)
+    obs3 = decoder.accept(json.dumps(fresh).encode(), now=12.0, continuous_now=111.0)
+    assert obs3.sensor_continuous_deadlines["bme688"] == pytest.approx(114.0)
+    summary3 = fresh_room_summary(obs3, now=12.5, continuous_now=113.5)
+    assert summary3 is not None and "BME688 24.0 C" in summary3
+    assert "BME688" not in fresh_room_summary(obs3, now=12.5, continuous_now=114.1)
+
+    # Station clock jumping ahead of max(awake, continuous) elapsed still fails closed.
+    jump = frame(seq=4, clock=30000)
+    with pytest.raises(ValueError, match="jumped ahead"):
+        decoder.accept(json.dumps(jump).encode(), now=12.5, continuous_now=111.5)
+    # Backwards or missing continuous clock fails closed after continuous epoch starts.
+    same = frame(seq=5, clock=12500)
+    with pytest.raises(ValueError, match="Backwards Mac continuous"):
+        decoder.accept(json.dumps(same).encode(), now=12.5, continuous_now=110.9)
+    with pytest.raises(ValueError, match="missing after continuous epoch"):
+        decoder.accept(json.dumps(same).encode(), now=12.5)
+    with pytest.raises(ValueError, match="continuous receive clock"):
+        RoomStationDecoder().accept(json.dumps(first).encode(), now=10.0, continuous_now=-1.0)

@@ -10,6 +10,7 @@ import httpx
 
 from .async_tool_scheduler import AsyncToolScheduler
 from .attention import AttentionLedger
+from .calibration import Calibration
 from .config import Settings, secret
 from .controller import Coordinator
 from .conversation import Conversation, KokoroHeadSpeaker, OllamaChat
@@ -27,7 +28,7 @@ from .simulator import (
     SimulatedSpeaker,
     SimulationVision,
 )
-from .sleep_clock import continuous_monotonic
+from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
 from .soil_calibration import SoilCalibration
 from .spatial_runtime import SpatialRuntime
 from .transport import HttpHead
@@ -67,7 +68,24 @@ class Runtime:
         self._camera_permission_tasks: set[asyncio.Task] = set()
         self._camera_revoke_unconfirmed: set[str] = set()
         if settings.mode == "simulation":
-            heads = {r.id: SimulatedHead(r.id) for r in settings.robots}
+            def _sim_head(robot) -> SimulatedHead:
+                if robot.calibration is None:
+                    return SimulatedHead(robot.id)
+                try:
+                    cal = Calibration.load(robot.calibration)
+                except (OSError, ValueError):
+                    # Defer missing/corrupt fixture diagnostics to Coordinator._pickup
+                    # and CLI doctor/demo instead of aborting API startup.
+                    return SimulatedHead(robot.id)
+                return SimulatedHead(
+                    robot.id,
+                    grip_open=cal.grip_open,
+                    grip_closed=cal.grip_closed,
+                    lift_down=cal.lift_down,
+                    lift_up=cal.lift_up,
+                )
+
+            heads = {r.id: _sim_head(r) for r in settings.robots}
             vision, chat, speaker = SimulationVision(), SimulatedChat(), SimulatedSpeaker()
             scene = SimulatedScene()
         else:
@@ -205,9 +223,19 @@ class Runtime:
                 # A rejected replay may have the exact same stamp as the cache.
                 admitted = stamp()
                 now = time.monotonic()
+                cont_now = continuous_monotonic()
+                recv_cont = getattr(observation, "received_continuous_at", None)
+                age_s, reason = validate_elapsed_with_sleep(
+                    observation.received_at,
+                    recv_cont,
+                    now_monotonic=now,
+                    now_continuous=cont_now,
+                )
                 if (admitted != previous and admitted == (observation.received_at, epoch)
-                        and 0 <= now - observation.received_at <= 12
-                        and fresh_room_summary(observation, now=now) is not None):
+                        and reason is None and age_s is not None and age_s <= 12
+                        and fresh_room_summary(
+                            observation, now=now, continuous_now=cont_now,
+                        ) is not None):
                     self._room_context_outage_active = False
                     self._last_room_context_error_log_at = None
 
@@ -275,6 +303,25 @@ class Runtime:
                 )
             except Exception as exc:
                 self._record_room_context_failure(exc)
+
+    def _room_acquisition_scope(self) -> tuple[int, int] | None:
+        """Capture immutable (consent_generation, connection_epoch) before SYNC."""
+        with self._room_dispatch_lock:
+            if self._closed:
+                return None
+            grant_before = getattr(
+                self.settings, "room_station_consent_generation", None
+            )
+            granted = self.settings.room_station_context_enabled
+            grant_after = getattr(
+                self.settings, "room_station_consent_generation", None
+            )
+            if not granted or type(grant_after) is not int or grant_before != grant_after:
+                return None
+            conn_epoch = getattr(self, "_room_connection_epoch", 0)
+            if type(conn_epoch) is not int:
+                return None
+            return (grant_after, conn_epoch)
 
     def _queue_room_observation(self, loop, observation: RoomObservation) -> None:
         """Bound the USB-to-Mac handoff to one scheduled callback per runtime.
@@ -431,6 +478,7 @@ class Runtime:
                     ),
                     soil_calibration=soil_calibration,
                     on_disconnect=self._on_room_disconnect,
+                    scope_provider=self._room_acquisition_scope,
                 )
         # Visual consent enables a persistent feed independently of voice
         # activity or pet autostart. One Mac stream consumer per real head.

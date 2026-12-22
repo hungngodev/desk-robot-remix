@@ -58,6 +58,10 @@ class RoomObservation:
     sensor_ages_ms: dict[str, int] | None = field(default=None, repr=False, compare=False)
     soil_calibration: SoilCalibration | None = field(default=None, repr=False, compare=False)
     sensor_deadlines: dict[str, float] = field(default_factory=dict, repr=False, compare=False)
+    received_continuous_at: float | None = field(default=None, repr=False, compare=False)
+    sensor_continuous_deadlines: dict[str, float] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
     acquisition_consent_generation: int | None = field(default=None, repr=False, compare=False)
     acquisition_connection_epoch: int | None = field(default=None, repr=False, compare=False)
     scd40_asc_enabled: bool | None = field(default=None, repr=False, compare=False)
@@ -260,7 +264,12 @@ def _summary(readings: dict, calibration: SoilCalibration | None = None) -> str:
     return (prefix + "; ".join(bits))[:400]
 
 
-def fresh_room_summary(observation: RoomObservation, *, now: float) -> str | None:
+def fresh_room_summary(
+    observation: RoomObservation,
+    *,
+    now: float,
+    continuous_now: float | None = None,
+) -> str | None:
     """Recompute shared station summary expiring each sensor per MAX_AGES_MS.
 
     Returns None once every validated sensor has exceeded its physical age bound
@@ -275,6 +284,14 @@ def fresh_room_summary(observation: RoomObservation, *, now: float) -> str | Non
         return None
     if now < observation.received_at:
         return None
+    if continuous_now is not None:
+        if not is_valid_clock_sample(continuous_now):
+            return None
+        if observation.received_continuous_at is not None and (
+            not is_valid_clock_sample(observation.received_continuous_at)
+            or float(continuous_now) < observation.received_continuous_at
+        ):
+            return None
     if observation.sensor_ages_ms is None:
         return observation.summary
     filtered: dict[str, dict] = {}
@@ -285,9 +302,24 @@ def fresh_room_summary(observation: RoomObservation, *, now: float) -> str | Non
             filtered[sensor] = {"valid": False}
             continue
         age_at_receipt = observation.sensor_ages_ms.get(sensor)
+        if age_at_receipt is None:
+            filtered[sensor] = {"valid": False}
+            continue
+        cont_expired = False
+        if continuous_now is not None:
+            if sensor in observation.sensor_continuous_deadlines:
+                cont_expired = (
+                    float(continuous_now) > observation.sensor_continuous_deadlines[sensor]
+                )
+            elif observation.received_continuous_at is not None:
+                cont_expired = (
+                    float(continuous_now)
+                    > observation.received_continuous_at
+                    + (MAX_AGES_MS[sensor] - age_at_receipt) / 1000
+                )
         # Decoded conversions retain their exact bound; age-only observations
         # have just their own receipt to anchor it.
-        if age_at_receipt is None or now > observation.sensor_deadlines.get(
+        if cont_expired or now > observation.sensor_deadlines.get(
             sensor, observation.received_at + (MAX_AGES_MS[sensor] - age_at_receipt) / 1000,
         ):
             filtered[sensor] = {"valid": False}
@@ -310,15 +342,19 @@ class RoomStationDecoder:
         self._last_sensor_elapsed_ms: dict[str, int] = {}
         self._last_sensor_readings: dict[str, dict] = {}
         self._sensor_deadlines: dict[str, float] = {}
+        self._sensor_continuous_deadlines: dict[str, float] = {}
         self._revoked_sensors: set[str] = set()
         self._first_received_at: float | None = None
         self._last_received_at: float | None = None
+        self._first_received_continuous_at: float | None = None
+        self._last_received_continuous_at: float | None = None
 
     def accept(
         self,
         line: bytes | str,
         *,
         now: float,
+        continuous_now: float | None = None,
         transport_delay_ms: int = 0,
     ) -> RoomObservation:
         if type(transport_delay_ms) is not int or transport_delay_ms < 0:
@@ -331,6 +367,10 @@ class RoomStationDecoder:
             finite_now = False
         if not finite_now:
             raise ValueError("Finite Mac receive clock is required")
+        if continuous_now is not None and not is_valid_clock_sample(continuous_now):
+            raise ValueError("Finite non-negative Mac continuous receive clock is required")
+        if self._first_received_continuous_at is not None and continuous_now is None:
+            raise ValueError("Mac continuous receive clock missing after continuous epoch started")
         if isinstance(line, bytes):
             if len(line) > MAX_FRAME_BYTES:
                 raise ValueError("Oversized room station USB frame")
@@ -376,8 +416,15 @@ class RoomStationDecoder:
         if self._first_received_at is not None:
             if float(now) < self._last_received_at:
                 raise ValueError("Backwards Mac room station receipt time")
-            station_elapsed_s = elapsed_ms / 1000.0
             mac_elapsed_s = float(now) - self._first_received_at
+            if self._first_received_continuous_at is not None:
+                if float(continuous_now) < self._last_received_continuous_at:
+                    raise ValueError("Backwards Mac continuous room station receipt time")
+                mac_cont_elapsed_s = (
+                    float(continuous_now) - self._first_received_continuous_at
+                )
+                mac_elapsed_s = max(mac_elapsed_s, mac_cont_elapsed_s)
+            station_elapsed_s = elapsed_ms / 1000.0
             if station_elapsed_s > (mac_elapsed_s *
                                     (1.0 + STATION_CLOCK_DRIFT_RATIO)
                                     + MAX_STATION_CLOCK_LEAD_S):
@@ -392,6 +439,7 @@ class RoomStationDecoder:
         sensor_elapsed_ms = self._last_sensor_elapsed_ms.copy()
         sensor_readings = self._last_sensor_readings.copy()
         deadlines = self._sensor_deadlines.copy()
+        cont_deadlines = self._sensor_continuous_deadlines.copy()
         revoked = self._revoked_sensors.copy()
         sensor_ages_ms: dict[str, int] = {}
         for sensor in SENSORS:
@@ -400,7 +448,12 @@ class RoomStationDecoder:
                 age = (clock - reading["sample_ms"]) & UINT32
                 effective_age = age + transport_delay_ms
                 acquired = elapsed_ms - age
-                deadline = float(now) + (MAX_AGES_MS[sensor] - effective_age) / 1000
+                remaining_budget_s = (MAX_AGES_MS[sensor] - effective_age) / 1000
+                deadline = float(now) + remaining_budget_s
+                cont_deadline = (
+                    float(continuous_now) + remaining_budget_s
+                    if continuous_now is not None else None
+                )
                 previous = sensor_elapsed_ms.get(sensor)
                 if previous is not None and acquired < previous:
                     raise ValueError(f"Backwards {sensor} acquisition clock")
@@ -415,17 +468,26 @@ class RoomStationDecoder:
                     # Variable transport delay can tighten a conversion's
                     # deadline on any receipt, but never extend it.
                     deadline = min(deadline, deadlines[sensor])
+                    if cont_deadline is not None and sensor in cont_deadlines:
+                        cont_deadline = min(cont_deadline, cont_deadlines[sensor])
                 else:
                     # Returned observations contain mutable dictionaries/lists.
                     # Keep a detached witness even if a consumer edits them.
                     revoked.discard(sensor)
                     sensor_readings[sensor] = deepcopy(reading)
                 deadlines[sensor] = deadline
+                if cont_deadline is not None:
+                    cont_deadlines[sensor] = cont_deadline
                 sensor_elapsed_ms[sensor] = acquired
-                if now > deadline:
+                if now > deadline or (
+                    cont_deadline is not None and float(continuous_now) > cont_deadline
+                ):
                     readings[sensor] = {"valid": False}
                 else:
-                    remaining_ms = round((deadline - now) * 1000)
+                    remaining_s = deadline - float(now)
+                    if cont_deadline is not None:
+                        remaining_s = min(remaining_s, cont_deadline - float(continuous_now))
+                    remaining_ms = round(remaining_s * 1000)
                     sensor_ages_ms[sensor] = max(age, MAX_AGES_MS[sensor] - remaining_ms)
             else:
                 revoked.add(sensor)
@@ -433,14 +495,19 @@ class RoomStationDecoder:
         # create a NEW decoder instance only after actual port reopening.
         if self._first_received_at is None:
             self._first_received_at = float(now)
+        if continuous_now is not None and self._first_received_continuous_at is None:
+            self._first_received_continuous_at = float(continuous_now)
         self._last_seq = seq
         self._last_ms = clock
         self._station_elapsed_ms = elapsed_ms
         self._last_sensor_elapsed_ms = sensor_elapsed_ms
         self._last_sensor_readings = sensor_readings
         self._sensor_deadlines = deadlines
+        self._sensor_continuous_deadlines = cont_deadlines
         self._revoked_sensors = revoked
         self._last_received_at = float(now)
+        if continuous_now is not None:
+            self._last_received_continuous_at = float(continuous_now)
         scd = readings["scd40"]
         asc_enabled = scd.get("asc_enabled") if scd.get("valid") else None
         return RoomObservation(
@@ -449,6 +516,12 @@ class RoomStationDecoder:
             station_id=payload["station"],
             sensor_ages_ms=sensor_ages_ms,
             sensor_deadlines={sensor: deadlines[sensor] for sensor in sensor_ages_ms},
+            received_continuous_at=float(continuous_now) if continuous_now is not None else None,
+            sensor_continuous_deadlines={
+                sensor: cont_deadlines[sensor]
+                for sensor in sensor_ages_ms
+                if sensor in cont_deadlines
+            },
             soil_calibration=self._soil_calibration,
             scd40_asc_enabled=asc_enabled if type(asc_enabled) is bool else None,
             scd40_asc_verified=False,
@@ -621,7 +694,10 @@ class RoomSerialFeed:
                     continue
                 try:
                     evidence = decoder.accept(
-                        line, now=now[0], transport_delay_ms=delay_ms,
+                        line,
+                        now=now[0],
+                        continuous_now=now[1],
+                        transport_delay_ms=delay_ms,
                     )
                 except ValueError:
                     self.rejected += 1
