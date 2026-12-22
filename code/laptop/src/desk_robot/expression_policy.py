@@ -5,12 +5,12 @@ from dataclasses import dataclass
 
 from .initiative_policy import cooldown_pending
 
-_MODEL_MOODS = frozenset({"neutral", "happy", "thinking", "surprised"})
+MODEL_MOODS = ("neutral", "happy", "thinking", "surprised")
 
 
 def model_mood_event(mood: object) -> str | None:
     """Accept only an explicit model-selected cosmetic expression."""
-    if type(mood) is str and mood in _MODEL_MOODS:
+    if type(mood) is str and mood in MODEL_MOODS:
         return "mood:" + mood
     return None
 

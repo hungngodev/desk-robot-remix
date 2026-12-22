@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from desk_robot.expression_policy import MODEL_MOODS as MAC_MODEL_MOODS
 
 HEAD = Path(__file__).resolve().parents[1]
 CODE = HEAD.parents[1]
@@ -25,13 +26,7 @@ HSM_GLYPHS = {
 
 def test_prompt_and_mac_allowlist_match():
     mac = CODE / "laptop/src/desk_robot"
-    policy = ast.parse((mac / "expression_policy.py").read_text())
-    allowed = next(
-        node.value.args[0] for node in policy.body
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "_MODEL_MOODS" for t in node.targets)
-    )
-    assert ast.literal_eval(allowed) == MODEL_MOODS
+    assert set(MAC_MODEL_MOODS) == MODEL_MOODS
     pet = ast.parse((mac / "pet.py").read_text())
     prompts = [
         node.value for node in ast.walk(pet)

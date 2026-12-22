@@ -14,11 +14,13 @@ from typing import Callable
 import httpx
 
 from .config import RobotConfig, Settings, secret
+from .expression_policy import MODEL_MOODS
 from .json_strict import reject_nonfinite_json, unique_json_pairs
 from .proactive_brain import PROACTIVE_DEFAULT_TOOLS, PROACTIVE_EXTENDED_TOOLS
 from .sleep_clock import continuous_clock_supported, is_valid_clock_sample
 from .streamed_ollama import ollama_speech_segments
 
+_PROACTIVE_MOODS = ("none", *MODEL_MOODS)
 _MAX_SPEECH_CLAIM_AGE_S = 60.0
 _ALLOWED_CLAIM_KEYS = frozenset({
     "claim_kind",
@@ -158,9 +160,7 @@ class OllamaChat:
         if keys not in ({"action", "text", "tool"}, {"action", "text", "tool", "mood"}):
             return False
         mood = value.get("mood", "none")
-        if type(mood) is not str or mood not in {
-            "none", "neutral", "happy", "thinking", "surprised",
-        }:
+        if type(mood) is not str or mood not in _PROACTIVE_MOODS:
             return False
         # Unhashable action/tool types must fail inside validation, not raise TypeError.
         action, tool, text = value["action"], value["tool"], value["text"]
@@ -203,7 +203,7 @@ class OllamaChat:
                 "tool": {"type": "string", "enum": tool_enum},
                 "mood": {
                     "type": "string",
-                    "enum": ["none", "neutral", "happy", "thinking", "surprised"],
+                    "enum": list(_PROACTIVE_MOODS),
                 },
             },
             "required": ["action", "text", "tool"],
