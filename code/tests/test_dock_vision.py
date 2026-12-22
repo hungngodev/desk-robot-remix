@@ -1203,10 +1203,11 @@ def test_coercible_nonreal_dock_corners_never_reach_pnp(monkeypatch, dtype):
     ("view_name", "tx", "ty", "tz", "yaw_deg", "max_xyz_err_mm"),
     [
         ("near", 0.0, 0.0, 160.0, 0.0, 6.0),
-        # Keep far view clear of the default 15.0 mm lateral_tolerance_mm
-        # boundary so dual-IPPE tilt under sub-pixel noise does not
-        # legitimately straddle approach vs align and hold (#426).
-        ("far", 25.0, -5.0, 650.0, 0.0, 35.0),
+        # Stay clear of the default 15.0 mm lateral_tolerance_mm boundary so
+        # dual-IPPE tilt under noise does not straddle approach/align (#426),
+        # yet small enough that IPPE's clean radial bias stays < 0.05 px
+        # (analytic: 0.030 px at 10 mm, 0.043 px at 15 mm, 0.068 px at 25 mm).
+        ("far", 10.0, -5.0, 650.0, 0.0, 35.0),
         ("oblique_pos25", -10.0, 5.0, 320.0, 25.0, 18.0),
         ("oblique_neg25", 10.0, -5.0, 320.0, -25.0, 18.0),
         ("edge_frame", -195.0, -115.0, 320.0, 5.0, 15.0),
