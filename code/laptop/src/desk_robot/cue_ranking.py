@@ -47,11 +47,11 @@ def rank_cues(
     _keep_range_evidence(ordered, selected)
     entries = [deepcopy(ordered[index][1]) for index in sorted(selected)]
     current_tools = {
-        entry["kind"] for stamp, entry in ordered
+        index: entry["kind"] for index, (stamp, entry) in enumerate(ordered)
         if entry["channel"] == "tool" and stamp >= current_voice_at
     }
-    included_tools = {entry["kind"] for entry in entries if entry["channel"] == "tool"}
-    omitted_tools = sorted(current_tools - included_tools)
+    included_tools = {kind for index, kind in current_tools.items() if index in selected}
+    omitted_tools = sorted(set(current_tools.values()) - included_tools)
     if omitted_tools:
         for entry in reversed(entries):
             if entry["channel"] == "human_transcript":
