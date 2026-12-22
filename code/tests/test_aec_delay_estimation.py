@@ -245,6 +245,25 @@ def test_integer_firmware_delay_setting_is_bounded(lag, setting):
     assert not report["aec_physically_verified"]
 
 
+@pytest.mark.parametrize("edge_ms", [80, 250])
+def test_peak_at_upper_search_limit_is_diagnostic_only(edge_ms):
+    lag = edge_ms * 16
+    speaker = np.random.default_rng(352).uniform(-0.2, 0.2, 8000)
+    mic = np.concatenate((np.zeros(lag), speaker))[:len(speaker)]
+    edge = estimate_delay(speaker, mic, max_delay_ms=edge_ms)
+    interior = estimate_delay(speaker, mic, max_delay_ms=edge_ms + 1)
+
+    assert edge["sample_lag"] == interior["sample_lag"] == lag
+    assert interior["esp_idf_delay_setting_applicable"] is True
+    assert interior["esp_idf_delay_setting_ms"] == edge_ms
+    assert edge == {
+        **interior,
+        "esp_idf_delay_setting_applicable": False,
+        "esp_idf_delay_setting_ms": None,
+    }
+    assert edge["aec_physically_verified"] is False
+
+
 def test_cli_emits_integer_candidate_without_qualifying_hardware(tmp_path):
     import json
     import subprocess

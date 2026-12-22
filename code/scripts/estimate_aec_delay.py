@@ -127,8 +127,8 @@ def _reject_saturated_pcm(samples: np.ndarray, channel: str) -> None:
 def _peak_lag_and_correlation(
     reference: np.ndarray, microphone: np.ndarray, *,
     sample_rate: int, max_delay_ms: float,
-) -> tuple[int, float, float]:
-    """Return integer lag, parabolic sub-sample lag, and overlap Pearson correlation."""
+) -> tuple[int, float, float, bool]:
+    """Return lag, fractional lag, correlation and an upper-bound peak flag."""
     # A 20 ms frame cannot establish a delay over a requested 250 ms
     # search window. Leave 100 ms of captured signal after the largest
     # candidate lag instead of silently clipping the search to array length.
@@ -216,7 +216,7 @@ def _peak_lag_and_correlation(
             delta = 0.5 * float(strength[peak_index - 1] - strength[peak_index + 1]) / denom
             if abs(delta) <= 0.5 and fractional_lag + delta >= 0.0:
                 fractional_lag += delta
-    return lag, fractional_lag, confidence
+    return lag, fractional_lag, confidence, peak_index == len(strength) - 1
 
 
 def estimate_delay(
@@ -233,11 +233,12 @@ def estimate_delay(
             or min(len(reference), len(microphone)) < 320
             or max(len(reference), len(microphone)) > 160000):
         raise ValueError("Expected bounded one-channel arrays")
-    lag, _, confidence = _peak_lag_and_correlation(
+    lag, _, confidence, peak_at_upper_bound = _peak_lag_and_correlation(
         reference, microphone, sample_rate=sample_rate, max_delay_ms=max_delay_ms,
     )
     samples_per_ms = sample_rate // 1000
-    setting_applicable = lag <= 250 * samples_per_ms
+    # A peak at the search boundary has no right-hand flank to resolve it.
+    setting_applicable = not peak_at_upper_bound and lag <= 250 * samples_per_ms
     # Kconfig accepts integer milliseconds; round half up from exact samples.
     # Do not round an out-of-range measurement back into an accepted setting.
     setting_ms = ((lag + samples_per_ms // 2) // samples_per_ms
@@ -286,7 +287,7 @@ def estimate_clock_drift(
     lags = []
     correlations = []
     for start in starts:
-        _, frac_lag, confidence = _peak_lag_and_correlation(
+        _, frac_lag, confidence, _ = _peak_lag_and_correlation(
             reference[start:start + window],
             microphone[start:start + window],
             sample_rate=sample_rate, max_delay_ms=max_delay_ms,
@@ -312,7 +313,7 @@ def estimate_clock_drift(
             continue
         start = (left + right) // 2
         try:
-            _, frac_lag, confidence = _peak_lag_and_correlation(
+            _, frac_lag, confidence, _ = _peak_lag_and_correlation(
                 reference[start:start + window], microphone[start:start + window],
                 sample_rate=sample_rate, max_delay_ms=max_delay_ms,
             )
