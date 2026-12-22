@@ -737,12 +737,12 @@ def _transcript_cue(item: dict, heard_count: int, heard_requests: list[str]) -> 
         if heard_count == 0:
             phrase = (
                 "Recent model ASR guess, not a verified command: "
-                + _clean(value, limit=105)
+                + evidence_excerpt(value, limit=105)
             )
         else:
             phrase = (
                 "Earlier model ASR guess, not verified: "
-                + _clean(value, limit=75)
+                + evidence_excerpt(value, limit=75)
             )
     return phrase
 
