@@ -1580,7 +1580,12 @@ class Conversation:
                 if callable(remember):
                     now = time.monotonic()
                     for turn in transcript:
-                        remember(turn["robot_id"], turn["text"], now)
+                        text = turn["text"]
+                        if "\x00" not in text:
+                            # Match the live recorder's stored excerpt without
+                            # dropping its validation of invalid text.
+                            text = " ".join(text.split())[:200]
+                        remember(turn["robot_id"], text, now)
             return transcript
         except asyncio.CancelledError:
             outcome = "interrupted"
