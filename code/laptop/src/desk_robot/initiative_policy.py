@@ -13,15 +13,7 @@ from .personality_policy import (
     fleet_speech_elapsed,
     profile_waits_beyond_fleet_floor,
 )
-
-
-def _valid_clock_value(value: object) -> bool:
-    if type(value) not in (int, float):
-        return False
-    try:
-        return math.isfinite(value) and value >= 0
-    except OverflowError:
-        return False
+from .sleep_clock import is_valid_clock_sample
 
 
 def _unset_stamp(value: object) -> bool:
@@ -30,7 +22,7 @@ def _unset_stamp(value: object) -> bool:
 
 def _receipt_fence_allows(stamp: float, offered_at: float) -> bool:
     """Only an unset fence or a valid earlier monotonic stamp permits initiative."""
-    return _unset_stamp(stamp) or (_valid_clock_value(stamp) and stamp <= offered_at)
+    return _unset_stamp(stamp) or (is_valid_clock_sample(stamp) and stamp <= offered_at)
 
 
 def receipt_veto(
@@ -44,7 +36,7 @@ def receipt_veto(
     current_quiet_revision: Callable[[], int] | None = None,
 ) -> str | None:
     """Persistence and quiet toggles must not renew a receipt's lifetime."""
-    if not _valid_clock_value(offered_at) or not receipt_age_is_current(
+    if not receipt_age_is_current(
         received_at=offered_at,
         now=now,
         max_age=max_age,
@@ -128,12 +120,12 @@ def cooldown_pending(
     *, now: float, last: float, interval: float, prior_elapsed: float = 0.0,
 ) -> bool:
     """Invalid clocks block optional budget; older epochs do not consume it."""
-    if (not _valid_clock_value(now) or not _valid_clock_value(interval)
-            or not _valid_clock_value(prior_elapsed)):
+    if (not is_valid_clock_sample(now) or not is_valid_clock_sample(interval)
+            or not is_valid_clock_sample(prior_elapsed)):
         return True
     if _unset_stamp(last):
         return False if prior_elapsed == 0.0 else prior_elapsed < interval
-    if not _valid_clock_value(last):
+    if not is_valid_clock_sample(last):
         return True
     elapsed = now - last
     return elapsed >= 0 and 0 <= elapsed + prior_elapsed < interval
@@ -166,10 +158,10 @@ def event_cooldown(
     speech_interval: float, interaction_interval: float,
 ) -> float:
     """Only deliberate noncamera interactions get the shorter budget."""
-    if not _valid_clock_value(speech_interval):
+    if not is_valid_clock_sample(speech_interval):
         return math.inf
     if not camera_derived and direct_interaction:
-        if not _valid_clock_value(interaction_interval):
+        if not is_valid_clock_sample(interaction_interval):
             return math.inf
         return min(speech_interval, interaction_interval)
     return speech_interval
@@ -234,7 +226,7 @@ def event_window_has_capacity(
     key: tuple[str | None, str, str], *, now: float, window: float,
 ) -> bool:
     """Make room only by expiring old keys, never evict live admission fences."""
-    if not _valid_clock_value(now) or not _valid_clock_value(window):
+    if not is_valid_clock_sample(now) or not is_valid_clock_sample(window):
         return False
     if len(entries) >= _EVENT_WINDOW_CAPACITY:
         for expired in [
