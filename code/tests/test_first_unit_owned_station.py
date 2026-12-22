@@ -127,9 +127,11 @@ def test_xiao_station_ownership_and_build_order_contracts():
     selected = readme.split("## Selected XIAO build and test sequence", 1)[1].split(
         "### Legacy Feather analog reference", 1,
     )[0]
+    verifier = "code/scripts/verify_room_station_dependencies.py"
+    assert (ROOT / verifier).is_file()
     for env in ("xiao_nrf52840_room_bench", "xiao_nrf52840_room_full"):
-        pre = selected.index(f"--environment {env} --install-transitives")
+        pre = selected.index(f"`python3 {verifier} --install-transitives {env}`")
         comp = selected.index(f"pio run -d code/firmware/room_station -e {env}")
-        ver = selected.index(f"--environment {env} --verify-adapted-drivers")
+        ver = selected.index(f"`python3 {verifier} --verify-adapted-drivers {env}`")
         up = selected.index(f"pio run -d code/firmware/room_station -e {env} -t upload")
         assert pre < comp < ver < up
