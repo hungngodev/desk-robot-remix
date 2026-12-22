@@ -228,12 +228,11 @@ class SimulatedHead:
             self._motor = (left, right)
             self._drive_deadline_ms = now + duration
         elif op == "grip":
-            self.gripped = int(command.split()[1]) > (self.grip_open + self.grip_closed) / 2
+            angle = int(command.split()[1])
+            self.gripped = abs(angle - self.grip_closed) < abs(angle - self.grip_open)
         elif op == "lift":
-            self.lifted = (
-                self.gripped
-                and int(command.split()[1]) > (self.lift_down + self.lift_up) / 2
-            )
+            angle = int(command.split()[1])
+            self.lifted = self.gripped and abs(angle - self.lift_up) < abs(angle - self.lift_down)
         return {"ok": True, "reply": expected_ack(command), "robot_id": self.id}
 
     async def snapshot(self):
