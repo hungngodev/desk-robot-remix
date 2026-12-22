@@ -95,13 +95,15 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
         "robot-01", "ev_y_orch", "Went to the orchestra concert",
         kind="heard_human", source_robot="robot-01", witnessed=True, observed_at=y_lo + 3600,
     )
-    for event_id, summary in (
-        ("ev_t_orch", "Today I rehearsed with the orchestra"),
-        ("ev_t_please", "The song title was Please"),
+    for event_id, summary, observed_at in (
+        ("ev_t_orch", "Today I rehearsed with the orchestra", now),
+        ("ev_t_please", "The song title was Please", now),
+        ("ev_t_yword", "Today I quoted the word yesterday", now),
+        ("ev_prior_yword", "I wrote the word yesterday", y_lo - 3600),
     ):
         assert store.remember(
             "robot-01", event_id, summary,
-            kind="heard_human", source_robot="robot-01", witnessed=True, observed_at=now,
+            kind="heard_human", source_robot="robot-01", witnessed=True, observed_at=observed_at,
         )
     for i in range(6):
         store.remember(
@@ -152,6 +154,19 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
         ).json()
         assert general["selected_core_fact"] == {"slot": "orchestra", "value": "String section"}
 
+        for question in ("What did I say yesterday?", "What did I say yesterday…?"):
+            response = client.get(path, headers=headers, params={"query": question})
+            assert response.status_code == 200
+            result = response.json()
+            assert [record["event_id"] for record in result["memories"]] == ["ev_y_orch"]
+            assert result["speech_scope"] == "human"
+
+        today = client.get(
+            path, headers=headers, params={"query": "What did I say today…?"},
+        ).json()
+        assert today["retrieval"] == "topic"
+        assert {record["event_id"] for record in today["memories"]} == {"ev_t_orch", "ev_t_yword"}
+
         for question in (
             "Do you remember yesterday, please?",
             "What did I say about the orchestra yesterday, please?",
@@ -171,11 +186,12 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
             "What did I say about the orchestra yesterday, please repeat it?",
         ):
             assert voice_recall_time_scope(question) == (None, question)
-        generic = client.get(
-            path, headers=headers,
-            params={"query": "Do you remember the song title Please, please?"},
-        ).json()
-        assert [record["event_id"] for record in generic["memories"]] == ["ev_t_please"]
+        for question in (
+            "Do you remember the song title Please, please?",
+            "Do you remember the song title Please, please…?",
+        ):
+            generic = client.get(path, headers=headers, params={"query": question}).json()
+            assert [record["event_id"] for record in generic["memories"]] == ["ev_t_please"]
 
 
 @pytest.mark.asyncio
