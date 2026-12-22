@@ -1007,18 +1007,23 @@ def test_continuous_provenance_false_fails_closed_under_require_continuous():
 
 
 def test_continuous_sample_fallback_and_oserror_fail_closed(monkeypatch):
+    from types import SimpleNamespace
+
     from desk_robot import sleep_clock as sc
 
-    monkeypatch.setattr(sc, "continuous_monotonic_sample", lambda: (10.5, False))
-    elapsed, err = sc.validate_elapsed_with_sleep(
-        10.0, 10.0, now_monotonic=10.5, require_continuous=True,
-    )
-    assert elapsed is None and err == "suspend_clock_unavailable"
+    with monkeypatch.context() as mp:
+        mp.setattr(sc.sys, "platform", "win32")
+        mp.setattr(sc, "time", SimpleNamespace(monotonic=lambda: 10.5))
+        assert sc.continuous_monotonic_sample() == (10.5, False)
+        elapsed, err = sc.validate_elapsed_with_sleep(
+            10.0, 10.0, now_monotonic=10.5, require_continuous=True,
+        )
+        assert elapsed is None and err == "suspend_clock_unavailable"
 
     def boom():
         raise OSError("clock unavailable")
 
-    monkeypatch.setattr(sc, "continuous_monotonic_sample", boom)
+    monkeypatch.setattr(sc, "continuous_monotonic", boom)
     elapsed, err = sc.validate_elapsed_with_sleep(10.0, 10.0, now_monotonic=10.5)
     assert elapsed is None and err == "suspend_clock_unavailable"
     assert math.isinf(sc.elapsed_with_sleep(10.0, 10.0, now_monotonic=10.5))
