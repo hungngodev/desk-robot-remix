@@ -1,9 +1,10 @@
 """One rolling allowance for group dialogue, independent of session lifetime."""
 
-import math
 import time
 from collections import deque
 from collections.abc import Callable
+
+from .sleep_clock import is_valid_clock_sample
 
 _GROUP_WINDOW_S = 300.0
 
@@ -33,16 +34,12 @@ class RollingGroupBudget:
     def _sample_and_expire(self) -> float:
         try:
             sample = self._clock()
-            if type(sample) not in (int, float):
+            if not is_valid_clock_sample(sample):
                 raise ValueError
             now = float(sample)
         except Exception:
             raise RuntimeError("Invalid fleet dialogue clock") from None
-        if (
-            not math.isfinite(now)
-            or now < 0
-            or (self._last_now is not None and now < self._last_now)
-        ):
+        if self._last_now is not None and now < self._last_now:
             raise RuntimeError("Invalid fleet dialogue clock")
         self._last_now = now
         while self._attempts and now - self._attempts[0] >= _GROUP_WINDOW_S:
