@@ -626,6 +626,9 @@ class RoomSerialFeed:
                 except ValueError:
                     self.rejected += 1
                     continue
+                # Charge SYNC challenge-send latency to the first accepted
+                # receipt only; subsequent frames must not pay session uptime.
+                sync_started_at = None
                 if self.scope_provider is not None:
                     if sync_scope is None or read_scope() != sync_scope:
                         expected, deadline = request_sync()

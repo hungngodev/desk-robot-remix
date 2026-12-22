@@ -771,9 +771,11 @@ def test_room_bench_serial_flood_bounds_capture_and_expires_cached_sample(monkey
     assert report["missing_station_sequences"] == 0
     # A repeated SCD40 conversion expires on the Mac after 8.5 seconds,
     # even while new report IDs and a slower source clock keep arriving.
-    assert report["valid_sensor_frames"]["scd40"] == 4251
+    # Charging the 2 ms SYNC-to-receipt delay (#1025) tightens the reused
+    # sample deadline on frame 1 (age 1 + delay 2 -> 8.499s < 8.500s).
+    assert report["valid_sensor_frames"]["scd40"] == 4250
     assert report["new_sensor_acquisitions"]["scd40"] == 1
-    assert report["reused_sensor_samples"]["scd40"] == 4250
+    assert report["reused_sensor_samples"]["scd40"] == 4249
     assert report["read_only_usb_sample_captured"] is False
     assert report["one_hour_usb_continuity_screen_pass"] is False
     assert report["motion_authorized"] is False

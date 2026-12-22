@@ -281,7 +281,7 @@ def test_dock_dispatch_checks_keep_attempt_evidence(monkeypatch):
     checked = []
     expired = set()
 
-    def unpack(observation):
+    def unpack(observation, *, require_full_provenance=False):
         checked.append(("camera", observation))
         if observation in expired:
             raise ValueError("expired")
@@ -296,9 +296,11 @@ def test_dock_dispatch_checks_keep_attempt_evidence(monkeypatch):
     monkeypatch.setattr(controller, "validate_motion_ir", validate)
     monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: 10.0))
     coordinator = SimpleNamespace(
+        settings=SimpleNamespace(mode="simulation"),
         _require_camera_motion_grant=lambda grant: checked.append(("grant", grant)),
         dock_inhibited=lambda robot_id: False,
     )
+    coordinator._ir_elapsed_ms = lambda pair: Coordinator._ir_elapsed_ms(coordinator, pair)
     head = SimpleNamespace(
         dock_receipt_current_now=lambda observation: checked.append(("boot", observation)),
     )
@@ -307,7 +309,7 @@ def test_dock_dispatch_checks_keep_attempt_evidence(monkeypatch):
     for index in (1, 2):
         checks.append(Coordinator._dock_dispatch_checks(
             coordinator, job, head, camera_grant=index, expected_dock=7,
-            observation=index, reading=index, ir_request_at=10.0 - index / 8,
+            observation=index, reading=index, ir_request_at=(10.0 - index / 8, None),
         ))
 
     checks[0][1]()

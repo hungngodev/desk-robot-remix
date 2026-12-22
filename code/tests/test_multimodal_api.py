@@ -2774,7 +2774,15 @@ def test_native_live_policy_respects_real_mac_pet_quiet_and_pause(
     hub = CameraFrameHub([r.id for r in settings.robots])
 
     class Runtime:
-        coordinator = SimpleNamespace(robot=settings.robot)
+        coordinator = SimpleNamespace(
+            robot=settings.robot,
+            host_stop_state=lambda _robot_id: {
+                "robot_blocked": False,
+                "local_fault_latched": False,
+                "stop_unconfirmed": False,
+                "stop_pending": False,
+            },
+        )
         pet = SimpleNamespace(states={robot: state}, voice_monitor_ready=True)
         multimodal = SimpleNamespace(hub=hub)
 

@@ -333,8 +333,10 @@ def test_hardware_navigate_records_verified_stationary_capture_evidence(
                 robot_id: str, session_id: str, turn_id: str,
             ) -> VerifiedStationaryCapture:
                 assert robot_id == "robot-01"
+                base_s = time.monotonic()
+                await asyncio.sleep(0.07)
                 return _make_verified_capture(
-                    rt.spatial, base_s=time.monotonic() - 0.15,
+                    rt.spatial, base_s=base_s,
                     session_id=session_id, turn_id=turn_id,
                 )
 
