@@ -572,6 +572,24 @@ def test_cli_reports_gate_without_claiming_physical_attestation(tmp_path, echoes
     assert report["audio_config_id"] == config_id
 
 
+@pytest.mark.parametrize(("bad_row", "reason"), [
+    ('{"private-marker": }', "Expecting value"),
+    ('{"private-marker": 1, "private-marker": 2}', "Duplicate JSON trial field"),
+])
+def test_cli_names_invalid_trial_source_line(tmp_path, bad_row, reason):
+    path = tmp_path / "trials.jsonl"
+    path.write_bytes(('{"audio_config_id": "bàn thử"}\r\n\r\n' + bad_row + "\r\n")
+                     .encode("utf-8"))
+    checker = Path(__file__).resolve().parents[1] / "scripts/check_barge_in_trials.py"
+    result = subprocess.run(
+        [sys.executable, str(checker), str(path)],
+        check=False, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == f"Trial JSONL line 3: {reason}\n"
+
+
 @pytest.mark.parametrize("base", [2**53, 2**54, 2**62])
 def test_huge_clock_cannot_round_late_stops_into_pass(base):
     rows = both_distances()

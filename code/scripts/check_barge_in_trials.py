@@ -27,7 +27,8 @@ def _number(value: object, label: str) -> float:
     return measured
 
 
-_unique_json_fields = make_unique_pairs_hook("Duplicate JSON trial field: ")
+_DUPLICATE_TRIAL_FIELD = "Duplicate JSON trial field"
+_unique_json_fields = make_unique_pairs_hook(_DUPLICATE_TRIAL_FIELD + ": ")
 
 
 def _finite_json_float(raw: str) -> float:
@@ -36,13 +37,24 @@ def _finite_json_float(raw: str) -> float:
 
 def parse_trial_jsonl(contents: str) -> list[dict]:
     """Load operator trial records without JSON's unsafe last-key-wins rule."""
-    return [
-        json.loads(
-            line, object_pairs_hook=_unique_json_fields,
-            parse_float=_finite_json_float, parse_constant=_finite_json_float,
-        )
-        for line in contents.split("\n") if line.strip()
-    ]
+    records = []
+    for line_number, line in enumerate(contents.split("\n"), start=1):
+        if not line.strip():
+            continue
+        try:
+            records.append(json.loads(
+                line, object_pairs_hook=_unique_json_fields,
+                parse_float=_finite_json_float, parse_constant=_finite_json_float,
+            ))
+        except ValueError as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                reason = exc.msg
+            elif str(exc).startswith(_DUPLICATE_TRIAL_FIELD + ": "):
+                reason = _DUPLICATE_TRIAL_FIELD
+            else:
+                reason = "Missing or invalid measured JSON trial number"
+            raise ValueError(f"Trial JSONL line {line_number}: {reason}") from exc
+    return records
 
 
 def _partition_records(records: list[dict]) -> tuple[list[dict], dict, dict]:
@@ -458,7 +470,11 @@ def main() -> None:
     path = parser.parse_args().file
     if not path.is_file() or path.stat().st_size > 200000:
         raise ValueError("Missing or oversized physical audio trial log")
-    records = parse_trial_jsonl(path.read_text(encoding="utf-8"))
+    contents = path.read_text(encoding="utf-8")
+    try:
+        records = parse_trial_jsonl(contents)
+    except ValueError as exc:
+        parser.exit(1, f"{exc}\n")
     print(json.dumps(evaluate(records), indent=2))
 
 
