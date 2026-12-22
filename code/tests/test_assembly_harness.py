@@ -303,6 +303,8 @@ def test_wiring_manifest_cli_validates_before_replacing_output(tmp_path, tof_pro
         ROOT / "docs/hardware/one-robot-signal-harness.generated.md"
     ).read_bytes()
     assert output.read_bytes() == expected
+    stdout = subprocess.run(command[:-2], capture_output=True, check=True, timeout=15).stdout
+    assert stdout == expected
 
     plan_path = tmp_path / harness.PLAN
     source = plan_path.read_text(encoding="utf-8")
