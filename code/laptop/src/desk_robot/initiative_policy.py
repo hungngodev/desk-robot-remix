@@ -54,12 +54,23 @@ def receipt_veto(
         return "event_expired_before_admission"
     if not _receipt_fence_allows(quiet_changed_at, offered_at):
         return "quiet_transition_superseded_event"
-    if offered_turn_epoch is not None and current_turn_epoch is not None:
+    if offered_turn_epoch is not None or current_turn_epoch is not None:
+        if current_turn_epoch is None:
+            return "human_turn_superseded_event"
         try:
             active_epoch = current_turn_epoch()
         except Exception:
             return "human_turn_superseded_event"
-        if type(active_epoch) is not int or active_epoch > offered_turn_epoch:
+        if offered_turn_epoch is None:
+            if active_epoch is not None:
+                return "human_turn_superseded_event"
+        elif (
+            type(offered_turn_epoch) is not int
+            or offered_turn_epoch < 0
+            or type(active_epoch) is not int
+            or active_epoch < 0
+            or active_epoch != offered_turn_epoch
+        ):
             return "human_turn_superseded_event"
     if latest_human_turn is not None:
         try:

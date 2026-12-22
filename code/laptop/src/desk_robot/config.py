@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import threading
 import time
 import tomllib
 from collections.abc import Callable, Mapping
@@ -177,6 +178,17 @@ class RobotConfig(BaseModel):
         if port == 0:
             raise ValueError("head_url port must be nonzero")
         return self
+
+
+_CONSENT_LOCK_INIT = threading.RLock()
+_CONSENT_LOCKS: dict[int, tuple[ReferenceType[Settings], threading.RLock]] = {}
+
+
+def _release_consent_lock(key: int, dead_ref: ReferenceType[Settings]) -> None:
+    with _CONSENT_LOCK_INIT:
+        entry = _CONSENT_LOCKS.get(key)
+        if entry is not None and entry[0] is dead_ref:
+            del _CONSENT_LOCKS[key]
 
 
 class Settings(BaseModel):
@@ -389,84 +401,93 @@ class Settings(BaseModel):
             raise ValueError("Qualified dock approach requires assigned beacon ID")
         return self
 
+    def _ensure_consent_lock(self) -> threading.RLock:
+        """Return this instance's persistent RLock without storing an unpickleable attr."""
+        key = id(self)
+        with _CONSENT_LOCK_INIT:
+            entry = _CONSENT_LOCKS.get(key)
+            if entry is not None and entry[0]() is self:
+                return entry[1]
+            lock = threading.RLock()
+            owner_ref = ref(self, lambda dead, k=key: _release_consent_lock(k, dead))
+            _CONSENT_LOCKS[key] = (owner_ref, lock)
+            return lock
+
     def __setattr__(self, name: str, value: object) -> None:
         _require_boolean_assignment(self, name, value)
-        was_granted = (
-            name == "voice_vision_tools_enabled"
-            and getattr(self, "voice_vision_tools_enabled", False) is True
-        )
-        memory_was_granted = (
-            name == "voice_memory_tools_enabled"
-            and getattr(self, "voice_memory_tools_enabled", False) is True
-        )
-        social_was_granted = (
-            name == "fleet_social_autonomy_enabled"
-            and getattr(self, "fleet_social_autonomy_enabled", False) is True
-        )
-        room_was_granted = (
-            name == "room_station_context_enabled"
-            and getattr(self, "room_station_context_enabled", False) is True
-        )
-        transcript_was_granted = (
-            name == "voice_transcript_memory_enabled"
-            and getattr(self, "voice_transcript_memory_enabled", False) is True
-        )
-        sharing_was_granted = (
-            name == "fleet_text_sharing_enabled"
-            and getattr(self, "fleet_text_sharing_enabled", False) is True
-        )
-        fanout_was_granted = (
-            name == "fleet_text_auto_fanout_enabled"
-            and getattr(self, "fleet_text_auto_fanout_enabled", False) is True
-        )
-        super().__setattr__(name, value)
-        if was_granted and not self.voice_vision_tools_enabled:
-            # Even an immediate re-enable is a NEW grant; old VLM evidence
-            # and in-flight plans must never regain the prior authorization.
-            self._camera_consent_generation += 1
-            for listener_ref in tuple(self._camera_revocation_listeners):
-                listener = listener_ref()
-                if listener is not None:
-                    listener(self)
-        elif (
-            name == "voice_vision_tools_enabled"
-            and self.voice_vision_tools_enabled
-            and not was_granted
+        if name == "fleet_social_min_interval_seconds" and (
+            type(value) is not int or not 30 <= value <= 3600
         ):
-            # Sent Opus text has a Mac monotonic timestamp. A late HTTP
-            # receipt from the revoked grant cannot enter this new context.
-            self._camera_consent_started_at = time.monotonic()
-        if memory_was_granted and not self.voice_memory_tools_enabled:
-            # Disabling memory access revokes outstanding asynchronous reads.
-            # The next opt-in is a new grant even without SQLite edits.
-            self._voice_memory_consent_generation += 1
-        elif (name == "voice_memory_tools_enabled"
-              and self.voice_memory_tools_enabled and not memory_was_granted):
-            self._voice_memory_consent_started_at = time.monotonic()
-        if room_was_granted and not self.room_station_context_enabled:
-            # Room-station text from a previous grant cannot be emitted by a
-            # late Ollama plan if the operator has already opted out.
-            self._room_station_consent_generation += 1
-            for listener_ref in tuple(self._room_revocation_listeners):
-                listener = listener_ref()
-                if listener is not None:
-                    listener(self)
-
-        if transcript_was_granted and not self.voice_transcript_memory_enabled:
-            # Immediate regrant does not revive an in-flight transcript write.
-            self._transcript_consent_generation += 1
-        elif (name == "voice_transcript_memory_enabled"
-              and self.voice_transcript_memory_enabled and not transcript_was_granted):
-            self._transcript_consent_started_at = time.monotonic()
-        if sharing_was_granted and not self.fleet_text_sharing_enabled:
-            # Peer relays and in-flight SQLite writes belong to the old grant.
-            self._fleet_sharing_consent_generation += 1
-        if social_was_granted and not self.fleet_social_autonomy_enabled:
-            # Revoking and regranting social autonomy must not revive queued dialogue.
-            self._fleet_social_autonomy_generation += 1
-        if fanout_was_granted and not self.fleet_text_auto_fanout_enabled:
-            # Selective-only mode retires an older automatic peer batch.
-            self._fleet_auto_fanout_consent_generation += 1
+            raise ValueError("fleet_social_min_interval_seconds must be an int in 30..3600")
+        camera_listeners: tuple[ReferenceType[Callable[[Settings], None]], ...] = ()
+        room_listeners: tuple[ReferenceType[Callable[[Settings], None]], ...] = ()
+        with self._ensure_consent_lock():
+            was_granted = (
+                name == "voice_vision_tools_enabled"
+                and getattr(self, "voice_vision_tools_enabled", False) is True
+            )
+            memory_was_granted = (
+                name == "voice_memory_tools_enabled"
+                and getattr(self, "voice_memory_tools_enabled", False) is True
+            )
+            social_was_granted = (
+                name == "fleet_social_autonomy_enabled"
+                and getattr(self, "fleet_social_autonomy_enabled", False) is True
+            )
+            room_was_granted = (
+                name == "room_station_context_enabled"
+                and getattr(self, "room_station_context_enabled", False) is True
+            )
+            transcript_was_granted = (
+                name == "voice_transcript_memory_enabled"
+                and getattr(self, "voice_transcript_memory_enabled", False) is True
+            )
+            sharing_was_granted = (
+                name == "fleet_text_sharing_enabled"
+                and getattr(self, "fleet_text_sharing_enabled", False) is True
+            )
+            fanout_was_granted = (
+                name == "fleet_text_auto_fanout_enabled"
+                and getattr(self, "fleet_text_auto_fanout_enabled", False) is True
+            )
+            super().__setattr__(name, value)
+            if was_granted and not self.voice_vision_tools_enabled:
+                self._camera_consent_generation += 1
+                camera_listeners = tuple(self._camera_revocation_listeners)
+            elif (
+                name == "voice_vision_tools_enabled"
+                and self.voice_vision_tools_enabled
+                and not was_granted
+            ):
+                self._camera_consent_started_at = time.monotonic()
+            if memory_was_granted and not self.voice_memory_tools_enabled:
+                self._voice_memory_consent_generation += 1
+            elif (name == "voice_memory_tools_enabled"
+                  and self.voice_memory_tools_enabled and not memory_was_granted):
+                self._voice_memory_consent_started_at = time.monotonic()
+            if room_was_granted and not self.room_station_context_enabled:
+                self._room_station_consent_generation += 1
+                room_listeners = tuple(self._room_revocation_listeners)
+            if transcript_was_granted and not self.voice_transcript_memory_enabled:
+                self._transcript_consent_generation += 1
+            elif (name == "voice_transcript_memory_enabled"
+                  and self.voice_transcript_memory_enabled and not transcript_was_granted):
+                self._transcript_consent_started_at = time.monotonic()
+            if sharing_was_granted and not self.fleet_text_sharing_enabled:
+                self._fleet_sharing_consent_generation += 1
+            if social_was_granted and not self.fleet_social_autonomy_enabled:
+                self._fleet_social_autonomy_generation += 1
+            if fanout_was_granted and not self.fleet_text_auto_fanout_enabled:
+                self._fleet_auto_fanout_consent_generation += 1
+        # Invoke revocation listeners outside _consent_lock to avoid deadlocks.
+        for listener_ref in camera_listeners:
+            listener = listener_ref()
+            if listener is not None:
+                listener(self)
+        for listener_ref in room_listeners:
+            listener = listener_ref()
+            if listener is not None:
+                listener(self)
 
     def register_camera_revocation(self, listener: Callable[[Settings], None]) -> None:
         """Keep a weak listener; the runtime owns its lifetime."""

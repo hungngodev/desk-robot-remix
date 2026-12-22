@@ -300,3 +300,30 @@ def test_invalid_cooldown_values_block_and_preserve_event_fences(value):
     entries[(None, "key", "0")] = value
     assert not event_window_has_capacity(entries, key, now=100.0, window=5.0)
     assert len(entries) == 64
+
+
+@pytest.mark.parametrize(
+    ("offered", "current", "expected_veto"),
+    [
+        (3, lambda: 3, False),
+        (3, lambda: 4, True),
+        (3, lambda: 2, True),
+        (3, None, True),
+        (None, lambda: 0, True),
+        (True, lambda: 1, True),
+        (-1, lambda: -1, True),
+    ],
+)
+def test_proactive_event_barrier_enforces_exact_nonnegative_turn_epoch(
+    offered, current, expected_veto,
+):
+    reason = receipt_veto(
+        offered_at=10.0,
+        now=10.1,
+        max_age=1.0,
+        quiet_changed_at=float("-inf"),
+        latest_human_turn=None,
+        offered_turn_epoch=offered,
+        current_turn_epoch=current,
+    )
+    assert (reason is not None) is expected_veto
