@@ -20,6 +20,7 @@ from .calibration import (
 )
 from .json_strict import loads_strict
 from .private_files import is_private_robot_id, replace_private_text
+from .sleep_clock import elapsed_with_sleep
 
 SIDE_NAMES = ("left", "right", "rear")
 
@@ -103,6 +104,7 @@ class SideRangeCalibration(BaseModel):
 @dataclass
 class Direction:
     previous_sample_at: float | None = None
+    previous_continuous_at: float | None = None
     previous_sample_ms: int | None = None
     initialized: bool = False
     near: bool = False
@@ -122,7 +124,8 @@ class SideRangeEvents:
 
     def observe(self, body: dict, *, now: float, near_mm: int,
                 require_hardware_identity: bool = False,
-                request_elapsed_ms: float = 0.0) -> list[tuple[str, int]]:
+                request_elapsed_ms: float = 0.0,
+                continuous_at: float | None = None) -> list[tuple[str, int]]:
         """Only transition far -> near after two genuinely new fresh samples.
 
         A range-age clock is WROOM local uptime; the Mac reconstructs a
@@ -244,17 +247,37 @@ class SideRangeEvents:
                         continue
                     # A short device delta does not prove continuous Mac observation.
                     # Cached replies never refresh previous_sample_at.
-                    if (delta > 2000 or (track.previous_sample_at is not None
-                                         and sample_at - track.previous_sample_at > 2.0)):
+                    if track.previous_sample_at is None:
+                        host_gap = 0.0
+                    elif track.previous_continuous_at is not None and continuous_at is not None:
+                        host_gap = elapsed_with_sleep(
+                            track.previous_sample_at,
+                            track.previous_continuous_at,
+                            now_monotonic=sample_at,
+                            now_continuous=continuous_at,
+                        )
+                    else:
+                        host_gap = sample_at - track.previous_sample_at
+                    if delta > 2000 or host_gap > 2.0:
                         self.directions[i] = track = Direction()
                 track.previous_sample_ms = stamp
             elif track.previous_sample_at is not None:
                 # Legacy/simulation data lacks WROOM acquisition identity.
-                if sample_at - track.previous_sample_at < 0.06:
+                if track.previous_continuous_at is not None and continuous_at is not None:
+                    host_gap = elapsed_with_sleep(
+                        track.previous_sample_at,
+                        track.previous_continuous_at,
+                        now_monotonic=sample_at,
+                        now_continuous=continuous_at,
+                    )
+                else:
+                    host_gap = sample_at - track.previous_sample_at
+                if host_gap < 0.06:
                     continue
-                if sample_at - track.previous_sample_at > 2.0:
+                if host_gap > 2.0:
                     self.directions[i] = track = Direction()
             track.previous_sample_at = sample_at
+            track.previous_continuous_at = continuous_at
             detected_near = distances[i] <= near_mm
             clearly_far = distances[i] >= near_mm + 60
             if not track.initialized:

@@ -556,8 +556,18 @@ class AttentionLedger:
                 burst is not None
                 and not first_after_boot
                 and burst["generation"] == state.generation
-                and 0 <= at - burst["first_at"] <= TOUCH_BURST_WINDOW_S
-                and at >= burst["last_at"]
+                and _within_window(
+                    burst["first_at"], burst.get("first_continuous_at"),
+                    at, cont_now, TOUCH_BURST_WINDOW_S,
+                )
+                and validate_elapsed_with_sleep(
+                    burst["last_at"],
+                    state.sensor_edge_cont_at.get(
+                        (burst["kind"], burst["last_at"], state.generation)
+                    ) if cont_now is not None else None,
+                    now_monotonic=at,
+                    now_continuous=cont_now,
+                )[1] is None
             ):
                 old_kind = burst["kind"]
                 representative = touch_burst_representative(old_kind, kind)
@@ -588,7 +598,9 @@ class AttentionLedger:
                 and not first_after_boot
                 and previous[2] == state.generation
                 and state.sensor_details.get(kind) == detail
-                and at - previous[1] < 2.0
+                and _age_seconds(
+                    previous[1], state.sensor_edge_cont_at.get(previous), at, cont_now,
+                ) < 2.0
                 and (kind != "safety_fault" or previous == state.sensor_edges[-1])):
             # Interleaved routine callbacks must not renew the same cue.
             # Preserve the existing adjacent-only fault debounce: an intervening
@@ -610,6 +622,7 @@ class AttentionLedger:
                 "kind": kind,
                 "counts": {kind: 1},
                 "first_at": at,
+                "first_continuous_at": cont_now,
                 "last_at": at,
                 "generation": state.generation,
             }
@@ -746,9 +759,13 @@ class AttentionLedger:
                 and sum(burst["counts"].values()) > 1
             ):
                 summary = touch_burst_summary(burst["counts"])
+                first_age = _age_seconds(
+                    burst["first_at"], burst.get("first_continuous_at"), now, cont_now,
+                )
+                first_age_text = f"{int(first_age)}" if math.isfinite(first_age) else "unknown"
                 description = (
                     f"WROOM {kind} burst ({summary[:48]}) "
-                    f"{int(now - burst['first_at'])}..{edge_age_s}s ago"
+                    f"{first_age_text}..{edge_age_s}s ago"
                 )
             elif kind in SOUND_EVENT_KINDS:
                 description = f"External sound report: {kind} {edge_age_s}s ago"

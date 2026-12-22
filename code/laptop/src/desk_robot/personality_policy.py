@@ -12,7 +12,12 @@ PersonalityProfile = Literal["balanced", "calm", "curious", "dramatic"]
 
 _POWER_TERM_RE = re.compile(
     r"\b(?:battery|batteries|charge|charged|charging|soc|cell|cells"
-    r"|fuel|voltage|voltages|power|gauge)\b",
+    r"|fuel|volt|volts|voltage|voltages|mv|millivolt|millivolts"
+    r"|power|gauge|juice|recharge|recharging|drained|discharged)\b",
+    re.IGNORECASE,
+)
+_POWER_PERCENT_SUFFIX_RE = re.compile(
+    r"\s*(?:left|remaining|full|empty)\b",
     re.IGNORECASE,
 )
 _QUALIFIED_BATTERY_CLAIM_RE = re.compile(
@@ -222,28 +227,85 @@ def proactive_battery_claim_violates_receipt(
         elif abs(val * 1000.0 - expected_mv) > 10.0:
             return True
 
-    percent_claims: list[tuple[float, bool]] = []
+    percent_claims: list[tuple[float | None, bool, bool]] = []
     for pattern in (_DIGIT_PERCENT_RE, _WORD_PERCENT_RE):
         for match in pattern.finditer(normalized):
+            explicit_humidity = bool(match.group(2))
+            power_context = (
+                has_power_term
+                or bool(voltage_claims)
+                or bool(_POWER_PERCENT_SUFFIX_RE.match(normalized, match.end()))
+            )
             value = _claim_number(match)
-            if value is None:
-                return True
-            percent_claims.append((value, bool(match.group(2))))
-    for val, explicit_humidity in percent_claims:
+            percent_claims.append((value, explicit_humidity, power_context))
+    for val, explicit_humidity, power_context in percent_claims:
+        if not explicit_humidity and not power_context:
+            continue
+        if val is None:
+            return True
         if not 0 <= val <= 100:
             return True
         if explicit_humidity:
             if expected_rh is None or abs(val - expected_rh) > 0.55:
                 return True
             continue
-        if (
-            not has_power_term
-            and expected_rh is not None
-            and abs(val - expected_rh) <= 0.55
-        ):
-            continue
         if expected_pct is None or abs(val - expected_pct) > 0.55:
             return True
+    return False
+
+
+_ACTION_CLAUSE_SPLIT_RE = re.compile(r"[.!?;,]+")
+_ACTION_GUARD_RE = re.compile(
+    r"\b(?:not|never|no|won't|will\s+not|cannot|can't|couldn't|wouldn't|shouldn't"
+    r"|don't|didn't|isn't|aren't|wasn't|weren't|before|without|instead\s+of"
+    r"|unable\s+to|waiting\s+(?:to|for|before|near)|ready\s+to|trying\s+to"
+    r"|want\s+to|plan(?:ning)?\s+to|hoping\s+to|might|may|could|would|should"
+    r"|paused|stopped|queued|running|failed|cancelled|if)\b",
+    re.IGNORECASE,
+)
+_UNVERIFIED_ACTION_PROGRESSIVE_RE = re.compile(
+    r"(?:^\s*|\b(?:i'?m|i\s+am|we'?re|we\s+are)\s+"
+    r"(?:(?:currently|now|carefully|slowly|quietly|gently|just)\s+)?)"
+    r"(?:stepping|walking|rolling|driving|backing|turning|rotating|moving|steering"
+    r"|scooting|creeping|navigating|approaching|returning|docking|undocking"
+    r"|grabbing|gripping|grasping|picking\s+up|lifting|lowering|putting\s+down"
+    r"|setting\s+down|placing|dropping|carrying|holding|reaching|pushing|pulling)\b",
+    re.IGNORECASE,
+)
+_UNVERIFIED_ACTION_COMPLETED_RE = re.compile(
+    r"(?:\b(?:i|we)\s+(?:just|already|successfully)?\s*"
+    r"|^\s*just\s+)"
+    r"(?:stepped|walked|rolled|drove|backed|turned|rotated|moved|navigated"
+    r"|arrived|reached|docked|undocked|grabbed|gripped|grasped|picked\s+up"
+    r"|lifted|lowered|put\s+down|set\s+down|placed|dropped|carried)\b",
+    re.IGNORECASE,
+)
+
+
+def proactive_unverified_action_claim(
+    text: str, *, has_verified_motion_receipt: bool = False,
+) -> bool:
+    """Reject first-person ongoing/completed physical-action claims without a verified receipt."""
+    if has_verified_motion_receipt:
+        return False
+    if not isinstance(text, str):
+        return True
+    normalized = " ".join(text.split())
+    if not normalized:
+        return False
+    for clause in _ACTION_CLAUSE_SPLIT_RE.split(normalized):
+        chunk = clause.strip()
+        if not chunk:
+            continue
+        match = (
+            _UNVERIFIED_ACTION_PROGRESSIVE_RE.search(chunk)
+            or _UNVERIFIED_ACTION_COMPLETED_RE.search(chunk)
+        )
+        if match is None:
+            continue
+        if _ACTION_GUARD_RE.search(chunk[:match.start()]):
+            continue
+        return True
     return False
 
 

@@ -4246,7 +4246,10 @@ async def test_hardware_aux_sensors_react_only_to_real_calibrated_edges(fleet, t
             "angles": {"raw": [nose, 0, 0], "present_mask": 1,
                        "valid_mask": 1, "magnet": [32, 0, 0],
                        "seq": [nose_seq, 0, 0], "age_ms": [10, 0, 0], "boot_id": 3},
-            "force": {"adc": [pressure, 0], "jaw_seq": 10, "valid": True, "calibrated": False, "boot_id": 3},
+            "force": {
+                "adc": [pressure, 0], "jaw_seq": 10, "valid": True, "calibrated": False,
+                "belly_valid": True, "belly_seq": nose_seq, "belly_age_ms": 10, "boot_id": 3,
+            },
             "climate": {"temp_centi": 2150, "rh_centi": 5000, "valid": True},
             "power": {"cell_mv": 3700, "soc_centi": soc, "bus_mv": 5100,
                       "shunt_uv": 5, "fuel_valid": True, "fuel_seq": fuel_seq, "fuel_age_ms": 10,
@@ -4352,13 +4355,14 @@ async def test_belly_squeeze_decoupled_from_jaw_clipping_staleness_and_recovery(
                 "jaw_valid": jaw_valid,
                 "valid": valid,
                 "calibrated": False,
+                "boot_id": 7,
             },
             "climate": {"temp_centi": 2150, "rh_centi": 5000, "valid": True},
             "power": {"cell_mv": 3900, "soc_centi": 8000, "bus_mv": 5100,
                       "shunt_uv": 5, "fuel_valid": True, "fuel_seq": 1,
                       "monitor_valid": True, "current_calibrated": False},
             "proximity": {"raw": 20, "valid": True, "gesture": 0,
-                          "gesture_events": 0, "physically_qualified": False},
+                          "gesture_events": 0, "physically_qualified": False, "boot_id": 7},
         }
 
     try:
@@ -4543,6 +4547,15 @@ async def test_optical_paw_requires_fresh_fifo_edges_and_measured_threshold(flee
         await observe(1, 30000)
         assert (state.last_paw_seq, state.last_paw_contact) == (1, True)
         assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 3
+        # uint32 rollover (0xffffffff -> 1) on the paw FIFO counter advances cleanly (#338).
+        await observe(0x7fffffff, 1000)
+        await observe(0xfffffffe, 1000)
+        await observe(0xffffffff, 1000)
+        await observe(1, 1000)
+        await observe(2, 30000)
+        await observe(3, 33000)
+        assert state.last_paw_seq == 3
+        assert sum(m.kind == "paw_contact" for m in memory.recent("robot-01")) == 4
         assert memory.count("robot-02") == 0
         assert not any("heartbeat" in m.summary.lower()
                        for m in memory.recent("robot-01"))
@@ -4653,7 +4666,8 @@ async def test_sht41_ambient_change_requires_fresh_distinct_samples(fleet, tmp_p
             "robot-01", 13, report(12, 2450, 5000, age=990),
             request_elapsed_ms=10,
         )
-        assert state.last_ambient_seq is None
+        assert state.last_ambient_seq == 11
+        assert state.ambient_baseline is None
         assert not any(m.kind == "ambient_shift" for m in memory.recent("robot-01"))
         await observe(20, 2200, 5000)  # environmental baseline only
         await observe(21, 2440, 5000)
@@ -12018,10 +12032,15 @@ async def test_pet_proactive_context_includes_habituation_and_active_navigation_
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     captured_histories: list[list[dict]] = []
 
+    replies = [
+        "Stepping carefully around the desk edge.",
+        "My navigate job is running, waiting near the desk edge.",
+    ]
+
     class CapturingChat:
         async def proactive_decision(self, history, *, tools=None):
             captured_histories.append(history)
-            return {"action": "speak", "text": "Stepping carefully around the desk edge."}
+            return {"action": "speak", "text": replies.pop(0)}
 
     speaker = SimulatedSpeaker()
     pet = PetController(
@@ -12054,7 +12073,19 @@ async def test_pet_proactive_context_includes_habituation_and_active_navigation_
         assert "navigate job is running" in user_prompt
         assert "Session habituation context:" in user_prompt
         assert "side_object=2" in user_prompt
-        assert speaker.spoken == [("robot-01", "Stepping carefully around the desk edge.")]
+        assert speaker.spoken == []
+        assert state.last_initiative_suppression == "unverified_physical_action_claim"
+        # Prospective/status wording without claiming completed motion is allowed.
+        pet._consider_speech(
+            "robot-01",
+            SceneChange("side_object", "A side obstacle or edge was detected again", 1.0),
+            93,
+            received_at=time.monotonic(),
+        )
+        await wait_for(lambda: pet._speech_task is None)
+        assert speaker.spoken == [
+            ("robot-01", "My navigate job is running, waiting near the desk edge."),
+        ]
     finally:
         state.enabled = False
         await pet.close()
@@ -14604,6 +14635,423 @@ async def test_proactive_speech_preserves_battery_and_memory_consent_gates(
         )
         assert state.last_initiative_suppression == "memory_consent_revoked"
         assert state.spoken == 0
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_same_clock_quiet_and_focus_aba_transitions_retire_stale_candidates(
+    fleet, tmp_path, monkeypatch,
+):
+    """#335: monotonic quiet_revision and deep_focus_revision block same-tick ABA."""
+    now = 500.0
+    clock = SimpleNamespace(monotonic=lambda: now, time=time.time)
+    monkeypatch.setattr("desk_robot.pet.time", clock)
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", lambda: now)
+
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    speaker = SimulatedSpeaker()
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), speaker, memory=memory),
+        memory, KeyScene(), speech_cooldown=0,
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    try:
+        q_rev = state.quiet_revision
+        f_rev = state.deep_focus_revision
+        await pet._enter_quiet("robot-01")
+        state.quiet = False
+        assert state.quiet_revision > q_rev
+        assert not pet._consider_speech(
+            "robot-01", SceneChange("touch_tap", "Tap before quiet", 1.0), 1,
+            received_at=now, received_continuous_at=now,
+            offered_quiet_revision=q_rev,
+        )
+        assert state.last_initiative_suppression == "quiet_transition_superseded_event"
+
+        await pet.set_deep_focus("robot-01", True)
+        await pet.set_deep_focus("robot-01", False)
+        assert state.deep_focus_revision > f_rev
+        assert not pet._consider_speech(
+            "robot-01", SceneChange("scene", "Desk changed", 0.98), 1,
+            camera_derived=True, received_at=now, received_continuous_at=now,
+            offered_deep_focus_revision=f_rev,
+        )
+        assert state.last_initiative_suppression == "deep_focus_active"
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_observe_sound_event_rejects_bad_timestamps_before_mutation_and_honors_store_false(
+    fleet, tmp_path, monkeypatch,
+):
+    """#345: stale/future/out-of-order sound reports never mutate state or persist."""
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), max_observation_age=5.0,
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    now = time.monotonic()
+    try:
+        assert not await pet.observe_sound_event(
+            "robot-01", "sound_clap", description="stale", received_at=now - 10.0,
+        )
+        assert not await pet.observe_sound_event(
+            "robot-01", "sound_clap", description="future", received_at=now + 5.0,
+        )
+        assert state.events == 0 and state.last_event is None and memory.count("robot-01") == 0
+
+        async def reject_store(*_args, **_kwargs):
+            return None
+
+        monkeypatch.setattr(pet, "_store_observation", reject_store)
+        assert not await pet.observe_sound_event(
+            "robot-01", "sound_clap", description="fresh", received_at=now - 0.5,
+        )
+        assert state.last_initiative_suppression == "observation_not_stored"
+        assert not await pet.observe_sound_event(
+            "robot-01", "sound_clap", description="out_of_order", received_at=now - 1.0,
+        )
+        assert state.events == 1 and state.last_event == "fresh"
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_consider_speech_preserves_vision_epoch_across_direct_look_preemption(
+    fleet, tmp_path,
+):
+    """#353: a direct-look preemption between handoff and _consider_speech suppresses speech."""
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), speech_cooldown=0,
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    try:
+        epoch = pet._vision_preemption_epoch
+        pet.preempt_background_vision()
+        assert not pet._consider_speech(
+            "robot-01", SceneChange("scene", "A lamp moved", 0.99), 1,
+            camera_derived=True, received_at=time.monotonic(), vision_epoch=epoch,
+        )
+        assert state.last_initiative_suppression == "direct_vision_preempted"
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_passive_proactive_candidate_suppressed_when_coordinator_jobs_change(
+    fleet, tmp_path,
+):
+    """#354: passive P3 speech is fenced against coordinator job transitions mid-reasoning."""
+    from desk_robot.controller import Job
+
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    speaker = SimulatedSpeaker()
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), speaker, memory=memory),
+        memory, KeyScene(), speech_cooldown=0,
+    )
+    pet.coordinator_jobs = {}
+    pet.set_voice_monitor_ready(True)
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    try:
+        prior_jobs = pet._coordinator_jobs_snapshot("robot-01")
+        pet.coordinator_jobs = {"j1": Job("j1", "robot-01", "navigate", state="running")}
+        assert pet._validate_proactive_candidate_before_tts(
+            "robot-01", state, "Quiet desk today.",
+            change=SceneChange("scene", "Quiet desk", 0.99),
+            generation=1, offered_at=time.monotonic(), offered_job_revision=prior_jobs,
+            recent_memory=[],
+            grants=pet._capture_proactive_grants("robot-01", camera_consent_generation=None),
+            private_memory_allowed=False, live_context_used=False, room_context_used=False,
+            camera_derived=False, camera_generation=None, camera_context_generation=None,
+            non_focus_exempt=True, newer_human_turn=lambda: False,
+        ) is None
+        assert state.last_initiative_suppression == "coordinator_job_changed"
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_proactive_chat_decision_shares_retirement_tracked_admission(fleet, tmp_path):
+    """#387: unsettled timed-out proactive chat call blocks a second call until settled."""
+    from desk_robot.vision_admission import VisionCallAdmission
+
+    release = asyncio.Event()
+    calls = 0
+
+    async def hung_chat():
+        nonlocal calls
+        calls += 1
+        try:
+            await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            await release.wait()
+            raise
+
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), max_observation_age=0.05,
+    )
+    pet._vision_admission = VisionCallAdmission()
+    try:
+        now = time.monotonic()
+        assert await pet._timely_proactive_model(hung_chat, offered_at=now) is None
+        assert len(pet._vision_admission.active()) == 1
+        assert await pet._timely_proactive_model(hung_chat, offered_at=time.monotonic()) is None
+        assert calls == 1
+        release.set()
+        await wait_for(lambda: not pet._vision_admission.active())
+    finally:
+        release.set()
+        await pet.close()
+
+
+async def test_remember_touch_splits_burst_on_sleep_and_forwards_continuous_at(fleet, tmp_path):
+    """#434/#440/#450: _remember_touch uses continuous clock and forwards it to attention."""
+    from desk_robot.attention import AttentionLedger
+
+    ids = [r.id for r in fleet.robots]
+    memory = MemoryStore(tmp_path, ids)
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(),
+    )
+    ledger = AttentionLedger(ids)
+    pet.attention = ledger
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    now = time.monotonic() - 1.0
+    ledger.begin_topic("robot-01", "Talking", now - 0.5, continuous_at=100.0)
+    try:
+        await pet._remember_touch(
+            "robot-01", 1, "touch_tap", "Tap one",
+            received_at=now, received_continuous_at=100.5,
+        )
+        assert ledger._state("robot-01").touch_burst["first_continuous_at"] == 100.5
+        # Host sleeps 2s while awake monotonic advances only 0.1s -> burst must split.
+        await pet._remember_touch(
+            "robot-01", 1, "touch_tap", "Tap two",
+            received_at=now + 0.1, received_continuous_at=102.5,
+        )
+        assert state.touch_burst_counts == {"touch_tap": 1}
+        assert ledger._state("robot-01").touch_burst["first_continuous_at"] == 102.5
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_unreachable_belly_threshold_above_3v3_rail_never_emits_squeeze(fleet, tmp_path):
+    """#761: squeeze_raw_threshold >= 26400 (3.3 V / 125 uV) is rejected."""
+    fleet.mode = "hardware"
+    fleet.robots[0].squeeze_raw_threshold = 26400
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(),
+    )
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+
+    def pkt(adc, seq):
+        return {
+            "robot_id": "robot-01",
+            "pulse": {"present": False, "valid": False, "part_id": 0,
+                      "red": 0, "ir": 0, "age_ms": 0, "bpm": None, "medical": False},
+            "angles": {"raw": [0, 0, 0], "present_mask": 0, "valid_mask": 0,
+                       "magnet": [0, 0, 0], "seq": [0, 0, 0], "age_ms": [0, 0, 0]},
+            "force": {"adc": [adc, 0], "jaw_seq": 1, "belly_seq": seq,
+                      "belly_age_ms": 10, "belly_valid": True, "valid": True,
+                      "calibrated": False, "boot_id": 9},
+            "climate": {"temp_centi": 2150, "rh_centi": 5000, "valid": True},
+            "power": {"cell_mv": 3900, "soc_centi": 8000, "bus_mv": 5100, "shunt_uv": 5,
+                      "fuel_valid": True, "fuel_seq": 1, "monitor_valid": True,
+                      "current_calibrated": False},
+            "proximity": {"raw": 20, "valid": True, "gesture": 0, "gesture_events": 0,
+                          "physically_qualified": False, "boot_id": 9},
+        }
+
+    try:
+        await pet._observe_aux("robot-01", 1, pkt(100, 1))
+        await pet._observe_aux("robot-01", 1, pkt(27000, 2))
+        assert state.last_force_squeeze is None
+        assert not any(m.kind == "squeeze" for m in memory.recent("robot-01"))
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_older_safety_fault_cannot_overwrite_newer_fault_record(fleet, tmp_path):
+    """#957: last_safety_fault/ready/received_at update coherently on non-stale receipts."""
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(),
+    )
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    now = time.monotonic()
+    try:
+        await pet._observe_body_safety("robot-01", 1, {
+            "safety": {"required": True, "ready": False, "fault": "tilt_cutoff"},
+        }, received_at=now)
+        await pet._observe_body_safety("robot-01", 1, {
+            "safety": {"required": True, "ready": False, "fault": "floor_out_of_range"},
+        }, received_at=now - 1.0)
+        assert state.last_safety_fault == "tilt_cutoff"
+        assert state.last_safety_received_at == now
+        assert state.last_safety_ready is False
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_observe_side_ranges_forwards_continuous_clock_to_tracker_and_notify(
+    fleet, tmp_path, monkeypatch,
+):
+    """#1093: _observe_side_ranges threads paired continuous clock to observe and _notify_sensor."""
+    from unittest.mock import Mock
+
+    from desk_robot.side_ranging import SideRangeCalibration
+
+    fleet.mode = "hardware"
+    side_cal = tmp_path / "side_robot_01.json"
+    SideRangeCalibration.model_validate({
+        "measured": True, "robot_id": "robot-01",
+        "side_near_threshold_mm": 180, "expires_at": "2099-01-01T00:00:00Z",
+    }).save(side_cal)
+    fleet.robots[0].side_near_threshold_mm = 180
+    fleet.robots[0].side_calibration = side_cal
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(),
+    )
+    state = pet.states["robot-01"]
+    state.enabled, state.quiet, state.generation = True, True, 1
+    spy = Mock(wraps=pet._notify_sensor)
+    monkeypatch.setattr(pet, "_notify_sensor", spy)
+
+    def frame(mm, stamp):
+        return {
+            "side_ranges": {
+                "mm": [mm, 600, 600], "age_ms": [20, 20, 20], "present_mask": 7,
+                "valid_mask": 7, "motion_certified": False,
+                "sample_ms": [stamp] * 3, "boot_id": 42,
+            },
+            "imu": {"boot_id": 42},
+        }
+
+    try:
+        t0 = time.monotonic()
+        await pet._observe_side_ranges(
+            "robot-01", 1, frame(600, 100), received_at=t0, received_continuous_at=100.0,
+        )
+        await pet._observe_side_ranges(
+            "robot-01", 1, frame(90, 200), received_at=t0 + 0.1, received_continuous_at=100.1,
+        )
+        # 3s suspend between sample 2 and 3 resets votes -> second near stays a baseline.
+        await pet._observe_side_ranges(
+            "robot-01", 1, frame(90, 300), received_at=t0 + 0.2, received_continuous_at=103.1,
+        )
+        spy.assert_not_called()
+        # Two far samples rearm, then two continuous near samples emit with continuous_at.
+        await pet._observe_side_ranges(
+            "robot-01", 1, frame(600, 400), received_at=t0 + 0.3, received_continuous_at=103.2,
+        )
+        await pet._observe_side_ranges(
+            "robot-01", 1, frame(600, 500), received_at=t0 + 0.4, received_continuous_at=103.3,
+        )
+        await pet._observe_side_ranges(
+            "robot-01", 1, frame(90, 600), received_at=t0 + 0.5, received_continuous_at=103.4,
+        )
+        await pet._observe_side_ranges(
+            "robot-01", 1, frame(90, 700), received_at=t0 + 0.6, received_continuous_at=103.5,
+        )
+        assert spy.call_args.kwargs["received_continuous_at"] == 103.5
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_timed_quiet_suppresses_unsolicited_speech_without_clearing_manual_quiet(
+    fleet, tmp_path,
+):
+    """#1245 (pet-side): conversation.timed_quiet_active gates unsolicited output cleanly."""
+    active = True
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    conv = Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory)
+    conv.timed_quiet_active = lambda: active
+    pet = PetController(fleet, {}, conv, memory, KeyScene(), speech_cooldown=0)
+    pet.set_voice_monitor_ready(True)
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    try:
+        assert pet.is_quiet("robot-01") is True
+        assert state.quiet is False
+        assert not pet._consider_speech(
+            "robot-01", SceneChange("touch_tap", "Tap during timed quiet", 1.0), 1,
+        )
+        assert state.last_initiative_gate_reason == "timed_quiet_active"
+        active = False
+        assert pet.is_quiet("robot-01") is False
+        assert pet._consider_speech(
+            "robot-01", SceneChange("touch_tap", "Tap after expiry", 1.0), 1,
+        )
+        await wait_for(lambda: pet._speech_task is None)
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
+async def test_camera_object_removal_closes_habituation_episode_for_fresh_return(fleet, tmp_path):
+    """#1276: key disappearance closes arrival habituation while repeat sightings stay deduplicated."""
+    memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
+    pet = PetController(
+        fleet, {}, Conversation(fleet, GroundedChat(), SimulatedSpeaker(), memory=memory),
+        memory, KeyScene(), speech_cooldown=0, group_window=0.01,
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states["robot-01"]
+    state.enabled, state.generation = True, 1
+    try:
+        assert pet._consider_speech(
+            "robot-01", SceneChange("key", "A silver key is on the desk", 0.95), 1,
+            camera_derived=True, camera_generation=None,
+        )
+        await wait_for(lambda: pet._speech_task is None)
+        assert not pet._consider_speech(
+            "robot-01", SceneChange("key", "A silver key is on the desk", 0.95), 1,
+            camera_derived=True, camera_generation=None,
+        )
+        assert state.last_initiative_suppression == "repeated_camera_scene"
+        assert pet._consider_speech(
+            "robot-01", SceneChange("key", "The silver key disappeared from the desk", 0.95), 1,
+            camera_derived=True, camera_generation=None,
+        )
+        await wait_for(lambda: pet._speech_task is None)
+        assert pet._consider_speech(
+            "robot-01", SceneChange("key", "A silver key is on the desk", 0.95), 1,
+            camera_derived=True, camera_generation=None,
+        )
+        await wait_for(lambda: pet._speech_task is None)
     finally:
         state.enabled = False
         await pet.close()

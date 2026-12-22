@@ -31,6 +31,14 @@ class HabituationWindow(Generic[K]):
         self._entries.clear()
         self._epoch = None
 
+    def close(self, key: K) -> None:
+        """Close an active episode (e.g. observed object removal) so a return is fresh."""
+        self._entries.pop(key, None)
+
+    def keys(self) -> tuple[K, ...]:
+        """Return currently tracked episode keys."""
+        return tuple(self._entries)
+
     def begin_epoch(self, epoch: tuple[int, int | None]) -> None:
         if self._epoch != epoch:
             self.reset()

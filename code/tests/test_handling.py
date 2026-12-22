@@ -1585,3 +1585,90 @@ def test_sensor_gap_retires_pose_before_gesture_even_if_host_callbacks_are_close
         shake = sample(acc=(0, 0, 26000), gyro=(16500, 0, 0), sample_ms=stamp)
         assert qualified(gate, shake, 102, new_sample=False) == ()
     assert gate.reference is None
+
+
+def test_boot_low_g_high_water_bounded_across_session_restarts_and_preserves_fence():
+    gate = HandlingGate()
+    for boot in range(1, 51):
+        start = 100.0 + boot * 2.0
+        for i in range(8):
+            assert qualified(
+                gate, sample(boot_id=boot, sample_ms=100 + i * 100), start + i * 0.1,
+            ) == ()
+        assert qualified(gate, _mpu_native_low_g(boot, boot_id=boot), 102.0 + boot * 2.0) == ()
+        gate.reset()
+        assert len(gate._boot_low_g_high_water) <= 16
+    # Latest boot retains monotonic high-water protection across session reset.
+    assert qualified(gate, _mpu_native_low_g(49, boot_id=50), 210.0) == ()
+    assert gate.startup_samples == []
+    assert gate.last_low_g_seq is None
+
+
+def test_boot_transition_with_older_host_callback_preserves_last_at_clock():
+    gate = HandlingGate()
+    calibrated(gate, 100.0)
+    previous_at = gate.last_at
+    gate.last_shake = previous_at
+    assert qualified(
+        gate, sample(boot_id=2, sample_ms=1), previous_at - 0.5, new_sample=False,
+    ) == ()
+    assert gate.reference is None
+    assert gate.last_boot_id == 2
+    assert 1 in gate.retired_boot_ids
+    assert gate.last_at == previous_at
+    assert gate.last_shake == previous_at
+
+
+def test_rfc1982_uint32_wrap_beyond_narrow_window_and_half_range_ambiguity():
+    gate = HandlingGate()
+    for i in range(8):
+        assert qualified(
+            gate, sample(sample_ms=0xfffe0000 + i * 50), 100.0 + i * 0.05, new_sample=False,
+        ) == ()
+    assert gate.reference is not None
+    previous_at = gate.last_at
+    # Wrap beyond the old 0xffff0000..0xffff narrow window advances and revokes pose.
+    assert qualified(
+        gate, sample(sample_ms=0x00020000), previous_at + 0.05, new_sample=False,
+    ) == ()
+    assert gate.reference is None
+    assert gate.last_sample_ms == 0x00020000
+    assert gate.last_at == previous_at + 0.05
+    # Exact half-range delta (0x80000000) is ambiguous under RFC 1982 and rejected.
+    assert qualified(
+        gate, sample(sample_ms=0x80020000), previous_at + 0.1, new_sample=False,
+    ) == ()
+    assert gate.last_sample_ms == 0x00020000
+
+
+def test_multiple_disabled_reboots_recover_without_lockout_and_fail_closed_at_cap():
+    gate = HandlingGate()
+    calibrated(gate, 100.0)
+    assert gate.observe(sample(boot_id=2, sample_ms=10), 102.0, hardware=False) == ()
+    assert gate.observe(sample(boot_id=3, sample_ms=20), 102.1, hardware=False) == ()
+    assert not gate.disabled_requalification_required
+    # Pre-disabled boot 1, superseded disabled boot 2, and cached boot 3 sample stay blocked.
+    assert qualified(gate, sample(boot_id=1, sample_ms=999999), 102.2, new_sample=False) == ()
+    assert qualified(gate, sample(boot_id=2, sample_ms=11), 102.3, new_sample=False) == ()
+    assert qualified(gate, sample(boot_id=3, sample_ms=20), 102.4, new_sample=False) == ()
+    # Fresh samples on boot 3 recover cleanly without silent lockout.
+    for i in range(8):
+        assert qualified(
+            gate, sample(boot_id=3, sample_ms=21 + i), 102.5 + i * 0.1, new_sample=False,
+        ) == ()
+    assert gate.reference is not None
+    assert gate.last_boot_id == 3
+
+    # Exceeding the bounded disabled-reboot history fails closed until explicit reset().
+    for boot in range(4, 24):
+        gate.observe(sample(boot_id=boot, sample_ms=10), 110.0 + boot * 0.1, hardware=False)
+    assert gate.disabled_requalification_required is True
+    assert qualified(gate, sample(boot_id=23, sample_ms=11), 120.0, new_sample=False) == ()
+    assert gate.reference is None
+    gate.reset()
+    assert gate.disabled_requalification_required is False
+    for i in range(8):
+        assert qualified(
+            gate, sample(boot_id=23, sample_ms=100 + i * 100), 121.0 + i * 0.1,
+        ) == ()
+    assert gate.reference is not None
