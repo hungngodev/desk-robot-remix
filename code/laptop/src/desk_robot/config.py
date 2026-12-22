@@ -87,6 +87,56 @@ def _require_boolean_assignment(model: BaseModel, name: str, value: object) -> N
         raise ValueError(f"{name} must be a boolean")
 
 
+class BellySqueezeCommissioning(BaseModel):
+    """Disarmed no-motion AIN0 divider commissioning bounds (never Newtons)."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
+    unloaded_min_raw: int = Field(strict=True, ge=0, le=26399)
+    unloaded_max_raw: int = Field(strict=True, ge=0, le=26399)
+    squeezed_min_raw: int = Field(strict=True, ge=0, le=26399)
+    squeezed_max_raw: int = Field(strict=True, ge=0, le=26399)
+    polarity: Literal[1, -1]
+    max_noise_spread_raw: int = Field(strict=True, ge=1, le=2000)
+    fitted_span_min_raw: int = Field(strict=True, ge=0, le=26399)
+    fitted_span_max_raw: int = Field(strict=True, ge=1, le=26399)
+
+    @model_validator(mode="after")
+    def _validate_bands(self) -> BellySqueezeCommissioning:
+        if self.unloaded_min_raw > self.unloaded_max_raw:
+            raise ValueError("unloaded_min_raw must not exceed unloaded_max_raw")
+        if self.squeezed_min_raw > self.squeezed_max_raw:
+            raise ValueError("squeezed_min_raw must not exceed squeezed_max_raw")
+        if self.unloaded_max_raw - self.unloaded_min_raw > self.max_noise_spread_raw:
+            raise ValueError("Unloaded AIN0 spread exceeds max_noise_spread_raw")
+        if self.squeezed_max_raw - self.squeezed_min_raw > self.max_noise_spread_raw:
+            raise ValueError("Squeezed AIN0 spread exceeds max_noise_spread_raw")
+        if self.fitted_span_min_raw >= self.fitted_span_max_raw:
+            raise ValueError("fitted_span_min_raw must be below fitted_span_max_raw")
+        low = min(self.unloaded_min_raw, self.squeezed_min_raw)
+        high = max(self.unloaded_max_raw, self.squeezed_max_raw)
+        if low < self.fitted_span_min_raw or high > self.fitted_span_max_raw:
+            raise ValueError("Commissioning bands must lie inside fitted AIN0 span")
+        gap = (
+            self.squeezed_min_raw - self.unloaded_max_raw
+            if self.polarity == 1
+            else self.unloaded_min_raw - self.squeezed_max_raw
+        )
+        if gap <= 0 or gap < self.max_noise_spread_raw:
+            raise ValueError("AIN0 unloaded and squeezed bands must separate by noise spread")
+        return self
+
+    def threshold_allowed(self, threshold: int) -> bool:
+        """True only when threshold sits inside the fitted span and polarity gap."""
+        if (
+            type(threshold) is not int
+            or not self.fitted_span_min_raw <= threshold <= self.fitted_span_max_raw
+        ):
+            return False
+        if self.polarity == 1:
+            return self.unloaded_max_raw < threshold <= self.squeezed_min_raw
+        return self.squeezed_max_raw <= threshold < self.unloaded_min_raw
+
+
 class RobotConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     _motion_toggle_generation: int = PrivateAttr(default=0)
@@ -106,6 +156,7 @@ class RobotConfig(BaseModel):
     nose_twist_threshold_counts: int | None = Field(default=None, strict=True, ge=80, le=1800)
     # AIN0 3.3 V divider rail is ~26400 counts at 125 uV/count.
     squeeze_raw_threshold: int | None = Field(default=None, strict=True, ge=100, le=26399)
+    squeeze_raw_commissioning: BellySqueezeCommissioning | None = None
     proximity_near_raw_threshold: int | None = Field(default=None, strict=True, ge=25, le=245)
     battery_low_percent: int = Field(default=20, strict=True, ge=5, le=40)
     # An actual measured optical contact threshold, NOT a heart-rate model.
@@ -163,6 +214,15 @@ class RobotConfig(BaseModel):
             )
         if self.dock_turn_sign == 0 or self.dock_forward_sign == 0:
             raise ValueError("Dock movement polarity cannot be zero")
+        if self.squeeze_raw_threshold is not None:
+            if self.squeeze_raw_commissioning is None:
+                raise ValueError(
+                    "squeeze_raw_threshold requires squeeze_raw_commissioning evidence"
+                )
+            if not self.squeeze_raw_commissioning.threshold_allowed(self.squeeze_raw_threshold):
+                raise ValueError(
+                    "squeeze_raw_threshold must sit inside the fitted AIN0 commissioning gap"
+                )
         try:
             u = urlparse(self.head_url)
             port = u.port

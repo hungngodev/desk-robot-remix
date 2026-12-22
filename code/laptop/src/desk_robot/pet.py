@@ -254,9 +254,11 @@ def _belly_pressure_transition(
     adc_value: int,
     threshold: int,
     previous_squeeze: bool | None,
+    *,
+    polarity: Literal[1, -1] = 1,
 ) -> tuple[bool, SceneChange | None]:
-    """Compute pure belly-pressure rising-edge state transition and event."""
-    squeezed = adc_value >= threshold
+    """Compute pure belly-pressure edge transition using commissioned divider polarity."""
+    squeezed = adc_value >= threshold if polarity == 1 else adc_value <= threshold
     event = (
         SceneChange(
             "squeeze", "Someone pressed my calibrated pressure pad", 1.0,
@@ -1204,7 +1206,7 @@ class PetController:
     def _bid_fence_valid(self, robot_id: str, bid_id: str) -> bool:
         state = self.states[robot_id]
         if (self._closed or not state.enabled or state.quiet or state.deep_focus
-                or self._quiet_hours_active() or self._timed_quiet_active()):
+                or self._quiet_hours_active() or self._timed_quiet_active(robot_id)):
             return False
         if not self.voice_monitor_ready:
             return False
@@ -1399,16 +1401,16 @@ class PetController:
                 state.quiet_revision += 1
         return active
 
-    def _timed_quiet_active(self) -> bool:
+    def _timed_quiet_active(self, robot_id: str) -> bool:
         check = getattr(getattr(self, "conversation", None), "timed_quiet_active", None)
-        return bool(callable(check) and check())
+        return bool(callable(check) and check(robot_id))
 
     def _coordinator_jobs_snapshot(self, robot_id: str) -> tuple[tuple[str, str, str], ...]:
         jobs = getattr(self, "coordinator_jobs", None)
         if not isinstance(jobs, Mapping):
             return ()
         return tuple(sorted(
-            (str(getattr(job, "id", key)), str(getattr(job, "job_type", "")), str(state))
+            (str(getattr(job, "id", key)), str(getattr(job, "kind", "")), str(state))
             for key, job in jobs.items()
             if getattr(job, "robot_id", None) == robot_id
             and (state := getattr(job, "state", None)) in {"queued", "running"}
@@ -1416,7 +1418,7 @@ class PetController:
 
     def is_quiet(self, robot_id: str) -> bool:
         state = self.states[robot_id]
-        return self._quiet_hours_active() or self._timed_quiet_active() or state.quiet
+        return self._quiet_hours_active() or self._timed_quiet_active(robot_id) or state.quiet
 
     def status(self, robot_id: str) -> PetStatus:
         state = self.states[robot_id]
@@ -1424,7 +1426,7 @@ class PetController:
         return {
             "robot_id": robot_id,
             "enabled": state.enabled,
-            "quiet": state.quiet or scheduled_quiet or self._timed_quiet_active(),
+            "quiet": state.quiet or scheduled_quiet or self._timed_quiet_active(robot_id),
             "manual_quiet": state.quiet,
             "quiet_hours_active": scheduled_quiet,
             "deep_focus": state.deep_focus,
@@ -3096,8 +3098,11 @@ class PetController:
             "age_ms": belly_age,
         }
         belly_threshold = robot.squeeze_raw_threshold
+        commissioning = robot.squeeze_raw_commissioning
         if (belly_threshold is not None
+                and commissioning is not None
                 and 100 <= belly_threshold < _ADS1115_3V3_RAIL_COUNTS
+                and commissioning.threshold_allowed(belly_threshold)
                 and aux_boot is not None
                 and fresh_aux_acquisition(
                     belly_reading, previous_seq=None, max_age_ms=500,
@@ -3118,6 +3123,7 @@ class PetController:
                     force["adc"][0],
                     belly_threshold,
                     state.last_force_squeeze,
+                    polarity=commissioning.polarity,
                 )
                 if squeeze_event is not None:
                     changes.append(squeeze_event)
@@ -4813,7 +4819,7 @@ class PetController:
             )
         )
         state.personality_wait_anchor = result.personality_wait_anchor
-        if result.reason is None and self._timed_quiet_active():
+        if result.reason is None and self._timed_quiet_active(robot_id):
             return "timed_quiet_active"
         return result.reason
 
@@ -5126,7 +5132,7 @@ class PetController:
             local_quiet=getattr(state, "quiet", False), scheduled_quiet=scheduled_quiet,
             human_active=lambda: self._human_active_in_fleet(now),
         )
-        if quiet_reason is None and self._timed_quiet_active():
+        if quiet_reason is None and self._timed_quiet_active(robot_id):
             quiet_reason = "timed_quiet_active"
         battery_reason = (
             "battery_warning_cooldown"
@@ -7084,7 +7090,7 @@ class PetController:
         """Return pre-context suppression reason if quiet, focus, or camera already changed."""
         if self._quiet_hours_active():
             return "scheduled_quiet_hours"
-        if self._timed_quiet_active():
+        if self._timed_quiet_active(robot_id):
             return "timed_quiet_active"
         if (offered_at < state.quiet_changed_at
                 or (offered_quiet_revision is not None
