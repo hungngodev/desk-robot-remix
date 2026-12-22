@@ -19,7 +19,13 @@ import pytest
 from desk_robot.api import create_app
 from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation, OllamaChat
-from desk_robot.memory import CoreFact, MemoryStore, match_curated_fact, yesterday_local_window
+from desk_robot.memory import (
+    CoreFact,
+    Memory,
+    MemoryStore,
+    match_curated_fact,
+    yesterday_local_window,
+)
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.object_search import SearchViewpoint
 from desk_robot.object_targets import ObjectEvidence
@@ -1273,6 +1279,45 @@ async def test_recall_omits_whole_cards_under_escaped_budget(settings, tmp_path)
         assert recall["selected_core_fact"]["value"] == "ừ" * 200 and not recall["episodes"]
     finally:
         await pet.close()
+
+
+@pytest.mark.parametrize(("compact", "fact", "expected", "keep_fact"), [
+    (True, None, ["short"], False),
+    (False, None, None, False),
+    (True, "brass", ["short"], True),
+    (True, "ừ" * 200, [], True),
+    (True, "🎵" * 200, ["short"], False),
+])
+async def test_recall_skips_oversized_ranked_episode(compact, fact, expected, keep_fact):
+    robot = "pet1"
+    now = time.time()
+    rows = [Memory(robot, "long", robot, True, "scene", "Whistle " + "ừ" * 240, now, 1)]
+    if compact:
+        rows.append(Memory(robot, "short", robot, True, "scene", "Whistle at desk", now, 1))
+    facts = [CoreFact(robot, "whistle", fact, now)] if fact is not None else []
+
+    async def read(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    owner = SimpleNamespace(
+        memory=SimpleNamespace(
+            search=lambda *_args, **_kwargs: rows,
+            core_facts=lambda *_args, **_kwargs: facts,
+        ),
+        conversation=SimpleNamespace(_private_memory_generation={}, _run_tracked_memory_read=read),
+    )
+    if expected is None:
+        with pytest.raises(RuntimeError, match="No bounded authenticated tool evidence"):
+            await proactive_memory_recall_receipt(owner, robot, "whistle")
+        return
+
+    data = (await proactive_memory_recall_receipt(owner, robot, "whistle"))["data"]
+    recall = data["memory_recall"]
+    assert recall["matched"] and recall["partial_recall"]
+    assert [row["event_id"] for row in recall["episodes"]] == expected
+    kept_fact = {"slot": "whistle", "value": fact} if keep_fact else None
+    assert recall["selected_core_fact"] == kept_fact
+    assert len(json.dumps(data, ensure_ascii=True, separators=(",", ":"))) <= 1400
 
 
 @pytest.mark.parametrize("retire", ["none", "memory", "camera", "repeat", "third"])
