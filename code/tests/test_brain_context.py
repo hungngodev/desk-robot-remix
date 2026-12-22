@@ -1339,6 +1339,44 @@ def test_two_asr_chunks_within_one_voice_turn_remain_available():
     assert "Earlier model ASR guess" in result
 
 
+@pytest.mark.parametrize("case", ["short", "at_cap", "clipped"])
+def test_asr_context_marks_only_clipped_evidence(monkeypatch, case):
+    from desk_robot.brain_context import requested_tool_kinds
+
+    earlier = "Please remember the brass key beside my yellow notebook, Mây. Thanks a lot!"
+    latest = (
+        "Can you remind me what I said earlier about moving the keys from the tray "
+        "by the window to the blue book?"
+    )
+    assert len(earlier) == 75 and len(latest) == 105
+    if case == "short":
+        earlier, latest = earlier[:-1], latest[:-1]
+    clipped = case == "clipped"
+    extension = " Actually, I meant the bus pass." if clipped else ""
+    full_lines = [latest + extension, earlier + extension]
+    received = []
+
+    def capture_requests(lines):
+        received.extend(lines)
+        return requested_tool_kinds(lines)
+
+    monkeypatch.setattr("desk_robot.brain_context.requested_tool_kinds", capture_requests)
+    timeline = [
+        {"channel": "human_voice", "kind": "voice_start"},
+        {"channel": "human_transcript", "kind": "model_asr_completed", "content": full_lines[1]},
+        {"channel": "human_transcript", "kind": "model_asr_completed", "content": full_lines[0]},
+    ]
+
+    result = compose_brain_context([], [], timeline).interaction
+    assert received == full_lines
+    assert len(result) <= 400
+    expected_latest = latest[:-1] + "…" if clipped else latest
+    expected_earlier = earlier[:-1] + "…" if clipped else earlier
+    assert "Recent model ASR guess, not a verified command: " + expected_latest in result
+    assert "Earlier model ASR guess, not verified: " + expected_earlier in result
+    assert result.count("…") == (2 if clipped else 0)
+
+
 def test_new_voice_without_completed_asr_cannot_reuse_prior_question():
     # A fresh VAD may arrive before its ASR. Old completed words belong to
     # the previous human turn and must not enter the new prompt.
