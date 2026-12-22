@@ -482,7 +482,7 @@ async def test_pet_proactive_model_and_tts_gate_expire_after_sleep(
             asyncio.get_running_loop().call_soon(wake)
         result = await pet._timely_proactive_model(
             ok_call, offered_at=100.0, offered_continuous_at=100.0,
-            room_current=room_current if wake_in_room_check else None,
+            sources_current=room_current if wake_in_room_check else None,
         )
         fresh = 0 <= elapsed < pet.max_observation_age
         assert starts == ([100.0, resumed_at] if fresh else [100.0])
