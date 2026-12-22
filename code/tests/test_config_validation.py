@@ -474,3 +474,16 @@ def test_camera_revocation_listener_runs_outside_consent_lock(tmp_path):
     assert worker_acquired == [True]
     assert settings.voice_memory_tools_enabled is True
     assert len(seen) == 1 and seen[0] == settings.camera_consent_generation
+
+
+def test_settings_deepcopy_and_model_copy_get_distinct_consent_locks(tmp_path):
+    import copy
+
+    settings = load_settings(_file(tmp_path))
+    model_copied = settings.model_copy(deep=True)
+    deep_copied = copy.deepcopy(settings)
+    orig_lock = settings._ensure_consent_lock()
+    assert settings._ensure_consent_lock() is orig_lock
+    assert model_copied._ensure_consent_lock() is not orig_lock
+    assert deep_copied._ensure_consent_lock() is not orig_lock
+    assert model_copied._ensure_consent_lock() is not deep_copied._ensure_consent_lock()

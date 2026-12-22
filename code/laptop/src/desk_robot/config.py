@@ -181,13 +181,20 @@ class RobotConfig(BaseModel):
 
 
 _CONSENT_LOCK_INIT = threading.RLock()
+_CONSENT_LOCKS: dict[int, tuple[ReferenceType[Settings], threading.RLock]] = {}
+
+
+def _release_consent_lock(key: int, dead_ref: ReferenceType[Settings]) -> None:
+    with _CONSENT_LOCK_INIT:
+        entry = _CONSENT_LOCKS.get(key)
+        if entry is not None and entry[0] is dead_ref:
+            del _CONSENT_LOCKS[key]
 
 
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     # Global live camera grant covers every configured pet. Private Pydantic
     # storage never becomes a serializable configuration or model instruction.
-    _consent_lock: threading.RLock = PrivateAttr(default_factory=threading.RLock)
     _camera_consent_generation: int = PrivateAttr(default=0)
     _camera_revocation_listeners: list[ReferenceType[Callable[[Settings], None]]] = PrivateAttr(
         default_factory=list,
@@ -395,28 +402,16 @@ class Settings(BaseModel):
         return self
 
     def _ensure_consent_lock(self) -> threading.RLock:
-        """Return this instance's persistent RLock without throwaway fallbacks."""
-        try:
-            private = object.__getattribute__(self, "__pydantic_private__")
-        except AttributeError:
-            private = None
-        if private is None:
-            with _CONSENT_LOCK_INIT:
-                try:
-                    private = object.__getattribute__(self, "__pydantic_private__")
-                except AttributeError:
-                    private = None
-                if private is None:
-                    private = {}
-                    object.__setattr__(self, "__pydantic_private__", private)
-        lock = private.get("_consent_lock")
-        if lock is None:
-            with _CONSENT_LOCK_INIT:
-                lock = private.get("_consent_lock")
-                if lock is None:
-                    lock = threading.RLock()
-                    private["_consent_lock"] = lock
-        return lock
+        """Return this instance's persistent RLock without storing an unpickleable attr."""
+        key = id(self)
+        with _CONSENT_LOCK_INIT:
+            entry = _CONSENT_LOCKS.get(key)
+            if entry is not None and entry[0]() is self:
+                return entry[1]
+            lock = threading.RLock()
+            owner_ref = ref(self, lambda dead, k=key: _release_consent_lock(k, dead))
+            _CONSENT_LOCKS[key] = (owner_ref, lock)
+            return lock
 
     def __setattr__(self, name: str, value: object) -> None:
         _require_boolean_assignment(self, name, value)
