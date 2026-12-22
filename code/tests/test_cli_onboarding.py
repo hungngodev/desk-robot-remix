@@ -113,6 +113,45 @@ def test_doctor_credentials_guidance_preserves_private_values(monkeypatch, capsy
     assert "private-test-marker" not in output.out + output.err
 
 
+@pytest.mark.parametrize(("failure", "present", "status"), [
+    ("absent", False, "missing"),
+    ("disappeared", False, "missing"),
+    ("unreadable", True, "unreadable"),
+    ("invalid", True, "invalid_json"),
+])
+def test_doctor_fixture_presence_matches_read_result(
+    monkeypatch, capsys, tmp_path, failure, present, status,
+):
+    path = tmp_path / "private-test-fixture.json"
+    if failure != "absent":
+        path.write_text('{"private-marker":', encoding="utf-8")
+    read_text = Path.read_text
+
+    def read_fixture(file, *args, **kwargs):
+        if file == path:
+            if failure == "disappeared":
+                file.unlink()
+            elif failure == "unreadable":
+                raise PermissionError("private-marker")
+        return read_text(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_fixture)
+    settings = _settings(
+        mode="simulation",
+        robots=[SimpleNamespace(id="pet", motion_enabled=False, calibration=path)],
+    )
+    _invoke(monkeypatch, settings, "doctor")
+    output = capsys.readouterr()
+    assert json.loads(output.out)["robots"][0] == {
+        "id": "pet",
+        "motion_enabled": False,
+        "calibration_file_present": present,
+        "simulation_fixture_status": status,
+    }
+    assert not output.err and "private-marker" not in output.out
+    assert path.is_file() is present
+
+
 @pytest.mark.parametrize("config_name", ["simulation.toml", "fleet.simulation.toml"])
 @pytest.mark.parametrize(("fixture", "status", "http"), [
     ("missing", "missing", 409),
