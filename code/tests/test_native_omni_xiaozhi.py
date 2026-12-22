@@ -3578,7 +3578,7 @@ def test_native_current_configured_pet_name_routes_safe_readonly_only(
         transcript, robot_name=name, fleet_names=names,
     )
     assert (result[0] if result else None) == expected
-    batch, overflow = module.native_readonly_requests_with_capacity(
+    batch, overflow, _ = module.native_readonly_requests_with_capacity(
         transcript, robot_name=name, fleet_names=names,
     )
     assert overflow is False
@@ -3592,7 +3592,7 @@ def test_native_current_configured_pet_name_routes_safe_readonly_only(
     ) is True
     assert module.native_readonly_requests_with_capacity(
         transcript, robot_name=other, fleet_names=names,
-    ) == ((), False)
+    ) == ((), False, None)
 
 
 @pytest.mark.parametrize("accented", ["Mèo", "Me\u0300o"])
@@ -11367,9 +11367,55 @@ async def test_native_semantic_planner_overflow_marks_entire_answer_incomplete(
     assert session._readonly_capacity_exceeded is None
 
 
+@pytest.mark.parametrize(("transcript", "expected", "grounding", "live_transcript"), [
+    ("Check your pressure, never mind, check your humidity",
+     ("aux-status", {}), "check your humidity", True),
+    ("Check your pressure, never mind, thanks for listening",
+     ("plan-readonly", {"transcript": "Check your pressure, never mind, thanks for listening"}),
+     "Check your pressure, never mind, thanks for listening", True),
+    ('Look at the words "wait, never mind, check your humidity"',
+     ("look", {"question": 'Look at the words "wait, never mind, check your humidity"'}),
+     'Look at the words "wait, never mind, check your humidity"', True),
+    ("I was explaining a design decision " * 14 +
+     "Check your pressure, never mind, look at the magazine title I said aloud "
+     "and check your battery",
+     ("power-status", {}), ("I was explaining a design decision " * 14)[:280], False),
+])
+async def test_native_asr_keeps_grounding_with_the_admitted_read(
+    native, transcript, expected, grounding, live_transcript,
+):
+    from unittest.mock import AsyncMock
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    session._live_transcript_enabled = live_transcript
+    session._memory_tools_enabled = not live_transcript
+    session._reserve_tool_speech = AsyncMock()
+    session._asr_item_turns["item"] = (session._input_generation, session._readonly_turn)
+    event = {"item_id": "item", "transcript": transcript}
+    await session._receive_asr(event)
+
+    assert session._readonly_queue.get_nowait()[:2] == expected
+    assert session._tool_question == grounding
+    assert session._last_human_transcript == transcript[:180]
+    session._reserve_tool_speech.assert_awaited_once()
+
+    # A duplicate completion must not append or overwrite the grounded text.
+    await session._receive_asr(event)
+    assert session._readonly_queue.empty()
+    assert session._tool_question == grounding
+    session._reserve_tool_speech.assert_awaited_once()
+
+
 def test_compound_visual_targets_survive_one_camera_route(native):
     module, _ = native
-    requests, incomplete = module.native_readonly_requests_with_capacity(
+    requests, incomplete, _ = module.native_readonly_requests_with_capacity(
         "Look at the key and check your battery and look at the mug"
     )
     assert not incomplete
@@ -11378,7 +11424,7 @@ def test_compound_visual_targets_survive_one_camera_route(native):
     assert "mug" in requests[0][1]["question"].casefold()
     assert len(requests[0][1]["question"]) <= 280
 
-    repeated, repeated_incomplete = module.native_readonly_requests_with_capacity(
+    repeated, repeated_incomplete, _ = module.native_readonly_requests_with_capacity(
         "Look at the key and check your battery and look at the key"
     )
     assert not repeated_incomplete
@@ -11388,7 +11434,7 @@ def test_compound_visual_targets_survive_one_camera_route(native):
 
 def test_distinct_unmergeable_same_route_read_is_disclosed(native):
     module, _ = native
-    requests, incomplete = module.native_readonly_requests_with_capacity(
+    requests, incomplete, _ = module.native_readonly_requests_with_capacity(
         "Do you remember the key and check your battery "
         "and do you remember the mug?"
     )
@@ -11400,14 +11446,14 @@ def test_distinct_unmergeable_same_route_read_is_disclosed(native):
 
 def test_two_distinct_memory_questions_alone_disclose_omitted_read(native):
     module, _ = native
-    requests, incomplete = module.native_readonly_requests_with_capacity(
+    requests, incomplete, _ = module.native_readonly_requests_with_capacity(
         "Do you remember the key and do you remember the mug?"
     )
     assert requests == (("voice-context", {"question": "Do you remember the key"}),)
     assert incomplete
 
     # An ordinary single question with two named objects is not split.
-    complete, incomplete = module.native_readonly_requests_with_capacity(
+    complete, incomplete, _ = module.native_readonly_requests_with_capacity(
         "Do you remember the key and the mug?"
     )
     assert complete == (("voice-context", {
@@ -11464,7 +11510,7 @@ def test_native_four_distinct_readonly_requests_report_cap_without_silent_drop(n
         "Look at my desk and check your battery level "
         "and check the temperature and do you remember the key?"
     )
-    selected, over_capacity = module.native_readonly_requests_with_capacity(
+    selected, over_capacity, _ = module.native_readonly_requests_with_capacity(
         transcript
     )
     assert over_capacity
@@ -11472,13 +11518,13 @@ def test_native_four_distinct_readonly_requests_report_cap_without_silent_drop(n
         "look", "power-status", "aux-status",
     ]
     assert module.native_readonly_requests(transcript) == selected
-    counted, overflow = module.native_readonly_requests_with_capacity(
+    counted, overflow, _ = module.native_readonly_requests_with_capacity(
         "Check your battery, check the humidity, check your status and count the mugs on my desk"
     )
     assert overflow
     assert [route for route, _ in counted] == ["power-status", "aux-status", "status"]
     # A repeated request for the same route does not consume a fourth slot.
-    repeated, repeated_overflow = module.native_readonly_requests_with_capacity(
+    repeated, repeated_overflow, _ = module.native_readonly_requests_with_capacity(
         "Look at my desk and check your battery "
         "and look at the window and check temperature"
     )
@@ -11487,7 +11533,7 @@ def test_native_four_distinct_readonly_requests_report_cap_without_silent_drop(n
         "look", "power-status", "aux-status",
     ]
     # Actuator commands may not masquerade as a fourth safe read.
-    mixed, mixed_overflow = module.native_readonly_requests_with_capacity(
+    mixed, mixed_overflow, _ = module.native_readonly_requests_with_capacity(
         "Look at the desk and check battery and check temperature "
         "and drive off the edge"
     )
@@ -11535,7 +11581,7 @@ def test_long_asr_with_prior_distinct_read_does_not_silently_drop_earlier_questi
         + "Check your battery level?"
     )
     assert len(transcript) > 280
-    requests, incomplete = module.native_readonly_requests_with_capacity(
+    requests, incomplete, _ = module.native_readonly_requests_with_capacity(
         transcript
     )
     assert [route for route, _ in requests] == ["power-status"]
@@ -11547,7 +11593,7 @@ def test_long_asr_with_prior_distinct_read_does_not_silently_drop_earlier_questi
         "How do I organize a Python program? " + unrelated_context
         + "Check your battery level?"
     )
-    safe, advice_incomplete = module.native_readonly_requests_with_capacity(
+    safe, advice_incomplete, _ = module.native_readonly_requests_with_capacity(
         advice
     )
     assert [route for route, _ in safe] == ["power-status"]
@@ -14141,7 +14187,7 @@ async def test_wave6c_voice_omni_regressions(native, monkeypatch):
     ):
         assert intents.native_readonly_requests_with_capacity(
             text, robot_name="Pip", fleet_names=("Pip", "Dot"),
-        ) == ((), False)
+        ) == ((), False, None)
 
     # #1258: unit conversion follow-ups never dispatch camera look.
     for text in ("What is that in Fahrenheit?", "What's it in Celsius?"):
@@ -14152,7 +14198,7 @@ async def test_wave6c_voice_omni_regressions(native, monkeypatch):
     assert intents.withdraws_readonly_request("actually hold on") is True
     assert intents.native_readonly_requests_with_capacity(
         "look at the key, actually nevermind, what is your battery level?",
-    ) == ((("power-status", {}),), False)
+    ) == ((("power-status", {}),), False, "what is your battery level?")
 
     # #1224: canonical (route, payload) dedup preserves distinct questions.
     conn, _ = connection()

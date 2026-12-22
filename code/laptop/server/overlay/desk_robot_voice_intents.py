@@ -588,8 +588,8 @@ def _strip_withdrawn_prefix(transcript: str) -> str:
 def native_readonly_requests_with_capacity(
     transcript: str, *, robot_name: str | None = None,
     fleet_names: tuple[str, ...] = (),
-) -> tuple[tuple[tuple[str, dict], ...], bool]:
-    """Return at most three safe routes plus an explicit overcapacity flag.
+) -> tuple[tuple[tuple[str, dict], ...], bool, str | None]:
+    """Return bounded routes, overcapacity, and the admitted replacement text.
 
     This is not an agent action planner or a physical action command.
     Preserve one complete question for ordinary single-intent ASR. Split
@@ -600,13 +600,15 @@ def native_readonly_requests_with_capacity(
             or withdraws_readonly_request(
                 transcript, robot_name=robot_name, fleet_names=fleet_names,
             )):
-        return (), False
+        return (), False, None
     transcript = _local_read_text(
         transcript, robot_name=robot_name, fleet_names=fleet_names,
     )
     if not transcript:
-        return (), False
-    transcript = _strip_withdrawn_prefix(transcript)
+        return (), False, None
+    surviving = _strip_withdrawn_prefix(transcript)
+    replaced = surviving != transcript
+    transcript = surviving
     truncated_requested_read = False
     if len(transcript) > 280:
         # Human ASR often contains a long introduction followed by one
@@ -618,7 +620,7 @@ def native_readonly_requests_with_capacity(
         tail = clauses_by_sentence[-1].strip()
         if (len(clauses_by_sentence) < 2 or not tail.endswith("?")
                 or not 3 <= len(tail) <= 280):
-            return (), False
+            return (), False, None
         truncated_requested_read = any(
             native_readonly_request(
                 sentence, robot_name=robot_name, fleet_names=fleet_names,
@@ -627,6 +629,7 @@ def native_readonly_requests_with_capacity(
             if 3 <= len(sentence) <= 280
         )
         transcript = tail
+    replacement = " ".join(transcript.split()) if replaced else None
     whole = native_readonly_request(
         transcript, robot_name=robot_name, fleet_names=fleet_names,
     )
@@ -666,16 +669,17 @@ def native_readonly_requests_with_capacity(
         # its first explicit request and disclose the missing second read,
         # even when the whole utterance also matches the route grammar.
         if unmerged_requested_read:
-            return tuple(found), True
+            return tuple(found), True, replacement
         # Preserve the entire spoken memory/visual question where possible.
         # If the first clause was an unsupported physical command, still
         # permit an explicitly requested independent READ-ONLY second clause.
         return (
             (whole,) if whole is not None else tuple(found),
             truncated_requested_read,
+            replacement if whole is not None or found else None,
         )
     return (tuple(found[:3]), len(found) > 3 or
-            truncated_requested_read or unmerged_requested_read)
+            truncated_requested_read or unmerged_requested_read, replacement)
 
 
 def native_readonly_requests(

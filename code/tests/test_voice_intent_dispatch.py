@@ -107,7 +107,7 @@ def test_explicit_withdrawal_does_not_dispatch_readonly_tools(intents, spoken):
     kwargs = {"robot_name": "Pip", "fleet_names": ("Pip", "Dot")}
     assert intents.withdraws_readonly_request(spoken, **kwargs)
     assert intents.native_readonly_request(spoken, **kwargs) is None
-    assert intents.native_readonly_requests_with_capacity(spoken, **kwargs) == ((), False)
+    assert intents.native_readonly_requests_with_capacity(spoken, **kwargs) == ((), False, None)
 
 
 @pytest.mark.parametrize("spoken", [
