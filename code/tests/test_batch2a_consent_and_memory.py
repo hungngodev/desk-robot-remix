@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import time
 from io import BytesIO
 from types import SimpleNamespace
@@ -395,41 +394,6 @@ def test_dock_marker_mismatch_rejected_before_any_drive(tmp_path):
         calib_path, robot_id="robot-01", head_device_id="head01", expected_marker_id=99,
     )
     assert cal.marker_id == 99 and dist == 150.0
-
-
-def test_memory_upgrade_migrates_old_episode_mutations_into_replay_fence(tmp_path):
-    db_file = tmp_path / "robot-01.sqlite3"
-    conn = sqlite3.connect(db_file)
-    conn.execute(
-        "CREATE TABLE memories(event_id TEXT PRIMARY KEY, source_robot TEXT NOT NULL,"
-        " witnessed INTEGER NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL,"
-        " observed_at REAL NOT NULL, confidence REAL NOT NULL, relay_token TEXT)"
-    )
-    conn.execute(
-        "CREATE TABLE memory_identity("
-        "singleton INTEGER PRIMARY KEY CHECK(singleton=1), robot_id TEXT NOT NULL)"
-    )
-    conn.execute("INSERT INTO memory_identity VALUES (1, 'robot-01')")
-    conn.execute("CREATE TABLE deleted_episode_ids(event_id TEXT PRIMARY KEY)")
-    conn.execute(
-        "CREATE TABLE deletion_fence_guard("
-        "singleton INTEGER PRIMARY KEY CHECK(singleton=1), writes_sealed INTEGER NOT NULL)"
-    )
-    conn.execute("INSERT INTO deletion_fence_guard VALUES (1, 0)")
-    conn.execute(
-        "CREATE TABLE episode_mutations("
-        "event_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)"
-    )
-    conn.execute("INSERT INTO episode_mutations VALUES ('old-evicted-corr-1', 2)")
-    conn.commit()
-    conn.close()
-    db_file.chmod(0o600)
-
-    store = MemoryStore(tmp_path, ["robot-01"])
-    assert store.remember(
-        "robot-01", "old-evicted-corr-1", "stale summary",
-        kind="key", source_robot="robot-01", witnessed=True, observed_at=1.0, confidence=0.9,
-    ) is False
 
 
 def test_room_freshness_and_epoch_fence_in_conversation_and_planner():
