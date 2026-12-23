@@ -234,7 +234,7 @@ def write_private_rows(
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8008")
+    parser.add_argument("--url", default="http://127.0.0.1:8765")
     parser.add_argument("--robot", required=True)
     parser.add_argument("--token-env", default="DESK_ROBOT_API_TOKEN")
     label_help = "1 to 128 characters after trimming whitespace"

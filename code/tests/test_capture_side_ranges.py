@@ -299,11 +299,13 @@ async def test_side_capture_cli_rejects_before_setup(monkeypatch, tmp_path, caps
     assert not output.exists()
 
 
-@pytest.mark.parametrize("interval,tag", [
-    (None, None), ("0.05", " x "), ("2", " " + "x" * 128 + " "),
+@pytest.mark.parametrize("interval,tag,url", [
+    (None, None, None),
+    ("0.05", " x ", None),
+    ("2", " " + "x" * 128 + " ", "http://127.0.0.1:9010"),
 ])
 async def test_side_capture_main_ignores_ambient_proxy_and_keeps_private_output(
-    monkeypatch, tmp_path, interval, tag,
+    monkeypatch, tmp_path, interval, tag, url,
 ):
     # Exercise the real operator CLI construction, without an actual robot.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
@@ -318,6 +320,8 @@ async def test_side_capture_main_ignores_ambient_proxy_and_keeps_private_output(
     ]
     if interval is not None:
         argv.extend(["--interval", interval, "--surface-condition", tag])
+    if url is not None:
+        argv.extend(["--url", url])
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr("builtins.input", lambda _: "")
     recorded = {}
@@ -339,6 +343,7 @@ async def test_side_capture_main_ignores_ambient_proxy_and_keeps_private_output(
         assert kwargs["token"] == "operator-private-demo-token"
         assert kwargs["robot"] == "robot-01"
         assert kwargs["count"] == 20
+        assert kwargs["base_url"] == (url or "http://127.0.0.1:8765")
         return [{
             "robot_id": kwargs["robot"], "direction": kwargs["side"],
             "label": kwargs["label"], "sample_id": kwargs["sample_id_start"],
