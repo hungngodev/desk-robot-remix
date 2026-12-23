@@ -75,16 +75,22 @@ def test_only_original_topic_generation_may_finish_and_relabel_activities():
     assert ledger.timeline("b", 20) == []
 
 
-def test_new_human_question_preempts_old_topic_in_attention_context(monkeypatch):
+@pytest.mark.parametrize("cleanup_at", [20, 31, 32])
+def test_new_human_question_preempts_old_topic_in_attention_context(monkeypatch, cleanup_at):
     # Explicit synthetic time avoids depending on the CI host uptime.
     monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: 300.0)
     ledger = AttentionLedger(["pet", "peer"])
     token = ledger.begin_topic("pet", "Sing toward the desk edge", 10)
-    assert ledger.finish_topic("pet", token, 20, interrupted=True)
+    if cleanup_at < 30:
+        assert ledger.finish_topic("pet", token, cleanup_at, interrupted=True)
     ledger.human_started("pet", 30)
     event = "omni_" + "a" * 12 + "_" + "b" * 20
     assert ledger.heard("pet", event, "What is the temperature now?", 31)
-    text = ledger.timeline("pet", 32)[0]["content"]
+    if cleanup_at >= 30:
+        assert ledger.finish_topic("pet", token, cleanup_at, interrupted=True)
+    rows = ledger.timeline("pet", 33)
+    text = rows[0]["content"]
+    assert "What is the temperature now?" in compose_brain_context((), (), rows).interaction
     assert "Newer uncertain ASR words" in text
     assert "What is the temperature now?" in text
     assert "Earlier interrupted conversation" in text
