@@ -20,6 +20,14 @@ The 2026-12-04 stock audit established that no Adafruit Feather nRF52840 is phys
 **CRITICAL 3.3 V LDO POWER TRAP:** The XIAO nRF52840's onboard 3.3 V LDO (`SGM2040-3.3`) is rated for **250 mA max**, which is **insufficient** to power the XIAO MCU plus the **SCD40 (up to 205 mA peak at 3.3 V)** and **BME688 (up to 12 mA gas heater)** simultaneously. You **MUST** supply the I2C sensor rail from an **external `>=500 mA` low-dropout 3.3 V regulator** (e.g., `AP2112K-3.3`, `XC6220B331`, or `AMS1117-3.3` with input/output decoupling caps) fed from USB `5 V VBUS`, sharing a solid common `GND` with the XIAO nRF52840. Keep station purchase and energization on **HOLD** until loaded 3.3 V and 5 V rail droop and regulator thermals are measured on the bench.
 
 
+**Wired transport does not verify the radar's Bluetooth state.** The
+[Hi-Link LD2410C V1.09 manual (§6.6)](https://r0.hlktech.com/download/HLK-LD2410C-24G/1/HLK%20LD2410C%E7%94%9F%E5%91%BD%E5%AD%98%E5%9C%A8%E6%84%9F%E5%BA%94%E6%A8%A1%E7%BB%84%E8%AF%B4%E6%98%8E%E4%B9%A6V1.09.pdf#page=17)
+documents Bluetooth enabled by default on the module. The station reads the
+radar over `Serial1` and reports to the Mac over USB CDC. Mac room-context
+consent does not configure the radar's Bluetooth. A wired-only data path
+remains unverified until the exact fitted radar is independently confirmed
+to have Bluetooth disabled.
+
 ## Legacy Feather wiring reference
 
 The four `feather_nrf52840_room_*` targets retain compatibility coverage for the
