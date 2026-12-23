@@ -309,6 +309,13 @@ class Settings(BaseModel):
     trials_file: Path = Path("../../docs/records/physical-trials.csv")
     memory_dir: Path = Path("../data/private/memory")
 
+    @field_validator("pet_quiet_hours")
+    @classmethod
+    def validate_pet_quiet_hours(cls, window: tuple[str, str] | None) -> tuple[str, str] | None:
+        if window is not None and window[0] == window[1]:
+            raise ValueError("Quiet hours need distinct start and end times")
+        return window
+
     @field_validator("dock_station_markers", mode="before")
     @classmethod
     def validate_dock_station_markers(cls, value: object) -> object:
@@ -344,9 +351,6 @@ class Settings(BaseModel):
             _require_service_url(self.kokoro_url, "kokoro_url")
         if any(robot.device_id for robot in self.robots):
             _require_service_url(self.speech_bridge_url, "speech_bridge_url")
-        if (self.pet_quiet_hours is not None
-                and self.pet_quiet_hours[0] == self.pet_quiet_hours[1]):
-            raise ValueError("Quiet hours need distinct start and end times")
         if self.pet_activity_min_interval_seconds > self.pet_activity_max_interval_seconds:
             raise ValueError(
                 "Pet activity minimum interval cannot exceed maximum"
