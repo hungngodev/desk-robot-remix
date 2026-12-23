@@ -230,6 +230,8 @@ class SimulatedHead:
         elif op == "grip":
             angle = int(command.split()[1])
             self.gripped = abs(angle - self.grip_closed) < abs(angle - self.grip_open)
+            if not self.gripped:
+                self.lifted = False
         elif op == "lift":
             angle = int(command.split()[1])
             self.lifted = self.gripped and abs(angle - self.lift_up) < abs(angle - self.lift_down)
