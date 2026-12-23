@@ -479,6 +479,11 @@ def test_claim_scoped_evidence_grant_blocks_hallucinations_keeps_metaphor():
         "My charge is getting low.", low_grant,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
     ) is False
+    for state in ("critical", "empty", "dead", "depleted", "completely drained"):
+        assert qualitative_claim_violates_grant(
+            f"My battery is {state}.", low_grant,
+            now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
+        ) is True
     assert qualitative_claim_violates_grant(
         "The cup is 15 cm away from me.", low_grant,
         now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,

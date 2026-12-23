@@ -718,7 +718,8 @@ def _battery_claim_violates_grant(claimed: str, fields: Mapping[str, object]) ->
         return fields.get("charge_state") != "full"
     if claimed == "charging":
         return not (fields.get("charging") is True or fields.get("charge_state") == "charging")
-    return not (
+    # Low charge alone does not establish an empty or otherwise critical battery.
+    return claimed != "low" or not (
         fields.get("battery_low") is True
         or fields.get("charge_state") == "low"
         or (is_finite_number(pct) and pct <= 25)
