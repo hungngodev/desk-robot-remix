@@ -6198,7 +6198,7 @@ class PetController:
     async def _timely_proactive_model(
         self, call: Callable[[], Awaitable[_T]], *, offered_at: float,
         offered_continuous_at: float | None = None,
-        room_current: Callable[[], bool] | None = None,
+        sources_current: Callable[[], bool] | None = None,
     ) -> _T | None:
         """Bound a single local model inference to the remaining observation lifetime."""
         def remaining_time() -> float:
@@ -6210,8 +6210,8 @@ class PetController:
             return None
 
         async def admitted() -> _T | None:
-            # The event or its USB source can expire before the queued provider starts.
-            if (room_current is not None and not room_current()) or remaining_time() <= 0:
+            # The event or its evidence can expire before the queued provider starts.
+            if (sources_current is not None and not sources_current()) or remaining_time() <= 0:
                 return None
             return await call()
 
@@ -6462,7 +6462,7 @@ class PetController:
         text = await PetController._timely_proactive_model(
             self,
             lambda: self.conversation.chat.reply(history),
-            room_current=room_current,
+            sources_current=room_current,
             offered_at=offered_at,
             offered_continuous_at=offered_continuous_at,
         )
@@ -6536,17 +6536,24 @@ class PetController:
             choice = await PetController._timely_proactive_model(
                 self,
                 lambda tools=tools: decide(history, tools=tools),
-                room_current=evidence.room_current,
+                sources_current=evidence.sources_current,
                 offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at,
             )
             if choice is None:
-                state.suppressed += 1
-                state.last_initiative_suppression = (
-                    "room_context_superseded"
-                    if evidence.room_current is not None and not evidence.room_current()
-                    else "event_expired_during_reasoning"
-                )
+                room_expired = evidence.room_current is not None and not evidence.room_current()
+                if not room_expired and not evidence.sources_current():
+                    state.suppress_initiative(
+                        "tool_result_superseded" if turn_permitted() else "model_context_superseded"
+                    )
+                    if scheduled_activity:
+                        state.last_activity_decision = "defer"
+                else:
+                    state.suppressed += 1
+                    state.last_initiative_suppression = (
+                        "room_context_superseded" if room_expired
+                        else "event_expired_during_reasoning"
+                    )
                 return None
             if choice["action"] != "inspect" or choice.get("tool") not in tools:
                 break

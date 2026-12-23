@@ -45,6 +45,7 @@ from desk_robot.simulator import (
 from desk_robot.spatial_grid import RangeCellBatch
 from desk_robot.spatial_runtime import SpatialRuntime
 from desk_robot.vision import SceneChange
+from desk_robot.vision_admission import VisionCallAdmission
 from fastapi.testclient import TestClient
 
 
@@ -1365,6 +1366,76 @@ async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire)
         )
         assert len(offered) == (2 if retire == "repeat" else 3)
         assert line == ("Want help looking for the keys?" if retire == "none" else None)
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("edit", ["none", "queued", "other_pet", "in_flight", "initial_turn"])
+async def test_queued_proactive_recall_retires_after_memory_correction(fleet, tmp_path, edit):
+    rid, other = (robot.id for robot in fleet.robots[:2])
+    memory = MemoryStore(tmp_path, [rid, other])
+    for robot in (rid, other):
+        assert memory.remember(
+            robot, "whistle", "The whistle was on the blue shelf.",
+            kind="scene", source_robot=robot, witnessed=True,
+        )
+    seen = []
+    corrected = []
+    turn_current = True
+    line_text = "The whistle was on the blue shelf."
+
+    def revise(robot):
+        corrected.append(memory.correct_episode(robot, "whistle", "In the green drawer."))
+        conversation.invalidate_private_memory(robot)
+
+    def supersede_turn():
+        nonlocal turn_current
+        turn_current = False
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            seen.append([json.loads(row["content"]) for row in history if row["role"] == "tool"])
+            if edit == "initial_turn":
+                return {"action": "speak", "text": line_text}
+            if len(seen) == 1:
+                return {"action": "inspect", "tool": "memory_recall"}
+            if edit == "in_flight":
+                revise(rid)
+            return {"action": "speak", "text": line_text}
+
+    class Admission(VisionCallAdmission):
+        def start(self, request, **kwargs):
+            if not seen and edit == "initial_turn":
+                asyncio.get_running_loop().call_soon(supersede_turn)
+            if len(seen) == 1 and edit in {"queued", "other_pet"}:
+                target = rid if edit == "queued" else other
+                asyncio.get_running_loop().call_soon(revise, target)
+            return super().start(request, **kwargs)
+
+    conversation = Conversation(fleet, Chat(), SimulatedSpeaker(), memory=memory)
+    pet = PetController(fleet, {}, conversation, memory, SimulatedScene())
+    pet._proactive_chat_admission = Admission()
+    try:
+        line = await pet._generate_proactive_line(
+            rid, SceneChange("touch_tap", "whistle", 1.0),
+            SimpleNamespace(recent="", core="", interaction=""),
+            offered_at=time.monotonic(), model_context_permitted=lambda: turn_current,
+        )
+        if edit == "initial_turn":
+            assert seen == [[]] and not corrected and line is None
+            assert pet.states[rid].last_initiative_suppression == "model_context_superseded"
+            return
+        assert corrected == ([] if edit == "none" else [True])
+        if edit == "queued":
+            assert seen == [[]]  # The obsolete result never reaches the queued callback.
+        else:
+            assert len(seen) == 2
+            assert seen[1][0]["data"]["memory_recall"]["episodes"][0]["summary"] == line_text
+        if edit in {"queued", "in_flight"}:
+            assert line is None
+            assert pet.states[rid].last_initiative_suppression == "tool_result_superseded"
+        else:
+            assert line == line_text
     finally:
         await pet.close()
 
