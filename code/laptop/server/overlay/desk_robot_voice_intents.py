@@ -72,11 +72,49 @@ def _addressed_request_text(
     return stripped.casefold() if stripped is not None else None
 
 
+def _owns_terminal_vocative(
+    text: str, *, robot_name: str | None, fleet_names: tuple[str, ...] | None,
+) -> bool:
+    """Check an explicit comma-delimited Vietnamese name, not a quoted mention."""
+    # Mask quoted data before looking for comma boundaries. The sentinel
+    # cannot become part of a valid pet name or synthesize a new vocative.
+    if "," not in text:
+        return True
+    unquoted = re.sub(r"""“[^”]*”|‘[^’]*’|"[^"]*"|(?<!\w)'[^']*'""", "\x00", text)
+    # ASR can omit a closing quote. Do not turn its contents into an address.
+    if re.search(r"""["“”‘]|(?<!\w)'""", unquoted):
+        return True
+    parts = unquoted.split(",")
+    if len(parts) < 2 or not parts[0].strip():
+        return True
+
+    def name_key(part: str) -> str | None:
+        name, _, particle = part.strip(" ?!.").rpartition(" ")
+        if unicodedata.normalize("NFC", particle.casefold()) == "ơi":
+            return pet_name_key(name)
+        return None
+
+    target = name_key(parts[-1])
+    if target is None:
+        return True
+    own = pet_name_key(robot_name)
+    known = {own, *(pet_name_key(name) for name in fleet_names or ())}
+    # An unrostered phrase like "trời ơi" may be an exclamation, not a name.
+    if target not in known:
+        return True
+    return (
+        own is not None and fleet_names is not None and target == own
+        and not any(key in known and key not in (None, own) for key in map(name_key, parts[:-1]))
+    )
+
+
 def _local_read_text(
     transcript: str, *, robot_name: str | None, fleet_names: tuple[str, ...] | None,
 ) -> str | None:
     """Keep only an explicitly owned first span, never forward a peer's request."""
     text = " ".join(transcript.split())
+    if not _owns_terminal_vocative(text, robot_name=robot_name, fleet_names=fleet_names):
+        return None
     if not _READ_ADDRESS.search(text):
         return transcript
     # A missing native roster is not the legacy parser's default Pip/Dot pair.
@@ -444,6 +482,8 @@ def native_readonly_request(
         return None
     text = " ".join(transcript.split())
     if not 3 <= len(text) <= 280 or "\x00" in text:
+        return None
+    if not _owns_terminal_vocative(text, robot_name=robot_name, fleet_names=fleet_names):
         return None
     spoken = _addressed_request_text(
         text, robot_name=robot_name, fleet_names=fleet_names,
