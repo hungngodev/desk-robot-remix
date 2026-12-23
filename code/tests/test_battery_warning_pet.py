@@ -30,6 +30,18 @@ def battery_observer(tmp_path, monkeypatch=None):
     # This matrix owns acquisition/recovery, memory and dock episode admission;
     # speech grounding and physical motor dispatch have separate regressions.
     if monkeypatch is not None:
+        import time
+        from types import SimpleNamespace
+
+        import desk_robot.pet as pet_module
+
+        frozen_mono = time.monotonic()
+        frozen_cont = pet_module.continuous_monotonic()
+        monkeypatch.setattr(
+            pet_module, "time",
+            SimpleNamespace(monotonic=lambda: frozen_mono, time=time.time),
+        )
+        monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: frozen_cont)
         monkeypatch.setattr(pet, "_consider_speech", lambda *_args, **_kwargs: None)
 
     async def observe(soc, seq, *, valid=True, age_ms=10, elapsed_ms=0):

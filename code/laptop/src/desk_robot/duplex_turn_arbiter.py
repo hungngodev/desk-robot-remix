@@ -165,7 +165,8 @@ class OverlapDecisionArbiter:
         words = stripped.split()
         if not words or not any(ch.isalnum() for ch in stripped):
             return entry.state, False
-        if not robot_speaking or _EXPLICIT_STOP_RE.search(cleaned):
+        if (not robot_speaking or cleaned.endswith(("?", "？"))
+                or _EXPLICIT_STOP_RE.search(cleaned)):
             entry.state = "interrupt"
             entry.committed = True
             return "interrupt", True

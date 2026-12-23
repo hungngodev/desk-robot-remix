@@ -170,6 +170,22 @@ def test_selected_builder_route_uses_explicit_full_and_private_sense_targets():
     assert "all actuator and charging power disconnected" in selected.replace("\n", " ")
 
 
+@pytest.mark.parametrize(("cwd", "script"), [
+    (".", "code/scripts/build_head.sh"),
+    ("code", "scripts/build_head.sh"),
+])
+def test_head_build_help_ignores_cdpath_for_root_lookup(monkeypatch, cwd, script):
+    working = ROOT / cwd
+    monkeypatch.setenv("CDPATH", str(working))
+    result = subprocess.run(
+        ["bash", script, "--board", "sense", "--help"],
+        cwd=working, capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith("Usage: bash scripts/build_head.sh")
+    assert not result.stderr
+
+
 def test_commissioning_and_paper_screen_fail_closed():
     build = GUIDE.with_name("build.md").read_text(encoding="utf-8")
     cad = (ROOT / "docs/cad/FUSION_ONE_ROBOT_ASSEMBLY.md").read_text(encoding="utf-8")

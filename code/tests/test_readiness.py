@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from desk_robot.api_robot_status import register_robot_status_routes
 from desk_robot.readiness import derive_capability_readiness
 from fastapi import FastAPI
@@ -42,6 +43,25 @@ def test_hardware_all_capabilities_ready_when_observed_healthy():
     }
     for name, entry in caps.items():
         assert entry == {"ready": True, "state": "ready", "blockers": []}, name
+
+
+@pytest.mark.parametrize("safety", [None, {"ready": "unknown", "fault": "none"}])
+def test_missing_boolean_safety_result_does_not_confirm_actuator_readiness(safety):
+    body = _hardware_ready_body()
+    if safety is None:
+        del body["safety"]
+    else:
+        body["safety"] = safety
+    caps = derive_capability_readiness(
+        body, mode="hardware", camera_ready=True, dock_qualified=True,
+    )
+    for name in ("wheels", "turn_reverse", "lift", "grip", "dock"):
+        assert caps[name] == {
+            "ready": False,
+            "state": "unavailable",
+            "blockers": ["safety_status_unavailable"],
+        }
+    assert caps["camera"]["ready"] is True
 
 
 def test_setup_gaps_surface_per_capability_without_manual_flags():

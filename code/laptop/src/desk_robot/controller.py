@@ -1321,6 +1321,7 @@ class Coordinator:
             operation = None
             operation_result = None
             operation_finished = False
+            job_deadline: asyncio.Timeout | None = None
             try:
                 # A head can disconnect, touch can be pressed and a floor
                 # sample can expire after the operator granted the permit.
@@ -1363,7 +1364,7 @@ class Coordinator:
                 # running. Body pulses still expire in <=250ms and the local
                 # 500ms watchdog remains independent of the Mac.
                 timeout = None if job.kind == "exploration" else self.settings.max_job_seconds
-                async with asyncio.timeout(timeout):
+                async with asyncio.timeout(timeout) as job_deadline:
                     done, _ = await asyncio.wait(
                         {keeper, watchdog, operation}, return_when=asyncio.FIRST_COMPLETED
                     )
@@ -1391,7 +1392,12 @@ class Coordinator:
                     job.error = job.error or "Operator cancelled"
             except Exception as exc:
                 job.state = "failed"
-                job.error = str(exc) or type(exc).__name__
+                job.error = str(exc) or (
+                    "Motion job exceeded the configured time limit"
+                    if (isinstance(exc, TimeoutError)
+                        and job_deadline is not None and job_deadline.expired())
+                    else type(exc).__name__
+                )
             finally:
                 job._terminal_stop = "pending"
                 # Fence children before cancellation or any awaited terminal HALT.

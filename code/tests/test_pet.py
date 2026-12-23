@@ -7549,9 +7549,16 @@ async def test_camera_original_receipt_expires_inside_speaker_queue(
 
 
 async def test_physical_contact_expires_while_waiting_in_speaker_queue(
-    fleet, tmp_path,
+    fleet, tmp_path, monkeypatch,
 ):
     """Old physical contact cannot be narrated after optional TTS delay."""
+    import desk_robot.pet as pet_module
+
+    clock_now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: clock_now[0], time=time.time)
+    monkeypatch.setattr(pet_module, "time", clock)
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock_now[0])
+
     class DelayedSpeaker(SimulatedSpeaker):
         def __init__(self):
             super().__init__()
@@ -7578,15 +7585,17 @@ async def test_physical_contact_expires_while_waiting_in_speaker_queue(
     task = asyncio.create_task(pet._speak(
         "robot-01",
         SceneChange("paw_contact", "A person pressed the paw", 1.0),
-        85, offered_at=time.monotonic() - 0.5,
+        85,
+        offered_at=clock_now[0] - 0.5,
+        offered_continuous_at=clock_now[0] - 0.5,
     ))
     try:
-        await asyncio.wait_for(speaker.entered.wait(), timeout=1)
+        await asyncio.wait_for(speaker.entered.wait(), timeout=5)
         # The sensor was fresh when the model answered, but is obsolete
         # before the queued physical speaker is permitted to send.
-        await asyncio.sleep(0.75)
+        clock_now[0] += 0.75
         speaker.release.set()
-        await asyncio.wait_for(task, timeout=2)
+        await asyncio.wait_for(task, timeout=5)
         assert speaker.spoken == []
         assert state.spoken == 0
         assert memory.count("robot-01") == 0
@@ -9689,6 +9698,122 @@ async def test_proactive_fuel_and_dock_require_current_boot_sequence_and_deliver
             await read()
     finally:
         await pet.close()
+
+
+
+@pytest.mark.parametrize(("timing", "fuel", "climate", "gap", "expect_fuel"), [
+    ("healthy", True, True, 0.421875, True),
+    ("at_cutoff", True, True, 0.4375, False),
+    ("expired_fuel_only", True, False, 0.625, False),
+    ("expired_with_sibling", True, True, 0.625, False),
+    ("nonfuel", False, True, 0.625, False),
+    ("during_read", True, False, 0.0, False),
+    ("event_retired", True, True, 10.125, False),
+    ("permission_revoked", True, True, 0.0, False),
+])
+async def test_proactive_aux_fuel_age_at_model_entry(
+    fleet, monkeypatch, timing, fuel, climate, gap, expect_fuel,
+):
+    import desk_robot.pet as pet_module
+    from desk_robot.brain_context import compose_brain_context
+    from desk_robot.pet import ProactiveEvidence
+
+    fleet.mode = "hardware"
+    fleet.voice_vision_tools_enabled = True
+    rid = fleet.robots[0].id
+    clock = SimpleNamespace(awake=20.0, continuous=100.0)
+    permitted = True
+    reads = []
+    decisions = []
+    original_history = None
+
+    class Head:
+        async def aux_status(self):
+            nonlocal permitted
+            reads.append(rid)
+            clock.awake += 0.0625
+            clock.continuous += 0.625 if timing == "during_read" else 0.0625
+            if timing == "permission_revoked":
+                permitted = False
+            return {
+                "robot_id": rid, "force": {"boot_id": 19},
+                "proximity": {"boot_id": 19, "valid": False},
+                "power": {"fuel_valid": fuel, "fuel_seq": 1, "fuel_age_ms": 0,
+                          "soc_centi": 1777, "cell_mv": 3700},
+                "climate": {"valid": climate, "seq": 2, "age_ms": 25,
+                            "temp_centi": 2300, "rh_centi": 4800},
+            }
+
+    async def decide(history, *, tools):
+        nonlocal original_history
+        decisions.append(history)
+        if len(decisions) == 1:
+            assert "aux_status" in tools
+            original_history = history
+            return {"action": "inspect", "tool": "aux_status", "text": "", "mood": "none"}
+        assert tools == ()
+        return {"action": "silence", "tool": "none", "text": "", "mood": "none"}
+
+    memory, speaker = SimpleNamespace(), SimulatedSpeaker()
+    conv = Conversation(fleet, SimpleNamespace(proactive_decision=decide), speaker)
+    pet = PetController(fleet, {rid: Head()}, conv, memory, SimpleNamespace())
+    hub = CameraFrameHub([rid], room_settings=fleet)
+    pet.multimodal = SimpleNamespace(hub=hub)
+    remember = hub.remember_tool
+    cached = []
+    loop = asyncio.get_running_loop()
+
+    def after_receipt():
+        clock.continuous += gap
+
+    def record(*args, **kwargs):
+        cached.append((args, kwargs))
+        remember(*args, **kwargs)
+        loop.call_soon(after_receipt)
+
+    monkeypatch.setattr(hub, "remember_tool", record)
+    monkeypatch.setattr(pet_module, "time", SimpleNamespace(monotonic=lambda: clock.awake))
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock.continuous)
+    evidence = ProactiveEvidence()
+    assert await pet._generate_proactive_line(
+        rid, SceneChange("touch_tap", "Ordinary tap", 1.0),
+        compose_brain_context((), (), []), offered_at=clock.awake,
+        offered_continuous_at=clock.continuous, evidence=evidence,
+        model_context_permitted=lambda: permitted,
+    ) is None
+    assert len(reads) == 1 and speaker.spoken == []
+    observed_receipt = timing not in {"during_read", "permission_revoked"}
+    assert len(cached) == int(observed_receipt)
+    if observed_receipt:
+        assert len(pet._proactive_aux_cursors) == int(fuel) + int(climate)
+        original = json.loads(original_history[-1]["content"])
+        assert original == evidence.receipt
+        assert ("fuel_age_s" in original) is fuel
+        if fuel:
+            assert original["fuel_age_s"] == cached[0][1]["fuel_age_s"] == 0.0625
+            assert json.loads(cached[0][0][2])["fuel_gauge"]["soc_centi"] == 1777
+    else:
+        assert evidence.receipt is None
+        assert len(pet._proactive_aux_cursors) == (2 if timing == "permission_revoked" else 0)
+    if timing in {"event_retired", "permission_revoked"}:
+        assert len(decisions) == 1
+        return
+    assert len(decisions) == 2
+    assert decisions[1][-1]["tool_name"] == "aux_status"
+    rendered = json.loads(decisions[1][-1]["content"])
+    assert ("fuel_age_s" in rendered) is expect_fuel
+    assert ("fuel_gauge" in rendered.get("data", {})) is expect_fuel
+    assert rendered["robot_id"] == rid
+    assert rendered["source"] == "authenticated_wroom_read_only_aux_status"
+    assert rendered["verified_motion"] is rendered["verified_charging"] is False
+    if climate:
+        assert rendered["data"]["sht41"] == original["data"]["sht41"]
+    if expect_fuel or not fuel:
+        assert rendered == original
+    if not expect_fuel and not climate:
+        assert rendered["available"] is False
+        assert rendered["reason"] == "no_fresh_optional_evidence"
+        assert "data" not in rendered and "received_at" not in rendered
 
 
 def test_wroom_fuel_source_age_is_written_from_actual_sample_clock():

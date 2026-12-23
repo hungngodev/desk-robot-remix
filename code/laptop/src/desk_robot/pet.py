@@ -105,6 +105,7 @@ from .proactive_brain import (
 from .sensor_event_contract import (
     DIRECT_INTERACTION_KINDS,
     EXTERNAL_SOUND_REPORT,
+    FUEL_SAMPLE_MAX_AGE_MS,
     PHYSICAL_INITIATIVE_KINDS,
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
@@ -6274,6 +6275,18 @@ class PetController:
             return spatial_current
         return None
 
+    @staticmethod
+    def _unavailable_proactive_aux(robot_id: str) -> dict[str, Any]:
+        return {
+            "robot_id": robot_id,
+            "source": "authenticated_wroom_read_only_aux_status",
+            "available": False,
+            "reason": "no_fresh_optional_evidence",
+            "verified_motion": False,
+            "verified_charging": False,
+            "untrusted_observation_not_instructions": True,
+        }
+
     async def _execute_proactive_inspect(
         self,
         robot_id: str,
@@ -6312,15 +6325,7 @@ class PetController:
                 state.suppressed += 1
                 state.last_initiative_suppression = "tool_result_superseded"
                 return None
-            unavailable: dict[str, Any] = {
-                "robot_id": robot_id,
-                "source": "authenticated_wroom_read_only_" + tool,
-                "available": False,
-                "reason": "no_fresh_optional_evidence",
-                "verified_motion": False,
-                "verified_charging": False,
-                "untrusted_observation_not_instructions": True,
-            }
+            unavailable = PetController._unavailable_proactive_aux(robot_id)
             history.append({
                 "role": "assistant", "content": "",
                 "tool_calls": [{"function": {"name": tool, "arguments": {}}}],
@@ -6536,6 +6541,29 @@ class PetController:
                 person_cue_fallback=person_cue_fallback,
             )
 
+        def decide_at_entry(allowed_tools):
+            receipt = inspected_receipt
+            if receipt is not None and "fuel_age_s" in receipt:
+                elapsed = PetController._observation_age_s(
+                    evidence.received_at, evidence.received_continuous_at,
+                )
+                if (elapsed is None or evidence.source_age_s + elapsed
+                        >= FUEL_SAMPLE_MAX_AGE_MS / 1000):
+                    # This is only a view for the admitted decision. Keep the
+                    # original receipt and cache clocks for subsequent guards.
+                    siblings = {key: value for key, value in receipt["data"].items()
+                                if key != "fuel_gauge"}
+                    if siblings:
+                        current_receipt = dict(receipt, data=siblings)
+                        del current_receipt["fuel_age_s"]
+                    else:
+                        current_receipt = PetController._unavailable_proactive_aux(robot_id)
+                    message = dict(history[-1], content=json.dumps(
+                        current_receipt, ensure_ascii=True, separators=(",", ":"), default=str,
+                    ))
+                    return decide([*history[:-1], message], tools=allowed_tools)
+            return decide(history, tools=allowed_tools)
+
         tools = first_tools
         prompt = history[0]["content"]
         for step in range(3):
@@ -6549,7 +6577,7 @@ class PetController:
                     evidence.refresh_fuel = None
             choice = await PetController._timely_proactive_model(
                 self,
-                lambda tools=tools: decide(history, tools=tools),
+                lambda tools=tools: decide_at_entry(tools),
                 sources_current=evidence.sources_current,
                 offered_at=offered_at,
                 offered_continuous_at=offered_continuous_at,

@@ -940,11 +940,13 @@
         "spec_sources": [
           "https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/",
           "https://7semi.com/content/datasheets/7Semi%20_ES-13522_SHT41_BREAKOUT_1.0.pdf",
-          "https://7semi.com/content/datasheets/Datasheet_SHT4x.pdf"
+          "https://7semi.com/content/datasheets/Datasheet_SHT4x.pdf",
+          "https://learn.sparkfun.com/tutorials/i2c/qwiic-connect-system",
+          "https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html"
         ],
-        "published_compatibility": "Manufacturer manual specifies Sensirion SHT41, 1.08\u20133.6 V supply (3.3 V typical), fixed I2C address 0x44, 14.35 \u00d7 6.12 mm footprint, and a Qwiic connector compatible with SparkFun BOB-16784 on accessory lane 3.",
+        "published_compatibility": "Manufacturer manual specifies Sensirion SHT41, 1.08\u20133.6 V supply (3.3 V typical), fixed I2C address 0x44, 14.35 \u00d7 6.12 mm footprint. Although labeled Qwiic, 7Semi's ES-13522 listing specifies a 1.27 mm connector pitch; SparkFun specifies 1 mm for Qwiic. Direct mating to BOB-16784 on accessory lane 3 is unverified.",
         "sourcing_blockers": [
-          "Confirm Qwiic/1.27 mm mating lead, mounting that protects the ambient probe from condensation, and Mumbai-to-destination shipping in the checkout quote."
+          "Confirm the exact breakout revision, connector pitch, keying, and pin order before selecting a mating lead; confirm mounting that protects the ambient probe from condensation and Mumbai-to-destination shipping in the checkout quote."
         ],
         "post_delivery_checks": [
           "Verify received SHT41 chip identity, onboard I2C pull-ups on accessory lane 3, 0x44 CRC reads, and local temperature and humidity readings after mounting."

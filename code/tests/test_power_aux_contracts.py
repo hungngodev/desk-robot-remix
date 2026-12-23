@@ -8,11 +8,11 @@ from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from desk_robot import api_readonly_context, sleep_clock
 from desk_robot import controller as controller_mod
 from desk_robot import operations as operations_mod
-from desk_robot import sleep_clock
-from desk_robot.api_readonly_context import register_readonly_context_routes
 from desk_robot.api_robot_status import register_robot_status_routes
 from desk_robot.aux import NoseDialGate, fresh_aux_acquisition, validate_aux
 from desk_robot.config import RobotConfig, Settings
@@ -31,6 +31,7 @@ from desk_robot.sensor_event_contract import (
     is_valid_fuel_measurement,
 )
 from desk_robot.simulator import SimulatedHead, SimulationVision
+from desk_robot.transport import HttpHead
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -325,18 +326,24 @@ def test_default_is_wire_age_only():
 
 # --- Merged from test_power_tool_turn_fence.py ---
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("scenario", "expected_status"),
+    ("scenario", "awake", "continuous", "expected_status", "age_ms"),
     [
-        ("current", 200),
-        ("interrupted", 409),
-        ("reconnected", 409),
-        ("missing_owner", 409),
-        ("dashboard", 200),
+        ("current", 0.125, 0.125, 200, 150),
+        ("short_sleep", 0.125, 0.25, 200, 275),
+        ("awake_expired", 0.5, 0.5, 200, None),
+        ("sleep_expired", 0.125, 0.5, 200, None),
+        ("regressed_clock", 0.125, -0.125, 200, None),
+        ("interrupted", 0.125, 0.125, 409, None),
+        ("sleep_interrupted", 0.125, 0.5, 409, None),
+        ("reconnected", 0.125, 0.125, 409, None),
+        ("missing_owner", 0.125, 0.125, 409, None),
+        ("dashboard", 0.125, 0.125, 200, 150),
     ],
 )
-def test_power_tool_requires_same_live_human_turn_after_wroom_read(
-    settings, scenario, expected_status,
+async def test_power_tool_requires_same_live_human_turn_after_wroom_read(
+    settings, frame, monkeypatch, scenario, awake, continuous, expected_status, age_ms,
 ):
     settings.mode = "hardware"
     original = SimpleNamespace(_turn_epoch={"robot-01": 7})
@@ -345,49 +352,47 @@ def test_power_tool_requires_same_live_human_turn_after_wroom_read(
     )
     receipts = []
     reads = []
-
-    class Head:
-        async def aux_status(self):
-            reads.append(True)
-            if scenario == "interrupted":
-                original._turn_epoch["robot-01"] += 1
-            elif scenario == "reconnected":
-                # Same numeric turn on a different owner is NOT the same turn.
-                runtime.multimodal = SimpleNamespace(_turn_epoch={"robot-01": 7})
-            return {
-                "robot_id": "robot-01",
-                "power": {
-                    "fuel_valid": True, "fuel_seq": 4, "fuel_age_ms": 25,
-                    "cell_mv": 3860, "soc_centi": 5300,
-                },
-            }
-
-    coordinator = SimpleNamespace(
-        robot=lambda robot_id: robot_id,
-        heads={"robot-01": Head()},
+    clocks = SimpleNamespace(
+        monotonic=lambda: awake if reads else 0.0,
+        clock_gettime=lambda _: continuous if reads else 0.0,
+        CLOCK_MONOTONIC=1,
+        CLOCK_BOOTTIME=2,
     )
+    monkeypatch.setattr(sleep_clock, "time", clocks)
+    monkeypatch.setattr(api_readonly_context, "time", clocks)
+
+    head_config = RobotConfig(
+        id="robot-01", name="Test Pet", head_url="http://inert-head",
+        token_env="DESK_ROBOT_HEAD_01_TOKEN",
+    )
+    monkeypatch.setenv(head_config.token_env, "c" * 40)
+    frame["power"]["fuel_age_ms"] = 25
+
+    def head_response(request):
+        assert request.method == "GET" and request.url.path == "/api/aux"
+        assert request.headers["Authorization"] == "Bearer " + "c" * 40
+        reads.append(request.url.path)
+        if scenario in ("interrupted", "sleep_interrupted"):
+            original._turn_epoch["robot-01"] += 1
+        elif scenario == "reconnected":
+            # Same numeric turn on a different owner is NOT the same turn.
+            runtime.multimodal = SimpleNamespace(_turn_epoch={"robot-01": 7})
+        return httpx.Response(200, json=frame)
 
     def requested(request, robot_id):
         if request.headers.get("x-desk-robot-tool-receipt") != "1":
             return None
         visual = runtime.multimodal
-        return (
-            (visual, visual._turn_epoch[robot_id])
-            if visual is not None else None
-        )
+        return (visual, visual._turn_epoch[robot_id]) if visual is not None else None
 
     def remember(owner, robot_id, kind, summary):
         if owner is None:
             return False
-        visual, generation = owner
-        if visual._turn_epoch.get(robot_id) != generation:
-            return False
+        current(owner, robot_id, "Voice power tool turn superseded during read")
         receipts.append((robot_id, kind, summary))
         return True
 
     def current(owner, robot_id, detail):
-        # The production route rechecks ownership after a slow head read.
-        # Keep the standalone fixture equally strict on instance and epoch.
         visual, generation = owner
         if (runtime.multimodal is not visual
                 or visual._turn_epoch.get(robot_id) != generation):
@@ -395,31 +400,52 @@ def test_power_tool_requires_same_live_human_turn_after_wroom_read(
 
     app = FastAPI()
     app.state.runtime = runtime
-    register_readonly_context_routes(
-        app, settings, authorize=lambda: None,
-        coordinator=lambda: coordinator,
-        requested_tool_context=requested,
-        remember_tool_context=remember,
-        current_tool_context=current,
-        native_pet_speech_policy=lambda robot_id: {},
-    )
-    headers = (
-        {} if scenario == "dashboard"
-        else {"x-desk-robot-tool-receipt": "1"}
-    )
-    with TestClient(app) as client:
-        response = client.get("/v1/pet/robot-01/power-status", headers=headers)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(head_response)) as device:
+        fleet = SimpleNamespace(
+            robot=lambda robot_id: robot_id,
+            heads={"robot-01": HttpHead(head_config, device)},
+        )
+        api_readonly_context.register_readonly_context_routes(
+            app, settings, authorize=lambda: None,
+            coordinator=lambda: fleet,
+            requested_tool_context=requested,
+            remember_tool_context=remember,
+            current_tool_context=current,
+            native_pet_speech_policy=lambda robot_id: {},
+        )
+        headers = {} if scenario == "dashboard" else {"x-desk-robot-tool-receipt": "1"}
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://in-process",
+        ) as client:
+            response = await client.get("/v1/pet/robot-01/power-status", headers=headers)
 
     assert response.status_code == expected_status
-    assert len(reads) == (0 if scenario == "missing_owner" else 1)
+    assert reads == ([] if scenario == "missing_owner" else ["/api/aux"])
     if expected_status == 409:
-        assert "3860" not in response.text
-        assert "5300" not in response.text
+        assert "3900" not in response.text
+        assert "7500" not in response.text
         assert receipts == []
     else:
-        assert response.json()["reported_cell_mv"] == 3860
-        assert response.json()["sample_freshness_verified"] is False
-        assert len(receipts) == (0 if scenario == "dashboard" else 1)
+        data = response.json()
+        assert data["gauge_available"] is (age_ms is not None)
+        assert data["raw_fuel_age_ms"] == age_ms
+        assert data["reported_cell_mv"] == (3900 if age_ms is not None else None)
+        assert data["reported_soc_centi"] == (7500 if age_ms is not None else None)
+        assert data["raw_fuel_acquisition_seq"] == (10 if age_ms is not None else None)
+        for field in (
+            "sample_freshness_verified", "charging_verified", "battery_capacity_verified",
+            "motor_authorized", "charging_authorized",
+        ):
+            assert data[field] is False
+        if scenario == "dashboard":
+            assert receipts == []
+        else:
+            (robot_id, kind, summary), = receipts
+            assert (robot_id, kind) == ("robot-01", "robot_status")
+            if age_ms is None:
+                assert "unavailable" in summary and "75.0%" not in summary and "3900" not in summary
+            else:
+                assert f"75.0% estimate and 3900mV (age {age_ms}ms)" in summary
 
 
 # --- Merged from test_robot_status_turn_fence.py ---

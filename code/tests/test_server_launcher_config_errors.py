@@ -31,18 +31,19 @@ def test_invalid_fleet_file_reports_cli_error(tmp_path, content):
     assert "Traceback" not in result.stderr
 
 
-@pytest.mark.parametrize("explicit", [False, True])
-def test_launcher_credentials_follow_selected_config_from_other_cwd(tmp_path, explicit):
+@pytest.mark.parametrize(("explicit", "missing"), [(False, False), (True, False), (True, True)])
+def test_launcher_credentials_follow_selected_config_from_other_cwd(tmp_path, explicit, missing):
     config_dir = tmp_path / "fleet"
     config_dir.mkdir()
     config = config_dir / "local.toml"
     config.write_text('[[robots]]\nid = "robot-01"\ndevice_id = "head-01"\nvoice = "af_heart"\n')
     working = tmp_path / "unrelated"
     working.mkdir()
-    # A malformed selected file must fail before any installed server is used.
+    # A malformed file or missing explicit file fails before using the installed server.
     credentials = config_dir / ("custom.env" if explicit else "local.env")
-    credentials.write_text("EXAMPLE=one\nEXAMPLE=two\n")
-    credentials.chmod(0o600)
+    if not missing:
+        credentials.write_text("EXAMPLE=one\nEXAMPLE=two\n")
+        credentials.chmod(0o600)
     args = [sys.executable, str(ROOT / "laptop/server/run_server.py"),
             "--config", "../fleet/local.toml"]
     if explicit:
@@ -51,7 +52,12 @@ def test_launcher_credentials_follow_selected_config_from_other_cwd(tmp_path, ex
         args, cwd=working, capture_output=True, text=True, timeout=10, check=False,
     )
     assert result.returncode == 2
-    assert "Credential file contains a malformed or duplicate entry" in result.stderr
+    expected = (
+        "The file specified with --secrets does not exist"
+        if missing else "Credential file contains a malformed or duplicate entry"
+    )
+    assert expected in result.stderr
+    assert str(credentials) not in result.stderr
     assert "Traceback" not in result.stderr
 
 
