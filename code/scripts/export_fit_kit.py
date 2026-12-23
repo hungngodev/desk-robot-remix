@@ -828,7 +828,10 @@ def main() -> None:
         except ValueError as exc:
             parser.error(f"--build-volume-mm: {exc} (1 to 5000 mm)")
     if args.verify:
-        report = verify_fit_kit(args.repo, output_dir=args.output)
+        try:
+            report = verify_fit_kit(args.repo, output_dir=args.output)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
     else:
         report = export_kit(
             args.repo, output_dir=args.output, openscad=args.openscad,
