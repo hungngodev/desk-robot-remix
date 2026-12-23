@@ -268,9 +268,9 @@ async def capture(
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8008")
+    parser.add_argument("--url", default="http://127.0.0.1:8765")
     parser.add_argument("--robot", default="robot-01")
-    parser.add_argument("--token-env", default="DESK_ROBOT_OPERATOR_TOKEN")
+    parser.add_argument("--token-env", default="DESK_ROBOT_API_TOKEN")
     parser.add_argument("--calibration", type=Path, required=True)
     parser.add_argument(
         "--samples", type=int, default=8,
