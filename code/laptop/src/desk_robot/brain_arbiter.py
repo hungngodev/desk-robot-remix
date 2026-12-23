@@ -51,7 +51,7 @@ _PRESENT_SIGHT_RE = re.compile(
     re.IGNORECASE,
 )
 _COMPLETED_GRASP_RE = re.compile(
-    r"\bi(?:'ve|\s+have)?\s+(?:just\s+)?(?:picked\s+up|grasped|lifted|grabbed)\b",
+    r"\bi(?:['’]ve|\s+have)?\s+(?:just\s+)?(?:picked\s+up|grasped|lifted|grabbed)\b",
     re.IGNORECASE,
 )
 

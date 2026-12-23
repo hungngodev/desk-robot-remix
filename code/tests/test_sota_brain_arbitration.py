@@ -498,6 +498,11 @@ def test_claim_scoped_evidence_grant_blocks_hallucinations_keeps_metaphor():
             f"{opening} the red mug right now.", mem_grant,
             now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
         ) is True
+    for opening in ("I've grabbed", "I’ve grabbed", "I have grabbed"):
+        assert qualitative_claim_violates_grant(
+            f"{opening} the red mug.", mem_grant,
+            now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
+        ) is True
     assert claim_grant_allows(
         low_grant, robot_id="robot-01", now=13.0, consent_epoch=1, logical_turn_id=5,
     ) is False
