@@ -12,6 +12,7 @@ from desk_robot.api import (
 )
 from desk_robot.api_memory_routes import EpisodeMemoryCorrectionRequest
 from desk_robot.api_readonly_context import _active_robot_activity
+from desk_robot.async_tool_scheduler import validate_readonly_observation_plan
 from desk_robot.config import load_settings
 from fastapi import HTTPException
 from fastapi.routing import APIRoute
@@ -1308,7 +1309,7 @@ def test_readonly_inspection_preserves_active_navigation(settings, monkeypatch):
 def test_readonly_intent_helpers_preserve_explicit_request_policy(transcript, expected):
     from copy import deepcopy
 
-    from desk_robot.api_readonly_planner import _request_intents, _select_routes
+    from desk_robot.api_readonly_planner import _request_intents
 
     proposals = [{"route": route} for route in (
         "status", "power-status", "aux-status", "look", "voice-context",
@@ -1317,14 +1318,15 @@ def test_readonly_intent_helpers_preserve_explicit_request_policy(transcript, ex
     before = deepcopy(proposals)
     recall_only, intents = _request_intents(transcript)
     intents_before = intents.copy()
-    assert _select_routes(
-        proposals, recall_only, intents, camera_enabled=True, memory_allowed=True,
-    ) == expected
+    assert validate_readonly_observation_plan(
+        proposals, recall_only=recall_only, intents=intents,
+        camera_enabled=True, memory_allowed=True,
+    ).routes == tuple(expected)
     assert proposals == before and intents == intents_before
 
 
 def test_readonly_selection_preserves_scan_capacity_allowlist_and_consent():
-    from desk_robot.api_readonly_planner import _request_intents, _select_routes
+    from desk_robot.api_readonly_planner import _request_intents
 
     recall_only, intents = _request_intents(
         "Look at my desk and check battery and temperature and check safety status",
@@ -1334,24 +1336,27 @@ def test_readonly_selection_preserves_scan_capacity_allowlist_and_consent():
     proposals = [None, {"route": []}, {"route": "navigate"}, {"route": "look"},
                  {"route": "look"}, {"route": "power-status"},
                  {"route": "aux-status"}, {"route": "status"}]
-    assert _select_routes(
-        proposals, recall_only, intents, camera_enabled=True, memory_allowed=True,
-    ) == ["look", "power-status", "aux-status"]
-    assert _select_routes(
-        proposals, recall_only, intents, camera_enabled=False, memory_allowed=True,
-    ) == ["power-status", "aux-status", "status"]
-    assert _select_routes(
-        [None] * 8 + [{"route": "status"}], recall_only, intents,
+    assert validate_readonly_observation_plan(
+        proposals, recall_only=recall_only, intents=intents,
         camera_enabled=True, memory_allowed=True,
-    ) == []
-    assert _select_routes(
-        {"route": "status"}, recall_only, intents, camera_enabled=True, memory_allowed=True,
-    ) == []
+    ).routes == ("look", "power-status", "aux-status")
+    assert validate_readonly_observation_plan(
+        proposals, recall_only=recall_only, intents=intents,
+        camera_enabled=False, memory_allowed=True,
+    ).routes == ("power-status", "aux-status", "status")
+    assert validate_readonly_observation_plan(
+        [None] * 8 + [{"route": "status"}], recall_only=recall_only, intents=intents,
+        camera_enabled=True, memory_allowed=True,
+    ).routes == ()
+    assert validate_readonly_observation_plan(
+        {"route": "status"}, recall_only=recall_only, intents=intents,
+        camera_enabled=True, memory_allowed=True,
+    ).routes == ()
     recall_only, intents = _request_intents("What do you remember about our chats?")
-    assert _select_routes(
-        [{"route": "voice-context"}], recall_only, intents,
+    assert validate_readonly_observation_plan(
+        [{"route": "voice-context"}], recall_only=recall_only, intents=intents,
         camera_enabled=True, memory_allowed=False,
-    ) == []
+    ).routes == ()
 
 
 @pytest.mark.parametrize("camera_enabled, room_enabled", [
@@ -1658,9 +1663,9 @@ def test_readonly_model_failure_is_empty_but_cancellation_propagates():
 
 
 def test_readonly_planner_reports_capacity_overflow_and_rejected_routes():
-    from desk_robot.api_readonly_planner import _plan_response, _select_routes_with_meta
+    from desk_robot.api_readonly_planner import _plan_response
 
-    plan = _select_routes_with_meta(
+    plan = validate_readonly_observation_plan(
         [
             {"route": "status"},
             {"route": "power-status"},

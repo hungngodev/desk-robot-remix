@@ -293,36 +293,6 @@ def _request_intents(transcript: str) -> tuple[bool, dict[str, bool]]:
     }
 
 
-def _select_routes_with_meta(
-    choices: object, recall_only: bool, intents: dict[str, bool], *,
-    camera_enabled: bool, memory_allowed: bool,
-):
-    """Filter bounded untrusted proposals while retaining capacity telemetry."""
-    return validate_readonly_observation_plan(
-        choices,
-        recall_only=recall_only,
-        intents=intents,
-        camera_enabled=camera_enabled,
-        memory_allowed=memory_allowed,
-    )
-
-
-def _select_routes(
-    choices: object, recall_only: bool, intents: dict[str, bool], *,
-    camera_enabled: bool, memory_allowed: bool,
-) -> list[str]:
-    """Filter bounded untrusted proposals without performing any tool call."""
-    return list(
-        _select_routes_with_meta(
-            choices,
-            recall_only,
-            intents,
-            camera_enabled=camera_enabled,
-            memory_allowed=memory_allowed,
-        ).routes
-    )
-
-
 def _filter_timeline(
     timeline: list[dict], *, now: float, camera_enabled: bool,
     consent_started_at: float, room_enabled: bool,
@@ -666,8 +636,8 @@ def register_readonly_planner_routes(
         _revalidate_context(app, settings, robot_id, snapshot)
         recall_only, intents = _request_intents(transcript)
         _revalidate_selected_grants(settings, snapshot, choices, intents)
-        plan = _select_routes_with_meta(
-            choices, recall_only, intents,
+        plan = validate_readonly_observation_plan(
+            choices, recall_only=recall_only, intents=intents,
             camera_enabled=settings.voice_vision_tools_enabled,
             memory_allowed=(
                 snapshot.memory_granted_at_request
