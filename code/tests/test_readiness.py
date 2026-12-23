@@ -128,7 +128,7 @@ def test_host_stop_and_dock_faults_fail_closed_across_capabilities():
     }
 
 
-def test_status_endpoint_publishes_derived_capabilities():
+def test_status_endpoint_publishes_derived_capabilities(tmp_path):
     app = FastAPI()
     spatial = SimpleNamespace(grid_summary=lambda _rid: _anchored_spatial())
     app.state.runtime = SimpleNamespace(spatial=spatial)
@@ -173,7 +173,8 @@ def test_status_endpoint_publishes_derived_capabilities():
         ],
     }
 
-    # With live dock config evidence present, readiness does NOT require dock_motion_qualified.
+    # The path must name a regular file, but this projection does not parse it.
+    dock_file = tmp_path / "dock.json"
     app_ready = FastAPI()
     settings_ready = SimpleNamespace(
         mode="hardware",
@@ -183,7 +184,7 @@ def test_status_endpoint_publishes_derived_capabilities():
             SimpleNamespace(
                 id="robot-01",
                 dock_motion_qualified=False,
-                dock_calibration="dock.json",
+                dock_calibration=dock_file,
                 dock_beacon_id=1,
                 dock_turn_sign=1,
                 dock_forward_sign=1,
@@ -199,7 +200,18 @@ def test_status_endpoint_publishes_derived_capabilities():
         current_tool_context=lambda *_args: None,
     )
     with TestClient(app_ready) as client:
-        resp_ready = client.get("/v1/robots/robot-01/status")
+        url = "/v1/robots/robot-01/status"
+        for as_directory in (False, True):
+            if as_directory:
+                dock_file.mkdir()
+            blocked = client.get(url)
+            assert blocked.status_code == 200
+            assert blocked.json()["capabilities"]["dock"] == {
+                "ready": False, "state": "needs_setup", "blockers": ["dock_calibration_missing"],
+            }
+        dock_file.rmdir()
+        dock_file.write_text("{}", encoding="utf-8")
+        resp_ready = client.get(url)
     assert resp_ready.status_code == 200
     assert resp_ready.json()["capabilities"]["dock"] == {
         "ready": True, "state": "ready", "blockers": [],
