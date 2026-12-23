@@ -11304,6 +11304,76 @@ async def test_native_readonly_queue_overflow_speaks_limitation_not_partial_answ
         await asyncio.gather(worker, return_exceptions=True)
 
 
+@pytest.mark.parametrize(("advice", "selection", "unavailable"), [
+    (["voice-context"], "aux", True),
+    ("voice-context", "aux", False),
+    ([{"route": "voice-context"}], "aux", False),
+    (["voice-context", "voice-context"], "aux", False),
+    (["voice-context", "look"], "both", False),
+    (["voice-context"], "none", False),
+    (None, "aux", False),
+])
+async def test_native_plan_reports_bounded_unavailable_requested_clauses(
+    native, monkeypatch, advice, selection, unavailable,
+):
+    module, _ = native
+    session = _fleet_read_session(native, "consent-advisory")
+    session._memory_tools_enabled = selection == "both"
+    tools = [{"route": "aux-status", "payload": {}}] if selection != "none" else []
+    if selection == "both":
+        tools.append({"route": "voice-context", "payload": {"question": "Recall the notebook?"}})
+    calls = []
+
+    async def call(conn, route, payload):
+        calls.append(route)
+        if route == "plan-readonly":
+            plan = {
+                "robot_id": session.robot,
+                "source": "existing_mac_ollama_readonly_route_selection",
+                "untrusted_model_selection": True,
+                "model_can_arm_motors": False,
+                "tools": tools,
+                "rejected_routes": ["voice-context", "unrecognized"],
+            }
+            if advice is not None:
+                plan["unavailable_requested_routes"] = advice
+            return plan
+        if route == "aux-status":
+            return {
+                "robot_id": session.robot,
+                "climate": {"valid": True, "temp_centi": 2300, "rh_centi": 4200},
+                "power": {},
+            }
+        assert route == "voice-context" and selection == "both"
+        return {
+            "robot_id": session.robot, "private_memory_generation": 0,
+            "memories": [], "matched": False,
+        }
+
+    await _patch_plugins_tools(monkeypatch, call)
+    reads = module._TurnReads(voice=session._voice_turn_generation())
+    facts = await session._run_readonly_batch(
+        [("plan-readonly", {"transcript": "Check humidity and recall the notebook?"}, 0, 0)],
+        reads=reads,
+    )
+    assert facts == []  # No sibling reading, including the all-denied case.
+    children = [session._readonly_queue.get_nowait() for _ in tools]
+    assert session._readonly_queue.empty()
+    if children:
+        facts = await session._run_readonly_batch(children, reads=reads)
+    assert calls[:1] == ["plan-readonly"]
+    assert sorted(calls[1:]) == sorted(tool["route"] for tool in tools)
+    assert bool(facts) is (selection != "none")
+    if selection == "both":
+        assert facts[-1]["reason"] == "no_matching_retained_memory"
+    assert any(
+        fact.get("source") == "mac_tool_execution_unavailable"
+        and fact.get("route") == "voice-context" for fact in facts
+    ) is unavailable
+    assert "unrecognized" not in repr(facts)
+    assert session._readonly_capacity_exceeded is None
+
+
 async def test_native_semantic_planner_overflow_marks_entire_answer_incomplete(
     native, monkeypatch,
 ):

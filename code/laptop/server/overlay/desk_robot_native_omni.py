@@ -2637,7 +2637,7 @@ class NativeOmniSession:
             reads = _TurnReads()
         positions: dict[int, tuple[int, int]] = {}
         facts: dict[int, dict] = {}
-        rejected_routes: dict[int, str] = {}
+        unavailable_routes: dict[tuple[int, int], str] = {}
         pending_tasks: set[asyncio.Task] = set()
         active_routes: dict[int, str] = {}
         next_idx = 0
@@ -2818,7 +2818,7 @@ class NativeOmniSession:
                             or elapsed is None or elapsed >= 24.0):
                         self.native_readonly_tools_dropped += 1
                         if route != "plan-readonly":
-                            rejected_routes[index] = route
+                            unavailable_routes[positions[index]] = route
                         continue
                     if result.get("source") == (
                         "existing_mac_ollama_readonly_route_selection"
@@ -2848,6 +2848,20 @@ class NativeOmniSession:
                             # even if another layer already validates it.
                             self.native_readonly_tools_dropped += 1
                             continue
+                        unavailable = result.get("unavailable_requested_routes")
+                        accepted = {item["route"] for item in intents}
+                        if (
+                            route == "plan-readonly" and isinstance(unavailable, list)
+                            and 1 <= len(unavailable) <= 2
+                            and all(isinstance(name, str) and name in ("look", "voice-context")
+                                    and name not in accepted for name in unavailable)
+                            and len(set(unavailable)) == len(unavailable)
+                        ):
+                            # No tool ran for these clauses. Reuse the unavailable
+                            # outcome only beside facts from a completed read.
+                            clause = positions[index][0]
+                            for subindex, name in enumerate(unavailable, start=len(intents)):
+                                unavailable_routes[clause, subindex] = name
                         if result.get("capacity_exceeded") is True:
                             self._readonly_capacity_exceeded = (epoch, request_turn)
                         for subindex, planned in enumerate(intents):
@@ -2934,11 +2948,10 @@ class NativeOmniSession:
                     else:
                         # Do not voice the unqualified payload. A valid sibling
                         # fact may only accompany an explicit unavailable clause.
-                        rejected_routes[index] = route
+                        unavailable_routes[positions[index]] = route
             if not current():
                 return []
-            for index, route in rejected_routes.items():
-                reads.outcomes[positions[index]] = route
+            reads.outcomes.update(unavailable_routes)
             for index, fact in facts.items():
                 reads.outcomes[positions[index]] = fact
             return reads.facts()

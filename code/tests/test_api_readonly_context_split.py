@@ -1662,6 +1662,47 @@ def test_readonly_model_failure_is_empty_but_cancellation_propagates():
         asyncio.run(_model_choices(cancelled, "Check safety", ""))
 
 
+@pytest.mark.parametrize(("recall_requested", "memory_allowed", "unavailable"), [
+    (True, False, ["voice-context"]),
+    (False, False, None),
+    (True, True, None),
+])
+def test_planner_marks_only_explicit_consent_denials(
+    settings, recall_requested, memory_allowed, unavailable,
+):
+    from fastapi.testclient import TestClient
+
+    settings.mode = "hardware"
+    settings.voice_memory_tools_enabled = memory_allowed
+    question = "Could you figure out if your humidity is high"
+    if recall_requested:
+        question += ", and could you remember which notebook I mentioned"
+    question += "?"
+
+    class Planner:
+        async def reply(self, history):
+            return ('{"tools":[{"route":"aux-status"},{"route":"voice-context"},'
+                    '{"route":"voice-context"},{"route":"unrecognized"}]}')
+
+    runtime = SimpleNamespace(conversation=SimpleNamespace(chat=Planner()))
+    app = create_app(settings, runtime=runtime)
+    app.state.runtime = runtime
+    app.state.operator_token = "operator-test-token"
+    app.state.tool_token = "tool-test-token"
+    response = TestClient(app).post(
+        "/v1/pet/robot-01/plan-readonly",
+        headers={"Authorization": "Bearer tool-test-token"},
+        json={"transcript": question},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data.get("unavailable_requested_routes") == unavailable
+    tools = ["aux-status", "voice-context"] if memory_allowed else ["aux-status"]
+    assert [tool["route"] for tool in data["tools"]] == tools
+    assert "capacity_exceeded" not in data
+    assert "unrecognized" in data["rejected_routes"]
+
+
 def test_readonly_planner_reports_capacity_overflow_and_rejected_routes():
     from desk_robot.api_readonly_planner import _plan_response
 
