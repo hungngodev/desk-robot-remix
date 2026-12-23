@@ -12,7 +12,7 @@ import re
 from collections.abc import AsyncIterable, AsyncIterator
 
 _TITLES = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Prof|TS|ThS|GS|PGS)\.\Z", re.IGNORECASE)
-_END = re.compile(r"""[.!?。！？]+["'”’»」』）)\]}]*""")
+_END = re.compile(r"""(?:[.!?。！？]+|…+)["'”’»」』）)\]}]*""")
 
 
 class _SpeechSegment(str):
