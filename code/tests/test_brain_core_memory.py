@@ -81,17 +81,21 @@ def test_only_operator_can_edit_and_models_need_opt_in_to_read_core(
     tool = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
     url = "/v1/pet/robot-01/core-memory/favorite_game"
     with TestClient(create_app(settings)) as client:
-        assert client.put(url, headers=tool, json={"value": "checkers"}).status_code == 403
-        assert client.delete(url, headers=tool).status_code == 403
+        denial = {"detail": "An operator token is required"}
+        response = client.put(url, headers=tool, json={"value": "checkers"})
+        assert (response.status_code, response.json()) == (403, denial)
+        response = client.delete(url, headers=tool)
+        assert (response.status_code, response.json()) == (403, denial)
         memory = client.app.state.runtime.memory
         memory.remember(
             "robot-01", "operator_fix", "The key was blue", kind="key",
             source_robot="robot-01", witnessed=True,
         )
         episode = "/v1/pet/robot-01/memories/operator_fix"
-        assert client.patch(
+        response = client.patch(
             episode, headers=tool, json={"summary": "The key was green"},
-        ).status_code == 403
+        )
+        assert (response.status_code, response.json()) == (403, denial)
         corrected = client.patch(
             episode, headers=operator, json={"summary": "The key was green"},
         )
