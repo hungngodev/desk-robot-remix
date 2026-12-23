@@ -367,7 +367,9 @@ def main() -> None:
     except UnicodeDecodeError:
         parser.error("Stability measurements must be UTF-8 JSON")
     except json.JSONDecodeError as exc:
-        parser.error(f"Invalid stability measurements JSON at line {exc.lineno}, column {exc.colno}")
+        parser.error(
+            f"Invalid stability measurements JSON at line {exc.lineno}, column {exc.colno}"
+        )
     except ValueError:
         parser.error("Invalid stability measurements JSON: duplicate key or unsupported number")
     try:
