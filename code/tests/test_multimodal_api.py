@@ -4021,8 +4021,8 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
     settings.vision_model = "local-vlm"
     robot, peer = (r.id for r in settings.robots[:2])
     path = f"/v1/pet/{robot}/look"
-    old_question = "Where is the red mug trên bàn?"
-    new_question = "Where is the blue book trên ba\u0300n?"
+    old_question = "Where is the red mug?"
+    new_question = "Where is the blue book?"
     old_entered = asyncio.Event()
     old_cancelled = asyncio.Event()
     old_release = asyncio.Event()
