@@ -239,6 +239,41 @@ def test_room_station_cli_keeps_preinstall_separate_from_verification(tmp_path, 
     assert calls.mock_calls == expected
 
 
+@pytest.mark.parametrize(("environment", "known"), [
+    ("xiao_nrf52840_room_bench", True),
+    ("unknown_profile", False),
+    ("private/path", False),
+])
+def test_room_station_cli_reports_missing_profile_inventory(
+    tmp_path, monkeypatch, capsys, environment, known,
+):
+    import verify_room_station_dependencies as station
+
+    (tmp_path / 'toolchain-lock.json').write_text(json.dumps({'room_station': LOCK}))
+    ini = tmp_path / 'firmware/room_station/platformio.ini'
+    ini.parent.mkdir(parents=True)
+    ini.write_text('[env:xiao_nrf52840_room_bench]\n', encoding='utf-8')
+    monkeypatch.setattr(station, 'CODE', tmp_path)
+    monkeypatch.setattr(sys, 'argv', ['verify', '--verify-adapted-drivers', environment])
+    with pytest.raises(SystemExit) as exc:
+        station.main()
+    assert exc.value.code == 1
+    out, err = capsys.readouterr()
+    assert not out
+    assert str(tmp_path) not in err
+    expected = (
+        "Room station dependency inventory is missing. "
+        "Follow the locked preinstall and build steps in code/firmware/room_station/README.md."
+    )
+    if known:
+        expected += (
+            " After preinstall, build from the repository root: "
+            f"uvx --from platformio=={LOCK['platformio']} "
+            f"pio run -d code/firmware/room_station -e {environment}"
+        )
+    assert err == expected + '\n'
+
+
 @pytest.mark.parametrize("explicit", [False, True], ids=["inherit", "override"])
 @pytest.mark.parametrize("ambient", [False, True], ids=["unset", "ambient"])
 def test_room_station_preinstall_uses_selected_core_directory(
