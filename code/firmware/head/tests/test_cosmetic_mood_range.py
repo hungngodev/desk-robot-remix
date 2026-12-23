@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from desk_robot.expression_policy import _MODEL_MOODS, model_mood_event
+from desk_robot.expression_policy import MODEL_MOODS, model_mood_event
 
 OVERLAY = Path(__file__).resolve().parents[1] / "overlay"
 
@@ -18,7 +18,7 @@ def test_sense_cosmetic_name_mapping():
     sense = (OVERLAY.parent / "sense" / "desk_robot_sense.cc").read_text()
     mapping = sense.split("static const char* CosmeticMoodName(", 1)[1].split("\n    }", 1)[0]
     assert dict(re.findall(r'case CosmeticMood::k(\w+): return "(\w+)";', mapping)) == {
-        mood.capitalize(): mood for mood in _MODEL_MOODS
+        mood.capitalize(): mood for mood in MODEL_MOODS
     }
     assert 'default: return "neutral";' in mapping
 
@@ -28,7 +28,7 @@ def test_cosmetic_mood_range_and_fault_classification(tmp_path):
     if not compiler:
         pytest.skip("Native C++ compiler unavailable")
     moods = ("neutral", "happy", "thinking", "surprised")
-    assert _MODEL_MOODS == frozenset(moods)
+    assert MODEL_MOODS == moods
     events = [model_mood_event(mood) for mood in moods]
     assert events == [f"mood:{mood}" for mood in moods]
     for mood in ("sleepy", "sad", "angry", "none", "happy:14", "Happy", "happy ", 14, 0.5):
