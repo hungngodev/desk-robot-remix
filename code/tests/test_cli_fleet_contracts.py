@@ -40,6 +40,22 @@ def demo_config(tmp_path, request):
     return config
 
 
+def test_demo_cli_names_equal_daily_quiet_hours(demo_config, monkeypatch, capsys):
+    demo_config.write_text(
+        'pet_quiet_hours = ["22:00", "22:00"]\n' + demo_config.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "argv", ["desk-robot", "--config", str(demo_config), "demo"])
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.err == "Invalid configuration: pet_quiet_hours (value_error)\n"
+    assert not captured.out
+
+
 async def test_shipped_demo_memory_is_separate_from_hardware(demo_config, tmp_path):
     simulation = cli.load_settings(demo_config)
     ids = [robot.id for robot in simulation.robots]
