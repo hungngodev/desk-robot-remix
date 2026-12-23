@@ -46,7 +46,9 @@ def load_trial_rows(path: Path) -> list[dict]:
                 parse_float=_finite_side_trial_float,
             )
             if not isinstance(row, dict):
-                raise ValueError("Expected a JSON object")
+                raise ValueError(
+                    "Expected a JSON object with labeled robot identity, side and near/far"
+                )
             rows.append(row)
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"Side-range trial line {number}: {exc}") from exc

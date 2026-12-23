@@ -178,7 +178,8 @@ def test_non_object_jsonl_row_reports_original_line(tmp_path, monkeypatch, capsy
     assert rejected.value.code == 2
     assert not captured.out
     assert captured.err.splitlines()[-1] == (
-        "calibrate_side_ranges.py: error: Side-range trial line 4: Expected a JSON object"
+        "calibrate_side_ranges.py: error: Side-range trial line 4: "
+        "Expected a JSON object with labeled robot identity, side and near/far"
     )
     assert str(path) not in captured.err
     assert "private-trial-canary" not in captured.err
