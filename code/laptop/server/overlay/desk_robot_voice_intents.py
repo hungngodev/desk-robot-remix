@@ -585,10 +585,16 @@ def _strip_withdrawn_prefix(transcript: str) -> str:
     return transcript[last_end:] if last_end else transcript
 
 
+class ReadonlyRouteBatch(NamedTuple):
+    requests: tuple[tuple[str, dict], ...]
+    over_capacity: bool
+    replacement: str | None
+
+
 def native_readonly_requests_with_capacity(
     transcript: str, *, robot_name: str | None = None,
     fleet_names: tuple[str, ...] = (),
-) -> tuple[tuple[tuple[str, dict], ...], bool, str | None]:
+) -> ReadonlyRouteBatch:
     """Return bounded routes, overcapacity, and the admitted replacement text.
 
     This is not an agent action planner or a physical action command.
@@ -600,12 +606,12 @@ def native_readonly_requests_with_capacity(
             or withdraws_readonly_request(
                 transcript, robot_name=robot_name, fleet_names=fleet_names,
             )):
-        return (), False, None
+        return ReadonlyRouteBatch((), False, None)
     transcript = _local_read_text(
         transcript, robot_name=robot_name, fleet_names=fleet_names,
     )
     if not transcript:
-        return (), False, None
+        return ReadonlyRouteBatch((), False, None)
     surviving = _strip_withdrawn_prefix(transcript)
     replaced = surviving != transcript
     transcript = surviving
@@ -620,7 +626,7 @@ def native_readonly_requests_with_capacity(
         tail = clauses_by_sentence[-1].strip()
         if (len(clauses_by_sentence) < 2 or not tail.endswith("?")
                 or not 3 <= len(tail) <= 280):
-            return (), False, None
+            return ReadonlyRouteBatch((), False, None)
         truncated_requested_read = any(
             native_readonly_request(
                 sentence, robot_name=robot_name, fleet_names=fleet_names,
@@ -669,17 +675,20 @@ def native_readonly_requests_with_capacity(
         # its first explicit request and disclose the missing second read,
         # even when the whole utterance also matches the route grammar.
         if unmerged_requested_read:
-            return tuple(found), True, replacement
+            return ReadonlyRouteBatch(tuple(found), True, replacement)
         # Preserve the entire spoken memory/visual question where possible.
         # If the first clause was an unsupported physical command, still
         # permit an explicitly requested independent READ-ONLY second clause.
-        return (
+        return ReadonlyRouteBatch(
             (whole,) if whole is not None else tuple(found),
             truncated_requested_read,
             replacement if whole is not None or found else None,
         )
-    return (tuple(found[:3]), len(found) > 3 or
-            truncated_requested_read or unmerged_requested_read, replacement)
+    return ReadonlyRouteBatch(
+        tuple(found[:3]),
+        len(found) > 3 or truncated_requested_read or unmerged_requested_read,
+        replacement,
+    )
 
 
 def native_readonly_requests(

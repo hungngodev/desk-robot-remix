@@ -11413,6 +11413,31 @@ async def test_native_asr_keeps_grounding_with_the_admitted_read(
     session._reserve_tool_speech.assert_awaited_once()
 
 
+async def test_native_asr_keeps_replacement_when_sibling_route_already_queued(native):
+    from unittest.mock import AsyncMock
+
+    module, bridge = native
+    conn, _ = connection()
+    bridge.connections["mac-01"] = conn
+    session = module.NativeOmniSession(
+        conn, url="ws://127.0.0.1:8099/v1/realtime?duplex=1",
+        model="openbmb/MiniCPM-o-4_5", token="p" * 32,
+    )
+    session.connected = True
+    session._live_transcript_enabled = True
+    session._reserve_tool_speech = AsyncMock()
+    session._readonly_requests.add(("power-status", "{}"))
+    session._asr_item_turns["item"] = (session._input_generation, session._readonly_turn)
+    event = {
+        "item_id": "item",
+        "transcript": "Check your pressure, never mind, check your battery and check your humidity",
+    }
+    await session._receive_asr(event)
+    assert session._readonly_queue.get_nowait()[:2] == ("aux-status", {})
+    assert session._readonly_queue.empty()
+    assert session._tool_question == "check your battery and check your humidity"
+
+
 def test_compound_visual_targets_survive_one_camera_route(native):
     module, _ = native
     requests, incomplete, _ = module.native_readonly_requests_with_capacity(

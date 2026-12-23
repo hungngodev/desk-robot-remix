@@ -684,6 +684,17 @@ def test_clock_drift_rejects_near_silent_gap_between_primary_windows():
         estimate_clock_drift(reference, microphone)
 
 
+def test_clock_drift_rejects_peak_at_upper_search_limit():
+    rng = np.random.default_rng(1819)
+    speaker = rng.normal(0, 0.15, 64000)
+    lag = 80 * 16
+    mic = np.concatenate((np.zeros(lag), speaker))[:len(speaker)]
+    with pytest.raises(ValueError, match="hit search limit"):
+        estimate_clock_drift(speaker, mic, max_delay_ms=80)
+    result = estimate_clock_drift(speaker, mic, max_delay_ms=81)
+    assert result["clock_drift_ppm_estimate"] == pytest.approx(0.0, abs=25)
+
+
 @pytest.mark.parametrize("channel", ["reference", "microphone"])
 @pytest.mark.parametrize("rail", [-1.0, 32767 / 32768, 1.1, -1.1])
 def test_saturated_pcm_cannot_emit_aec_delay(channel, rail):

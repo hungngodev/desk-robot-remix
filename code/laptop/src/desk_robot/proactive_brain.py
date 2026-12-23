@@ -99,16 +99,22 @@ def _bounded_proactive_receipt(
         if over_budget({"memory_recall": fact_only}):
             recall.update(selected_core_fact=None, partial_recall=True)
     minimum_rows = 0 if recall.get("selected_core_fact") else 1
+    if "memory_recall" in selected and isinstance(rows, list) and over_budget(selected):
+        # Drop any individually unfit card before popping shorter evidence.
+        kept = [
+            row for row in rows
+            if not over_budget({"memory_recall": {**recall, "episodes": [row]}})
+        ]
+        if len(kept) < len(rows):
+            rows[:] = kept
+            recall["partial_recall"] = True
+            if len(rows) < minimum_rows:
+                raise RuntimeError("No bounded authenticated tool evidence")
     while over_budget(selected):
         if isinstance(rows, list) and len(rows) > minimum_rows:
+            rows.pop()
             if "memory_recall" in selected:
                 recall["partial_recall"] = True
-                # An individually unfit card must not crowd out shorter evidence.
-                first_only = {**recall, "episodes": rows[:1]}
-                if over_budget({"memory_recall": first_only}):
-                    rows.pop(0)
-                    continue
-            rows.pop()
             continue
         raise RuntimeError("No bounded authenticated tool evidence")
     return {
