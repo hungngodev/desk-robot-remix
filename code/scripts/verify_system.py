@@ -194,7 +194,9 @@ def run(name: str, argv: list[str], cwd: Path, timeout: int) -> dict:
         "pass": False, "exit_code": None, "error": None,
         "elapsed_s": None, "output_tail": "",
     }
+    env = {**_verification_git_env(), "PYTHONUNBUFFERED": "1"}
     if name == "python-tests":
+        env.pop("PYTEST_ADDOPTS", None)
         try:
             fixture_errors = required_upstream_fixture_errors()
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -211,7 +213,7 @@ def run(name: str, argv: list[str], cwd: Path, timeout: int) -> dict:
         response = subprocess.run(
             argv, cwd=cwd, capture_output=True, text=True,
             errors="replace", timeout=timeout, check=False,
-            env={**_verification_git_env(), "PYTHONUNBUFFERED": "1"},
+            env=env,
         )
         result["exit_code"] = response.returncode
         result["pass"] = response.returncode == 0
