@@ -287,7 +287,14 @@ def test_firmware_lanes_skip_only_docs_only_pull_requests(tmp_path):
         )
     raw = jobs["body-platformio"]["steps"][3]["run"]
 
-    def run_scope(name: str, event_name: str, files: list[str], *, fetch_ok: bool = True) -> str:
+    def run_scope(
+        name: str,
+        event_name: str,
+        files: list[str],
+        *,
+        fetch_ok: bool = True,
+        diff_ok: bool = True,
+    ) -> str:
         repo = tmp_path / name
         repo.mkdir()
         out = repo / "github_output"
@@ -295,10 +302,13 @@ def test_firmware_lanes_skip_only_docs_only_pull_requests(tmp_path):
             "${{ github.event.pull_request.base.sha }}", "deadbeef",
         )
         nul_paths = "".join(f"{path}\\0" for path in files)
+        diff_rc = "0" if diff_ok else "128"
         stub = (
             "git() {\n"
             '  if [[ "$*" == *" fetch "* ]]; then return ' + ("0" if fetch_ok else "1") + "; fi\n"
-            '  if [[ "$*" == *" diff --name-only -z "* ]]; then printf \'' + nul_paths + "'; return 0; fi\n"
+            '  if [[ "$*" == *" diff --name-only -z "* ]]; then printf \''
+            + nul_paths
+            + f"'; return {diff_rc}; fi\n"
             '  command git "$@"\n'
             "}\n"
         )
@@ -315,4 +325,5 @@ def test_firmware_lanes_skip_only_docs_only_pull_requests(tmp_path):
     assert run_scope("pr-json", "pull_request", ["docs/a.md", "docs/hardware/full-feature-plan.json"]) == "run_firmware=true"
     assert run_scope("pr-py", "pull_request", ["docs/a.md", "code/x.py"]) == "run_firmware=true"
     assert run_scope("pr-fetch-fail", "pull_request", ["docs/a.md"], fetch_ok=False) == "run_firmware=true"
+    assert run_scope("pr-diff-fail", "pull_request", ["docs/a.md"], diff_ok=False) == "run_firmware=true"
     assert run_scope("pr-empty", "pull_request", []) == "run_firmware=true"
