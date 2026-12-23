@@ -1241,7 +1241,7 @@ async def test_public_dock_replay_stops_without_unqualified_recovery(
             elif outcome == "queued_stream_replaced":
                 assert "Dock JPEG source changed at guarded dispatch" in job.error
             else:
-                assert job.error == "TimeoutError"
+                assert job.error == "Motion job exceeded the configured time limit"
                 await asyncio.wait_for(head.snapshot_cancelled.wait(), timeout=1)
         # The diagnostic is the existing read-only pin observer, after HALT.
         # Neither seat+PGOOD+CHG nor the approach result verifies charging.
