@@ -13,6 +13,7 @@ import asyncio
 import ipaddress
 import json
 import os
+import stat
 import time
 import wave
 from collections.abc import Callable
@@ -380,6 +381,15 @@ def main() -> None:
     for dest in destinations:
         if os.path.lexists(parent / dest.name):
             parser.error(f"Output exists: {dest}. Use a fresh path even for quiet input.")
+    try:
+        parent_is_nondirectory = not stat.S_ISDIR(path.parent.stat().st_mode)
+    except NotADirectoryError:
+        parent_is_nondirectory = True
+    except OSError:
+        # Leave absent or uninspectable parents to the existing save path.
+        parent_is_nondirectory = False
+    if parent_is_nondirectory:
+        parser.error("--output-wav parent must be a directory")
     pcm = read_wav(args.input_wav)
     jpeg = read_jpeg(args.frame_jpeg)
     results = asyncio.run(probe_fleet(
