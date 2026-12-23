@@ -480,6 +480,22 @@ def test_a5_summary_exposes_distinct_firmware_and_calibration_and_holds_placehol
     assert "calibration" in placeholder_report["placeholder_identities"]
 
 
+@pytest.mark.parametrize("require_pass", [False, True])
+def test_a5_cli_requires_manifest_to_check_print_receipt(tmp_path, require_pass):
+    csv_path = tmp_path / "empty-trials.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        csv.DictWriter(stream, fieldnames=list(trial_rows()[0])).writeheader()
+    args = [sys.executable, str(SCRIPT), "--file", str(csv_path), "--require-print-receipt"]
+    if require_pass:
+        args.append("--require-pass")
+
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "Qualified A5 evidence requires --run-manifest" in result.stderr
+
+
 def test_a5_cli_validates_run_manifest_and_rejects_stale_or_placeholder_provenance(tmp_path):
     import hashlib
 
