@@ -437,12 +437,18 @@ class KokoroHeadSpeaker:
                 err.add_note("Xiaozhi speaker lease retirement unconfirmed")
             raise err
         context_token = self._lease_context.set(lease_id)
+        primary: BaseException | None = None
         try:
             yield
+        except BaseException as exc:
+            primary = exc
+            raise
         finally:
             try:
                 if not await _bounded_release():
-                    raise RuntimeError("Xiaozhi speaker session release unconfirmed")
+                    if primary is None:
+                        raise RuntimeError("Xiaozhi speaker session release unconfirmed")
+                    primary.add_note("Xiaozhi speaker lease retirement unconfirmed")
             finally:
                 self._lease_context.reset(context_token)
 
