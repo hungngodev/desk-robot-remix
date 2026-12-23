@@ -465,6 +465,43 @@ def test_successful_test_stages_do_not_certify_unpinned_checkout(
     assert receipt["assembly_ready"] is False
 
 
+@pytest.mark.parametrize("build_path", ["relative", "absolute", "default"])
+def test_body_cli_interprets_build_path_from_invoking_directory(monkeypatch, tmp_path, build_path):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(verify.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(verify, "source_snapshot", lambda: {
+        "sha": "a" * 40, "tracked_clean": True,
+        "root_tree_intact": True, "error": None,
+    })
+    calls = []
+
+    def run(argv, *, cwd, **kwargs):
+        calls.append((argv, cwd))
+        return verify.subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(verify.subprocess, "run", run)
+    args = ["verify_system.py", "--suite", "body", "--report", "verification.json"]
+    build = tmp_path / "build output" / "profile"
+    if build_path == "default":
+        build = tmp_path / "desk-robot-body-verify"
+    else:
+        value = build.relative_to(tmp_path) if build_path == "relative" else build
+        args.extend(["--build-dir", str(value)])
+    monkeypatch.setattr(verify.sys, "argv", args)
+
+    assert verify.main() == 0
+    assert len(calls) == 3
+    for (argv, cwd), flag in zip(calls, ("-B", "--build", "--test-dir"), strict=True):
+        assert cwd == ROOT
+        assert argv[argv.index(flag) + 1] == str(build)
+    receipt = json.loads((tmp_path / "verification.json").read_text(encoding="utf-8"))
+    assert receipt["source_suite_pass"] is True
+    assert receipt["physical_hardware_verified"] is False
+    assert not build.exists()
+
+
 def test_source_snapshot_rejects_unverified_or_dirty_git(monkeypatch):
     outputs = iter((str(verify.ROOT), "a" * 40, " M code/scripts/verify_system.py\\n", ""))
     monkeypatch.setattr(verify.subprocess, "check_output",
