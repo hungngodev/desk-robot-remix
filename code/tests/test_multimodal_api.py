@@ -4021,8 +4021,8 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
     settings.vision_model = "local-vlm"
     robot, peer = (r.id for r in settings.robots[:2])
     path = f"/v1/pet/{robot}/look"
-    old_question = "Where is the red mug?"
-    new_question = "Where is the blue book?"
+    old_question = "Where is the red mug trên bàn?"
+    new_question = "Where is the blue book trên ba\u0300n?"
     old_entered = asyncio.Event()
     old_cancelled = asyncio.Event()
     old_release = asyncio.Event()
@@ -4118,6 +4118,13 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
 
                 previous = await asyncio.wait_for(old, timeout=2)
                 assert previous.status_code == 409
+                if change == "vad":
+                    error = "Visual query cancelled by newer speech"
+                elif change == "late":
+                    error = "Visual answer superseded by new speech"
+                else:
+                    error = "Visual question superseded by source voice turn"
+                assert previous.json() == {"error": error}
                 assert "Obsolete red mug" not in previous.text
                 assert service.hub.recent_tool_context(robot, time.monotonic()) == []
                 assert not reservations and not service.inference_lock.locked()

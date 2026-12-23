@@ -3196,11 +3196,18 @@ class MultimodalOrchestrator:
             ):
                 raise RuntimeError("Camera consent revoked during visual query") from None
             if not current_turn():
-                reason = (
-                    "newer speech" if self._turn_epoch[robot_id] != turn
-                    else "newer visual question"
-                )
-                raise RuntimeError(f"Visual query cancelled by {reason}") from None
+                if self._turn_epoch[robot_id] != turn:
+                    error = "Visual query cancelled by newer speech"
+                elif (
+                    voice_turn_generation is not None
+                    and self._question_epoch[robot_id] == question_epoch
+                    and robot_id not in self._look_sources
+                ):
+                    # The bridge can retire the original source before local VAD.
+                    error = "Visual question superseded by source voice turn"
+                else:
+                    error = "Visual query cancelled by newer visual question"
+                raise RuntimeError(error) from None
             raise
         finally:
             if self._look_tasks.get(robot_id) is current:
