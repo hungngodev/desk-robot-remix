@@ -11,6 +11,15 @@ from handbook_links import _assert_local_link
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _run_budget_cli(*args, check=False):
+    import subprocess
+
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_budget.py"), *args],
+        capture_output=True, text=True, timeout=15, **({"check": True} if check else {}),
+    )
+
+
 def module(name):
     spec = importlib.util.spec_from_file_location(name, ROOT / f"scripts/{name}.py")
     value = importlib.util.module_from_spec(spec)
@@ -126,16 +135,9 @@ def test_legacy_budget_accepts_explicit_usd_currency():
 
 
 def test_legacy_budget_cli_warns_when_partial_cost_exceeds_cap(tmp_path):
-    import subprocess
-    import sys
-
     path = tmp_path / "historical.json"
     path.write_text(json.dumps(historical_quoted_budget()), encoding="utf-8")
-    completed = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check_budget.py"),
-         "--bom", str(path), "--shipping", "31"],
-        capture_output=True, text=True, timeout=15,
-    )
+    completed = _run_budget_cli("--bom", str(path), "--shipping", "31")
     assert completed.returncode == 0
     assert json.loads(completed.stdout)["planning_over_cap"] is True
     assert "WARNING: known planning costs exceed the USD cap." in completed.stderr
@@ -174,39 +176,25 @@ def test_legacy_budget_bounds_quantity_and_aggregate_cost():
 
 @pytest.mark.parametrize("token", ["1e-999", "10.0000000000000001"])
 def test_legacy_budget_cli_rejects_subcent_json_tokens(tmp_path, token):
-    import subprocess
-    import sys
-
     data = historical_quoted_budget()
     data["items"][0]["unit_usd"] = "raw-price-token"
     path = tmp_path / "historical.json"
     path.write_text(
         json.dumps(data).replace('"raw-price-token"', token), encoding="utf-8",
     )
-    completed = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check_budget.py"),
-         "--bom", str(path), "--shipping", "0", "--tax", "0"],
-        capture_output=True, text=True, timeout=15,
-    )
+    completed = _run_budget_cli("--bom", str(path), "--shipping", "0", "--tax", "0")
     assert completed.returncode == 2
     assert "exact USD cents" in completed.stderr
     assert not completed.stdout.strip()
 
 
 def test_legacy_budget_cli_preserves_exact_decimal_money(tmp_path):
-    import subprocess
-    import sys
-
     data = historical_quoted_budget()
     data["cap_usd"] = 20.46
     data["items"][0]["unit_usd"] = 10.23
     path = tmp_path / "historical.json"
     path.write_text(json.dumps(data), encoding="utf-8")
-    completed = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check_budget.py"),
-         "--bom", str(path), "--shipping", "0", "--tax", "0"],
-        capture_output=True, text=True, timeout=15, check=True,
-    )
+    completed = _run_budget_cli("--bom", str(path), "--shipping", "0", "--tax", "0", check=True)
     output = json.loads(completed.stdout)
     assert output["quoted_total_usd"] == output["cap_usd"] == 20.46
     assert output["historical_math_ready"] is True
@@ -299,14 +287,9 @@ def test_legacy_budget_rejects_untrusted_release_like_inputs(field, value):
     ("-1", "finite non-negative"), ("0.001", "exact USD cents"),
 ])
 def test_legacy_budget_cli_rejects_bad_fee_text(tmp_path, flag, value, message):
-    import subprocess
-
     path = tmp_path / "historical.json"
     path.write_text(json.dumps(historical_quoted_budget()), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check_budget.py"), "--bom", str(path), flag, value],
-        capture_output=True, text=True, timeout=15,
-    )
+    result = _run_budget_cli("--bom", str(path), flag, value)
     assert result.returncode == 2 and not result.stdout
     assert message in result.stderr and "Traceback" not in result.stderr
 
@@ -316,20 +299,12 @@ def test_legacy_budget_cli_rejects_bad_fee_text(tmp_path, flag, value, message):
     (["--tax", "1.00"], "only valid with an explicit --bom"),
 ])
 def test_budget_cli_rejects_fee_overrides_before_loading_plan(args, message):
-    import subprocess
-
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check_budget.py"), *args],
-        capture_output=True, text=True, timeout=15,
-    )
+    result = _run_budget_cli(*args)
     assert result.returncode == 2 and not result.stdout
     assert message in result.stderr and "Traceback" not in result.stderr
 
 
 def test_legacy_budget_valid_math_still_cannot_authorize_purchase_cli(tmp_path):
-    import subprocess
-    import sys
-
     data = historical_quoted_budget()
     budget = module("check_budget").budget
     assert budget(data, 5, 2)["known_subtotal_usd"] == 20
@@ -337,11 +312,8 @@ def test_legacy_budget_valid_math_still_cannot_authorize_purchase_cli(tmp_path):
     assert budget(data, 5, 2)["purchase_ready"] is True
     path = tmp_path / "valid-historical.json"
     path.write_text(json.dumps(data), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check_budget.py"),
-         "--bom", str(path), "--shipping", "5.000", "--tax", "2.00",
-         "--require-ready"],
-        capture_output=True, text=True, timeout=15,
+    result = _run_budget_cli(
+        "--bom", str(path), "--shipping", "5.000", "--tax", "2.00", "--require-ready",
     )
     assert result.returncode == 2
     assert "HOLD: legacy BOM cannot approve a purchase" in result.stderr
@@ -352,12 +324,7 @@ def test_legacy_budget_valid_math_still_cannot_authorize_purchase_cli(tmp_path):
     data["items"][0]["quantity"] = -10
     path = tmp_path / "unsafe-historical.json"
     path.write_text(json.dumps(data), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check_budget.py"),
-         "--bom", str(path), "--shipping", "0", "--tax", "0",
-         "--require-ready"],
-        capture_output=True, text=True, timeout=15,
-    )
+    result = _run_budget_cli("--bom", str(path), "--shipping", "0", "--tax", "0", "--require-ready")
     assert result.returncode == 2
     assert "positive integer" in result.stderr
     assert not result.stdout.strip()
@@ -695,12 +662,7 @@ def test_default_budget_cli_rejects_invalid_plan(tmp_path, monkeypatch, capsys, 
 
 
 def test_default_budget_cli_uses_canonical_first_unit_not_historical_bom():
-    import subprocess
-    import sys
-
-    cmd = [sys.executable, str(ROOT / "scripts/check_budget.py")]
-    completed = subprocess.run(cmd, capture_output=True, text=True,
-                               check=True, timeout=15)
+    completed = _run_budget_cli(check=True)
     current = json.loads(completed.stdout)
     assert current["source"] == "canonical full-feature-plan.json"
     assert current["purchase_ready"] is False
@@ -729,8 +691,7 @@ def test_default_budget_cli_uses_canonical_first_unit_not_historical_bom():
     assert "WARNING: hypothetical historical sample selection" not in completed.stderr
     assert all("VL53L4CD" not in item["name"]
                for item in current["evaluation_cart"]["items"])
-    denied = subprocess.run([*cmd, "--require-ready"],
-                            capture_output=True, text=True, timeout=15)
+    denied = _run_budget_cli("--require-ready")
     assert denied.returncode == 2
     assert "HOLD" in denied.stderr
 
@@ -758,26 +719,9 @@ def test_default_budget_cli_uses_canonical_first_unit_not_historical_bom():
 def test_legacy_budget_cli_rejects_ambiguous_json_before_math(
     tmp_path, raw, expected,
 ):
-    import subprocess
-    import sys
-
     path = tmp_path / "ambiguous-historical.json"
     path.write_text(raw, encoding="utf-8")
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "scripts/check_budget.py"),
-            "--bom",
-            str(path),
-            "--shipping",
-            "0",
-            "--tax",
-            "0",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
+    completed = _run_budget_cli("--bom", str(path), "--shipping", "0", "--tax", "0")
     assert completed.returncode == 2
     assert not completed.stdout.strip()
     assert "historical budget JSON is invalid or ambiguous" in completed.stderr
@@ -785,9 +729,6 @@ def test_legacy_budget_cli_rejects_ambiguous_json_before_math(
 
 
 def test_legacy_complete_bom_cannot_approve_purchase_cli(tmp_path):
-    import subprocess
-    import sys
-
     fabricated = {
         "cap_usd": 50, "fit_confirmed": True,
         "readiness_checks": {"power": True},
@@ -796,11 +737,8 @@ def test_legacy_complete_bom_cannot_approve_purchase_cli(tmp_path):
     }
     path = tmp_path / "historical.json"
     path.write_text(json.dumps(fabricated), encoding="utf-8")
-    completed = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/check_budget.py"),
-         "--bom", str(path), "--shipping", "0", "--tax", "0",
-         "--require-ready"],
-        capture_output=True, text=True, timeout=15,
+    completed = _run_budget_cli(
+        "--bom", str(path), "--shipping", "0", "--tax", "0", "--require-ready",
     )
     assert completed.returncode == 2
     output = json.loads(completed.stdout)
