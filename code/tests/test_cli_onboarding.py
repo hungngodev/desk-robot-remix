@@ -19,7 +19,10 @@ def _settings(**overrides):
         "mode": "hardware",
         "coordinator_token_env": "OPERATOR",
         "tools_token_env": "TOOLS",
-        "robots": [SimpleNamespace(id="pet", motion_enabled=False, calibration=None)],
+        "speech_bridge_token_env": "SPEECH_BRIDGE",
+        "robots": [SimpleNamespace(
+            id="pet", motion_enabled=False, calibration=None, token_env="PET_HEAD",
+        )],
         "room_station_enabled": False,
         "room_station_port": None,
         "trials_file": Path("physical-trials.csv"),
@@ -95,22 +98,33 @@ def test_demo_sqlite_startup_error_is_actionable(monkeypatch, capsys, tmp_path):
     assert str(tmp_path) not in output.err
 
 
-@pytest.mark.parametrize("missing", [None, "OPERATOR", "TOOLS"])
-def test_doctor_credentials_guidance_preserves_private_values(monkeypatch, capsys, missing):
-    for name in ("OPERATOR", "TOOLS"):
-        if name == missing:
+@pytest.mark.parametrize(("operator", "tool", "next_action"), [
+    ("private-test-operator" * 3, "private-test-tool" * 3, None),
+    (None, "private-test-tool" * 3, "secrets --add-missing"),
+    ("private-test-operator" * 3, None, "secrets --add-missing"),
+    ("private-test-shared" * 3, "private-test-shared" * 3, "tokens must be different"),
+    ("private-test-short", "private-test-tool" * 3, "at least 32 characters"),
+    ("private-test-invalid!" * 3, "private-test-tool" * 3, "valid ASCII bearer token"),
+])
+def test_doctor_credentials_guidance_preserves_private_values(
+    monkeypatch, capsys, operator, tool, next_action,
+):
+    for name, value in (("OPERATOR", operator), ("TOOLS", tool)):
+        if value is None:
             monkeypatch.delenv(name, raising=False)
         else:
-            monkeypatch.setenv(name, "private-test-marker" * 3)
+            monkeypatch.setenv(name, value)
+    monkeypatch.delenv("SPEECH_BRIDGE", raising=False)
+    monkeypatch.delenv("PET_HEAD", raising=False)
     _invoke(monkeypatch, _settings(), "doctor")
     output = capsys.readouterr()
     report = json.loads(output.out)
-    assert report["credentials_present"] is (missing is None)
-    if missing is None:
+    assert report["credentials_present"] is (operator is not None and tool is not None)
+    if next_action is None:
         assert "credentials_next_action" not in report
     else:
-        assert "secrets --add-missing" in report["credentials_next_action"]
-    assert "private-test-marker" not in output.out + output.err
+        assert next_action in report["credentials_next_action"]
+    assert "private-test-" not in output.out + output.err
 
 
 @pytest.mark.parametrize(("failure", "present", "status"), [
