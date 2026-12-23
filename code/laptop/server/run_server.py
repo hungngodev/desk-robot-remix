@@ -221,7 +221,12 @@ def main() -> None:
         secrets_path = args.secrets
         if secrets_path is None:
             secrets_path = args.config.resolve().with_name("local.env")
-        credentials = read_private_env(secrets_path)
+        try:
+            credentials = read_private_env(secrets_path, missing_ok=args.secrets is None)
+        except FileNotFoundError:
+            p.error("The file specified with --secrets does not exist")
+        except OSError:
+            p.error("Cannot read private credentials; check the selected path and permissions")
         mapping, voices = fleet_device_and_voice_maps(config["robots"])
         characters = fleet_character_map(config["robots"])
         for key, value in credentials.items():

@@ -72,6 +72,37 @@ def test_decode_split_model_text_and_audio_choices(protocol):
     assert protocol.decode_tool_completion({"choices": [_audio(_wav(pcm))]}) == (pcm, "")
 
 
+@pytest.mark.parametrize("part", ["merged", "text", "audio", "audio-only"])
+def test_selected_model_length_stop_is_not_completed_speech(protocol, part):
+    speech = _audio(_wav(b"\x12\x34" * 240))
+    text = {"message": {"content": "The mug is blue, and"}}
+    if part == "merged":
+        choices = [{"message": {**text["message"], **speech["message"]}, "finish_reason": "length"}]
+    elif part == "audio-only":
+        choices = [{**speech, "finish_reason": "length"}]
+    else:
+        choices = [
+            {**text, "finish_reason": "length" if part == "text" else "stop"},
+            {**speech, "finish_reason": "length" if part == "audio" else "stop"},
+        ]
+    with pytest.raises(ValueError, match="length limit"):
+        protocol.decode_tool_completion({"choices": choices})
+
+
+def test_unselected_length_stop_does_not_change_completed_model_speech(protocol):
+    pcm = b"\x12\x34" * 240
+    first = {"message": {"content": "The mug looks blue."}, "finish_reason": "stop"}
+    choices = [
+        first,
+        {**_audio(_wav(pcm)), "finish_reason": "stop"},
+        {
+            "message": {"content": "Unselected alternative", **_audio(_wav(pcm))["message"]},
+            "finish_reason": "length",
+        },
+    ]
+    assert protocol.decode_tool_completion({"choices": choices}) == (pcm, "The mug looks blue.")
+
+
 @pytest.mark.parametrize("result", [None, [], {}, {"choices": {}},
     {"choices": [None, {"message": {"content": "No audio"}}]},
     {"choices": [{"message": {"audio": {"data": "!"}}}]},

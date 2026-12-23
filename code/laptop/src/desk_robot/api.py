@@ -188,7 +188,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             or not credentials.credentials.isascii()
             or not token_matches(credentials.credentials, app.state.operator_token)
         ):
-            raise HTTPException(403, "Only the operator can enable movement")
+            raise HTTPException(403, "An operator token is required")
 
     @app.get("/v1/health", dependencies=[Depends(operator)])
     async def health() -> JSONResponse:

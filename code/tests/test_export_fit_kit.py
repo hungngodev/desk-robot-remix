@@ -102,6 +102,45 @@ def test_clean_checkout_verify_explains_how_to_generate_candidate_manifest(
     assert not output.exists()
 
 
+@pytest.mark.parametrize(
+    ("stderr", "detail"),
+    [
+        (
+            "ERROR: Parser error: syntax error in file /private/build/source.scad, line 20\n",
+            " Check the SCAD source for a syntax error.",
+        ),
+        (
+            "ERROR: Current top level object is empty.\n",
+            " The selected part produced no geometry.",
+        ),
+        ("Current top level object is empty.\n", " The selected part produced no geometry."),
+        ("unrecognized renderer message\n", ""),
+        ("ERROR: Parser error: syntax error\n" + "x" * 4096, ""),
+        (None, ""),
+    ],
+)
+def test_render_cli_reports_known_openscad_failure_without_echoing_process_data(
+    stderr, detail, monkeypatch, capsys,
+):
+    source = module()
+    failure = subprocess.CalledProcessError(
+        7, ["/private/renderer", "/private/build/source.scad"],
+        output="private child stdout", stderr=stderr,
+    )
+
+    def fail_export(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(source, "export_kit", fail_export)
+    monkeypatch.setattr(sys, "argv", [SCRIPT.name])
+    with pytest.raises(SystemExit) as stopped:
+        source.main()
+    captured = capsys.readouterr()
+    assert stopped.value.code == 1
+    assert not captured.out
+    assert captured.err == f"OpenSCAD render failed (status 7).{detail}\n"
+
+
 def test_binary_stl_geometry_rejects_truncation_and_zero_triangles(tmp_path):
     source = module()
     output = tmp_path / "part.stl"

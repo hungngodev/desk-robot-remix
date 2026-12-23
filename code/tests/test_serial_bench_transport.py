@@ -162,6 +162,27 @@ def test_invalid_samples_stop_before_port_admission(monkeypatch, capsys, args):
     assert not output.out and "samples" in output.err
 
 
+@pytest.mark.parametrize(("command", "message"), [
+    ("status", "Use the dedicated status read"),
+    ("RAW-COMMAND-CANARY!", "Invalid command"),
+    ("drive not-an-int 0", "drive arguments must be integers"),
+])
+def test_invalid_cli_command_fails_before_port_admission(monkeypatch, capsys, command, message):
+    unexpected = Mock(side_effect=AssertionError("Unexpected port admission or open"))
+    monkeypatch.setitem(cli_globals, "require_local_serial_device", unexpected)
+    monkeypatch.setitem(cli_globals, "serial", SimpleNamespace(Serial=unexpected))
+    monkeypatch.setattr(sys, "argv", ["serial_bench.py", "--port", "fake", "--command", command])
+
+    with pytest.raises(SystemExit) as error:
+        _run_bench_cli(monkeypatch)
+
+    captured = capsys.readouterr()
+    assert error.value.code == 2 and not captured.out
+    assert captured.err.splitlines()[-1] == f"serial_bench.py: error: {message}"
+    assert "RAW-COMMAND-CANARY!" not in captured.err
+    unexpected.assert_not_called()
+
+
 @pytest.mark.parametrize(("args", "count"), [
     ([], 10), (["--samples", "1"], 1), (["--samples", "10"], 10), (["--samples", "50"], 50),
 ])

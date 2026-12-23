@@ -806,7 +806,7 @@ def _format_timeline_cue(
     if channel == "room_station":
         return _room_station_cue(item)
     if channel == "human_voice":
-        return "Authenticated human voice turn"
+        return "Voice activity (verified feed)"
     if channel == "human_transcript" and kind == "model_asr_completed":
         return _transcript_cue(item, heard_count, heard_requests)
     if channel == "camera":

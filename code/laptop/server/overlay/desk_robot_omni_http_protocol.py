@@ -123,24 +123,27 @@ def decode_tool_completion(result: object) -> tuple[bytes, str]:
     choices = result.get("choices") if isinstance(result, dict) else None
     if not isinstance(choices, list):
         raise ValueError("No model chat completion choices")
-    wav_text = next((
-        choice.get("message", {}).get("audio", {}).get("data")
+    wav_text, audio_finish = next((
+        (choice["message"]["audio"]["data"], choice.get("finish_reason"))
         for choice in choices if isinstance(choice, dict)
         and isinstance(choice.get("message"), dict)
         and isinstance(choice["message"].get("audio"), dict)
         and isinstance(choice["message"]["audio"].get("data"), str)
-    ), None)
+    ), (None, None))
     # MiniCPM-o 4.5 returns separate text and speech choices.
     # This text is *not* proof of what the physical speaker played.
-    generated_text = next((
-        choice.get("message", {}).get("content")
+    generated_text, text_finish = next((
+        (choice["message"]["content"], choice.get("finish_reason"))
         for choice in choices if isinstance(choice, dict)
         and isinstance(choice.get("message"), dict)
         and isinstance(choice["message"].get("content"), str)
         and choice["message"]["content"].strip()
-    ), "")
+    ), ("", None))
     if not wav_text or len(wav_text) > 1_600_000:
         raise ValueError("No bounded model speech audio")
+    # A well-formed WAV can still belong to an explicitly incomplete answer.
+    if "length" in (audio_finish, text_finish):
+        raise ValueError("Model chat completion ended at its length limit")
     encoded = base64.b64decode(wav_text, validate=True)
     if len(encoded) > 1_200_000:
         raise ValueError("Model audio exceeds duration limit")

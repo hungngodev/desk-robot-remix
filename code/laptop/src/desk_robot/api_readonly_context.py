@@ -24,6 +24,7 @@ from .brain_context import (
 from .config import Settings
 from .controller import OperationError
 from .sensor_event_contract import FUEL_SAMPLE_MAX_AGE_MS, fuel_sample_is_fresh
+from .sleep_clock import continuous_monotonic, elapsed_with_sleep
 from .transport import HeadError
 
 
@@ -82,6 +83,7 @@ def register_readonly_context_routes(
         if request.headers.get("x-desk-robot-tool-receipt") == "1" and owner is None:
             raise HTTPException(409, "Voice power tool turn identity unavailable")
         started = time.monotonic()
+        continuous = continuous_monotonic()
         try:
             data = await coordinator().heads[robot_id].aux_status()
         except (HeadError, TimeoutError):
@@ -90,7 +92,7 @@ def register_readonly_context_routes(
                     owner, robot_id, "Voice power tool turn superseded during read"
                 )
             raise
-        elapsed_ms = (time.monotonic() - started) * 1000.0
+        elapsed_ms = elapsed_with_sleep(started, continuous) * 1000.0
         if owner is not None:
             # The result must still belong to BOTH the Mac cancellation
             # epoch and the authenticated Xiaozhi source voice generation.

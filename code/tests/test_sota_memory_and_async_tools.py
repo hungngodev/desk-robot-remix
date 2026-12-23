@@ -897,6 +897,31 @@ async def test_memory_admission_controller_fairness_coalesce_receipt_and_shutdow
 
 
 @pytest.mark.asyncio
+async def test_optional_memory_submit_failure_releases_reservation():
+    ctrl = MemoryAdmissionController(optional_workers=1, clock=lambda: 100.0)
+    executed: list[bool] = []
+    try:
+        ctrl._optional_executor.shutdown()
+        # The same actor must not coalesce or hit its quota; a peer must not hit shared capacity.
+        for robot_id in ("robot-01", "robot-01", "robot-02"):
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await ctrl.submit_optional(
+                    request_id="rejected-write",
+                    robot_id=robot_id,
+                    source="touch",
+                    kind="pet_touch",
+                    consent_epoch=1,
+                    observed_at=100.0,
+                    write=lambda: executed.append(True),
+                )
+        assert not executed
+        assert not ctrl.has_pending()
+        assert ctrl.metrics()["admitted_optional_count"] == 0
+    finally:
+        ctrl.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("preempt", ["turn", "safety"])
 async def test_cancel_before_tool_start_retires_and_releases_capacity(preempt):
     scheduler = AsyncToolScheduler(max_per_robot=1, max_fleet=1, clock=lambda: 100.0)

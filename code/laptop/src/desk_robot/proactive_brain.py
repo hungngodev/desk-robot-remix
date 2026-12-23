@@ -103,7 +103,9 @@ def _bounded_proactive_receipt(
         # Drop any individually unfit card before popping shorter evidence.
         kept = [
             row for row in rows
-            if not over_budget({"memory_recall": {**recall, "episodes": [row]}})
+            if not over_budget({
+                "memory_recall": {**recall, "episodes": [row], "partial_recall": True},
+            })
         ]
         if len(kept) < len(rows):
             rows[:] = kept

@@ -18,7 +18,7 @@ import httpx
 
 from .body_setup import USBReplyError
 from .calibration import Calibration
-from .config import RobotConfig, Settings, load_settings, read_private_env, secret
+from .config import RobotConfig, Settings, api_credentials, load_settings, read_private_env, secret
 from .conversation import conversation_turns
 from .operations import OperationError
 from .runtime import Runtime
@@ -492,6 +492,13 @@ def _doctor_report(args: argparse.Namespace, settings: Settings) -> dict[str, ob
             "Run desk-robot with the same config and secrets options and the "
             "secrets --add-missing command, then rerun doctor. Do not share token values."
         )
+    else:
+        try:
+            api_credentials(settings)
+        except ValueError as exc:
+            result["credentials_next_action"] = (
+                f"{exc}. Fix the local credentials, then rerun doctor. Do not share token values."
+            )
     if args.live or args.look:
         result["live_media"] = asyncio.run(inspect_live_media(
             settings, args.robot or settings.robots[0].id,

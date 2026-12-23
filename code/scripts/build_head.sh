@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+project_root="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 board=cores3
 private=false

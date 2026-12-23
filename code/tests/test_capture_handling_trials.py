@@ -32,6 +32,9 @@ save_private_trial_rows = _capture_module["save_private_trial_rows"]
     ("--mount-id", "x" * 129, "identities"),
     ("--output", "missing", "output parent"),
     ("--output", "file", "output parent"),
+    ("--url", "http://127.0.0.1:private-port-typo", "Invalid private Mac API endpoint or port"),
+    ("--url", "http://127.0.0.1:65536", "Invalid private Mac API endpoint or port"),
+    ("--url", "http://127.0.0.1:18765", None),
     ("--interval", "0.05", None),
     ("--interval", "2", None),
 ])
@@ -61,7 +64,11 @@ async def test_main_validates_before_setup(monkeypatch, tmp_path, capsys, option
         with pytest.raises(SystemExit) as exc:
             await main()
         assert exc.value.code == 2
-        assert error in capsys.readouterr().err
+        diagnostic = capsys.readouterr().err
+        assert error in diagnostic
+        if option == "--url":
+            assert value not in diagnostic
+            assert "private-port-typo" not in diagnostic
     assert not list(tmp_path.iterdir())
 
 

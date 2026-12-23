@@ -1406,7 +1406,8 @@ class Runtime:
                 or (callable(has_op_pending) and bool(has_op_pending()))
             )
 
-        memory_label = "Optional memory writes"
+        memory_label = "Memory work"
+        memory_unconfirmed = f"{memory_label} shutdown unconfirmed"
         if _any_memory_pending():
             confirmed.discard(memory_label)
         self.process_shutdown_confirmed = False
@@ -1431,16 +1432,14 @@ class Runtime:
             await step(memory_label, wait_memory_drain, 4.0)
             if not memory_drain.done():
                 for idx, err in enumerate(errors):
-                    if isinstance(err, TimeoutError) and str(err) == (
-                        "Optional memory writes shutdown unconfirmed"
-                    ):
+                    if isinstance(err, TimeoutError) and str(err) == memory_unconfirmed:
                         errors[idx] = TimeoutError(
-                            "Optional memory writes shutdown unconfirmed; "
+                            f"{memory_unconfirmed}; "
                             "process shutdown unconfirmed while SQLite worker finishes"
                         )
         if not errors and _any_memory_pending():
             confirmed.discard(memory_label)
-            errors.append(TimeoutError("Optional memory writes shutdown unconfirmed"))
+            errors.append(TimeoutError(memory_unconfirmed))
         self.process_shutdown_confirmed = not errors
         if errors:
             raise errors[0]

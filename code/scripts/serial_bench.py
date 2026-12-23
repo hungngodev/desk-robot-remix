@@ -334,7 +334,10 @@ def main():
     else:
         if args.samples is not None:
             p.error("--samples is for --inspect only")
-        op = "rearm" if args.command == "rearm" else validate_command(args.command)
+        try:
+            op = "rearm" if args.command == "rearm" else validate_command(args.command)
+        except ValueError as exc:
+            p.error(str(exc))
         if args.local_rearm and op in {"stop", "disarm", "halt"}:
             p.error("Stopping does not require and must not invoke rearm")
         if op not in {"drive", "lift", "grip", "stop", "disarm", "halt", "rearm"}:

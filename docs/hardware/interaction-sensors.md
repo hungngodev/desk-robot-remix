@@ -21,7 +21,7 @@ engineering decision. The follow-up photo identifies an owned Adafruit
 
 | Part | Quantity per core | Proposed connection | Decision |
 | --- | ---: | --- | --- |
-| Owned AT42QT1010 touch breakout #1374 | 1 | WROOM GPIO34, powered at 3.3 V, common ground and momentary active-high OUT | One concealed head pad. Keep plain input-only GPIO34 separate from GPIO35 bumper bias (AT42QT1010 §3.9 brief Hi-Z heartbeat/recalibration intervals must not false-trip). Define and test connector OUT/3.3 V/GND loss safe stop/inhibit plus through-shell/costume response before claiming touch-stop availability. TTP223 is a possible fleet equivalent |
+| Owned AT42QT1010 touch breakout #1374 | 1 | WROOM GPIO34, powered at 3.3 V, common ground and momentary active-high OUT | One concealed head pad. Keep plain input-only GPIO34 separate from GPIO35 bumper bias (AT42QT1010 §3.9.2 brief Hi-Z heartbeat intervals must not false-trip; see [A10](#acceptance-before-duplication) for the separate maximum-on timeout). Define and test connector OUT/3.3 V/GND loss safe stop/inhibit plus through-shell/costume response before claiming touch-stop availability. TTP223 is a possible fleet equivalent |
 | MPU6050 / likely GY-521 module (user reported) | 1 | WROOM GPIO21 SDA / GPIO22 SCL upstream of TCA9548A; verify 3.3 V logic and actual breakout power path | **Selected first robot and fleet IMU**, family 4. Boot WHO_AM_I register 0x75 must return 0x68 at bus address 0x68 or 0x69. Six-axis signed samples via register 0x3B. Physical mounting and handling classification still unqualified. Stock count unknown | 
 | Photographed BerryIMU (optional compatible alternative) | 0 required | Same upstream I2C only if MPU6050 removed | Preserve V1/V2/V3 support; never join two unqualified IMUs or assume this photographed chip revision |
 | Diffused RGB pixel + logic buffer/passives | 0 required;1 optional | Candidate SenseD10/GPIO9; qualified5V pixel, proper3.3-to-5V buffer | Optional mood/turn-taking glow. SD stays disabled/empty. Do not use body GPIO4 for the mux reset: it is reserved by project policy and
@@ -43,7 +43,7 @@ a six-axis accelerometer and gyro are sufficient. A LIS3DH-only
 alternative measures acceleration/tilt but has no gyro; it is not an equivalent
 six-axis substitution.
 
-GPIO34/35/36/39 are input-only with no internal pullups. Do not copy the GPIO35 NC bumper pullup network blindly onto GPIO34 (`AT42QT1010` datasheet §3.9 describes brief intentional high-impedance heartbeat and recalibration pulses that must not trigger false stops or mask a sustained open `OUT`/`3.3 V`/`GND` lead failure); test all three head-connector loss cases during isolated commissioning while keeping touch, bumper, cliff, and independent cutoff boundaries separate and retaining physical HOLD. Keep one owner for body
+GPIO34/35/36/39 are input-only with no internal pullups. Do not copy the GPIO35 NC bumper pullup network blindly onto GPIO34 (`AT42QT1010` datasheet §3.9.2 describes brief intentional high-impedance heartbeat pulses that must not trigger false stops or mask a sustained open `OUT`/`3.3 V`/`GND` lead failure); test all three head-connector loss cases during isolated commissioning while keeping touch, bumper, cliff, and independent cutoff boundaries separate and retaining physical HOLD. Keep one owner for body
 I2C and bounded reads; IMU processing must not delay the floor/stop path. The IMU
 addresses must be checked against mux0x70 and ToF0x29 before final allocation.
 The selected BMP280 belongs on accessory mux `0x71` lane 3 at 0x76 or 0x77.
@@ -129,7 +129,7 @@ pullup, timing, optical, mounting and cost gates remain HOLD.
 | Event | Reaction | Guard |
 | --- | --- | --- |
 | Head pat, stationary | Happy eyes/short sound, brief interaction state | Debounce/coalesce; no movement implicitly authorized |
-| Touch during exploration | Body disarms drive locally on the first raw sampled HIGH, before gesture debounce, holds last servo output and then reports the touch | Touch is not an automatic rearm/resume command; no arm while pressed |
+| Touch during exploration | Body disarms drive locally on the first raw sampled HIGH, before gesture debounce, holds last servo output and then reports the touch | Touch is not an automatic rearm/resume command; no arm while raw or debounced GPIO34 is active or its startup baseline is pending. See [A10](#acceptance-before-duplication) for the limit of this signal |
 | Double tap, stationary | Invite conversation or show attention | Respect active speech, quiet settings and cooldown |
 | Deliberate long touch | WROOM hold event enters Mac pet quiet mode, cancelling its active spontaneous reply | Never authorize motors or clear faults through this gesture; physical response still unqualified |
 | Gentle tilt/rotation | Eyes lean/look curious; short sound if appropriate | Excessive tilt suppresses drive; thresholds are calibrated on actual hardware |
@@ -214,8 +214,13 @@ produce another reaction already possible with the existing camera/mic/ToFs.
   firmware now distinguishes single tap, double tap and long hold using debounced
   edges and local uptime. One **raw sampled high** independently stops the
   current WROOM motor lease before three-sample gesture classification, and
-  blocks a new arm while raw or stable input remains pressed. Candidate
-  software windows are a short touch up to 600 ms, a second tap ending within
+  blocks a new arm while raw or debounced GPIO34 is active or the startup
+  inactive baseline is pending. The [AT42QT1010 datasheet](https://www.microchip.com/content/dam/mchp/documents/OTH/ProductDocuments/DataSheets/40001946A.pdf#page=12)
+  (§§3.3 and 3.9.1) describes a maximum-on timeout: recalibration can drive OUT
+  LOW while contact continues. A LOW baseline or falling edge is electrical
+  evidence, not proof that the pad was released. Do not infer continuous-contact
+  inhibition from this signal. Candidate software windows are a short touch up
+  to 600 ms, a second tap ending within
   350 ms of the first release, and a hold of at least 900 ms. The final windows
   and touch response through the shell still require measured trials. Typed
   counters flow through the existing head UART status to firsthand Mac memory.

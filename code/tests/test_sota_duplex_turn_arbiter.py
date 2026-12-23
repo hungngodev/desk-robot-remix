@@ -1234,8 +1234,13 @@ async def _drive_overlap_utterance(session, *, frames=1):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("spoken", ["mm-hm", "Ừ.", "u\u031b\u0300"])
-async def test_native_overlap_timely_backchannel_preserves_active_task(monkeypatch, spoken):
+@pytest.mark.parametrize(("spoken", "interrupt"), [
+    ("mm-hm", False), ("huh.", False), ("Ừ.", False), ("u\u031b\u0300", False),
+    ("Huh?", True), ("Huh？", True), ("Ừ?", True),
+])
+async def test_native_overlap_distinguishes_backchannels_from_questions(
+    monkeypatch, spoken, interrupt,
+):
     from desk_robot.async_tool_scheduler import AsyncToolLease, AsyncToolScheduler
 
     native, bridge = _load_native(monkeypatch)
@@ -1270,15 +1275,31 @@ async def test_native_overlap_timely_backchannel_preserves_active_task(monkeypat
         assert native.passive_speech_allowed("robot-01") is False
 
         clock[0] = 10.41  # 80 ms of speech, 300 ms of silence, then a short ASR delay.
+        completion = {"type": "conversation.item.input_audio_transcription.completed",
+                      "item_id": "bc1", "transcript": spoken}
+        session._socket = _model_socket(native, [{**completion, "item_id": "unmatched"}])
+        await session._receive_model()
+        assert session._overlap_timer is not None and not sent
+        assert session._last_human_transcript == "" and session._heard_queue.empty()
+
         session._socket = _model_socket(native, [
             {"type": "input_audio_buffer.committed", "item_id": "bc1", "event": {"turn_id": 0}},
-            {"type": "conversation.item.input_audio_transcription.completed",
-             "item_id": "bc1", "transcript": spoken},
+            completion, completion,
         ])
         await session._receive_model()
 
-        # A timely acknowledgment preserves the active tool, turn, and speech.
         assert session._overlap_timer is None
+        if interrupt:
+            assert session._readonly_turn == session._generation == 1
+            assert len(sent) == 1 and json.loads(sent[0])["state"] == "stop"
+            assert await scheduler.await_retired("t0")
+            assert scheduler.state("t0") == "cancelled"
+            assert session._last_human_transcript == spoken
+            assert session._heard_queue.get_nowait()[1] == spoken
+            assert session._heard_queue.empty() and session._readonly_queue.empty()
+            return
+
+        # A timely acknowledgment preserves the active tool, turn, and speech.
         assert session._readonly_turn == 0
         assert session._generation == 0
         assert scheduler.state("t0") == "running"

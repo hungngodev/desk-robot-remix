@@ -1,6 +1,7 @@
 """Preserve operator memory route contracts across registrar decomposition."""
 
 import asyncio
+import sqlite3
 import threading
 from types import SimpleNamespace
 from unittest.mock import create_autospec
@@ -187,6 +188,19 @@ def test_read_limits(route_app):
         }
     memory.recent.assert_called_once_with("robot-01", limit=12)
     memory.core_facts.assert_called_once_with("robot-01", limit=24)
+
+
+@pytest.mark.parametrize("path,reader", [("memories", "recent"), ("core-memory", "core_facts")])
+@pytest.mark.parametrize("error", [sqlite3.OperationalError, OSError])
+def test_operator_read_reports_unavailable(route_app, path, reader, error):
+    app, memory, *_ = route_app
+    read = getattr(memory, reader)
+    read.side_effect = error("private backend /local/pet.db")
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(f"/v1/pet/robot-01/{path}", headers={"Authorization": "operator"})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Local memory unavailable"}
+    read.assert_called_once()
 
 
 @pytest.mark.parametrize("method,path,body,reserve,mutate,superseded", OPERATIONS)

@@ -11,6 +11,7 @@ from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,6 +162,47 @@ async def test_audio_bench_samples_real_codec_status_without_pcm_or_motor(
     assert report["actual_speaker_playback_verified"] is False
     assert report["natural_human_barge_in_verified"] is False
     assert report["raw_pcm_captured"] is False
+
+
+@pytest.mark.parametrize(("first_delay", "expected", "errors"), [
+    (60, 60, 0),
+    (0, 0, 0),
+    (250, 250, 0),
+    (None, 110, 1),
+    (True, 110, 1),
+    (251, 110, 1),
+])
+async def test_audio_bench_reports_configuration_from_first_admitted_sample(
+    monkeypatch, first_delay, expected, errors,
+):
+    token_env = "INERT_AUDIO_REPORT_BEARER"
+    monkeypatch.setenv(token_env, "a" * 32)
+    robot = SimpleNamespace(
+        id="robot-01", head_url="http://head.test", token_env=token_env,
+    )
+    calls = 0
+
+    def respond(request):
+        nonlocal calls
+        assert request.method == "GET" and request.url.path == "/api/audio.reference"
+        calls += 1
+        sample = _sample(calls)
+        delay = first_delay if calls == 1 else 110
+        if delay is not None:
+            sample["aec_delay_config_ms"] = delay
+        return httpx.Response(200, json=sample)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        report = await bench.measure(
+            bench.HttpHead(robot, client), robot.id, seconds=0.17, poll_period_s=0.05,
+        )
+
+    assert report["samples"] >= 2
+    assert report["probe_errors"] == errors
+    assert report["head_boot"] == 19
+    assert report["first_sample_aec_delay_config_ms"] == expected
+    assert report["reference_software_integrity_observed"] is (errors == 0)
+    assert report["physical_aec_delay_measured"] is False
 
 
 @pytest.mark.parametrize("bad", [
