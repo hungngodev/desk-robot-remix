@@ -1,9 +1,11 @@
 """Observable status route contracts, including rejected receipt retries."""
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from desk_robot.api_robot_status import register_robot_status_routes
+from desk_robot.motion_authority import StopConfirmationTracker
 from desk_robot.transport import HeadError
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -169,10 +171,18 @@ def test_aux_receipt_cursor_caps_retired_boots_and_rejects_replay(routes):
 
 
 @pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf"), object()])
-def test_status_rejects_unserializable_payload_before_admitting_receipt(routes, bad_value):
-    """#321: non-finite or unserializable status diagnostics return 503 with 0 receipts."""
+@pytest.mark.parametrize("stop_pending", [False, True])
+def test_status_rejects_unserializable_payload_before_admitting_receipt(
+    routes, bad_value, stop_pending, monkeypatch,
+):
     app, state, _, fleet = routes
     state.admit = True
+    room_status = Mock(side_effect=["disabled", "unverified"])
+    monkeypatch.setattr("desk_robot.api_robot_status._room_status", room_status)
+    if stop_pending:
+        tracker = StopConfirmationTracker(["robot-01"])
+        tracker.begin("robot-01")
+        fleet.host_stop_state = tracker.host_stop_state
 
     async def bad_status():
         return {
@@ -184,5 +194,14 @@ def test_status_rejects_unserializable_payload_before_admitting_receipt(routes, 
     with TestClient(app) as client:
         resp = client.get("/v1/robots/robot-01/status")
         assert resp.status_code == 503
-        assert resp.json() == {"robot_id": "robot-01", "error": "Robot status unavailable"}
+        health = {
+            "head": "simulated", "body": "unconfirmed", "room_station": "disabled",
+            "state": "degraded", "physical_acceptance_pass": False,
+        }
+        if stop_pending:
+            health["host_stop"] = "pending"
+        assert resp.json() == {
+            "robot_id": "robot-01", "error": "Robot status unavailable", "health": health,
+        }
+        room_status.assert_called_once()
         assert state.receipts == []
