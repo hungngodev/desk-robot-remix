@@ -664,7 +664,11 @@ class AttentionLedger:
             asr_permitted
             and bool(state.asr)
             and _within_window(state.asr_at, state.asr_cont_at, now, cont_now, 90.0)
-            and state.asr_at > state.topic_updated_at
+            and (
+                state.asr_at > state.topic_updated_at
+                # Finishing old cleanup does not make a later human turn older.
+                or (state.topic_state == "interrupted" and state.voice_at > state.topic_started_at)
+            )
             and state.asr_at >= state.voice_at
         )
         if newer_asr:
