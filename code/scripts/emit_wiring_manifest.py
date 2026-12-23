@@ -877,7 +877,7 @@ def main() -> None:
     if args.out:
         args.out.write_text(output, encoding="utf-8")
     else:
-        print(output)
+        print(output, end="")
 
 
 if __name__ == "__main__":
