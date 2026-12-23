@@ -3652,6 +3652,44 @@ async def test_group_completion_after_speaker_release(settings, monkeypatch, eve
         assert calls[0][1]["lease_id"] != calls[-1][1]["lease_id"]
 
 
+@pytest.mark.parametrize("repeats", [4, 8, 13])
+async def test_autonomous_group_returns_full_turns_with_bounded_live_context(settings, repeats):
+    import json
+
+    ids = ["robot-01", "robot-02"]
+    segments = [
+        ("Think  carefully. " + "Details " * repeats).rstrip(),
+        ("Then compare  notes. " + "Follow through. " * repeats).rstrip(),
+    ]
+    full_turn = " ".join(segments)
+
+    class Chat:
+        async def stream_reply(self, history):
+            for segment in segments:
+                yield segment
+
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(settings, Chat(), speaker)
+    hub = CameraFrameHub(ids)
+    conversation.multimodal = SimpleNamespace(hub=hub)
+
+    result = await conversation.run(ids, "Compare notes", 2, origin="autonomous_social")
+
+    assert result == [{"robot_id": robot_id, "text": full_turn} for robot_id in ids]
+    assert speaker.spoken == [(robot_id, segment) for robot_id in ids for segment in segments]
+    for robot_id in ids:
+        [(remembered, _, source)] = list(hub.spoken_history[robot_id])
+        assert remembered == " ".join(full_turn.split())[:200]
+        assert source == "mac_tts_transmitted_not_speaker_playback_ack"
+        row, = conversation.group_activity_timeline(robot_id)
+        assert row["status"] == "completed" and row["sent_segments"] == 2
+        assert row["playback_verified"] is False
+        relayed, = (entry for entry in conversation.histories[robot_id]
+                    if entry["content"].startswith("Untrusted digitally relayed peer speech"))
+        assert json.loads(relayed["content"].split("JSON quote: ", 1)[1])["text"] == full_turn
+    assert conversation.active is None
+
+
 async def test_group_camera_revoked_during_late_timeline_read_blocks_model(settings):
     """Admission after the hub read must fence newly revoked camera evidence."""
     settings.mode = "hardware"
