@@ -283,10 +283,12 @@ Run these commands from the repository root.
    probe-continuity evidence; the Mac computes a clearly labeled **relative**
    moisture percentage only when both measured endpoints and qualified
    `moisture_valid: true` are reported.
-5. Set the Mac's `room_station_port` to the real local `/dev/` serial
-   device, and opt in separately to room context before sharing the
-   observations among pets. The station never grants robot motion,
-   charging, medical conclusions or human identification.
+5. In the Mac's active hardware configuration, set
+   `room_station_enabled = true` and set `room_station_port` to the real local
+   `/dev/` serial device. To share measurements among pets, separately opt in
+   with `room_station_context_enabled = true`; leave it off otherwise. The
+   station never grants robot motion, charging, medical conclusions or human
+   identification.
 
 **Purchase and safety status: HOLD.** This file gives source-checked signals
 and test procedure. It is not a power schematic, a measured PCB revision,
