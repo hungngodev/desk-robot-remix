@@ -452,6 +452,7 @@ def _doctor_calibration(robot: RobotConfig, *, simulation: bool) -> dict[str, ob
             else:
                 status = "valid"
     except FileNotFoundError:
+        present = False
         status = "missing"
     except OSError:
         status = "unreadable"
