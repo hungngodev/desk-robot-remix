@@ -249,6 +249,10 @@ async def measure(head, robot_id: str, *, seconds: float,
         **rate_report,
         "source_rate_available": source_rate_available,
         "head_boot": first["boot"] if first is not None else None,
+        # The first admitted head setting is not a measured acoustic delay.
+        "first_sample_aec_delay_config_ms": (
+            first.get("aec_delay_config_ms") if first is not None else None
+        ),
         "elapsed_s": round(time.monotonic() - started, 3),
         "first_receipt_span_s": round(span_ns / NANOSECONDS_PER_SECOND, 3),
         "max_poll_gap_s": round(max_poll_gap_ns / NANOSECONDS_PER_SECOND, 3),
