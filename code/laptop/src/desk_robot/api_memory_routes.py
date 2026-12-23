@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -259,13 +260,17 @@ def _mutation_errors(superseded):
 
 
 def _register_memory_read_routes(app: FastAPI, settings: Settings, operator):
+    async def read(reader, robot_id: str, *, limit: int):
+        try:
+            return await asyncio.to_thread(reader, robot_id, limit=limit)
+        except (sqlite3.OperationalError, OSError) as exc:
+            raise HTTPException(503, "Local memory unavailable") from exc
+
     @app.get("/v1/pet/{robot_id}/memories", dependencies=[Depends(operator)])
     async def pet_memories(robot_id: str, limit: int = Query(default=12, ge=1, le=50)):
         # Explicit operator view of bounded text provenance, never raw media.
         require_configured_robot(settings, robot_id)
-        records = await asyncio.to_thread(
-            app.state.runtime.memory.recent, robot_id, limit=limit
-        )
+        records = await read(app.state.runtime.memory.recent, robot_id, limit=limit)
         return {
             "robot_id": robot_id,
             "records": [
@@ -287,9 +292,7 @@ def _register_memory_read_routes(app: FastAPI, settings: Settings, operator):
     @app.get("/v1/pet/{robot_id}/core-memory", dependencies=[Depends(operator)])
     async def operator_core_memory(robot_id: str):
         require_configured_robot(settings, robot_id)
-        facts = await asyncio.to_thread(
-            app.state.runtime.memory.core_facts, robot_id, limit=24
-        )
+        facts = await read(app.state.runtime.memory.core_facts, robot_id, limit=24)
         return {
             "robot_id": robot_id,
             "operator_curated_only": True,

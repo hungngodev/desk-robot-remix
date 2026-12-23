@@ -75,9 +75,13 @@ _CORE_SLOT = re.compile(r"[a-z][a-z0-9_]{1,39}\Z")
 _WORDS = re.compile(r"(?u)[^\W_]{2,}")
 # Keep explicit location labels distinct from counts, dates and times.
 _NUMBERED_LOCATOR = re.compile(
-    r"\b(locker|drawer)(?:\s+|\s*[-#]\s*)(\d+)\b"
-    r"(?![.,:/-]\d|\s+(?:am|pm|times?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b)"
+    r"\b(?:(?P<english>locker|drawer)|ngăn[ \t]+kéo(?:[ \t]+(?P<number_word>số))?)"
+    r"(?:\s+|\s*(?P<separator>[-#])\s*)(?P<number>\d+)\b(?![.,:/-]\d)"
 )
+_ENGLISH_LOCATOR_UNIT = re.compile(
+    r"\s+(?:am|pm|times?|seconds?|minutes?|hours?|days?|weeks?|months?|years?)\b"
+)
+_VIETNAMESE_LOCATOR_UNIT = re.compile(r"\s+(?:lần|giây|phút|giờ|ngày|tuần|tháng|năm)\b")
 _QUERY_FILLER = frozenset({
     "a", "an", "and", "are", "at", "be", "can", "did", "do", "for", "from",
     "have", "i", "in", "is", "it", "me", "my", "of", "on", "our", "that",
@@ -397,6 +401,27 @@ def _valid_search_row(
 _NEGATION = re.compile(r"\b(?:not|no|never|neither|cannot|không|chưa|chẳng)\b|n['’]t\b")
 
 
+def _numbered_locations(text: str) -> frozenset[tuple[str, str]]:
+    canonical = unicodedata.normalize("NFC", text.casefold())
+    locations: set[tuple[str, str]] = set()
+    for match in _NUMBERED_LOCATOR.finditer(canonical):
+        label = match["english"]
+        after = match.end()
+        if label is not None:
+            if _ENGLISH_LOCATOR_UNIT.match(canonical, after):
+                continue
+        else:
+            label = "ngăn kéo"
+            # An explicit drawer number is not a duration, e.g. "số 2 ngày hôm nay".
+            if match["number_word"] is None and match["separator"] != "#" and (
+                _VIETNAMESE_LOCATOR_UNIT.match(canonical, after)
+                or _ENGLISH_LOCATOR_UNIT.match(canonical, after)
+            ):
+                continue
+        locations.add((label, match["number"]))
+    return frozenset(locations)
+
+
 def _diversify_ranked_memories(
     ranked: list[tuple[tuple[float, float, float, str], Memory]],
     limit: int,
@@ -410,7 +435,7 @@ def _diversify_ranked_memories(
     for _, memory in ranked:
         norm = " ".join(unicodedata.normalize("NFC", memory.summary.casefold()).split())
         # Negation or a different numbered location can distinguish otherwise similar reports.
-        evidence = len(_NEGATION.findall(norm)), frozenset(_NUMBERED_LOCATOR.findall(norm))
+        evidence = len(_NEGATION.findall(norm)), _numbered_locations(memory.summary)
         comparable = by_evidence.setdefault(evidence, [])
         if any(SequenceMatcher(None, norm, prior).ratio() >= 0.88 for prior in comparable):
             deferred.append(memory)
@@ -580,11 +605,11 @@ def _rank_search_rows(
     ]
     # The broad FTS query keeps the noun but not single digits or punctuation.
     # Check the original pair across all retained candidates before diversity/top-k.
-    locations = set(_NUMBERED_LOCATOR.findall(query.casefold()))
+    locations = _numbered_locations(query)
     if locations:
         ranked = [
             (score, memory) for score, memory in ranked
-            if not locations.isdisjoint(_NUMBERED_LOCATOR.findall(memory.summary.casefold()))
+            if not locations.isdisjoint(_numbered_locations(memory.summary))
         ]
     ranked.sort(key=lambda entry: entry[0], reverse=True)
     return _diversify_ranked_memories(ranked, limit)

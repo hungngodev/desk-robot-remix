@@ -26,7 +26,7 @@ delta (capped at 30000 counts), truncated to integers. It rejects insufficient n
 ceiling that overlaps representative contact. These formulas do not establish a mechanically safe
 force.
 
-After [Local AI setup](local-ai.md), start the Mac coordinator and confirm the configured robot ID. Its default API port is 8765, while the helper CLI still defaults to 8008 and `DESK_ROBOT_OPERATOR_TOKEN`; explicitly pass the coordinator URL and actual operator token environment name as below. Use the generated private `config/local.env` and coordinator operator token (`DESK_ROBOT_API_TOKEN` by default, not the model tool token). Keep the wheels and servos physically unpowered during hand-applied force sampling; logic and ADC power must remain stable.
+After [Local AI setup](local-ai.md), start the Mac coordinator and confirm the configured robot ID. The helper defaults to the coordinator at `http://127.0.0.1:8765`. Use the generated private `config/local.env` and the coordinator’s operator token (`DESK_ROBOT_API_TOKEN` by default), not the model tool token. Keep the wheels and servos physically unpowered during hand-applied force sampling; logic and ADC power must remain stable.
 
 From the repository root, enter `code/`. Use your existing private per-unit calibration JSON. If starting with the unmeasured example, copy it to `config/local.calibration.json` without overwriting any prior measurements:
 
@@ -38,7 +38,7 @@ uv run --no-sync --env-file config/local.env python scripts/calibrate_jaw_fsr.py
   --calibration config/local.calibration.json --robot robot-01
 ```
 
-If you changed the coordinator port or its token environment name, use those actual values. The token file must be private; do not put token values in commands or commit them. The script requires a single nonzero WROOM boot identity across all three phases, fresh valid jaw samples and distinct forward conversion sequences; a reboot or clipped ADC requires a new trial.
+If you changed the coordinator port or operator token environment name, pass the matching `--url` or `--token-env`. The token file must be private; do not put token values in commands or commit them. The script requires a single nonzero WROOM boot identity across all three phases, fresh valid jaw samples and distinct forward conversion sequences; a reboot or clipped ADC requires a new trial.
 
 It creates a **new** `<input-stem>.jaw_candidate.json` file (such as `config/local.calibration.jaw_candidate.json`, ignored by Git), preserves any valid integer `grip_step_deg` (`1`–`4`, defaulting to `4` only if absent), never overwrites the input or an earlier candidate, explicitly removes `pickup_floor_clearance_mm` (force-only sampling does not measure motion and cannot inherit prior clearance), and always leaves `measured=false`. Review results and satisfy the [independent review requirement](pickup-and-two-robots.md) with fresh evidence of a positive, finite lower bound for the loaded sweep after desk, assembly, and measurement tolerances (an old value, a flag flip, or geometry alone is never sufficient), alongside camera homography, actual horn travel, and lifting tests before changing `measured`. Independently qualify the WROOM mounted jaw baseline, sign, exclusive closing limit and measured endpoints; this candidate does not set those firmware limits. No code can prove safe squeezing of candy, keys or fingers without the physical jaw and force response.
 

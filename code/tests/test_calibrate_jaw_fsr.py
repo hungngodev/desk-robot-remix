@@ -83,13 +83,69 @@ def test_jaw_calibration_preserves_reversed_sensor_polarity():
     assert 0 < result["grip_force_delta_raw"] < result["grip_force_limit_raw"]
 
 
+@pytest.mark.parametrize(("overrides", "origin", "token_env"), [
+    ([], "http://127.0.0.1:8765", "DESK_ROBOT_API_TOKEN"),
+    (["--url", "http://127.0.0.1:9010", "--token-env", "JAW_TEST_OPERATOR"],
+     "http://127.0.0.1:9010", "JAW_TEST_OPERATOR"),
+])
+async def test_jaw_cli_uses_private_coordinator_defaults(
+    monkeypatch, overrides, origin, token_env,
+):
+    class InertReadReached(Exception):
+        pass
+
+    token = "synthetic-private-operator-token-12345"
+    monkeypatch.delenv("DESK_ROBOT_API_TOKEN", raising=False)
+    monkeypatch.delenv("DESK_ROBOT_OPERATOR_TOKEN", raising=False)
+    monkeypatch.setenv(token_env, token)
+    calibration = SCRIPT.parents[1] / "config/calibration.example.json"
+    monkeypatch.setattr(
+        "sys.argv", ["calibrate_jaw_fsr.py", "--calibration", str(calibration), *overrides],
+    )
+    monkeypatch.setattr("builtins.input", lambda *_: "")
+
+    def verify_request(request):
+        assert request.method == "GET"
+        assert str(request.url) == f"{origin}/v1/robots/robot-01/aux"
+        assert request.headers["authorization"] == f"Bearer {token}"
+        raise InertReadReached
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        jaw.httpx, "AsyncClient",
+        lambda: client_type(transport=httpx.MockTransport(verify_request)),
+    )
+    with pytest.raises(InertReadReached):
+        await jaw.main()
+
+
+async def test_jaw_cli_missing_coordinator_token_does_not_sample(monkeypatch, capsys):
+    obsolete = "synthetic-legacy-token-must-not-appear"
+    monkeypatch.delenv("DESK_ROBOT_API_TOKEN", raising=False)
+    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", obsolete)
+    calibration = SCRIPT.parents[1] / "config/calibration.example.json"
+    monkeypatch.setattr(
+        "sys.argv", ["calibrate_jaw_fsr.py", "--calibration", str(calibration)],
+    )
+
+    def unexpected_prompt(*_):
+        pytest.fail("Missing operator token must be rejected before manual sampling")
+
+    monkeypatch.setattr("builtins.input", unexpected_prompt)
+    monkeypatch.setattr(jaw.httpx, "AsyncClient", unexpected_prompt)
+    with pytest.raises(ValueError, match="Private operator token required") as failure:
+        await jaw.main()
+    output = capsys.readouterr()
+    assert obsolete not in str(failure.value) + output.out + output.err
+
+
 async def test_jaw_cli_rejected_phase_curve_never_writes_candidate(
     tmp_path, monkeypatch, rejected_jaw_phases,
 ):
     source = tmp_path / "geometry.json"
     original = (SCRIPT.parents[1] / "config/calibration.example.json").read_bytes()
     source.write_bytes(original)
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "t" * 24)
     monkeypatch.setattr(
         "sys.argv",
         ["calibrate_jaw_fsr.py", "--calibration", str(source), "--samples", "5"],
@@ -244,7 +300,7 @@ async def test_jaw_cli_rejects_conflicted_identity_before_hardware_sampling(
         '{"robot_id":"robot-01","robot_id":"robot-02"}',
         encoding="utf-8",
     )
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "t" * 24)
     monkeypatch.setattr(
         "sys.argv",
         ["calibrate_jaw_fsr.py", "--calibration", str(source)],
@@ -337,7 +393,7 @@ async def test_jaw_cli_rejects_bad_sample_count_before_prompt(tmp_path, monkeypa
     source = tmp_path / "geometry.json"
     example = SCRIPT.parents[1] / "config/calibration.example.json"
     source.write_bytes(example.read_bytes())
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "t" * 24)
     monkeypatch.setattr(
         "sys.argv",
         ["calibrate_jaw_fsr.py", "--calibration", str(source), "--samples", str(count)],
@@ -427,7 +483,7 @@ async def test_jaw_cli_clears_prior_pickup_floor_clearance(tmp_path, monkeypatch
         }),
         encoding="utf-8",
     )
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "t" * 24)
     monkeypatch.setattr(
         "sys.argv",
         ["calibrate_jaw_fsr.py", "--calibration", str(source_path), "--samples", "5"],
@@ -470,7 +526,7 @@ async def test_jaw_fsr_rejects_mismatched_robot_owner_before_prompt(tmp_path, mo
         "grip_ground_mm": [0, 75],
         "lifted_roi_px": [120, 30, 200, 90],
     }), encoding="utf-8")
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "x" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "x" * 24)
     monkeypatch.setattr("sys.argv", [
         "calibrate_jaw_fsr.py", "--robot", "robot-01", "--calibration", str(source),
     ])

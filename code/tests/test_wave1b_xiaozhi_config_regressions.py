@@ -216,7 +216,12 @@ def test_1253_only_current_local_model_requests_receive_their_pet_character(monk
     local.chmod(0o600)
     fleet = tmp_path / "local.toml"
     monkeypatch.setattr(runner, "ROOT", tmp_path)
-    monkeypatch.setattr(runner, "read_private_env", lambda _: {})
+    monkeypatch.setattr(
+        runner, "read_private_env",
+        lambda _path, *, missing_ok: (
+            {} if missing_ok else pytest.fail("unexpected required secrets")
+        ),
+    )
     monkeypatch.setattr(overlay, "verify_installed_overlay", lambda *_: None)
     monkeypatch.setattr(sys, "argv", ["run_server.py", "--config", str(fleet)])
     monkeypatch.setattr(runner.os, "environ", {})

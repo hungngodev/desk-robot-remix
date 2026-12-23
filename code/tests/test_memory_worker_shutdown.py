@@ -257,7 +257,7 @@ async def test_memory_executor_close_keeps_one_owner_across_deadlines(
 
     monkeypatch.setattr(asyncio, "wait", first_memory_deadline)
     try:
-        with pytest.raises(TimeoutError, match="Optional memory writes shutdown unconfirmed"):
+        with pytest.raises(TimeoutError, match="Memory work shutdown unconfirmed"):
             await runtime.close()
         assert not runtime.process_shutdown_confirmed
         drain = runtime._unsettled_memory_drain
@@ -333,7 +333,7 @@ def test_runtime_close_retains_and_reports_outliving_memory_writer(monkeypatch):
             assert await asyncio.to_thread(entered.wait, 2)
             with pytest.raises(
                 TimeoutError,
-                match="Optional memory writes shutdown unconfirmed; process shutdown unconfirmed",
+                match="Memory work shutdown unconfirmed; process shutdown unconfirmed",
             ):
                 await runtime.close()
             assert runtime.process_shutdown_confirmed is False
@@ -530,7 +530,7 @@ def test_runtime_close_tracks_and_drains_in_flight_group_memory_read(
 
             with pytest.raises(
                 TimeoutError,
-                match="Optional memory writes shutdown unconfirmed; process shutdown unconfirmed",
+                match="Memory work shutdown unconfirmed; process shutdown unconfirmed",
             ):
                 await runtime.close()
             assert runtime.process_shutdown_confirmed is False

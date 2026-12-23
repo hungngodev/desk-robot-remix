@@ -1399,8 +1399,13 @@ async def test_shared_room_group_speech_stays_out_of_all_five_private_databases(
             if "630 ppm" in str(history):
                 # The first turn sees the station; later turns may only
                 # receive its derivative through digitally relayed speech.
-                # Clear cached reading without bumping USB disconnect epoch.
-                hub._shared_room = None
+                # Replace the live reading with a newer neutral observation so
+                # turn 1's captured room cue stays valid while turns 2..5 no
+                # longer read "630 ppm" directly from the hub.
+                hub.remember_room(RoomObservation(
+                    seq=2, at_ms=200, received_at=time.monotonic(), readings={},
+                    summary="Station idle",
+                ))
                 return "The shared station reported 630 ppm."
             return "A new unrelated topic."
 
@@ -1415,7 +1420,8 @@ async def test_shared_room_group_speech_stays_out_of_all_five_private_databases(
     assert conversation.histories == {}
     assert all(memory.count(robot_id) == 0 for robot_id in IDS)
 
-    # A fresh unrelated session still retains ordinary consented speech.
+    # A fresh unrelated session without a live room reading still retains speech.
+    hub._shared_room = None
     ordinary = await conversation.run(IDS, "Play a word game", 1)
     assert ordinary[0]["text"] == "A new unrelated topic."
     assert all(memory.count(robot_id) == 1 for robot_id in IDS)

@@ -495,7 +495,7 @@ def _score_inputs(args: argparse.Namespace, default_trials: Path) -> dict:
                     "A5 run manifest missing print_receipt for installed gripper parts"
                 )
         else:
-            if args.require_manifest and manifest_data is None:
+            if (args.require_manifest or args.require_print_receipt) and manifest_data is None:
                 raise ValueError("Qualified A5 evidence requires --run-manifest")
             result = summarize(
                 rows,

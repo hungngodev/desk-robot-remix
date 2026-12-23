@@ -39,7 +39,10 @@ def _operator_status_client() -> httpx.AsyncClient:
 def _safe_endpoint(url: str, robot: str) -> str:
     if not isinstance(robot, str) or not _ROBOT_ID.fullmatch(robot):
         raise ValueError("Require exact configured robot identity")
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise ValueError("Invalid private Mac API endpoint") from None
     if (parsed.scheme not in ("http", "https") or not parsed.hostname
             or parsed.username is not None or parsed.password is not None
             or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
@@ -53,6 +56,10 @@ def _safe_endpoint(url: str, robot: str) -> str:
             local = False
         if not local:
             raise ValueError("Bearer token requires loopback HTTP or HTTPS")
+    try:
+        _ = parsed.port  # urlsplit alone does not validate an explicitly supplied port.
+    except ValueError:
+        raise ValueError("Invalid private Mac API endpoint or port") from None
     return url.rstrip("/") + "/v1/robots/" + robot + "/status"
 
 
@@ -200,8 +207,8 @@ async def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--interval", type=float, default=0.18)
     args = parser.parse_args()
-    _safe_endpoint(args.url, args.robot)
     try:
+        _safe_endpoint(args.url, args.robot)
         _validate_capture_inputs(args.interval, args.firmware_commit, args.mount_id)
         parent = args.output.parent.lstat()
     except ValueError as exc:

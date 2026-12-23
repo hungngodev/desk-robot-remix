@@ -881,11 +881,39 @@ def test_modalities_survive_dense_camera_sensor_timeline():
     assert timeline == sorted(timeline, key=lambda item: -item["age_ms"])
     result = compose_brain_context([], [], timeline)
     assert "Physical sensor edge" in result.interaction
-    assert "Authenticated human voice" in result.interaction
+    assert "Voice activity (verified feed)" in result.interaction
     assert "Earlier local VLM guess" in result.interaction
     assert "playback unverified" in result.interaction
     assert "XIAO frame received" in result.interaction
     assert len(result.interaction) <= 400
+
+
+def test_vad_context_does_not_infer_speaker_or_addressee():
+    now = time.monotonic()
+    hub = CameraFrameHub(["robot-01", "robot-02"])
+    assert hub.remember_heard("robot-01", "older", "Earlier uncertain words.", now - 2)
+    hub.remember_spoken("robot-01", "My sent reply.", now - 1.5)
+    hub.remember_spoken("robot-02", "The other pet's sent reply.", now - 1)
+    hub.barge_in("robot-01", now - 0.5)
+
+    timeline = hub.interaction_timeline("robot-01", now)
+    voice = next(cue for cue in timeline if cue["channel"] == "human_voice")
+    assert voice["source"] == "authenticated_xiaozhi_vad"
+    assert voice["content"] is None
+    interaction = compose_brain_context([], [], timeline).interaction
+    assert "Voice activity (verified feed)" in interaction
+    assert "playback unverified): My sent reply." in interaction
+    assert "Earlier uncertain words." not in interaction
+    assert "The other pet's sent reply." not in interaction
+
+    assert hub.remember_heard("robot-01", "newer", "My new question.", now)
+    timeline = hub.interaction_timeline("robot-01", now)
+    assert any(
+        cue["channel"] == "human_transcript" and cue["speaker_identity_verified"] is False
+        for cue in timeline
+    )
+    interaction = compose_brain_context([], [], timeline).interaction
+    assert "Recent model ASR guess, not a verified command: My new question." in interaction
 
 
 def test_live_timeline_retains_all_distinct_tools_and_two_human_clauses():
@@ -1387,7 +1415,7 @@ def test_new_voice_without_completed_asr_cannot_reuse_prior_question():
         {"channel": "sensor", "kind": "touch_tap"},
     ]
     output = compose_brain_context([], [], timeline).interaction
-    assert "Authenticated human voice turn" in output
+    assert "Voice activity (verified feed)" in output
     assert "Physical sensor edge: touch_tap" in output
     assert "Check your battery" not in output
     assert "model ASR guess" not in output
@@ -1411,7 +1439,10 @@ def test_latest_tap_and_voice_keep_mac_receipt_order_after_priority_sort(age, or
     rows = hub.interaction_timeline("pip", now)
     text = compose_brain_context([], [], rows).interaction
     assert text.count("touch_tap") == 1 and order in text
-    assert text.index("ASR guess") < text.index("Mac touch_tap") < text.index("Authenticated")
+    assert (
+        text.index("ASR guess") < text.index("Mac touch_tap")
+        < text.index("Voice activity (verified feed)")
+    )
     assert len(text) <= 350
     assert "touch_tap" not in compose_brain_context(
         [], [], hub.interaction_timeline("pip", now + 8.001)
@@ -1463,7 +1494,7 @@ def test_tap_timing_does_not_displace_fault_requested_tool_or_voice_at_budget():
     assert len(text) == 400
     assert text.index("latched safety fault") < text.index("ASR guess") < text.index("Battery at")
     assert text.index("Battery at") < text.index("1200ms before VAD") < text.index("nearby_object")
-    assert "Authenticated human voice turn" in text
+    assert "Voice activity (verified feed)" in text
 
 
 def test_tap_receipt_order_requires_current_valid_pair():

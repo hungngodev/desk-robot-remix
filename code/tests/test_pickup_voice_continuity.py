@@ -526,6 +526,38 @@ async def test_kokoro_session_tracks_uncertain_lease_retirement_and_fences_regra
     assert "retirement unconfirmed" in " ".join(getattr(caught2.value, "__notes__", ()))
     assert speaker2.lease_retirement_uncertain is True
 
+    mode["grant"] = "ok"
+    speaker3 = KokoroHeadSpeaker(settings, Client())
+    primary = TimeoutError("speech body failed")
+    with pytest.raises(TimeoutError) as caught3:
+        async with speaker3.session([robot]):
+            raise primary
+    assert caught3.value is primary
+    assert caught3.value.__notes__ == ["Xiaozhi speaker lease retirement unconfirmed"]
+    assert speaker3.lease_retirement_uncertain is True
+
+    speaker4 = KokoroHeadSpeaker(settings, Client())
+    entered = asyncio.Event()
+
+    async def await_speech():
+        async with speaker4.session([robot]):
+            entered.set()
+            await asyncio.Future()
+
+    task = asyncio.create_task(await_speech())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as caught4:
+            await task
+        assert task.cancelled()
+        assert caught4.value.__notes__ == ["Xiaozhi speaker lease retirement unconfirmed"]
+        assert speaker4.lease_retirement_uncertain is True
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
 
 async def test_voice_interrupt_starts_camera_even_if_optional_attention_raises(monkeypatch):
     """#308: optional attention error still passes continuous_at and permits camera start."""

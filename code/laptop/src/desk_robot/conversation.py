@@ -17,6 +17,7 @@ from typing import Callable, Protocol
 from . import memory_worker
 from .brain_context import (
     active_job_timeline,
+    compose_brain_context,
     evidence_excerpt,
     host_stop_timeline,
     memory_provenance_label,
@@ -948,8 +949,13 @@ class Conversation:
     def _group_media_timeline(
         self, robot_id: str, remaining: int, consent: GroupContextConsent,
     ) -> list[dict]:
+        return self._group_media_timeline_with_room_check(robot_id, remaining, consent)[0]
+
+    def _group_media_timeline_with_room_check(
+        self, robot_id: str, remaining: int, consent: GroupContextConsent,
+    ) -> tuple[list[dict], Callable[[], bool] | None]:
         if self.multimodal is None or not remaining:
-            return []
+            return [], None
         live_media_allowed = (
             self.settings.mode != "hardware" or self.settings.voice_vision_tools_enabled
         )
@@ -1001,13 +1007,22 @@ class Conversation:
         else:
             # Keep the hub's reserved fault; the composer owns the text budget.
             timeline = [item for item in raw if self._group_independent_nonvisual(item)]
+        room_check = None
         if not self.settings.room_station_context_enabled:
             timeline = [item for item in timeline if item.get("channel") != "room_station"]
-        elif any(item.get("channel") == "room_station" for item in timeline):
+        elif room := next((row for row in timeline if row.get("channel") == "room_station"), None):
             stamp = getattr(hub, "admitted_room_stamp", None)
             has_stamp_api = used_atomic or callable(stamp)
             info = atomic_stamp if used_atomic else (stamp() if callable(stamp) else None)
             if info is not None:
+                bind_room = getattr(hub, "room_cue", None)
+                if callable(bind_room):
+                    content = room.get("content")
+                    room_check = bind_room(info, content) if isinstance(content, str) else None
+                    if room_check is None:
+                        # The captured snapshot is no longer current. Do not relabel it.
+                        timeline = [row for row in timeline if row.get("channel") != "room_station"]
+                        return timeline, None
                 received_at, conn_epoch = info
                 room_obj = getattr(hub, "_shared_room", None)
                 received_cont = (
@@ -1028,10 +1043,11 @@ class Conversation:
                 timeline = [
                     item for item in timeline if item.get("channel") != "room_station"
                 ]
-        return timeline
+        return timeline, room_check
 
     def _group_live_cues(
         self, robot_id: str, consent: GroupContextConsent, *, sharing_at_start: bool,
+        room_checks: list[Callable[[], bool]],
     ) -> str:
         # This snapshot changes between turns; no new evidence owner is needed.
         if (not self.settings.fleet_text_sharing_enabled
@@ -1043,7 +1059,9 @@ class Conversation:
             active_job_timeline(jobs.values(), robot_id) if isinstance(jobs, dict) else []
         )
         activity.extend(host_stop_timeline(self, robot_id))
-        timeline = self._group_media_timeline(robot_id, max(0, 10 - len(activity)), consent)
+        timeline, room_check = self._group_media_timeline_with_room_check(
+            robot_id, max(0, 10 - len(activity)), consent,
+        )
         timeline.extend(activity)
         # The group owner has no verified turn-bound receipt for orphaned recalls.
         # Topic-specific SQLite retrieval is the dedicated memory evidence path.
@@ -1054,7 +1072,12 @@ class Conversation:
         timeline = consent.filter_live_transcripts(
             timeline, now=time.monotonic(), robot_id=robot_id,
         )
-        return consent.render_interaction(timeline, robot_id=robot_id)
+        text = consent.render_interaction(timeline, robot_id=robot_id)
+        if room_check is not None:
+            without_room = [row for row in timeline if row.get("channel") != "room_station"]
+            if compose_brain_context((), (), without_room).interaction != text:
+                room_checks.append(room_check)
+        return text
 
     async def run(
         self, robot_ids: list[str], topic: str, utterances: int | None = None,
@@ -1132,6 +1155,12 @@ class Conversation:
                 == memory_generation[robot.id] for robot in robots
             )
 
+        # At most one check per bounded group turn. Later peers can quote earlier evidence.
+        room_checks: list[Callable[[], bool]] = []
+
+        def room_current() -> bool:
+            return all(check() for check in room_checks)
+
         def consent_still_valid() -> bool:
             remaining, _ = remaining_budget_s()
             hub = getattr(self.multimodal, "hub", None)
@@ -1151,6 +1180,7 @@ class Conversation:
                     private_memory_current=private_memory_current(),
                     now=time.monotonic(),
                     current_room_epoch=room_epoch,
+                    room_current=room_current,
                 )
                 and (permission_check is None or permission_check())
             )
@@ -1377,6 +1407,7 @@ class Conversation:
                                 ]
                                 latest_cues = self._group_live_cues(
                                     robot.id, consent, sharing_at_start=sharing_at_start,
+                                    room_checks=room_checks,
                                 )
                                 if not consent_still_valid():
                                     raise RuntimeError("Group conversation consent revoked")
@@ -1600,6 +1631,7 @@ class Conversation:
                         stamp_activity(record)
                         revoked = consent.revoked(
                             private_memory_current=private_memory_current(),
+                            room_current=room_current,
                         )
                         if consent.room_generation is not None:
                             # Session-local generated speech can repeat shared

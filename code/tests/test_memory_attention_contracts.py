@@ -299,7 +299,7 @@ def test_new_voice_boundary_excludes_older_omission_and_asr():
     interaction = compose_brain_context([], [], timeline).interaction
     assert interaction == (
         "Recent model ASR guess, not a verified command: what can you see; "
-        "Authenticated human voice turn"
+        "Voice activity (verified feed)"
     )
 
 
