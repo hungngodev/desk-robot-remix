@@ -334,61 +334,124 @@ jobs:
             exit 1
           }
       - *repository_integrity
+      - &firmware_scope
+        id: scope
+        name: Detect docs-only PR scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "run_firmware=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="${{ github.event.pull_request.base.sha }}"
+          if ! git -c safe.directory="$PWD" fetch --no-tags --depth=1 origin "$base" >/dev/null 2>&1; then
+            echo "run_firmware=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(mktemp)"
+          trap 'rm -f -- "$changed"' EXIT
+          if ! git -c safe.directory="$PWD" diff --name-only -z FETCH_HEAD HEAD > "$changed"; then
+            echo "run_firmware=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          found=false
+          while IFS= read -r -d '' path; do
+            found=true
+            case "$path" in
+              *.md) ;;
+              *)
+                echo "run_firmware=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          done < "$changed"
+          if [ "$found" != "true" ]; then
+            echo "run_firmware=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Docs-only PR detected; skipping firmware build steps."
+          echo "run_firmware=false" >> "$GITHUB_OUTPUT"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        if: steps.scope.outputs.run_firmware == 'true'
       - name: Compile guarded stepper firmware
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_stepper
       - name: Compile full eight low-cost VL53L0X robot firmware
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full
       - name: Compile generic MAX30102 reversed FIFO lab (motor power disabled)
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full_pulse_reversed_lab
       - name: Compile optional bumper and PIR interaction lab
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full_interaction_lab
       - name: Compile opt-in haptic MCP23017 lab firmware
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full_haptic_lab
       - name: Compile opt-in guarded stepper 5 mOhm INA226 lab firmware
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_full_shunt_lab
       - name: Compile full guarded DRV8833 DC drivetrain firmware
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_dc_full
       - name: Compile DC only GPIO23 external watchdog lab firmware
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_dc_watchdog_lab
       - name: Compile entire guarded DC plus haptic plus independent watchdog together
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_dc_integrated_lab
       - name: Compile isolated low-cost VL53L0X sample bench without motors
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_vl53l0x_bench
       - name: Preinstall locked room station transitive dependencies
+        if: steps.scope.outputs.run_firmware == 'true'
         run: >-
           python3 code/scripts/verify_room_station_dependencies.py --install-transitives
           feather_nrf52840_room_bench feather_nrf52840_room_full
           feather_nrf52840_room_bench_thermal feather_nrf52840_room_full_thermal
       - name: Compile one shared Feather room station with pinned upstream drivers
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_bench
       - name: Compile full Feather room station including soil analog ADC
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_full
       - name: Compile Feather room station bench profile with thermal enabled
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_bench_thermal
       - name: Compile full Feather room station with thermal enabled
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e feather_nrf52840_room_full_thermal
       - name: Verify resolved room station library inventory
+        if: steps.scope.outputs.run_firmware == 'true'
         run: python3 code/scripts/verify_room_station_dependencies.py feather_nrf52840_room_bench feather_nrf52840_room_full feather_nrf52840_room_bench_thermal feather_nrf52840_room_full_thermal
       - name: Exercise adapted pinned Wire and BME source with fault injection
+        if: steps.scope.outputs.run_firmware == 'true'
         run: python3 code/firmware/room_station/verify_adapted_drivers.py
       - name: Preinstall locked selected XIAO room station dependencies
+        if: steps.scope.outputs.run_firmware == 'true'
         run: >-
           python3 code/scripts/verify_room_station_dependencies.py --install-transitives
           xiao_nrf52840_room_bench xiao_nrf52840_room_full
       - name: Compile selected XIAO room station bench profile
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_bench
       - name: Compile selected XIAO room station full soil profile
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/room_station -e xiao_nrf52840_room_full
       - name: Verify selected XIAO inventory and adapted pinned core drivers
+        if: steps.scope.outputs.run_firmware == 'true'
         run: >-
           python3 code/scripts/verify_room_station_dependencies.py --verify-adapted-drivers
           xiao_nrf52840_room_bench xiao_nrf52840_room_full
       - name: Compile hornless one-shot WROOM MG90S centering fixture
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32_servo_center_bench
       - name: Compile preserved DC reference
+        if: steps.scope.outputs.run_firmware == 'true'
         run: uvx --from platformio==6.1.18 pio run -d code/firmware/body -e esp32dev
       - name: Compile five source-reused classic NEC bench dock beacons
+        if: steps.scope.outputs.run_firmware == 'true'
         run: |
           for id in 01 02 03 04 05; do
             uvx --from platformio==6.1.18 pio run -d code/firmware/dock -e "bench_nano_dock_$id"
@@ -419,7 +482,9 @@ jobs:
             exit 1
           }
       - *repository_integrity
+      - *firmware_scope
       - name: Verify UBSan failures cannot pass CI
+        if: steps.scope.outputs.run_firmware == 'true'
         shell: bash
         run: |
           probe="$(mktemp -d)"
@@ -441,6 +506,7 @@ jobs:
           fi
           grep -F 'runtime error: signed integer overflow' "$probe/output"
       - name: Run body CTest and check dispatcher coverage in C++11 and C++17
+        if: steps.scope.outputs.run_firmware == 'true'
         shell: python
         run: |
           import json, os, subprocess
@@ -474,6 +540,7 @@ jobs:
                       raise SystemExit(f"Wrong dispatcher arguments: {test}")
               subprocess.run(ctest + ["--output-on-failure", "--no-tests=error"], check=True)
       - name: Verify every room station C++ test with sanitizers
+        if: steps.scope.outputs.run_firmware == 'true'
         run: python3 code/scripts/verify_room_station_host.py
 
   sense-idf:
@@ -501,7 +568,9 @@ jobs:
             exit 1
           }
       - *repository_integrity
+      - *firmware_scope
       - name: Restore pinned device source and generate isolated Sense overlay
+        if: steps.scope.outputs.run_firmware == 'true'
         working-directory: code
         shell: bash
         run: |
@@ -515,12 +584,14 @@ jobs:
           python3 firmware/head/install_overlay.py --board sense --upstream upstream/xiaozhi-esp32 --output firmware/head/build/xiaozhi-sense
           cp firmware/head/dependencies.lock firmware/head/build/xiaozhi-sense/dependencies.lock
       - name: Compile real Sense board image with local AEC
+        if: steps.scope.outputs.run_firmware == 'true'
         working-directory: code/firmware/head/build/xiaozhi-sense
         shell: bash
         run: |
           source "$IDF_PATH/export.sh"
           python scripts/build.py desk-robot/desk-robot-sense-s3 --name desk-robot-sense-s3 --language en-US --wake-word disabled
       - name: Ensure real head firmware and asset fit
+        if: steps.scope.outputs.run_firmware == 'true'
         working-directory: code/firmware/head/build/xiaozhi-sense
         shell: bash
         run: |
@@ -529,6 +600,7 @@ jobs:
           test -f build/partition_table/partition-table.bin
 
       - name: Verify default Sense audio privacy
+        if: steps.scope.outputs.run_firmware == 'true'
         working-directory: code/firmware/head/build/xiaozhi-sense
         shell: bash
         run: |
@@ -549,6 +621,7 @@ jobs:
           done
 
       - name: Prepare private opt-in Sense PCM compiler coverage
+        if: steps.scope.outputs.run_firmware == 'true'
         working-directory: code
         shell: bash
         run: |
@@ -562,6 +635,7 @@ jobs:
           DESK_SENSE_CI_ONLY_TOKEN=CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC             python3 firmware/head/private_config.py               --board sense --robot robot-01               --config /tmp/desk-sense-bench-fleet.toml               --secrets /tmp/desk-sense-ci-no-secrets               --server-ip 192.168.1.200               --continuous-audio --aec-delay-ms 0 --bench-aec-capture
           test "$(stat -c %a firmware/head/build/xiaozhi-sense/main/boards/desk-robot/desk-robot-sense-s3/config.private.json)" = "600"
       - name: Compile disabled-by-default authenticated PCM bench variant
+        if: steps.scope.outputs.run_firmware == 'true'
         working-directory: code/firmware/head/build/xiaozhi-sense
         shell: bash
         run: |
@@ -575,6 +649,7 @@ jobs:
           test -f build/desk-robot-sense-s3.bin || test -f build/merged-binary.bin
           python3 ../../verify_sense_ci_assets.py .
       - name: Compile optional OLED board variants with pinned SDK
+        if: steps.scope.outputs.run_firmware == 'true'
         working-directory: code
         shell: bash
         run: |
