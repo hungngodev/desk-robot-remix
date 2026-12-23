@@ -170,7 +170,15 @@ def _parser(script: str) -> argparse.ArgumentParser:
         statements.append(statement)
     else:
         pytest.fail(f"Missing CLI parse_args in {script}")
-    namespace = {"argparse": argparse, "Path": Path, "__doc__": ast.get_docstring(module)}
+    from _cli_common import DEFAULT_API_TOKEN_ENV, DEFAULT_API_URL
+
+    namespace = {
+        "argparse": argparse,
+        "Path": Path,
+        "__doc__": ast.get_docstring(module),
+        "DEFAULT_API_URL": DEFAULT_API_URL,
+        "DEFAULT_API_TOKEN_ENV": DEFAULT_API_TOKEN_ENV,
+    }
     exec(compile(ast.Module(body=statements, type_ignores=[]), str(path), "exec"), namespace)
     parser = namespace["parser"]
     parser.allow_abbrev = False

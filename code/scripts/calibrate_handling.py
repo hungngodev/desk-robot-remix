@@ -13,6 +13,7 @@ import math
 import re
 from pathlib import Path
 
+from _cli_common import load_jsonl_objects
 from desk_robot.handling import (
     GYRO_COUNTS_PER_DPS,
     MAX_IMU_GAP_MS,
@@ -21,16 +22,7 @@ from desk_robot.handling import (
     trial_clock_error,
     trial_low_g_counter,
 )
-from desk_robot.json_strict import (
-    is_finite_number,
-    make_nonfinite_rejector,
-    make_unique_pairs_hook,
-)
-
-_unique_handling_trial_fields = make_unique_pairs_hook("Duplicate handling trial JSON field: ")
-_reject_nonfinite_handling_json = make_nonfinite_rejector(
-    "Nonfinite handling trial JSON constant: ",
-)
+from desk_robot.json_strict import is_finite_number
 
 
 def load_trial_rows(path: Path) -> list[dict]:
@@ -41,18 +33,14 @@ def load_trial_rows(path: Path) -> list[dict]:
         raise ValueError("Oversized handling trial log")
     if not payload or not payload.endswith(b"\n"):
         raise ValueError("Incomplete handling trial log")
-    records = []
-    for row in payload.decode("utf-8").split("\n")[:-1]:
-        if not row.strip():
-            raise ValueError("Blank handling trial record")
-        record = json.loads(
-            row, object_pairs_hook=_unique_handling_trial_fields,
-            parse_constant=_reject_nonfinite_handling_json,
-        )
-        if not isinstance(record, dict):
-            raise ValueError("Handling trial record must be an object")
-        records.append(record)
-    return records
+    return load_jsonl_objects(
+        payload.decode("utf-8"),
+        duplicate_prefix="Duplicate handling trial JSON field: ",
+        nonfinite_prefix="Nonfinite handling trial JSON constant: ",
+        require_trailing_newline=True,
+        reject_blank=True,
+        row_label="handling trial record",
+    )
 
 
 class _TrialError(ValueError):
