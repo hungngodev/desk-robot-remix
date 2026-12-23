@@ -277,6 +277,7 @@ def _register_memory_read_routes(app: FastAPI, settings: Settings, operator):
                     "summary": entry.summary,
                     "observed_at": entry.observed_at,
                     "confidence": entry.confidence,
+                    **({"operator_edited": True} if entry.operator_edited else {}),
                     **_episode_provenance_metadata(entry),
                 }
                 for entry in records

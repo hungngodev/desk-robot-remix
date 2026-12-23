@@ -70,7 +70,8 @@ def test_authenticated_episode_mutation_rejects_stale_patch(
 ):
     settings.memory_dir = tmp_path
     headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
-    target = "/v1/pet/robot-01/memories/slow_episode"
+    records_path = "/v1/pet/robot-01/memories"
+    target = f"{records_path}/slow_episode"
     peer = "/v1/pet/robot-02/memories/slow_episode"
     started, release = Event(), Event()
 
@@ -78,6 +79,11 @@ def test_authenticated_episode_mutation_rejects_stale_patch(
         store = client.app.state.runtime.memory
         _remember(store, "robot-01", "slow_episode")
         _remember(store, "robot-02", "slow_episode")
+        original_row = next(
+            row for row in client.get(records_path, headers=headers).json()["records"]
+            if row["event_id"] == "slow_episode"
+        )
+        assert "operator_edited" not in original_row
         original = store.correct_episode
 
         def delayed_patch(robot_id, event_id, summary, *, mutation_generation=None):
@@ -114,13 +120,12 @@ def test_authenticated_episode_mutation_rejects_stale_patch(
                 release.set()
             assert old.result(timeout=8).status_code == 409
 
-        listed = client.get(
-            "/v1/pet/robot-01/memories", headers=headers,
-        ).json()["records"]
+        listed = client.get(records_path, headers=headers).json()["records"]
         if newer_action == "patch":
-            assert next(
-                r["summary"] for r in listed if r["event_id"] == "slow_episode"
-            ) == "final request"
+            corrected_row = next(r for r in listed if r["event_id"] == "slow_episode")
+            assert corrected_row == {
+                **original_row, "summary": "final request", "operator_edited": True,
+            }
             assert store.search("robot-01", "final")
             assert not store.search("robot-01", "old")
         else:
