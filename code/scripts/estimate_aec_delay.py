@@ -287,11 +287,13 @@ def estimate_clock_drift(
     lags = []
     correlations = []
     for start in starts:
-        _, frac_lag, confidence, _ = _peak_lag_and_correlation(
+        _, frac_lag, confidence, peak_at_upper_bound = _peak_lag_and_correlation(
             reference[start:start + window],
             microphone[start:start + window],
             sample_rate=sample_rate, max_delay_ms=max_delay_ms,
         )
+        if peak_at_upper_bound:
+            raise ValueError("Acoustic delay hit search limit; cannot estimate clock drift")
         lags.append(frac_lag)
         correlations.append(confidence)
     # Least-squares slope in samples of lag per sample of recording time.
@@ -313,12 +315,14 @@ def estimate_clock_drift(
             continue
         start = (left + right) // 2
         try:
-            _, frac_lag, confidence, _ = _peak_lag_and_correlation(
+            _, frac_lag, confidence, peak_at_upper_bound = _peak_lag_and_correlation(
                 reference[start:start + window], microphone[start:start + window],
                 sample_rate=sample_rate, max_delay_ms=max_delay_ms,
             )
         except ValueError as exc:
             raise ValueError("Changing acoustic delay is not a stable clock drift") from exc
+        if peak_at_upper_bound:
+            raise ValueError("Acoustic delay hit search limit; cannot estimate clock drift")
         expected = y.mean() + slope * (start - t.mean())
         residual = max(residual, abs(frac_lag - expected))
         correlations.append(confidence)

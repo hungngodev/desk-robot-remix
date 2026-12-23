@@ -1581,7 +1581,7 @@ class Conversation:
                     now = time.monotonic()
                     for turn in transcript:
                         text = turn["text"]
-                        if "\x00" not in text:
+                        if isinstance(text, str) and "\x00" not in text:
                             # Match the live recorder's stored excerpt without
                             # dropping its validation of invalid text.
                             text = " ".join(text.split())[:200]

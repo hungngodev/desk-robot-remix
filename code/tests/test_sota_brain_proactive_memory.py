@@ -1321,6 +1321,32 @@ async def test_recall_skips_oversized_ranked_episode(compact, fact, expected, ke
     assert len(json.dumps(data, ensure_ascii=True, separators=(",", ":"))) <= 1400
 
 
+async def test_recall_skips_middle_oversized_episode_and_keeps_shorter_cards():
+    robot = "pet1"
+    now = time.time()
+    rows = [
+        Memory(robot, "first", robot, True, "scene", "Whistle near window", now, 1),
+        Memory(robot, "huge", robot, True, "scene", "Whistle " + "ừ" * 240, now, 1),
+        Memory(robot, "last", robot, True, "scene", "Whistle at desk", now, 1),
+    ]
+
+    async def read(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    owner = SimpleNamespace(
+        memory=SimpleNamespace(
+            search=lambda *_args, **_kwargs: rows,
+            core_facts=lambda *_args, **_kwargs: [],
+        ),
+        conversation=SimpleNamespace(_private_memory_generation={}, _run_tracked_memory_read=read),
+    )
+    data = (await proactive_memory_recall_receipt(owner, robot, "whistle"))["data"]
+    recall = data["memory_recall"]
+    assert recall["matched"] and recall["partial_recall"]
+    assert [row["event_id"] for row in recall["episodes"]] == ["first", "last"]
+    assert len(json.dumps(data, ensure_ascii=True, separators=(",", ":"))) <= 1400
+
+
 @pytest.mark.parametrize("retire", ["none", "memory", "camera", "repeat", "third"])
 async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire):
     settings.mode = "hardware"

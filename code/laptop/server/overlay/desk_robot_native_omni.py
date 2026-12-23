@@ -2335,9 +2335,12 @@ class NativeOmniSession:
             fleet_names=self._fleet_pet_names,
         ):
             return False
-        requests, over_capacity, replacement = native_readonly_requests_with_capacity(
+        batch = native_readonly_requests_with_capacity(
             transcript, robot_name=self._robot_name,
             fleet_names=self._fleet_pet_names,
+        )
+        requests, over_capacity, replacement = (
+            batch.requests, batch.over_capacity, batch.replacement,
         )
         if not self._live_transcript_enabled and requests:
             disallowed_nonvisual = {"look", "interaction-context"}
@@ -2434,7 +2437,6 @@ class NativeOmniSession:
             payload_key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
             signature = (route, payload_key)
             if signature in self._readonly_requests:
-                replacement = None
                 continue
             try:
                 self._readonly_queue.put_nowait(
