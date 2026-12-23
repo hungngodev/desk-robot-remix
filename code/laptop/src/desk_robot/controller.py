@@ -783,20 +783,20 @@ class Coordinator:
         permits are revoked and physical STOP is sent BEFORE job cleanup.
         Never automatically resume after speech_end or transport recovery.
         """
-        active = tuple(sorted({
-            job.robot_id for jid, job in self.jobs.items()
+        active_jobs = [
+            job for jid, job in self.jobs.items()
             if job.kind == "exploration"
             and job.state in {"queued", "running"}
             and jid in self.tasks
             and not self.tasks[jid].done()
-        }))
+        ]
+        active = tuple(sorted({job.robot_id for job in active_jobs}))
         if not active:
             if self._stop_confirmations.blocked():
                 raise OperationError("Voice preemption of roaming: WROOM STOP unconfirmed")
             return ()
-        for job in self.jobs.values():
-            if job.robot_id in active and job.kind == "exploration":
-                job.events.append("Autonomous roaming preempted by live human or monitor loss")
+        for job in active_jobs:
+            job.events.append("Autonomous roaming preempted by live human or monitor loss")
         results = await asyncio.gather(
             *(self._tracked_stop(robot_id, explicit_recovery=False) for robot_id in active),
             return_exceptions=True,

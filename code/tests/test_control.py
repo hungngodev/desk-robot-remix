@@ -749,12 +749,20 @@ async def test_authenticated_human_preempts_running_exploration_without_rearming
     c, head = make(settings)
     try:
         await c.operator_arm("robot-01")
+        historical = c.explore("robot-01")
+        await c.stop("robot-01")
+        historical_receipt = historical.data()
+        assert historical_receipt["state"] == "cancelled"
+
+        prior_pulses = head.commands.count("drive 20 20 100")
+        await c.operator_arm("robot-01")
         job = c.explore("robot-01")
         async with asyncio.timeout(3):
-            while head.commands.count("drive 20 20 100") == 0:
+            while head.commands.count("drive 20 20 100") == prior_pulses:
                 await asyncio.sleep(0.01)
         stopped = await c.stop_active_exploration()
         assert stopped == ("robot-01",)
+        assert historical.data() == historical_receipt
         assert job.state in {"cancelled", "failed"}
         assert c.permits.get("robot-01") is None
         assert head.commands[-1] == "halt"
