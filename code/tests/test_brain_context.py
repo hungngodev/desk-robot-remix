@@ -1415,7 +1415,7 @@ def test_new_voice_without_completed_asr_cannot_reuse_prior_question():
         {"channel": "sensor", "kind": "touch_tap"},
     ]
     output = compose_brain_context([], [], timeline).interaction
-    assert "Authenticated human voice turn" in output
+    assert "Voice activity (verified feed)" in output
     assert "Physical sensor edge: touch_tap" in output
     assert "Check your battery" not in output
     assert "model ASR guess" not in output
@@ -1439,7 +1439,10 @@ def test_latest_tap_and_voice_keep_mac_receipt_order_after_priority_sort(age, or
     rows = hub.interaction_timeline("pip", now)
     text = compose_brain_context([], [], rows).interaction
     assert text.count("touch_tap") == 1 and order in text
-    assert text.index("ASR guess") < text.index("Mac touch_tap") < text.index("Authenticated")
+    assert (
+        text.index("ASR guess") < text.index("Mac touch_tap")
+        < text.index("Voice activity (verified feed)")
+    )
     assert len(text) <= 350
     assert "touch_tap" not in compose_brain_context(
         [], [], hub.interaction_timeline("pip", now + 8.001)
@@ -1491,7 +1494,7 @@ def test_tap_timing_does_not_displace_fault_requested_tool_or_voice_at_budget():
     assert len(text) == 400
     assert text.index("latched safety fault") < text.index("ASR guess") < text.index("Battery at")
     assert text.index("Battery at") < text.index("1200ms before VAD") < text.index("nearby_object")
-    assert "Authenticated human voice turn" in text
+    assert "Voice activity (verified feed)" in text
 
 
 def test_tap_receipt_order_requires_current_valid_pair():
