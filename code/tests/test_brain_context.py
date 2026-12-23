@@ -881,11 +881,39 @@ def test_modalities_survive_dense_camera_sensor_timeline():
     assert timeline == sorted(timeline, key=lambda item: -item["age_ms"])
     result = compose_brain_context([], [], timeline)
     assert "Physical sensor edge" in result.interaction
-    assert "Authenticated human voice" in result.interaction
+    assert "Voice activity (verified feed)" in result.interaction
     assert "Earlier local VLM guess" in result.interaction
     assert "playback unverified" in result.interaction
     assert "XIAO frame received" in result.interaction
     assert len(result.interaction) <= 400
+
+
+def test_vad_context_does_not_infer_speaker_or_addressee():
+    now = time.monotonic()
+    hub = CameraFrameHub(["robot-01", "robot-02"])
+    assert hub.remember_heard("robot-01", "older", "Earlier uncertain words.", now - 2)
+    hub.remember_spoken("robot-01", "My sent reply.", now - 1.5)
+    hub.remember_spoken("robot-02", "The other pet's sent reply.", now - 1)
+    hub.barge_in("robot-01", now - 0.5)
+
+    timeline = hub.interaction_timeline("robot-01", now)
+    voice = next(cue for cue in timeline if cue["channel"] == "human_voice")
+    assert voice["source"] == "authenticated_xiaozhi_vad"
+    assert voice["content"] is None
+    interaction = compose_brain_context([], [], timeline).interaction
+    assert "Voice activity (verified feed)" in interaction
+    assert "playback unverified): My sent reply." in interaction
+    assert "Earlier uncertain words." not in interaction
+    assert "The other pet's sent reply." not in interaction
+
+    assert hub.remember_heard("robot-01", "newer", "My new question.", now)
+    timeline = hub.interaction_timeline("robot-01", now)
+    assert any(
+        cue["channel"] == "human_transcript" and cue["speaker_identity_verified"] is False
+        for cue in timeline
+    )
+    interaction = compose_brain_context([], [], timeline).interaction
+    assert "Recent model ASR guess, not a verified command: My new question." in interaction
 
 
 def test_live_timeline_retains_all_distinct_tools_and_two_human_clauses():
