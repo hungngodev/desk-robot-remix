@@ -23,21 +23,6 @@ def is_nonnegative_finite_number(value: object) -> bool:
     return is_finite_number(value) and value >= 0.0
 
 
-def reject_nonfinite_json(token: str) -> NoReturn:
-    """Fail closed on NaN/Infinity/-Infinity JSON tokens."""
-    raise ValueError(f"Non-finite JSON constant: {token}")
-
-
-def unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    """Fail closed on duplicate JSON object keys."""
-    out: dict[str, object] = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError(f"Duplicate JSON key: {key}")
-        out[key] = value
-    return out
-
-
 def make_nonfinite_rejector(
     prefix: str = "Non-finite JSON constant: ",
 ) -> Callable[[str], NoReturn]:
@@ -77,6 +62,11 @@ def make_unique_pairs_hook(
         return out
 
     return _pairs
+
+
+# Default callbacks for direct json.loads callers use the same checks.
+reject_nonfinite_json = make_nonfinite_rejector()
+unique_json_pairs = make_unique_pairs_hook()
 
 
 def loads_strict(
