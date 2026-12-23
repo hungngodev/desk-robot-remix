@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 PIN = "d9c2e8c5d92627b670dec57d72a07a4226a410a3"
@@ -502,6 +503,14 @@ def verify_upstream(upstream: Path) -> None:
         raise ValueError("Preserve upstream source changes before installing")
 
 
+def _has_unmanaged_tracked_changes(output: Path, overlay_names: Iterable[str]) -> bool:
+    tracked = subprocess.check_output(
+        ["git", "diff", "--name-only", "-z", "HEAD", "--"], cwd=output,
+    )
+    allowed = {f"main/xiaozhi-server/{name}".encode() for name in overlay_names}
+    return bool(set(tracked.split(b"\0")) - allowed - {b""})
+
+
 def verify_installed_overlay(upstream: Path, output: Path) -> None:
     """Require the current pinned overlay before opening authenticated sockets."""
     try:
@@ -524,11 +533,7 @@ def verify_installed_overlay(upstream: Path, output: Path) -> None:
             path = checked_path(root, name)
             if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise ValueError(f"Server overlay file differs before launch: {name}")
-        tracked = subprocess.check_output(
-            ["git", "diff", "--name-only", "-z", "HEAD", "--"], cwd=output,
-        )
-        allowed = {f"main/xiaozhi-server/{name}".encode() for name in changes}
-        if set(tracked.split(b"\0")) - allowed - {b""}:
+        if _has_unmanaged_tracked_changes(output, changes):
             raise ValueError("Unmanaged tracked changes in server build; preserve before launch")
     except (OSError, subprocess.CalledProcessError) as exc:
         raise ValueError("Cannot verify installed pinned server build") from exc
@@ -663,6 +668,10 @@ def install(upstream: Path, output: Path):
                 or hashlib.sha256(path.read_bytes()).hexdigest() != checksum
             ):
                 raise ValueError(f"Preserve changed overlaid file before refresh: {name}")
+        if _has_unmanaged_tracked_changes(output, changes):
+            raise ValueError(
+                "Unmanaged tracked changes in server build; preserve them and use a clean build copy"
+            )
     else:
         output.parent.mkdir(parents=True, exist_ok=True)
         created_output = True
