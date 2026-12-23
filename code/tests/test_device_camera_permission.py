@@ -162,6 +162,42 @@ async def test_runtime_retains_revocation_listener_and_fences_heads_before_rpc(
         await runtime.close()
 
 
+async def test_shutdown_waits_for_peer_camera_revoke_after_one_head_fails():
+    import asyncio
+
+    from desk_robot.runtime import Runtime
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def failing(*, force):
+        assert force
+        await entered.wait()
+        raise OSError("revoke unavailable")
+
+    async def delayed(*, force):
+        assert force
+        entered.set()
+        await release.wait()
+
+    def head(revoke):
+        return SimpleNamespace(
+            retire_camera_permission=lambda: None, camera_permission_needs_revoke=True,
+            revoke_camera_permission=revoke,
+        )
+
+    runtime = Runtime.__new__(Runtime)
+    runtime.coordinator = SimpleNamespace(heads={"a": head(failing), "b": head(delayed)})
+    cleanup = asyncio.create_task(runtime._close_device_camera_permissions())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        done, _ = await asyncio.wait({cleanup}, timeout=0.02)
+    finally:
+        release.set()
+        with pytest.raises(OSError, match="revoke unavailable"):
+            await cleanup
+    assert not done, "Shutdown lost the second head's pending revoke"
+
+
 @pytest.mark.parametrize("invalid", [
     {"robot_id": "another-pet"}, {"head_boot": -1}, {"head_boot": True},
     {"generation": True}, {"generation": 2**32}, {"enabled": "false"},

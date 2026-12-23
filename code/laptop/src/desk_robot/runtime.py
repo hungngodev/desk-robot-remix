@@ -419,7 +419,12 @@ class Runtime:
                 if getattr(head, "camera_permission_needs_revoke", False):
                     calls.append(head.revoke_camera_permission(force=True))
         if calls:
-            await asyncio.gather(*calls)
+            tasks = [asyncio.create_task(call) for call in calls]
+            try:
+                await asyncio.gather(*tasks)
+            finally:
+                # One failed head must not release the shared client while a peer is revoking.
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _on_low_battery_dock(self, robot_id: str, initial_low: bool) -> None:
         if getattr(self, "_closed", False):
