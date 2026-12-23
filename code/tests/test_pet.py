@@ -13825,6 +13825,81 @@ async def test_blocked_face_cue_does_not_delay_speech_and_cancels_on_interrupt(f
         await pet.close()
 
 
+@pytest.mark.parametrize("retire", ["interrupt", "pause", "stop"])
+async def test_silent_touch_face_releases_peer_speech_floor(fleet, tmp_path, retire):
+    fleet.mode = "hardware"
+    fleet.memory_dir = tmp_path / "memory"
+    robot_id, peer_id = fleet.robots[0].id, fleet.robots[1].id
+    face_started, release_face = asyncio.Event(), asyncio.Event()
+    peer_decided = asyncio.Event()
+    face_events, speaker_sessions = [], []
+
+    class FaceHead:
+        async def face_event(self, event):
+            face_events.append(event)
+            face_started.set()
+            await release_face.wait()
+
+    class SilentChat:
+        async def proactive_decision(self, history, *, tools=None):
+            offered = json.loads(history[1]["content"].split("Untrusted evidence JSON: ", 1)[1])
+            source = offered["robot_id"]
+            if source == peer_id:
+                peer_decided.set()
+            return {
+                "action": "silence", "text": "", "tool": "none",
+                "mood": "thinking" if source == robot_id else "none",
+            }
+
+    class NoSessionSpeaker(SimulatedSpeaker):
+        def session(self, *args, **kwargs):
+            speaker_sessions.append(True)
+            return super().session(*args, **kwargs)
+
+    memory = MemoryStore(fleet.memory_dir, [r.id for r in fleet.robots])
+    speaker = NoSessionSpeaker()
+    conv = Conversation(fleet, SilentChat(), speaker, memory=memory)
+    pet = PetController(
+        fleet, {robot_id: FaceHead()}, conv, memory, KeyScene(), interaction_cooldown=0,
+    )
+    pet.set_voice_monitor_ready(True)
+    for source in (robot_id, peer_id):
+        pet.states[source].enabled, pet.states[source].generation = True, 1
+
+    try:
+        tap = SceneChange("touch_tap", "My head touch sensor was tapped", 1.0)
+        assert pet._consider_speech(robot_id, tap, 1)
+        await asyncio.wait_for(face_started.wait(), timeout=1.0)
+
+        assert pet._consider_speech(peer_id, tap, 1)
+        peer_task = pet._speech_task
+        assert peer_task is not None
+        await asyncio.wait_for(peer_decided.wait(), timeout=1.0)
+        await asyncio.wait_for(peer_task, timeout=1.0)
+        assert face_events == ["mood:thinking"]
+        cue = pet.states[robot_id].face_cue_task
+        assert cue is not None and not cue.done()
+        assert not release_face.is_set()
+        assert speaker_sessions == speaker.spoken == []
+        assert not conv.session_lock.locked()
+        assert pet._speech_task is None
+
+        if retire == "stop":
+            await conv.stop()
+            release_face.set()
+        elif retire == "pause":
+            await pet.pause(robot_id)
+        else:
+            await pet.interrupt(robot_id)
+        await asyncio.wait_for(asyncio.gather(cue, return_exceptions=True), timeout=1.0)
+        assert cue.cancelled() is (retire != "stop")
+        assert pet.states[robot_id].last_model_face_cue_at == float("-inf")
+        assert speaker_sessions == speaker.spoken == []
+    finally:
+        release_face.set()
+        await pet.close()
+
+
 @pytest.mark.parametrize(("case", "sent"), [
     ("silence", 0), ("quiet", 0), ("current", 2), ("peer_edit", 2),
     ("memory_off", 0), ("memory_regrant", 0), ("source_edit", 0),

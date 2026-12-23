@@ -6400,17 +6400,31 @@ class PetController:
         mood: str,
         model_context_permitted: Callable[[], bool],
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
+        direct_touch: bool = False,
     ) -> None:
         """Emit at most one cosmetic OLED cue per cycle (mood precedes person_detected)."""
         selected_cue = None
+        background = action == "speak"
         if model_mood_event(mood) is not None:
-            def selected_cue(rid=robot_id, m=mood, perm=model_context_permitted):
-                return self._cue_decided_face(rid, m, perm)
+            permitted = model_context_permitted
+            if action == "silence" and direct_touch:
+                # An OLED acknowledgement is not a speech-floor reservation.
+                stop_generation = self.conversation.stop_generation
+
+                def face_current() -> bool:
+                    return (
+                        self.conversation.stop_generation == stop_generation
+                        and model_context_permitted()
+                    )
+
+                permitted = face_current
+                background = True
+            selected_cue = partial(self._cue_decided_face, robot_id, mood, permitted)
         elif person_cue_fallback is not None and model_context_permitted():
             selected_cue = person_cue_fallback
         if selected_cue is None:
             return
-        if action == "speak":
+        if background:
             schedule_face = getattr(self, "_schedule_face_cue", None)
             if callable(schedule_face):
                 schedule_face(robot_id, selected_cue)
@@ -6604,6 +6618,12 @@ class PetController:
                 self, robot_id, action=choice["action"], mood=choice.get("mood", "none"),
                 model_context_permitted=model_context_permitted,
                 person_cue_fallback=person_cue_fallback,
+                direct_touch=(
+                    not camera_derived
+                    and person_cue_fallback is None
+                    and change.kind in TOUCH_EVENT_KINDS
+                    and change.kind in _DIRECT_INTERACTION_KINDS
+                ),
             )
         if choice["action"] != "speak":
             PetController._record_non_speak_decision(
