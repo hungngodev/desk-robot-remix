@@ -21,12 +21,15 @@ async def test_zero_drive_does_not_change_simulated_scene(command):
 @pytest.mark.parametrize(("grip_open", "grip_closed"), [(60, 110), (110, 60)])
 @pytest.mark.parametrize(("lift_down", "lift_up"), [(60, 110), (110, 60)])
 async def test_simulated_servo_states_follow_configured_endpoints(
-    grip_open, grip_closed, lift_down, lift_up,
+    grip_open, grip_closed, lift_down, lift_up, monkeypatch,
 ):
+    monkeypatch.setattr(simulator, "time", SimpleNamespace(monotonic=lambda: 10.0))
     head = simulator.SimulatedHead(
         "robot-01", grip_open=grip_open, grip_closed=grip_closed,
         lift_down=lift_down, lift_up=lift_up,
     )
+    vision = simulator.SimulationVision()
+    [resting] = await vision.detect(await head.snapshot(), "key")
     await head.command("arm")
     await head.command(f"grip {grip_open}")
     assert not head.gripped
@@ -42,6 +45,14 @@ async def test_simulated_servo_states_follow_configured_endpoints(
     ack = await head.command(f"lift {lift_up}")
     assert head.lifted
     assert ack["reply"] == f"OK lift angle={lift_up}"
+    [raised] = await vision.detect(await head.snapshot(), "key")
+    assert raised.center[1] < resting.center[1]
+
+    ack = await head.command(f"grip {grip_open}")
+    assert ack["reply"] == f"OK grip angle={grip_open}"
+    assert not head.gripped
+    assert not head.lifted
+    assert await vision.detect(await head.snapshot(), "key") == [resting]
 
 
 @pytest.mark.asyncio
