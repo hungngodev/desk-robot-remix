@@ -948,6 +948,11 @@ class Conversation:
 
     def _group_media_timeline(
         self, robot_id: str, remaining: int, consent: GroupContextConsent,
+    ) -> list[dict]:
+        return self._group_media_timeline_with_room_check(robot_id, remaining, consent)[0]
+
+    def _group_media_timeline_with_room_check(
+        self, robot_id: str, remaining: int, consent: GroupContextConsent,
     ) -> tuple[list[dict], Callable[[], bool] | None]:
         if self.multimodal is None or not remaining:
             return [], None
@@ -1054,7 +1059,7 @@ class Conversation:
             active_job_timeline(jobs.values(), robot_id) if isinstance(jobs, dict) else []
         )
         activity.extend(host_stop_timeline(self, robot_id))
-        timeline, room_check = self._group_media_timeline(
+        timeline, room_check = self._group_media_timeline_with_room_check(
             robot_id, max(0, 10 - len(activity)), consent,
         )
         timeline.extend(activity)
