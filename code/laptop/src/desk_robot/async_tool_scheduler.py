@@ -27,6 +27,7 @@ _ALLOWED_READONLY_ROUTES = frozenset({
     "interaction-context",
     "voice-context",
 })
+CONSENT_GATED_READONLY_ROUTES = frozenset({"look", "voice-context"})
 
 
 @dataclass(frozen=True)
@@ -443,6 +444,7 @@ class ValidatedObservationPlan:
     capacity_exceeded: bool
     rejected_routes: tuple[str, ...]
     deduped_routes: tuple[str, ...]
+    unavailable_requested_routes: tuple[str, ...]
 
 
 def validate_readonly_observation_plan(
@@ -460,6 +462,7 @@ def validate_readonly_observation_plan(
     picked: list[str] = []
     rejected: list[str] = []
     deduped: list[str] = []
+    unavailable: list[str] = []
     capacity_exceeded = False
     for item in choices[:8] if isinstance(choices, list) else []:
         raw_route = item.get("route") if isinstance(item, dict) else None
@@ -479,11 +482,13 @@ def validate_readonly_observation_plan(
         if recall_only and route != "voice-context":
             rejected.append(route)
             continue
-        if route == "look" and not camera_enabled:
+        if (route == "look" and not camera_enabled) or (
+            route == "voice-context" and not memory_allowed
+        ):
+            assert route in CONSENT_GATED_READONLY_ROUTES
             rejected.append(route)
-            continue
-        if route == "voice-context" and not memory_allowed:
-            rejected.append(route)
+            if route not in unavailable:
+                unavailable.append(route)
             continue
         if len(picked) >= max_routes:
             capacity_exceeded = True
@@ -505,4 +510,5 @@ def validate_readonly_observation_plan(
         capacity_exceeded=capacity_exceeded,
         rejected_routes=tuple(rejected),
         deduped_routes=tuple(deduped),
+        unavailable_requested_routes=tuple(unavailable),
     )

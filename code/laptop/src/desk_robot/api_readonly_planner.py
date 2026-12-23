@@ -393,6 +393,7 @@ def _plan_response(
     *,
     capacity_exceeded: bool = False,
     rejected_routes: tuple[str, ...] = (),
+    unavailable_requested_routes: tuple[str, ...] = (),
 ) -> dict:
     response = {
         "robot_id": robot_id,
@@ -413,6 +414,8 @@ def _plan_response(
         response["capacity_exceeded"] = True
     if rejected_routes:
         response["rejected_routes"] = list(rejected_routes)
+    if unavailable_requested_routes:
+        response["unavailable_requested_routes"] = list(unavailable_requested_routes)
     return response
 
 
@@ -651,4 +654,5 @@ def register_readonly_planner_routes(
             list(plan.routes),
             capacity_exceeded=plan.capacity_exceeded,
             rejected_routes=plan.rejected_routes,
+            unavailable_requested_routes=plan.unavailable_requested_routes,
         )
