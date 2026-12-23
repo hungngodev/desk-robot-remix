@@ -89,11 +89,19 @@ def run_tests(station: Path, build: Path) -> None:
             for profile, flags in profiles:
                 label = source.name if profile is None else f"{source.name} {standard} {profile}"
                 print(f"Sanitizer test: {label}", flush=True)
-                subprocess.run(
-                    [*cmd, f"-std={standard}", *flags, str(source), "-o", str(executable)],
-                    check=True, timeout=30,
-                )
-                subprocess.run([str(executable)], check=True, timeout=15)
+                for phase, argv, timeout in (
+                    ("compile", [
+                        *cmd, f"-std={standard}", *flags, str(source), "-o", str(executable),
+                    ], 30),
+                    ("execute", [str(executable)], 15),
+                ):
+                    try:
+                        subprocess.run(argv, check=True, timeout=timeout)
+                    except (
+                        OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired,
+                    ) as exc:
+                        exc.add_note(f"Room station sanitizer {phase} failed: {label}")
+                        raise
 
 
 def main() -> None:
