@@ -87,13 +87,7 @@ def _require_command_receipt(
 ) -> dict:
     if type(reply) is not dict or not command_ack_matches(reply, robot_id, expected):
         raise OperationError(f"Unmatched or failed command ACK: {expected}; movement not retried")
-    if require_request_id:
-        got_id = reply.get("request_id")
-        if type(got_id) is not str or got_id != expected_request_id:
-            raise OperationError(
-                f"Stale or uncorrelated command ACK request_id: {expected}; movement not retried"
-            )
-    elif "request_id" in reply and expected_request_id is not None:
+    if require_request_id or (expected_request_id is not None and "request_id" in reply):
         got_id = reply.get("request_id")
         if type(got_id) is not str or got_id != expected_request_id:
             raise OperationError(
