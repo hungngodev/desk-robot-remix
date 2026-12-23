@@ -470,8 +470,14 @@ class AttentionLedger:
                 return False
         if response_id is not None and (bridge_session_id, response_id) in state.sent_response_ids:
             return False
-        # Late previous-topic events cannot enter the new generation.
-        if (state.topic_state == "active" and at < state.topic_updated_at):
+        topic_cutoff = -math.inf
+        if state.topic_state == "active":
+            topic_cutoff = state.topic_updated_at
+        elif state.topic_origin == "operator" and state.topic_state in {"completed", "interrupted"}:
+            # Native send receipts use whole host monotonic microseconds.
+            # A receipt in the same bucket as topic start is not provably older.
+            topic_cutoff = math.floor(state.topic_started_at * 1_000_000) / 1_000_000
+        if at < topic_cutoff:
             return False
         if at <= state.cleared_at or at < max(state.sent_at, state.voice_at):
             # Late old speech must not reappear after new human barge.

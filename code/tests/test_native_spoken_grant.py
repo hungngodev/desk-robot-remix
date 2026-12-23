@@ -81,6 +81,50 @@ def test_native_spoken_receipt_cannot_cross_live_regrant(settings):
     assert attention._state(other_robot).sent == ""
 
 
+def test_native_spoken_cannot_restore_previous_topic_after_operator_correction(settings):
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    robot_id, peer_id = [r.id for r in settings.robots][:2]
+    hub = CameraFrameHub([robot_id, peer_id])
+    attention = AttentionLedger([robot_id, peer_id])
+    app = FastAPI()
+    app.state.runtime = SimpleNamespace(multimodal=SimpleNamespace(hub=hub), attention=attention)
+    register_native_omni_routes(
+        app, settings, authorize=lambda: None,
+        coordinator=lambda: SimpleNamespace(robot=settings.robot),
+        native_pet_speech_policy=lambda _robot_id: {},
+    )
+
+    previous_send_us = time.monotonic_ns() // 1000
+    previous = attention.begin_topic(robot_id, "Meet at the library", previous_send_us / 1_000_000)
+    assert attention.finish_topic(
+        robot_id, previous, (previous_send_us + 1) / 1_000_000, interrupted=False,
+    )
+    correction_us = previous_send_us + 3
+    correction = attention.begin_topic(
+        robot_id, "Not the library; meet at the café.", (correction_us + 0.5) / 1_000_000,
+    )
+    assert attention.finish_topic(
+        robot_id, correction, (correction_us + 3) / 1_000_000, interrupted=False,
+    )
+
+    with TestClient(app) as client:
+        old = _post(client, robot_id, "b", previous_send_us, "Meet at the library.")
+        assert old.status_code == 200
+        assert old.json()["ephemeral_context_added"] is False
+        assert not hub.spoken_history[robot_id]
+        same_bucket = _post(client, robot_id, "c", correction_us, "Meet at the café.")
+        assert same_bucket.status_code == 200
+        assert same_bucket.json()["ephemeral_context_added"] is True
+
+    timeline = attention.timeline(robot_id, time.monotonic())[0]
+    assert "Earlier completed conversation" in timeline["content"]
+    assert "meet at the café" in timeline["content"]
+    assert "Meet at the library." not in timeline["content"]
+    assert "playback unverified" in timeline["content"]
+    assert not hub.spoken_history[peer_id]
+
+
 def test_boot_enabled_settings_starts_native_receipt_fence(settings):
     data = settings.model_dump()
     data["mode"] = "hardware"
