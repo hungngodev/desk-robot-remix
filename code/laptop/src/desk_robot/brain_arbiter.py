@@ -47,7 +47,7 @@ _EXACT_DISTANCE_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 _PRESENT_SIGHT_RE = re.compile(
-    r"\b(?:i(?:'m|\s+am)\s+seeing|i\s+(?:can\s+)?see|i\s+spot(?:ted)?|looking\s+at)\b",
+    r"\b(?:i(?:['’]m|\s+am)\s+seeing|i\s+(?:can\s+)?see|i\s+spot(?:ted)?|looking\s+at)\b",
     re.IGNORECASE,
 )
 _COMPLETED_GRASP_RE = re.compile(
