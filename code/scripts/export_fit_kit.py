@@ -833,9 +833,22 @@ def main() -> None:
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
     else:
-        report = export_kit(
-            args.repo, output_dir=args.output, openscad=args.openscad,
-        )
+        try:
+            report = export_kit(
+                args.repo, output_dir=args.output, openscad=args.openscad,
+            )
+        except subprocess.CalledProcessError as exc:
+            # Report known renderer failures without echoing its command or logs.
+            detail = ""
+            for line in (exc.stderr or "")[-4096:].splitlines():
+                diagnostic = line.strip().removeprefix("ERROR: ")
+                if diagnostic.startswith("Parser error: syntax error"):
+                    detail = " Check the SCAD source for a syntax error."
+                    break
+                if diagnostic == "Current top level object is empty.":
+                    detail = " The selected part produced no geometry."
+                    break
+            parser.exit(1, f"OpenSCAD render failed (status {exc.returncode}).{detail}\n")
     if args.build_volume_mm is not None:
         output_dir = args.output or (args.repo / "docs/cad/remixes")
         report = dict(report)
