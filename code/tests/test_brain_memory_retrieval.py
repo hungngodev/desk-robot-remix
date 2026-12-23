@@ -1127,3 +1127,46 @@ def test_capped_recall_keeps_distinct_numbered_locations(settings, tokens, entry
         assert rows[0]["observed_at"] > rows[1]["observed_at"]
         assert len(rows) == (3 if entrypoint == "proactive" else 6)
         assert "repeat" not in [row["event_id"] for row in rows]
+
+        vietnamese = (
+            ("wrong_drawer", "Chìa khóa nằm trong ngăn kéo 1."),
+            ("visit_twice", "Tôi mở ngăn kéo 2 lần."),
+            ("two_days_ago", "Tôi mở ngăn kéo 2 ngày trước."),
+            ("decimal", "Tôi mở ngăn kéo 2,5 phút trước."),
+            ("right_nfc", "Chìa khóa nằm trong ngăn kéo số 2 ngày hôm nay."),
+            ("right_nfd", unicodedata.normalize("NFD", "Chìa khóa nằm trong ngăn kéo 2.")),
+        )
+        for index, (event_id, summary) in enumerate(vietnamese):
+            assert runtime.memory.remember(
+                "robot-01", event_id, summary, kind="heard_human",
+                source_robot="robot-01", witnessed=True, observed_at=now - index,
+            )
+        assert runtime.memory.remember(
+            "robot-01", "private_peer", "Chìa khóa nằm trong ngăn kéo 3.",
+            kind="peer_utterance", source_robot="robot-02", witnessed=False, observed_at=now,
+        )
+        query = "Do you remember ngăn kéo 2?"
+        for variant in (
+            query,
+            unicodedata.normalize("NFD", query),
+            "ngăn  kéo #2",
+            unicodedata.normalize("NFD", "ngăn kéo số 2"),
+            "Do you remember ngăn kéo số 2 ngày hôm nay?",
+            "Do you remember ngăn kéo #2 ngày hôm nay?",
+        ):
+            assert {row["event_id"] for row in recall(variant)} == {"right_nfc", "right_nfd"}
+        assert recall("Do you remember ngăn kéo 3?") == []
+        assert recall("Do you remember drawer 2?") == []
+        assert {row["event_id"] for row in recall("locker 11 or ngăn kéo 1")} == {
+            "older", "wrong_drawer",
+        }
+
+        # A Vietnamese day phrase must not override an explicit English drawer number.
+        for number in (2, 1):
+            assert runtime.memory.remember(
+                "robot-01", f"today_{number}", f"The cog is in drawer #{number} ngày hôm nay.",
+                kind="heard_human", source_robot="robot-01", witnessed=True,
+                observed_at=now - number,
+            )
+        assert [row["event_id"] for row in recall("drawer #2 ngày hôm nay")] == ["today_2"]
+        assert [row["event_id"] for row in recall("drawer #2")] == ["today_2"]

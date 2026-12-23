@@ -113,9 +113,9 @@ def read_private_text(path: Path, *, missing_ok: bool = False) -> str:
         raise ValueError("Credentials must be UTF-8") from None
 
 
-def read_private_env(path: Path) -> dict[str, str]:
+def read_private_env(path: Path, *, missing_ok: bool = True) -> dict[str, str]:
     """Parse all entries before any caller imports credentials into its environment."""
-    content = read_private_text(path, missing_ok=True)
+    content = read_private_text(path, missing_ok=missing_ok)
     values: dict[str, str] = {}
     for line in content.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):

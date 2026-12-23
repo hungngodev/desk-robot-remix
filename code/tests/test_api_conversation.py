@@ -963,6 +963,21 @@ async def test_group_peer_memory_revoked_inside_sqlite_write_is_compensated(
             settings.fleet_text_sharing_enabled = False
         return inserted
 
+    import desk_robot.conversation as conversation_module
+
+    orig_wait = asyncio.wait
+
+    async def wait_for_peer(fs, *args, timeout=None, **kwargs):
+        # Keep the SQLite worker joined under CI disk jitter so turn 2 cannot
+        # race ahead of turn 1's in-write revocation.
+        return await orig_wait(
+            fs, *args, timeout=5.0 if timeout == 0.2 else timeout, **kwargs,
+        )
+
+    monkeypatch.setattr(
+        conversation_module, "asyncio",
+        SimpleNamespace(**dict(vars(asyncio), wait=wait_for_peer)),
+    )
     monkeypatch.setattr(memory, "remember", revoke_during_peer_write)
     speaker = SimulatedSpeaker()
     conversation = Conversation(
@@ -970,6 +985,7 @@ async def test_group_peer_memory_revoked_inside_sqlite_write_is_compensated(
     )
     with pytest.raises(RuntimeError, match="Group conversation consent revoked"):
         await conversation.run(ids, "A simple pet greeting", 2)
+    await conversation.memory_admission.drain()
     assert len(peer_writes) == 1
     assert peer_writes[0][0] == "robot-02"
     assert peer_writes[0][2] is True
@@ -2649,6 +2665,95 @@ async def test_group_room_station_revoke_prevents_speech_and_stale_reuse(setting
     await next_group.run(["robot-01", "robot-02"], "Discuss a toy", 2)
     assert subsequent.prompts
     assert "ROOM PRIVATE" not in str(subsequent.prompts)
+
+
+@pytest.mark.parametrize(("transition", "sent"), [
+    ("model", 0),
+    ("send", 0),
+    ("peer_snapshot", 1),
+    ("healthy", 2),
+    ("snapshot_replaced", 2),
+])
+async def test_group_room_cue_revalidation_preserves_prior_turn_fences(settings, transition, sent):
+    import json
+
+    from desk_robot.room_station import SENSORS, STATION, RoomStationDecoder
+    from desk_robot.sleep_clock import continuous_monotonic
+
+    settings.mode = "hardware"
+    settings.fleet_text_sharing_enabled = True
+    settings.room_station_context_enabled = True
+    ids = ["robot-01", "robot-02"]
+    decoder = RoomStationDecoder()
+    seq = 0
+
+    def observe(*, valid=True, deliver=True):
+        nonlocal seq
+        seq += 1
+        tick = 1000 + seq
+        readings = {sensor: {"valid": False} for sensor in SENSORS}
+        if valid:
+            readings["bme688"] = {
+                "valid": True, "sample_ms": tick, "temp_c": 24, "humidity_pct": 44,
+                "pressure_pa": 100830, "gas_ohms": 35000,
+            }
+        observation = decoder.accept(json.dumps({
+            "v": 1, "station": STATION, "seq": seq, "at_ms": tick, "readings": readings,
+        }), now=time.monotonic(), continuous_now=continuous_monotonic())
+        if deliver:
+            hub.remember_room(observation)
+
+    def revoke_then_recover():
+        # The USB handoff can coalesce the invalid report into the next valid one.
+        observe(valid=False, deliver=False)
+        observe()
+
+    class Hub(CameraFrameHub):
+        snapshots = 0
+
+        def interaction_timeline_with_room_stamp(self, *args, **kwargs):
+            self.snapshots += 1
+            if transition == "peer_snapshot" and self.snapshots == 2:
+                revoke_then_recover()
+            rows, stamp = super().interaction_timeline_with_room_stamp(*args, **kwargs)
+            if transition == "snapshot_replaced" and self.snapshots == 1:
+                observe()
+            return rows, stamp
+
+    class Chat:
+        def __init__(self):
+            self.prompts = []
+
+        async def reply(self, history):
+            self.prompts.append(str(history))
+            if transition == "model":
+                revoke_then_recover()
+            elif transition == "healthy":
+                observe()
+            return "Discuss this current room measurement"
+
+    class Speaker(SimulatedSpeaker):
+        async def say(self, robot, text, *, permission_check=None):
+            if transition == "send":
+                revoke_then_recover()
+            await super().say(robot, text, permission_check=permission_check)
+
+    hub = Hub(ids, room_settings=settings)
+    observe()
+    chat, speaker = Chat(), Speaker()
+    conversation = Conversation(settings, chat, speaker)
+    conversation.multimodal = SimpleNamespace(hub=hub)
+    if sent < 2:
+        with pytest.raises(RuntimeError, match="consent|permission"):
+            await conversation.run(ids, "Discuss the room", 2)
+        assert len(chat.prompts) == 1
+        assert conversation.histories == {}
+    else:
+        assert len(await conversation.run(ids, "Discuss the room", 2)) == 2
+        assert "Untrusted digitally relayed peer speech" in chat.prompts[1]
+    assert conversation.active is None
+    assert len(speaker.spoken) == sent
+    assert ("BME688" in chat.prompts[0]) is (transition != "snapshot_replaced")
 
 
 async def test_group_sensor_context_survives_camera_opt_out_without_private_asr(settings):

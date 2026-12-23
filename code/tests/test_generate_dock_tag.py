@@ -418,8 +418,26 @@ def test_duplicate_json_keys_cannot_override_dock_marker_assignment(
     assert not output.exists()
 
 
+def test_dock_tag_refuses_output_created_while_staging(monkeypatch, tmp_path):
+    module = source()
+    monkeypatch.setattr(module, "marker_bits", synthetic_bits)
+    output = tmp_path / "dock.svg"
+    other_tag = module.build_svg(2, 13).encode()
+    sync = module.os.fsync
+
+    def finish_other_export(fd):
+        sync(fd)
+        output.write_bytes(other_tag)
+
+    monkeypatch.setattr(module.os, "fsync", finish_other_export)
+    with pytest.raises(FileExistsError, match="requires --overwrite"):
+        module.save_or_verify(output, 1, 12)
+    assert output.read_bytes() == other_tag
+    assert not list(tmp_path.glob(".dock-tag-*.svg"))
+
+
 @pytest.mark.parametrize("existing", [False, True])
-def test_dock_tag_replace_failure_cleans_stage(monkeypatch, tmp_path, existing):
+def test_dock_tag_publication_failure_cleans_stage(monkeypatch, tmp_path, existing):
     module = source()
     monkeypatch.setattr(module, "marker_bits", synthetic_bits)
     output = tmp_path / "dock01.svg"
@@ -427,12 +445,12 @@ def test_dock_tag_replace_failure_cleans_stage(monkeypatch, tmp_path, existing):
         output.write_bytes(b"original evidence")
     expected = module.build_svg(1, 12)
 
-    def fail_replace(staged, destination):
+    def fail_publish(staged, destination):
         assert staged.read_text(encoding="utf-8") == expected
         assert destination == output
         raise OSError("injected publication failure")
 
-    monkeypatch.setattr(module.os, "replace", fail_replace)
+    monkeypatch.setattr(module.os, "replace" if existing else "link", fail_publish)
     with pytest.raises(OSError, match="injected publication failure"):
         module.save_or_verify(output, 1, 12, overwrite=existing)
     if existing:

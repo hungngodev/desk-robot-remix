@@ -266,6 +266,13 @@ class YoloWorldVision:
                     or not 0 <= x0 < x1 <= image.width
                     or not 0 <= y0 < y1 <= image.height):
                 raise ValueError("Invalid native detection geometry or score")
+            # The singleton vocabulary makes class 0 the only valid result.
+            try:
+                class_id = box.cls.item()
+            except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as exc:
+                raise ValueError("Invalid native detection class") from exc
+            if type(class_id) not in (int, float) or class_id != 0:
+                raise ValueError("Invalid native detection class")
             detections.append(Detection(label, confidence, (x0, y0, x1, y1)))
         return detections
 

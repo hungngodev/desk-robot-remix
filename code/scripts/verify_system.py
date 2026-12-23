@@ -421,7 +421,8 @@ def main() -> int:
     checkout_before = source_snapshot()
     # A workspace or remote environment failing before pytest/cmake/Pio is
     # explicitly INCOMPLETE. Never manufacture a green CI result.
-    jobs = steps(args.suite, args.build_dir)
+    # Body stages run from ROOT; resolve the CLI path before changing their cwd.
+    jobs = steps(args.suite, args.build_dir.absolute())
     records = run_stages(jobs)
     checkout_after = source_snapshot()
     clean_same_commit = (

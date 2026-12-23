@@ -120,6 +120,8 @@ def _actuator_state(
     fault = snap.safety_fault
     if fault and fault not in ("none", "not_required") and fault not in ignored_faults:
         blockers.append(fault)
+    elif snap.safety_ready is None:
+        blockers.append("safety_status_unavailable")
     elif snap.safety_ready is False and fault in (None, "none", "not_required"):
         blockers.append("safety_not_ready")
     unique = tuple(dict.fromkeys(blockers))

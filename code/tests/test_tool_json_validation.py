@@ -7,7 +7,7 @@ from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
-from desk_robot.json_strict import loads_strict
+from desk_robot.json_strict import loads_strict, reject_nonfinite_json, unique_json_pairs
 
 
 @pytest.fixture(scope="module", params=["mac", "overlay"])
@@ -51,6 +51,18 @@ def test_mac_strict_json_preserves_custom_float_parser_and_integers():
     assert result == {"reading": Decimal("1e400"), "count": integer}
     assert type(result["reading"]) is Decimal
     assert type(result["count"]) is int
+
+
+@pytest.mark.parametrize(("raw", "message"), [
+    ('{"mood":"none","mood":"happy"}', "Duplicate JSON key: mood"),
+    ('{"reading":NaN}', "Non-finite JSON constant: NaN"),
+])
+def test_mac_default_json_callbacks_preserve_diagnostics(raw, message):
+    with pytest.raises(ValueError) as failure:
+        json.loads(
+            raw, object_pairs_hook=unique_json_pairs, parse_constant=reject_nonfinite_json,
+        )
+    assert str(failure.value) == message
 
 
 @pytest.fixture

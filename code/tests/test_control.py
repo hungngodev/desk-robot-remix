@@ -192,14 +192,29 @@ async def test_cancel_queued_job_can_enable_next_job(settings):
         await c.close()
 
 
-async def test_deadline_cancels_work_and_stop(settings):
+@pytest.mark.parametrize(("component_timeout", "reason"), [
+    (None, "Motion job exceeded the configured time limit"),
+    ("", "TimeoutError"),
+    ("Lift adapter deadline", "Lift adapter deadline"),
+])
+async def test_deadline_cancels_work_and_stop(settings, monkeypatch, component_timeout, reason):
     settings.max_job_seconds = 1
     c, head = make(settings)
+    if component_timeout is not None:
+        command = head.command
+
+        async def fail_lift(command_text, **kwargs):
+            if command_text == "lift 110":
+                raise TimeoutError(component_timeout)
+            return await command(command_text, **kwargs)
+
+        monkeypatch.setattr(head, "command", fail_lift)
     try:
         await c.operator_arm("robot-01")
         job = c.manual("robot-01", "lift 110")
         await c.tasks[job.id]
         assert job.state == "failed" and head.commands[-1] == "halt"
+        assert job.result is None and job.error == reason
     finally:
         await c.close()
 

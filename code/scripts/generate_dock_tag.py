@@ -245,8 +245,9 @@ def save_or_verify(
         if output.read_bytes() != expected:
             raise ValueError("Dock tag changed, wrong marker ID or stale SCAD revision")
         return
+    existing_tag = "Existing dock tag requires --overwrite"
     if output.exists() and not overwrite:
-        raise FileExistsError("Existing dock tag requires --overwrite")
+        raise FileExistsError(existing_tag)
     output.parent.mkdir(parents=True, exist_ok=True)
     path: Path | None = None
     try:
@@ -258,11 +259,17 @@ def save_or_verify(
             staged.write(expected)
             staged.flush()
             os.fsync(staged.fileno())
-        os.replace(path, output)
-    except BaseException:
+        if overwrite:
+            os.replace(path, output)
+            path = None
+        else:
+            try:
+                os.link(path, output)
+            except FileExistsError:
+                raise FileExistsError(existing_tag) from None
+    finally:
         if path is not None:
             path.unlink(missing_ok=True)
-        raise
 
 
 def main() -> None:

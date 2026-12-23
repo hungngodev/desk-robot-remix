@@ -1,6 +1,7 @@
 """Check the complete PlatformIO library inventory after a room station build."""
 
 import argparse
+import configparser
 import hashlib
 import json
 import os
@@ -144,7 +145,29 @@ def main():
     )
     for environment in args.environment:
         directory = CODE / 'firmware/room_station/.pio/libdeps' / environment
-        verify_inventory(directory, lock)
+        try:
+            verify_inventory(directory, lock)
+        except FileNotFoundError as exc:
+            if exc.filename != str(directory):
+                raise
+            guidance = (
+                'Follow the locked preinstall and build steps in '
+                'code/firmware/room_station/README.md.'
+            )
+            profiles = configparser.ConfigParser(interpolation=None)
+            try:
+                ini = CODE / 'firmware/room_station/platformio.ini'
+                profiles.read_string(ini.read_text(encoding='utf-8'))
+            except (OSError, configparser.Error, UnicodeError):
+                profiles.clear()
+            if (environment.isascii() and environment.isidentifier()
+                    and f'env:{environment}' in profiles):
+                guidance += (
+                    " After preinstall, build from the repository root: "
+                    f"uvx --from platformio=={lock['platformio']} "
+                    f"pio run -d code/firmware/room_station -e {environment}"
+                )
+            parser.exit(1, f'Room station dependency inventory is missing. {guidance}\n')
         print(f'Room station library inventory verified: {environment}')
     xiao_core = None
     if any(environment.startswith('xiao_nrf52840_room_') for environment in args.environment):

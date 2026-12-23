@@ -121,24 +121,49 @@ def test_room_station_runner_rejects_empty_suite(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("failure_phase", ["compile", "execute"])
-def test_room_station_runner_propagates_failed_test(tmp_path, monkeypatch, failure_phase):
+@pytest.mark.parametrize("error_type", [
+    subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError,
+])
+def test_room_station_runner_propagates_failed_test(
+    tmp_path, monkeypatch, failure_phase, error_type,
+):
     station = tmp_path / "station"
     (station / "tests").mkdir(parents=True)
     (station / "src").mkdir()
     (station / "src/main.cpp").write_text(
         "bool finite_temperature(float) {}\nvoid jsbool();\n"
         "void bme_step(unsigned) {}\nvoid bme_observation();\n"
+        "void revoke_thermal_scan() {}\nvoid thermal_observation();\n"
     )
-    (station / "tests/failure.cpp").touch()
+    (station / "tests/thermal_consent_tests.cpp").touch()
+    (station / "tests/z_later.cpp").touch()
     monkeypatch.setattr(RUNNER.shutil, "which", lambda _: "c++")
     calls = []
+    selected = False
+    failure = None
 
-    def fail_on_command(cmd, **kwargs):
+    def fail_on_command(cmd, *, timeout, check):
+        nonlocal selected, failure
         calls.append(cmd)
-        if (len(cmd) == 1) == (failure_phase == "execute"):
-            raise subprocess.CalledProcessError(1, cmd)
+        executing = len(cmd) == 1
+        if not executing:
+            selected = "-std=c++17" in cmd and "-DROOM_AMG_FITTED=1" in cmd
+        if selected and executing == (failure_phase == "execute"):
+            assert timeout == (15 if executing else 30) and check
+            if error_type is subprocess.CalledProcessError:
+                failure = error_type(7, cmd)
+            elif error_type is subprocess.TimeoutExpired:
+                failure = error_type(cmd, timeout)
+            else:
+                failure = error_type("Unable to launch child")
+            raise failure
 
     monkeypatch.setattr(RUNNER.subprocess, "run", fail_on_command)
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(error_type) as exc:
         RUNNER.run_tests(station, tmp_path)
-    assert len(calls) == (1 if failure_phase == "compile" else 2)
+    assert exc.value is failure
+    assert exc.value.__notes__ == [
+        f"Room station sanitizer {failure_phase} failed: thermal_consent_tests.cpp c++17 fitted"
+    ]
+    # Never run an old executable after a failed compile or start the later source.
+    assert len(calls) == (11 if failure_phase == "compile" else 12)

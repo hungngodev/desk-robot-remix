@@ -45,6 +45,43 @@ def test_dispatch_preserves_pet_address_and_question_bounds(intents):
     )
 
 
+@pytest.mark.parametrize(("question", "expected"), [
+    ("Could you check your battery, Dot ơi?", None),
+    ("Could you check your battery, Dot o\u031bi?", None),
+    ("Could you check your battery, Me\u0300o ơi?", None),
+    ("Could you check your battery, Pip ơi?", "power-status"),
+    ("Could you check your battery, PIP O\u031bI?", "power-status"),
+    ("Could you check your battery, Koi ơi?", "power-status"),
+    ("Could you check your battery, trời ơi?", "power-status"),
+    ("Could you check your battery, tro\u031b\u0300i o\u031bi?", "power-status"),
+    ("Hey Dot, could you check your battery?", None),
+    ("Hey Pip, could you check your battery?", "power-status"),
+    ("Hey Pip, could you check your battery, Dot ơi?", None),
+    ("Could you check your battery, Dot ơi, Pip ơi?", None),
+    ('Look at the greeting on the label, "Dot ơi".', "look"),
+    ('Look at the label "hello, Dot ơi, friend", Pip ơi?', "look"),
+    ("Look at the card with the words Dot ơi.", "look"),
+    ("Look at the card that reads 'Hello, Dot ơi.", "look"),
+    ("Look at the label, the phrase is Dot ơi.", "look"),
+    ("Ừ.", None),
+])
+def test_terminal_vietnamese_vocative_respects_read_owner(intents, question, expected):
+    names = {"robot_name": "Pip", "fleet_names": ("Pip", "Dot", "Mèo")}
+    direct = intents.native_readonly_request(question, **names)
+    batch = intents.native_readonly_requests_with_capacity(question, **names)
+    assert (direct[0] if direct else None) == expected
+    assert [route for route, _ in batch.requests] == ([expected] if expected else [])
+    assert not batch.over_capacity
+
+
+def test_terminal_vocative_without_verified_owner_does_not_route(intents):
+    question = "Could you check your battery, Pip ơi?"
+    assert intents.native_readonly_request(question, fleet_names=("Pip", "Dot")) is None
+    assert intents.native_readonly_requests(question, fleet_names=("Pip", "Dot")) == ()
+    assert intents.native_readonly_requests(question, robot_name="Pip", fleet_names=None) == ()
+    assert intents.native_readonly_request(question) == ("power-status", {})
+
+
 @pytest.mark.parametrize(("route", "payload"), [
     ("look", {}),
     ("look", {"question": True}),

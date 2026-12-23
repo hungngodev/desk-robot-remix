@@ -208,6 +208,38 @@ def test_missing_checkout_offline_cli_has_clear_error(tmp_path, monkeypatch, no_
     assert not (tmp_path / "upstream/source").exists()
 
 
+def test_missing_git_reports_restore_prerequisite(tmp_path, monkeypatch):
+    configure(tmp_path, monkeypatch)
+    # Enter the existing-checkout path without trying clone, fetch, or checkout.
+    metadata = tmp_path / "upstream/source/.git"
+    metadata.mkdir(parents=True)
+    script = tmp_path / "scripts/restore_upstreams.py"
+    script.parent.mkdir()
+    script.write_text(Path(restore.__file__).read_text())
+
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True,
+        env={**os.environ, "PATH": str(tmp_path / "no-git-bin")},
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.strip() == (
+        "Git is required to restore upstream sources. Install Git or add it to PATH."
+    )
+    assert not result.stdout
+    assert not list(metadata.iterdir())
+
+
+def test_missing_git_working_directory_keeps_its_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "no-git-bin"))
+    missing = tmp_path / "missing-checkout"
+
+    with pytest.raises(FileNotFoundError) as error:
+        restore.git(["rev-parse", "--show-toplevel"], missing, check=True)
+
+    assert Path(error.value.filename) == missing
+
+
 def test_git_authentication_prompt_disabled(monkeypatch):
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "1")
     assert restore.git_env()["GIT_TERMINAL_PROMPT"] == "0"

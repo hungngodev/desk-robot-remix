@@ -374,10 +374,12 @@ def _register_status_route(
             encoded = json.dumps(result, allow_nan=False)
             summary = _status_summary(data, host_stop=host_stop)
         except (TypeError, ValueError):
-            return JSONResponse(
-                {"robot_id": robot_id, "error": "Robot status unavailable"},
-                status_code=503,
-            )
+            return JSONResponse({
+                "robot_id": robot_id,
+                "error": "Robot status unavailable",
+                # Keep the sampled host/room health, but do not trust the body receipt.
+                "health": {**health, "body": "unconfirmed", "state": "degraded"},
+            }, status_code=503)
         remember_tool_context(context, robot_id, "robot_status", summary)
         return Response(content=encoded, media_type="application/json")
 

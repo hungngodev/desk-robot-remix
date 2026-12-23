@@ -251,6 +251,50 @@ def test_competing_provisioner_publishes_only_complete_config(provisioning, monk
     assert list(target.parent.iterdir()) == [target]
 
 
+@pytest.mark.parametrize(("obstruction", "message"), [
+    ("directory", "A directory occupies the private configuration path."),
+    ("link", "The private configuration path is occupied by a non-regular entry."),
+    ("unknown", "Could not confirm what is at the private configuration path."),
+])
+def test_occupied_config_path_is_not_always_an_existing_config(
+    provisioning, monkeypatch, capsys, obstruction, message,
+):
+    configure, target = provisioning
+    target.parent.mkdir()
+    sibling = target.parent / "prior.yaml"
+    if obstruction == "directory":
+        target.mkdir()
+    elif obstruction == "link":
+        sibling.write_text("preserved synthetic data")
+        target.symlink_to(sibling.name)
+    else:
+        target.write_text("preserved synthetic data")
+        original_lstat = Path.lstat
+
+        def unavailable(path):
+            if path == target:
+                raise FileNotFoundError("PRIVATE-METADATA-CANARY")
+            return original_lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", unavailable)
+
+    with pytest.raises(SystemExit) as error:
+        configure.main()
+
+    captured = capsys.readouterr()
+    assert error.value.code == 2 and not captured.out
+    assert captured.err.splitlines()[-1] == f"configure.py: error: {message} No file was replaced."
+    assert "Keep it in place" not in captured.err
+    assert "PRIVATE-METADATA-CANARY" not in captured.err
+    if obstruction == "directory":
+        assert target.is_dir()
+    elif obstruction == "link":
+        assert target.is_symlink() and sibling.read_text() == "preserved synthetic data"
+    else:
+        assert target.read_text() == "preserved synthetic data"
+    assert not list(target.parent.glob(".configure-*"))
+
+
 def test_fsync_failure_never_publishes_config(provisioning, monkeypatch):
     configure, target = provisioning
 

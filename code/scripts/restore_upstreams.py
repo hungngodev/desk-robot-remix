@@ -24,6 +24,12 @@ def git(args, cwd, *, timeout=None, **kwargs):
             ["git", *args], cwd=cwd, env=git_env(),
             timeout=LOCAL_GIT_TIMEOUT_S if timeout is None else timeout, **kwargs,
         )
+    except FileNotFoundError as exc:
+        if exc.filename != "git":
+            raise
+        raise RuntimeError(
+            "Git is required to restore upstream sources. Install Git or add it to PATH."
+        ) from exc
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"Git {args[0]} timed out in {cwd}") from exc
 

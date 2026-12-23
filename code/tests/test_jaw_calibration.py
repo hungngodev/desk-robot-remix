@@ -196,7 +196,7 @@ async def test_jaw_candidate_preserves_existing_grasp_step(tmp_path, monkeypatch
     if step is not None:
         original["grip_step_deg"] = step
     source.write_text(json.dumps(original), encoding="utf-8")
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "t" * 24)
     monkeypatch.setattr("sys.argv", ["calibrate_jaw_fsr.py", "--calibration", str(source)])
     monkeypatch.setattr("builtins.input", lambda _prompt: "")
     main = tool["main"]
@@ -225,7 +225,7 @@ async def test_jaw_candidate_preserves_existing_grasp_step(tmp_path, monkeypatch
 async def test_jaw_candidate_rejects_invalid_existing_grasp_step(tmp_path, monkeypatch, step):
     source = tmp_path / "grasp.json"
     source.write_text(json.dumps({"grip_step_deg": step}), encoding="utf-8")
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "t" * 24)
     monkeypatch.setattr("sys.argv", ["calibrate_jaw_fsr.py", "--calibration", str(source)])
 
     def unexpected_prompt(_prompt):
@@ -284,7 +284,7 @@ async def test_jaw_cli_refuses_unusable_grasp_geometry_before_sampling(
     data[field] = value
     source = tmp_path / "geometry.json"
     source.write_text(json.dumps(data), encoding="utf-8")
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "t" * 24)
     monkeypatch.setattr("sys.argv", ["calibrate_jaw_fsr.py", "--calibration", str(source)])
 
     def unexpected_prompt(_prompt):
@@ -375,7 +375,7 @@ async def test_invalid_jaw_sample_leaves_no_candidate(tmp_path, monkeypatch, adc
     source = tmp_path / "grasp.json"
     original = (ROOT / "config/calibration.example.json").read_text(encoding="utf-8")
     source.write_text(original, encoding="utf-8")
-    monkeypatch.setenv("DESK_ROBOT_OPERATOR_TOKEN", "t" * 24)
+    monkeypatch.setenv("DESK_ROBOT_API_TOKEN", "t" * 24)
     monkeypatch.setattr("sys.argv", ["calibrate_jaw_fsr.py", "--calibration", str(source)])
     monkeypatch.setattr("builtins.input", lambda _prompt: "")
     samples = measured_samples()
