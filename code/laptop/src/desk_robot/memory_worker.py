@@ -194,7 +194,6 @@ class MemoryAdmissionController:
         key = (robot_id, source, kind, consent_epoch)
         now = self._clock()
         slot: _CoalescedSlot | None = None
-        acquired_global = False
         with self._lock:
             if self._sealed:
                 self.dropped_optional_counts[robot_id] = (
@@ -228,7 +227,6 @@ class MemoryAdmissionController:
                     self.dropped_optional_counts.get(robot_id, 0) + 1
                 )
                 raise MemoryWriteBackpressure("Global optional memory capacity busy")
-            acquired_global = True
             self._optional_in_flight[robot_id] = self._optional_in_flight.get(robot_id, 0) + 1
             if coalescable:
                 slot = _CoalescedSlot(observed_at=observed_at, write=write)
@@ -255,31 +253,25 @@ class MemoryAdmissionController:
                         if self._coalesce_slots.get(key) is slot:
                             del self._coalesce_slots[key]
 
-        try:
+        def _retire_optional(done: Future[object] | None = None) -> None:
             with self._lock:
-                future = self._optional_executor.submit(copy_context().run, _run_optional)
-                self._pending_futures.add(future)
-                self.admitted_optional_count += 1
-        except BaseException:
-            with self._lock:
-                self._optional_in_flight[robot_id] = max(
-                    0, self._optional_in_flight.get(robot_id, 1) - 1
-                )
-                if slot is not None and self._coalesce_slots.get(key) is slot:
-                    del self._coalesce_slots[key]
-            if acquired_global:
-                self._optional_slots.release()
-            raise
-
-        def _retire_optional(done: Future[object]) -> None:
-            with self._lock:
-                self._pending_futures.discard(done)
+                if done is not None:
+                    self._pending_futures.discard(done)
                 self._optional_in_flight[robot_id] = max(
                     0, self._optional_in_flight.get(robot_id, 1) - 1
                 )
                 if slot is not None and self._coalesce_slots.get(key) is slot:
                     del self._coalesce_slots[key]
             self._optional_slots.release()
+
+        try:
+            with self._lock:
+                future = self._optional_executor.submit(copy_context().run, _run_optional)
+                self._pending_futures.add(future)
+                self.admitted_optional_count += 1
+        except BaseException:
+            _retire_optional()
+            raise
 
         future.add_done_callback(_retire_optional)
         await asyncio.shield(OptionalMemoryWriter._observe(future))
