@@ -249,6 +249,23 @@ def test_python_suite_accepts_exact_pinned_upstream_commits(
     assert len(calls) == 1
 
 
+def test_local_pytest_selection_cannot_narrow_the_python_stage(monkeypatch, tmp_path):
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k smoke")
+    monkeypatch.setattr(verify, "CODE", tmp_path)
+    monkeypatch.setattr(verify, "required_upstream_fixture_errors", lambda: [])
+    for folder, filename, case in (
+        ("tests", "test_smoke.py", "def test_smoke(): assert True"),
+        ("firmware/head/tests", "test_head.py", "def test_head(): assert False"),
+    ):
+        directory = tmp_path / folder
+        directory.mkdir(parents=True)
+        (directory / filename).write_text(case + "\n", encoding="utf-8")
+    result = verify.run(*verify.steps("python", tmp_path)[0])
+    assert result["pass"] is False
+    assert result["exit_code"] == 1
+    assert "1 failed, 1 passed" in result["output_tail"]
+
+
 def test_runner_returns_real_failures_and_does_not_retry_motion(monkeypatch, tmp_path):
     calls = []
 
