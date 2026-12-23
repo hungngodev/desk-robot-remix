@@ -27,6 +27,7 @@ _ALLOWED_READONLY_ROUTES = frozenset({
     "interaction-context",
     "voice-context",
 })
+CONSENT_GATED_READONLY_ROUTES = frozenset({"look", "voice-context"})
 
 
 @dataclass(frozen=True)
@@ -484,6 +485,7 @@ def validate_readonly_observation_plan(
         if (route == "look" and not camera_enabled) or (
             route == "voice-context" and not memory_allowed
         ):
+            assert route in CONSENT_GATED_READONLY_ROUTES
             rejected.append(route)
             if route not in unavailable:
                 unavailable.append(route)

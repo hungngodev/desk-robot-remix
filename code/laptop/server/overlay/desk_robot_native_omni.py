@@ -94,6 +94,7 @@ except ModuleNotFoundError:
 
 try:
     from desk_robot.async_tool_scheduler import (
+        CONSENT_GATED_READONLY_ROUTES,
         AsyncToolLease,
         AsyncToolScheduler,
         ProgressAckPolicy,
@@ -102,6 +103,7 @@ except ModuleNotFoundError:
     AsyncToolLease = None
     AsyncToolScheduler = None
     ProgressAckPolicy = None
+    CONSENT_GATED_READONLY_ROUTES = frozenset({"look", "voice-context"})
 
 try:
     from desk_robot.duplex_turn_arbiter import (
@@ -2852,8 +2854,9 @@ class NativeOmniSession:
                         accepted = {item["route"] for item in intents}
                         if (
                             route == "plan-readonly" and isinstance(unavailable, list)
-                            and 1 <= len(unavailable) <= 2
-                            and all(isinstance(name, str) and name in ("look", "voice-context")
+                            and 1 <= len(unavailable) <= len(CONSENT_GATED_READONLY_ROUTES)
+                            and all(isinstance(name, str)
+                                    and name in CONSENT_GATED_READONLY_ROUTES
                                     and name not in accepted for name in unavailable)
                             and len(set(unavailable)) == len(unavailable)
                         ):
