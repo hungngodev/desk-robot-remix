@@ -8,20 +8,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import ipaddress
 import json
 import os
-import re
 import stat
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
+from _cli_common import DEFAULT_API_TOKEN_ENV, DEFAULT_API_URL, operator_robot_endpoint
 
 SIDES = {"left": 0, "right": 1, "rear": 2}
 PHASES = tuple((side, label) for side in SIDES for label in ("near", "far"))
-_ROBOT = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
 
 
 def _operator_status_client() -> httpx.AsyncClient:
@@ -31,23 +28,9 @@ def _operator_status_client() -> httpx.AsyncClient:
 
 def _status_url(base_url: str, robot: str) -> str:
     """Preserve the private operator endpoint rules of capture_handling_trials."""
-    if type(robot) is not str or not _ROBOT.fullmatch(robot):
-        raise ValueError("Configured robot identity required")
-    parsed = urlsplit(base_url)
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname
-            or parsed.username is not None or parsed.password is not None
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
-        raise ValueError("Invalid private Mac endpoint")
-    if parsed.scheme == "http":
-        try:
-            local = parsed.hostname == "localhost" or ipaddress.ip_address(
-                parsed.hostname
-            ).is_loopback
-        except ValueError:
-            local = False
-        if not local:
-            raise ValueError("Bearer token requires loopback HTTP or HTTPS")
-    return base_url.rstrip("/") + "/v1/robots/" + robot + "/status"
+    return operator_robot_endpoint(
+        base_url, robot, suffix="status", label="private Mac endpoint",
+    )
 
 
 def _reading(body: object, robot: str, side: str, elapsed_ms: float):
@@ -234,9 +217,9 @@ def write_private_rows(
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8765")
+    parser.add_argument("--url", default=DEFAULT_API_URL)
     parser.add_argument("--robot", required=True)
-    parser.add_argument("--token-env", default="DESK_ROBOT_API_TOKEN")
+    parser.add_argument("--token-env", default=DEFAULT_API_TOKEN_ENV)
     label_help = "1 to 128 characters after trimming whitespace"
     parser.add_argument("--firmware-commit", required=True, help=label_help)
     parser.add_argument("--mount-id", required=True, help=label_help)

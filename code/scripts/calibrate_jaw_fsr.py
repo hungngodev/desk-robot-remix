@@ -9,51 +9,27 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import ipaddress
 import json
 import math
 import os
-import re
 import stat
 import statistics
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
+from _cli_common import DEFAULT_API_TOKEN_ENV, DEFAULT_API_URL, operator_robot_endpoint
 from desk_robot.calibration import Calibration
 from desk_robot.grasp_feedback import force_observation, fresh_jaw_sequence
 from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
 
-_ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
-
 
 def _safe_aux_endpoint(base_url: str, robot: str) -> str:
     """Never send an operator bearer token to unencrypted remote origins."""
-    if type(robot) is not str or not _ROBOT_ID.fullmatch(robot):
-        raise ValueError("Require exact configured robot identity")
-    if (type(base_url) is not str or base_url != base_url.strip()
-            or any(ord(ch) < 32 for ch in base_url)):
-        raise ValueError("Invalid jaw calibration API origin")
-    try:
-        parsed = urlsplit(base_url)
-        _ = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid jaw calibration API origin") from exc
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname
-            or parsed.username is not None or parsed.password is not None
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
-        raise ValueError("Invalid jaw calibration API origin")
-    if parsed.scheme == "http":
-        try:
-            loopback = (parsed.hostname == "localhost"
-                        or ipaddress.ip_address(parsed.hostname).is_loopback)
-        except ValueError:
-            loopback = False
-        if not loopback:
-            raise ValueError("Bearer token requires loopback HTTP or HTTPS")
-    return base_url.rstrip("/") + f"/v1/robots/{robot}/aux"
+    return operator_robot_endpoint(
+        base_url, robot, suffix="aux", label="jaw calibration API origin",
+    )
 
 
 
@@ -268,9 +244,9 @@ async def capture(
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8765")
+    parser.add_argument("--url", default=DEFAULT_API_URL)
     parser.add_argument("--robot", default="robot-01")
-    parser.add_argument("--token-env", default="DESK_ROBOT_API_TOKEN")
+    parser.add_argument("--token-env", default=DEFAULT_API_TOKEN_ENV)
     parser.add_argument("--calibration", type=Path, required=True)
     parser.add_argument(
         "--samples", type=int, default=8,

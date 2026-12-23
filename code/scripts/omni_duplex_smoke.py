@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import ipaddress
 import json
 import os
 import stat
@@ -20,28 +19,22 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import urlsplit
 
 import aiohttp
+from _cli_common import validate_endpoint_url
 from desk_robot.realtime_omni_protocol import OmniDuplexWire, verify_native_server
 
 
 def server_url(url: str) -> str:
-    parsed = urlsplit(url)
-    if (parsed.scheme not in ("ws", "wss")
-            or parsed.username or parsed.password
-            or parsed.fragment
-            or parsed.path != "/v1/realtime"
-            or parsed.query != "duplex=1" or not parsed.hostname):
-        raise ValueError("Require a vLLM Omni /v1/realtime?duplex=1 WebSocket")
-    if parsed.scheme == "ws":
-        try:
-            if not ipaddress.ip_address(parsed.hostname).is_loopback:
-                raise ValueError("Remote native audio requires encrypted wss://")
-        except ValueError as exc:
-            if parsed.hostname not in ("localhost",):
-                raise ValueError("Use localhost or TLS for native voice") from exc
-    return url
+    return validate_endpoint_url(
+        url,
+        schemes=("ws", "wss"),
+        loopback_plain_schemes=("ws",),
+        paths=("/v1/realtime",),
+        query="duplex=1",
+        label="vLLM Omni /v1/realtime?duplex=1 WebSocket",
+        plain_remote_error="Remote native audio requires encrypted wss://",
+    )
 
 
 def validate_pcm(pcm: bytes) -> None:

@@ -45,12 +45,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def head_address(url: str) -> str:
     """Never send a private device bearer or raw mic data to a public/proxy URL."""
-    if not isinstance(url, str) or len(url) > 120:
+    if (not isinstance(url, str) or len(url) > 120 or url != url.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in url)):
         raise ValueError("Invalid Sense head URL")
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Expected exact private http://HEAD_IP:8081 URL") from exc
     if (parsed.scheme != "http" or parsed.username is not None
             or parsed.password is not None or parsed.path not in ("", "/")
-            or parsed.query or parsed.fragment or parsed.port != 8081):
+            or parsed.query or parsed.fragment or port != 8081):
         raise ValueError("Expected exact private http://HEAD_IP:8081 URL")
     address = ipaddress.IPv4Address(parsed.hostname or "")
     if not any(address in subnet for subnet in PRIVATE_NETWORKS):

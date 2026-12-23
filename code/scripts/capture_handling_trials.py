@@ -8,22 +8,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import ipaddress
 import json
 import os
-import re
 import stat
 from itertools import pairwise
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
+from _cli_common import DEFAULT_API_TOKEN_ENV, DEFAULT_API_URL, operator_robot_endpoint
 from desk_robot.handling import raw_mpu6050, trial_clock_error, trial_low_g_counter
 from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
 from desk_robot.sleep_clock import continuous_monotonic
 
 LABELS = (("upright", 8), ("tilted", 4), ("shaking", 4))
-_ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
 
 _unique_status_fields = make_unique_pairs_hook("Duplicate WROOM status JSON field: ")
 _reject_nonfinite_status_json = make_nonfinite_rejector(
@@ -37,30 +34,9 @@ def _operator_status_client() -> httpx.AsyncClient:
 
 
 def _safe_endpoint(url: str, robot: str) -> str:
-    if not isinstance(robot, str) or not _ROBOT_ID.fullmatch(robot):
-        raise ValueError("Require exact configured robot identity")
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        raise ValueError("Invalid private Mac API endpoint") from None
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname
-            or parsed.username is not None or parsed.password is not None
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
-        raise ValueError("Invalid private Mac API endpoint")
-    if parsed.scheme == "http":
-        try:
-            local = parsed.hostname == "localhost" or ipaddress.ip_address(
-                parsed.hostname
-            ).is_loopback
-        except ValueError:
-            local = False
-        if not local:
-            raise ValueError("Bearer token requires loopback HTTP or HTTPS")
-    try:
-        _ = parsed.port  # urlsplit alone does not validate an explicitly supplied port.
-    except ValueError:
-        raise ValueError("Invalid private Mac API endpoint or port") from None
-    return url.rstrip("/") + "/v1/robots/" + robot + "/status"
+    return operator_robot_endpoint(
+        url, robot, suffix="status", label="private Mac API endpoint",
+    )
 
 
 def save_private_trial_rows(output: Path, rows: list[dict]) -> None:
@@ -199,9 +175,9 @@ async def capture_phase(
 
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--url", default="http://127.0.0.1:8765")
+    parser.add_argument("--url", default=DEFAULT_API_URL)
     parser.add_argument("--robot", required=True)
-    parser.add_argument("--token-env", default="DESK_ROBOT_API_TOKEN")
+    parser.add_argument("--token-env", default=DEFAULT_API_TOKEN_ENV)
     parser.add_argument("--firmware-commit", required=True)
     parser.add_argument("--mount-id", required=True)
     parser.add_argument("--output", type=Path, required=True)

@@ -16,43 +16,24 @@ import math
 from collections import defaultdict
 from pathlib import Path
 
-from desk_robot.json_strict import (
-    make_finite_float_parser,
-    make_nonfinite_rejector,
-    make_unique_pairs_hook,
-)
+from _cli_common import load_jsonl_objects
 
 SIDE = {"left": 0, "right": 1, "rear": 2}
-
-_unique_side_trial_fields = make_unique_pairs_hook("Duplicate side-range trial JSON field: ")
-_reject_nonfinite_side_trial_json = make_nonfinite_rejector(
-    "Nonfinite side-range trial JSON constant: ",
-)
-_finite_side_trial_float = make_finite_float_parser(
-    "Nonfinite side-range trial JSON number: ",
-)
 
 
 def load_trial_rows(path: Path) -> list[dict]:
     """Preserve raw left/right/rear trial identity before threshold fitting."""
-    rows = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(
-                line, object_pairs_hook=_unique_side_trial_fields,
-                parse_constant=_reject_nonfinite_side_trial_json,
-                parse_float=_finite_side_trial_float,
-            )
-            if not isinstance(row, dict):
-                raise ValueError(
-                    "Expected a JSON object with labeled robot identity, side and near/far"
-                )
-            rows.append(row)
-        except (ValueError, RecursionError) as exc:
-            raise ValueError(f"Side-range trial line {number}: {exc}") from exc
-    return rows
+    return load_jsonl_objects(
+        path.read_text(encoding="utf-8"),
+        duplicate_prefix="Duplicate side-range trial JSON field: ",
+        nonfinite_prefix="Nonfinite side-range trial JSON constant: ",
+        finite_float_prefix="Nonfinite side-range trial JSON number: ",
+        row_label="Side-range trial record",
+        non_object_error=(
+            "Expected a JSON object with labeled robot identity, side and near/far"
+        ),
+        line_prefix="Side-range trial line",
+    )
 
 
 def percentile(values: list[int], proportion: float) -> int:

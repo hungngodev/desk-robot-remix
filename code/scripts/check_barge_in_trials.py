@@ -12,7 +12,7 @@ import math
 import re
 from pathlib import Path
 
-from desk_robot.json_strict import make_unique_pairs_hook
+from _cli_common import load_jsonl_objects
 
 
 def _number(value: object, label: str) -> float:
@@ -28,33 +28,19 @@ def _number(value: object, label: str) -> float:
 
 
 _DUPLICATE_TRIAL_FIELD = "Duplicate JSON trial field"
-_unique_json_fields = make_unique_pairs_hook(_DUPLICATE_TRIAL_FIELD + ": ")
-
-
-def _finite_json_float(raw: str) -> float:
-    return _number(float(raw), "JSON trial number")
 
 
 def parse_trial_jsonl(contents: str) -> list[dict]:
     """Load operator trial records without JSON's unsafe last-key-wins rule."""
-    records = []
-    for line_number, line in enumerate(contents.split("\n"), start=1):
-        if not line.strip():
-            continue
-        try:
-            records.append(json.loads(
-                line, object_pairs_hook=_unique_json_fields,
-                parse_float=_finite_json_float, parse_constant=_finite_json_float,
-            ))
-        except ValueError as exc:
-            if isinstance(exc, json.JSONDecodeError):
-                reason = exc.msg
-            elif str(exc).startswith(_DUPLICATE_TRIAL_FIELD + ": "):
-                reason = _DUPLICATE_TRIAL_FIELD
-            else:
-                reason = "Missing or invalid measured JSON trial number"
-            raise ValueError(f"Trial JSONL line {line_number}: {reason}") from exc
-    return records
+    return load_jsonl_objects(
+        contents,
+        duplicate_prefix=_DUPLICATE_TRIAL_FIELD + ": ",
+        nonfinite_prefix="Missing or invalid measured JSON trial number: ",
+        finite_float_prefix="Missing or invalid measured JSON trial number: ",
+        row_label="JSON trial record",
+        line_prefix="Trial JSONL line",
+        redact_error_details=True,
+    )
 
 
 def _partition_records(records: list[dict]) -> tuple[list[dict], dict, dict]:

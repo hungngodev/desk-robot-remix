@@ -10,18 +10,16 @@ import argparse
 import asyncio
 import errno
 import fcntl
-import ipaddress
 import json
 import math
 import os
-import re
 import secrets
 import stat
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
+from _cli_common import DEFAULT_API_URL, load_jsonl_objects, operator_robot_endpoint
 from desk_robot.dock_ir import dock_beacon_code, validate_ir
 from desk_robot.dock_timing import DOCK_OBSERVATION_MAX_AGE_MS, dock_age_is_fresh
 from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
@@ -30,34 +28,12 @@ POSITION_LABELS = ("left", "center", "right")
 REFLECTION_LABEL = "reflection_only"
 LABELS = (*POSITION_LABELS, REFLECTION_LABEL)
 
-_ROBOT_ID = re.compile(r"[A-Za-z0-9_-]{1,40}\Z")
-
 
 def _safe_ir_origin(base_url: str, robot_id: str) -> str:
     """Reject unsafe destinations before attaching a live operator token."""
-    if type(robot_id) is not str or not _ROBOT_ID.fullmatch(robot_id):
-        raise ValueError("Require exact configured robot identity")
-    if (type(base_url) is not str or base_url != base_url.strip()
-            or any(ord(ch) < 32 for ch in base_url)):
-        raise ValueError("Invalid terminal IR capture API origin")
-    try:
-        parsed = urlsplit(base_url)
-        _ = parsed.port
-    except ValueError as exc:
-        raise ValueError("Invalid terminal IR capture API origin") from exc
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname
-            or parsed.username is not None or parsed.password is not None
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
-        raise ValueError("Invalid terminal IR capture API origin")
-    if parsed.scheme == "http":
-        try:
-            loopback = (parsed.hostname == "localhost"
-                        or ipaddress.ip_address(parsed.hostname).is_loopback)
-        except ValueError:
-            loopback = False
-        if not loopback:
-            raise ValueError("Bearer token requires loopback HTTP or HTTPS")
-    return base_url.rstrip("/")
+    return operator_robot_endpoint(
+        base_url, robot_id, label="terminal IR capture API origin",
+    )
 
 
 def _private_trial_parent_fd(parent: Path) -> int:
@@ -197,16 +173,14 @@ def _validated_trial_row(row: object) -> dict:
 
 
 def _parse_trial_rows(contents: str) -> list[dict]:
-    if contents and not contents.endswith("\n"):
-        raise ValueError("Incomplete terminal IR trial record")
-    return [
-        _validated_trial_row(json.loads(
-            line, object_pairs_hook=_unique_trial_fields,
-            parse_constant=_reject_nonfinite_trial_json,
-        ))
-        for line in contents.splitlines()
-        if line.strip()
-    ]
+    rows = load_jsonl_objects(
+        contents,
+        duplicate_prefix="Duplicate terminal IR trial JSON field: ",
+        nonfinite_prefix="Nonfinite terminal IR trial JSON constant: ",
+        require_trailing_newline=True,
+        row_label="terminal IR trial record",
+    )
+    return [_validated_trial_row(row) for row in rows]
 
 
 def load_trial_rows(path: Path) -> list[dict]:
@@ -569,7 +543,7 @@ def main() -> None:
         "--require-lighting", action="append", default=[],
         help="Required ambient condition(s) that must each pass independently",
     )
-    parser.add_argument("--api", default="http://127.0.0.1:8765")
+    parser.add_argument("--api", default=DEFAULT_API_URL)
     parser.add_argument("--token-env", default="DESK_ROBOT_OPERATOR_TOKEN")
     parser.add_argument("--samples", type=int, default=30)
     parser.add_argument("--interval", type=float, default=.25)

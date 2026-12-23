@@ -201,6 +201,7 @@ owns the common transaction deadline and abort sequence.
 These are bench, calibration, build, procurement, receipt and verification
 entry points; executing a script alone does not release any physical gate.
 
+* [_cli_common.py](../code/scripts/_cli_common.py)
 * [bench_head_audio.py](../code/scripts/bench_head_audio.py)
 * [bench_head_camera.py](../code/scripts/bench_head_camera.py)
 * [bench_head_privacy.py](../code/scripts/bench_head_privacy.py)
