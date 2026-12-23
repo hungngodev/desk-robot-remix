@@ -59,6 +59,22 @@ def test_dock_tag_cli_rejects_without_writing(
     assert not list(tmp_path.glob(".dock-tag-*.svg"))
 
 
+@pytest.mark.parametrize("cv2_module", [None, object()], ids=["missing-cv2", "missing-aruco"])
+def test_dock_tag_cli_explains_missing_vision(tmp_path, monkeypatch, capsys, cv2_module):
+    module = source()
+    monkeypatch.setitem(sys.modules, "cv2", cv2_module)
+    output = tmp_path / "tag.svg"
+    monkeypatch.setattr(sys, "argv", [
+        SCRIPT.name, "--dock-id", "1", "--marker-id", "12", "--output", str(output),
+    ])
+    with pytest.raises(SystemExit) as failure:
+        module.main()
+    captured = capsys.readouterr()
+    assert failure.value.code == 2
+    assert not captured.out and "install the vision extra" in captured.err
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("real_vision", [False, True])
 def test_dock_tag_cli_generate_and_verify(tmp_path, monkeypatch, capsys, real_vision):
     module = source()

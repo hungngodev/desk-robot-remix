@@ -135,10 +135,14 @@ def read_dock_geometry(path: Path = SCAD) -> dict:
 def marker_bits(marker_id: int) -> list[list[bool]]:
     if type(marker_id) is not int or not 0 <= marker_id <= MAX_MARKER_ID:
         raise ValueError("AprilTag 36h11 marker ID must be 0 through 586")
-    import cv2
-
+    try:
+        import cv2
+    except ModuleNotFoundError as exc:
+        if exc.name != "cv2":
+            raise
+        cv2 = None
     if not hasattr(cv2, "aruco"):
-        raise RuntimeError("OpenCV aruco is required; install the vision extra")
+        raise ValueError("OpenCV aruco is required; install the vision extra")
     dictionary = cv2.aruco.getPredefinedDictionary(
         cv2.aruco.DICT_APRILTAG_36h11
     )
