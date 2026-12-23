@@ -4,6 +4,7 @@ import argparse
 import ipaddress
 import os
 import secrets
+import stat
 import tempfile
 from pathlib import Path
 
@@ -189,6 +190,19 @@ def main():
     try:
         write_private_config(target, data)
     except FileExistsError:
+        try:
+            mode = target.lstat().st_mode
+        except OSError:
+            p.error(
+                "Could not confirm what is at the private configuration path. No file was replaced."
+            )
+        if stat.S_ISDIR(mode):
+            p.error("A directory occupies the private configuration path. No file was replaced.")
+        if not stat.S_ISREG(mode):
+            p.error(
+                "The private configuration path is occupied by a non-regular entry. "
+                "No file was replaced."
+            )
         p.error(
             f"Private configuration already exists at {target}. Keep it in place. "
             "If the Mac's LAN address changed, see ../docs/guides/local-ai.md."
