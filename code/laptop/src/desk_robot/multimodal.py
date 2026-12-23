@@ -32,7 +32,13 @@ from .brain_context import requested_tool_kinds
 from .config import quiet_hours_active
 from .cue_ranking import rank_cues
 from .operations import bounded_head_reply as _bounded_head_reply
-from .room_station import ROOM_OBSERVATION_SOURCE, STATION, RoomObservation, fresh_room_summary
+from .room_station import (
+    ROOM_OBSERVATION_SOURCE,
+    STATION,
+    RoomObservation,
+    fresh_room_evidence,
+    fresh_room_summary,
+)
 from .scene_motion import change_fraction
 from .scene_motion import scene_change_mask as scene_change_mask
 from .sensor_event_contract import (  # public names
@@ -436,19 +442,32 @@ class CameraFrameHub:
         return room.received_at, epoch
 
     def room_cue(self, stamp: tuple[float, int], summary: str) -> Callable[[], bool] | None:
-        """A newer sample cannot renew the evidence used in a pending reply."""
+        """Hold a pending reply to its captured evidence, including source revocations."""
         room = self._shared_room
         grant = self._shared_room_grant
         if room is None or self.admitted_room_stamp() != stamp:
             return None
+        evidence = fresh_room_evidence(
+            room, now=time.monotonic(), continuous_now=continuous_monotonic(),
+        )
+        if evidence is None or evidence[0] != summary:
+            return None
+        _, sensors = evidence
 
         def current() -> bool:
             latest = self.admitted_room_stamp()
+            latest_room = self._shared_room
             now = time.monotonic()
             cont_now = continuous_monotonic()
             return (
                 latest is not None and latest[1] == stamp[1]
                 and self._shared_room_grant == grant
+                and latest_room is not None
+                and all(
+                    latest_room.sensor_revoked_acquisitions_ms.get(sensor)
+                    == room.sensor_revoked_acquisitions_ms.get(sensor)
+                    for sensor in sensors
+                )
                 and _room_receipt_fresh(room, now, continuous_now=cont_now)
                 and fresh_room_summary(
                     room, now=now, continuous_now=cont_now,
