@@ -25,9 +25,9 @@ Inspect the complete actual Sense kit before making mounts or audio connections.
 ## Reuse drivers, change the board configuration
 
 The [official Sense guide](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/)
-specifies 8 MB flash / 8 MB PSRAM and a PDM microphone. Current stock may contain
-OV3660 or OV5640 AF; verify actual delivered sensor, cable and lens housing. The
-camera/microphone stack is about 21 × 17.8 × 15 mm. No new INMP441 is required.
+specifies 8 MB flash / 8 MB PSRAM and a PDM microphone. The camera/microphone stack
+is about 21 × 17.8 × 15 mm. No new INMP441 is required. See
+[Sense camera revisions](#sense-camera-revisions) before sizing the lens opening.
 
 The proposed head reuses pinned Xiaozhi camera, SSD1306, PDM input and I²S output
 components. A **separate Sense board target**, pin map and 8 MB partition/asset configuration
@@ -78,6 +78,23 @@ table, image size and actual board identity. The earlier Freenove merged image i
 truncate or substitute it. Firmware installation/private/build scripts accept
 `--board sense`, using a separate ignored `xiaozhi-sense` copy.
 [Implementation milestone](https://github.com/hungngodev/desk-robot-remix/blob/c2f33df35d8e65c9e36780b10ea4aeda97039e81/docs/plans/2026-11-03-active-desk-pet.md#milestone-4--sense-head-and-original-face).
+
+## Sense camera revisions
+
+[Seeed distinguishes these revisions](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/#introduction):
+
+| Camera module | Supply |
+| --- | --- |
+| OV2640 | Original Sense bundle; discontinued. |
+| OV3660 | Later Sense bundles; transitional stock may still ship this module. |
+| OV5640 (fixed focus) | Bundled OV5640 for the Sense expansion board. |
+| Long OV5640 (autofocus) | Separately sold module with a heat sink; not the bundled camera. |
+
+The paid kit is uninspected. `/api/camera.identity` reports the initialized sensor
+PID, not the lens housing or autofocus capability. Record the PID and identify
+the installed module, ribbon, and lens housing from markings or photos. Measure
+the fitted clearance and usable field of view at dock and pickup distances; follow the
+[per-camera, per-resolution dock measurement procedure](../cad/remixes/dock/README.md#source-checked-print-scale-accurate-apriltag-paper).
 
 ## Face and interaction
 

@@ -247,7 +247,7 @@ the undecorated baseline:
 
 | Interface | Required comparison with cosmetic installed |
 | --- | --- |
-| OV2640 camera | Measured lens center and horizontal/vertical field of view remain clear across the full image; verify edge/corner targets and absence of new reflections or shadows. Do not assume the supplied camera revision has a particular field angle. |
+| [Actual fitted Sense camera](../guides/modular-head.md#sense-camera-revisions) | Measured lens center and horizontal/vertical field of view remain clear across the full image; verify edge/corner targets and absence of new reflections or shadows. Do not assume the supplied camera revision has a particular field angle. |
 | Eight VL53L0X lanes (0x70) | All four down, front, left, right and rear optical envelopes remain clear, including reflected IR from costume surfaces; repeat each lane's installed range/validity and controlled edge/obstacle trials under the existing safety procedure. The three read-only lanes gain no motion authority. |
 | PDM microphone | Keep the physical sound inlet open and isolated from vibration; GPIO42 clock and GPIO41 data are electrical connections, not extra acoustic ports. Compare capture level, noise, echo and double talk with the existing [Sense AEC procedure](../guides/sense-aec-port.md). |
 | Speaker | Preserve the full grille open area, rear cavity, gasket and lead seal; compare audible output, clipping, rattling and barge-in with the same speaker/gain configuration. |

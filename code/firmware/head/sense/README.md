@@ -155,9 +155,9 @@ stream bench does not certify sound, inference, docking or electrical safety.
 [Seeed's official pin table](https://wiki.seeedstudio.com/xiao_esp32s3_pin_multiplexing/)
 and [board guide](https://wiki.seeedstudio.com/xiao_esp32s3_getting_started/)
 were checked 2026-11-03. Sense has 8MB flash/PSRAM, PDM microphone42clock/41data,
-and the camera signals below. Current camera bundles may contain OV3660 or
-OV5640 AF; the actual delivered revision must be tested. This adapter does not
-add autofocus controls or establish optical/pickup performance.
+and the camera signals below. See [Sense camera revisions](../../../../docs/guides/modular-head.md#sense-camera-revisions)
+to identify the fitted module. This adapter does not add autofocus controls
+or establish optical/pickup performance.
 
 | Function | ESP32-S3 GPIO | Header / connection |
 | --- | --- | --- |
