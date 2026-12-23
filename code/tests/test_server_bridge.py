@@ -4070,7 +4070,10 @@ def test_overlay_refresh_rejects_unsafe_paths(tmp_path, monkeypatch, alias):
     monkeypatch.setattr(module, "files", lambda _root: changes)
     monkeypatch.setattr(
         module.subprocess, "check_output",
-        lambda args, **_kwargs: module.PIN if args[1] == "rev-parse" else "",
+        lambda args, **kwargs: (
+            module.PIN if args[1] == "rev-parse"
+            else ("" if kwargs.get("text") else b"")
+        ),
     )
     if alias == "none":
         module.install(upstream, output)

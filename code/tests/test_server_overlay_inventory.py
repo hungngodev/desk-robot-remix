@@ -141,6 +141,7 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
         "core/websocket_server.py",
         "core/handle/receiveAudioHandle.py",
         "app.py",
+        "requirements.txt",
         "core/providers/tools/server_plugins/plugin_executor.py",
         "core/providers/tools/unified_tool_handler.py",
         "core/handle/intentHandler.py",
@@ -159,6 +160,33 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
     pin = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=upstream, text=True).strip()
     monkeypatch.setattr(module, "PIN", pin)
     return module, upstream
+
+
+def test_refresh_refuses_missing_unmanaged_tracked_requirement(
+    installer, tmp_path, monkeypatch,
+):
+    module, upstream = _setup_overlay_repo(tmp_path, installer, monkeypatch)
+    output = tmp_path / "installed"
+    module.install(upstream, output)
+    root = output / "main/xiaozhi-server"
+    requirements = root / "requirements.txt"
+    original_requirements = requirements.read_bytes()
+    requirements.unlink()
+    marker = output / ".desk-robot-server-overlay.json"
+    installed = root / "desk_robot_bridge.py"
+    before = {path: path.read_bytes() for path in (marker, installed)}
+
+    changed = b"# refreshed overlay\n"
+    (installer[1] / installed.name).write_bytes(changed)
+    with pytest.raises(ValueError, match="Unmanaged tracked changes in server build"):
+        module.install(upstream, output)
+
+    assert not requirements.exists()
+    assert {path: path.read_bytes() for path in before} == before
+    requirements.write_bytes(original_requirements)
+    module.install(upstream, output)
+    assert installed.read_bytes() == changed
+    module.verify_installed_overlay(upstream, output)
 
 
 def test_install_preflight_blocks_conflicting_ancestor_on_first_install(
