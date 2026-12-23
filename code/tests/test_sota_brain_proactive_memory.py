@@ -1347,6 +1347,42 @@ async def test_recall_skips_middle_oversized_episode_and_keeps_shorter_cards():
     assert len(json.dumps(data, ensure_ascii=True, separators=(",", ":"))) <= 1400
 
 
+async def test_recall_keeps_shorter_episode_after_counting_partial_marker(tmp_path):
+    robot = "robot-01"
+    now = int(time.time())
+    memory = MemoryStore(tmp_path, [robot])
+    assert memory.remember(
+        robot, "long", "Metronome metronome by the cabinet. " + "🎵" * 94,
+        kind="scene", source_robot=robot, witnessed=True, observed_at=now,
+    )
+
+    async def read(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    owner = SimpleNamespace(
+        memory=memory,
+        conversation=SimpleNamespace(_private_memory_generation={}, _run_tracked_memory_read=read),
+    )
+    solo = (await proactive_memory_recall_receipt(
+        owner, robot, "metronome",
+    ))["data"]["memory_recall"]
+    assert [row["event_id"] for row in solo["episodes"]] == ["long"]
+    assert "partial_recall" not in solo
+    marked_solo = {"memory_recall": {**solo, "partial_recall": True}}
+    assert len(json.dumps(marked_solo, ensure_ascii=True, separators=(",", ":"))) > 1400
+
+    assert memory.remember(
+        robot, "short", "Metronome at the desk.", kind="scene", source_robot=robot,
+        witnessed=True, observed_at=now - 400, confidence=.25,
+    )
+    assert [row.event_id for row in memory.search(robot, "metronome", limit=3)] == ["long", "short"]
+    data = (await proactive_memory_recall_receipt(owner, robot, "metronome"))["data"]
+    recall = data["memory_recall"]
+    assert recall["matched"] and recall["partial_recall"]
+    assert [row["event_id"] for row in recall["episodes"]] == ["short"]
+    assert len(json.dumps(data, ensure_ascii=True, separators=(",", ":"))) <= 1400
+
+
 @pytest.mark.parametrize("retire", ["none", "memory", "camera", "repeat", "third"])
 async def test_followup_recall_rechecks_both_sources(settings, tmp_path, retire):
     settings.mode = "hardware"
