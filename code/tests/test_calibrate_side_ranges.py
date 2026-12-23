@@ -1,6 +1,7 @@
 """Read-only three-direction range calibration refuses fabricated acceptance."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -160,6 +161,27 @@ def test_real_side_range_jsonl_preserves_current_candidate_result(tmp_path):
     assert result["samples_total"] == 120
     assert result["physical_acceptance_pass"] is False
     assert result["no_motion_authority"] is True
+
+
+@pytest.mark.parametrize("non_object", ["null", "[]", "true", "12", '"private-trial-canary"'])
+def test_non_object_jsonl_row_reports_original_line(tmp_path, monkeypatch, capsys, non_object):
+    path = tmp_path / "private_range_input.jsonl"
+    path.write_text(json.dumps(samples()[0]) + "\n\n\n" + non_object + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", [
+        "calibrate_side_ranges.py", "--robot", "robot-01", "--input", str(path),
+    ])
+
+    with pytest.raises(SystemExit) as rejected:
+        module().main()
+
+    captured = capsys.readouterr()
+    assert rejected.value.code == 2
+    assert not captured.out
+    assert captured.err.splitlines()[-1] == (
+        "calibrate_side_ranges.py: error: Side-range trial line 4: Expected a JSON object"
+    )
+    assert str(path) not in captured.err
+    assert "private-trial-canary" not in captured.err
 
 
 @pytest.mark.parametrize("field,earlier", [

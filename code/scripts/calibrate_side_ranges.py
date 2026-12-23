@@ -40,11 +40,14 @@ def load_trial_rows(path: Path) -> list[dict]:
         if not line.strip():
             continue
         try:
-            rows.append(json.loads(
+            row = json.loads(
                 line, object_pairs_hook=_unique_side_trial_fields,
                 parse_constant=_reject_nonfinite_side_trial_json,
                 parse_float=_finite_side_trial_float,
-            ))
+            )
+            if not isinstance(row, dict):
+                raise ValueError("Expected a JSON object")
+            rows.append(row)
         except (ValueError, RecursionError) as exc:
             raise ValueError(f"Side-range trial line {number}: {exc}") from exc
     return rows
