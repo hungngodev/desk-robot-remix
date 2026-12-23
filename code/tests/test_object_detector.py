@@ -446,9 +446,11 @@ async def test_malformed_frame_identity_is_rejected_before_inference(changes):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("corrupt,over_budget", [(True, False), (False, True)])
+@pytest.mark.parametrize("corrupt,over_budget,class_id", [
+    (True, False, 0.0), (False, True, 0.0), (False, False, 1.0),
+])
 async def test_native_partial_results_cannot_certify_an_object_observation(
-    tmp_path, corrupt, over_budget,
+    tmp_path, corrupt, over_budget, class_id,
 ):
     import hashlib
 
@@ -459,6 +461,7 @@ async def test_native_partial_results_cannot_certify_an_object_observation(
     box = SimpleNamespace(
         conf=SimpleNamespace(item=lambda: float("nan") if corrupt else 0.95),
         xyxy=[SimpleNamespace(tolist=lambda: [4, 4, 14, 14])],
+        cls=SimpleNamespace(item=lambda: class_id),
     )
     detector.model = SimpleNamespace(
         set_classes=lambda classes: None,

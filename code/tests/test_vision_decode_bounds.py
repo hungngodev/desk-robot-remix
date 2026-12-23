@@ -132,7 +132,8 @@ def test_predecoded_visual_gate_cannot_store_malformed_jpeg_baseline():
 
 
 class FakeBox:
-    def __init__(self, confidence, corners):
+    def __init__(self, confidence, corners, *, class_id=0.0):
+        self.cls = SimpleNamespace(item=lambda: class_id)
         self.conf = SimpleNamespace(item=lambda: confidence)
         self.xyxy = [SimpleNamespace(tolist=lambda: corners)]
 
@@ -181,6 +182,21 @@ def test_yolo_rejects_untrusted_confidence_and_geometry_before_recall(tmp_path):
         Detection("key", 0.92, (3.0, 5.0, 25.0, 30.0))
     ]
     assert detector.model.calls == 2
+
+
+@pytest.mark.parametrize("class_id", [1.0, 0.5, False, "0", float("nan"), None])
+def test_yolo_rejects_inconsistent_native_class(tmp_path, class_id):
+    weights = tmp_path / "local-model.pt"
+    weights.write_bytes(b"fixture only")
+    detector = YoloWorldVision(weights)
+    valid = FakeBox(0.92, [3, 5, 25, 30])
+    invalid = FakeBox(0.92, [3, 5, 25, 30], class_id=class_id)
+    if class_id is None:
+        del invalid.cls
+    for boxes in ([invalid], [valid, invalid]):
+        detector.model = FakeBoxesModel(boxes)
+        with pytest.raises(ValueError, match="Invalid native detection class"):
+            detector._detect(frame(), "key")
 
 
 def test_yolo_rejects_incomplete_native_results_above_budget(tmp_path):
