@@ -2335,7 +2335,7 @@ class NativeOmniSession:
             fleet_names=self._fleet_pet_names,
         ):
             return False
-        requests, over_capacity = native_readonly_requests_with_capacity(
+        requests, over_capacity, replacement = native_readonly_requests_with_capacity(
             transcript, robot_name=self._robot_name,
             fleet_names=self._fleet_pet_names,
         )
@@ -2347,8 +2347,12 @@ class NativeOmniSession:
                 for route, payload in requests
                 if route not in disallowed_nonvisual
             )
-            if had_disallowed and not requests:
-                return False
+            if had_disallowed:
+                if not requests:
+                    return False
+                replacement = None
+        if not requests or over_capacity:
+            replacement = None
         if over_capacity:
             # The final distinct request did not fit the supported three
             # tool capacity. Preserve the existing three routes, but NEVER
@@ -2430,12 +2434,14 @@ class NativeOmniSession:
             payload_key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
             signature = (route, payload_key)
             if signature in self._readonly_requests:
+                replacement = None
                 continue
             try:
                 self._readonly_queue.put_nowait(
                     (route, payload, self._generation, self._readonly_turn)
                 )
             except asyncio.QueueFull:
+                replacement = None
                 self.native_readonly_tools_dropped += 1
                 # This was a genuinely requested but unexecuted route.
                 # Mark the entire current answer incomplete instead of
@@ -2452,6 +2458,18 @@ class NativeOmniSession:
             if len(self._readonly_seen) >= 128:
                 self._readonly_seen.clear()
             self._readonly_seen.add(item)
+            clause = replacement or routed_question_text(
+                str(event.get("transcript", "")),
+                robot_name=self._robot_name,
+                fleet_names=self._fleet_pet_names,
+            )
+            if self._tool_question and clause and (
+                    clause.casefold() not in self._tool_question.casefold()):
+                self._tool_question = (
+                    self._tool_question + " " + clause
+                )[:280]
+            elif not self._tool_question:
+                self._tool_question = clause[:280]
         return queued
 
     def check_response_stall(
@@ -3645,18 +3663,6 @@ class NativeOmniSession:
             self._voice_timing.intent(
                 self._accepted_audio_committed_at_us, time.monotonic(),
             )
-            clause = routed_question_text(
-                str(event.get("transcript", "")),
-                robot_name=self._robot_name,
-                fleet_names=self._fleet_pet_names,
-            )
-            if self._tool_question and clause and (
-                    clause.casefold() not in self._tool_question.casefold()):
-                self._tool_question = (
-                    self._tool_question + " " + clause
-                )[:280]
-            elif not self._tool_question:
-                self._tool_question = clause[:280]
             # Real tool results cannot enter this native duplex's
             # established KV. Cancel its competing audio and speak
             # the Mac grounded response through the SAME speaker.
