@@ -108,7 +108,7 @@ def test_cad_measurement_sheet_matches_selected_mux_in_canonical_plan():
     selected_line = next(line for line in sheet.splitlines() if "Selected mux:" in line)
     assert sku in selected_line
     assert "COM-05-067" not in selected_line
-    assert "55.1 by 36.0 by 4.7 mm" in sheet
+    assert "bare PCB outline of 54.61 by 35.56 mm" in sheet
     assert "rejected/historical" in sheet
     # Blank Measured mm cells remain blank until physical calipers measure the shipped board.
     assert "| TCA9548A and ULN2003 board physical widths | | mux_w, driver_w |" in sheet
