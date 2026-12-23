@@ -969,6 +969,22 @@ def test_occupied_output_paths_stop_before_probe(output_cli, capsys):
     assert not Path("voice.pet01.wav").exists() and not Path("missing.wav").exists()
 
 
+@pytest.mark.parametrize(("output", "flags"), [
+    ("voice.pet02.wav/out.wav", ()),
+    ("voice.pet02.wav/nested/out.wav", ("--fleet-sessions", "2")),
+    ("voice.pet02.wav/../out.wav", ("--quiet-input",)),
+    ("input-link/out.wav", ()),
+])
+def test_non_directory_output_parent_stops_before_probe(output_cli, capsys, output, flags):
+    run, calls = output_cli
+    Path("input-link").symlink_to("voice.pet02.wav")
+    with pytest.raises(SystemExit) as exc:
+        run(output, *flags)
+    captured = capsys.readouterr()
+    assert exc.value.code == 2 and not captured.out and not calls
+    assert captured.err.splitlines()[-1].endswith("--output-wav parent must be a directory")
+
+
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("quiet", [False, True])
 def test_fresh_output_paths_reflect_each_decision(output_cli, capsys, count, quiet):
