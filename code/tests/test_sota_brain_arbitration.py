@@ -493,10 +493,16 @@ def test_claim_scoped_evidence_grant_blocks_hallucinations_keeps_metaphor():
         source_boot=None, acquisition_id=1, acquired_at=9.0, field_expires_at=20.0,
         consent_epoch=1, logical_turn_id=5, qualified=True, measured_fields={},
     )
-    assert qualitative_claim_violates_grant(
-        "I can see the red mug right now.", mem_grant,
-        now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
-    ) is True
+    for opening in ("I can see", "I'm seeing", "I’m seeing", "I am seeing"):
+        assert qualitative_claim_violates_grant(
+            f"{opening} the red mug right now.", mem_grant,
+            now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
+        ) is True
+    for opening in ("I've grabbed", "I’ve grabbed", "I have grabbed"):
+        assert qualitative_claim_violates_grant(
+            f"{opening} the red mug.", mem_grant,
+            now=10.0, robot_id="robot-01", consent_epoch=1, logical_turn_id=5,
+        ) is True
     assert claim_grant_allows(
         low_grant, robot_id="robot-01", now=13.0, consent_epoch=1, logical_turn_id=5,
     ) is False
