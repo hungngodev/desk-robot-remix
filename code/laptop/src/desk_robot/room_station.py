@@ -66,6 +66,9 @@ class RoomObservation:
     acquisition_connection_epoch: int | None = field(default=None, repr=False, compare=False)
     scd40_asc_enabled: bool | None = field(default=None, repr=False, compare=False)
     scd40_asc_verified: bool = field(default=False, repr=False, compare=False)
+    sensor_revoked_acquisitions_ms: dict[str, int] = field(
+        default_factory=dict, repr=False, compare=False,
+    )
 
 
 _pairs = make_unique_pairs_hook("Duplicate room station JSON property: ")
@@ -264,13 +267,13 @@ def _summary(readings: dict, calibration: SoilCalibration | None = None) -> str:
     return (prefix + "; ".join(bits))[:400]
 
 
-def fresh_room_summary(
+def fresh_room_evidence(
     observation: RoomObservation,
     *,
     now: float,
     continuous_now: float | None = None,
-) -> str | None:
-    """Recompute shared station summary expiring each sensor per MAX_AGES_MS.
+) -> tuple[str, tuple[str, ...]] | None:
+    """Return the fresh station summary and its contributing sensors.
 
     Returns None once every validated sensor has exceeded its physical age bound
     (never letting a stale sensor piggyback on a newer packet's receive clock).
@@ -293,9 +296,9 @@ def fresh_room_summary(
         ):
             return None
     if observation.sensor_ages_ms is None:
-        return observation.summary
+        return observation.summary, ()
     filtered: dict[str, dict] = {}
-    any_fresh = False
+    contributors = []
     for sensor in SENSORS:
         raw = observation.readings.get(sensor)
         if not isinstance(raw, dict) or not raw.get("valid"):
@@ -325,10 +328,20 @@ def fresh_room_summary(
             filtered[sensor] = {"valid": False}
         else:
             filtered[sensor] = raw
-            any_fresh = True
-    if not any_fresh:
+            contributors.append(sensor)
+    if not contributors:
         return None
-    return _summary(filtered, observation.soil_calibration)
+    return _summary(filtered, observation.soil_calibration), tuple(contributors)
+
+
+def fresh_room_summary(
+    observation: RoomObservation,
+    *,
+    now: float,
+    continuous_now: float | None = None,
+) -> str | None:
+    evidence = fresh_room_evidence(observation, now=now, continuous_now=continuous_now)
+    return evidence[0] if evidence is not None else None
 
 
 class RoomStationDecoder:
@@ -343,7 +356,9 @@ class RoomStationDecoder:
         self._last_sensor_readings: dict[str, dict] = {}
         self._sensor_deadlines: dict[str, float] = {}
         self._sensor_continuous_deadlines: dict[str, float] = {}
-        self._revoked_sensors: set[str] = set()
+        # Keep the last explicitly revoked conversion even after recovery;
+        # intermediate invalid reports can be coalesced on the Mac.
+        self._sensor_revoked_acquisitions_ms: dict[str, int] = {}
         self._first_received_at: float | None = None
         self._last_received_at: float | None = None
         self._first_received_continuous_at: float | None = None
@@ -440,7 +455,7 @@ class RoomStationDecoder:
         sensor_readings = self._last_sensor_readings.copy()
         deadlines = self._sensor_deadlines.copy()
         cont_deadlines = self._sensor_continuous_deadlines.copy()
-        revoked = self._revoked_sensors.copy()
+        revoked = self._sensor_revoked_acquisitions_ms.copy()
         sensor_ages_ms: dict[str, int] = {}
         for sensor in SENSORS:
             reading = readings[sensor]
@@ -462,7 +477,7 @@ class RoomStationDecoder:
                         raise ValueError(f"Contradictory {sensor} acquisition values")
                     # Explicit producer invalidation retires this conversion.
                     # Keep sibling observations but never resurrect the old one.
-                    if sensor in revoked:
+                    if revoked.get(sensor) == acquired:
                         readings[sensor] = {"valid": False}
                         continue
                     # Variable transport delay can tighten a conversion's
@@ -473,7 +488,6 @@ class RoomStationDecoder:
                 else:
                     # Returned observations contain mutable dictionaries/lists.
                     # Keep a detached witness even if a consumer edits them.
-                    revoked.discard(sensor)
                     sensor_readings[sensor] = deepcopy(reading)
                 deadlines[sensor] = deadline
                 if cont_deadline is not None:
@@ -489,8 +503,8 @@ class RoomStationDecoder:
                         remaining_s = min(remaining_s, cont_deadline - float(continuous_now))
                     remaining_ms = round(remaining_s * 1000)
                     sensor_ages_ms[sensor] = max(age, MAX_AGES_MS[sensor] - remaining_ms)
-            else:
-                revoked.add(sensor)
+            elif sensor in sensor_elapsed_ms:
+                revoked[sensor] = sensor_elapsed_ms[sensor]
         # Invalid frames never mutate counter fences. A USB reconnect must
         # create a NEW decoder instance only after actual port reopening.
         if self._first_received_at is None:
@@ -504,7 +518,7 @@ class RoomStationDecoder:
         self._last_sensor_readings = sensor_readings
         self._sensor_deadlines = deadlines
         self._sensor_continuous_deadlines = cont_deadlines
-        self._revoked_sensors = revoked
+        self._sensor_revoked_acquisitions_ms = revoked
         self._last_received_at = float(now)
         if continuous_now is not None:
             self._last_received_continuous_at = float(continuous_now)
@@ -525,6 +539,7 @@ class RoomStationDecoder:
             soil_calibration=self._soil_calibration,
             scd40_asc_enabled=asc_enabled if type(asc_enabled) is bool else None,
             scd40_asc_verified=False,
+            sensor_revoked_acquisitions_ms=revoked.copy(),
         )
 
 

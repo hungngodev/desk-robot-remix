@@ -5405,3 +5405,107 @@ def test_room_hub_enforces_acquisition_scope_and_continuous_sensor_expiry(monkey
     expired_items: list[tuple[float, dict]] = []
     hub._timeline_room(base_now, expired_items)
     assert expired_items == []
+
+
+@pytest.mark.parametrize(("transition", "remains_current"), [
+    ("explicit_invalid", False),
+    ("coalesced_recovery", False),
+    ("repeated_revoked_conversion", False),
+    ("healthy", True),
+    ("other_sensor_invalid", True),
+    ("wrong_grant", True),
+    ("old_conversion_expires", False),
+])
+def test_pending_room_cue_respects_sensor_revocation(monkeypatch, transition, remains_current):
+    import threading
+    from dataclasses import replace
+
+    import desk_robot.multimodal as mm
+    from desk_robot.room_station import SENSORS, STATION, RoomStationDecoder
+    from desk_robot.runtime import Runtime
+
+    now = [100.0, 200.0]
+    monkeypatch.setattr(mm, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(mm, "continuous_monotonic", lambda: now[1])
+    settings = SimpleNamespace(
+        mode="hardware", room_station_context_enabled=True, room_station_consent_generation=7,
+    )
+    hub = CameraFrameHub(["robot-01"], room_settings=settings)
+    runtime = Runtime.__new__(Runtime)
+    runtime.settings = settings
+    runtime.multimodal = SimpleNamespace(hub=hub)
+    runtime._closed = False
+    runtime._room_connection_epoch = 0
+    runtime._room_dispatch_lock = threading.Lock()
+    runtime._room_dispatch_pending = None
+    runtime._room_dispatch_enqueued = False
+    callbacks = []
+    loop = SimpleNamespace(call_soon_threadsafe=callbacks.append)
+    decoder = RoomStationDecoder()
+
+    def queue(seq, *, bme=True, scd=False, repeated=False, grant=7):
+        tick = 900 + seq * 100
+        now[:] = [100.0 + (seq - 1) / 10, 200.0 + (seq - 1) / 10]
+        readings = {sensor: {"valid": False} for sensor in SENSORS}
+        if bme:
+            readings["bme688"] = {
+                "valid": True, "sample_ms": 1000 if repeated else tick,
+                "temp_c": 24.0, "humidity_pct": 44.0, "pressure_pa": 100830,
+                "gas_ohms": 35000,
+            }
+        if scd:
+            readings["scd40"] = {
+                "valid": True, "sample_ms": tick,
+                "co2_ppm": 800, "temp_c": 22.0, "humidity_pct": 45.0,
+            }
+        observation = decoder.accept(json.dumps({
+            "v": 1, "station": STATION, "seq": seq, "at_ms": tick, "readings": readings,
+        }), now=now[0], continuous_now=now[1])
+        runtime._queue_room_observation(loop, replace(
+            observation, acquisition_consent_generation=grant, acquisition_connection_epoch=0,
+        ))
+
+    queue(1, scd=transition == "explicit_invalid")
+    callbacks.pop()()
+    stamp = hub.admitted_room_stamp()
+    items = []
+    hub._timeline_room(now[0], items)
+    summary = items[0][1]["content"]
+    assert "BME688" in summary
+    assert ("SCD40" in summary) is (transition == "explicit_invalid")
+    pending = hub.room_cue(stamp, summary)
+    assert pending is not None and pending()
+
+    if transition in ("explicit_invalid", "coalesced_recovery", "repeated_revoked_conversion"):
+        queue(2, bme=False, scd=True)
+        if transition == "coalesced_recovery":
+            queue(3, scd=True)
+        elif transition == "repeated_revoked_conversion":
+            queue(3, scd=True, repeated=True)
+        assert len(callbacks) == 1
+        callbacks.pop()()
+        latest = hub.shared_room
+        assert latest.seq == (2 if transition == "explicit_invalid" else 3)
+        assert latest.readings["bme688"]["valid"] is (transition == "coalesced_recovery")
+        items = []
+        hub._timeline_room(now[0], items)
+        newest = hub.room_cue(hub.admitted_room_stamp(), items[0][1]["content"])
+        assert newest is not None and newest()
+    elif transition == "other_sensor_invalid":
+        queue(2, scd=True)
+        callbacks.pop()()
+        queue(3, scd=False)
+        callbacks.pop()()
+    elif transition == "wrong_grant":
+        queue(2, bme=False, grant=6)
+        assert not callbacks
+    elif transition == "healthy":
+        queue(2)
+        callbacks.pop()()
+    else:
+        queue(2, repeated=True)
+        callbacks.pop()()
+        assert pending()
+        now[:] = [103.001, 203.001]
+
+    assert pending() is remains_current
