@@ -32,6 +32,31 @@ The [source map](docs/source-map.md) identifies implementation owners and upstre
   external data once at the seam into typed models and prefer early returns or
   dispatch tables over deep `if/elif` trees.
 
+## Automated PR & Code Quality Guardrails
+
+- **One canonical path, zero compat shims:** Do not introduce legacy aliases, fallback
+  branches, or default-kwarg compatibility parameters (e.g. `missing_ok=True`) unless
+  an active caller requires that contract. Delete superseded code and update all callers
+  and tests together.
+- **Mandatory sibling & caller sweep:** Before editing any function signature, return
+  shape, regex, error string, CLI option, or helper, grep every caller, duplicate helper,
+  and assertion across `code/` and update all siblings in the same PR (do not patch one
+  script or one regex while leaving identical copies behind).
+- **Typed boundaries over positional tuples & substrings:** Prefer `NamedTuple` or
+  `@dataclass(frozen=True, slots=True)` over 3+ element tuple returns; validate types
+  (e.g. `isinstance`) at module boundaries before string operations; keep error handling
+  structured instead of matching prose substrings where practical.
+- **No low-leverage micro-churn:** Batch related edits within a subsystem instead of
+  emitting single-line wording or formatting PRs. Every PR should fix a real bug,
+  close a safety/contract gap, remove dead code, or deduplicate logic shared by 2+ files.
+- **Mandatory local gate before pushing:** Rebase on latest `origin/codex/initial-remix`,
+  run `ruff check --no-cache` on changed files plus
+  `ruff check --no-cache --select F401,F821 laptop/src` (from `code/`), and run **every**
+  test file matching any touched symbol, helper, or error message before pushing.
+- **Deterministic tests only:** Do not rely on real wall-clock `asyncio.sleep`, tight
+  sub-second timeouts, or un-mocked disk latency in unit tests; freeze clocks or
+  coordinate tasks with explicit `asyncio.Event` / `threading.Event` barriers.
+
 ## Runtime ownership
 
 - The Mac owns orchestration, per-robot SQLite memory, tool scheduling and speech priority.

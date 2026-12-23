@@ -269,3 +269,50 @@ def test_fast_lane_collects_private_memory_conversation_and_tool_fences():
         "test_tool_receipt_operator_scope.py",
     ))
     assert required <= selected, sorted(str(p.relative_to(code)) for p in required - selected)
+
+
+def test_firmware_lanes_skip_only_docs_only_pull_requests(tmp_path):
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[2]
+         / ".github/workflows/host-verification.yml").read_text()
+    )
+    jobs = workflow["jobs"]
+    for lane in ("body-platformio", "body-host", "sense-idf"):
+        steps = jobs[lane]["steps"]
+        assert steps[3]["id"] == "scope"
+        assert steps[3] == jobs["body-platformio"]["steps"][3]
+        assert all(
+            step.get("if") == "steps.scope.outputs.run_firmware == 'true'"
+            for step in steps[4:]
+        )
+    raw = jobs["body-platformio"]["steps"][3]["run"]
+
+    def run_scope(name: str, event_name: str, files: list[str], *, fetch_ok: bool = True) -> str:
+        repo = tmp_path / name
+        repo.mkdir()
+        out = repo / "github_output"
+        script = raw.replace("${{ github.event_name }}", event_name).replace(
+            "${{ github.event.pull_request.base.sha }}", "deadbeef",
+        )
+        nul_paths = "".join(f"{path}\\0" for path in files)
+        stub = (
+            "git() {\n"
+            '  if [[ "$*" == *" fetch "* ]]; then return ' + ("0" if fetch_ok else "1") + "; fi\n"
+            '  if [[ "$*" == *" diff --name-only -z "* ]]; then printf \'' + nul_paths + "'; return 0; fi\n"
+            '  command git "$@"\n'
+            "}\n"
+        )
+        subprocess.run(
+            ["bash", "-e", "-c", stub + script],
+            cwd=repo,
+            check=True,
+            env={**os.environ, "GITHUB_OUTPUT": str(out)},
+        )
+        return out.read_text().strip()
+
+    assert run_scope("push-md", "push", ["README.md"]) == "run_firmware=true"
+    assert run_scope("pr-docs", "pull_request", ["docs/a.md", "AGENTS.md"]) == "run_firmware=false"
+    assert run_scope("pr-json", "pull_request", ["docs/a.md", "docs/hardware/full-feature-plan.json"]) == "run_firmware=true"
+    assert run_scope("pr-py", "pull_request", ["docs/a.md", "code/x.py"]) == "run_firmware=true"
+    assert run_scope("pr-fetch-fail", "pull_request", ["docs/a.md"], fetch_ok=False) == "run_firmware=true"
+    assert run_scope("pr-empty", "pull_request", []) == "run_firmware=true"
