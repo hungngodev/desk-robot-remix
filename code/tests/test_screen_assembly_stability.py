@@ -358,6 +358,41 @@ def test_zero_mass_payload_may_use_origin_but_loaded_payload_may_not():
         load().screen(record)
 
 
+
+@pytest.mark.parametrize(("source", "message"), [
+    (FileNotFoundError, "Cannot read stability measurements (FileNotFoundError)"),
+    (PermissionError, "Cannot read stability measurements (PermissionError)"),
+    (b'{"private-value": "\xff"}', "Stability measurements must be UTF-8 JSON"),
+    (b'{\n', "Invalid stability measurements JSON at line 2, column 1"),
+    (b'{"private-value": 1, "private-value": 2}',
+     "Invalid stability measurements JSON: duplicate key or unsupported number"),
+    (b'{"private-value": NaN}',
+     "Invalid stability measurements JSON: duplicate key or unsupported number"),
+])
+def test_measurement_input_errors_are_bounded_usage_errors(source, message, monkeypatch, capsys):
+    import sys
+
+    path = Path("/operator-only/stability.json")
+
+    def read_bytes(selected):
+        assert selected == path
+        if isinstance(source, type):
+            raise source("private read diagnostic")
+        return source
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(sys, "argv", ["screen_assembly_stability.py", "--measurements", str(path)])
+    with pytest.raises(SystemExit) as rejected:
+        load().main()
+
+    captured = capsys.readouterr()
+    assert rejected.value.code == 2
+    assert captured.out == ""
+    assert captured.err.splitlines()[-1] == f"screen_assembly_stability.py: error: {message}"
+    for private in (str(path), "private read diagnostic", "private-value", "Traceback"):
+        assert private not in captured.err
+
+
 def test_stability_report_binds_robot_id_assembly_revision_and_cli_check(
     tmp_path, monkeypatch, capsys,
 ):

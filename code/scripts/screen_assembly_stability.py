@@ -354,12 +354,24 @@ def main() -> None:
         return
     if args.output is not None:
         parser.error("--output is allowed only with --template")
-    raw_bytes = args.measurements.read_bytes()
-    record = json.loads(
-        raw_bytes.decode("utf-8"),
-        object_pairs_hook=_unique_keys,
-        parse_constant=_reject_nonfinite_stability,
-    )
+    try:
+        raw_bytes = args.measurements.read_bytes()
+    except OSError as exc:
+        parser.error(f"Cannot read stability measurements ({type(exc).__name__})")
+    try:
+        record = json.loads(
+            raw_bytes.decode("utf-8"),
+            object_pairs_hook=_unique_keys,
+            parse_constant=_reject_nonfinite_stability,
+        )
+    except UnicodeDecodeError:
+        parser.error("Stability measurements must be UTF-8 JSON")
+    except json.JSONDecodeError as exc:
+        parser.error(
+            f"Invalid stability measurements JSON at line {exc.lineno}, column {exc.colno}"
+        )
+    except ValueError:
+        parser.error("Invalid stability measurements JSON: duplicate key or unsupported number")
     try:
         report = screen(
             record,
