@@ -611,7 +611,7 @@ State: **SOURCE_REVIEWED_CONFIRM_CHECKOUT**. Vendor/SKU: 7Semi / ES-13522.
 
 Listed unit price $3.20 observed 2026-11-30: Manufacturer page reports InStock, shipped in 24 hours from Mumbai Warehouse; quantity and checkout delivery unverified.. Reconfirm the actual variant, quantity and checkout total.
 
-Manufacturer manual specifies Sensirion SHT41, 1.08–3.6 V supply (3.3 V typical), fixed I2C address 0x44, 14.35 × 6.12 mm footprint, and a Qwiic connector compatible with SparkFun BOB-16784 on accessory lane 3.
+Manufacturer manual specifies Sensirion SHT41, 1.08–3.6 V supply (3.3 V typical), fixed I2C address 0x44, 14.35 × 6.12 mm footprint. Although labeled Qwiic, 7Semi's ES-13522 listing specifies a 1.27 mm connector pitch; SparkFun specifies 1 mm for Qwiic. Direct mating to BOB-16784 on accessory lane 3 is unverified.
 
 - Source owner: [code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp](../../code/firmware/body/lib/AccessorySensors/AccessorySensors.cpp)
 - Verification source: [code/firmware/body/tests/accessory_math_tests.cpp](../../code/firmware/body/tests/accessory_math_tests.cpp)
@@ -619,7 +619,9 @@ Manufacturer manual specifies Sensirion SHT41, 1.08–3.6 V supply (3.3 V typica
 - [Compatibility source 1](https://7semi.com/7semi-sht41-temperature-humidity-sensor-tiny-breakout-i2c-qwiic/)
 - [Compatibility source 2](https://7semi.com/content/datasheets/7Semi%20_ES-13522_SHT41_BREAKOUT_1.0.pdf)
 - [Compatibility source 3](https://7semi.com/content/datasheets/Datasheet_SHT4x.pdf)
-- Sourcing: Confirm Qwiic/1.27 mm mating lead, mounting that protects the ambient probe from condensation, and Mumbai-to-destination shipping in the checkout quote.
+- [Compatibility source 4](https://learn.sparkfun.com/tutorials/i2c/qwiic-connect-system)
+- [Compatibility source 5](https://www.sparkfun.com/sparkfun-qwiic-mux-breakout-8-channel-tca9548a.html)
+- Sourcing: Confirm the exact breakout revision, connector pitch, keying, and pin order before selecting a mating lead; confirm mounting that protects the ambient probe from condensation and Mumbai-to-destination shipping in the checkout quote.
 - After delivery: Verify received SHT41 chip identity, onboard I2C pull-ups on accessory lane 3, 0x44 CRC reads, and local temperature and humidity readings after mounting.
 
 ### robot:pn532
