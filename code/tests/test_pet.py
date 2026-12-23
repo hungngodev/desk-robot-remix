@@ -7549,9 +7549,16 @@ async def test_camera_original_receipt_expires_inside_speaker_queue(
 
 
 async def test_physical_contact_expires_while_waiting_in_speaker_queue(
-    fleet, tmp_path,
+    fleet, tmp_path, monkeypatch,
 ):
     """Old physical contact cannot be narrated after optional TTS delay."""
+    import desk_robot.pet as pet_module
+
+    clock_now = [100.0]
+    clock = SimpleNamespace(monotonic=lambda: clock_now[0], time=time.time)
+    monkeypatch.setattr(pet_module, "time", clock)
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: clock_now[0])
+
     class DelayedSpeaker(SimulatedSpeaker):
         def __init__(self):
             super().__init__()
@@ -7578,15 +7585,17 @@ async def test_physical_contact_expires_while_waiting_in_speaker_queue(
     task = asyncio.create_task(pet._speak(
         "robot-01",
         SceneChange("paw_contact", "A person pressed the paw", 1.0),
-        85, offered_at=time.monotonic() - 0.5,
+        85,
+        offered_at=clock_now[0] - 0.5,
+        offered_continuous_at=clock_now[0] - 0.5,
     ))
     try:
-        await asyncio.wait_for(speaker.entered.wait(), timeout=1)
+        await asyncio.wait_for(speaker.entered.wait(), timeout=5)
         # The sensor was fresh when the model answered, but is obsolete
         # before the queued physical speaker is permitted to send.
-        await asyncio.sleep(0.75)
+        clock_now[0] += 0.75
         speaker.release.set()
-        await asyncio.wait_for(task, timeout=2)
+        await asyncio.wait_for(task, timeout=5)
         assert speaker.spoken == []
         assert state.spoken == 0
         assert memory.count("robot-01") == 0

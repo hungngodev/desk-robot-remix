@@ -874,7 +874,7 @@ async def test_b03_end_to_end_pet_to_bridge_decoder_claim_deadline(
     base_cont = pet_module.continuous_monotonic()
     offsets = [0.0, 0.0]
     clock = SimpleNamespace(monotonic=lambda: base_mono + offsets[0], time=time.time)
-    for module in (pet_module, bridge):
+    for module in (pet_module, bridge, omni):
         monkeypatch.setattr(module, "time", clock)
         monkeypatch.setattr(module, "continuous_monotonic", lambda: base_cont + offsets[1])
 
