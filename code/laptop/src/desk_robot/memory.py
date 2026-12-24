@@ -341,16 +341,12 @@ def _valid_search_row(
     now: float,
     own_only: bool = False,
 ) -> tuple[tuple[float, float, float, str], Memory] | None:
-    if len(row) == 8:
-        event_id, source, witnessed_raw, kind, summary, at, confidence, relevance = row
-        operator_edited_raw: object = 0
-    elif len(row) == 9:
-        (
-            event_id, source, witnessed_raw, kind, summary, at,
-            confidence, relevance, operator_edited_raw,
-        ) = row
-    else:
+    if len(row) != 9:
         return None
+    (
+        event_id, source, witnessed_raw, kind, summary, at,
+        confidence, relevance, operator_edited_raw,
+    ) = row
     if (
         type(event_id) is not str
         or _EVENT_ID.fullmatch(event_id) is None
