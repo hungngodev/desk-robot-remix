@@ -1410,7 +1410,7 @@ def _synthetic_fuel_receipt(facts: list[dict]) -> dict | None:
 def native_tool_speech_violates_facts(
     text: str, facts: list[dict],
 ) -> bool:
-    """Reject native tool-speech text that contradicts or fabricates fuel claims."""
+    """Check native fuel and humidity claims against the corresponding tool facts."""
     if not isinstance(text, str):
         return True
     cleaned = " ".join(text.split())
@@ -1420,15 +1420,8 @@ def native_tool_speech_violates_facts(
     try:
         from desk_robot.personality_policy import proactive_battery_claim_violates_receipt
     except ModuleNotFoundError:
-        expected_pct = None
-        expected_mv = None
-        if isinstance(receipt, dict):
-            fg = receipt.get("data", {}).get("fuel_gauge", {})
-            if isinstance(fg, dict):
-                if type(fg.get("soc_centi")) is int:
-                    expected_pct = fg["soc_centi"] / 100.0
-                if type(fg.get("cell_mv")) is int:
-                    expected_mv = fg["cell_mv"]
+        from desk_robot_personality_policy import speech_claim_violates_receipt
+
         if re.search(
             r"\b(?:fully\s+charged|full\s+(?:charge|battery)|charge\s+complete|"
             r"charged\s+(?:to\s+)?100%|charging\s+(?:verified|confirmed|active))\b",
@@ -1436,20 +1429,5 @@ def native_tool_speech_violates_facts(
             re.IGNORECASE,
         ):
             return True
-        for match in re.finditer(r"(-?\d+(?:\.\d+)?)\s*%", cleaned):
-            val = float(match.group(1))
-            if expected_pct is None or abs(val - expected_pct) > 0.55:
-                return True
-        for match in re.finditer(
-            r"(-?\d+(?:\.\d+)?)\s*(mv|millivolts?|volts?|v)\b", cleaned, re.IGNORECASE,
-        ):
-            val = float(match.group(1))
-            unit = match.group(2).lower()
-            if expected_mv is None:
-                return True
-            if unit.startswith("m") and abs(val - expected_mv) > 0.5:
-                return True
-            if not unit.startswith("m") and abs(val * 1000.0 - expected_mv) > 10.0:
-                return True
-        return False
+        return speech_claim_violates_receipt(cleaned, receipt, require_all_percentages=True)
     return proactive_battery_claim_violates_receipt(cleaned, receipt)
