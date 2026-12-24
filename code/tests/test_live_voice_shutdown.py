@@ -6,6 +6,7 @@ import httpx
 import pytest
 from desk_robot.conversation import Conversation
 from desk_robot.live_voice_events import VoiceEventListener
+from desk_robot.simulator import SimulatedChat
 
 
 @pytest.mark.parametrize("owner", ["event", "global", "fallback"])
@@ -99,11 +100,10 @@ async def test_monitor_shutdown_joins_cancellation_resistant_callback(owner):
         assert finished.is_set()
 
 @pytest.mark.parametrize("cancel_caller", [True, False])
-def test_stop_recovery_preserves_caller_cancellation(cancel_caller):
+def test_stop_recovery_preserves_caller_cancellation(settings, cancel_caller):
     async def scenario():
         entered = asyncio.Event()
         released = asyncio.Event()
-        pending = set()
 
         async def interrupt(_robot):
             entered.set()
@@ -114,21 +114,10 @@ def test_stop_recovery_preserves_caller_cancellation(cancel_caller):
             finally:
                 released.set()
 
-        def track(task):
-            pending.add(task)
-            task.add_done_callback(pending.discard)
-
-        owner = SimpleNamespace(
-            speaker_stop_unconfirmed=True,
-            session_lock=asyncio.Lock(),
-            active=None,
-            settings=SimpleNamespace(robots=[SimpleNamespace(id="r", device_id="head")]),
-            speaker=SimpleNamespace(interrupt=interrupt),
-            _unsettled_speaker_aborts=pending,
-            _has_unsettled_speaker_abort=lambda: any(not task.done() for task in pending),
-            _track_speaker_abort=track,
-        )
-        recovery = asyncio.create_task(Conversation.recover_speaker_stop(owner))
+        settings.robots[0].device_id = "head"
+        owner = Conversation(settings, SimulatedChat(), SimpleNamespace(interrupt=interrupt))
+        owner.speaker_stop_unconfirmed = True
+        recovery = asyncio.create_task(owner.recover_speaker_stop())
         try:
             await asyncio.wait_for(entered.wait(), timeout=1)
             if cancel_caller:
@@ -145,7 +134,9 @@ def test_stop_recovery_preserves_caller_cancellation(cancel_caller):
         finally:
             if not recovery.done():
                 recovery.cancel()
-            await asyncio.gather(recovery, *pending, return_exceptions=True)
+            await asyncio.gather(
+                recovery, *owner._unsettled_speaker_aborts, return_exceptions=True,
+            )
 
     asyncio.run(scenario())
 

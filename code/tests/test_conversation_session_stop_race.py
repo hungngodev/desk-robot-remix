@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from desk_robot.conversation import Conversation
+from desk_robot.simulator import SimulatedChat
 
 
 class PausedGrantSpeaker:
@@ -24,18 +25,9 @@ class PausedGrantSpeaker:
             self.released += 1
 
 
-def conversation_with(speaker):
-    conversation = Conversation.__new__(Conversation)
-    conversation.speaker = speaker
-    conversation._active = None
-    conversation._active_changed = asyncio.Event()
-    conversation.speaker_stop_unconfirmed = False
-    return conversation
-
-
-async def test_unconfirmed_stop_during_awaited_grant_refuses_talker_and_releases():
+async def test_unconfirmed_stop_during_awaited_grant_refuses_talker_and_releases(settings):
     speaker = PausedGrantSpeaker()
-    conversation = conversation_with(speaker)
+    conversation = Conversation(settings, SimulatedChat(), speaker)
     spoken = []
 
     async def try_enter():
@@ -54,9 +46,9 @@ async def test_unconfirmed_stop_during_awaited_grant_refuses_talker_and_releases
     assert conversation.speaker_stop_unconfirmed is True
 
 
-async def test_grant_without_stop_uncertainty_enters_once_and_releases():
+async def test_grant_without_stop_uncertainty_enters_once_and_releases(settings):
     speaker = PausedGrantSpeaker()
-    conversation = conversation_with(speaker)
+    conversation = Conversation(settings, SimulatedChat(), speaker)
     speaker.finish_grant.set()
     entered = 0
 
@@ -67,9 +59,9 @@ async def test_grant_without_stop_uncertainty_enters_once_and_releases():
     assert speaker.released == 1
 
 
-async def test_preexisting_stop_uncertainty_never_requests_grant():
+async def test_preexisting_stop_uncertainty_never_requests_grant(settings):
     speaker = PausedGrantSpeaker()
-    conversation = conversation_with(speaker)
+    conversation = Conversation(settings, SimulatedChat(), speaker)
     conversation.speaker_stop_unconfirmed = True
     with pytest.raises(RuntimeError, match="STOP unconfirmed"):
         async with conversation._confirmed_speaker_session([]):
@@ -90,21 +82,17 @@ class PausedRecoverySpeaker:
         await self.finish.wait()
 
 
-def recovery_conversation(speaker):
-    conversation = conversation_with(speaker)
-    conversation.active = None
-    conversation.session_lock = asyncio.Lock()
-    conversation.settings = SimpleNamespace(robots=[
-        SimpleNamespace(device_id="head-01"),
-        SimpleNamespace(device_id="head-02"),
-    ])
+def recovery_conversation(settings, speaker):
+    settings.robots[0].device_id = "head-01"
+    settings.robots[1].device_id = "head-02"
+    conversation = Conversation(settings, SimulatedChat(), speaker)
     conversation.speaker_stop_unconfirmed = True
     return conversation
 
 
-async def test_concurrent_stop_recovery_only_flushes_each_head_once():
+async def test_concurrent_stop_recovery_only_flushes_each_head_once(settings):
     speaker = PausedRecoverySpeaker()
-    conversation = recovery_conversation(speaker)
+    conversation = recovery_conversation(settings, speaker)
     first = asyncio.create_task(conversation.recover_speaker_stop())
     await asyncio.wait_for(speaker.started.wait(), timeout=1)
     second_started = asyncio.Event()
@@ -124,10 +112,10 @@ async def test_concurrent_stop_recovery_only_flushes_each_head_once():
     assert not conversation.session_lock.locked()
 
 
-async def test_stop_recovery_cannot_flush_an_owned_session(monkeypatch):
+async def test_stop_recovery_cannot_flush_an_owned_session(settings, monkeypatch):
     monkeypatch.setattr("desk_robot.conversation._CONVERSATION_STOP_TIMEOUT_S", 0.01)
     speaker = PausedRecoverySpeaker()
-    conversation = recovery_conversation(speaker)
+    conversation = recovery_conversation(settings, speaker)
     async with conversation.session_lock:
         with pytest.raises(RuntimeError, match="recovery session still active"):
             await conversation.recover_speaker_stop()
@@ -139,7 +127,7 @@ async def test_stop_recovery_cannot_flush_an_owned_session(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["legacy", "passive", "deliberate"])
 @pytest.mark.parametrize("latch", [False, True])
-async def test_proactive_grant_rechecks_unconfirmed_stop(kind, latch):
+async def test_proactive_grant_rechecks_unconfirmed_stop(settings, kind, latch):
     """The optional talker must use the same STOP fence as group speech."""
 
     class LegacySpeaker(PausedGrantSpeaker):
@@ -169,15 +157,9 @@ async def test_proactive_grant_rechecks_unconfirmed_stop(kind, latch):
             await super().say(robot, text)
 
     speaker = LegacySpeaker() if kind == "legacy" else BudgetSpeaker()
-    conversation = conversation_with(speaker)
-    conversation.settings = SimpleNamespace(
-        mode="simulation" if kind == "legacy" else "hardware",
-        pet_quiet_hours=None,
-    )
-    conversation.active = None
-    conversation.session_lock = asyncio.Lock()
-    conversation.speaker_lock = asyncio.Lock()
-    robot = SimpleNamespace(id="robot-01")
+    settings.mode = "simulation" if kind == "legacy" else "hardware"
+    conversation = Conversation(settings, SimulatedChat(), speaker)
+    robot = settings.robot("robot-01")
     pending = asyncio.create_task(conversation.say_proactive(
         robot, "A fresh observation", deliberate=kind == "deliberate",
     ))
@@ -205,7 +187,7 @@ async def test_proactive_grant_rechecks_unconfirmed_stop(kind, latch):
 
 
 async def test_unsettled_cancellation_resistant_stop_blocks_retry_and_successor(
-    monkeypatch,
+    settings, monkeypatch,
 ):
     """Detached overdue STOP must remain fenced until its task actually exits."""
     monkeypatch.setattr("desk_robot.conversation._SPEAKER_ABORT_TIMEOUT_S", 0.02)
@@ -245,14 +227,9 @@ async def test_unsettled_cancellation_resistant_stop_blocks_retry_and_successor(
             return {"device_id": robot.device_id, "interrupted": True}
 
     speaker = CancellationResistantSpeaker()
-    conversation = conversation_with(speaker)
-    conversation.active = None
-    conversation.session_lock = asyncio.Lock()
-    conversation.speaker_lock = asyncio.Lock()
-    conversation.settings = SimpleNamespace(
-        mode="hardware",
-        robots=[SimpleNamespace(id="robot-01", device_id="head-01")],
-    )
+    settings.mode = "hardware"
+    settings.robots[0].device_id = "head-01"
+    conversation = Conversation(settings, SimulatedChat(), speaker)
     conversation.speaker_stop_unconfirmed = True
 
     with pytest.raises(RuntimeError, match="STOP unconfirmed"):
@@ -291,7 +268,6 @@ async def test_real_aiohttp_delayed_interrupt_remains_fenced_until_settled(
     import httpx
     from aiohttp import web
     from desk_robot.conversation import KokoroHeadSpeaker
-    from desk_robot.simulator import SimulatedChat
 
     first_started = asyncio.Event()
     release_first = asyncio.Event()
