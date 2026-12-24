@@ -298,9 +298,10 @@ class TwoPartCameraStream(httpx.AsyncByteStream):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("awake_elapsed", [5.0, 0.45], ids=["awake", "suspend"])
 @pytest.mark.parametrize("device_kept_up", [False, True])
 async def test_late_network_camera_frame_needs_matching_source_clock_progress(
-    monkeypatch, device_kept_up,
+    monkeypatch, device_kept_up, awake_elapsed,
 ):
     """A delayed old device frame cannot get a new Mac freshness clock."""
     monkeypatch.setenv("SENSE_TEST_TOKEN", "x" * 32)
@@ -328,19 +329,26 @@ async def test_late_network_camera_frame_needs_matching_source_clock_progress(
                 token_env="SENSE_TEST_TOKEN", head_url="http://head.example",
             ), client,
         )
-        ticks = iter((100.0, 105.0))
+        ticks = iter((100.0, 100.0 + awake_elapsed))
+        continuous = iter((200.0, 205.0))
+        monkeypatch.setattr(
+            "desk_robot.transport.sleep_clock.continuous_monotonic",
+            lambda: next(continuous),
+        )
         monkeypatch.setattr(
             "desk_robot.transport.time",
             SimpleNamespace(monotonic=lambda: next(ticks)),
         )
         if device_kept_up:
             received = [when async for _, when in head.stream_frames()]
-            assert received == [100.0, 105.0]
+            assert received == [100.0, 100.0 + awake_elapsed]
             assert head._last_camera == (19, 2, 5250000)
         else:
+            received = []
             with pytest.raises(HeadError, match="Buffered stale camera frame"):
-                async for _ in head.stream_frames():
-                    pass
+                async for _, when in head.stream_frames():
+                    received.append(when)
+            assert received == [100.0]
             assert head._stream_latest is None
             assert head._stream_connected is False
 
