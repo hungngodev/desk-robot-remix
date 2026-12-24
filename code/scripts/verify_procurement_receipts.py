@@ -35,12 +35,9 @@ from procurement_release import (
 )
 from verify_playbook_receipts import (
     REPO,
-    bounded_receipt_int,
     evidence_digest_matches,
-    finite_receipt_float,
-    reject_nonfinite_receipt_value,
+    parse_ledger,
     source_unchanged_since_test,
-    strict_receipt_object,
     verified_raw_record,
     verified_regular_record_path,
 )
@@ -735,12 +732,7 @@ def verified_scoped_record(receipt: dict, sha: str, lookup, *,
             or not source_unchanged_since_test(source_revision, sha, lookup)
         ):
             return False
-        document = json.loads(
-            raw.decode("utf-8"), object_pairs_hook=strict_receipt_object,
-            parse_constant=reject_nonfinite_receipt_value,
-            parse_float=finite_receipt_float,
-            parse_int=bounded_receipt_int,
-        )
+        document = parse_ledger(raw.decode("utf-8"))
     except (ValueError, TypeError, UnicodeError, binascii.Error, RecursionError):
         return False
     rows = document.get("receipts") if type(document) is dict else None
