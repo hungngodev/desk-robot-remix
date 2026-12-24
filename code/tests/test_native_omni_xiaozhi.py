@@ -13916,6 +13916,74 @@ async def test_native_aux_tool_speech(native_sensor_speech, monkeypatch):
     assert mixed["nfc"] == {"events": 0}
 
 
+async def test_native_force_sensor_at_prompt(native_sensor_speech, monkeypatch):
+    from desk_robot.aux import validate_aux
+    from test_aux_telemetry import sample
+
+    make_session, make_http, clock, prompts = native_sensor_speech
+    question = "What is your raw belly force sensor reading?"
+
+    async def answer(text=question, *, scene_ms=244, **channels):
+        data = sample()
+        data["proximity"]["boot_id"] = 123
+        data["force"].update(boot_id=123, adc=[13579, -55], belly_valid=True,
+                             belly_seq=17, belly_age_ms=5, jaw_valid=True, jaw_age_ms=6)
+        data["force"].update(channels)
+        response = validate_aux(data, "robot-01")
+
+        async def call_aux(_conn, route, _payload):
+            assert route == "aux-status"
+            clock[:] = [64.010, 64.010]
+            return response
+
+        async def scene(_info):
+            clock[1] = 64 + (250 + scene_ms) / 1000  # Suspend during the scene fetch.
+
+        await _patch_plugins_tools(monkeypatch, call_aux)
+        clock[:] = [64.0, 64.0]
+        session = make_session()
+        session._live_transcript_enabled = True
+        assert session._queue_readonly_tool({"item_id": "F", "transcript": text})
+        facts = await session._run_readonly_batch([session._readonly_queue.get_nowait()])
+        clock[:] = [64.250, 64.250]
+        await session._speak_tool_results(make_http("Raw counts.", scene=scene), text, facts, 0, 0)
+        [fact] = prompts.pop()
+        return fact
+
+    for raw in (13579, 7777, 0):
+        fact = await answer(adc=[raw, -55], valid=False, jaw_valid=False)
+        assert fact["belly_force"] == {"raw_adc_counts": raw, "calibrated": False,
+                                       "boot_id": 123, "seq": 17, "source_age_ms": 5}
+        assert "jaw_force" not in fact and fact["physical_acceptance_verified"] is False
+
+    jaw = await answer("Read your jaw force sensor", valid=False, belly_valid=False, scene_ms=243)
+    assert jaw["jaw_force"]["raw_adc_counts"] == -55 and "belly_force" not in jaw
+    both = await answer("Read your force sensor")
+    assert both["belly_force"]["raw_adc_counts"] == 13579
+    assert both["jaw_force"] == {"available": False}  # 500 ms, belly is still 499 ms.
+    assert "available" not in both
+    expired = await answer(scene_ms=245)
+    assert expired["belly_force"] == {"available": False}
+    assert expired["sht41"]["humidity_centi"] == 4555 and "available" not in expired
+    other = await answer("What is your humidity?")
+    assert "belly_force" not in other and "jaw_force" not in other
+
+
+def test_native_force_requires_independent_unclipped_acquisition(native):
+    from desk_robot_voice_intents import requested_raw_aux_readings
+
+    force = {"boot_id": 123, "valid": True, "calibrated": False, "adc": [13579, -55],
+             "belly_valid": True, "belly_seq": 17, "belly_age_ms": 5}
+    for patch in ({"boot_id": 124}, {"boot_id": True}, {"calibrated": True},
+                  {"belly_valid": False}, {"belly_valid": 1}, {"belly_seq": 0},
+                  {"belly_age_ms": None}, {"belly_age_ms": 500}, {"adc": [13579]},
+                  {"adc": [True, 0]}, {"adc": [-32768, 0]}, {"adc": [32767, 0]}):
+        result = {"force": {**force, **patch}, "proximity": {"boot_id": 123}}
+        assert requested_raw_aux_readings("Read belly force sensor", result) == {
+            "belly_force": {"available": False},
+        }
+
+
 @pytest.fixture
 def native_nose_read(native_sensor_speech, monkeypatch):
     make_session, make_http, clock, prompts = native_sensor_speech

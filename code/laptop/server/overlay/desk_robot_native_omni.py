@@ -41,6 +41,7 @@ from desk_robot_omni_http_protocol import (
 )
 from desk_robot_voice_intents import (
     _INTENT_RULES,
+    RAW_AUX_MAX_AGE_S,
     _advice_only_request,
     _valid_intent_payload,
     _with_aux_availability,
@@ -56,8 +57,7 @@ from desk_robot_voice_intents import (
     native_tool_speech_violates_facts,
     pack_grounded_facts,
     prompt_data_json,
-    recheck_nose_reading,
-    requested_nose_reading,
+    requested_raw_aux_readings,
     routed_question_text,
     strip_expired_fuel_from_fact,
     strip_own_address_prefix,
@@ -825,7 +825,7 @@ class NativeOmniSession:
             str, tuple[str, int | None, str | None]
         ] = {}
         # Retain the exact reading with its clocks, outside prompt data. AUX
-        # fuel expiry may copy the outer fact, but keeps the nested nose object.
+        # fuel expiry may copy the outer fact, but keeps the nested readings.
         self._turn_sample_times: dict[
             tuple[int, int], dict[int, tuple[dict, tuple[float, float, float]]]
         ] = {}
@@ -2133,10 +2133,17 @@ class NativeOmniSession:
                 if not fresh:
                     fact["bmp280"] = {"available": False}
                     _with_aux_availability(fact)
-            nose = fact.get("as5600_nose")
-            if nose is not None:
-                sample = sample_times.get(id(nose))
-                recheck_nose_reading(fact, sample[1] if sample and sample[0] is nose else None)
+            raw_keys = RAW_AUX_MAX_AGE_S.keys() & fact.keys()
+            for key in raw_keys:
+                reading = fact[key]
+                sample = sample_times.get(id(reading))
+                if (sample is None or sample[0] is not reading or not fuel_sample_fresh(
+                    *sample[1], max_age_s=RAW_AUX_MAX_AGE_S[key],
+                    now_mono=now_mono, now_cont=now_cont,
+                )):
+                    fact[key] = {"available": False}
+            if raw_keys:
+                _with_aux_availability(fact)
             filtered.append(fact)
         return filtered, fresh_deadlines
 
@@ -2929,17 +2936,17 @@ class NativeOmniSession:
                                 r"\b(?:pressure|bmp280)\b", self._tool_question, re.I,
                             ):
                                 fact["bmp280"] = {"available": False}
-                            nose = requested_nose_reading(self._tool_question, result)
-                            if nose is None:
-                                continue
-                            fact["as5600_nose"] = nose
-                            if "raw" in nose:
+                            readings = requested_raw_aux_readings(self._tool_question, result)
+                            for key, reading in readings.items():
+                                fact[key] = reading
+                                if "source_age_ms" not in reading:
+                                    continue
                                 samples = self._turn_sample_times.setdefault(
                                     (epoch, request_turn), {},
                                 )
-                                samples[id(nose)] = (
-                                    nose,
-                                    (nose["source_age_ms"] / 1000, started_mono, started_cont),
+                                samples[id(reading)] = (
+                                    reading,
+                                    (reading["source_age_ms"] / 1000, started_mono, started_cont),
                                 )
                     elif route == "plan-readonly":
                         facts[index] = {

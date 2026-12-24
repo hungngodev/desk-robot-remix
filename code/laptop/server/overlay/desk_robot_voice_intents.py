@@ -300,6 +300,7 @@ def _match_latest_pickup(
 
 
 _POWER_TARGET = r"(?:battery(?: voltage| level| status)?|charge level|power level|cell voltage)"
+_FORCE_SENSOR = r"force\s+sensor"
 
 
 def aux_check_excluding_power(question: str) -> str | None:
@@ -347,7 +348,7 @@ def _match_aux_status(
             and re.search(
                 r"\b(?:your |the |current |measured |sensor )?"
                 r"(?:temperature|humidity|pressure|climate|proximity|"
-                r"paw sensor|force sensor|touch sensor|nfc|"
+                rf"paw sensor|{_FORCE_SENSOR}|touch sensor|nfc|"
                 r"sht41|bmp280|apds9960|as5600|"
                 r"magnetic angle|dock contact|sensor readings)\b",
                 polite,
@@ -898,33 +899,38 @@ def _ground_look(result: dict) -> dict | None:
 
 
 _AUX_SOURCE = "validated_wroom_raw_aux_not_calibrated"
+RAW_AUX_MAX_AGE_S = MappingProxyType({
+    "as5600_nose": 0.350, "belly_force": 0.500, "jaw_force": 0.500,
+})
 
 
 def _with_aux_availability(fact: dict) -> dict:
-    if not any(key in fact for key in (
-        "sht41", "apds9960", "fuel_gauge", "dock_pins", "nfc",
-    )) and "pressure_pa" not in fact.get("bmp280", {}):
+    if (any(key in fact for key in ("sht41", "apds9960", "fuel_gauge", "dock_pins", "nfc"))
+            or "pressure_pa" in fact.get("bmp280", {})
+            or any("source_age_ms" in fact.get(key, {}) for key in RAW_AUX_MAX_AGE_S)):
+        fact.pop("available", None)
+    else:
         fact["available"] = False
     return fact
 
 
-def requested_nose_reading(question: str, result: dict) -> dict | None:
-    """Only lane zero is the nose. Never promote wheel angles or infer travel."""
-    if not (re.search(r"\bnose\b", question, re.I)
-            and re.search(r"\b(?:as5600|magnetic angle)\b", question, re.I)):
+def _aux_boot_id(result: dict) -> int | None:
+    force, prox = result.get("force"), result.get("proximity")
+    boot = force.get("boot_id") if isinstance(force, dict) else None
+    if (not _measured(boot, 1, 0xffffffff) or not isinstance(prox, dict)
+            or not _measured(prox.get("boot_id"), boot, boot)):
         return None
+    return boot
+
+
+def _nose_reading(result: dict) -> dict:
+    """Only lane zero is the nose. Never promote wheel angles or infer travel."""
     unavailable = {"available": False}
     angles = result.get("angles")
-    if result.get("available") is False or not isinstance(angles, dict):
+    boot = _aux_boot_id(result)
+    if (result.get("available") is False or not isinstance(angles, dict)
+            or boot is None or not _measured(angles.get("boot_id"), boot, boot)):
         return unavailable
-    boot = angles.get("boot_id")
-    if not _measured(boot, 1, 0xffffffff):
-        return unavailable
-    for name in ("force", "proximity"):
-        group = result.get(name)
-        if (not isinstance(group, dict) or type(group.get("boot_id")) is not int
-                or group["boot_id"] != boot):
-            return unavailable
     present, valid = angles.get("present_mask"), angles.get("valid_mask")
     lanes = [angles.get(k) for k in ("raw", "magnet", "seq", "age_ms")]
     if (not _measured(present, 1, 7) or not _measured(valid, 1, 7)
@@ -936,6 +942,36 @@ def requested_nose_reading(question: str, result: dict) -> dict | None:
             or not _measured(seq, 1, 0xffffffff) or not _measured(age, 0, 349)):
         return unavailable
     return {"lane": 0, "raw": raw, "boot_id": boot, "seq": seq, "source_age_ms": age}
+
+
+def _force_reading(result: dict, channel: str, lane: int) -> dict:
+    boot = _aux_boot_id(result)
+    if result.get("available", True) is not True or boot is None:
+        return {"available": False}
+    force = result["force"]
+    adc = force.get("adc")
+    seq, age = force.get(f"{channel}_seq"), force.get(f"{channel}_age_ms")
+    # Composite validity requires both pads; each ADS1115 conversion has its own clock.
+    if (force.get("calibrated") is not False or force.get(f"{channel}_valid") is not True
+            or not isinstance(adc, list) or len(adc) != 2
+            or not _measured(adc[lane], -32767, 32766)
+            or not _measured(seq, 1, 0xffffffff) or not _measured(age, 0, 499)):
+        return {"available": False}
+    return {"raw_adc_counts": adc[lane], "calibrated": False,
+            "boot_id": boot, "seq": seq, "source_age_ms": age}
+
+
+def requested_raw_aux_readings(question: str, result: dict) -> dict[str, dict]:
+    readings = {}
+    if (re.search(r"\bnose\b", question, re.I)
+            and re.search(r"\b(?:as5600|magnetic angle)\b", question, re.I)):
+        readings["as5600_nose"] = _nose_reading(result)
+    if re.search(rf"\b{_FORCE_SENSOR}\b", question, re.I):
+        requested = set(re.findall(r"\b(?:belly|jaw)\b", question.casefold()))
+        for lane, channel in enumerate(("belly", "jaw")):
+            if not requested or channel in requested:
+                readings[f"{channel}_force"] = _force_reading(result, channel, lane)
+    return readings
 
 
 def _ground_aux_status(result: dict) -> dict | None:
@@ -967,11 +1003,9 @@ def _ground_aux_status(result: dict) -> dict | None:
             reading["age_ms"] = age
         observed["sht41"] = reading
     bmp = result.get("bmp280")
-    force, prox = result.get("force"), result.get("proximity")
-    boot = force.get("boot_id") if isinstance(force, dict) else None
+    prox = result.get("proximity")
     if (isinstance(bmp, dict) and bmp.get("valid") is True
-            and _measured(boot, 1, 0xffffffff) and isinstance(prox, dict)
-            and _measured(prox.get("boot_id"), boot, boot)
+            and _aux_boot_id(result) is not None
             and bmp.get("present") is True and _measured(bmp.get("chip_id"), 0x58, 0x58)
             and _measured(bmp.get("seq"), 1, 0xffffffff)
             and _measured(bmp.get("pressure_pa"), 30000, 120000)
@@ -1329,15 +1363,6 @@ def fuel_sample_fresh(
     return now_mono < started_mono + remaining and (
         started_cont is None or now_cont < started_cont + remaining
     )
-
-
-def recheck_nose_reading(fact: dict, timing: tuple[float, float, float] | None) -> None:
-    """Keep the raw count only if its original receipt survived the scene wait."""
-    if timing is not None and fuel_sample_fresh(*timing, max_age_s=0.350):
-        fact.pop("available", None)
-    else:
-        fact["as5600_nose"] = {"available": False}
-        _with_aux_availability(fact)
 
 
 def strip_expired_fuel_from_fact(fact: dict) -> dict:
