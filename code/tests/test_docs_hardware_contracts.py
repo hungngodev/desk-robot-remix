@@ -198,13 +198,14 @@ def test_side_calibration_guide_keeps_candidate_and_runtime_artifact_distinct(
     assert snippet is not None
     config = tmp_path / "code/config/local.toml"
     config.parent.mkdir(parents=True)
-    config.write_text(
+    header = (
         'mode = "simulation"\n[[robots]]\nid = "robot-01"\nname = "Pip"\n'
-        'token_env = "DESK_ROBOT_HEAD_01_TOKEN"\n' + snippet[1],
-        encoding="utf-8",
+        'token_env = "DESK_ROBOT_HEAD_01_TOKEN"\n'
     )
+    config.write_text(header + snippet[1], encoding="utf-8")
+    assert load_settings(config).robot("robot-01").side_calibration is None
+    config.write_text(header + snippet[1].removeprefix("# "), encoding="utf-8")
     robot = load_settings(config).robot("robot-01")
-    assert robot.side_interactions_qualified is False
     assert robot.side_calibration == config.parent / "local.side-range.robot-01.json"
     assert robot.side_near_threshold_mm is None
 
