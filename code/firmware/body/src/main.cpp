@@ -682,10 +682,7 @@ void process_input(HardwareSerial& stream, desk_robot::LineReceiver& receiver,
       // STOP/HALT already took effect before acknowledgement. Keep the
       // small final reply out of the normal status backlog without splicing
       // it into any JSON line that has begun transmitting.
-      const auto urgent_kind =
-          strcmp(reply, "OK halt") == 0 ? desk_robot::UrgentReplyKind::Halt :
-          strcmp(reply, "OK stop") == 0 ? desk_robot::UrgentReplyKind::Stop :
-                                          desk_robot::UrgentReplyKind::None;
+      const auto urgent_kind = desk_robot::urgent_reply_kind(reply);
       if (receiver.finalize_reply(reply, sizeof(reply))) {
         if (urgent_kind != desk_robot::UrgentReplyKind::None)
           replies.enqueue_priority_line(reply, urgent_kind);
