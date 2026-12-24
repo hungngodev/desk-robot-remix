@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import time
 import unicodedata
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -254,7 +255,9 @@ def test_spatial_recall_preserves_exact_labels_and_frame_order(settings, tmp_pat
     assert recall() == {label: 210.0, other: 210.0}
 
 
-@pytest.mark.parametrize("invalidate", ["regrant", "camera_boot", "origin"])
+@pytest.mark.parametrize(
+    "invalidate", [pytest.param(None, id="unchanged"), "regrant", "camera_boot", "origin"],
+)
 async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
     settings, tmp_path, invalidate,
 ):
@@ -264,17 +267,35 @@ async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
     memory = MemoryStore(tmp_path, [robot_id])
     spatial = SpatialRuntime(settings, memory)
     state = spatial.states[robot_id]
+    state.observations.append(ObjectEvidence(
+        robot_id, "synthetic shared key", "camera_seen", 100.0, receipt_us=110,
+        origin_id=state.origin_id, epoch=state.epoch, anchor_id=state.anchor_id,
+        calibration_id=state.calibration_id, camera_boot=state.camera_boot,
+        host_boot_id=spatial.host_boot_id, camera_grant=settings.camera_consent_generation,
+        frame_seq=5, captured_us=100, confidence=0.9,
+    ))
     entered, finish = asyncio.Event(), asyncio.Event()
+    tool_messages, sessions = [], []
 
     class Chat:
         async def proactive_decision(self, history, *, tools=None):
             if history[-1]["role"] != "tool":
                 return {"action": "inspect", "text": "", "tool": "spatial_recall"}
+            tool_messages.append(history[-1])
             entered.set()
             await finish.wait()
             return {"action": "speak", "text": "I recall a key.", "tool": "none"}
 
-    speaker = SimulatedSpeaker()
+    class SpatialRecallSpeaker(SimulatedSpeaker):
+        supports_passive_speech_budget = True
+
+        @asynccontextmanager
+        async def session(self, robots, *, passive):
+            sessions.append((tuple(robot.id for robot in robots), passive))
+            async with super().session(robots):
+                yield
+
+    speaker = SpatialRecallSpeaker()
     conversation = Conversation(settings, Chat(), speaker, memory=memory)
     pet = PetController(settings, {}, conversation, memory, SimulatedScene())
     pet.spatial = spatial
@@ -286,19 +307,41 @@ async def test_spatial_tool_permission_survives_second_model_and_audio_handoff(
         offered_at=time.monotonic(),
     ))
     try:
-        await asyncio.wait_for(entered.wait(), timeout=1)
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        message, = tool_messages
+        assert message["tool_name"] == "spatial_recall"
+        receipt = json.loads(message["content"])
+        assert receipt["robot_id"] == robot_id
+        recall = receipt["data"]["spatial_recall"]
+        assert recall["origin_id"] == state.origin_id
+        assert recall["navigation_authorized"] is False
+        sighting, = recall["sightings"]
+        assert sighting["label"] == "synthetic shared key"
+        assert sighting["frame_seq"] == 5
+        assert sighting["camera_boot"] == state.camera_boot
+        assert sighting["camera_grant"] == settings.camera_consent_generation
+
         if invalidate == "regrant":
             settings.voice_vision_tools_enabled = False
             settings.voice_vision_tools_enabled = True
         elif invalidate == "camera_boot":
             state.camera_boot += 1
-        else:
+        elif invalidate == "origin":
             state.origin_id = "new-origin"
         finish.set()
-        await asyncio.wait_for(task, timeout=1)
+        await asyncio.wait_for(task, timeout=5)
         assert pet.states[robot_id].last_error is None
-        assert speaker.spoken == []
-        assert memory.count(robot_id) == 0
+        if invalidate is None:
+            assert sessions == [((robot_id,), False)]
+            assert speaker.spoken == [(robot_id, "I recall a key.")]
+            utterance, = memory.recent(robot_id)
+            assert utterance.kind == "own_utterance"
+            assert utterance.summary == "I recall a key."
+        else:
+            assert pet.states[robot_id].last_initiative_suppression == "tool_result_superseded"
+            assert sessions == []
+            assert speaker.spoken == []
+            assert memory.count(robot_id) == 0
     finally:
         finish.set()
         await asyncio.gather(task, return_exceptions=True)
