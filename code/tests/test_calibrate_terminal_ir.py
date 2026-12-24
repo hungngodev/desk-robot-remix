@@ -7,7 +7,6 @@ import os
 import stat
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -135,6 +134,7 @@ async def fast_sleep(_seconds):
     (185, .020),  # Head age plus transport delay exceeds 200 ms.
     (76, .125),  # Exactly one millisecond beyond the inclusive boundary.
     (20, .210),  # Even a young frame expires during a long HTTP response.
+    (75, 1.125),  # 125 ms awake plus one second suspended.
 ])
 async def test_capture_rejects_http_delay_that_expires_optical_evidence(
     monkeypatch, optical_age_ms, roundtrip_s,
@@ -145,6 +145,7 @@ async def test_capture_rejects_http_delay_that_expires_optical_evidence(
     def handler(request):
         calls.append(request)
         sample = position_records()[0]["ir"].copy()
+        sample["left_seq"] = len(calls)
         sample["left_age_ms"] = optical_age_ms
         return httpx.Response(200, json=sample)
 
@@ -157,10 +158,7 @@ async def test_capture_rejects_http_delay_that_expires_optical_evidence(
 
     monkeypatch.setattr(cal.httpx, "AsyncClient", create_client)
     moments = iter((1000.0, 1000.0 + roundtrip_s))
-    # Rebind this script's clock only; do not alter asyncio's global clock.
-    monkeypatch.setattr(
-        cal, "time", SimpleNamespace(monotonic=lambda: next(moments)),
-    )
+    monkeypatch.setitem(vars(cal), "continuous_monotonic", moments.__next__)
     with pytest.raises(ValueError, match="Delayed terminal IR HTTP response"):
         await cal.capture(
             "http://localhost:8765", "S" * 40, "robot-01", "left", 20, .05,
@@ -197,7 +195,7 @@ async def test_capture_accepts_fast_delivery_inside_optical_age_budget(
         ticks[0] += 1
         return 1000.0 + index + (roundtrip_s if phase else 0.0)
 
-    monkeypatch.setattr(cal, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setitem(vars(cal), "continuous_monotonic", clock)
     rows = await cal.capture(
         "http://localhost:8765", "S" * 40, "robot-01", "left", 20, .05,
     )
