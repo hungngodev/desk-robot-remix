@@ -611,24 +611,16 @@ def main() -> None:
                 if None not in (args.jaw_open, args.jaw_closed, args.jaw_sign, args.jaw_max_delta)
                 else None
             )
-            has_dir_flags = any(
-                x is not None
-                for x in (
-                    args.dir_left_mm,
-                    args.dir_right_mm,
-                    args.dir_rear_mm,
-                    args.dir_fresh_ms,
-                )
-            )
+            direction_flags = {
+                "left_mm": args.dir_left_mm,
+                "right_mm": args.dir_right_mm,
+                "rear_mm": args.dir_rear_mm,
+                "freshness_ms": args.dir_fresh_ms,
+            }
+            overrides = {key: value for key, value in direction_flags.items() if value is not None}
             dir_limits = (
-                DirectionalClearanceLimits(
-                    left_mm=120 if args.dir_left_mm is None else args.dir_left_mm,
-                    right_mm=120 if args.dir_right_mm is None else args.dir_right_mm,
-                    rear_mm=120 if args.dir_rear_mm is None else args.dir_rear_mm,
-                    freshness_ms=120 if args.dir_fresh_ms is None else args.dir_fresh_ms,
-                )
-                if args.stage == "direction" or has_dir_flags
-                else None
+                DirectionalClearanceLimits(**overrides)
+                if args.stage == "direction" or overrides else None
             )
             print(json.dumps(
                 run_setup(
