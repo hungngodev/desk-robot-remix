@@ -805,3 +805,87 @@ def test_outage_reports_full_window_for_silent_and_leading_dropouts():
     assert cal._outage_max_seconds(middle, "hit") == 1.0
     assert cal._outage_max_seconds([], "hit") == 0.0
     assert cal._outage_max_seconds([{"stamp": 1000.0, "hit": False}], "hit") == 0.0
+
+
+def test_require_lighting_cannot_drop_untagged_reflection_hit(monkeypatch, tmp_path, capsys):
+    """Appending an untagged reflection hit must never flip clear to true under --require-lighting."""
+    rows = reflection_control(position_records(), count=20)
+    for row in rows:
+        row["ambient_condition"] = "baseline"
+    reflection_control(rows, left=True, count=1)
+
+    for required in (None, ("baseline",)):
+        result = cal.analyze(
+            rows, "robot-01", expected_dock_id=4,
+            required_lighting_conditions=required,
+        )
+        assert result["observations_total"] == 81
+        assert result["reflection_control_records"] == 21
+        assert result["reflection_control_valid_records"] == 1
+        assert result["candidate_reflection_control_clear"] is False
+        assert result["candidate_differential_signal"] is False
+        assert result["independent_fresh_minimum_met"] is False
+        assert result["by_lighting_condition"]["baseline"]["candidate_reflection_control_clear"] is True
+        assert result["physical_acceptance_pass"] is False
+        assert result["motor_authorized"] is False
+        assert result["charging_authorized"] is False
+
+    trial_file = tmp_path / "mixed_reflection.jsonl"
+    trial_file.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "calibrate_terminal_ir.py",
+            "--robot", "robot-01",
+            "--dock-id", "4",
+            "--input", str(trial_file),
+            "--require-lighting", "baseline",
+        ],
+    )
+    cal.main()
+    cli_result = json.loads(capsys.readouterr().out)
+    assert cli_result["observations_total"] == 81
+    assert cli_result["reflection_control_records"] == 21
+    assert cli_result["reflection_control_valid_records"] == 1
+    assert cli_result["candidate_reflection_control_clear"] is False
+
+
+def test_multi_lighting_cannot_drop_untagged_or_incomplete_condition_reflection_hits():
+    """Neither untagged rows nor incomplete lighting subsets may hide reflection hits."""
+    baseline = reflection_control(position_records(), count=20)
+    for row in baseline:
+        row["ambient_condition"] = "baseline"
+
+    glare = reflection_control(position_records(), count=20)
+    seq_offset_l = baseline[-1]["ir"]["left_seq"]
+    seq_offset_r = baseline[-1]["ir"]["right_seq"]
+    stamp_offset = baseline[-1]["received_monotonic"] + 1.0 - glare[0]["received_monotonic"]
+    for row in glare:
+        row["ambient_condition"] = "daylight_glare"
+        row["received_monotonic"] += stamp_offset
+        row["ir"]["left_seq"] += seq_offset_l
+        row["ir"]["right_seq"] += seq_offset_r
+
+    combined = baseline + glare
+    reflection_control(combined, right=True, count=1)
+    result = cal.analyze(combined, "robot-01", expected_dock_id=4)
+    assert result["observations_total"] == 161
+    assert result["reflection_control_records"] == 41
+    assert result["reflection_control_valid_records"] == 1
+    assert result["candidate_reflection_control_clear"] is False
+    assert result["candidate_differential_signal"] is False
+    assert result["physical_acceptance_pass"] is False
+
+    # Incomplete tagged condition with only a reflection hit still reports the hit.
+    incomplete = reflection_control(position_records(), count=20)
+    for row in incomplete:
+        row["ambient_condition"] = "baseline"
+    reflection_control(incomplete, left=True, count=1)
+    incomplete[-1]["ambient_condition"] = "daylight_glare"
+    partial = cal.analyze(incomplete, "robot-01", expected_dock_id=4)
+    assert partial["observations_total"] == 81
+    assert partial["by_lighting_condition"]["daylight_glare"]["reflection_control_records"] == 1
+    assert partial["by_lighting_condition"]["daylight_glare"]["reflection_control_valid_records"] == 1
+    assert partial["reflection_control_records"] == 21
+    assert partial["reflection_control_valid_records"] == 1
+    assert partial["candidate_reflection_control_clear"] is False
