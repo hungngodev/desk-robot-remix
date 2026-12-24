@@ -115,6 +115,7 @@ class AccessorySensors {
   std::uint32_t nfc_last_scan_at_ms_ = 0;
   Bmp280Trim bmp_trim_{};
   GestureDecoder gesture_{};
+  std::uint32_t last_gesture_poll_ms_ = 0;
   bool mux(std::uint8_t address, std::uint8_t mask);
   bool verified_mux(std::uint8_t address, std::uint8_t mask);
   void invalidate_cached();

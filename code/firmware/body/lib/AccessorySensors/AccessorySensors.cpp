@@ -201,6 +201,7 @@ bool AccessorySensors::begin(TwoWire& wire, bool (*bus_accessible)()) {
   if (!select_startup(1)) return false;
   {
     data_.proximity.present = configure_apds9960();
+    last_gesture_poll_ms_ = millis();
     data_.proximity.gesture_decoder_available = data_.proximity.present;
   }
   if (!close()) return false;
@@ -308,6 +309,11 @@ void AccessorySensors::angle(std::uint8_t index, std::uint32_t now_ms) {
 void AccessorySensors::gesture_fifo(std::uint32_t now_ms) {
   auto& p = data_.proximity;
   if (!p.gesture_decoder_available) return;
+  // FIFO records have no timestamps. Even the first GVALID after a long
+  // gap can contain a complete old wave without an overflow.
+  if (now_ms - last_gesture_poll_ms_ > GestureDecoder::kSessionLimitMs)
+    gesture_.invalidate();
+  last_gesture_poll_ms_ = now_ms;
   std::uint8_t state = 0, direction = 0;
   if (!read(0x39, 0xAF, &state, 1)) {
     gesture_.invalidate();
