@@ -346,11 +346,9 @@ async def execute_extended_proactive_tool(
 ) -> ProactiveContextReceipt:
     """Execute one non-head proactive read-only context lookup safely."""
     if tool == "memory_recall":
-        if exclude_event_id:
-            return await proactive_memory_recall_receipt(
-                owner, robot_id, query_hint, exclude_event_id=exclude_event_id,
-            )
-        return await proactive_memory_recall_receipt(owner, robot_id, query_hint)
+        return await proactive_memory_recall_receipt(
+            owner, robot_id, query_hint, exclude_event_id=exclude_event_id,
+        )
     if tool == "pickup_status":
         return proactive_pickup_status_receipt(owner, robot_id)
     if tool == "spatial_recall":
