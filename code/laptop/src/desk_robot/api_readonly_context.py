@@ -23,7 +23,11 @@ from .brain_context import (
 )
 from .config import Settings
 from .controller import OperationError
-from .sensor_event_contract import FUEL_SAMPLE_MAX_AGE_MS, fuel_sample_is_fresh
+from .sensor_event_contract import (
+    FUEL_SAMPLE_MAX_AGE_MS,
+    fuel_sample_is_fresh,
+    is_valid_fuel_measurement,
+)
 from .sleep_clock import continuous_monotonic, elapsed_with_sleep
 from .transport import HeadError
 
@@ -111,8 +115,7 @@ def register_readonly_context_routes(
                      and type(fuel_seq) is int and 0 < fuel_seq <= 0xffffffff)
         cell = power.get("cell_mv")
         soc = power.get("soc_centi")
-        if (raw_valid and (type(cell) is not int or not 2500 <= cell <= 4500
-                           or type(soc) is not int or not 0 <= soc <= 10000)):
+        if raw_valid and not is_valid_fuel_measurement(cell, soc):
             raise OperationError("Malformed WROOM auxiliary fuel gauge values")
         fuel_age_ms = power.get("fuel_age_ms")
         fresh = raw_valid and fuel_sample_is_fresh(fuel_age_ms, elapsed_ms)
