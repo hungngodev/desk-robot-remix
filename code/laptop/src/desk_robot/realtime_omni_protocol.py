@@ -247,7 +247,6 @@ class OmniDuplexWire:
         self._interrupted = False
         self._response_ids_seen: set[str] = set()
         self._retiring_targets: dict[tuple[str, int], RetiringPlaybackTarget] = {}
-        self._retiring_order: deque[tuple[str, int]] = deque()
         self._seen_listen_seqs: deque[tuple[int, int]] = deque(maxlen=128)
 
     def session_update(self) -> dict:
@@ -349,23 +348,20 @@ class OmniDuplexWire:
                 while len(self._retiring_targets) >= self.MAX_RETIRING_TARGETS:
                     oldest_finalized = next(
                         (
-                            k for k in self._retiring_order
-                            if self._retiring_targets.get(k) is not None
-                            and self._retiring_targets[k].finalized
+                            k for k, target in self._retiring_targets.items()
+                            if target.finalized
                         ),
                         None,
                     )
                     if oldest_finalized is None:
                         raise RuntimeError("Retiring playback ledger capacity exceeded")
-                    self._retiring_order.remove(oldest_finalized)
-                    self._retiring_targets.pop(oldest_finalized, None)
+                    del self._retiring_targets[oldest_finalized]
                 self._retiring_targets[key] = RetiringPlaybackTarget(
                     response_id=self.response_id,
                     generation=self.epoch,
                     generated_bytes=self.generated_bytes,
                     last_played_ms=self.played_ms,
                 )
-                self._retiring_order.append(key)
         self.epoch += 1
         self._interrupted = True
         # Both response.cancel AND output_audio_buffer.clear advance the
