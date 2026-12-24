@@ -47,6 +47,29 @@ def restore_robot_environment():
 
 
 @pytest.fixture
+def offline_git(tmp_path, monkeypatch):
+    # Do not inherit runner-specific Git configuration or allow remote protocols.
+    for key in tuple(os.environ):
+        if key.startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    home = tmp_path / "home"
+    home.mkdir()
+    config = home / ".gitconfig"
+    config.write_text(
+        '[protocol]\n\tallow = never\n'
+        '[protocol "file"]\n\tallow = always\n'
+        '[protocol "https"]\n\tallow = never\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+
+
+@pytest.fixture
 def tokens(monkeypatch):
     values = {
         "DESK_ROBOT_API_TOKEN": "a" * 40,
