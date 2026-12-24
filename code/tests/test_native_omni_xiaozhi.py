@@ -8312,8 +8312,10 @@ async def test_split_request_limit_reaches_native_update(
         ),
         multimodal=SimpleNamespace(hub=hub), conversation=dialogue,
         attention=AttentionLedger([robot]), _voice_turn_generations={robot: 1},
-        pet=SimpleNamespace(voice_monitor_ready=True,
-                            states={robot: SimpleNamespace(enabled=True, quiet=False)}),
+        pet=SimpleNamespace(
+            voice_monitor_ready=True, states={robot: SimpleNamespace(enabled=True)},
+            is_quiet=lambda _: False,
+        ),
         close=AsyncMock(),
     )
     sent = []
@@ -13798,7 +13800,8 @@ async def test_native_pressure_at_prompt(
         _voice_turn_generations={robot: 7},
         voice_events=SimpleNamespace(monitor_ready=True, _event_generation=11),
         pet=SimpleNamespace(
-            voice_monitor_ready=True, states={robot: SimpleNamespace(enabled=True, quiet=False)},
+            voice_monitor_ready=True, states={robot: SimpleNamespace(enabled=True)},
+            is_quiet=lambda _: False,
         ),
         start=AsyncMock(), close=AsyncMock(),
     )
