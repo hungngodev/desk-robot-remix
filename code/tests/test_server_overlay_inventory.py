@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,9 @@ def installer(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     overlay = tmp_path / "server/overlay"
     overlay.mkdir(parents=True)
+    policy = Path("src/desk_robot/personality_policy.py")
+    (overlay.parent.parent / policy).parent.mkdir(parents=True)
+    (overlay.parent.parent / policy).write_bytes((ROOT / "laptop" / policy).read_bytes())
     for name in (
         "desk_robot_bridge.py",
         "desk_robot_native_omni.py",
@@ -53,7 +57,10 @@ def test_required_overlay_module_cannot_silently_disappear(installer, name):
 
 
 @pytest.mark.parametrize(
-    "name", ["other.py", "nested/desk_robot_helper.py", "desk_robot_omni_wire.py"],
+    "name", [
+        "other.py", "nested/desk_robot_helper.py", "desk_robot_omni_wire.py",
+        "desk_robot_personality_policy.py",
+    ],
 )
 def test_unsupported_overlay_layout_fails_closed(installer, name):
     module, overlay = installer
@@ -64,12 +71,35 @@ def test_unsupported_overlay_layout_fails_closed(installer, name):
         module.overlay_sources()
 
 
+def test_standalone_speech_checks_humidity_against_aux_facts(installer, tmp_path, monkeypatch):
+    module, _ = installer
+    monkeypatch.setattr(module, "HERE", ROOT / "laptop/server")
+    changes = module.files(ROOT / "upstream/xiaozhi-esp32-server/main/xiaozhi-server")
+    for name, source in changes.items():
+        if name.startswith("desk_robot_"):
+            (tmp_path / name).write_text(source)
+    # No site packages: exercise the installed flat modules, not the Mac wheel.
+    subprocess.run([sys.executable, "-S", "-c", """
+from desk_robot_voice_intents import native_tool_speech_violates_facts as rejects
+facts = [{"source": "unqualified_wroom_gauge", "estimated_percent": 48, "cell_mv": 3800}]
+assert rejects("Battery 48%, humidity 48%", facts)
+assert rejects("Relative humidity is eighty-four percent", facts)
+assert rejects("84%", facts)
+assert rejects("Fully charged", facts)
+assert not rejects("48% at 3.8 V", facts)
+facts.append({"source": "validated_wroom_raw_aux_not_calibrated",
+              "sht41": {"humidity_centi": 3200}})
+assert not rejects("Battery 48%, humidity 32%", facts)
+assert not rejects("Thirty-two percent RH", facts)
+assert rejects("RH is 48%", facts)
+"""], check=True, cwd=tmp_path, env={})
+
+
 def test_generated_omni_wire_matches_mac_protocol_and_manifest(installer, tmp_path, monkeypatch):
     module, overlay = installer
     expected = (ROOT / "laptop/src/desk_robot/realtime_omni_protocol.py").read_bytes()
     # Mirror the laptop layout without editing the real canonical source.
     canonical = overlay.parent.parent / "src/desk_robot/realtime_omni_protocol.py"
-    canonical.parent.mkdir(parents=True)
     canonical.write_bytes(expected)
     # Isolate unrelated upstream anchor substitutions, not the wire generation,
     # inventory, installation, hashing or verification paths under test.
@@ -130,7 +160,6 @@ def _setup_overlay_repo(tmp_path: Path, installer, monkeypatch) -> tuple[object,
     module, overlay = installer
     expected = (ROOT / "laptop/src/desk_robot/realtime_omni_protocol.py").read_bytes()
     canonical = overlay.parent.parent / "src/desk_robot/realtime_omni_protocol.py"
-    canonical.parent.mkdir(parents=True)
     canonical.write_bytes(expected)
     monkeypatch.setattr(module, "once", lambda source, old, new: source)
     upstream = tmp_path / "upstream"
