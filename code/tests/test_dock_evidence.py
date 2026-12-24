@@ -640,11 +640,8 @@ def test_dock_inhibit_one_hot_pins_and_streak_reset(pin_name):
     ["left_seated", "right_seated", "input_good", "charge_indicated"],
 )
 async def test_mac_aux_telemetry_ingestion_inhibits_for_each_one_hot_pin(
-    tmp_path, pin_name,
+    tmp_path, fleet, pin_name,
 ):
-    from pathlib import Path
-
-    from desk_robot.config import load_settings
     from desk_robot.conversation import Conversation
     from desk_robot.memory import MemoryStore
     from desk_robot.pet import PetController, SceneChange
@@ -654,8 +651,7 @@ async def test_mac_aux_telemetry_ingestion_inhibits_for_each_one_hot_pin(
         async def compare(self, *_a, **_kw):
             return SceneChange("none", "", 0.0)
 
-    root = Path(__file__).resolve().parents[2]
-    settings = load_settings(root / "code/config/fleet.simulation.toml")
+    settings = fleet
     settings.mode = "hardware"
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
     conversation = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
