@@ -510,15 +510,6 @@ def screen(measurements: dict, *, cad: Path = CAD,
     }
 
 
-def _reject_duplicates(pairs: list[tuple[str, object]]) -> dict:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate dock-seat measurement field")
-        result[key] = value
-    return result
-
-
 def blank_template(dock_id: int, *, cad: Path = CAD,
                    contact_cad: Path = CONTACT_CAD) -> dict:
     """Create the real-source contract without fabricating any measurement."""
