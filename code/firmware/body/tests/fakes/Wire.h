@@ -473,6 +473,10 @@ class TwoWire {
       if (current_address == 0x39 && outbound.size() == 2) {
         if (outbound[0] == 0x80) apds_enable = outbound[1];
         else if (outbound[0] == 0xA3) apds_gconf2 = outbound[1];
+        else if (outbound[0] == 0xAB && (outbound[1] & 0x04U)) {
+          apds_gesture_fifo.clear();
+          apds_gesture_status = 0;
+        }
       }
       if (current_address == 0x39 && outbound.size() == 1 &&
           outbound[0] == 0xE5) {
