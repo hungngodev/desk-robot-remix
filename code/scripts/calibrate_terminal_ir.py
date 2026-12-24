@@ -258,21 +258,16 @@ def _receiver_advances(reading: dict, sequences: tuple[int, int],
 
 
 def _outage_max_seconds(samples: list[dict], key: str) -> float:
-    """Maximum elapsed monotonic gap between consecutive valid fresh detections."""
+    """Maximum elapsed monotonic gap without a valid fresh detection."""
     if not samples:
         return 0.0
     last_good = float(samples[0]["stamp"])
     worst = 0.0
-    started = False
     for sample in samples:
         stamp = float(sample["stamp"])
+        worst = max(worst, stamp - last_good)
         if sample[key]:
-            if started:
-                worst = max(worst, stamp - last_good)
             last_good = stamp
-            started = True
-        elif started:
-            worst = max(worst, stamp - last_good)
     return round(worst, 3)
 
 
