@@ -782,3 +782,26 @@ def test_lighting_conditions_are_analyzed_separately_not_pooled():
     ] is False
     assert pooled["candidate_differential_signal"] is False
     assert pooled["physical_acceptance_pass"] is False
+
+
+def test_outage_reports_full_window_for_silent_and_leading_dropouts():
+    """Silent and leading-dropout receivers must report full elapsed outage, not 0 s."""
+    result = cal.analyze(position_records(), "robot-01")
+    positions = result["positions"]
+    assert positions["left"]["longest_left_outage_s"] == 0.25
+    assert positions["left"]["longest_right_outage_s"] == 4.75
+    assert positions["center"]["longest_left_outage_s"] == 0.25
+    assert positions["center"]["longest_right_outage_s"] == 0.25
+    assert positions["right"]["longest_left_outage_s"] == 4.75
+    assert positions["right"]["longest_right_outage_s"] == 0.25
+
+    # Leading, trailing, and middle outages over the same 20-sample 4.75 s window.
+    stamps = [1000.0 + 0.25 * i for i in range(20)]
+    leading = [{"stamp": t, "hit": i == 19} for i, t in enumerate(stamps)]
+    trailing = [{"stamp": t, "hit": i == 0} for i, t in enumerate(stamps)]
+    middle = [{"stamp": t, "hit": i not in (1, 2, 3)} for i, t in enumerate(stamps)]
+    assert cal._outage_max_seconds(leading, "hit") == 4.75
+    assert cal._outage_max_seconds(trailing, "hit") == 4.75
+    assert cal._outage_max_seconds(middle, "hit") == 1.0
+    assert cal._outage_max_seconds([], "hit") == 0.0
+    assert cal._outage_max_seconds([{"stamp": 1000.0, "hit": False}], "hit") == 0.0
