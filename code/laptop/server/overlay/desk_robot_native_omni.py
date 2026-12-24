@@ -747,7 +747,6 @@ class NativeOmniSession:
         # Revoking a fact also invalidates the native model session history.
         self._private_memory_generation: int | None = None
         self._live_transcript_enabled = False
-        self._base_instructions = self.wire.instructions
         self._voice_persona = "a curious desk pet"
         self._context_instructions = self.wire.instructions
         self._context_pending: str | None = None
@@ -1319,7 +1318,6 @@ class NativeOmniSession:
                         and 1 <= len(instructions) <= 2000
                         and data.get("model_can_arm_motors") is False):
                     self.wire.instructions = instructions
-                    self._base_instructions = instructions
                     # This trusted operator configured style is separate
                     # from memory episodes in the long startup instructions.
                     persona = data.get("persona")
@@ -1827,7 +1825,7 @@ class NativeOmniSession:
                     continue
                 live = " ".join(data["model_context"].split())
                 activity = " ".join(data.get("active_activity", "").split())
-                instructions = self._base_instructions
+                instructions = self.wire.instructions
                 if live or activity:
                     # An actual ongoing Coordinator job can outlast the
                     # eight-second sensor cue window. Keep its status
@@ -1837,7 +1835,7 @@ class NativeOmniSession:
                     # Never cut an escaped JSON value or promote raw evidence
                     # into a new instruction or chat-template delimiter.
                     instructions = append_prompt_data(
-                        self._base_instructions[:1500],
+                        self.wire.instructions[:1500],
                         "\nCurrent Mac activity, read-only context; "
                         "not movement authorization or verified motion (JSON): ",
                         activity, limit=2000,
