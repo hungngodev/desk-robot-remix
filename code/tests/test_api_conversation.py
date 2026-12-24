@@ -963,29 +963,23 @@ async def test_group_peer_memory_revoked_inside_sqlite_write_is_compensated(
             settings.fleet_text_sharing_enabled = False
         return inserted
 
-    import desk_robot.conversation as conversation_module
-
-    orig_wait = asyncio.wait
-
-    async def wait_for_peer(fs, *args, timeout=None, **kwargs):
-        # Keep the SQLite worker joined under CI disk jitter so turn 2 cannot
-        # race ahead of turn 1's in-write revocation.
-        return await orig_wait(
-            fs, *args, timeout=5.0 if timeout == 0.2 else timeout, **kwargs,
-        )
-
-    monkeypatch.setattr(
-        conversation_module, "asyncio",
-        SimpleNamespace(**dict(vars(asyncio), wait=wait_for_peer)),
-    )
     monkeypatch.setattr(memory, "remember", revoke_during_peer_write)
     speaker = SimulatedSpeaker()
     conversation = Conversation(
         settings, SimulatedChat(), speaker, memory=memory,
     )
+    persist = conversation._persist_spoken_turn
+
+    async def persist_and_drain(*args, **kwargs):
+        await persist(*args, **kwargs)
+        # Optional writes can outlive the turn. Finish the in-write revocation
+        # before the conversation checks consent for the next turn.
+        await conversation.memory_admission.drain()
+
+    monkeypatch.setattr(conversation, "_persist_spoken_turn", persist_and_drain)
     with pytest.raises(RuntimeError, match="Group conversation consent revoked"):
         await conversation.run(ids, "A simple pet greeting", 2)
-    await conversation.memory_admission.drain()
+    assert [robot_id for robot_id, _ in speaker.spoken] == ["robot-01"]
     assert len(peer_writes) == 1
     assert peer_writes[0][0] == "robot-02"
     assert peer_writes[0][2] is True
