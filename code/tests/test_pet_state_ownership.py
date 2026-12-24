@@ -266,6 +266,54 @@ async def test_native_pet_speech_policy_reads_immutable_pet_states_mapping(
         await pet.close()
 
 
+@pytest.mark.parametrize("route", ["omni-context", "interaction-context"])
+def test_native_policy_honors_per_robot_timed_quiet_until_expiry(
+    route, tmp_path, tokens, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from desk_robot.api import create_app
+    from desk_robot.multimodal import CameraFrameHub
+    from fastapi.testclient import TestClient
+
+    pet = _controller(tmp_path)
+    settings = pet.settings
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    pet.set_voice_monitor_ready(True)
+    robot, peer = settings.robots[:2]
+    pet.states[robot.id].enabled = pet.states[peer.id].enabled = True
+    runtime = SimpleNamespace(
+        pet=pet, conversation=pet.conversation, close=pet.close,
+        coordinator=SimpleNamespace(robot=settings.robot, host_stop_state=lambda _: {}),
+        multimodal=SimpleNamespace(hub=CameraFrameHub(list(pet.states))),
+    )
+    now = 1_800_000_000.0
+    monkeypatch.setattr("desk_robot.conversation.time.time", lambda: now)
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    with TestClient(create_app(settings, runtime), headers=headers) as client:
+        def quiet(robot_id):
+            response = client.get(f"/v1/pet/{robot_id}/{route}")
+            assert response.status_code == 200
+            policy = response.json()
+            assert policy["pet_autonomy_enabled"] is True
+            return policy["pet_quiet"]
+
+        assert quiet(robot.id) is False
+        result = client.post(f"/v1/pet/{robot.id}/timed-quiet", json={"duration_s": 300})
+        assert result.status_code == 200
+        now += 299
+        assert pet.is_quiet(robot.id) is True
+        assert pet.state_snapshot(robot.id).quiet is False
+        assert quiet(robot.id) is True
+        assert quiet(peer.id) is False
+        now += 1
+        assert quiet(robot.id) is False
+
+        monkeypatch.setattr("desk_robot.pet.quiet_hours_active", lambda _: True)
+        assert quiet(robot.id) is True
+
+
 async def test_boot_epoch_cap_fails_closed_at_128_and_resets_on_pause(tmp_path):
     """Retired WROOM boot epochs fail closed at 128 per pet/channel and reset cleanly on pause."""
     from desk_robot.pet import _admit_boot_epoch
