@@ -205,6 +205,23 @@ def test_sleep_clock_require_continuous_fails_when_suspend_clock_missing(monkeyp
     assert reason2 == "suspend_clock_unavailable"
 
 
+def test_clock_stamp_elapsed_since():
+    start = sleep_clock.ClockStamp(awake_s=10.0, continuous_s=100.0)
+    with pytest.raises(AttributeError):
+        start.awake_s = 11.0  # type: ignore[misc]
+
+    assert sleep_clock.ClockStamp(12.0, 118.0).elapsed_since(start) == (18.0, None)
+    assert sleep_clock.ClockStamp(12.0, None).elapsed_since(
+        sleep_clock.ClockStamp(10.0, None),
+    ) == (2.0, None)
+    assert sleep_clock.ClockStamp(9.0, 118.0).elapsed_since(start) == (
+        None, "regressed_monotonic_clock",
+    )
+    assert sleep_clock.ClockStamp(12.0, 99.0).elapsed_since(start) == (
+        None, "regressed_continuous_clock",
+    )
+
+
 def test_attention_ledger_expires_windows_across_suspend(monkeypatch):
     mono_now = 100.0
     monkeypatch.setattr("desk_robot.attention.time.monotonic", lambda: mono_now)

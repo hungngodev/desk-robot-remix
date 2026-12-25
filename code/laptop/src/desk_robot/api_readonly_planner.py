@@ -24,7 +24,7 @@ from .brain_context import (
 from .config import Settings
 from .controller import OperationError
 from .json_strict import loads_strict
-from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
+from .sleep_clock import ClockStamp, continuous_monotonic
 
 
 class ReadonlyPlanRequest(BaseModel):
@@ -553,14 +553,16 @@ def _revalidate_context(
             and settings.room_station_consent_generation != snapshot.room_consent_generation):
         raise HTTPException(409, "Room station grant changed during planning")
     if snapshot.room_context_used and snapshot.room_received_at is not None:
-        elapsed, reason = validate_elapsed_with_sleep(
-            snapshot.room_received_at,
-            snapshot.room_received_continuous_at,
-            now_monotonic=time.monotonic(),
-            now_continuous=continuous_monotonic()
-            if snapshot.room_received_continuous_at is not None
+        room_start = ClockStamp(
+            snapshot.room_received_at, snapshot.room_received_continuous_at,
+        )
+        now_stamp = ClockStamp(
+            time.monotonic(),
+            continuous_monotonic()
+            if room_start.continuous_s is not None
             else None,
         )
+        elapsed, reason = now_stamp.elapsed_since(room_start)
         if reason is not None or elapsed is None or elapsed > 12:
             raise HTTPException(409, "Room station evidence expired during planning")
     if snapshot.room_context_used and snapshot.room_connection_epoch is not None:
