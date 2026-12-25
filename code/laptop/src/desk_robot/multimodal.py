@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 from .brain_context import requested_tool_kinds
 from .config import quiet_hours_active
 from .cue_ranking import rank_cues
+from .observation_policy import receipt_age_is_current
 from .operations import bounded_head_reply as _bounded_head_reply
 from .room_station import (
     ROOM_OBSERVATION_SOURCE,
@@ -82,26 +83,6 @@ TEMPORAL_WORDS = re.compile(
 
 # Shared finite-number admission contract across sensor and host timestamps.
 _finite = is_finite_number
-
-
-def _frame_is_fresh(
-    received_at: float,
-    now: float,
-    max_age: float,
-    *,
-    received_continuous_at: float | None = None,
-    now_continuous: float | None = None,
-) -> bool:
-    """Compare Mac receipt age across awake and suspend clocks, never device exposure."""
-    if not is_valid_clock_sample(max_age):
-        return False
-    elapsed, reason = validate_elapsed_with_sleep(
-        received_at,
-        received_continuous_at,
-        now_monotonic=now,
-        now_continuous=now_continuous,
-    )
-    return reason is None and elapsed is not None and elapsed <= float(max_age)
 
 
 def _room_receipt_age(
@@ -774,10 +755,10 @@ class CameraFrameHub:
         cont_now = continuous_monotonic() if now_continuous is None else now_continuous
         fresh = [
             item for item in self.frames[robot_id]
-            if _frame_is_fresh(
-                item.received_at,
-                now,
-                _VISUAL_FRAME_MAX_AGE_S,
+            if receipt_age_is_current(
+                received_at=item.received_at,
+                now=now,
+                max_age=_VISUAL_FRAME_MAX_AGE_S,
                 received_continuous_at=getattr(item, "received_continuous_at", None),
                 now_continuous=cont_now,
             )
@@ -1766,10 +1747,10 @@ class MultimodalOrchestrator:
             if (
                 frame is not None
                 and frame.received_at > last_delivered
-                and _frame_is_fresh(
-                    frame.received_at,
-                    time.monotonic(),
-                    1.0,
+                and receipt_age_is_current(
+                    received_at=frame.received_at,
+                    now=time.monotonic(),
+                    max_age=1.0,
                     received_continuous_at=getattr(
                         frame, "received_continuous_at", None,
                     ),
@@ -1947,8 +1928,8 @@ class MultimodalOrchestrator:
                         # Validate before storing the sampler cursor: a future
                         # timestamp would otherwise suppress every later real
                         # frame, while NaN would disable cadence filtering.
-                        if (not _frame_is_fresh(
-                            received, now, _VISUAL_FRAME_MAX_AGE_S,
+                        if (not receipt_age_is_current(
+                            received_at=received, now=now, max_age=_VISUAL_FRAME_MAX_AGE_S,
                             received_continuous_at=received_cont,
                             now_continuous=received_cont,
                         )
@@ -2023,8 +2004,8 @@ class MultimodalOrchestrator:
                         # frame's one-second live-video freshness window.
                         # Do not revive an obsolete scene, even if its receipt
                         # was valid before the asynchronous decode began.
-                        if not _frame_is_fresh(
-                            received, time.monotonic(), 1.0,
+                        if not receipt_age_is_current(
+                            received_at=received, now=time.monotonic(), max_age=1.0,
                             received_continuous_at=received_cont,
                             now_continuous=continuous_monotonic(),
                         ):
@@ -2603,8 +2584,8 @@ class MultimodalOrchestrator:
                     now = time.monotonic()
                     now_cont = continuous_monotonic()
                     if (frame.source in ("speech", "voice_question")
-                            and _frame_is_fresh(
-                                frame.received_at, now, reuse_if_recent_s,
+                            and receipt_age_is_current(
+                                received_at=frame.received_at, now=now, max_age=reuse_if_recent_s,
                                 received_continuous_at=getattr(
                                     frame, "received_continuous_at", None
                                 ),
@@ -2650,8 +2631,8 @@ class MultimodalOrchestrator:
                         raise RuntimeError(
                             "Human speech preempts autonomous camera preprocessing"
                         )
-                    if not _frame_is_fresh(
-                        received, time.monotonic(), 1.0,
+                    if not receipt_age_is_current(
+                        received_at=received, now=time.monotonic(), max_age=1.0,
                         received_continuous_at=received_cont,
                         now_continuous=continuous_monotonic(),
                     ):
@@ -2759,8 +2740,8 @@ class MultimodalOrchestrator:
             (wall_clock() if callable(wall_clock) else None)
             if received_wall_at is None else received_wall_at
         )
-        if not _frame_is_fresh(
-            now, time.monotonic(), 1.0,
+        if not receipt_age_is_current(
+            received_at=now, now=time.monotonic(), max_age=1.0,
             received_continuous_at=now_cont,
             now_continuous=continuous_monotonic(),
         ):
@@ -2793,8 +2774,8 @@ class MultimodalOrchestrator:
         ):
             # An old JPEG cannot enter the regranted scene after Pillow.
             return
-        if not _frame_is_fresh(
-            now, time.monotonic(), 1.0,
+        if not receipt_age_is_current(
+            received_at=now, now=time.monotonic(), max_age=1.0,
             received_continuous_at=now_cont,
             now_continuous=continuous_monotonic(),
         ):
@@ -2890,8 +2871,8 @@ class MultimodalOrchestrator:
         self._sync_camera_boot(robot_id)
         last = self.hub.frames[robot_id]
         if (not last
-                or not _frame_is_fresh(
-                    last[-1].received_at, time.monotonic(), 0.6,
+                or not receipt_age_is_current(
+                    received_at=last[-1].received_at, now=time.monotonic(), max_age=0.6,
                     received_continuous_at=getattr(
                         last[-1], "received_continuous_at", None
                     ),
@@ -2919,10 +2900,10 @@ class MultimodalOrchestrator:
     ) -> bool:
         cont_now = continuous_monotonic() if now_continuous is None else now_continuous
         return all(
-            _frame_is_fresh(
-                frame.received_at,
-                now,
-                _VISUAL_FRAME_MAX_AGE_S,
+            receipt_age_is_current(
+                received_at=frame.received_at,
+                now=now,
+                max_age=_VISUAL_FRAME_MAX_AGE_S,
                 received_continuous_at=getattr(frame, "received_continuous_at", None),
                 now_continuous=cont_now,
             )
