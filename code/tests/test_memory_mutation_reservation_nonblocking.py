@@ -2,8 +2,8 @@
 
 import asyncio
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event, get_ident
 
 import httpx
 import pytest
@@ -49,12 +49,19 @@ def test_operator_memory_reservation_does_not_block_mac_event_loop(
         original_mutate = getattr(memory, mutate_name)
         reserved = Event()
         reserve_release = Event()
-        started = Event()
+        phase_started: Future[int] = Future()
+        phase_finished = Event()
+
+        def run_observed_sql(operation, *args, **kwargs):
+            phase_started.set_result(get_ident())
+            try:
+                return operation(*args, **kwargs)
+            finally:
+                phase_finished.set()
 
         def observed_reserve(*args, **kwargs):
             if phase == "reserve":
-                started.set()
-                return original_reserve(*args, **kwargs)
+                return run_observed_sql(original_reserve, *args, **kwargs)
             generation = original_reserve(*args, **kwargs)
             reserved.set()
             assert reserve_release.wait(timeout=8), "Test did not acquire SQLite lock for mutation phase"
@@ -62,7 +69,7 @@ def test_operator_memory_reservation_does_not_block_mac_event_loop(
 
         def observed_mutate(*args, **kwargs):
             if phase == "mutate":
-                started.set()
+                return run_observed_sql(original_mutate, *args, **kwargs)
             return original_mutate(*args, **kwargs)
 
         monkeypatch.setattr(memory, reserve_name, observed_reserve)
@@ -70,6 +77,7 @@ def test_operator_memory_reservation_does_not_block_mac_event_loop(
         # Obtain the real ASGI loop BEFORE blocking its SQLite writer.
         # A status callback can stand in for any urgent VAD/STOP callback.
         loop = client.portal.call(asyncio.get_running_loop)
+        loop_thread = client.portal.call(get_ident)
         conn = sqlite3.connect(memory.root / "robot-01.sqlite3")
         try:
             if phase == "reserve":
@@ -95,13 +103,17 @@ def test_operator_memory_reservation_does_not_block_mac_event_loop(
                         assert reserved.wait(timeout=8), "Reservation never committed"
                         conn.execute("BEGIN IMMEDIATE")
                         reserve_release.set()
-                    assert started.wait(timeout=8), f"{phase} SQLite phase never began"
-                    # Original inline BEGIN IMMEDIATE blocks the Mac loop for
-                    # the 3s SQLite busy timeout. The threaded owner does not.
-                    tick = Event()
-                    loop.call_soon_threadsafe(tick.set)
-                    assert tick.wait(timeout=0.5), (
-                        f"SQLite {phase} blocked urgent event-loop work"
+                    assert phase_started.result(timeout=8) != loop_thread, (
+                        f"SQLite {phase} ran on the Mac event loop"
+                    )
+                    # Compare ordering while the real write lock is held.
+                    # The timeout bounds a stuck test, not callback latency.
+                    tick: Future[bool] = Future()
+                    loop.call_soon_threadsafe(
+                        lambda: tick.set_result(not phase_finished.is_set())
+                    )
+                    assert tick.result(timeout=8), (
+                        f"SQLite {phase} finished before the event-loop callback"
                     )
                     assert not pending.done(), (
                         f"HTTP request returned while SQLite write lock held during {phase}"
