@@ -7,6 +7,13 @@
 namespace desk_robot {
 enum class UrgentReplyKind : std::uint8_t { None = 0, Stop = 1, Halt = 2 };
 
+// Classify the plain receipt before transport framing adds its transaction ID.
+inline UrgentReplyKind urgent_reply_kind(const char* line) noexcept {
+  if (std::strcmp(line, "OK stop") == 0) return UrgentReplyKind::Stop;
+  if (std::strcmp(line, "OK halt") == 0) return UrgentReplyKind::Halt;
+  return UrgentReplyKind::None;
+}
+
 // Complete normal replies are buffered without heap allocation. A separate
 // pair of small urgent reply slots protects STOP/HALT acknowledgement from
 // saturated status JSON, without ever preempting a partially sent frame.
@@ -41,7 +48,7 @@ class ReplyTxQueue {
       ++dropped_;
       return false;
     }
-    const UrgentReplyKind resolved_kind = resolve_urgent_kind(line, kind);
+    const auto resolved_kind = kind == UrgentReplyKind::None ? urgent_reply_kind(line) : kind;
     std::size_t slot = (priority_start_ + priority_count_) % kPrioritySlots;
     if (priority_count_ == kPrioritySlots) {
       // Preserve the oldest receipt (possibly already on the wire). A
@@ -123,13 +130,6 @@ class ReplyTxQueue {
  private:
   static constexpr std::size_t kPrioritySlots = 2;
   static constexpr std::size_t kPriorityLineCapacity = 64;
-  static UrgentReplyKind resolve_urgent_kind(const char* line,
-                                               UrgentReplyKind explicit_kind) noexcept {
-    if (explicit_kind != UrgentReplyKind::None) return explicit_kind;
-    if (std::strcmp(line, "OK stop") == 0) return UrgentReplyKind::Stop;
-    if (std::strcmp(line, "OK halt") == 0) return UrgentReplyKind::Halt;
-    return UrgentReplyKind::None;
-  }
   bool replaceable_duplicate(UrgentReplyKind incoming_kind,
                              std::size_t tail) const noexcept {
     if (incoming_kind == UrgentReplyKind::None) return false;

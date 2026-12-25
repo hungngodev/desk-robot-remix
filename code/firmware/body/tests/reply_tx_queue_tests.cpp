@@ -233,6 +233,12 @@ void test_minimum_capacity_and_overreported_writes() {
 }
 
 int main() {
+  using desk_robot::UrgentReplyKind;
+  using desk_robot::urgent_reply_kind;
+  CHECK(urgent_reply_kind("OK stop") == UrgentReplyKind::Stop);
+  CHECK(urgent_reply_kind("OK halt") == UrgentReplyKind::Halt);
+  for (const char* other : {"OK rearm", "OK stop ", "ERR halt", "@1:OK stop*1A"})
+    CHECK(urgent_reply_kind(other) == UrgentReplyKind::None);
   test_minimum_capacity_and_overreported_writes();
   test_drain_integer_boundaries();
   test_urgent_under_sustained_ring_pressure();
