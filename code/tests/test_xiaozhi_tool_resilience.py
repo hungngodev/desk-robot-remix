@@ -367,73 +367,79 @@ async def test_five_registered_heads_get_only_their_own_raw_power_gauge(
     assert all(item["charging_verified"] is False for item in results)
 
 
-async def test_one_human_cancels_only_own_visual_tool_not_four_other_pets(
+async def test_human_speech_cancels_own_look_without_aborting_four_peer_status_reads(
     bridge_tools, monkeypatch,
 ):
     import asyncio
 
-    bridge = bridge_tools.bridge
-    heads = {
-        f"mac-head-{i:02d}": SimpleNamespace(device_id=f"mac-head-{i:02d}")
-        for i in range(1, 6)
-    }
-    bridge.connections.clear()
-    bridge.connections.update(heads)
-    def resolve(device):
-        return (
-            "robot-" + device.rsplit("-", 1)[-1] if device in heads else None
-        )
-    bridge.robot_for_device = resolve
-    bridge_tools.robot_for_device = resolve
-    bridge.voice_turn_generation = {device: 3 for device in heads}
-    cancelled = {device: asyncio.Event() for device in heads}
-    bridge.tool_turn_cancel_event = lambda device: cancelled[device]
-    held, aborted = asyncio.Event(), asyncio.Event()
+    # Use the real connection registry and speech edge; only HTTP is simulated.
+    monkeypatch.syspath_prepend(str(Path(bridge_tools.__file__).parent))
+    monkeypatch.delitem(sys.modules, "desk_robot_bridge")
+    monkeypatch.setitem(sys.modules, "desk_robot_native_omni", None)
+    import desk_robot_bridge as bridge
+
+    bridge_tools.bridge = bridge
+    bridge_tools.connections = bridge.connections
+    bridge_tools.robot_for_device = bridge.robot_for_device
+    devices = {f"robot-{i:02d}": f"mac-head-{i:02d}" for i in range(1, 6)}
+    monkeypatch.setenv("DESK_ROBOT_DEVICE_MAP", json.dumps(devices))
+    heads = {robot: SimpleNamespace(device_id=device) for robot, device in devices.items()}
+    for head in heads.values():
+        bridge.register(head)
+
+    all_entered, look_cancelled, release_status = (
+        asyncio.Event(), asyncio.Event(), asyncio.Event()
+    )
+    requested = set()
     original = httpx.AsyncClient
 
     async def handler(request):
         robot = request.url.path.split("/")[3]
+        assert request.headers["x-desk-robot-tool-receipt-device"] == devices[robot]
+        assert robot not in requested  # No duplicate or retry.
+        requested.add(robot)
+        if len(requested) == len(heads):
+            all_entered.set()
         if robot == "robot-01":
-            held.set()
+            assert (request.method, request.url.path) == ("POST", "/v1/pet/robot-01/look")
+            assert json.loads(request.content) == {"question": "What moved?"}
             try:
-                await asyncio.Event().wait()
-            finally:
-                aborted.set()
-        return httpx.Response(200, json={
-            "robot_id": robot,
-            "backend": "stepper_28byj48",
-            "armed": False,
-        })
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                look_cancelled.set()
+                raise
+        assert (request.method, request.url.path) == ("GET", f"/v1/robots/{robot}/status")
+        await release_status.wait()
+        return httpx.Response(200, json={"robot_id": robot, "armed": False})
 
     def client_factory(*args, **kwargs):
         return original(*args, transport=httpx.MockTransport(handler), **kwargs)
 
     monkeypatch.setattr(bridge_tools.httpx, "AsyncClient", client_factory)
-    tasks = {
-        device: asyncio.create_task(bridge_tools.call(head, "status"))
-        for device, head in heads.items()
-    }
+    first, *peers = heads
+    own = asyncio.create_task(bridge_tools.desk_robot_look(heads[first], "What moved?"))
+    statuses = [
+        asyncio.create_task(bridge_tools.call(heads[robot], "status")) for robot in peers
+    ]
     try:
-        await asyncio.wait_for(held.wait(), timeout=1)
-        completed = await asyncio.wait_for(
-            asyncio.gather(*(task for device, task in tasks.items()
-                             if device != "mac-head-01")), timeout=1
-        )
-        assert {result["robot_id"] for result in completed} == {
-            f"robot-{i:02d}" for i in range(2, 6)
-        }
-        bridge.voice_turn_generation["mac-head-01"] += 1
-        cancelled["mac-head-01"].set()
-        rejected = await asyncio.wait_for(tasks["mac-head-01"], timeout=1)
-        assert "superseded" in rejected["error"]
-        assert aborted.is_set()
-        assert all(not cancelled[device].is_set()
-                   for device in heads if device != "mac-head-01")
+        await asyncio.wait_for(all_entered.wait(), timeout=2)
+        assert requested == set(heads)
+        assert bridge.record_human_voice(heads[first], "speech_start")
+        retired = await asyncio.wait_for(own, timeout=2)
+        assert look_cancelled.is_set()
+        assert retired.action == bridge_tools.Action.NONE
+        assert retired.result is None
+        assert retired.response is None
+        assert all(not task.done() for task in statuses)
+
+        release_status.set()
+        completed = await asyncio.wait_for(asyncio.gather(*statuses), timeout=2)
+        assert completed == [{"robot_id": robot, "armed": False} for robot in peers]
     finally:
-        for task in tasks.values():
+        for task in [own, *statuses]:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        await asyncio.gather(own, *statuses, return_exceptions=True)
 
 
 @pytest.mark.parametrize("planned_route,accepted", [
