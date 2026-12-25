@@ -11,6 +11,7 @@ import sys
 from datetime import date
 from pathlib import Path
 
+from _cli_common import ROBOT_ID_RE
 from desk_robot.json_strict import make_finite_float_parser
 from physical_trial_ledger import is_canonical_id, is_placeholder_label
 
@@ -21,8 +22,6 @@ from physical_trial_ledger import is_canonical_id, is_placeholder_label
 MAX_A5_MASS_G = 250.0
 MAX_A5_LIFT_MM = 150.0
 MAX_A5_HOLD_SECONDS = 300.0
-
-_ROBOT_ID_RE = re.compile(r"[a-zA-Z0-9_-]{1,40}")
 
 
 def _finite_measurement(row, field, *, positive=False, max_value=None):
@@ -204,7 +203,7 @@ def summarize(
     # certify a physical gripper as a configured robot or silently discard
     # a failed attempt from that robot's population.
     def valid_robot_id(value: object) -> bool:
-        return type(value) is str and _ROBOT_ID_RE.fullmatch(value) is not None
+        return type(value) is str and ROBOT_ID_RE.fullmatch(value) is not None
 
     if not valid_robot_id(robot_id) or any(
         not valid_robot_id(row.get("robot_id")) for row in rows

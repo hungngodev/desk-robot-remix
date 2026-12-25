@@ -8,6 +8,7 @@ import re
 from datetime import date
 from pathlib import Path
 
+from _cli_common import ROBOT_ID_RE
 from desk_robot.json_strict import (
     loads_strict,
     make_finite_float_parser,
@@ -25,7 +26,6 @@ NONPHYSICAL = re.compile(
     r"\b(?:simulated|simulation|simulator|synthetic|mock|dry ?runs?|test fixture|test image|"
     r"not (?:a )?(?:real|physical) trial)\b", re.IGNORECASE,
 )
-_ROBOT_ID_RE = re.compile(r"[a-zA-Z0-9_-]{1,40}")
 _CANONICAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 _SHA64_RE = re.compile(r"[0-9a-f]{64}")
@@ -138,7 +138,7 @@ def load_current_run_selector(
         raise ValueError("Current-run selector schema_version must be integer 1")
     if (
         type(data["robot_id"]) is not str
-        or _ROBOT_ID_RE.fullmatch(data["robot_id"]) is None
+        or ROBOT_ID_RE.fullmatch(data["robot_id"]) is None
         or data["robot_id"] != robot_id
     ):
         raise ValueError("Current-run selector robot_id disagrees with requested robot")

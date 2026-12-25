@@ -29,10 +29,11 @@ def _anchored_spatial() -> dict:
     }
 
 
+@pytest.mark.parametrize("mode", ["hardware", "simulation"])
 @pytest.mark.parametrize("setup", [{}, {"dock_setup_blockers": None}])
-def test_hardware_readiness_requires_dock_setup_evidence(setup):
+def test_hardware_readiness_requires_dock_setup_evidence(mode, setup):
     with pytest.raises(TypeError):
-        derive_capability_readiness(_hardware_ready_body(), **setup)
+        derive_capability_readiness(_hardware_ready_body(), mode=mode, **setup)
 
 
 def test_hardware_all_capabilities_ready_when_observed_healthy():
