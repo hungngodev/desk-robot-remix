@@ -522,7 +522,8 @@ async def capture(base_url: str, token: str, robot_id: str,
             )
             reading = _validate_trial_ir(payload, robot_id, expected_dock_id)
             roundtrip_ms = (received_at - request_started) * 1000.0
-            if (not math.isfinite(roundtrip_ms) or roundtrip_ms < 0
+            # A negative reflection control has no valid receiver age to check.
+            if (not dock_age_is_fresh(roundtrip_ms, DOCK_OBSERVATION_MAX_AGE_MS)
                     or any(
                         reading[f"{side}_valid"]
                         and not dock_age_is_fresh(

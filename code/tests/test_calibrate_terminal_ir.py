@@ -556,6 +556,34 @@ def reflection_control(rows, *, left=False, right=False, count=20):
     return rows
 
 
+@pytest.mark.parametrize("last_delay", [.125, .200, .201, 1.125])
+async def test_reflection_control_requires_fresh_negative_delivery(monkeypatch, last_delay):
+    negative = reflection_control(position_records(), count=1)[-1]["ir"]
+    calls = 0
+    now = 2048.0
+
+    async def get(_client, url):
+        nonlocal calls, now
+        calls += 1
+        now += last_delay if calls == 20 else .125
+        return httpx.Response(200, json=negative, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(cal.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(cal.httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(cal, "continuous_monotonic", lambda: now)
+    trial = cal.capture(
+        "http://localhost:8765", "S" * 40, "robot-01", "reflection_only", 20, .05,
+    )
+    if last_delay > .2:
+        with pytest.raises(ValueError, match="Delayed terminal IR HTTP response"):
+            await trial
+    else:
+        rows = await trial
+        result = cal.analyze(position_records() + rows, "robot-01", expected_dock_id=4)
+        assert result["candidate_reflection_control_clear"] is True
+    assert calls == 20
+
+
 @pytest.mark.parametrize(("left", "right"), [(True, False), (False, True), (True, True)])
 def test_reflection_only_decode_blocks_candidate_control(left, right):
     result = cal.analyze(
