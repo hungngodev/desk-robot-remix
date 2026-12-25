@@ -461,6 +461,79 @@ def test_cold_boot_memory_initialization_does_not_block_loop(settings, tokens, m
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+async def test_cancelled_cold_boot_does_not_construct_an_abandoned_runtime(
+    settings, tokens, monkeypatch,
+):
+    loop = asyncio.get_running_loop()
+    entered, finished = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    first_factory = None
+    owners = []
+    runtime_type = runtime_module.Runtime
+    store = runtime_module.MemoryStore
+    create = runtime_type.create
+    initialize = runtime_type.__init__
+
+    def gated_store(*args):
+        if release.is_set():
+            return store(*args)
+        loop.call_soon_threadsafe(entered.set)
+        try:
+            assert release.wait(5), "SQLite worker did not receive its release"
+            return store(*args)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    async def observe_create(config):
+        nonlocal first_factory
+        if first_factory is None:
+            first_factory = asyncio.current_task()
+        return await create(config)
+
+    def observe_init(owner, *args, **kwargs):
+        initialize(owner, *args, **kwargs)
+        owners.append(owner)
+
+    monkeypatch.setattr(runtime_module, "MemoryStore", gated_store)
+    monkeypatch.setattr(runtime_type, "create", staticmethod(observe_create))
+    monkeypatch.setattr(runtime_type, "__init__", observe_init)
+    app = create_app(settings)
+
+    async def boot():
+        async with app.router.lifespan_context(app):
+            pytest.fail("A cancelled cold boot must not serve")
+
+    startup = asyncio.create_task(boot())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        startup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(startup, timeout=2)
+        assert not runtime_ready(app.state)
+
+        release.set()
+        await asyncio.wait_for(finished.wait(), timeout=2)
+        assert first_factory is not None
+        await asyncio.wait_for(asyncio.gather(first_factory, return_exceptions=True), timeout=2)
+        assert not owners, "Cancelled startup allocated an abandoned runtime"
+
+        async with app.router.lifespan_context(app):
+            assert owners == [app.state.runtime]
+            assert runtime_ready(app.state)
+        assert owners[0].client.is_closed
+    finally:
+        release.set()
+        if not startup.done():
+            startup.cancel()
+        await asyncio.gather(startup, return_exceptions=True)
+        if first_factory is not None:
+            await asyncio.gather(first_factory, return_exceptions=True)
+        for owner in owners:
+            if not owner.client.is_closed:
+                await owner.close()
+
+
 # --- Merged from test_api_partial_boot.py ---
 
 @pytest.mark.asyncio
