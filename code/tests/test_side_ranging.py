@@ -95,7 +95,6 @@ def side_settings(tmp_path):
         "expires_at": "2099-01-01T00:00:00Z",
     }).save(side_cal)
     settings.mode = "hardware"
-    settings.robots[0].side_interactions_qualified = True
     settings.robots[0].side_near_threshold_mm = 180
     settings.robots[0].side_calibration = side_cal
     return settings
@@ -567,7 +566,6 @@ async def test_real_side_status_slow_transport_never_records_stale_firsthand_eve
         "expires_at": "2099-01-01T00:00:00Z",
     }).save(side_cal)
     settings.mode = "hardware"
-    settings.robots[0].side_interactions_qualified = True
     settings.robots[0].side_near_threshold_mm = 180
     settings.robots[0].side_calibration = side_cal
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
@@ -887,7 +885,6 @@ async def test_side_calibration_requires_verified_nonexpired_bound_artifact(
         Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
     )
     settings.mode = "hardware"
-    settings.robots[0].side_interactions_qualified = True
     settings.robots[0].side_near_threshold_mm = 180
     settings.robots[0].device_id = "xiaozhi-01"
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
