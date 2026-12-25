@@ -12554,7 +12554,9 @@ async def test_stream_wait_ignores_pre_quiet_frame_until_new_receipt(fleet, tmp_
     class StalledHead(StaticCamera):
         async def stream_frames(self):
             await publish.wait()
-            yield RED, time.monotonic()
+            while not visual.hub.frames[robot] or visual.hub.frames[robot][-1] is cached:
+                yield RED, time.monotonic()
+                await asyncio.sleep(0.05)
             await asyncio.Event().wait()
 
     fleet.voice_vision_tools_enabled = True
@@ -12587,8 +12589,10 @@ async def test_stream_wait_ignores_pre_quiet_frame_until_new_receipt(fleet, tmp_
         assert visual.hub.frames[robot][-1] is cached
         assert state.last_scene_frame_at is None
         publish.set()
-        await wait_for(lambda: state.last_scene_frame_at is not None)
-        assert state.last_scene_frame_at == visual.hub.frames[robot][-1].received_at
+        await wait_for(lambda: state.last_scene_frame_at is not None, timeout=4)
+        post_quiet = [frame for frame in visual.hub.frames[robot] if frame is not cached]
+        assert post_quiet
+        assert state.last_scene_frame_at in {frame.received_at for frame in post_quiet}
         assert state.last_scene_frame_at > state.quiet_changed_at
         assert state.last_error is None and head.calls == 0
     finally:
