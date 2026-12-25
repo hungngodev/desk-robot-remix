@@ -10498,7 +10498,7 @@ async def test_optional_aux_read_never_duplicates_cancel_resistant_adapter(
 
 
 def test_optional_sensor_uint32_freshness_wrap_and_replay():
-    from desk_robot.pet import _sensor_counter_advance
+    from desk_robot.pet_aux import sensor_counter_advance as _sensor_counter_advance
 
     assert _sensor_counter_advance(1, None) is None
     assert _sensor_counter_advance(12, 11) == 1

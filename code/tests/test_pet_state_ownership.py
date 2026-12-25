@@ -316,7 +316,7 @@ def test_native_policy_honors_per_robot_timed_quiet_until_expiry(
 
 async def test_boot_epoch_cap_fails_closed_at_128_and_resets_on_pause(tmp_path):
     """Retired WROOM boot epochs fail closed at 128 per pet/channel and reset cleanly on pause."""
-    from desk_robot.pet import _admit_boot_epoch
+    from desk_robot.pet_aux import admit_boot_epoch as _admit_boot_epoch
     from desk_robot.simulator import SimulatedHead
 
     retired: set[int] = set()
