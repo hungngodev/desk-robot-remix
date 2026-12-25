@@ -1,8 +1,10 @@
 """Real A4 page scale and failure on changed source, never fictitious holes."""
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
+import sys
 from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
@@ -133,6 +135,28 @@ def test_a4_real_scale_and_source_dimensions(tmp_path):
     assert "channel: 100 mm" in rail
     assert "ENTRY at TOP, BACKSTOP at BOTTOM" in rail
     assert source.verify(tmp_path, output) == report
+
+
+def test_cli_verify_rejects_changed_paper_manifest_without_rewriting_it(tmp_path):
+    root = tmp_path / "sources"
+    setup_sources(root)
+    output = tmp_path / "paper"
+    command = [sys.executable, SCRIPT, "--repo", root, "--output", output]
+    subprocess.run(command, cwd=tmp_path, check=True, capture_output=True, timeout=10)
+    verify = [*command, "--verify"]
+    subprocess.run(verify, cwd=tmp_path, check=True, capture_output=True, timeout=10)
+
+    manifest = output / "paper_manifest.json"
+    report = json.loads(manifest.read_bytes())
+    assert report["actual_fit_verified"] is False
+    report["actual_fit_verified"] = True
+    altered = json.dumps(report).encode()
+    manifest.write_bytes(altered)
+
+    result = subprocess.run(verify, cwd=tmp_path, capture_output=True, timeout=10)
+    assert result.returncode != 0
+    assert b"Paper source, dimensions or manifest changed" in result.stderr
+    assert manifest.read_bytes() == altered
 
 
 def test_changed_source_and_tampered_svg_refuse_verification(tmp_path):
