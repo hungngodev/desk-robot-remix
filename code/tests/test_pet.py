@@ -3699,15 +3699,16 @@ async def test_pet_discards_camera_inference_when_vision_revoked_mid_model(
 
 
 @pytest.mark.parametrize("stage", [
-    "initial_proactive_decision", "after_readonly_tool", "legacy_chat_reply",
+    "initial_proactive_decision", "after_readonly_tool", "legacy_chat_reply", "provider_error",
 ])
 async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
     fleet, tmp_path, stage,
 ):
-    """An unresponsive local model never monopolizes future observations."""
+    """Expected expiry and an actual provider failure both release the initiative task."""
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
     entered = asyncio.Event()
+    provider_error = "synthetic local text provider read failed"
 
     class HangingDecision:
         calls = 0
@@ -3718,6 +3719,8 @@ async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
             if stage == "after_readonly_tool" and self.calls == 1:
                 return {"action": "inspect", "text": "", "tool": "status"}
             entered.set()
+            if stage == "provider_error":
+                raise httpx.ReadError(provider_error)
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -3770,11 +3773,17 @@ async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
         )
         await asyncio.wait_for(entered.wait(), timeout=.6)
         await wait_for(lambda: pet._speech_task is None, timeout=1.5)
-        # Releasing the proactive lease schedules cancellation of the
-        # underlying optional model task. Its CancelledError handler runs
-        # on a later asyncio tick and is not an atomic part of lease release.
-        await wait_for(lambda: chat.cancelled is True, timeout=.5)
-        assert state.last_initiative_suppression == "event_expired_during_reasoning"
+        status = pet.status("robot-01")
+        if stage == "provider_error":
+            assert not chat.cancelled
+            assert status["last_error"] == f"ReadError: {provider_error}"
+            assert status["last_initiative_suppression"] is None
+        else:
+            # The provider's cancellation handler may run after lease release.
+            await wait_for(lambda: chat.cancelled is True, timeout=.5)
+            assert status["last_error"] is None
+            assert status["last_initiative_suppression"] == "event_expired_during_reasoning"
+        assert pet.status("robot-02")["last_error"] is None
         assert state.spoken == 0
         assert pet._group_last_spoken == float("-inf")
         assert speaker.spoken == []
