@@ -103,6 +103,13 @@ def _verification_git_env() -> dict[str, str]:
             if not key.startswith("GIT_")}
 
 
+def _git_output(cwd: Path, env: dict[str, str], *args: str) -> str:
+    """Run a bounded Git read in the checkout whose provenance is being verified."""
+    return subprocess.check_output(
+        ["git", *args], cwd=cwd, env=env, text=True, stderr=subprocess.DEVNULL, timeout=10,
+    )
+
+
 _unique_lock_fields = make_unique_pairs_hook("Duplicate upstream lock field: ")
 
 
@@ -150,22 +157,13 @@ def required_upstream_fixture_errors() -> list[str]:
             missing.append(f"{name}: pinned standalone source directory absent")
             continue
         try:
-            top = subprocess.check_output(
-                ["git", "rev-parse", "--show-toplevel"], cwd=directory, text=True,
-                stderr=subprocess.DEVNULL, timeout=10, env=git_env,
-            ).strip()
-            common = subprocess.check_output(
-                ["git", "rev-parse", "--git-common-dir"], cwd=directory, text=True,
-                stderr=subprocess.DEVNULL, timeout=10, env=git_env,
-            ).strip()
+            top = _git_output(directory, git_env, "rev-parse", "--show-toplevel").strip()
+            common = _git_output(directory, git_env, "rev-parse", "--git-common-dir").strip()
             if (not top or not common or Path(top).resolve() != directory.resolve()
                     or (directory / common).resolve() != metadata.resolve()):
                 missing.append(f"{name}: upstream worktree or metadata mismatch")
                 continue
-            actual = subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], cwd=directory, text=True,
-                stderr=subprocess.DEVNULL, timeout=10, env=git_env,
-            ).strip()
+            actual = _git_output(directory, git_env, "rev-parse", "HEAD").strip()
         except (OSError, subprocess.CalledProcessError,
                 subprocess.TimeoutExpired):
             actual = ""
@@ -173,10 +171,8 @@ def required_upstream_fixture_errors() -> list[str]:
             missing.append(f"{name}: expected locked SHA {pin}")
             continue
         try:
-            modifications = subprocess.check_output(
-                ["git", "status", "--porcelain", "--untracked-files=no"],
-                cwd=directory, text=True, stderr=subprocess.DEVNULL,
-                timeout=10, env=git_env,
+            modifications = _git_output(
+                directory, git_env, "status", "--porcelain", "--untracked-files=no",
             )
         except (OSError, subprocess.CalledProcessError,
                 subprocess.TimeoutExpired):
@@ -244,28 +240,16 @@ def source_snapshot() -> dict:
                 "root_tree_intact": False, "error": None}
     git_env = _verification_git_env()
     try:
-        top = subprocess.check_output(
-            ["git", "rev-parse", "--show-toplevel"], cwd=ROOT, text=True,
-            timeout=10, stderr=subprocess.DEVNULL, env=git_env,
-        ).strip()
+        top = _git_output(ROOT, git_env, "rev-parse", "--show-toplevel").strip()
         if not top or Path(top).resolve() != ROOT.resolve():
             raise ValueError("Git worktree does not match the verification root")
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
-            timeout=10, stderr=subprocess.DEVNULL, env=git_env,
-        ).strip()
+        sha = _git_output(ROOT, git_env, "rev-parse", "HEAD").strip()
         if len(sha) != 40 or any(ch not in "0123456789abcdef" for ch in sha):
             raise ValueError("Git did not return a full commit SHA")
-        changes = subprocess.check_output(
-            ["git", "status", "--porcelain", "--untracked-files=no"],
-            cwd=ROOT, text=True, timeout=10, stderr=subprocess.DEVNULL, env=git_env,
-        )
+        changes = _git_output(ROOT, git_env, "status", "--porcelain", "--untracked-files=no")
         snapshot["sha"] = sha
         snapshot["tracked_clean"] = not bool(changes.strip())
-        tracked = subprocess.check_output(
-            ["git", "ls-files", "-z"], cwd=ROOT, text=True, timeout=10,
-            stderr=subprocess.DEVNULL, env=git_env,
-        ).split("\0")
+        tracked = _git_output(ROOT, git_env, "ls-files", "-z").split("\0")
         if tracked and tracked[-1] == "":
             tracked.pop()
         # Git's index includes skip-worktree paths in sparse checkouts.

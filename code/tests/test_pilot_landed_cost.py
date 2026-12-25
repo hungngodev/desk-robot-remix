@@ -4,18 +4,15 @@ Synthetic fixtures exercise accounting, not real supplier or hardware release.
 """
 import importlib.util
 import json
-import subprocess
 import sys
 from datetime import date
-from pathlib import Path
 
 import pytest
+from procurement_cli_fixture import SCRIPT, run_procurement_cli
 
-ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS = ROOT / "code/scripts"
-sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(SCRIPT.parent))
 spec = importlib.util.spec_from_file_location(
-    "pilot_landed_quote", SCRIPTS / "procurement_release.py"
+    "pilot_landed_quote", SCRIPT
 )
 procurement = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(procurement)
@@ -217,11 +214,8 @@ def test_pilot_cli_does_not_claim_budget_with_zero_prior_spend(tmp_path, pilot):
     evidence["pilot_costs"]["paid_orders"] = []
     path = tmp_path / "pilot-quote.json"
     path.write_text(json.dumps(evidence), encoding="utf-8")
-    result = subprocess.run(
-        [sys.executable, str(SCRIPTS / "procurement_release.py"),
-         "--format", "pilot-landed-cost-json", "--evidence", str(path)],
-        cwd=ROOT / "code", capture_output=True, text=True, check=False,
-        timeout=20,
+    result = run_procurement_cli(
+        "--format", "pilot-landed-cost-json", "--evidence", str(path),
     )
     assert result.returncode == 0, result.stderr
     output = json.loads(result.stdout)
@@ -240,11 +234,8 @@ def test_pilot_cli_invalid_zero_payment_reports_known_floor_not_zero(tmp_path, p
     path = tmp_path / "no-sense-order.json"
     path.write_text(json.dumps(evidence), encoding="utf-8")
     for output_format in ("pilot-landed-cost-json", "pilot-landed-cost-markdown"):
-        completed = subprocess.run(
-            [sys.executable, str(SCRIPTS / "procurement_release.py"),
-             "--format", output_format, "--evidence", str(path)],
-            cwd=ROOT / "code", capture_output=True, text=True, check=False,
-            timeout=20,
+        completed = run_procurement_cli(
+            "--format", output_format, "--evidence", str(path),
         )
         assert completed.returncode == 0, completed.stderr
         if output_format.endswith("json"):

@@ -11,62 +11,22 @@ import asyncio
 import json
 import math
 import os
-import stat
 import time
 from pathlib import Path
 
 import httpx
 from desk_robot.config import ConfigurationError, load_settings
+from desk_robot.private_files import open_private_report_directory
 from desk_robot.transport import HeadError, HttpHead
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def _private_report_directory_fd(parent: Path) -> int:
-    """Use directory descriptors to reject replaceable ancestor symlinks."""
-    # Preserve lexical .. until validation; abspath can hide an alias/..
-    # traversal before the operating system resolves the symbolic link.
-    absolute = parent.absolute()
-    if ".." in absolute.parts:
-        raise ValueError("Unsafe audio bench report parent traversal")
-    descriptor = os.open(absolute.anchor, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for name in absolute.parts[1:]:
-            owner = os.fstat(descriptor)
-            try:
-                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-            except FileNotFoundError:
-                # Create only beneath an already verified and held parent,
-                # never through an uninspected path with a symlink ancestor.
-                os.mkdir(name, mode=0o700, dir_fd=descriptor)
-                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-            # Root-owned system aliases such as macOS /var are stable only
-            # under a root-owned, non-writable parent. Other aliases can
-            # redirect an ostensibly private report to somebody else's tree.
-            if stat.S_ISLNK(entry.st_mode) and (
-                entry.st_uid != 0 or owner.st_uid != 0
-                or stat.S_IMODE(owner.st_mode) & 0o022
-            ):
-                raise ValueError("Audio bench report directory has unsafe symlink")
-            flags = os.O_RDONLY | os.O_DIRECTORY
-            if not stat.S_ISLNK(entry.st_mode):
-                flags |= os.O_NOFOLLOW
-            next_descriptor = os.open(name, flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = next_descriptor
-        if stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
-            raise ValueError("Audio bench report directory must be private mode 0700")
-        return descriptor
-    except BaseException:
-        os.close(descriptor)
-        raise
 
 
 def preflight_private_report(path: Path) -> None:
     """Refuse to record a benchmark against an existing or public report."""
     if path.parent.is_symlink():
         raise ValueError("Audio bench report directory must be private mode 0700")
-    directory_fd = _private_report_directory_fd(path.parent)
+    directory_fd = open_private_report_directory(path.parent, label="audio bench")
     os.close(directory_fd)
     if path.exists() or path.is_symlink():
         raise FileExistsError("Audio bench report already exists")
@@ -77,7 +37,7 @@ def save_private_report(path: Path, report: dict) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    directory_fd = _private_report_directory_fd(path.parent)
+    directory_fd = open_private_report_directory(path.parent, label="audio bench")
     try:
         with os.fdopen(
             os.open(path.name, flags, 0o600, dir_fd=directory_fd),

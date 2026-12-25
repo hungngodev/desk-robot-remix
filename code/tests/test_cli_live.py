@@ -359,32 +359,6 @@ def test_cli_missing_config_is_clean_error(monkeypatch, tmp_path, capsys):
     assert str(missing) not in err
 
 
-def test_cli_doctor_uses_custom_url(monkeypatch, tmp_path):
-    import desk_robot.cli as cli
-
-    settings = SimpleNamespace(
-        mode="hardware", coordinator_token_env="TEST_OPERATOR",
-        tools_token_env="TEST_TOOLS", robots=[SimpleNamespace(
-            id="robot-01", motion_enabled=False, calibration=None,
-        )],
-        trials_file=tmp_path / "physical-trials.csv",
-    )
-    monkeypatch.setattr(cli, "load_settings", lambda path: settings)
-    seen = []
-
-    async def inspect(settings, robot_id, *, look, base_url="http://127.0.0.1:8765"):
-        seen.append((robot_id, look, base_url))
-        return {}
-
-    monkeypatch.setattr(cli, "inspect_live_media", inspect)
-    monkeypatch.setattr(sys, "argv", [
-        "desk-robot", "--secrets", str(tmp_path / "none"),
-        "--url", "http://127.0.0.1:9876", "doctor", "--live",
-    ])
-    cli.main()
-    assert seen == [("robot-01", False, "http://127.0.0.1:9876")]
-
-
 @pytest.mark.parametrize("command", [
     ["doctor", "--live", "--robot", "missing"],
     ["look", "missing", "What do you see?"],

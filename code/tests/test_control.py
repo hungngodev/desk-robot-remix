@@ -3804,10 +3804,14 @@ async def test_retired_health_reader_cannot_record_fault_or_invalidate_navigatio
     ["pre_arm", "keepalive", "drive", "deferred_before_preflight", "deferred_after_preflight"],
 )
 async def test_motion_enabled_false_then_true_blocks_queued_and_deferred_motion(
-    settings, stage,
+    settings, monkeypatch, stage,
 ):
     """Toggling motion_enabled false->true invalidates queued jobs, loops, and deferrals."""
     robot = settings.robots[0]
+    if stage in {"keepalive", "drive"}:
+        # Keep the simulated 500 ms idle watchdog from firing during CI stalls
+        # before motion_enabled toggles.
+        monkeypatch.setattr("desk_robot.simulator.time", SimpleNamespace(monotonic=lambda: 10.0))
     c, head = make(settings)
     try:
         if stage in {"deferred_before_preflight", "deferred_after_preflight"}:

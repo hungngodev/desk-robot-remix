@@ -823,10 +823,7 @@ def _omitted_tool_kinds(item: dict, omitted_current_tool_kinds: set[str]) -> Non
     if isinstance(missing, list):
         omitted_current_tool_kinds.update(
             kind for kind in missing
-            if type(kind) is str and kind in {
-                "visual_look", "robot_status", "pickup_status",
-                "sensor_telemetry", "memory_recall",
-            }
+            if type(kind) is str and kind in _TOOL_RECEIPT_FORMATS
         )
 
 

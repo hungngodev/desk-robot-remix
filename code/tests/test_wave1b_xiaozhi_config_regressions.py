@@ -8,6 +8,8 @@ import json
 import sys
 import types
 from collections.abc import Mapping
+from copy import deepcopy
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -243,21 +245,33 @@ def test_1253_only_current_local_model_requests_receive_their_pet_character(monk
                     and ast.unparse(stmt.targets[0]) == "llm_responses" for stmt in n.body))
     request = compile(ast.Module([dispatch], []), "chat", "exec")
 
+    calls = []
+
     def render(head, tools):
-        scope = dict(self=head, memory_str=None, speaker_for_system=None, functions=tools)
+        calls.clear()
+        scope = dict(self=head, memory_str=None, speaker_for_system=None, functions=deepcopy(tools))
         exec(request, scope)
+        if tools is None:
+            assert calls == [("response", head.session_id, {})]
+        else:
+            assert calls == [("response_with_functions", head.session_id, {"functions": tools})]
         return scope["llm_responses"][0]["content"]
 
-    def capture(_, messages, **kwargs):
+    def capture(method, session_id, messages, **kwargs):
+        calls.append((method, session_id, kwargs))
         return messages
 
     def head(device):
-        llm = SimpleNamespace(response=capture, response_with_functions=capture,
-                              base_url="http://127.0.0.1:11434/v1")
+        llm = SimpleNamespace(
+            response=partial(capture, "response"),
+            response_with_functions=partial(capture, "response_with_functions"),
+            base_url="http://127.0.0.1:11434/v1",
+        )
         history = [{"role": "system", "content": common["prompt"]}]
         dialogue = SimpleNamespace(get_llm_dialogue_with_memory=lambda *_: history)
         current = SimpleNamespace(device_id=device, config=common, server=server, llm=llm,
-                                  intent_type="function_call", session_id="test", dialogue=dialogue)
+                                  intent_type="function_call", session_id=f"turn-{device}",
+                                  dialogue=dialogue)
         bridge.register(current)
         return current
 
@@ -270,7 +284,8 @@ def test_1253_only_current_local_model_requests_receive_their_pet_character(monk
         )
         runner.main()
         first, second = head("mac-01"), head("mac-02")
-        for tools in ([], None):
+        status_tool = {"type": "function", "function": {"name": "fixture_status"}}
+        for tools in ([status_tool], [], None):
             text = render(first, tools)
             assert common["prompt"] in text and name in text and text.count(style) == 1
             assert "Stay calm." not in text

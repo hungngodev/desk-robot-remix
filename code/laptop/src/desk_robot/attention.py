@@ -729,7 +729,7 @@ class AttentionLedger:
                 + state.asr[:66]
             )
         # Don't promote a remembered handling event to present sensor status.
-        safety_piece: str | None = None
+        event_piece: str | None = None
         events = [
             (kind, at, generation) for kind, at, generation in state.sensor_edges
             if _within_window(
@@ -808,8 +808,6 @@ class AttentionLedger:
                 description += f"; also {other}{extra} {another_age_s}s ago"
             event_piece = description + " (historical, not current telemetry)"
             pieces.append(event_piece)
-            if kind == "safety_fault":
-                safety_piece = event_piece
         if state.sent and _within_window(
             state.sent_at, state.sent_cont_at, now, cont_now, 45.0,
         ):
@@ -826,21 +824,17 @@ class AttentionLedger:
             # sensor qualifier ahead of older topic and transmitted speech.
             # Never slice a qualifier into a misleading current observation.
             mandatory = [pieces[0]] if newer_asr else []
-            event_to_keep = (
-                safety_piece if safety_piece is not None
-                else event_piece if events else None
-            )
-            if event_to_keep is not None:
-                mandatory.append(event_to_keep)
+            if event_piece is not None:
+                mandatory.append(event_piece)
                 if len("; ".join(mandatory)) > 260:
                     # A secondary sensor edge is optional; the primary event
                     # and its "historical" qualifier are not.
-                    primary_event = event_to_keep.split("; also ", 1)[0]
+                    primary_event = event_piece.split("; also ", 1)[0]
                     if " (historical, not current telemetry)" not in primary_event:
                         primary_event += " (historical, not current telemetry)"
                     mandatory[-1] = primary_event
             for optional in pieces:
-                if (optional == event_to_keep
+                if (optional == event_piece
                         or (newer_asr and optional == pieces[0])):
                     continue
                 candidate = "; ".join([*mandatory, optional])

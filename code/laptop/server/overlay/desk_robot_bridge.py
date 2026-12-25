@@ -105,7 +105,6 @@ async def encode_opus_owned(audio: bytes) -> list[bytes]:
 
 
 BRIDGE_SESSION_ID: str = secrets.token_hex(6)
-voice_event_timestamps: deque[tuple[int, int]] = deque(maxlen=128)
 # Per-device interrupt generation fence for queued or encoding TTS.
 interrupt_generation: dict[str, int] = {}
 # Each real current-head human speech start supersedes tool results from
@@ -164,10 +163,18 @@ human_interrupted_devices: set[str] = set()
 # A failed head STOP may be retried without publishing a second human turn
 # or clearing the new utterance's queued input. Reset on fresh speech or loss.
 _normal_barge_recorded: set[str] = set()
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedVoiceEvent:
+    captured_us: int
+    event: dict
+
+
 # Authenticated, bounded, text-only events for the Mac cancellation owner.
 # PCM, transcripts, images and bearer tokens never enter this replay buffer.
 voice_event_cursor = 0
-voice_event_history: deque[dict] = deque(maxlen=128)
+voice_event_history: deque[_RecordedVoiceEvent] = deque(maxlen=128)
 # Independent idle-speech start gate, not shared with double-talk counters.
 idle_voice_count: dict[str, int] = {}
 idle_voice_last_at: dict[str, float] = {}
@@ -232,7 +239,7 @@ def native_reply_holdoff(conn) -> float:
     if (connections.get(device) is not conn or len(voice_event_history) < 2
             or lease_stopping or _lease_active() or idle_voice_emitted):
         return 0.0
-    start, end = voice_event_history[-2], voice_event_history[-1]
+    start, end = voice_event_history[-2].event, voice_event_history[-1].event
     turn = voice_turn_generation.get(device)
     if not (start["kind"] == "speech_start" and end["kind"] == "speech_end"
             and start["robot_id"] == end["robot_id"] == robot_for_device(device)
@@ -334,14 +341,13 @@ def _record_voice_event(conn, kind: str) -> tuple[bool, object | None]:
         voice_turn_generation[device] = voice_turn_generation.get(device, 0) + 1
         _invalidate_tool_turn(device)
     voice_event_cursor += 1
-    voice_event_timestamps.append((voice_event_cursor, time.monotonic_ns() // 1000))
-    voice_event_history.append({
+    voice_event_history.append(_RecordedVoiceEvent(time.monotonic_ns() // 1000, {
         "seq": voice_event_cursor, "robot_id": robot_id,
         "kind": kind,
         "source": "xiaozhi_server_vad" if kind in ("speech_start", "speech_end")
                   else "xiaozhi_aec_vad",
         "voice_turn_generation": voice_turn_generation.get(device, 0),
-    })
+    }))
     native = None
     if kind in ("speech_start", "normal", "group"):
         native = _native_for_voice()
@@ -1998,12 +2004,14 @@ async def _handle_voice_events(request):
                 "X-Desk-Robot-Event-Timestamps": "{}",
             },
         )
-    earliest = voice_event_history[0]["seq"] if voice_event_history else voice_event_cursor + 1
-    events = [item for item in voice_event_history if item["seq"] > after]
-    event_seqs = {item["seq"] for item in events}
-    ts_map = {
-        str(seq): ts for seq, ts in voice_event_timestamps if seq in event_seqs
-    }
+    earliest = (voice_event_history[0].event["seq"] if voice_event_history
+                else voice_event_cursor + 1)
+    events = []
+    ts_map = {}
+    for row in voice_event_history:
+        if (seq := row.event["seq"]) > after:
+            events.append(row.event)
+            ts_map[str(seq)] = row.captured_us
     return web.json_response(
         {
             "cursor": voice_event_cursor,

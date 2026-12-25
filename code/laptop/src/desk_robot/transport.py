@@ -5,7 +5,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 import httpx
 
@@ -50,6 +50,13 @@ class Head(Protocol):
     async def ir_status(self) -> dict: ...
     async def pose_status(self) -> PoseReceipt: ...
     async def snapshot(self) -> bytes: ...
+
+
+class _CameraClockReference(NamedTuple):
+    boot: int
+    complete_us: int
+    received: float
+    continuous: float
 
 
 class _MjpegFrames:
@@ -730,8 +737,7 @@ class HttpHead:
         # Source completion and Mac arrival run on different monotonic
         # clocks. Only compare DELTAS within this one connected stream;
         # never interpret an absolute ESP32 timestamp as Mac wall time.
-        clock_reference_identity = None
-        clock_reference_received = None
+        reference: _CameraClockReference | None = None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _MJPEG_FRAME_TIMEOUT_SECONDS
         try:
@@ -781,6 +787,7 @@ class HttpHead:
                     # Record receipt at the network boundary, not later as a
                     # slow consumer iterates several older frames in a batch.
                     received = time.monotonic()
+                    continuous = sleep_clock.continuous_monotonic()
                     if self._camera_grant_state() != camera_epoch:
                         raise HeadError("Camera permission changed during stream read")
                     # Validate every source identity, but only surface the
@@ -796,16 +803,16 @@ class HttpHead:
                             latest = jpeg
                             latest_identity = identity
                         if latest is not None:
-                            if (clock_reference_identity is None
-                                    or clock_reference_identity[0] != latest_identity[0]
-                                    or clock_reference_received is None):
-                                clock_reference_identity = latest_identity
-                                clock_reference_received = received
+                            boot, _, complete_us = latest_identity
+                            current = _CameraClockReference(boot, complete_us, received, continuous)
+                            if reference is None or reference.boot != boot:
+                                reference = current
                             else:
-                                network_elapsed = received - clock_reference_received
-                                source_elapsed = (
-                                    latest_identity[2] - clock_reference_identity[2]
-                                ) / 1_000_000
+                                network_elapsed = sleep_clock.elapsed_with_sleep(
+                                    reference.received, reference.continuous,
+                                    now_monotonic=received, now_continuous=continuous,
+                                )
+                                source_elapsed = (complete_us - reference.complete_us) / 1_000_000
                                 lag = network_elapsed - source_elapsed
                                 # Keep the best relative offset for this boot
                                 # and connection, not the previous frame.
@@ -816,13 +823,10 @@ class HttpHead:
                                         "Buffered stale camera frame after stream backlog"
                                     )
                                 if lag < 0:
-                                    clock_reference_identity = latest_identity
-                                    clock_reference_received = received
+                                    reference = current
                             self._stream_latest = latest
                             self._stream_received_at = received
-                            self._stream_received_continuous_at = (
-                                sleep_clock.continuous_monotonic()
-                            )
+                            self._stream_received_continuous_at = continuous
                             self._stream_version += 1
                             self._stream_condition.notify_all()
                     if latest is not None:

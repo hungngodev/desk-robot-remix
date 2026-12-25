@@ -245,21 +245,36 @@ async def test_detect_closes_buffer_on_invalid_jpeg(buffers):
 
 # --- Merged from test_simulator_transport.py ---
 
-@pytest.mark.parametrize("terminal", ["stop", "halt", "disarm", "arm"])
-def test_simulator_stop_clears_live_drive(terminal):
-    async def scenario():
-        head = SimulatedHead("robot-01")
-        await head.command("arm")
-        await head.command("drive 20 20 100")
-        assert (await head.status())["motor"] == {"m0": 20, "m1": 20}
-        await head.command(terminal)
-        status = await head.status()
-        assert status["motor"] == {"m0": 0, "m1": 0}
-        assert status["drive_ms"] == 0
-        assert status["armed"] is (terminal in {"stop", "arm"})
+@pytest.mark.parametrize(("terminal", "stays_armed"), [
+    ("stop", True),
+    ("halt", False),
+    ("disarm", False),
+    ("arm", True),
+    ("drive 0 0 100", True),
+])
+async def test_simulator_command_cuts_scene_motion_at_tick(clock, terminal, stays_armed):
+    head = SimulatedHead("robot-01")
+    vision = simulator.SimulationVision()
+    start, = await vision.detect(await head.snapshot(), "key")
+    await head.command("arm")
+    await head.command("drive 20 20 150")
+    assert (await head.status())["motor"] == {"m0": 20, "m1": 20}
 
-    with patch("desk_robot.simulator.time.monotonic", return_value=1.0):
-        asyncio.run(scenario())
+    clock[0] = 10.05
+    # No intermediate poll: the terminal command must account for these 50 ms.
+    await head.command(terminal)
+    frame = await head.snapshot()
+    stopped, = await vision.detect(frame, "key")
+    x, y = start.center
+    assert stopped.center == (x, y - 5)
+    status = await head.status()
+    assert status["motor"] == {"m0": 0, "m1": 0}
+    assert status["armed"] is stays_armed
+    if terminal != "drive 0 0 100":
+        assert status["drive_ms"] == 0
+
+    clock[0] = 10.12  # Still within the original 150 ms drive permit.
+    assert await head.snapshot() == frame
 
 
 def test_simulator_drive_expiry_and_watchdog():
@@ -282,17 +297,3 @@ def test_simulator_drive_expiry_and_watchdog():
 
     with patch("desk_robot.simulator.time.monotonic", return_value=1.0) as clock:
         asyncio.run(scenario(clock))
-
-
-def test_simulator_zero_drive_does_not_move_or_keep_old_wheels():
-    async def scenario():
-        head = SimulatedHead("robot-01")
-        await head.command("arm")
-        await head.command("drive 20 20 100")
-        position = head.position.copy()
-        await head.command("drive 0 0 100")
-        assert head.position == position
-        assert (await head.status())["motor"] == {"m0": 0, "m1": 0}
-
-    with patch("desk_robot.simulator.time.monotonic", return_value=1.0):
-        asyncio.run(scenario())

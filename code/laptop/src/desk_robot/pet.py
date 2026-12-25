@@ -6307,15 +6307,10 @@ class PetController:
         tool_permission = PetController._extended_tool_permission(self, robot_id, tool)
         try:
             if tool in {"memory_recall", "pickup_status", "spatial_recall"}:
-                if tool == "memory_recall" and exclude_event_id:
-                    receipt = await execute_extended_proactive_tool(
-                        self, robot_id, tool, query_hint=query_hint,
-                        exclude_event_id=exclude_event_id,
-                    )
-                else:
-                    receipt = await execute_extended_proactive_tool(
-                        self, robot_id, tool, query_hint=query_hint,
-                    )
+                receipt = await execute_extended_proactive_tool(
+                    self, robot_id, tool, query_hint=query_hint,
+                    exclude_event_id=exclude_event_id,
+                )
             else:
                 receipt = await self._proactive_tool_receipt(robot_id, tool)
         except _NoFreshProactiveEvidence:

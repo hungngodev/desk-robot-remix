@@ -157,7 +157,7 @@ _SCRIPT_EXTRAS = {
 
 # Blender supplies its own interpreter. Xiaozhi supplies core/plugins_func and
 # opuslib_next (pinned upstream requirements.txt); install_overlay.py generates
-# desk_robot_omni_wire. audioop is part of the server's Python 3.11 runtime.
+# the wire and personality modules. audioop is part of the server's Python 3.11 runtime.
 _EXTERNAL_MODULES = {
     "scripts/render_product_concept.py": {"bpy", "mathutils"},
     "laptop/server/overlay/desk_robot_bridge.py": {"core", "plugins_func"},
@@ -165,7 +165,9 @@ _EXTERNAL_MODULES = {
         "audioop", "desk_robot_omni_wire", "opuslib_next", "plugins_func",
     },
     "laptop/server/overlay/desk_robot_tools.py": {"desk_robot_omni_wire", "plugins_func"},
-    "laptop/server/overlay/desk_robot_voice_intents.py": {"desk_robot_omni_wire"},
+    "laptop/server/overlay/desk_robot_voice_intents.py": {
+        "desk_robot_omni_wire", "desk_robot_personality_policy",
+    },
 }
 
 

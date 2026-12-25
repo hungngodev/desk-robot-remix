@@ -37,6 +37,45 @@ def validate_private_directory_ancestry(path: Path) -> None:
             )
 
 
+def open_private_report_directory(parent: Path, *, label: str) -> int:
+    """Return a held report directory descriptor. The caller must close it."""
+    # Preserve lexical parent traversal until it has been refused; abspath
+    # would hide alias/.. before the filesystem resolves that alias.
+    absolute = parent.absolute()
+    if ".." in absolute.parts:
+        raise ValueError(f"Unsafe {label} report parent traversal")
+    descriptor = os.open(absolute.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in absolute.parts[1:]:
+            owner = os.fstat(descriptor)
+            try:
+                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                # Never create missing children until the preceding parent
+                # has been opened and verified through its held descriptor.
+                os.mkdir(name, mode=0o700, dir_fd=descriptor)
+                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            # Stable root-owned system aliases (such as macOS /var) are
+            # permitted only under root-owned non-writable directories.
+            if stat.S_ISLNK(entry.st_mode) and (
+                entry.st_uid != 0 or owner.st_uid != 0
+                or stat.S_IMODE(owner.st_mode) & 0o022
+            ):
+                raise ValueError(f"{label.capitalize()} report directory has unsafe symlink")
+            flags = os.O_RDONLY | os.O_DIRECTORY
+            if not stat.S_ISLNK(entry.st_mode):
+                flags |= os.O_NOFOLLOW
+            next_descriptor = os.open(name, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_descriptor
+        if stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
+            raise ValueError(f"{label.capitalize()} report directory must be private mode 0700")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def _fsync_directory(directory: Path) -> bool:
     """Best-effort directory fsync for POSIX power-loss entry durability."""
     if not hasattr(os, "O_DIRECTORY"):

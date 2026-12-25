@@ -339,11 +339,8 @@ def test_pinned_procurement_json_rejects_ambiguous_duplicate_receipt_fields():
 
 
 def test_common_physical_json_receipt_decoder_rejects_nonfinite_and_duplicates():
-    from verify_playbook_receipts import (
-        finite_receipt_float,
-        reject_nonfinite_receipt_value,
-        strict_receipt_object,
-    )
+    from verify_playbook_receipts import parse_ledger
+
     for malformed in (
         '{"result":"fail","result":"pass"}',
         '{"measurement":{"x":NaN}}',
@@ -359,9 +356,7 @@ def test_common_physical_json_receipt_decoder_rejects_nonfinite_and_duplicates()
         '{"measurement":{"x":1.0000000000000001}}',
     ):
         with pytest.raises(ValueError):
-            json.loads(malformed, object_pairs_hook=strict_receipt_object,
-                       parse_constant=reject_nonfinite_receipt_value,
-                       parse_float=finite_receipt_float)
+            parse_ledger(malformed)
 
 
 @pytest.mark.parametrize("exponent", [
@@ -676,15 +671,9 @@ def test_procurement_immutable_measurement_refuses_lossy_numeric_source(
 
 @pytest.mark.parametrize("valid", ["0.0", "-0.0", "0.125", "1e-8", "1.0"])
 def test_finite_decimal_receipt_floats_still_decode(valid):
-    from verify_playbook_receipts import (
-        finite_receipt_float,
-        strict_receipt_object,
-    )
-    decoded = json.loads(
-        '{"measurement":{"x":' + valid + '}}',
-        object_pairs_hook=strict_receipt_object,
-        parse_float=finite_receipt_float,
-    )
+    from verify_playbook_receipts import parse_ledger
+
+    decoded = parse_ledger('{"measurement":{"x":' + valid + '}}')
     assert decoded["measurement"]["x"] == float(valid)
 
 def test_reviewed_default_station_deferrals_need_no_immutable_purchase_receipts():

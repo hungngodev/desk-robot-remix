@@ -9,9 +9,9 @@ import httpx
 import pytest
 from desk_robot.brain_context import compose_brain_context
 from desk_robot.multimodal import (
+    CameraEvidence,
     CameraFrameHub,
     MultimodalOrchestrator,
-    _frame_is_fresh,
     _prepare,
     _validate_camera_raster,
     _validate_prepared_raster,
@@ -4716,11 +4716,14 @@ async def test_queued_native_capture_keeps_original_lifecycle(transition):
 
 
 @pytest.mark.parametrize("received, expected", [
-    (10.0, True), (9.0, True), (8.999, False), (10.001, False),
+    (10.0, True), (4.0, True), (3.999, False), (10.001, False),
     (float("nan"), False), (float("inf"), False), (True, False),
 ])
-def test_frame_freshness_boundaries(received, expected):
-    assert _frame_is_fresh(received, 10.0, 1.0) is expected
+def test_frame_selection_freshness_boundaries(received, expected):
+    hub = CameraFrameHub(["robot-01"])
+    frame = CameraEvidence(b"frame", received, 0.0, "proactive")
+    hub.frames["robot-01"].append(frame)
+    assert hub.selected("robot-01", "What is here?", 10.0) == ([frame] if expected else [])
 
 
 @pytest.mark.parametrize("size, fmt", [((4097, 1), "JPEG"), ((1, 1), "PNG")])

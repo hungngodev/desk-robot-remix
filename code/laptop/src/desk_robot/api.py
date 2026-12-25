@@ -44,7 +44,7 @@ from .api_readonly_planner import (
 )
 from .api_robot_status import register_robot_status_routes
 from .api_spatial_pose import register_spatial_pose_route
-from .config import Settings, api_credentials, quiet_hours_active, secret
+from .config import Settings, api_credentials, secret
 from .controller import OperationError
 from .conversation import conversation_turns
 from .operations import bounded_head_reply as _bounded_head_reply
@@ -467,7 +467,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             body_safety_active = False
             body_safety_ready = True
             body_safety_generation = None
-        if state is None:
+        is_quiet = getattr(pet, "is_quiet", None)
+        if state is None or not callable(is_quiet):
             return {
                 "pet_autonomy_enabled": False,
                 "pet_quiet": True,
@@ -485,9 +486,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             "body_safety_generation": body_safety_generation,
             "pet_autonomy_enabled": state.enabled is True and ready and body_safety_ready,
             "pet_quiet": (
-                state.quiet is True
-                or getattr(state, "deep_focus", False) is True
-                or quiet_hours_active(settings.pet_quiet_hours)
+                is_quiet(robot_id) is not False or getattr(state, "deep_focus", False) is True
             ),
         }
 

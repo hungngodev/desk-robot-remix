@@ -1,25 +1,14 @@
 """Native duplex deadlines and teardown, without hardware or model service."""
 import asyncio
 import base64
-import importlib.util
 import json
-from pathlib import Path
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from omni_smoke_fixture import smoke_module
 
-ROOT = Path(__file__).resolve().parents[1]
 MODEL = "openbmb/MiniCPM-o-4_5"
-
-
-def smoke_module():
-    spec = importlib.util.spec_from_file_location(
-        "omni_duplex_smoke", ROOT / "scripts/omni_duplex_smoke.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 @pytest.mark.asyncio

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from .sleep_clock import is_valid_clock_sample, validate_elapsed_with_sleep
 
-_valid_clock_value = is_valid_clock_sample
-
 
 def receipt_age_is_current(
     *,
@@ -40,7 +38,6 @@ def prepare_camera_receipt(
     receipt_wall_at: float | None = None,
     received_continuous_at: float | None = None,
     now_continuous: float | None = None,
-    allow_legacy_wall_fallback: bool = True,
 ) -> tuple[str, float] | None:
     """Calculate replay identity and original wall time before any SQLite write."""
     if not receipt_age_is_current(
@@ -53,17 +50,17 @@ def prepare_camera_receipt(
         return None
     if receipt_wall_at is not None:
         # Invalid supplied provenance is not equivalent to an absent legacy receipt.
-        if not _valid_clock_value(receipt_wall_at):
+        if not is_valid_clock_sample(receipt_wall_at):
             return None
         observed_at = float(receipt_wall_at)
     else:
-        if not allow_legacy_wall_fallback or not _valid_clock_value(wall_now):
+        if not is_valid_clock_sample(wall_now):
             return None
         try:
             observed_at = wall_now - (monotonic_now - received_at)
         except OverflowError:
             return None
-        if not _valid_clock_value(observed_at):
+        if not is_valid_clock_sample(observed_at):
             return None
     if source_identity is not None:
         identity = source_identity

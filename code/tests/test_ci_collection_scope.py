@@ -92,9 +92,11 @@ def test_tracked_python_test_modules_are_inside_host_suites():
     roots = config["tool"]["pytest"]["ini_options"]["testpaths"]
     # Only tracked files: downloaded upstream fixtures and local virtualenvs
     # are not part of this project's Python test inventory.
+    # An inherited alternate index must not redirect the checkout inventory.
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     result = subprocess.run(
         ["git", "ls-files", "-z", "--", "."], cwd=code, check=True,
-        capture_output=True, timeout=30,
+        capture_output=True, timeout=30, env=env,
     )
     paths = [PurePosixPath(os.fsdecode(path)) for path in result.stdout.split(b"\0") if path]
     candidates = [

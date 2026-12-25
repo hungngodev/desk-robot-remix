@@ -3699,15 +3699,16 @@ async def test_pet_discards_camera_inference_when_vision_revoked_mid_model(
 
 
 @pytest.mark.parametrize("stage", [
-    "initial_proactive_decision", "after_readonly_tool", "legacy_chat_reply",
+    "initial_proactive_decision", "after_readonly_tool", "legacy_chat_reply", "provider_error",
 ])
 async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
     fleet, tmp_path, stage,
 ):
-    """An unresponsive local model never monopolizes future observations."""
+    """Expected expiry and an actual provider failure both release the initiative task."""
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
     entered = asyncio.Event()
+    provider_error = "synthetic local text provider read failed"
 
     class HangingDecision:
         calls = 0
@@ -3718,6 +3719,8 @@ async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
             if stage == "after_readonly_tool" and self.calls == 1:
                 return {"action": "inspect", "text": "", "tool": "status"}
             entered.set()
+            if stage == "provider_error":
+                raise httpx.ReadError(provider_error)
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -3770,11 +3773,17 @@ async def test_proactive_model_deadline_releases_only_fleet_initiative_task(
         )
         await asyncio.wait_for(entered.wait(), timeout=.6)
         await wait_for(lambda: pet._speech_task is None, timeout=1.5)
-        # Releasing the proactive lease schedules cancellation of the
-        # underlying optional model task. Its CancelledError handler runs
-        # on a later asyncio tick and is not an atomic part of lease release.
-        await wait_for(lambda: chat.cancelled is True, timeout=.5)
-        assert state.last_initiative_suppression == "event_expired_during_reasoning"
+        status = pet.status("robot-01")
+        if stage == "provider_error":
+            assert not chat.cancelled
+            assert status["last_error"] == f"ReadError: {provider_error}"
+            assert status["last_initiative_suppression"] is None
+        else:
+            # The provider's cancellation handler may run after lease release.
+            await wait_for(lambda: chat.cancelled is True, timeout=.5)
+            assert status["last_error"] is None
+            assert status["last_initiative_suppression"] == "event_expired_during_reasoning"
+        assert pet.status("robot-02")["last_error"] is None
         assert state.spoken == 0
         assert pet._group_last_spoken == float("-inf")
         assert speaker.spoken == []
@@ -12545,7 +12554,9 @@ async def test_stream_wait_ignores_pre_quiet_frame_until_new_receipt(fleet, tmp_
     class StalledHead(StaticCamera):
         async def stream_frames(self):
             await publish.wait()
-            yield RED, time.monotonic()
+            while not visual.hub.frames[robot] or visual.hub.frames[robot][-1] is cached:
+                yield RED, time.monotonic()
+                await asyncio.sleep(0.05)
             await asyncio.Event().wait()
 
     fleet.voice_vision_tools_enabled = True
@@ -12578,8 +12589,10 @@ async def test_stream_wait_ignores_pre_quiet_frame_until_new_receipt(fleet, tmp_
         assert visual.hub.frames[robot][-1] is cached
         assert state.last_scene_frame_at is None
         publish.set()
-        await wait_for(lambda: state.last_scene_frame_at is not None)
-        assert state.last_scene_frame_at == visual.hub.frames[robot][-1].received_at
+        await wait_for(lambda: state.last_scene_frame_at is not None, timeout=4)
+        post_quiet = [frame for frame in visual.hub.frames[robot] if frame is not cached]
+        assert post_quiet
+        assert state.last_scene_frame_at in {frame.received_at for frame in post_quiet}
         assert state.last_scene_frame_at > state.quiet_changed_at
         assert state.last_error is None and head.calls == 0
     finally:

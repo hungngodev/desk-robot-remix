@@ -176,7 +176,6 @@ class RobotConfig(BaseModel):
     handling_tilt_threshold_deg: int = Field(default=38, strict=True, ge=25, le=75)
     handling_shake_delta_mg: int = Field(default=550, strict=True, ge=300, le=1400)
     side_near_threshold_mm: int | None = Field(default=None, strict=True, ge=35, le=1000)
-    side_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     calibration: Path | None = None
     dock_calibration: Path | None = None
     side_calibration: Path | None = None

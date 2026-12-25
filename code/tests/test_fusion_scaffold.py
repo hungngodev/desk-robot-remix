@@ -1,5 +1,7 @@
 """Static manifest checks; running Fusion's GUI and MeshBodies.add is a separate test."""
 import importlib.util
+import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -365,12 +367,33 @@ def _fake_adsk_modules():
     }, events, messages, imported_meshes
 
 
+def test_fusion_run_rejects_changed_attribution_before_creating_document(
+    tmp_path, monkeypatch,
+):
+    _stage_full_fusion_repo(tmp_path)
+    location = "docs/cad/originals/gripper/source.json"
+    attribution = tmp_path / location
+    metadata = json.loads(attribution.read_text(encoding="utf-8"))
+    metadata["license"] = "MIT"
+    attribution.write_text(json.dumps(metadata), encoding="utf-8")
+
+    adsk_modules, events, messages, imported = _fake_adsk_modules()
+    for name, mod in adsk_modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    run = load_script()._load()["run"]
+    monkeypatch.setitem(run.__globals__, "find_repo", lambda _: tmp_path)
+    run(None)
+
+    assert not events and not imported
+    message, = messages
+    assert message.startswith("Desk robot Fusion import failure:")
+    assert f"Original CAD attribution changed: {location}" in message
+
+
 @pytest.mark.parametrize("publish_after_check", [False, True])
 def test_fusion_run_verifies_attribution_and_optional_fit_before_creating_document(
     tmp_path, monkeypatch, publish_after_check,
 ):
-    import sys
-
     _stage_full_fusion_repo(tmp_path)
     adsk_modules, events, messages, imported = _fake_adsk_modules()
     for name, mod in adsk_modules.items():

@@ -67,15 +67,6 @@ def _episode_provenance_metadata(entry: Memory) -> dict[str, object]:
     }
 
 
-def _matching_curated_fact(core: list, query: str | None):
-    """Find only a relevant operator-curated slot for one voice recall turn.
-
-    The JSON endpoint still returns all authorized facts. The short spoken
-    receipt must not promote an unrelated preference into a topical answer.
-    """
-    return match_curated_fact(core, query)
-
-
 def _create_memory_mutation_runner(settings: Settings, *, admission_getter=None):
     # Serialize only the admission order, not the potentially slow writes.
     # One lock per actual robot keeps different pets independent while a
@@ -409,16 +400,20 @@ class _VoiceContextGrant:
     room_consent_gen_at_start: int
 
 
-def _admit_voice_context(app, settings, request, robot_id, requested_tool_context):
-    require_configured_robot(settings, robot_id)
-    if not settings.voice_memory_tools_enabled:
-        raise HTTPException(403, "Opt in to voice memory retrieval first")
+def _require_no_pending_memory_mutation(app, robot_id):
     has_pending = (
         getattr(app.state, "_has_pending_memory_mutations", None)
         or getattr(getattr(app.state, "runtime", None), "_has_pending_memory_mutations", None)
     )
     if callable(has_pending) and has_pending(robot_id):
         raise HTTPException(409, "Private memory mutation in progress")
+
+
+def _admit_voice_context(app, settings, request, robot_id, requested_tool_context):
+    require_configured_robot(settings, robot_id)
+    if not settings.voice_memory_tools_enabled:
+        raise HTTPException(403, "Opt in to voice memory retrieval first")
+    _require_no_pending_memory_mutation(app, robot_id)
     memory_consent_generation = settings.voice_memory_consent_generation
     sharing_at_start = settings.fleet_text_sharing_enabled
     sharing_generation = settings.fleet_sharing_consent_generation
@@ -563,12 +558,7 @@ def _validate_voice_revision(
     app, robot_id, conversation, memory_revision, owner, current_tool_context,
 ):
     # A current voice turn alone cannot certify private facts survived an operator edit.
-    has_pending = (
-        getattr(app.state, "_has_pending_memory_mutations", None)
-        or getattr(getattr(app.state, "runtime", None), "_has_pending_memory_mutations", None)
-    )
-    if callable(has_pending) and has_pending(robot_id):
-        raise HTTPException(409, "Private memory mutation in progress")
+    _require_no_pending_memory_mutation(app, robot_id)
     current_conv = getattr(app.state.runtime, "conversation", None)
     current_revisions = getattr(current_conv, "_private_memory_generation", None)
     if (current_conv is not conversation
@@ -587,7 +577,7 @@ def _publish_voice_recall(
 ):
     # Topical curated facts take precedence; general recall remains episode-first.
     curated = (
-        _matching_curated_fact(core, query)
+        match_curated_fact(core, query)
         if not time_scope and (query is not None or not records) else None
     )
     if owner is not None:

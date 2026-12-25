@@ -980,12 +980,12 @@ def test_full_recall_candidate_ranking_is_stable_across_row_order():
 
     now = 1_700_000_000.0
     rows = [
-        (f"note{i:03}", "robot-01", 1, "object", "silver key", now - 60, 0.8, -1e-6)
+        (f"note{i:03}", "robot-01", 1, "object", "silver key", now - 60, 0.8, -1e-6, 0)
         for i in range(248)
     ]
     rows.extend([
-        ("note248", "robot-02", 0, "object", "silver key", now - 60, 0.8, -1e-6),
-        ("note249", "robot-01", 1, "object", "silver key", now - 86400, 0.1, -0.25),
+        ("note248", "robot-02", 0, "object", "silver key", now - 60, 0.8, -1e-6, 0),
+        ("note249", "robot-01", 1, "object", "silver key", now - 86400, 0.1, -0.25, 0),
     ])
     expected = ["note249", *(f"note{i:03}" for i in range(247, 236, -1))]
     for candidates in (rows, rows[::-1], rows[::2] + rows[1::2]):
@@ -1000,7 +1000,7 @@ def test_recall_accepts_up_to_one_minute_of_clock_skew():
 
     now = 1_700_000_000.0
     for offset, expected in ((59, ["key"]), (60, ["key"]), (61, [])):
-        row = ("key", "robot-01", 1, "object", "silver key", now + offset, 0.8, -0.4)
+        row = ("key", "robot-01", 1, "object", "silver key", now + offset, 0.8, -0.4, 0)
         result = _rank_search_rows("robot-01", [row], now=now, limit=1, own_only=True)
         assert [item.event_id for item in result] == expected, offset
 
@@ -1010,10 +1010,10 @@ def test_recall_fills_remaining_space_with_the_best_deferred_repeat():
 
     now = 1_700_000_000.0
     rows = [
-        ("top", "robot-01", 1, "object", "silver key", now, 0.8, -0.4),
-        ("dup1", "robot-01", 1, "object", "SILVER KEY", now, 0.8, -0.3),
-        ("dup2", "robot-01", 1, "object", "silver   key", now, 0.8, -0.2),
-        ("distinct", "robot-01", 1, "object", "brass key in a drawer", now, 0.8, -0.1),
+        ("top", "robot-01", 1, "object", "silver key", now, 0.8, -0.4, 0),
+        ("dup1", "robot-01", 1, "object", "SILVER KEY", now, 0.8, -0.3, 0),
+        ("dup2", "robot-01", 1, "object", "silver   key", now, 0.8, -0.2, 0),
+        ("distinct", "robot-01", 1, "object", "brass key in a drawer", now, 0.8, -0.1, 0),
     ]
     expected_by_limit = {
         1: ["top"],

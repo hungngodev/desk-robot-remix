@@ -7,7 +7,6 @@ import os
 import stat
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -135,6 +134,7 @@ async def fast_sleep(_seconds):
     (185, .020),  # Head age plus transport delay exceeds 200 ms.
     (76, .125),  # Exactly one millisecond beyond the inclusive boundary.
     (20, .210),  # Even a young frame expires during a long HTTP response.
+    (75, 1.125),  # 125 ms awake plus one second suspended.
 ])
 async def test_capture_rejects_http_delay_that_expires_optical_evidence(
     monkeypatch, optical_age_ms, roundtrip_s,
@@ -145,6 +145,7 @@ async def test_capture_rejects_http_delay_that_expires_optical_evidence(
     def handler(request):
         calls.append(request)
         sample = position_records()[0]["ir"].copy()
+        sample["left_seq"] = len(calls)
         sample["left_age_ms"] = optical_age_ms
         return httpx.Response(200, json=sample)
 
@@ -157,10 +158,7 @@ async def test_capture_rejects_http_delay_that_expires_optical_evidence(
 
     monkeypatch.setattr(cal.httpx, "AsyncClient", create_client)
     moments = iter((1000.0, 1000.0 + roundtrip_s))
-    # Rebind this script's clock only; do not alter asyncio's global clock.
-    monkeypatch.setattr(
-        cal, "time", SimpleNamespace(monotonic=lambda: next(moments)),
-    )
+    monkeypatch.setitem(vars(cal), "continuous_monotonic", moments.__next__)
     with pytest.raises(ValueError, match="Delayed terminal IR HTTP response"):
         await cal.capture(
             "http://localhost:8765", "S" * 40, "robot-01", "left", 20, .05,
@@ -197,7 +195,7 @@ async def test_capture_accepts_fast_delivery_inside_optical_age_budget(
         ticks[0] += 1
         return 1000.0 + index + (roundtrip_s if phase else 0.0)
 
-    monkeypatch.setattr(cal, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setitem(vars(cal), "continuous_monotonic", clock)
     rows = await cal.capture(
         "http://localhost:8765", "S" * 40, "robot-01", "left", 20, .05,
     )
@@ -558,6 +556,34 @@ def reflection_control(rows, *, left=False, right=False, count=20):
     return rows
 
 
+@pytest.mark.parametrize("last_delay", [.125, .200, .201, 1.125])
+async def test_reflection_control_requires_fresh_negative_delivery(monkeypatch, last_delay):
+    negative = reflection_control(position_records(), count=1)[-1]["ir"]
+    calls = 0
+    now = 2048.0
+
+    async def get(_client, url):
+        nonlocal calls, now
+        calls += 1
+        now += last_delay if calls == 20 else .125
+        return httpx.Response(200, json=negative, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(cal.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(cal.httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(cal, "continuous_monotonic", lambda: now)
+    trial = cal.capture(
+        "http://localhost:8765", "S" * 40, "robot-01", "reflection_only", 20, .05,
+    )
+    if last_delay > .2:
+        with pytest.raises(ValueError, match="Delayed terminal IR HTTP response"):
+            await trial
+    else:
+        rows = await trial
+        result = cal.analyze(position_records() + rows, "robot-01", expected_dock_id=4)
+        assert result["candidate_reflection_control_clear"] is True
+    assert calls == 20
+
+
 @pytest.mark.parametrize(("left", "right"), [(True, False), (False, True), (True, True)])
 def test_reflection_only_decode_blocks_candidate_control(left, right):
     result = cal.analyze(
@@ -782,3 +808,110 @@ def test_lighting_conditions_are_analyzed_separately_not_pooled():
     ] is False
     assert pooled["candidate_differential_signal"] is False
     assert pooled["physical_acceptance_pass"] is False
+
+
+def test_outage_reports_full_window_for_silent_and_leading_dropouts():
+    """Silent and leading-dropout receivers must report full elapsed outage, not 0 s."""
+    result = cal.analyze(position_records(), "robot-01")
+    positions = result["positions"]
+    assert positions["left"]["longest_left_outage_s"] == 0.25
+    assert positions["left"]["longest_right_outage_s"] == 4.75
+    assert positions["center"]["longest_left_outage_s"] == 0.25
+    assert positions["center"]["longest_right_outage_s"] == 0.25
+    assert positions["right"]["longest_left_outage_s"] == 4.75
+    assert positions["right"]["longest_right_outage_s"] == 0.25
+
+    # Leading, trailing, and middle outages over the same 20-sample 4.75 s window.
+    stamps = [1000.0 + 0.25 * i for i in range(20)]
+    leading = [{"stamp": t, "hit": i == 19} for i, t in enumerate(stamps)]
+    trailing = [{"stamp": t, "hit": i == 0} for i, t in enumerate(stamps)]
+    middle = [{"stamp": t, "hit": i not in (1, 2, 3)} for i, t in enumerate(stamps)]
+    assert cal._outage_max_seconds(leading, "hit") == 4.75
+    assert cal._outage_max_seconds(trailing, "hit") == 4.75
+    assert cal._outage_max_seconds(middle, "hit") == 1.0
+    assert cal._outage_max_seconds([], "hit") == 0.0
+    assert cal._outage_max_seconds([{"stamp": 1000.0, "hit": False}], "hit") == 0.0
+
+
+def test_require_lighting_cannot_drop_untagged_reflection_hit(monkeypatch, tmp_path, capsys):
+    """Appending an untagged reflection hit must never flip clear to true under --require-lighting."""
+    rows = reflection_control(position_records(), count=20)
+    for row in rows:
+        row["ambient_condition"] = "baseline"
+    reflection_control(rows, left=True, count=1)
+
+    for required in (None, ("baseline",)):
+        result = cal.analyze(
+            rows, "robot-01", expected_dock_id=4,
+            required_lighting_conditions=required,
+        )
+        assert result["observations_total"] == 81
+        assert result["reflection_control_records"] == 21
+        assert result["reflection_control_valid_records"] == 1
+        assert result["candidate_reflection_control_clear"] is False
+        assert result["candidate_differential_signal"] is False
+        assert result["independent_fresh_minimum_met"] is False
+        assert result["by_lighting_condition"]["baseline"]["candidate_reflection_control_clear"] is True
+        assert result["physical_acceptance_pass"] is False
+        assert result["motor_authorized"] is False
+        assert result["charging_authorized"] is False
+
+    trial_file = tmp_path / "mixed_reflection.jsonl"
+    trial_file.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            "calibrate_terminal_ir.py",
+            "--robot", "robot-01",
+            "--dock-id", "4",
+            "--input", str(trial_file),
+            "--require-lighting", "baseline",
+        ],
+    )
+    cal.main()
+    cli_result = json.loads(capsys.readouterr().out)
+    assert cli_result["observations_total"] == 81
+    assert cli_result["reflection_control_records"] == 21
+    assert cli_result["reflection_control_valid_records"] == 1
+    assert cli_result["candidate_reflection_control_clear"] is False
+
+
+def test_multi_lighting_cannot_drop_untagged_or_incomplete_condition_reflection_hits():
+    """Neither untagged rows nor incomplete lighting subsets may hide reflection hits."""
+    baseline = reflection_control(position_records(), count=20)
+    for row in baseline:
+        row["ambient_condition"] = "baseline"
+
+    glare = reflection_control(position_records(), count=20)
+    seq_offset_l = baseline[-1]["ir"]["left_seq"]
+    seq_offset_r = baseline[-1]["ir"]["right_seq"]
+    stamp_offset = baseline[-1]["received_monotonic"] + 1.0 - glare[0]["received_monotonic"]
+    for row in glare:
+        row["ambient_condition"] = "daylight_glare"
+        row["received_monotonic"] += stamp_offset
+        row["ir"]["left_seq"] += seq_offset_l
+        row["ir"]["right_seq"] += seq_offset_r
+
+    combined = baseline + glare
+    reflection_control(combined, right=True, count=1)
+    result = cal.analyze(combined, "robot-01", expected_dock_id=4)
+    assert result["observations_total"] == 161
+    assert result["reflection_control_records"] == 41
+    assert result["reflection_control_valid_records"] == 1
+    assert result["candidate_reflection_control_clear"] is False
+    assert result["candidate_differential_signal"] is False
+    assert result["physical_acceptance_pass"] is False
+
+    # Incomplete tagged condition with only a reflection hit still reports the hit.
+    incomplete = reflection_control(position_records(), count=20)
+    for row in incomplete:
+        row["ambient_condition"] = "baseline"
+    reflection_control(incomplete, left=True, count=1)
+    incomplete[-1]["ambient_condition"] = "daylight_glare"
+    partial = cal.analyze(incomplete, "robot-01", expected_dock_id=4)
+    assert partial["observations_total"] == 81
+    assert partial["by_lighting_condition"]["daylight_glare"]["reflection_control_records"] == 1
+    assert partial["by_lighting_condition"]["daylight_glare"]["reflection_control_valid_records"] == 1
+    assert partial["reflection_control_records"] == 21
+    assert partial["reflection_control_valid_records"] == 1
+    assert partial["candidate_reflection_control_clear"] is False

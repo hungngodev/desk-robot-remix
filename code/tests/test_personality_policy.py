@@ -131,6 +131,8 @@ def test_bounded_wait_elapsed_releases_calm_and_dramatic_after_peer_resets():
 
 @pytest.mark.parametrize("claim", [
     "48% humidity", "forty eight percent RH", "48 percent relative humidity",
+    "Humidity is 48%", "Relative humidity is forty-eight percent", "RH: 48 per cent",
+    "Battery 48%, humidity 48%", "Humidity reads 48% and battery is 48%",
 ])
 @pytest.mark.parametrize("rh", [None, 3200, -1, True, math.nan])
 def test_explicit_humidity_never_borrows_battery(claim, rh):
@@ -165,6 +167,8 @@ def test_claim_must_be_in_physical_percent_range(claim):
 
 @pytest.mark.parametrize("claim", [
     "48% battery", "32% humidity", "thirty two percent RH",
+    "Battery 48%, humidity 32%", "RH is at thirty-two percent, battery 48%",
+    "Humidity is unknown, battery 48%",
     "Battery 48%, humidity 32% RH", "Cell 3.8 V", "Battery 4.8e1%",
     "Cell 3.8 V, 48%", "Battery +48% at +3.8 V", "Battery 4.8e+1% at 38e-1 V",
     "Battery forty-eight percent", "Pet one reports 48%", "Model 1, 48%",
@@ -181,6 +185,7 @@ def test_correct_typed_claim_still_allowed(claim):
     "We are 50% done with the checklist.",
     "About 20 percent chance of rain.",
     "Give it 110% effort.",
+    "I'm 100% sure the humidity changed.",
     "Model 1, 48%.",
 ])
 def test_benign_non_power_percentages_allowed_without_receipt(claim):
@@ -195,6 +200,8 @@ def test_benign_non_power_percentages_allowed_without_receipt(claim):
     "Gauge reads 48%.",
     "Battery 48%, 100% sure!",
     "100.5% humidity.",
+    "Humidity is 84%", "Relative humidity is eighty-four percent", "RH = 84%",
+    "Humidity is minus 48%", "Humidity is 1,048%",
     "Battery NaN%.",
     "Cell 3.8 V.",
 ])

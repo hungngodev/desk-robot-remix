@@ -277,7 +277,7 @@ def overlay_sources() -> dict[str, str]:
         if (
             path.parent != overlay
             or not path.name.startswith("desk_robot_")
-            or path.name == "desk_robot_omni_wire.py"
+            or path.name in {"desk_robot_omni_wire.py", "desk_robot_personality_policy.py"}
         ):
             raise ValueError(f"Unexpected server overlay module: {path.relative_to(overlay)}")
         names.add(path.name)
@@ -437,6 +437,11 @@ def files(root):
     changes["desk_robot_omni_wire.py"] = (
         HERE.parent / "src/desk_robot/realtime_omni_protocol.py"
     ).read_text()
+    changes["desk_robot_personality_policy.py"] = once(
+        (HERE.parent / "src/desk_robot/personality_policy.py").read_text(),
+        "from .sensor_event_contract import is_finite_number",
+        "from desk_robot_json_strict import is_finite_number",
+    )
     path = "core/providers/tools/server_plugins/plugin_executor.py"
     changes[path] = patch_plugin_executor((root / path).read_text())
     path = "core/providers/tools/unified_tool_handler.py"

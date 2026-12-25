@@ -11,17 +11,12 @@ from .brain_context import (
     is_camera_derived_timeline_item,
     live_asr_in_current_grant,
 )
-from .sensor_event_contract import is_finite_number
-from .sleep_clock import continuous_monotonic, validate_elapsed_with_sleep
+from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
 
 if TYPE_CHECKING:
     from .config import Settings
 
 ROOM_EVIDENCE_MAX_AGE_S = 12.0
-
-
-def _valid_clock(value: float) -> bool:
-    return is_finite_number(value) and value >= 0
 
 
 @dataclass
@@ -153,8 +148,8 @@ class GroupContextConsent:
                 return False
             if "source_at" in item:
                 source_at = item.get("source_at")
-                if (not _valid_clock(settings.camera_consent_started_at)
-                        or not _valid_clock(source_at)
+                if (not is_valid_clock_sample(settings.camera_consent_started_at)
+                        or not is_valid_clock_sample(source_at)
                         or source_at < settings.camera_consent_started_at):
                     return False
         if "voice_turn_generation" in item:
@@ -199,7 +194,7 @@ class GroupContextConsent:
         if settings.mode != "hardware":
             return timeline
         start = settings.camera_consent_started_at
-        if not _valid_clock(now) or not _valid_clock(start):
+        if not is_valid_clock_sample(now) or not is_valid_clock_sample(start):
             # Invalid media timing cannot suppress independent safety evidence.
             return [
                 item for item in timeline
@@ -266,9 +261,9 @@ class GroupContextConsent:
         settings = self.settings
         room_stale = False
         if self.room_received_at is not None:
-            room_stale = not _valid_clock(self.room_received_at) or (
+            room_stale = not is_valid_clock_sample(self.room_received_at) or (
                 self.room_received_continuous_at is not None
-                and not _valid_clock(self.room_received_continuous_at)
+                and not is_valid_clock_sample(self.room_received_continuous_at)
             )
             if not room_stale and now is not None:
                 cont_now = (

@@ -29,6 +29,12 @@ def _anchored_spatial() -> dict:
     }
 
 
+@pytest.mark.parametrize("setup", [{}, {"dock_setup_blockers": None}])
+def test_hardware_readiness_requires_dock_setup_evidence(setup):
+    with pytest.raises(TypeError):
+        derive_capability_readiness(_hardware_ready_body(), **setup)
+
+
 def test_hardware_all_capabilities_ready_when_observed_healthy():
     caps = derive_capability_readiness(
         _hardware_ready_body(),
@@ -36,7 +42,7 @@ def test_hardware_all_capabilities_ready_when_observed_healthy():
         camera_ready=True,
         spatial_summary=_anchored_spatial(),
         dock_inhibited=False,
-        dock_qualified=True,
+        dock_setup_blockers=(),
     )
     assert set(caps) == {
         "wheels", "turn_reverse", "lift", "grip", "camera", "spatial", "dock",
@@ -53,7 +59,7 @@ def test_missing_boolean_safety_result_does_not_confirm_actuator_readiness(safet
     else:
         body["safety"] = safety
     caps = derive_capability_readiness(
-        body, mode="hardware", camera_ready=True, dock_qualified=True,
+        body, mode="hardware", camera_ready=True, dock_setup_blockers=(),
     )
     for name in ("wheels", "turn_reverse", "lift", "grip", "dock"):
         assert caps[name] == {
@@ -72,7 +78,7 @@ def test_setup_gaps_surface_per_capability_without_manual_flags():
         mode="hardware",
         camera_ready=True,
         spatial_summary={"initialized": True, "anchored": False, "blocked_reason": "unanchored"},
-        dock_qualified=False,
+        dock_setup_blockers=("dock_calibration_missing", "dock_beacon_unassigned"),
     )
     assert caps["wheels"]["ready"] is True
     assert caps["turn_reverse"] == {
@@ -86,7 +92,8 @@ def test_setup_gaps_surface_per_capability_without_manual_flags():
     }
     assert caps["spatial"] == {"ready": False, "state": "needs_setup", "blockers": ["unanchored"]}
     assert caps["dock"] == {
-        "ready": False, "state": "needs_setup", "blockers": ["dock_motion_unqualified"],
+        "ready": False, "state": "needs_setup",
+        "blockers": ["dock_calibration_missing", "dock_beacon_unassigned"],
     }
 
 
@@ -100,7 +107,7 @@ def test_joint_unqualified_fault_does_not_block_unrelated_capabilities():
         camera_ready=False,
         camera_blockers=("camera_consent_disabled",),
         spatial_summary=None,
-        dock_qualified=True,
+        dock_setup_blockers=(),
     )
     assert caps["wheels"]["ready"] is True
     assert caps["grip"]["ready"] is True
@@ -126,7 +133,7 @@ def test_host_stop_and_dock_faults_fail_closed_across_capabilities():
         camera_ready=True,
         spatial_summary=_anchored_spatial(),
         dock_inhibited=True,
-        dock_qualified=True,
+        dock_setup_blockers=(),
     )
     for name in ("wheels", "lift", "grip", "camera", "spatial", "dock"):
         assert caps[name] == {"ready": False, "state": "fault", "blockers": ["host_stop_blocked"]}
@@ -138,7 +145,7 @@ def test_host_stop_and_dock_faults_fail_closed_across_capabilities():
         mode="hardware",
         camera_ready=True,
         spatial_summary=_anchored_spatial(),
-        dock_qualified=True,
+        dock_setup_blockers=(),
     )
     assert caps_dock["dock"] == {
         "ready": False, "state": "fault", "blockers": ["dock_power_connected"],
