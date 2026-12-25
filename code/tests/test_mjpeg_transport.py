@@ -288,6 +288,17 @@ async def test_batched_stream_rejects_replayed_identity_before_latest(monkeypatc
                 pass
 
 
+def _set_stream_clocks(monkeypatch, awake, continuous):
+    monkeypatch.setattr(
+        "desk_robot.transport.time",
+        SimpleNamespace(monotonic=iter(awake).__next__),
+    )
+    monkeypatch.setattr(
+        "desk_robot.transport.sleep_clock.continuous_monotonic",
+        iter(continuous).__next__,
+    )
+
+
 class TwoPartCameraStream(httpx.AsyncByteStream):
     def __init__(self, frames):
         self.frames = frames
@@ -329,16 +340,7 @@ async def test_late_network_camera_frame_needs_matching_source_clock_progress(
                 token_env="SENSE_TEST_TOKEN", head_url="http://head.example",
             ), client,
         )
-        ticks = iter((100.0, 100.0 + awake_elapsed))
-        continuous = iter((200.0, 205.0))
-        monkeypatch.setattr(
-            "desk_robot.transport.sleep_clock.continuous_monotonic",
-            lambda: next(continuous),
-        )
-        monkeypatch.setattr(
-            "desk_robot.transport.time",
-            SimpleNamespace(monotonic=lambda: next(ticks)),
-        )
+        _set_stream_clocks(monkeypatch, (100.0, 100.0 + awake_elapsed), (200.0, 205.0))
         if device_kept_up:
             received = [when async for _, when in head.stream_frames()]
             assert received == [100.0, 100.0 + awake_elapsed]
@@ -374,11 +376,8 @@ async def test_subsecond_camera_network_backlog_is_not_fresh(monkeypatch):
                 token_env="SENSE_TEST_TOKEN", head_url="http://head.example",
             ), client,
         )
-        ticks = iter((100.0, 100.95))
-        monkeypatch.setattr(
-            "desk_robot.transport.time",
-            SimpleNamespace(monotonic=lambda: next(ticks)),
-        )
+        receipts = (100.0, 100.95)
+        _set_stream_clocks(monkeypatch, receipts, receipts)
         with pytest.raises(HeadError, match="Buffered stale camera frame"):
             async for _ in head.stream_frames():
                 pass
@@ -417,11 +416,7 @@ async def test_camera_backlog_accumulates_from_best_relative_offset(
                 head_url="http://head.example",
             ), client,
         )
-        ticks = iter(receipts)
-        monkeypatch.setattr(
-            "desk_robot.transport.time",
-            SimpleNamespace(monotonic=lambda: next(ticks)),
-        )
+        _set_stream_clocks(monkeypatch, receipts, receipts)
         observed = []
         if stale:
             with pytest.raises(HeadError, match="Buffered stale camera frame"):
