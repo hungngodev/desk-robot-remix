@@ -401,38 +401,36 @@ async def test_simulated_control_lease_random_transitions(monkeypatch, seed):
         )
 
 
+@pytest.mark.parametrize("bad", [-1, True, "3"])
+def test_simulator_rejects_invalid_history_limits(bad):
+    with pytest.raises(ValueError, match="max_history"):
+        simulator.SimulatedHead("robot-01", max_history=bad)
+    with pytest.raises(ValueError, match="max_history"):
+        simulator.SimulatedSpeaker(max_history=bad)
+
+
 @pytest.mark.asyncio
-async def test_simulator_bounds_retained_history_chronologically_and_allows_opt_out():
+@pytest.mark.parametrize(("options", "retained"), [
+    ({}, simulator.DEFAULT_MAX_SIMULATOR_HISTORY),
+    ({"max_history": 3}, 3),
+    ({"max_history": 0}, 0),
+    ({"max_history": None}, simulator.DEFAULT_MAX_SIMULATOR_HISTORY + 3),
+], ids=["default", "three", "zero", "unlimited"])
+async def test_simulator_bounds_retained_history_chronologically_and_allows_opt_out(
+    options, retained,
+):
     robot = SimpleNamespace(id="robot-01")
-    assert simulator.SimulatedHead("robot-01")._max_history == simulator.DEFAULT_MAX_SIMULATOR_HISTORY
-    assert simulator.SimulatedSpeaker()._max_history == simulator.DEFAULT_MAX_SIMULATOR_HISTORY
+    head = simulator.SimulatedHead(robot.id, **options)
+    speaker = simulator.SimulatedSpeaker(**options)
+    operations = ("ping", "halt", "disarm", "stop")
+    count = simulator.DEFAULT_MAX_SIMULATOR_HISTORY + 3
+    commands = [operations[i % len(operations)] for i in range(count)]
 
-    for bad in (-1, True, "3"):
-        with pytest.raises(ValueError, match="max_history"):
-            simulator.SimulatedHead("robot-01", max_history=bad)
-        with pytest.raises(ValueError, match="max_history"):
-            simulator.SimulatedSpeaker(max_history=bad)
+    async with speaker.session([robot]):
+        for i, command in enumerate(commands):
+            await head.command(command)
+            await speaker.say(robot, str(i))
 
-    bounded_head = simulator.SimulatedHead("robot-01", max_history=3)
-    bounded_speaker = simulator.SimulatedSpeaker(max_history=3)
-    for cmd in ("ping", "arm", "keepalive", "stop", "halt"):
-        await bounded_head.command(cmd)
-    async with bounded_speaker.session([robot]):
-        for idx in range(5):
-            await bounded_speaker.say(robot, f"m{idx}")
-    assert bounded_head.commands == ["keepalive", "stop", "halt"]
-    assert bounded_speaker.spoken == [
-        ("robot-01", "m2"),
-        ("robot-01", "m3"),
-        ("robot-01", "m4"),
-    ]
-
-    unlimited_head = simulator.SimulatedHead("robot-01", max_history=None)
-    unlimited_speaker = simulator.SimulatedSpeaker(max_history=None)
-    for _idx in range(5):
-        await unlimited_head.command("ping")
-    async with unlimited_speaker.session([robot]):
-        for idx in range(5):
-            await unlimited_speaker.say(robot, f"u{idx}")
-    assert len(unlimited_head.commands) == 5
-    assert len(unlimited_speaker.spoken) == 5
+    first = count - retained
+    assert head.commands == commands[first:]
+    assert speaker.spoken == [(robot.id, str(i)) for i in range(first, count)]
