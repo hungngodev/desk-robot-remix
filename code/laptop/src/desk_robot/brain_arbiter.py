@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import math
 import re
-from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
@@ -252,7 +251,6 @@ class ProactiveBidTracker:
             raise ValueError("Idle decay interval must be finite and positive")
         self._idle_decay_interval_s = float(idle_decay_interval_s)
         self._bids: dict[str, ProactiveBidRecord] = {}
-        self._bid_order: deque[str] = deque()
         self._streaks: dict[tuple[str, str], int] = {}
         self._blocked_until: dict[tuple[str, str], float] = {}
         self._last_penalty_at: dict[tuple[str, str], float] = {}
@@ -292,11 +290,9 @@ class ProactiveBidTracker:
             issued_at=float(issued_at),
             response_window_end=float(issued_at) + float(response_window_s),
         )
-        while len(self._bid_order) >= self.MAX_RECORDS:
-            oldest = self._bid_order.popleft()
-            self._bids.pop(oldest, None)
+        while len(self._bids) >= self.MAX_RECORDS:
+            del self._bids[next(iter(self._bids))]
         self._bids[bid_id] = record
-        self._bid_order.append(bid_id)
         return record
 
     def confirm_delivery(
@@ -341,7 +337,7 @@ class ProactiveBidTracker:
     def cancel_pending_for_robot(self, robot_id: str, reason: str = "neutral") -> int:
         """Neutrally finalize all unfinalized bids belonging to robot_id."""
         cancelled = 0
-        for bid_id in list(self._bid_order):
+        for bid_id in list(self._bids):
             bid = self._bids.get(bid_id)
             if bid is not None and not bid.finalized and bid.robot_id == robot_id:
                 if self.cancel_neutral(bid_id, reason=reason):
@@ -350,7 +346,7 @@ class ProactiveBidTracker:
 
     def active_bid_for_robot(self, robot_id: str) -> ProactiveBidRecord | None:
         """Return the most recent unfinalized bid for robot_id, if any."""
-        for bid_id in reversed(self._bid_order):
+        for bid_id in reversed(self._bids):
             bid = self._bids.get(bid_id)
             if bid is not None and not bid.finalized and bid.robot_id == robot_id:
                 return bid
@@ -461,7 +457,7 @@ class ProactiveBidTracker:
     def sweep_expired(self, now: float, *, generation_for: Mapping[str, int]) -> int:
         """Finalize any bids whose response window closed at or before now."""
         advanced = 0
-        for bid_id in list(self._bid_order):
+        for bid_id in list(self._bids):
             bid = self._bids.get(bid_id)
             if bid is None or bid.finalized or now < bid.response_window_end:
                 continue

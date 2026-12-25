@@ -1,23 +1,14 @@
 """Offline native video/audio probe checks; no service or robot required."""
 import asyncio
-import importlib.util
 import json
 import wave
 from pathlib import Path
 
 import pytest
 from desk_robot.config import load_settings
+from omni_smoke_fixture import smoke_module
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def smoke_module():
-    spec = importlib.util.spec_from_file_location(
-        "omni_duplex_smoke", ROOT / "scripts/omni_duplex_smoke.py",
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def test_native_audio_probe_rejects_unencrypted_remote_voice_urls():

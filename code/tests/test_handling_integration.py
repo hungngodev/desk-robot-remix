@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from desk_robot.config import load_settings
 from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.pet import PetController
@@ -38,10 +37,8 @@ class NoneVision:
 
 
 @pytest.mark.parametrize("threshold", [25, 38, 75])
-async def test_qualified_real_wroom_imu_slow_lift_reaches_only_own_memory(tmp_path, threshold):
-    settings = load_settings(
-        Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
-    )
+async def test_qualified_real_wroom_imu_slow_lift_reaches_only_own_memory(tmp_path, fleet, threshold):
+    settings = fleet
     settings.mode = "hardware"
     settings.robots[0].handling_tilt_threshold_deg = threshold
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
@@ -109,11 +106,11 @@ async def test_qualified_real_wroom_imu_slow_lift_reaches_only_own_memory(tmp_pa
         await pet.close()
 
 
-async def test_repeated_tilts_stop_suppressing_activity_after_sleep(tmp_path, monkeypatch):
+async def test_repeated_tilts_stop_suppressing_activity_after_sleep(tmp_path, fleet, monkeypatch):
     import time
     from unittest.mock import AsyncMock
 
-    settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    settings = fleet
     settings.mode = "hardware"
     rid = "robot-01"
     clock = [1000.0, 5000.0]
@@ -156,11 +153,11 @@ async def test_repeated_tilts_stop_suppressing_activity_after_sleep(tmp_path, mo
         await pet.close()
 
 
-async def test_simulated_imu_never_creates_physical_fact_or_camera_trigger(tmp_path):
+async def test_simulated_imu_never_creates_physical_fact_or_camera_trigger(tmp_path, fleet):
     async def run_sequence(mode: str):
-        settings = load_settings(
-            Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
-        )
+        settings = fleet.model_copy(deep=True)
+        settings.memory_dir = fleet.memory_dir / mode
+        settings.trials_file = fleet.trials_file.parent / mode / fleet.trials_file.name
         settings.mode = mode
         memory = MemoryStore(
             tmp_path / mode, [robot.id for robot in settings.robots]
@@ -213,10 +210,8 @@ async def test_simulated_imu_never_creates_physical_fact_or_camera_trigger(tmp_p
     assert seen_q == [("robot-01", "handling_tilt")]
     assert motor_q is False
 
-async def test_body_poll_counts_transport_age_before_handling_memory(tmp_path):
-    settings = load_settings(
-        Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
-    )
+async def test_body_poll_counts_transport_age_before_handling_memory(tmp_path, fleet):
+    settings = fleet
     settings.mode = "hardware"
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
     conversation = Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory)
@@ -274,11 +269,11 @@ async def test_body_poll_counts_transport_age_before_handling_memory(tmp_path):
     [(20, 0.05, 0.08, 1), (75, 0.0625, 0.0625, 1), (76, 0.0625, 0.0625, 0)],
 )
 async def test_body_poll_charges_imu_admission_once(
-    tmp_path, monkeypatch, age_ms, transit, admission, expected,
+    tmp_path, fleet, monkeypatch, age_ms, transit, admission, expected,
 ):
     from desk_robot import pet as pet_module
 
-    settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    settings = fleet
     settings.mode = "hardware"
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
     conversation = Conversation(settings, NoneChat(), SimulatedSpeaker(), memory=memory)
@@ -321,16 +316,14 @@ async def test_body_poll_charges_imu_admission_once(
 
 
 async def test_drx062_fault_handling_discrimination_in_active_dialogue_without_memory(
-    tmp_path,
+    tmp_path, fleet,
 ):
     """Typed fault cause, upright lift candidate, single cliff, tilt and putdown stay distinct."""
     from desk_robot.attention import AttentionLedger
     from desk_robot.brain_context import compose_brain_context
     from desk_robot.multimodal import CameraFrameHub
 
-    settings = load_settings(
-        Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
-    )
+    settings = fleet
     settings.mode = "hardware"
     settings.voice_memory_tools_enabled = False
     memory = MemoryStore(tmp_path, [r.id for r in settings.robots])
@@ -655,9 +648,9 @@ async def test_object_labeled_jaw_grasp_and_release_integration_cycles(monkeypat
     (16384, (0, 0, 16384), 0, "missing", False),
 ])
 async def test_current_mount_pose_qualifies_context_without_suppressing_stop(
-    tmp_path, monkeypatch, rest, current, rate, mutation, possible,
+    tmp_path, fleet, monkeypatch, rest, current, rate, mutation, possible,
 ):
-    settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    settings = fleet
     settings.mode = "hardware"
     rid = "robot-01"
     memory = MemoryStore(tmp_path, [robot.id for robot in settings.robots])
@@ -725,9 +718,9 @@ async def test_current_mount_pose_qualifies_context_without_suppressing_stop(
 
 @pytest.mark.parametrize("mixed", [False, True])
 async def test_continuous_shake_has_one_social_edge_and_no_false_baseline(
-    tmp_path, monkeypatch, mixed,
+    tmp_path, fleet, monkeypatch, mixed,
 ):
-    settings = load_settings(Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml")
+    settings = fleet
     settings.mode = "hardware"
     rid = "robot-01"
     memory = MemoryStore(tmp_path, [rid])

@@ -20,6 +20,42 @@ struct MuxWriteProbe {
   unsigned write(std::uint8_t value) { ++writes; mask = value; return write_count; }
   unsigned endTransmission(bool value) { ++ends; stop = value; return status; }
 };
+static void check_buffered_wave_after_poll_gap() {
+  const auto previous_ms = fake_arduino_millis();
+  const std::uint32_t start = 0xffffff00U;
+  fake_arduino_millis() = start;
+  for (const auto gap : {700U, 701U, 3000U}) {
+    TwoWire wire;
+    desk_robot::AccessorySensors sensors;
+    CHECK(sensors.begin(wire));
+    const auto& prox = sensors.readings().proximity;
+    const auto sweep = [&](std::uint32_t start) {
+      for (unsigned lane = 0; lane < 7; ++lane)
+        CHECK(sensors.poll(start + lane * 12U));
+    };
+    const auto wave = [&]() {
+      wire.apds_gesture_status = 1;
+      wire.apds_gesture_fifo = {80, 20, 50, 50, 50, 50, 50, 50, 20, 80, 50, 50};
+    };
+    // Also cover a stall between enabling the sensor and the first poll.
+    if (gap != 701U) sweep(start);
+    wave();
+    sweep(start + gap);
+    CHECK(wire.apds_gesture_fifo.empty());
+    wire.apds_gesture_status = 0;
+    sweep(start + gap + 84U);
+    CHECK(prox.valid && prox.at_ms == start + gap + 84U);
+    const unsigned accepted = gap == 700U ? 1U : 0U;
+    CHECK(prox.gesture_events == accepted);
+    CHECK(prox.gesture_at_ms == (accepted ? prox.at_ms : 0U));
+    wave();
+    sweep(start + gap + 168U);
+    wire.apds_gesture_status = 0;
+    sweep(start + gap + 252U);
+    CHECK(prox.gesture_events == accepted + 1U && prox.gesture_direction == 1U);
+  }
+  fake_arduino_millis() = previous_ms;
+}
 static void check_as5600_fake_bus_integrity_and_wheel_capture() {
   TwoWire wire;
   desk_robot::AccessorySensors sensors;
@@ -3152,6 +3188,7 @@ int main() {
     CHECK(current_climate.valid);
     CHECK(current_climate.sample_seq > failed_climate.sample_seq);
     CHECK(sht_wire.extras == 0 && !sht_wire.unsafe_parallel_mux);
+    check_buffered_wave_after_poll_gap();
     check_as5600_fake_bus_integrity_and_wheel_capture();
     check_ina226_math_overflow_rejection();
 

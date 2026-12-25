@@ -127,7 +127,7 @@ async def test_cancelled_command_receipt_cannot_reopen_motion(cancelled_command)
 @pytest.mark.asyncio
 @pytest.mark.parametrize("expired_command", ["halt", "drive 20 20 100"])
 async def test_expired_request_cannot_restore_motion(monkeypatch, expired_command):
-    monkeypatch.setattr("desk_robot.transport._REQUEST_DEADLINE_SECONDS", 0.01)
+    first_deadline = asyncio.timeout(None)
     monkeypatch.setattr("desk_robot.transport.secret", lambda _: "fixture-token")
     sent = []
     replies = {
@@ -140,6 +140,7 @@ async def test_expired_request_cannot_restore_motion(monkeypatch, expired_comman
         command = json.loads(request.content)["command"]
         sent.append(command)
         if len(sent) == 1:
+            first_deadline.reschedule(0)  # Expire only after the adapter receives the command.
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -153,8 +154,10 @@ async def test_expired_request_cannot_restore_motion(monkeypatch, expired_comman
     )
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         head = HttpHead(config, client)
-        with pytest.raises(HeadError, match="deadline expired"):
-            await asyncio.wait_for(head.command(expired_command), timeout=1)
+        with patch("desk_robot.transport.asyncio.timeout", return_value=first_deadline):
+            with pytest.raises(HeadError, match="deadline expired"):
+                await asyncio.wait_for(head.command(expired_command), timeout=1)
+        assert first_deadline.expired()
         with pytest.raises(HeadError, match="require acknowledged HALT"):
             await head.command("arm")
         assert sent == [expired_command]

@@ -241,7 +241,9 @@ async def test_low_warning_belongs_to_its_confirmed_episode(tmp_path, monkeypatc
         await pet.close()
 
 
-async def test_battery_warning_cooldown_survives_description_and_generation_changes(tmp_path):
+async def test_battery_warning_cooldown_survives_description_and_generation_changes(
+    fleet, tmp_path,
+):
     class BatteryChat:
         async def proactive_decision(self, _history, *, tools=None):
             return {"action": "speak", "text": "My charge is getting low."}
@@ -250,9 +252,6 @@ async def test_battery_warning_cooldown_survives_description_and_generation_chan
         async def compare(self, before, after):
             raise AssertionError("Battery speech does not require a camera")
 
-    fleet = load_settings(
-        Path(__file__).resolve().parents[1] / "config/fleet.simulation.toml"
-    )
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
     speaker = SimulatedSpeaker()
     pet = PetController(

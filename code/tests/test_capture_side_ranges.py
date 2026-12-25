@@ -377,11 +377,16 @@ async def test_capture_preserves_selected_lens_at_valid_range_boundaries(side, d
     assert rows[0]["side_ranges"]["mm"][index] == distance
 
 
+async def test_capture_rejects_sleep_during_side_range_request(monkeypatch):
+    ticks = iter([10.0, 11.125])  # 125 ms awake plus one second suspended.
+    monkeypatch.setitem(capture_phase.__globals__, "continuous_monotonic", ticks.__next__)
+    with pytest.raises(RuntimeError, match="stale physical side range"):
+        await get(FakeClient([frame(age=225)]))
+
+
 async def test_capture_records_request_age_and_operator_surface_condition(monkeypatch):
     ticks = iter([10.0, 10.125])
-    monkeypatch.setitem(capture_phase.__globals__, "time", type(
-        "Clock", (), {"monotonic": staticmethod(lambda: next(ticks))},
-    ))
+    monkeypatch.setitem(capture_phase.__globals__, "continuous_monotonic", ticks.__next__)
     rows = await capture_phase(
         FakeClient([frame(age=225)]), base_url="http://127.0.0.1:8008",
         robot="robot-01", token="operator-private-demo-token", side="left",

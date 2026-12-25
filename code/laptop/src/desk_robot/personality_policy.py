@@ -39,9 +39,15 @@ _DIGIT_VOLTAGE_RE = re.compile(
     rf"{_DIGIT_NUM_PATTERN}\s*(mv|millivolts?|v|volts?)\b",
     re.IGNORECASE,
 )
+_HUMIDITY_LABEL = r"\b(?:rh|relative\s+humidity|humidity)\b"
+_HUMIDITY_PREFIX_RE = re.compile(
+    rf"{_HUMIDITY_LABEL}(?:\s+(?:level|reading))?(?:['’]s|\s+(?:is|reads|measures))?"
+    r"\s*[:=]?\s*(?:currently\s+)?(?:at\s+)?(?:(?:about|around|roughly|approximately)\s+)?$",
+    re.IGNORECASE,
+)
+_PERCENT_UNIT = rf"\s*(?:%|(?:percent|per\s+cent)\b)(\s*{_HUMIDITY_LABEL})?"
 _DIGIT_PERCENT_RE = re.compile(
-    rf"{_DIGIT_NUM_PATTERN}\s*(?:%|(?:percent|per\s+cent)\b)"
-    r"(\s*(?:rh|relative\s+humidity|humidity)\b)?",
+    rf"{_DIGIT_NUM_PATTERN}{_PERCENT_UNIT}",
     re.IGNORECASE,
 )
 _WORD_ONES: dict[str, int] = {
@@ -62,8 +68,7 @@ _WORD_NUM_PATTERN = (
     r"|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)"
 )
 _WORD_PERCENT_RE = re.compile(
-    rf"\b({_WORD_NUM_PATTERN})\s*(?:percent|per\s+cent)\b"
-    r"(\s*(?:rh|relative\s+humidity|humidity)\b)?",
+    rf"\b({_WORD_NUM_PATTERN}){_PERCENT_UNIT}",
     re.IGNORECASE,
 )
 _WORD_VOLTAGE_RE = re.compile(
@@ -81,11 +86,16 @@ _NUMBER_PREFIX_RE = re.compile(
 )
 
 
-def _claim_number(match: re.Match[str]) -> float | None:
+def _claim_number(match: re.Match[str]) -> tuple[float | None, int]:
+    """Keep the start of malformed numbers so their sensor label is not lost."""
     start = match.start(1)
-    if _NUMBER_PREFIX_RE.search(match.string, max(0, start - 32), start):
-        return None
-    phrase = match.group(1)
+    prefix = _NUMBER_PREFIX_RE.search(match.string, max(0, start - 32), start)
+    if prefix:
+        return None, prefix.start()
+    return _parse_claim_number(match.group(1)), start
+
+
+def _parse_claim_number(phrase: str) -> float | None:
     if not phrase[0].isalpha():
         value = float(phrase.replace("−", "-"))
         return value if math.isfinite(value) else None
@@ -196,7 +206,13 @@ def _validated_receipt_power_bounds(
 def proactive_battery_claim_violates_receipt(
     text: str, receipt: Mapping[str, object] | None,
 ) -> bool:
-    """Reject spoken battery/voltage numbers that lack or contradict a fresh receipt."""
+    """Require fresh evidence for power and humidity, not unrelated percentages."""
+    return speech_claim_violates_receipt(text, receipt, require_all_percentages=False)
+
+
+def speech_claim_violates_receipt(
+    text: str, receipt: Mapping[str, object] | None, *, require_all_percentages: bool,
+) -> bool:
     if not isinstance(text, str):
         return True
     normalized = " ".join(text.split())
@@ -214,7 +230,7 @@ def proactive_battery_claim_violates_receipt(
     voltage_claims: list[tuple[float, str]] = []
     for pattern in (_DIGIT_VOLTAGE_RE, _WORD_VOLTAGE_RE):
         for match in pattern.finditer(normalized):
-            value = _claim_number(match)
+            value, _ = _claim_number(match)
             if value is None:
                 return True
             voltage_claims.append((value, match.group(2).lower()))
@@ -227,30 +243,22 @@ def proactive_battery_claim_violates_receipt(
         elif abs(val * 1000.0 - expected_mv) > 10.0:
             return True
 
-    percent_claims: list[tuple[float | None, bool, bool]] = []
     for pattern in (_DIGIT_PERCENT_RE, _WORD_PERCENT_RE):
         for match in pattern.finditer(normalized):
-            explicit_humidity = bool(match.group(2))
-            power_context = (
-                has_power_term
-                or bool(voltage_claims)
-                or bool(_POWER_PERCENT_SUFFIX_RE.match(normalized, match.end()))
+            value, start = _claim_number(match)
+            humidity = match.group(2) or _HUMIDITY_PREFIX_RE.search(
+                normalized, max(0, start - 96), start,
             )
-            value = _claim_number(match)
-            percent_claims.append((value, explicit_humidity, power_context))
-    for val, explicit_humidity, power_context in percent_claims:
-        if not explicit_humidity and not power_context:
-            continue
-        if val is None:
-            return True
-        if not 0 <= val <= 100:
-            return True
-        if explicit_humidity:
-            if expected_rh is None or abs(val - expected_rh) > 0.55:
+            if not (
+                humidity or require_all_percentages or has_power_term or voltage_claims
+                or _POWER_PERCENT_SUFFIX_RE.match(normalized, match.end())
+            ):
+                continue
+            expected = expected_rh if humidity else expected_pct
+            if value is None or not 0 <= value <= 100:
                 return True
-            continue
-        if expected_pct is None or abs(val - expected_pct) > 0.55:
-            return True
+            if expected is None or abs(value - expected) > 0.55:
+                return True
     return False
 
 

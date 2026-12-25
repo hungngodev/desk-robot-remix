@@ -803,7 +803,7 @@ async def test_passive_grant_waits_for_an_open_human_turn_to_end(
     else:
         for _ in range(40):
             bridge.observe_idle_human_voice(head, False, bytes(32 * 20))
-        assert bridge.voice_event_history[-1]["kind"] == "speech_end"
+        assert bridge.voice_event_history[-1].event["kind"] == "speech_end"
         with pytest.raises(RuntimeError, match="human turn"):
             await handlers["/session"](body_request(grant))
         now += .151
@@ -1540,7 +1540,7 @@ async def test_direct_human_barge_failed_head_stop_preserves_authenticated_vad(
     assert one.client_is_speaking
     assert cleared == ["queued"]
     assert bridge.voice_event_cursor == 1
-    assert bridge.voice_event_history[-1]["kind"] == "normal"
+    assert bridge.voice_event_history[-1].event["kind"] == "normal"
     assert bridge.voice_frames.get(one.device_id) is None
     bridge.unregister(one)
 
@@ -1579,7 +1579,7 @@ async def test_group_human_barge_failed_head_stop_keeps_voice_and_aborts_mac(
         assert first.client_abort
         assert bridge.was_interrupted_by_human("mac-01")
         assert bridge.voice_event_cursor == 1
-        assert bridge.voice_event_history[-1]["kind"] == "group"
+        assert bridge.voice_event_history[-1].event["kind"] == "group"
         assert bridge.lease_stopping
     finally:
         bridge.speaker_lock.release()
@@ -1639,7 +1639,7 @@ async def test_missing_native_model_cannot_block_authenticated_physical_barge(
         "session_id": "physical-stop-first", "flush_generation": 1,
     }]
     assert bridge.voice_event_cursor == 1
-    assert bridge.voice_event_history[-1]["kind"] == kind
+    assert bridge.voice_event_history[-1].event["kind"] == kind
     assert first.client_abort
     assert failure.__name__ in caplog.text
     assert "private adapter detail" not in caplog.text
@@ -2100,7 +2100,7 @@ async def test_live_stream_interrupt_fences_remaining_opus_packets(bridge, monke
             await asyncio.sleep(0)
             release_first.set()
             assert await asyncio.wait_for(barge, timeout=2)
-            assert bridge.voice_event_history[-1]["kind"] == "group"
+            assert bridge.voice_event_history[-1].event["kind"] == "group"
         else:
             payload = {"device_id": "mac-01"}
             if reason == "operator_stop":
@@ -2188,7 +2188,6 @@ async def test_real_events_handler_session_change_rebases_listener(
             # Replace process-owned event state behind the actual HTTP handler.
             monkeypatch.setattr(bridge, "BRIDGE_SESSION_ID", "b" * 12)
             bridge.voice_event_history.clear()
-            bridge.voice_event_timestamps.clear()
             bridge.voice_turn_generation.clear()
             bridge.voice_event_cursor = 0
             for _ in range(replacement_cursor):
@@ -2216,8 +2215,8 @@ async def test_voice_event_turn_generations_track_each_registered_head(bridge):
     assert bridge.record_human_voice(peer, "group")
     assert bridge.record_human_voice(first, "normal")
     assert [
-        (event["robot_id"], event["kind"], event["voice_turn_generation"])
-        for event in bridge.voice_event_history
+        (row.event["robot_id"], row.event["kind"], row.event["voice_turn_generation"])
+        for row in bridge.voice_event_history
     ] == [
         ("robot-01", "speech_start", 1),
         ("robot-01", "speech_end", 1),
@@ -2240,7 +2239,7 @@ async def test_voice_event_turn_generations_track_each_registered_head(bridge):
     assert bridge.current_voice_turn_generations()["robot-01"] == 3
     assert not bridge.record_human_voice(first, "normal")
     assert bridge.record_human_voice(successor, "speech_start")
-    assert bridge.voice_event_history[-1]["voice_turn_generation"] == 4
+    assert bridge.voice_event_history[-1].event["voice_turn_generation"] == 4
 
 
 async def test_events_snapshot_recovers_missed_active_vad_and_cleans_up(bridge):
@@ -2264,11 +2263,13 @@ async def test_events_snapshot_recovers_missed_active_vad_and_cleans_up(bridge):
     assert bridge.active_idle_speech_robots() == []
 
 
-async def test_real_voice_event_ring_overflow_detected(bridge):
+async def test_real_voice_event_ring_overflow_detected(bridge, monkeypatch):
     one = conn("mac-01")
     bridge.register(one)
-    for _ in range(135):
-        assert bridge.record_human_voice(one, "normal")
+    with monkeypatch.context() as clock:
+        clock.setattr(bridge.time, "monotonic_ns", lambda: bridge.voice_event_cursor * 1_000_000)
+        for _ in range(135):
+            assert bridge.record_human_voice(one, "normal")
     async with TestClient(TestServer(bridge.create_app())) as client:
         result = await client.get("/events?after=1", headers={
             "Authorization": "Bearer " + "s" * 40,
@@ -2278,6 +2279,9 @@ async def test_real_voice_event_ring_overflow_detected(bridge):
         assert data["lost"] is True
         assert len(data["events"]) == 128
         assert data["events"][0]["seq"] == 8
+        assert json.loads(result.headers["X-Desk-Robot-Event-Timestamps"]) == {
+            str(seq): seq * 1000 for seq in range(8, 136)
+        }
 
 
 
@@ -2301,7 +2305,7 @@ async def test_physical_normal_barge_in_emits_only_from_live_registered_connecti
     assert bridge.voice_event_cursor == 0
     assert await bridge.interrupt_for_normal_voice(one, True)
     assert bridge.voice_event_cursor == 1
-    assert list(bridge.voice_event_history) == [{
+    assert [row.event for row in bridge.voice_event_history] == [{
         "seq": 1, "robot_id": "robot-01",
         "kind": "normal", "source": "xiaozhi_aec_vad",
         "voice_turn_generation": 1,
@@ -2325,7 +2329,7 @@ def test_idle_real_human_vad_queues_one_voice_video_hint_per_utterance(bridge):
     assert bridge.observe_idle_human_voice(one, True)
     assert not bridge.observe_idle_human_voice(one, True)
     assert len(bridge.voice_event_history) == 1
-    first = bridge.voice_event_history[-1]
+    first = bridge.voice_event_history[-1].event
     assert first["kind"] == "speech_start"
     assert first["source"] == "xiaozhi_server_vad"
     assert first["robot_id"] == "robot-01"
@@ -2336,8 +2340,8 @@ def test_idle_real_human_vad_queues_one_voice_video_hint_per_utterance(bridge):
     assert len(bridge.voice_event_history) == 1
     assert not bridge.observe_idle_human_voice(one, False, b"\x00" * (32 * 400))
     assert not bridge.observe_idle_human_voice(one, False, b"\x00" * (32 * 400))
-    assert bridge.voice_event_history[-1]["kind"] == "speech_end"
-    assert bridge.voice_event_history[-1]["source"] == "xiaozhi_server_vad"
+    assert bridge.voice_event_history[-1].event["kind"] == "speech_end"
+    assert bridge.voice_event_history[-1].event["source"] == "xiaozhi_server_vad"
     assert not bridge.observe_idle_human_voice(one, True)
     assert bridge.observe_idle_human_voice(one, True)
     assert len(bridge.voice_event_history) == 3
@@ -2402,9 +2406,9 @@ def test_ongoing_voice_refreshes_floor_without_replaying_speech_start(bridge):
     assert bridge.human_speech_active() is True
     half_silence = b"\x00" * (32 * 400)
     assert not bridge.observe_idle_human_voice(head, False, half_silence)
-    assert bridge.voice_event_history[-1]["kind"] == "speech_start"
+    assert bridge.voice_event_history[-1].event["kind"] == "speech_start"
     assert not bridge.observe_idle_human_voice(head, False, half_silence)
-    assert bridge.voice_event_history[-1]["kind"] == "speech_end"
+    assert bridge.voice_event_history[-1].event["kind"] == "speech_end"
     bridge.unregister(head)
     assert bridge.human_speech_active() is False
 
@@ -2424,17 +2428,17 @@ def test_idle_speech_end_gates_on_pcm_duration_across_chunkings_and_short_pauses
     chunk = b"\x00" * (32 * chunk_ms)
     assert bridge.observe_idle_human_voice(head, True, chunk) is False
     assert bridge.observe_idle_human_voice(head, True, chunk) is True
-    assert bridge.voice_event_history[-1]["kind"] == "speech_start"
+    assert bridge.voice_event_history[-1].event["kind"] == "speech_start"
 
     # A brief pause (even 2..expected-1 non-speech callbacks) must NOT end the
     # turn when elapsed non-speech PCM is below 800 ms, and resumed speech resets
     # the silence budget back to zero.
     for _ in range(expected_frames - 1):
         assert not bridge.observe_idle_human_voice(head, False, chunk)
-        assert bridge.voice_event_history[-1]["kind"] == "speech_start"
+        assert bridge.voice_event_history[-1].event["kind"] == "speech_start"
     assert not bridge.observe_idle_human_voice(head, False, None)
     assert not bridge.observe_idle_human_voice(head, False, b"")
-    assert bridge.voice_event_history[-1]["kind"] == "speech_start"
+    assert bridge.voice_event_history[-1].event["kind"] == "speech_start"
     assert not bridge.observe_idle_human_voice(head, True, chunk)
 
     # Full elapsed non-speech PCM across any chunking emits speech_end cleanly
@@ -2442,7 +2446,7 @@ def test_idle_speech_end_gates_on_pcm_duration_across_chunkings_and_short_pauses
     for idx in range(expected_frames):
         assert not bridge.observe_idle_human_voice(head, False, chunk)
         expected_kind = "speech_end" if idx == expected_frames - 1 else "speech_start"
-        assert bridge.voice_event_history[-1]["kind"] == expected_kind
+        assert bridge.voice_event_history[-1].event["kind"] == expected_kind
     bridge.unregister(head)
 
 
@@ -2467,7 +2471,7 @@ async def test_urgent_barge_in_is_immediate_independent_of_speech_end_silence_ga
     bridge.active_device_id = "mac-01"
     assert not await bridge.interrupt_for_user_voice(head, True)
     assert await bridge.interrupt_for_user_voice(head, True)
-    assert bridge.voice_event_history[-1]["kind"] == "group"
+    assert bridge.voice_event_history[-1].event["kind"] == "group"
     assert head.client_abort is True
     bridge.unregister(head)
 
@@ -4393,7 +4397,7 @@ async def test_group_barge_orders_stop_after_inflight_opus(bridge, monkeypatch):
         assert await asyncio.wait_for(barge, timeout=1)
         await asyncio.wait_for(sending, timeout=1)
         assert current.client_abort
-        assert bridge.voice_event_history[-1]["kind"] == "group"
+        assert bridge.voice_event_history[-1].event["kind"] == "group"
         assert sent[0] == b"opus"
         assert json.loads(sent[1]) == {
             "type": "tts", "state": "stop", "flush": True,
@@ -5102,7 +5106,7 @@ async def test_native_direct_reply_waits_only_for_its_own_speech_end(bridge, mon
         async with asyncio.timeout(2):
             await feed(True, 14)
             await feed(False, 18 if case == "released" else 14)
-            assert bridge.voice_event_history[-1]["kind"] == "speech_end"
+            assert bridge.voice_event_history[-1].event["kind"] == "speech_end"
             await session._receive_model()
             assert session.model_chunks == 1
             workers.append(asyncio.create_task(session._play()))

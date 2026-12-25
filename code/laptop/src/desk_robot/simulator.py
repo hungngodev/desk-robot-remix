@@ -53,7 +53,6 @@ class SimulatedHead:
         self.lift_down = lift_down
         self.lift_up = lift_up
         self.armed = False
-        self.servos_attached = False
         self.lift_attached = False
         self.grip_attached = False
         self._max_history = _validate_max_history(max_history)
@@ -74,6 +73,10 @@ class SimulatedHead:
         # Synthetic floor classifications, not calibrated VL53L0X measurements.
         self._floor_safe = [True] * 4
         self._cliff_fault_sensor: int | None = None
+
+    @property
+    def servos_attached(self) -> bool:
+        return self.lift_attached or self.grip_attached
 
     def inject_cliff_sample(self, lane: int, *, safe: bool) -> None:
         """Inject one classified floor sample; a single unsafe sample latches STOP."""
@@ -200,10 +203,8 @@ class SimulatedHead:
             if op == "arm":
                 self.lift_attached = True
                 self.grip_attached = True
-                self.servos_attached = True
             elif op == "armlift":
                 self.lift_attached = True
-                self.servos_attached = True
         elif op in {"disarm", "halt"}:
             self._stop_motion()
             self.armed = False
@@ -214,7 +215,6 @@ class SimulatedHead:
         if op == "disarm":
             self.lift_attached = False
             self.grip_attached = False
-            self.servos_attached = False
         if (op == "lift" and not self.lift_attached) or (
             op == "grip" and not self.grip_attached
         ):

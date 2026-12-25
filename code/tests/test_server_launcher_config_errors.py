@@ -96,7 +96,18 @@ def test_launcher_preflight(launcher, tmp_path, monkeypatch, capsys, phase, erro
         local.write_text(yaml.safe_dump(settings))
         local.chmod(0o600)
     fleet = tmp_path / "fleet.toml"
-    fleet.write_text('[[robots]]\nid="robot-01"\ndevice_id="head-01"\nvoice="af_heart"\n')
+    # Configuration order need not match the order of either identity or voice.
+    fleet_voices = [
+        ("Pet-C", "head-04", "af_heart"),
+        ("Pet-A", "head-02", "am_adam"),
+        ("Unprovisioned", "", "am_michael"),
+        ("Pet-D", "head-01", "af_nicole"),
+        ("Pet-B", "head-03", "af_bella"),
+    ]
+    fleet.write_text("".join(
+        f'[[robots]]\nid="{robot}"\ndevice_id="{head}"\nvoice="{voice}"\n'
+        for robot, head, voice in fleet_voices
+    ))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
     monkeypatch.setattr(sys, "argv", ["run_server.py", "--config", str(fleet)])
@@ -111,7 +122,17 @@ def test_launcher_preflight(launcher, tmp_path, monkeypatch, capsys, phase, erro
 
     overlay = SimpleNamespace(verify_installed_overlay=verify)
     monkeypatch.setitem(sys.modules, "install_overlay", overlay)
-    run = Mock(side_effect=OSError("application failed") if phase == "app-error" else None)
+    def start_app(*args, **kwargs):
+        assert json.loads(env["DESK_ROBOT_DEVICE_MAP"]) == {
+            robot: head for robot, head, _ in fleet_voices if head
+        }
+        assert json.loads(env["DESK_ROBOT_NATIVE_VOICE_MAP"]) == {
+            robot: voice for robot, head, voice in fleet_voices if head
+        }
+        if phase == "app-error":
+            raise OSError("application failed")
+
+    run = Mock(side_effect=start_app)
     monkeypatch.setattr(launcher.runpy, "run_path", run)
     if phase == "unreadable":
         monkeypatch.setattr(Path, "is_file", Mock(side_effect=PermissionError("private path")))
@@ -134,8 +155,6 @@ def test_launcher_preflight(launcher, tmp_path, monkeypatch, capsys, phase, erro
         str(server / "app.py"), run_name="__main__", init_globals={"_desk_voice_characters": {}},
     )
     assert Path.cwd() == server and sys.path[0] == str(server)
-    assert json.loads(env["DESK_ROBOT_DEVICE_MAP"]) == {"robot-01": "head-01"}
-    assert json.loads(env["DESK_ROBOT_NATIVE_VOICE_MAP"]) == {"robot-01": "af_heart"}
     assert env["DESK_ROBOT_COORDINATOR_URL"] == "http://127.0.0.1:9876"
 
 

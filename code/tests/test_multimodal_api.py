@@ -2791,7 +2791,9 @@ def test_native_live_policy_respects_real_mac_pet_quiet_and_pause(
                 "stop_pending": False,
             },
         )
-        pet = SimpleNamespace(states={robot: state}, voice_monitor_ready=True)
+        pet = SimpleNamespace(
+            states={robot: state}, voice_monitor_ready=True, is_quiet=lambda _: state.quiet,
+        )
         multimodal = SimpleNamespace(hub=hub)
 
         async def start(self):
@@ -2825,6 +2827,12 @@ def test_native_live_policy_respects_real_mac_pet_quiet_and_pause(
         pause = client.get(live_url, headers=auth).json()
         assert pause["pet_autonomy_enabled"] is False
         assert pause["pet_quiet"] is False
+
+        state.enabled = True
+        del Runtime.pet.is_quiet
+        unavailable = client.get(live_url, headers=auth).json()
+        assert unavailable["pet_autonomy_enabled"] is False
+        assert unavailable["pet_quiet"] is True
 
     # An unavailable runtime policy never becomes an implicit permit.
     class NoPetRuntime:

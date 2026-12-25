@@ -23,7 +23,9 @@ faults, including any overlap with legitimate unloaded readings. The contact thr
 ceiling are relative raw ADC deltas, not absolute readings or newtons. The candidate uses 55% of the
 median representative contact delta (clamped to 50 through 20000 counts) and 80% of the median upper
 delta (capped at 30000 counts), truncated to integers. It rejects insufficient noise margins and a
-ceiling that overlaps representative contact. These formulas do not establish a mechanically safe
+ceiling that overlaps representative contact. Every sampled contact must reach the threshold
+and stay strictly below the ceiling against any sampled unloaded baseline, for either polarity.
+These formulas do not establish a mechanically safe
 force.
 
 After [Local AI setup](local-ai.md), start the Mac coordinator and confirm the configured robot ID. The helper defaults to the coordinator at `http://127.0.0.1:8765`. Use the generated private `config/local.env` and the coordinator’s operator token (`DESK_ROBOT_API_TOKEN` by default), not the model tool token. Keep the wheels and servos physically unpowered during hand-applied force sampling; logic and ADC power must remain stable.

@@ -10,7 +10,6 @@ import asyncio
 import json
 import math
 import os
-import stat
 import time
 from contextlib import aclosing
 from pathlib import Path
@@ -18,6 +17,7 @@ from pathlib import Path
 import httpx
 from desk_robot.config import load_settings
 from desk_robot.multimodal import change_fraction, prepare_frame
+from desk_robot.private_files import open_private_report_directory
 from desk_robot.transport import HeadError, HttpHead
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,50 +37,11 @@ CONCURRENT_AUDIO_COUNTERS = (
 )
 
 
-def _private_report_directory_fd(parent: Path) -> int:
-    """Keep a validated directory open across the actual report creation."""
-    # Preserve lexical parent traversal until it has been refused; abspath
-    # would hide alias/.. before the filesystem resolves that alias.
-    absolute = parent.absolute()
-    if ".." in absolute.parts:
-        raise ValueError("Unsafe camera bench report parent traversal")
-    descriptor = os.open(absolute.anchor, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        for name in absolute.parts[1:]:
-            owner = os.fstat(descriptor)
-            try:
-                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-            except FileNotFoundError:
-                # Never create missing children until the preceding parent
-                # has been opened and verified through its held descriptor.
-                os.mkdir(name, mode=0o700, dir_fd=descriptor)
-                entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
-            # Stable root-owned system aliases (such as macOS /var) are
-            # permitted only under root-owned non-writable directories.
-            if stat.S_ISLNK(entry.st_mode) and (
-                entry.st_uid != 0 or owner.st_uid != 0
-                or stat.S_IMODE(owner.st_mode) & 0o022
-            ):
-                raise ValueError("Camera bench report directory has unsafe symlink")
-            flags = os.O_RDONLY | os.O_DIRECTORY
-            if not stat.S_ISLNK(entry.st_mode):
-                flags |= os.O_NOFOLLOW
-            next_descriptor = os.open(name, flags, dir_fd=descriptor)
-            os.close(descriptor)
-            descriptor = next_descriptor
-        if stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
-            raise ValueError("Camera bench report directory must be private mode 0700")
-        return descriptor
-    except BaseException:
-        os.close(descriptor)
-        raise
-
-
 def preflight_private_report(path: Path) -> None:
     """Reject symlinked or public camera report paths before touching the head."""
     if path.parent.is_symlink():
         raise ValueError("Camera bench report directory must be private mode 0700")
-    descriptor = _private_report_directory_fd(path.parent)
+    descriptor = open_private_report_directory(path.parent, label="camera bench")
     os.close(descriptor)
     if path.exists() or path.is_symlink():
         raise FileExistsError("Camera bench trial report already exists")
@@ -89,7 +50,7 @@ def preflight_private_report(path: Path) -> None:
 def save_private_report(path: Path, report: dict) -> None:
     preflight_private_report(path)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    descriptor = _private_report_directory_fd(path.parent)
+    descriptor = open_private_report_directory(path.parent, label="camera bench")
     try:
         with os.fdopen(
             os.open(path.name, flags, 0o600, dir_fd=descriptor),

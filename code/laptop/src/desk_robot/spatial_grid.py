@@ -353,15 +353,6 @@ class SpatialGrid:
             self.anchored = False
             self._last_source.clear()
 
-    def invalidate_clock_reference(self) -> None:
-        """Drop all timing baselines after host suspend or transport replacement."""
-        self.epoch += 1
-        self.anchored = False
-        self._cells.clear()
-        self._last_source.clear()
-        self._clock_reference.clear()
-        self._last_update_us = 0
-
     def invalidate_origin(
         self, body_boot: int, origin_id: str, *, clear_clock_reference: bool = False,
     ) -> None:

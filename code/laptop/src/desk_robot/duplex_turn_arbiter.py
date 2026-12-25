@@ -242,9 +242,8 @@ class MicPreRollBuffer:
         self._live_fifo: deque[StagedPcmFrame] = deque()
         self._onset_committed = False
         self._last_seq: int | None = None
-        self._overflowed = False
 
-    def _reset_scope(self, scope: tuple[str, str, int]) -> None:
+    def _reset_scope(self, scope: tuple[str, str, int] | None) -> None:
         self._scope = scope
         self._ring.clear()
         self._ring_bytes = 0
@@ -252,19 +251,10 @@ class MicPreRollBuffer:
         self._live_fifo.clear()
         self._onset_committed = False
         self._last_seq = None
-        self._overflowed = False
 
     def clear(self, reason: str = "reset") -> None:
         """Discard ephemeral mic buffers on privacy revoke, disconnect or failure."""
-        _ = reason
-        self._scope = None
-        self._ring.clear()
-        self._ring_bytes = 0
-        self._frozen_prefix.clear()
-        self._live_fifo.clear()
-        self._onset_committed = False
-        self._last_seq = None
-        self._overflowed = False
+        self._reset_scope(None)
 
     @property
     def onset_committed(self) -> bool:
@@ -316,7 +306,6 @@ class MicPreRollBuffer:
         if len(self._live_fifo) >= self.MAX_LIVE_FIFO_FRAMES:
             # Fail closed on overflow rather than silently dropping mid-utterance words.
             self.clear("overflow")
-            self._overflowed = True
             return False
         self._live_fifo.append(frame)
         return True

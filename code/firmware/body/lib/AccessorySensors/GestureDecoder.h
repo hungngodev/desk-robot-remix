@@ -9,6 +9,7 @@ namespace desk_robot {
 class GestureDecoder {
  public:
   enum class PollAction : std::uint8_t { None, Read, Clear };
+  static constexpr std::uint32_t kSessionLimitMs = 700U;
 
   // A missed or overflowing FIFO invalidates the entire gesture, not just
   // the current batch. Wait for a clean idle status before accepting a new
@@ -114,7 +115,7 @@ class GestureDecoder {
  private:
   bool session_expired(std::uint32_t now_ms) const {
     return collecting_ &&
-           static_cast<std::uint32_t>(now_ms - started_ms_) > 700U;
+           static_cast<std::uint32_t>(now_ms - started_ms_) > kSessionLimitMs;
   }
   struct Quadrants {
     std::uint8_t up = 0, down = 0, left = 0, right = 0;

@@ -15,14 +15,15 @@ import math
 import os
 import secrets
 import stat
-import time
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 from _cli_common import DEFAULT_API_URL, load_jsonl_objects, operator_robot_endpoint
 from desk_robot.dock_ir import dock_beacon_code, validate_ir
 from desk_robot.dock_timing import DOCK_OBSERVATION_MAX_AGE_MS, dock_age_is_fresh
 from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+from desk_robot.sleep_clock import continuous_monotonic
 
 POSITION_LABELS = ("left", "center", "right")
 REFLECTION_LABEL = "reflection_only"
@@ -258,41 +259,44 @@ def _receiver_advances(reading: dict, sequences: tuple[int, int],
 
 
 def _outage_max_seconds(samples: list[dict], key: str) -> float:
-    """Maximum elapsed monotonic gap between consecutive valid fresh detections."""
+    """Maximum elapsed monotonic gap without a valid fresh detection."""
     if not samples:
         return 0.0
     last_good = float(samples[0]["stamp"])
     worst = 0.0
-    started = False
     for sample in samples:
         stamp = float(sample["stamp"])
+        worst = max(worst, stamp - last_good)
         if sample[key]:
-            if started:
-                worst = max(worst, stamp - last_good)
             last_good = stamp
-            started = True
-        elif started:
-            worst = max(worst, stamp - last_good)
     return round(worst, 3)
 
 
+class _ObservedTrialRow(NamedTuple):
+    row: dict
+    advances: tuple[bool, bool]
+    reading: dict
+
+
 def _summarize_ir_subset(
-    rows: list[dict], continuity_results: list[tuple[dict, tuple[bool, bool], dict]],
+    continuity_results: list[_ObservedTrialRow],
     min_per_position: int,
 ) -> dict:
     data: dict[str, list[dict]] = {name: [] for name in POSITION_LABELS}
     reflection_valid: list[bool] = []
-    for row, advances, reading in continuity_results:
-        left_new = reading["left_valid"] and advances[0]
-        right_new = reading["right_valid"] and advances[1]
-        if row["label"] == REFLECTION_LABEL:
-            reflection_valid.append(reading["left_valid"] or reading["right_valid"])
+    for item in continuity_results:
+        left_new = item.reading["left_valid"] and item.advances[0]
+        right_new = item.reading["right_valid"] and item.advances[1]
+        if item.row["label"] == REFLECTION_LABEL:
+            reflection_valid.append(
+                item.reading["left_valid"] or item.reading["right_valid"]
+            )
             continue
-        data[row["label"]].append({
+        data[item.row["label"]].append({
             "left_new": left_new,
             "right_new": right_new,
-            "pair_new": left_new and right_new and reading["match"],
-            "stamp": row["received_monotonic"],
+            "pair_new": left_new and right_new and item.reading["match"],
+            "stamp": item.row["received_monotonic"],
         })
     if any(len(samples) < min_per_position for samples in data.values()):
         raise ValueError("Need independently labeled real observations for all 3 positions")
@@ -333,7 +337,7 @@ def _summarize_ir_subset(
     )
     return {
         "positions": summary,
-        "observations_total": len(rows),
+        "observations_total": len(continuity_results),
         "independent_fresh_minimum_met": enough_fresh,
         "candidate_differential_signal": separates,
         "reflection_control_records": len(reflection_valid),
@@ -354,6 +358,29 @@ def _empty_condition_summary() -> dict:
     }
 
 
+def _summarize_condition_subset(
+    subset: list[_ObservedTrialRow],
+    min_per_position: int,
+) -> dict:
+    counts = {label: 0 for label in POSITION_LABELS}
+    reflection_valid: list[bool] = []
+    for item in subset:
+        label = item.row["label"]
+        if label == REFLECTION_LABEL:
+            reflection_valid.append(
+                item.reading["left_valid"] or item.reading["right_valid"]
+            )
+        else:
+            counts[label] += 1
+    if any(count < min_per_position for count in counts.values()):
+        entry = _empty_condition_summary()
+        entry["observations_total"] = len(subset)
+        entry["reflection_control_records"] = len(reflection_valid)
+        entry["reflection_control_valid_records"] = sum(reflection_valid)
+        return entry
+    return _summarize_ir_subset(subset, min_per_position)
+
+
 def analyze(
     rows: list[dict], robot_id: str, *, min_per_position: int = 20,
     expected_dock_id: int | None = None,
@@ -362,17 +389,20 @@ def analyze(
     if not robot_id or not 10 <= min_per_position <= 500:
         raise ValueError("Invalid robot ID or minimum real sample count")
     continuity = _TrialContinuity(robot_id, expected_dock_id)
-    parsed_items: list[tuple[dict, tuple[bool, bool], dict]] = []
-    conditions: dict[str, list[tuple[dict, tuple[bool, bool], dict]]] = {}
+    parsed_items: list[_ObservedTrialRow] = []
+    conditions: dict[str, list[_ObservedTrialRow]] = {}
+    untagged_items: list[_ObservedTrialRow] = []
     for row in rows:
         reading, advances = continuity.observe(row)
-        item = (row, advances, reading)
+        item = _ObservedTrialRow(row=row, advances=advances, reading=reading)
         parsed_items.append(item)
         ambient = row.get("ambient_condition")
         if ambient is not None:
             if type(ambient) is not str or not ambient.strip() or len(ambient.strip()) > 64:
                 raise ValueError("Invalid ambient_condition label in terminal IR record")
             conditions.setdefault(ambient.strip(), []).append(item)
+        else:
+            untagged_items.append(item)
     if required_lighting_conditions is not None:
         required = tuple(
             c.strip() for c in required_lighting_conditions
@@ -383,38 +413,35 @@ def analyze(
     else:
         required = ()
 
-    by_lighting: dict[str, dict] = {}
-    for cond_name, subset in conditions.items():
-        try:
-            by_lighting[cond_name] = _summarize_ir_subset(
-                [x[0] for x in subset], subset, min_per_position,
-            )
-        except ValueError:
-            entry = _empty_condition_summary()
-            entry["observations_total"] = len(subset)
-            by_lighting[cond_name] = entry
+    by_lighting: dict[str, dict] = {
+        cond_name: _summarize_condition_subset(subset, min_per_position)
+        for cond_name, subset in conditions.items()
+    }
     for req_cond in required:
         if req_cond not in by_lighting:
             by_lighting[req_cond] = _empty_condition_summary()
 
-    if len(by_lighting) > 1 or required:
-        primary = next(iter(by_lighting.values()))
-        enough_fresh = bool(by_lighting) and all(
-            v["independent_fresh_minimum_met"] for v in by_lighting.values()
+    if len(by_lighting) > 1 or required or (by_lighting and untagged_items):
+        evaluated = list(by_lighting.values())
+        if untagged_items:
+            evaluated.append(_summarize_condition_subset(untagged_items, min_per_position))
+        primary = evaluated[0]
+        enough_fresh = bool(evaluated) and all(
+            v["independent_fresh_minimum_met"] for v in evaluated
         )
-        separates = bool(by_lighting) and all(
-            v["candidate_differential_signal"] for v in by_lighting.values()
+        separates = bool(evaluated) and all(
+            v["candidate_differential_signal"] for v in evaluated
         )
-        reflection_clear = bool(by_lighting) and all(
-            v["candidate_reflection_control_clear"] for v in by_lighting.values()
+        reflection_clear = bool(evaluated) and all(
+            v["candidate_reflection_control_clear"] for v in evaluated
         )
         summary = primary["positions"]
-        reflection_total = sum(v["reflection_control_records"] for v in by_lighting.values())
+        reflection_total = sum(v["reflection_control_records"] for v in evaluated)
         reflection_valid_total = sum(
-            v["reflection_control_valid_records"] for v in by_lighting.values()
+            v["reflection_control_valid_records"] for v in evaluated
         )
     else:
-        overall = _summarize_ir_subset(rows, parsed_items, min_per_position)
+        overall = _summarize_ir_subset(parsed_items, min_per_position)
         summary = overall["positions"]
         enough_fresh = overall["independent_fresh_minimum_met"]
         separates = overall["candidate_differential_signal"]
@@ -483,9 +510,9 @@ async def capture(base_url: str, token: str, robot_id: str,
         for i in range(count):
             # Optical age is measured at the head, before HTTP delivery.
             # Count that delivery time rather than promoting stale frames.
-            request_started = time.monotonic()
+            request_started = continuous_monotonic()
             response = await client.get(f"/v1/robots/{robot_id}/dock/ir")
-            received_at = time.monotonic()
+            received_at = continuous_monotonic()
             response.raise_for_status()
             # Apply the same strict parser as saved JSONL before validating
             # live evidence: duplicate fields must not overwrite prior facts.
@@ -495,7 +522,8 @@ async def capture(base_url: str, token: str, robot_id: str,
             )
             reading = _validate_trial_ir(payload, robot_id, expected_dock_id)
             roundtrip_ms = (received_at - request_started) * 1000.0
-            if (not math.isfinite(roundtrip_ms) or roundtrip_ms < 0
+            # A negative reflection control has no valid receiver age to check.
+            if (not dock_age_is_fresh(roundtrip_ms, DOCK_OBSERVATION_MAX_AGE_MS)
                     or any(
                         reading[f"{side}_valid"]
                         and not dock_age_is_fresh(

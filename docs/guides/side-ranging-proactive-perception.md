@@ -49,20 +49,20 @@ Save with the existing
 owner-only writer in a trusted directory. No candidate or example supplies
 this record for you.
 
-In the selected `[[robots]]` table of your private Mac TOML, leave the example
-disabled until that separate file is ready:
+In the selected `[[robots]]` table of your private Mac TOML, leave the path
+commented out to disable proactive side observations on the Mac. This does not
+stop WROOM ranging. Uncomment it only after checking the robot/head identity,
+reviewed threshold and expiry in the separate file:
 
 ```toml
-side_interactions_qualified = false
-side_calibration = "local.side-range.robot-01.json"
+# side_calibration = "local.side-range.robot-01.json"
 ```
 
 A relative `side_calibration` resolves against the TOML file's directory, not
 the shell's working directory. The TOML `side_near_threshold_mm` is optional:
 omit it to use the file's threshold; if set, it must match that threshold
-exactly. Only set `side_interactions_qualified = true` after checking the
-correct robot/head, reviewed threshold and expiry. If side observations stay
-inactive, check the path and the pet's `Side calibration rejected` status for
+exactly. If side observations stay inactive, check the path and the pet's
+`Side calibration rejected` status for
 an unreadable, mismatched or expired artifact; retain the guard and review the
 measurements again when the installation changes or the artifact expires.
 

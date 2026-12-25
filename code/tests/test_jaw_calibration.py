@@ -297,6 +297,31 @@ async def test_jaw_cli_refuses_unusable_grasp_geometry_before_sampling(
 
 
 @pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize(("free_edge", "contact_edge", "valid_edge"), [
+    (100, 300, 80),   # 200 misses the threshold; 220 qualifies.
+    (-100, 500, -99),  # 600 trips the ceiling; 599 qualifies.
+])
+def test_combined_free_and_contact_variation_must_fit_grasp_window(
+    sign, free_edge, contact_edge, valid_edge,
+):
+    def samples(offsets, start):
+        return [(1000 + sign * offset, seq) for seq, offset in enumerate(offsets, start)]
+
+    phases = {
+        "free": samples([0, 0, 0, free_edge, free_edge], 1),
+        "contact": samples([contact_edge, contact_edge, 400, 400, 400], 6),
+        "upper": samples([750] * 5, 11),
+    }
+    with pytest.raises(ValueError, match="Representative contact"):
+        propose(phases)
+
+    phases["free"] = samples([0, 0, 0, valid_edge, valid_edge], 1)
+    result = propose(phases)
+    assert result["grip_force_delta_raw"] == 220
+    assert result["grip_force_limit_raw"] == 600
+
+
+@pytest.mark.parametrize("sign", [1, -1])
 def test_representative_contact_must_fit_below_conservative_stop(sign):
     samples = {
         "free": [(5000, i + 1) for i in range(8)],

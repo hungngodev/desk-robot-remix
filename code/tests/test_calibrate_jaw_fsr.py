@@ -230,6 +230,31 @@ async def test_jaw_physical_capture_rejects_zero_boot():
             )
 
 
+@pytest.mark.parametrize(("age", "elapsed"), [(375, .125), (374, 1.125)])
+async def test_jaw_capture_counts_sleep_in_transport(monkeypatch, age, elapsed):
+    ticks = iter([10.0, 10.0 + elapsed])
+    monkeypatch.setitem(vars(jaw), "continuous_monotonic", ticks.__next__)
+    sequences = iter(range(1, 6))
+
+    def read(_request):
+        return httpx.Response(200, json={
+            "robot_id": "robot-01",
+            "force": {"jaw_valid": True, "valid": True, "calibrated": False,
+                      "jaw_seq": next(sequences), "jaw_age_ms": age,
+                      "boot_id": 42, "adc": [0, 350]},
+        })
+
+    state = {}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(read)) as client:
+        with pytest.raises(ValueError, match="Stale jaw force calibration sample"):
+            await jaw.capture(
+                client, base_url="http://127.0.0.1:8008",
+                robot="robot-01", token="t" * 24,
+                count=5, interval=0.12, boot_state=state,
+            )
+    assert state == {}
+
+
 async def test_jaw_physical_capture_rejects_changed_boot_after_valid_phase():
     sample_number = 0
     boot = 4242

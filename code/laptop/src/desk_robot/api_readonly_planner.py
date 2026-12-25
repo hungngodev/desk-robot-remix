@@ -84,16 +84,12 @@ def _battery_requested(clauses: list[str], is_request: list[bool]) -> bool:
     # a short coordinated noun phrase ("inspect the desk and battery").
     # Never turn a historical recall question about a battery into a
     # request for its CURRENT WROOM battery telemetry.
-    short_battery_clause = re.compile(
-        r"^(?:(?:my|your|the|a|this) )?"
-        r"(?:battery(?: level| status| charge| percentage| percent)?|"
-        r"charge level|power level|cell voltage)\??$"
-    )
-    return any(
-        bool(_BATTERY_CUE.search(piece) and is_request[i])
-        or bool(i > 0 and any(is_request[:i])
-                and short_battery_clause.fullmatch(piece))
-        for i, piece in enumerate(clauses)
+    return _explicitly_requested(
+        clauses, is_request, _BATTERY_CUE, re.compile(
+            r"^(?:(?:my|your|the|a|this) )?"
+            r"(?:battery(?: level| status| charge| percentage| percent)?|"
+            r"charge level|power level|cell voltage)\??$"
+        ),
     )
 
 
@@ -192,14 +188,11 @@ def _visual_requested(utterance: str) -> bool:
 
 
 def _explicitly_requested(
-    clauses: list[str], is_request: list[bool], cues: tuple[str, ...],
+    clauses: list[str], is_request: list[bool], cue: re.Pattern[str],
     elliptical: re.Pattern[str],
 ) -> bool:
     return any(
-        bool(is_request[i] and any(
-            re.search(r"\b" + re.escape(cue) + r"\b", piece)
-            for cue in cues
-        ))
+        bool(is_request[i] and cue.search(piece))
         or bool(i > 0 and any(is_request[:i])
                 and elliptical.fullmatch(piece))
         for i, piece in enumerate(clauses)
@@ -209,8 +202,10 @@ def _explicitly_requested(
 def _status_requested(clauses: list[str], is_request: list[bool]) -> bool:
     return _explicitly_requested(
         clauses, is_request,
-        ("safety", "fault", "health", "are your sensors working",
-         "are you armed", "robot state", "motors running"),
+        re.compile(
+            r"\b(?:safety|fault|health|are your sensors working|are you armed|"
+            r"robot state|motors running)\b"
+        ),
         re.compile(
             r"^(?:(?:your|my|the) )?"
             r"(?:status|safety|safety status|sensor status|"
@@ -229,9 +224,10 @@ def _status_requested(clauses: list[str], is_request: list[bool]) -> bool:
 def _aux_requested(clauses: list[str], is_request: list[bool]) -> bool:
     return _explicitly_requested(
         clauses, is_request,
-        ("sensor", "sensors", "temperature", "humidity", "pressure", "climate",
-         "proximity", "nfc", "sht41", "bmp280", "apds9960", "as5600",
-         "touch", "paw", "dock contact"),
+        re.compile(
+            r"\b(?:sensors?|temperature|humidity|pressure|climate|proximity|nfc|"
+            r"sht41|bmp280|apds9960|as5600|touch|paw|dock contact)\b"
+        ),
         re.compile(
             r"^(?:(?:your|my|the) )?"
             r"(?:sensors?|sensor readings?|temperature|humidity|"

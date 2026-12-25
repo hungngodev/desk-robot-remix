@@ -318,13 +318,8 @@ class SpatialMemory:
             status = "invalid_origin"
         elif not 0 <= elapsed <= history_age_s:
             status = "stale"
-        elif evidence.frame != "map" or not evidence.anchor_id:
-            status = "pending_localization"
-        elif (current_camera == (camera_boot, camera_seq, int(complete))
-              and elapsed <= live_age_s):
-            status = "live"
         else:
-            status = "historical"
+            status = "pending_localization"
         return SpatialSighting(
             event_id, evidence, status, episode_confidence=float(confidence),
             age_s=elapsed if elapsed >= 0 else None,

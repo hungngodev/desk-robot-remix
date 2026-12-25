@@ -126,6 +126,9 @@ async def test_proactive_speaker_blocks_contradictory_and_unbacked_battery_claim
         ("aux_status", "My battery is one hundred and forty eight percent."),
         ("aux_status", "My battery is 1,048%."),
         ("aux_status", "My battery is 48% at minus 3.75 V."),
+        ("status", "Battery 48%, humidity 48%"),
+        ("status", "Humidity is 84%"),
+        ("status", "Relative humidity is eighty-four percent"),
         ("aux_status", "Gauge estimate is 48% around 3750 mV."),
     ]
 
@@ -210,7 +213,7 @@ async def test_proactive_speaker_blocks_contradictory_and_unbacked_battery_claim
 
         # Final cooperative reply matching fresh 48% / 3750 mV receipt succeeds.
         fuel_age_ms[0] = 20
-        state.generation = 210
+        state.generation += 1
         pet._consider_speech(
             "robot-01", SceneChange("touch_tap", "Tap valid", 1.0), state.generation,
         )

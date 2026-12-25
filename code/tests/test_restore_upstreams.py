@@ -10,6 +10,9 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("offline_git")
+
+
 SPEC = importlib.util.spec_from_file_location(
     "restore_upstreams", Path(__file__).resolve().parents[1] / "scripts/restore_upstreams.py"
 )
@@ -158,17 +161,7 @@ def test_hidden_index_edits_preserved(tmp_path, monkeypatch, flag):
     assert git(path, "symbolic-ref", "HEAD")
 
 
-@pytest.fixture
-def no_https(tmp_path, monkeypatch):
-    # Exercise real Git with HTTPS disabled instead of depending on DNS or mocks.
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "config"))
-    git(tmp_path, "config", "--global", "protocol.https.allow", "never")
-
-
-def test_cached_pin_restores_without_network(tmp_path, monkeypatch, no_https):
+def test_cached_pin_restores_without_network(tmp_path, monkeypatch):
     path = tmp_path / "upstream/source"
     pin = repository(path)
     (path / "tracked").write_text("newer upstream version")
@@ -179,7 +172,7 @@ def test_cached_pin_restores_without_network(tmp_path, monkeypatch, no_https):
     assert (path / "tracked").read_text() == "original"
 
 
-def test_unavailable_pin_preserves_checkout_and_reports_recovery(tmp_path, monkeypatch, no_https):
+def test_unavailable_pin_preserves_checkout_and_reports_recovery(tmp_path, monkeypatch):
     path = tmp_path / "upstream/source"
     original = repository(path)
     pin = "a" * 40
@@ -192,7 +185,7 @@ def test_unavailable_pin_preserves_checkout_and_reports_recovery(tmp_path, monke
     assert not git(path, "status", "--porcelain")
 
 
-def test_missing_checkout_offline_cli_has_clear_error(tmp_path, monkeypatch, no_https):
+def test_missing_checkout_offline_cli_has_clear_error(tmp_path, monkeypatch):
     configure(tmp_path, monkeypatch)
     script = tmp_path / "scripts/restore_upstreams.py"
     script.parent.mkdir()

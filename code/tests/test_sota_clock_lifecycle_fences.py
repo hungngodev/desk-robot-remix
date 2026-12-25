@@ -414,7 +414,7 @@ async def test_multimodal_hub_and_look_budget_expire_after_sleep(monkeypatch):
     (10.0, True),
 ])
 async def test_pet_proactive_model_and_tts_gate_expire_after_sleep(
-    tmp_path, monkeypatch, elapsed, wake_in_room_check,
+    fleet, tmp_path, monkeypatch, elapsed, wake_in_room_check,
 ):
     mono_now = 100.0
     cont_now = 100.0
@@ -422,7 +422,6 @@ async def test_pet_proactive_model_and_tts_gate_expire_after_sleep(
     monkeypatch.setattr(pet_mod, "continuous_monotonic", lambda: cont_now)
     monkeypatch.setattr(operations_mod, "continuous_monotonic", lambda: cont_now)
 
-    fleet = load_settings(ROOT / "config/fleet.simulation.toml")
     heads = {r.id: SimulatedHead(r.id) for r in fleet.robots}
     memory = MemoryStore(tmp_path, list(heads))
     conv = Conversation(fleet, SimulatedChat(), SimulatedSpeaker(), memory=memory)

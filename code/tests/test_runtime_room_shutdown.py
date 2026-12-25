@@ -195,9 +195,6 @@ def test_cancelled_shutdown_waiter_does_not_cancel_owner_cleanup():
 @pytest.mark.parametrize("exit_kind", ["error", "return", "cancel"])
 def test_unexpected_runtime_service_exit_closes_all_owners(monkeypatch, exit_kind):
     """A permanent critical voice-monitor exit must close all runtime owners."""
-    service = "voice"
-    import sys
-
     async def scenario():
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -216,18 +213,9 @@ def test_unexpected_runtime_service_exit_closes_all_owners(monkeypatch, exit_kin
             async def run(self):
                 await run_service()
 
-        class RoomFeed:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def run(self, stop):
-                await run_service()
-
         async def stop_motion():
             shutdown_started.set()
 
-        monkeypatch.setitem(sys.modules, "serial", SimpleNamespace())
-        monkeypatch.setattr("desk_robot.runtime.RoomSerialFeed", RoomFeed)
         monkeypatch.setattr("desk_robot.runtime.VoiceEventListener", VoiceListener)
         monkeypatch.setattr("desk_robot.runtime.secret", lambda name: "s" * 32)
         monkeypatch.setattr("desk_robot.dock_runtime.close_detector_pool", AsyncMock())
@@ -235,14 +223,12 @@ def test_unexpected_runtime_service_exit_closes_all_owners(monkeypatch, exit_kin
         runtime = Runtime.__new__(Runtime)
         runtime.settings = SimpleNamespace(
             mode="hardware",
-            room_station_enabled=service == "room",
-            room_station_port="fake",
-            room_station_soil_dry_adc=None,
+            room_station_enabled=False,
             speech_bridge_url="http://127.0.0.1:8766",
             speech_bridge_token_env="SPEECH_TOKEN",
             pet_autostart_enabled=False,
             robots=[SimpleNamespace(
-                id="robot-01", device_id="head01" if service == "voice" else "",
+                id="robot-01", device_id="head01",
             )],
         )
         runtime.coordinator = SimpleNamespace(
@@ -267,7 +253,7 @@ def test_unexpected_runtime_service_exit_closes_all_owners(monkeypatch, exit_kin
         runtime._voice_turn_generations = {"robot-01": 7}
 
         await runtime.start()
-        task = runtime._voice_task if service == "voice" else runtime._room_task
+        task = runtime._voice_task
         assert task is not None
         try:
             await asyncio.wait_for(entered.wait(), timeout=1)
@@ -290,8 +276,7 @@ def test_unexpected_runtime_service_exit_closes_all_owners(monkeypatch, exit_kin
             runtime.pet.close.assert_awaited_once()
             runtime.conversation.stop.assert_awaited_once()
             runtime.client.aclose.assert_awaited_once()
-            if service == "voice":
-                runtime.conversation.speaker.monitor_lost.assert_awaited_once()
+            runtime.conversation.speaker.monitor_lost.assert_awaited_once()
             with pytest.raises(RuntimeError, match="Closed runtime"):
                 await runtime.start()
             # The fatal result is retained; a second close cannot reopen IO.
