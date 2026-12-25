@@ -11,11 +11,11 @@ import asyncio
 import json
 import os
 import stat
-import time
 from pathlib import Path
 
 import httpx
 from _cli_common import DEFAULT_API_TOKEN_ENV, DEFAULT_API_URL, operator_robot_endpoint
+from desk_robot.sleep_clock import continuous_monotonic
 
 SIDES = {"left": 0, "right": 1, "rear": 2}
 PHASES = tuple((side, label) for side in SIDES for label in ("near", "far"))
@@ -105,12 +105,12 @@ async def capture_phase(
     samples = []
     last_ms, boot = previous_ms, previous_boot
     for _ in range(count * 10):
-        start = time.monotonic()
+        start = continuous_monotonic()
         response = await client.get(
             endpoint, headers={"Authorization": f"Bearer {token}"}, timeout=3.0,
         )
         response.raise_for_status()
-        received = time.monotonic()
+        received = continuous_monotonic()
         elapsed_ms = (received - start) * 1000
         try:
             body = response.json()

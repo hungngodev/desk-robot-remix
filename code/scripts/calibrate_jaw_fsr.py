@@ -15,7 +15,6 @@ import os
 import stat
 import statistics
 import sys
-import time
 from pathlib import Path
 
 import httpx
@@ -23,6 +22,7 @@ from _cli_common import DEFAULT_API_TOKEN_ENV, DEFAULT_API_URL, operator_robot_e
 from desk_robot.calibration import Calibration
 from desk_robot.grasp_feedback import force_observation, fresh_jaw_sequence
 from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+from desk_robot.sleep_clock import continuous_monotonic
 
 
 def _safe_aux_endpoint(base_url: str, robot: str) -> str:
@@ -195,7 +195,7 @@ async def capture(
     samples = []
     seen = None if boot_state is None else boot_state.get("last_jaw_sample")
     for _ in range(count * 5):
-        started = time.monotonic()
+        started = continuous_monotonic()
         response = await client.get(
             endpoint,
             headers={"Authorization": f"Bearer {token}"}, timeout=3.0,
@@ -224,7 +224,7 @@ async def capture(
                 raise ValueError("Physical jaw calibration requires independent jaw validity")
             if "boot_id" in boot_state and boot_state["boot_id"] != boot:
                 raise ValueError("WROOM reboot invalidated jaw force calibration")
-            if age + max(0, int((time.monotonic() - started) * 1000)) >= 500:
+            if age + max(0, int((continuous_monotonic() - started) * 1000)) >= 500:
                 raise ValueError("Stale jaw force calibration sample in transport")
             boot_state["boot_id"] = boot
         # A cached conversion may appear at a manual phase boundary.
