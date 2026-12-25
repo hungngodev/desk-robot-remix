@@ -78,8 +78,7 @@ class DockContactInhibit:
             self.sequence = None
             self.invalidate()
         seq = dock["seq"]
-        if (self.sequence is not None
-                and not 0 < ((seq - self.sequence) & 0xffffffff) < 0x80000000):
+        if self.sequence is not None and not _newer_u32(seq, self.sequence):
             self.invalidate()
             return False
         self.sequence = seq
@@ -440,16 +439,12 @@ async def observe_dock_evidence(
             await asyncio.sleep(gap)
     # Match the WROOM's unsigned sequence freshness rule at uint32 rollover.
     # An old/replayed sample, or a huge backwards jump, still fails closed.
-    def newer(new: int, old: int) -> bool:
-        delta = (new - old) & 0xffffffff
-        return 0 < delta < 0x80000000
-
     if boot_epochs[0] is None or any(
         epoch != boot_epochs[0] for epoch in boot_epochs[1:]
     ):
         return _result(robot_id, "dock_sample_epoch_unverified_or_changed", False)
-    if not (newer(sample_sequences[1], sample_sequences[0])
-            and newer(sample_sequences[2], sample_sequences[1])):
+    if not (_newer_u32(sample_sequences[1], sample_sequences[0])
+            and _newer_u32(sample_sequences[2], sample_sequences[1])):
         return _result(robot_id, "dock_sample_replayed_or_reset", False)
     if snapshots[0] != snapshots[1] or snapshots[1] != snapshots[2]:
         return _result(robot_id, "dock_evidence_changed", False)
@@ -469,7 +464,7 @@ async def observe_dock_evidence(
             result["raw_pack_direction"] = "current_sample_stale_or_age_unverified"
             return result
         ids = [item[1] for item in raw_pack_samples]
-        if newer(ids[1], ids[0]) and newer(ids[2], ids[1]):
+        if _newer_u32(ids[1], ids[0]) and _newer_u32(ids[2], ids[1]):
             amps = [item[2] for item in raw_pack_samples]
             result["raw_pack_ma"] = amps
             result["raw_pack_samples_fresh"] = True
