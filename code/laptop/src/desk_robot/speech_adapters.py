@@ -376,13 +376,7 @@ class KokoroHeadSpeaker:
         }
         if passive:
             grant_request["passive"] = True
-        release_request = {
-            "device_ids": ids,
-            "enabled": False,
-            "lease_id": lease_id,
-        }
-        if passive:
-            release_request["passive"] = True
+        release_request = {**grant_request, "enabled": False}
 
         async def _bounded_release() -> bool:
             release_task = asyncio.create_task(self._bridge("/session", release_request))
