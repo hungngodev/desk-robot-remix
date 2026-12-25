@@ -2,15 +2,15 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from types import SimpleNamespace
 
 import pytest
 from desk_robot.conversation import Conversation
+from desk_robot.simulator import SimulatedChat
 
 
-async def test_five_talkers_cannot_overtake_unsettled_pre_audio_stop(monkeypatch):
+async def test_five_talkers_cannot_overtake_unsettled_pre_audio_stop(fleet, monkeypatch):
     monkeypatch.setattr("desk_robot.conversation._SPEAKER_ABORT_TIMEOUT_S", 0.02)
-    robots = [SimpleNamespace(id=f"robot-{i:02d}") for i in range(1, 6)]
+    robots = fleet.robots
     stop_started = asyncio.Event()
     stop_cancelled = asyncio.Event()
     release_stop = asyncio.Event()
@@ -38,15 +38,7 @@ async def test_five_talkers_cannot_overtake_unsettled_pre_audio_stop(monkeypatch
             finally:
                 stop_finished.set()
 
-    conversation = Conversation.__new__(Conversation)
-    conversation.speaker = Speaker()
-    conversation.settings = SimpleNamespace(mode="simulation", pet_quiet_hours=None)
-    conversation._active = None
-    conversation._active_changed = asyncio.Event()
-    conversation.active = None
-    conversation.speaker_stop_unconfirmed = False
-    conversation.session_lock = asyncio.Lock()
-    conversation.speaker_lock = asyncio.Lock()
+    conversation = Conversation(fleet, SimulatedChat(), Speaker())
     checks = 0
 
     def permission():

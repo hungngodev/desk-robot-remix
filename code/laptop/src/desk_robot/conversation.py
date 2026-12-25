@@ -460,13 +460,12 @@ class Conversation:
         return self._active_changed
 
     def _track_speaker_abort(self, task: asyncio.Task) -> None:
-        aborts = self.__dict__.setdefault("_unsettled_speaker_aborts", set())
+        aborts = self._unsettled_speaker_aborts
         aborts.add(task)
         task.add_done_callback(aborts.discard)
 
     def _has_unsettled_speaker_abort(self) -> bool:
-        aborts = getattr(self, "_unsettled_speaker_aborts", None)
-        return bool(aborts and any(not task.done() for task in aborts))
+        return any(not task.done() for task in self._unsettled_speaker_aborts)
 
     @asynccontextmanager
     async def _confirmed_speaker_session(
@@ -511,7 +510,7 @@ class Conversation:
                     cancellation = exc
             receipt = abort.result()
             if getattr(self.speaker, "supports_head_drain_receipt", False) is True:
-                drain_gen = getattr(self, "_speaker_drain_generation", {})
+                drain_gen = self._speaker_drain_generation
                 _validate_head_drain_receipt(
                     robot,
                     receipt,
@@ -542,8 +541,7 @@ class Conversation:
                 return
             if self.active is not None and not self.active.done():
                 raise RuntimeError("Speaker recovery refused while dialogue is active")
-            aborts = getattr(self, "_unsettled_speaker_aborts", None) or ()
-            pending = [task for task in aborts if not task.done()]
+            pending = [task for task in self._unsettled_speaker_aborts if not task.done()]
             if pending:
                 done, not_done = await asyncio.wait(
                     pending, timeout=_SPEAKER_ABORT_TIMEOUT_S,
@@ -563,7 +561,7 @@ class Conversation:
             require_drain = (
                 getattr(self.speaker, "supports_head_drain_receipt", False) is True
             )
-            drain_gen = getattr(self, "_speaker_drain_generation", {})
+            drain_gen = self._speaker_drain_generation
             try:
                 for robot in targets:
                     receipt = await _bounded_speaker_abort(
@@ -717,10 +715,7 @@ class Conversation:
         # A revoked model output before this point never entered the decoder.
         # Mark risk synchronously at the real speaker call boundary, not when
         # we merely acquire a session or start generating model text.
-        drain_gen = getattr(self, "_speaker_drain_generation", None)
-        if drain_gen is None:
-            drain_gen = {}
-            self._speaker_drain_generation = drain_gen
+        drain_gen = self._speaker_drain_generation
         reservation = drain_gen.get(robot.id, 0) + 1
         drain_gen[robot.id] = reservation
         if transmission_started is not None:
