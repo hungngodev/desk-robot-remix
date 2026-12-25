@@ -51,14 +51,14 @@ _ARCHIVED_ENTRY_ALLOWED_KEYS = _ARCHIVED_ENTRY_REQUIRED_KEYS | frozenset({
 _finite_json_float = make_finite_float_parser("Nonfinite physical ledger number: ")
 
 
-def _is_placeholder_label(value: str) -> bool:
+def is_placeholder_label(value: str) -> bool:
     norm = " ".join(value.strip().casefold().split())
     if norm in _PLACEHOLDER_LABELS:
         return True
     return any(pattern in norm for pattern in _PLACEHOLDER_PATTERNS)
 
 
-def _is_canonical_id(value: object) -> bool:
+def is_canonical_id(value: object) -> bool:
     return type(value) is str and _CANONICAL_ID_RE.fullmatch(value) is not None
 
 
@@ -144,15 +144,15 @@ def load_current_run_selector(
         raise ValueError("Current-run selector robot_id disagrees with requested robot")
     for field in ("run_id", "assembly_id"):
         value = data[field]
-        if not _is_canonical_id(value):
+        if not is_canonical_id(value):
             raise ValueError(f"Current-run selector {field} must be a canonical identifier")
-        if _is_placeholder_label(value):
+        if is_placeholder_label(value):
             raise ValueError(f"Current-run selector {field} uses a placeholder identity")
     for field in ("firmware", "calibration"):
         value = data[field]
         if type(value) is not str or not value.strip() or value != value.strip():
             raise ValueError(f"Current-run selector {field} must be a non-empty string")
-        if _is_placeholder_label(value):
+        if is_placeholder_label(value):
             raise ValueError(f"Current-run selector {field} uses a placeholder identity")
     recorded_sha = data["trials_csv_sha256"]
     if type(recorded_sha) is not str or _SHA64_RE.fullmatch(recorded_sha) is None:
@@ -187,9 +187,9 @@ def load_current_run_selector(
             raise ValueError("Current-run selector archived_runs entry schema mismatch")
         for field in ("run_id", "assembly_id"):
             val = entry[field]
-            if not _is_canonical_id(val):
+            if not is_canonical_id(val):
                 raise ValueError(f"Archived A5 run {field} must be a canonical identifier")
-            if _is_placeholder_label(val):
+            if is_placeholder_label(val):
                 raise ValueError(f"Archived A5 run {field} uses a placeholder identity")
         if entry["run_id"] == data["run_id"]:
             raise ValueError("Active current run_id cannot also appear in archived_runs")
@@ -271,9 +271,9 @@ def _validate_nonpassing_manifest(
     for key in ("run_id", "robot_id", "assembly_id", "firmware", "calibration"):
         if manifest[key].strip() != selector[key]:
             raise ValueError(f"A5 run manifest {key} disagrees with current-run selector")
-        if _is_placeholder_label(manifest[key]):
+        if is_placeholder_label(manifest[key]):
             raise ValueError(f"A5 run manifest {key} uses a placeholder identity")
-    if _is_placeholder_label(manifest["reviewer"]):
+    if is_placeholder_label(manifest["reviewer"]):
         raise ValueError("A5 run manifest requires a real named reviewer")
     if manifest["trials_csv_sha256"].strip() != csv_sha256:
         raise ValueError("A5 run manifest trials_csv_sha256 disagrees with trial CSV")
@@ -355,7 +355,7 @@ def score_selected_current_run(
     )
     archived_by_run_id = {entry["run_id"]: entry for entry in selector["archived_runs"]}
     if has_run_id:
-        if any(not _is_canonical_id(row.get("run_id")) for row in robot_rows):
+        if any(not is_canonical_id(row.get("run_id")) for row in robot_rows):
             raise ValueError("A5 trial requires a canonical run_id")
         declared_archived = {entry["run_id"] for entry in selector["archived_runs"]}
         present_archived = {row["run_id"] for row in robot_rows} - {selector["run_id"]}

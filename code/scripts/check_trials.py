@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 
 from desk_robot.json_strict import make_finite_float_parser
+from physical_trial_ledger import is_canonical_id, is_placeholder_label
 
 # Bounded A5 object/mechanism envelope derived from docs/guides/first-gripper-test.md,
 # docs/records/verification.md (>=10 mm lift, >=3 s hold of flat key / wrapped candy),
@@ -21,20 +22,7 @@ MAX_A5_MASS_G = 250.0
 MAX_A5_LIFT_MM = 150.0
 MAX_A5_HOLD_SECONDS = 300.0
 
-_PLACEHOLDER_LABELS = frozenset({
-    "test", "testing", "synthetic", "fixture", "placeholder", "example",
-    "sample", "unknown", "tbd", "n/a", "na", "dummy", "reviewer", "operator",
-    "bench-profile", "verified-test-image",
-})
-_PLACEHOLDER_PATTERNS = (
-    "unit test", "test fixture", "not a real", "synthetic", "placeholder",
-)
 _ROBOT_ID_RE = re.compile(r"[a-zA-Z0-9_-]{1,40}")
-_CANONICAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
-
-
-def _is_canonical_id(value: object) -> bool:
-    return type(value) is str and _CANONICAL_ID_RE.fullmatch(value) is not None
 
 
 def _finite_measurement(row, field, *, positive=False, max_value=None):
@@ -51,13 +39,6 @@ def _finite_measurement(row, field, *, positive=False, max_value=None):
     if max_value is not None and value > max_value:
         raise ValueError(f"Out-of-envelope physical measurement: {field}")
     return value
-
-
-def _is_placeholder_label(value: str) -> bool:
-    norm = " ".join(value.strip().casefold().split())
-    if norm in _PLACEHOLDER_LABELS:
-        return True
-    return any(pattern in norm for pattern in _PLACEHOLDER_PATTERNS)
 
 
 _finite_json_float = make_finite_float_parser("Nonfinite A5 run manifest number: ")
@@ -80,7 +61,7 @@ def _validate_print_receipt(print_receipt: object) -> dict:
         for field in ("material", "slicer_profile", "print_orientation", "wall_infill_spec"):
             val = entry.get(field)
             if (type(val) is not str or not val.strip()
-                    or _is_placeholder_label(val)):
+                    or is_placeholder_label(val)):
                 raise ValueError(
                     f"A5 print receipt {part} requires real {field}"
                 )
@@ -113,9 +94,9 @@ def _validate_run_manifest(
     if missing:
         raise ValueError(f"Incomplete A5 run manifest fields: {', '.join(missing)}")
     manifest_run_id = manifest["run_id"].strip()
-    if not _is_canonical_id(manifest_run_id):
+    if not is_canonical_id(manifest_run_id):
         raise ValueError("A5 run manifest run_id must be a canonical identifier")
-    if _is_placeholder_label(manifest_run_id):
+    if is_placeholder_label(manifest_run_id):
         raise ValueError("A5 run manifest run_id uses a placeholder identity")
     if run_id is not None and manifest_run_id != run_id:
         raise ValueError("A5 run manifest run_id disagrees with selected trial run")
@@ -132,9 +113,9 @@ def _validate_run_manifest(
     for key, expected in expected_ids.items():
         if manifest[key].strip() != expected:
             raise ValueError(f"A5 run manifest {key} disagrees with trial CSV")
-        if _is_placeholder_label(manifest[key]):
+        if is_placeholder_label(manifest[key]):
             raise ValueError(f"A5 run manifest {key} uses a placeholder identity")
-    if _is_placeholder_label(manifest["reviewer"]):
+    if is_placeholder_label(manifest["reviewer"]):
         raise ValueError("A5 run manifest requires a real named reviewer")
     if manifest["acceptance_state"].strip() != "bench_passed":
         raise ValueError("A5 run manifest acceptance_state is not bench_passed")
@@ -178,7 +159,7 @@ def _scope_robot_rows(
     if run_id is not None:
         if robot_rows and any("run_id" not in r for r in robot_rows):
             raise ValueError("A5 trial requires a canonical run_id when selecting by run_id")
-        if any(not _is_canonical_id(r.get("run_id")) for r in robot_rows):
+        if any(not is_canonical_id(r.get("run_id")) for r in robot_rows):
             raise ValueError("A5 trial requires a canonical run_id")
         if any(r.get("run_id") == run_id and r["robot_id"] != robot_id for r in rows):
             raise ValueError("Selected A5 run_id belongs to multiple robot_ids")
@@ -188,9 +169,9 @@ def _scope_robot_rows(
         archived = [r for r in robot_rows if r["run_id"] != run_id]
         return scoped, archived, "run_id", has_run_id
     if assembly_id is not None:
-        if any(not _is_canonical_id(r.get("assembly_id")) for r in robot_rows):
+        if any(not is_canonical_id(r.get("assembly_id")) for r in robot_rows):
             raise ValueError("A5 trial requires a canonical physical assembly_id")
-        if has_run_id and any(not _is_canonical_id(r.get("run_id")) for r in robot_rows):
+        if has_run_id and any(not is_canonical_id(r.get("run_id")) for r in robot_rows):
             raise ValueError("A5 trial requires a canonical run_id")
         scoped = [r for r in robot_rows if r["assembly_id"] == assembly_id]
         archived = [r for r in robot_rows if r["assembly_id"] != assembly_id]
@@ -200,7 +181,7 @@ def _scope_robot_rows(
             )
         return scoped, archived, "assembly_id", has_run_id
     if has_run_id:
-        if any(not _is_canonical_id(r.get("run_id")) for r in robot_rows):
+        if any(not is_canonical_id(r.get("run_id")) for r in robot_rows):
             raise ValueError("A5 trial requires a canonical run_id")
         if len({r["run_id"] for r in robot_rows}) > 1:
             raise ValueError(
@@ -229,9 +210,9 @@ def summarize(
         not valid_robot_id(row.get("robot_id")) for row in rows
     ):
         raise ValueError("Invalid A5 trial robot identity")
-    if run_id is not None and not _is_canonical_id(run_id):
+    if run_id is not None and not is_canonical_id(run_id):
         raise ValueError("Invalid A5 run selector: run_id")
-    if assembly_id is not None and not _is_canonical_id(assembly_id):
+    if assembly_id is not None and not is_canonical_id(assembly_id):
         raise ValueError("Invalid A5 run selector: assembly_id")
     if run_manifest is not None:
         if not isinstance(run_manifest, dict):
@@ -293,7 +274,7 @@ def summarize(
                 identity_keys += ("run_id",)
             for k in identity_keys:
                 val = r.get(k)
-                if isinstance(val, str) and _is_placeholder_label(val):
+                if isinstance(val, str) and is_placeholder_label(val):
                     placeholder_fields.add(k)
             try:
                 trial_date = date.fromisoformat(r["date"])
@@ -305,7 +286,7 @@ def summarize(
             if trial_date > date.today():
                 raise ValueError("Future physical trial date")
             row_assembly_id = r.get("assembly_id")
-            if not _is_canonical_id(row_assembly_id):
+            if not is_canonical_id(row_assembly_id):
                 raise ValueError("A5 trial requires a canonical physical assembly_id")
             setup = (r["firmware"].strip(), r["calibration"].strip(), row_assembly_id)
             if accepted_setup is None:
@@ -377,10 +358,10 @@ def summarize(
         manifest_verified = True
 
     archived_run_ids = sorted({
-        r["run_id"] for r in archived_rows if _is_canonical_id(r.get("run_id"))
+        r["run_id"] for r in archived_rows if is_canonical_id(r.get("run_id"))
     })
     archived_assembly_ids = sorted({
-        r["assembly_id"] for r in archived_rows if _is_canonical_id(r.get("assembly_id"))
+        r["assembly_id"] for r in archived_rows if is_canonical_id(r.get("assembly_id"))
     })
 
     return {
