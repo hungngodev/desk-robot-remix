@@ -64,7 +64,7 @@ def propose_force_limits(phases: dict[str, list[tuple[int, int]]]) -> dict:
         raise ValueError("Expected free, light-contact and operator-approved upper samples")
     history = []
     medians = {}
-    spans = {}
+    bounds = {}
     for name in ("free", "contact", "upper"):
         rows = phases[name]
         if not isinstance(rows, list) or len(rows) < 5:
@@ -78,7 +78,7 @@ def propose_force_limits(phases: dict[str, list[tuple[int, int]]]) -> dict:
         history.extend(seq for _adc, seq in rows)
         values = [value for value, _seq in rows]
         medians[name] = statistics.median(values)
-        spans[name] = max(values) - min(values)
+        bounds[name] = min(values), max(values)
     # Both the body firmware and live gripper use a nonzero uint32 sequence.
     # It wraps from 0xffffffff to 1 without making a fresh frame stale.
     # Reuse the same half-range ordering as the live safety-critical grasp;
@@ -90,7 +90,7 @@ def propose_force_limits(phases: dict[str, list[tuple[int, int]]]) -> dict:
     sign = 1 if touch > base else -1
     light = (touch - base) * sign
     heavy = (upper - base) * sign
-    noise = max(spans.values())
+    noise = max(high - low for low, high in bounds.values())
     if (not all(math.isfinite(x) for x in (light, heavy, noise))
             or light < max(100, 4 * noise)
             or heavy < light + max(100, 2 * noise)):
@@ -101,7 +101,14 @@ def propose_force_limits(phases: dict[str, list[tuple[int, int]]]) -> dict:
     ceiling = int(min(30000, heavy * 0.80))
     if ceiling <= threshold + max(50, noise):
         raise ValueError("Contact threshold and operator upper level overlap")
-    if ceiling <= light + noise:
+    # guarded_grasp takes a fresh baseline anywhere in the unloaded range.
+    contact_deltas = [
+        (contact - free) * sign
+        for contact in bounds["contact"] for free in bounds["free"]
+    ]
+    if min(contact_deltas) < threshold:
+        raise ValueError("Representative contact falls below contact threshold")
+    if ceiling <= max(light + noise, max(contact_deltas)):
         raise ValueError("Representative contact overlaps conservative stop ceiling")
     return {
         "grip_force_sign": sign,
