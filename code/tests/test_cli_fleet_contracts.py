@@ -214,7 +214,7 @@ def test_local_doctor_rejects_robot_before_loading_config(robot_id, monkeypatch,
     (["--live", "--look", "--robot", "robot-02"], "robot-02", True),
 ])
 def test_doctor_only_requests_live_media_when_requested(
-    flags, expected_id, expected_look, monkeypatch, capsys,
+    flags, expected_id, expected_look, monkeypatch, capsys, tmp_path,
 ):
     settings = cli.load_settings(cli.ROOT / "config/robots.example.toml")
     calls = []
@@ -225,12 +225,14 @@ def test_doctor_only_requests_live_media_when_requested(
         return {"motor_armed_or_charging_verified": False}
 
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)
-    monkeypatch.setattr(cli, "load_env", lambda _: None)
+    absent_secrets = tmp_path / "absent.env"
     monkeypatch.setattr(cli, "inspect_live_media", inspect)
     monkeypatch.setattr(sys, "argv", [
-        "desk-robot", "--url", "http://127.0.0.1:9876", "doctor", *flags,
+        "desk-robot", "--secrets", str(absent_secrets),
+        "--url", "http://127.0.0.1:9876", "doctor", *flags,
     ])
     cli.main()
+    assert not absent_secrets.exists()
     report = json.loads(capsys.readouterr().out)
     assert report["physical_test_status"] == "not run"
     assert [r["id"] for r in report["robots"]] == [f"robot-{n:02}" for n in range(1, 6)]
