@@ -65,10 +65,16 @@ async def test_streamed_speech_never_relabels_tool_or_nonassistant_content(frame
 
 
 async def test_actual_ollama_http_stream_is_sentence_incremental():
+    settings = SimpleNamespace(ollama_url="http://ollama.local:23174", ollama_model="desk-text")
+    history = [{"role": "system", "content": "Reply briefly."}, {"role": "user", "content": "Hi!"}]
     seen = []
+
     def respond(request):
-        assert request.url.path == "/api/chat"
+        assert request.method == "POST"
+        assert str(request.url) == f"{settings.ollama_url}/api/chat"
         payload = json.loads(request.content)
+        assert payload["model"] == settings.ollama_model
+        assert payload["messages"] == history
         assert payload["stream"] is True and payload["think"] is False
         seen.append("request")
         return httpx.Response(200, text="\n".join([
@@ -77,11 +83,8 @@ async def test_actual_ollama_http_stream_is_sentence_incremental():
             json.dumps({"message": {"content": ""}, "done": True}),
         ]))
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        chat = OllamaChat(
-            type("Settings", (), {"ollama_url": "http://local:11434", "ollama_model": "qwen3"})(),
-            client,
-        )
-        assert [s async for s in chat.stream_reply([{"role": "user", "content": "hi"}])] == [
+        chat = OllamaChat(settings, client)
+        assert [s async for s in chat.stream_reply([m.copy() for m in history])] == [
             "Hi there.", "Ready to play!"
         ]
     assert seen == ["request"]
