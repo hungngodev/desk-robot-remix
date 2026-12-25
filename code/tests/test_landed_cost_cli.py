@@ -1,21 +1,8 @@
 """Use the actual procurement CLI to distinguish quotes from purchase approval."""
 import json
-import subprocess
-import sys
-from pathlib import Path
 
 import pytest
-
-ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "code/scripts/procurement_release.py"
-
-
-def run_cost(*args):
-    return subprocess.run(
-        [sys.executable, str(SCRIPT), *args],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+from procurement_cli_fixture import run_procurement_cli
 
 
 def sample_quote():
@@ -57,7 +44,7 @@ def sample_quote():
 
 
 def test_cli_without_supplier_quotation_shows_unknown_not_zero():
-    result = run_cost("--format", "landed-cost-json")
+    result = run_procurement_cli("--format", "landed-cost-json")
     assert result.returncode == 0
     data = json.loads(result.stdout)
     assert data["scope"] == "first_robot"
@@ -71,7 +58,7 @@ def test_cli_without_supplier_quotation_shows_unknown_not_zero():
 def test_cli_reports_only_evaluation_cart_delivered_amount(tmp_path):
     path = tmp_path / "operator_quote.json"
     path.write_text(json.dumps(sample_quote()), encoding="utf-8")
-    result = run_cost("--evidence", str(path),
+    result = run_procurement_cli("--evidence", str(path),
                       "--format", "landed-cost-json")
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
@@ -94,7 +81,7 @@ def test_evaluation_quote_cannot_erase_confirmed_payment(tmp_path, mutation):
         orders[0]["allocations"][0]["role_key"] = "robot:oled"
     path = tmp_path / "unreconciled.json"
     path.write_text(json.dumps(quote), encoding="utf-8")
-    result = run_cost("--evidence", str(path), "--format", "landed-cost-json")
+    result = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-json")
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert not data["calculation_complete_not_physical_approval"]
@@ -104,7 +91,7 @@ def test_evaluation_quote_cannot_erase_confirmed_payment(tmp_path, mutation):
     assert data["payable_now_cents"] is None
     assert not data["within_prototype_cap"]
     assert any("Sense" in error for error in data["errors"])
-    markdown = run_cost("--evidence", str(path), "--format", "landed-cost-markdown")
+    markdown = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-markdown")
     assert markdown.returncode == 0, markdown.stderr
     assert "Previously paid: unknown (confirmed minimum $13.67)" in markdown.stdout
 
@@ -112,7 +99,7 @@ def test_evaluation_quote_cannot_erase_confirmed_payment(tmp_path, mutation):
 def test_cli_keeps_supplier_quote_distinct_from_irreversible_cart(tmp_path):
     path = tmp_path / "quote.json"
     path.write_text(json.dumps(sample_quote()), encoding="utf-8")
-    result = run_cost("--evidence", str(path),
+    result = run_procurement_cli("--evidence", str(path),
                       "--require-first-robot",
                       "--format", "first-robot-markdown")
     assert result.returncode == 2
@@ -121,7 +108,7 @@ def test_cli_keeps_supplier_quote_distinct_from_irreversible_cart(tmp_path):
 
 
 def test_markdown_missing_quotes_never_claims_zero_material_totals():
-    result = run_cost("--format", "landed-cost-markdown")
+    result = run_procurement_cli("--format", "landed-cost-markdown")
     assert result.returncode == 0, result.stderr
     assert "Payable now: unknown" in result.stdout
     for category in ("Robot", "Dock", "Station"):
@@ -134,7 +121,7 @@ def test_markdown_budget_overrun_is_explicit_hold(tmp_path):
     quote["costs"]["paid_orders"][0]["total_paid_usd"] = "299.00"
     path = tmp_path / "over_budget_quote.json"
     path.write_text(json.dumps(quote), encoding="utf-8")
-    result = run_cost("--evidence", str(path), "--format", "landed-cost-markdown")
+    result = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-markdown")
     assert result.returncode == 0, result.stderr
     assert "Cumulative prototype spending: $305.55" in result.stdout
     assert "HOLD: cumulative prototype spending exceeds the $300.00 cap" in result.stdout
@@ -143,7 +130,7 @@ def test_markdown_budget_overrun_is_explicit_hold(tmp_path):
 def test_landed_cost_markdown_reports_delivered_category_allocation(tmp_path):
     path = tmp_path / "quote_with_delivery.json"
     path.write_text(json.dumps(sample_quote()), encoding="utf-8")
-    result = run_cost("--evidence", str(path), "--format", "landed-cost-markdown")
+    result = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-markdown")
     assert result.returncode == 0, result.stderr
     assert "Payable now: $6.55" in result.stdout
     assert "Robot materials: $2.23" in result.stdout
@@ -154,7 +141,7 @@ def test_landed_cost_markdown_reports_delivered_category_allocation(tmp_path):
 
 
 def test_incomplete_quote_never_displays_fake_delivered_allocation():
-    result = run_cost("--format", "landed-cost-markdown")
+    result = run_procurement_cli("--format", "landed-cost-markdown")
     assert result.returncode == 0, result.stderr
     assert "Allocated landed category costs: unknown (incomplete quote)" in result.stdout
     assert "Robot allocated landed cost: $0.00" not in result.stdout
@@ -165,7 +152,7 @@ def test_partial_supplier_total_is_explicitly_not_full_cart(tmp_path):
     quote["costs"]["lines"].pop()
     path = tmp_path / "partial_seller_quote.json"
     path.write_text(json.dumps(quote), encoding="utf-8")
-    result = run_cost("--evidence", str(path), "--format", "landed-cost-markdown")
+    result = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-markdown")
     assert result.returncode == 0, result.stderr
     assert "Payable now: unknown" in result.stdout
     assert "Partial supplier quote ElectroPeak:" in result.stdout
@@ -177,7 +164,7 @@ def test_partial_supplier_total_is_explicitly_not_full_cart(tmp_path):
 def test_unhashable_quote_scope_is_rejected_without_traceback(tmp_path, bad_scope):
     path = tmp_path / "invalid-scope.json"
     path.write_text(json.dumps({"costs": {"scope": bad_scope}}), encoding="utf-8")
-    result = run_cost("--evidence", str(path), "--format", "landed-cost-json")
+    result = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-json")
     assert result.returncode == 2
     assert result.stdout == ""
     assert "Unknown cost quote scope" in result.stderr
@@ -190,7 +177,7 @@ def test_unhashable_power_mode_preserves_unknown_cost(tmp_path, bad_mode):
     path.write_text(json.dumps({"costs": {
         "scope": "first_robot", "power_package_mode": bad_mode,
     }}), encoding="utf-8")
-    result = run_cost("--evidence", str(path), "--format", "landed-cost-json")
+    result = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-json")
     assert result.returncode == 0, result.stderr
     data = json.loads(result.stdout)
     assert not data["calculation_complete_not_physical_approval"]
@@ -203,7 +190,7 @@ def test_unhashable_power_mode_preserves_unknown_cost(tmp_path, bad_mode):
 def test_nonobject_evidence_is_rejected_without_traceback(tmp_path, evidence):
     path = tmp_path / "invalid-evidence.json"
     path.write_text(json.dumps(evidence), encoding="utf-8")
-    result = run_cost("--evidence", str(path), "--format", "landed-cost-json")
+    result = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-json")
     assert result.returncode == 2
     assert result.stdout == ""
     assert "Evidence must be a JSON object" in result.stderr
@@ -216,7 +203,7 @@ def test_nonobject_evidence_is_rejected_without_traceback(tmp_path, evidence):
 def test_invalid_plan_schema_reports_cli_error(tmp_path, invalid_plan, message):
     path = tmp_path / "invalid-plan.json"
     path.write_text(json.dumps(invalid_plan), encoding="utf-8")
-    result = run_cost("--plan", str(path))
+    result = run_procurement_cli("--plan", str(path))
     assert result.returncode == 2
     assert result.stdout == ""
     assert message in result.stderr
@@ -226,7 +213,7 @@ def test_invalid_plan_schema_reports_cli_error(tmp_path, invalid_plan, message):
 def test_invalid_parts_evidence_reports_cli_error(tmp_path):
     path = tmp_path / "invalid-parts.json"
     path.write_text(json.dumps({"parts": []}), encoding="utf-8")
-    result = run_cost("--evidence", str(path))
+    result = run_procurement_cli("--evidence", str(path))
     assert result.returncode == 2
     assert result.stdout == ""
     assert "Invalid parts evidence" in result.stderr
@@ -244,7 +231,7 @@ def test_invalid_parts_evidence_reports_cli_error(tmp_path):
 def test_incompatible_release_format_is_rejected_before_input_io(
     tmp_path, flag, fmt, message,
 ):
-    result = run_cost("--plan", str(tmp_path / "absent.json"), flag, "--format", fmt)
+    result = run_procurement_cli("--plan", str(tmp_path / "absent.json"), flag, "--format", fmt)
     assert result.returncode == 2
     assert result.stdout == ""
     assert message in result.stderr
@@ -300,26 +287,28 @@ def test_evaluation_cli_classifies_selected_vs_historical_wrong_seller_and_paire
     }
     sel_path = tmp_path / "selected.json"
     sel_path.write_text(json.dumps(selected), encoding="utf-8")
-    res_json = run_cost("--evidence", str(sel_path), "--format", "landed-cost-json")
+    res_json = run_procurement_cli("--evidence", str(sel_path), "--format", "landed-cost-json")
     assert res_json.returncode == 0
     data = json.loads(res_json.stdout)
     assert data["evaluation_identity_disposition"] == "SELECTED_SINGLE_LANE_EVALUATION"
     assert data["selected_for_active_evaluation"] is True
-    res_md = run_cost("--evidence", str(sel_path), "--format", "landed-cost-markdown")
+    res_md = run_procurement_cli("--evidence", str(sel_path), "--format", "landed-cost-markdown")
     assert "SELECTED_SINGLE_LANE_EVALUATION" in res_md.stdout
     assert "selected_for_active_evaluation=yes" in res_md.stdout
 
     hist_path = tmp_path / "historical.json"
     hist_path.write_text(json.dumps(sample_quote()), encoding="utf-8")
     hist_data = json.loads(
-        run_cost("--evidence", str(hist_path), "--format", "landed-cost-json").stdout
+        run_procurement_cli("--evidence", str(hist_path), "--format", "landed-cost-json").stdout
     )
     assert hist_data["evaluation_identity_disposition"] == (
         "HISTORICAL_COMPARISON_FIXTURE_NOT_SELECTED"
     )
     assert hist_data["selected_for_active_evaluation"] is False
     assert hist_data["payable_now_cents"] == 655
-    hist_md = run_cost("--evidence", str(hist_path), "--format", "landed-cost-markdown").stdout
+    hist_md = run_procurement_cli(
+        "--evidence", str(hist_path), "--format", "landed-cost-markdown",
+    ).stdout
     assert "HISTORICAL_COMPARISON_FIXTURE_NOT_SELECTED" in hist_md
 
     wrong = json.loads(json.dumps(selected))
@@ -327,7 +316,7 @@ def test_evaluation_cli_classifies_selected_vs_historical_wrong_seller_and_paire
     wrong_path = tmp_path / "wrong.json"
     wrong_path.write_text(json.dumps(wrong), encoding="utf-8")
     wrong_data = json.loads(
-        run_cost("--evidence", str(wrong_path), "--format", "landed-cost-json").stdout
+        run_procurement_cli("--evidence", str(wrong_path), "--format", "landed-cost-json").stdout
     )
     assert wrong_data["evaluation_identity_disposition"] == (
         "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY"
@@ -342,7 +331,7 @@ def test_evaluation_cli_classifies_selected_vs_historical_wrong_seller_and_paire
     bad_url_path = tmp_path / "bad-url.json"
     bad_url_path.write_text(json.dumps(bad_url), encoding="utf-8")
     bad_url_data = json.loads(
-        run_cost("--evidence", str(bad_url_path), "--format", "landed-cost-json").stdout
+        run_procurement_cli("--evidence", str(bad_url_path), "--format", "landed-cost-json").stdout
     )
     assert bad_url_data["evaluation_identity_disposition"] == (
         "MISMATCHED_OR_UNQUALIFIED_EVALUATION_IDENTITY"
@@ -354,6 +343,6 @@ def test_evaluation_cli_classifies_selected_vs_historical_wrong_seller_and_paire
     paired_path = tmp_path / "paired.json"
     paired_path.write_text(json.dumps(paired), encoding="utf-8")
     paired_data = json.loads(
-        run_cost("--evidence", str(paired_path), "--format", "landed-cost-json").stdout
+        run_procurement_cli("--evidence", str(paired_path), "--format", "landed-cost-json").stdout
     )
     assert paired_data["calculation_complete_not_physical_approval"] is False

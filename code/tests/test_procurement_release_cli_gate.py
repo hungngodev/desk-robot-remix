@@ -1,10 +1,9 @@
 """The irreversible purchasing command must never print approval on a HOLD."""
-import subprocess
-import sys
 from pathlib import Path
 
+from procurement_cli_fixture import SCRIPT, run_procurement_cli
+
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "code/scripts/procurement_release.py"
 
 
 def test_tof_installation_cli_credits_only_accepted_samples(tmp_path):
@@ -27,11 +26,7 @@ def test_tof_installation_cli_credits_only_accepted_samples(tmp_path):
         path.write_text(json.dumps({"costs": {
             "scope": "first_robot", "currency": "USD", "inventory": inventory,
         }}))
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--evidence", str(path),
-             "--format", "landed-cost-json"],
-            cwd=ROOT / "code", text=True, capture_output=True, check=False, timeout=20,
-        )
+        result = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-json")
         assert result.returncode == 0, result.stderr
         output = json.loads(result.stdout)
         assert output["remaining_installation_demand_by_role"]["robot:cliff_obstacle"] == expected
@@ -40,21 +35,15 @@ def test_tof_installation_cli_credits_only_accepted_samples(tmp_path):
         assert counts["reserved_test_only"] == 2 - accepted
         assert output["payable_now_cents"] is None
         assert output["calculation_complete_not_physical_approval"] is False
-        rendered = subprocess.run(
-            [sys.executable, str(SCRIPT), "--evidence", str(path),
-             "--format", "landed-cost-markdown"],
-            cwd=ROOT / "code", text=True, capture_output=True, check=False, timeout=20,
-        )
+        rendered = run_procurement_cli("--evidence", str(path), "--format", "landed-cost-markdown")
         assert rendered.returncode == 0, rendered.stderr
         assert f"demand remaining after accepted stock: {expected}." in rendered.stdout
         assert f"accepted_for_installation={accepted}" in rendered.stdout
         assert f"reserved_test_only={2 - accepted}" in rendered.stdout
         assert "Payable now: unknown" in rendered.stdout
 
-    strict = subprocess.run(
-        [sys.executable, str(SCRIPT), "--evidence", str(path),
-         "--require-first-robot", "--format", "first-robot-json"],
-        cwd=ROOT / "code", text=True, capture_output=True, check=False, timeout=20,
+    strict = run_procurement_cli(
+        "--evidence", str(path), "--require-first-robot", "--format", "first-robot-json",
     )
     assert strict.returncode == 2
     assert strict.stdout == ""
@@ -64,11 +53,7 @@ def test_tof_installation_cli_credits_only_accepted_samples(tmp_path):
 def test_pilot_cart_cli_prices_whole_two_and_three_piece_packs():
     import json
 
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--format", "pilot-cart-json"],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+    result = run_procurement_cli("--format", "pilot-cart-json")
     assert result.returncode == 0, result.stderr
     cart = json.loads(result.stdout)
     rows = {item["id"]: item for item in cart["items"]}
@@ -95,11 +80,7 @@ def test_pilot_cart_cli_prices_whole_two_and_three_piece_packs():
 
 
 def test_pilot_cart_markdown_cli_displays_requested_and_delivered_pack_totals():
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--format", "pilot-cart-markdown"],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+    result = run_procurement_cli("--format", "pilot-cart-markdown")
     assert result.returncode == 0, result.stderr
     assert "Requested | Units per pack | Packs | Delivered | Surplus |" in result.stdout
     assert "1 | 2 | 1 | 2 | 1 | $2.99 | $2.99 |" in result.stdout
@@ -112,12 +93,7 @@ def test_pilot_cart_markdown_cli_displays_requested_and_delivered_pack_totals():
 
 
 def test_full_fleet_release_holds_before_printing_order_without_real_evidence():
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--require-release",
-         "--format", "markdown"],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+    result = run_procurement_cli("--require-release", "--format", "markdown")
     assert result.returncode == 2
     assert result.stdout == ""
     assert "HOLD" in result.stderr
@@ -125,11 +101,7 @@ def test_full_fleet_release_holds_before_printing_order_without_real_evidence():
 
 
 def test_unverified_pilot_projection_remains_available_without_release_flag():
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--format", "pilot-samples-json"],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+    result = run_procurement_cli("--format", "pilot-samples-json")
     assert result.returncode == 0
     import json
     pilot = json.loads(result.stdout)
@@ -143,11 +115,7 @@ def test_first_unit_two_list_preview_exposes_known_payment_not_fake_checkout():
     """Normal builder views carry real partial cash evidence without approval."""
     import json
 
-    markdown = subprocess.run(
-        [sys.executable, str(SCRIPT), "--format", "first-robot-markdown"],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+    markdown = run_procurement_cli("--format", "first-robot-markdown")
     assert markdown.returncode == 0, markdown.stderr
     assert "PROTOTYPE BUYING STATUS: HOLD" in markdown.stdout
     assert "Documented prior payments, minimum: $13.67" in markdown.stdout
@@ -159,11 +127,7 @@ def test_first_unit_two_list_preview_exposes_known_payment_not_fake_checkout():
         "## 2. First-unit remaining slots and conditional alternatives"
     ) == 1
 
-    machine = subprocess.run(
-        [sys.executable, str(SCRIPT), "--format", "first-robot-json"],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+    machine = run_procurement_cli("--format", "first-robot-json")
     assert machine.returncode == 0, machine.stderr
     payload = json.loads(machine.stdout)
     assert payload["purchase_approved"] is False
@@ -173,24 +137,14 @@ def test_first_unit_two_list_preview_exposes_known_payment_not_fake_checkout():
 
 
 def test_one_robot_release_requires_real_first_unit_receipts_before_printing_cart():
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--require-first-robot",
-         "--format", "first-robot-markdown"],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+    result = run_procurement_cli("--require-first-robot", "--format", "first-robot-markdown")
     assert result.returncode == 2
     assert result.stdout == ""
     assert "HOLD" in result.stderr
 
 
 def test_first_robot_release_refuses_fleet_or_pilot_output():
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--require-first-robot",
-         "--format", "markdown"],
-        cwd=ROOT / "code", text=True, capture_output=True,
-        check=False, timeout=20,
-    )
+    result = run_procurement_cli("--require-first-robot", "--format", "markdown")
     assert result.returncode != 0
     assert result.stdout == ""
     assert "First robot release may only print a first robot view" in result.stderr
@@ -198,12 +152,7 @@ def test_first_robot_release_refuses_fleet_or_pilot_output():
 def test_fleet_release_refuses_nonfleet_views():
     for view in ("first-robot-json", "pilot-cart-json",
                  "landed-cost-json", "pilot-samples-markdown"):
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--require-release",
-             "--format", view],
-            cwd=ROOT / "code", text=True, capture_output=True,
-            check=False, timeout=20,
-        )
+        result = run_procurement_cli("--require-release", "--format", view)
         assert result.returncode != 0
         assert result.stdout == ""
         assert "Fleet release may only print a full fleet view" in result.stderr
@@ -358,23 +307,16 @@ def test_purchasing_release_rechecks_live_pr_after_receipts_before_output(
 def _run_projection_with_json(
     tmp_path, *, plan_text: str | None = None, evidence_text: str | None = None,
 ):
-    command = [sys.executable, str(SCRIPT), "--format", "first-robot-json"]
+    args = ["--format", "first-robot-json"]
     if plan_text is not None:
         plan = tmp_path / "plan.json"
         plan.write_text(plan_text, encoding="utf-8")
-        command += ["--plan", str(plan)]
+        args += ["--plan", str(plan)]
     if evidence_text is not None:
         evidence = tmp_path / "evidence.json"
         evidence.write_text(evidence_text, encoding="utf-8")
-        command += ["--evidence", str(evidence)]
-    return subprocess.run(
-        command,
-        cwd=ROOT / "code",
-        text=True,
-        capture_output=True,
-        check=False,
-        timeout=20,
-    )
+        args += ["--evidence", str(evidence)]
+    return run_procurement_cli(*args)
 
 
 def test_procurement_cli_accepts_unambiguous_finite_evidence(tmp_path):
@@ -525,11 +467,7 @@ def test_all_procurement_formats_from_unrelated_working_directory(tmp_path):
         "landed-cost-json", "landed-cost-markdown",
     )
     for fmt in formats:
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), "--format", fmt],
-            cwd=tmp_path, text=True, capture_output=True,
-            check=False, timeout=20,
-        )
+        result = run_procurement_cli("--format", fmt, cwd=tmp_path)
         assert result.returncode == 0, (fmt, result.stderr)
         assert result.stderr == "", fmt
         assert result.stdout.strip(), fmt
@@ -550,11 +488,7 @@ def test_all_procurement_formats_from_unrelated_working_directory(tmp_path):
         ("--require-release", "markdown"),
         ("--require-first-robot", "first-robot-markdown"),
     ):
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT), flag, "--format", fmt],
-            cwd=tmp_path, text=True, capture_output=True,
-            check=False, timeout=20,
-        )
+        result = run_procurement_cli(flag, "--format", fmt, cwd=tmp_path)
         assert result.returncode == 2, (flag, result.stderr)
         assert result.stdout == "", flag
         assert "HOLD" in result.stderr, flag
