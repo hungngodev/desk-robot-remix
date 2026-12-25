@@ -46,6 +46,29 @@ def test_unmapped_voice_does_not_require_unused_bridge_endpoint(tmp_path, mode):
     assert settings.speech_bridge_url == ""
 
 
+@pytest.mark.parametrize("mode", ["hardware", "simulation"])
+@pytest.mark.parametrize(
+    "device_ids", [("voice-pip", ""), ("", "voice-pop")],
+    ids=["mapped-first", "mapped-last"],
+)
+def test_mixed_voice_fleet_requires_bridge_endpoint(tmp_path, mode, device_ids):
+    pip_device_id, pop_device_id = device_ids
+    config = _configuration(tmp_path, mode, device_id=pip_device_id)
+    with config.open("a") as stream:
+        stream.write(
+            '\n[[robots]]\nid = "pop"\nname = "Pop"\ntoken_env = "PEER_TOKEN"\n'
+            'head_url = "http://127.0.0.2:8081"\nvoice = "af_bella"\n'
+            f'device_id = "{pop_device_id}"\n'
+        )
+
+    bridge_url = "http://127.0.0.1:8766/voice"
+    settings = load_settings(config, overrides={"speech_bridge_url": bridge_url})
+    assert settings.speech_bridge_url == bridge_url
+    assert tuple(robot.device_id for robot in settings.robots) == device_ids
+    with pytest.raises(ConfigurationError):
+        load_settings(config, overrides={"speech_bridge_url": ""})
+
+
 @pytest.mark.parametrize("url", [
     "http://127.0.0.1:1", "https://localhost:65535", "http://[::1]:11434",
     "https://local-service.example/base/", "http://localhost",
