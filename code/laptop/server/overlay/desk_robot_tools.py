@@ -379,9 +379,7 @@ def _valid_pickup_job(result: dict) -> bool:
         return False
     if "status" in result and result["status"] != result["state"]:
         return False
-    if any(key in result and result[key] is not True for key in ("accepted", "available")):
-        return False
-    return _valid_optional_bool(result, "accepted", "available")
+    return all(key not in result or result[key] is True for key in ("accepted", "available"))
 
 
 def _valid_route_receipt(route: str, result: dict) -> bool:
@@ -397,9 +395,8 @@ def _valid_route_receipt(route: str, result: dict) -> bool:
         if any(key in result and result[key] is not True for key in ("stopped", "acknowledged")):
             return False
         return (result.get("ok") is True and result.get("reply") == "OK halt"
-                and _valid_optional_bool(
-            result, "stopped", "acknowledged", "physical_stop_verified", "measured_physical_stop",
-        ) and _valid_optional_str(result, "message", "status"))
+                and _valid_optional_bool(result, "physical_stop_verified", "measured_physical_stop")
+                and _valid_optional_str(result, "message", "status"))
     if route in {"pickup", "latest-pickup"}:
         if (result.get("physical_grasp_verified") is True
                 or result.get("measured_physical_grasp") is True):
@@ -408,10 +405,7 @@ def _valid_route_receipt(route: str, result: dict) -> bool:
             type(result["target"]) is not str or result["target"] not in {"key", "candy"}
         ):
             return False
-        if not _valid_optional_bool(
-            result, "accepted", "queued", "running", "physical_grasp_verified",
-            "measured_physical_grasp", "available", "completed",
-        ):
+        if not _valid_optional_bool(result, "physical_grasp_verified", "measured_physical_grasp"):
             return False
         if route == "latest-pickup" and result.get("available") is False:
             return (set(result) == {"robot_id", "available", "physical_grasp_verified"}
