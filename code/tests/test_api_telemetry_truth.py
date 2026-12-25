@@ -88,10 +88,18 @@ def test_status_preserves_incomplete_source_metadata():
     (504, "robot-01", "gateway timeout", "unconfirmed"),
     (503, "robot-01", "body telemetry busy", "unavailable"),
 ])
-def test_status_only_attributes_matching_bridge_error(code, identity, reply, expected):
+@pytest.mark.parametrize(("ok_field", "valid_envelope"), [
+    ({"ok": False}, True),
+    ({"ok": True}, False),
+    ({"ok": 0}, False),
+    ({}, False),
+], ids=["false", "true", "zero", "missing"])
+def test_status_only_attributes_matching_bridge_error(
+    code, identity, reply, expected, ok_field, valid_envelope,
+):
     async def status():
         response = httpx.Response(code, request=httpx.Request("GET", "http://head/api/status"),
-                                  json={"robot_id": identity, "ok": False, "reply": reply})
+                                  json={"robot_id": identity, "reply": reply, **ok_field})
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
@@ -102,6 +110,7 @@ def test_status_only_attributes_matching_bridge_error(code, identity, reply, exp
         result = client.get("/v1/robots/robot-01/status")
     assert result.status_code == 503
     health = result.json()["health"]
+    expected = expected if valid_envelope else "unconfirmed"
     assert health["body"] == expected
     assert health["head"] == ("unconfirmed" if expected == "unconfirmed" else "responded")
     assert health["state"] == "degraded"
