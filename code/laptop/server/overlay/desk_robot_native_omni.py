@@ -19,12 +19,11 @@ import inspect
 import json
 import math
 import os
-import re
 import time
 import uuid
 from collections import deque
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import aiohttp
 from desk_robot_omni_audio import (
@@ -39,30 +38,44 @@ from desk_robot_omni_http_protocol import (
     chat_completion_endpoint,
     read_tool_completion,
 )
+from desk_robot_omni_readonly import (
+    PLANNER_SOURCE,
+    _TurnReads,
+    _WakeupQueue,
+    build_grounded_readonly_fact,
+    check_batch_elapsed_s,
+    filter_fresh_facts_for_speech,
+    format_tool_dialogue_context,
+    is_planner_error_result,
+    is_provider_unavailable_result,
+    is_trusted_readonly_result,
+    over_capacity_fact,
+    readonly_batch_routes,
+    should_plan_readonly,
+    unavailable_route_fact,
+    validate_planned_tool_batch,
+    validate_private_memory_revisions,
+    visual_followup_question,
+    voice_memory_disabled_fact,
+)
 from desk_robot_voice_intents import (
-    _INTENT_RULES,
-    RAW_AUX_MAX_AGE_S,
-    _advice_only_request,
-    _valid_intent_payload,
-    _with_aux_availability,
+    _advice_only_request as _advice_only_request,
+)
+from desk_robot_voice_intents import (
     addressed_to_other_pet,
     append_prompt_data,
-    aux_check_excluding_power,
     continuous_monotonic,
     elapsed_with_sleep,
     fuel_sample_fresh,
-    join_look_questions,
-    native_grounded_fact,
     native_readonly_requests_with_capacity,
     native_tool_speech_violates_facts,
     pack_grounded_facts,
     prompt_data_json,
-    requested_raw_aux_readings,
     routed_question_text,
-    strip_expired_fuel_from_fact,
-    strip_own_address_prefix,
-    tool_receipt_fuel_age_ms,
     withdraws_readonly_request,
+)
+from desk_robot_voice_intents import (
+    native_grounded_fact as native_grounded_fact,
 )
 from desk_robot_voice_intents import (
     native_readonly_request as native_readonly_request,
@@ -506,83 +519,6 @@ def status(device: str) -> dict:
         "stop_trace_record_failures": _stop_trace_record_failures,
         "last_error": s.last_error,
     }
-
-
-def _visual_prefix(target: str) -> str:
-    return f"Prior completed user visual question: {target}. Current visual follow-up: "
-
-
-class _WakeupQueue(asyncio.Queue):
-    """Queue whose put_nowait signals waiters without polling queue.get()."""
-
-    def __init__(self, maxsize: int = 0) -> None:
-        super().__init__(maxsize=maxsize)
-        self.wakeup = asyncio.Event()
-
-    def put_nowait(self, item) -> None:
-        super().put_nowait(item)
-        self.wakeup.set()
-
-
-@dataclass
-class _TurnReads:
-    """Speech order for one worker turn, independent of HTTP completion order."""
-
-    voice: int | None = None
-    next_clause: int = 0
-    planned: dict[str, tuple[tuple, tuple[int, int]]] = field(default_factory=dict)
-    outcomes: dict[tuple[int, int], dict | str] = field(default_factory=dict)
-    last_look: tuple[tuple[int, int], dict | None] | None = None
-
-    def visual_target(self, facts: list[dict], prior: str) -> str:
-        if self.last_look is None:
-            return ""
-        position, payload = self.last_look
-        question = payload.get("question") if isinstance(payload, dict) else None
-        if not isinstance(question, str) or len(question) > 280:
-            return ""
-        result = self.outcomes.get(position)
-        if not any(fact is result and fact.get("interpretation_not_proof") for fact in facts):
-            return ""
-        # A second follow-up names the original target, not a nested prompt.
-        return prior if prior and question.startswith(_visual_prefix(prior)) else question
-
-    def position(self, entry: tuple) -> tuple[int, int]:
-        # A route can have several sibling questions. Each queued child
-        # keeps its own clause position, even if its planner finished last.
-        for slot, (child, position) in self.planned.items():
-            if child is entry:
-                del self.planned[slot]
-                return position
-        self.next_clause += 1
-        return self.next_clause, 0
-
-    def join_looks(self, first: tuple, second: tuple) -> tuple | None:
-        # A planned look came from an earlier batch, even when the later
-        # direct look entered the FIFO before its plan finished.
-        child = self.planned.get("look")
-        if child is not None and child[0] is second:
-            first, second = second, first
-        question = join_look_questions(first[1], second[1])
-        if question is None:
-            return None
-        joined = ("look", question, *first[2:])
-        if child is not None and child[0] is first:
-            self.planned["look"] = joined, child[1]
-        return joined
-
-    def facts(self) -> list[dict]:
-        # Only the requested route survives a rejected receipt. Never voice
-        # a wholly rejected turn, even when its clauses arrived separately.
-        if not any(isinstance(value, dict) for value in self.outcomes.values()):
-            return []
-        return [
-            value if isinstance(value, dict) else {
-                "source": "mac_tool_execution_unavailable", "route": value,
-                "available": False, "physical_action_verified": False,
-            }
-            for _, value in sorted(self.outcomes.items())
-        ]
 
 
 @dataclass(frozen=True)
@@ -2042,24 +1978,7 @@ class NativeOmniSession:
 
     def _tool_dialogue_context(self, now: float) -> str:
         """Only genuinely transmitted previous output from this session."""
-        items = [
-            (question, said, target)
-            for timestamp, question, said, target in self._tool_dialogue
-            if 0 <= now - timestamp <= 45
-        ]
-        dialogue = ""
-        for question, said, target in reversed(items[-2:]):
-            reply = (
-                f"My earlier audio was sent (playback unverified): {said}"
-                if said else "Audio was sent, but no matching spoken transcript was returned."
-            )
-            pair = f"Earlier user question (model ASR): {question}\n{reply}" if question else reply
-            candidate = f"{pair}\n{dialogue}" if dialogue else pair
-            if (target and not question) or len(candidate) > 490:
-                # Never substitute an older question for an omitted visual one.
-                return dialogue or reply
-            dialogue = candidate
-        return dialogue
+        return format_tool_dialogue_context(self._tool_dialogue, now)
 
     def _native_audio_sent(self, response_id: str, generation: int, *, direct_reply: bool) -> None:
         data = self._native_output_words.pop(response_id, None)
@@ -2107,43 +2026,10 @@ class NativeOmniSession:
         sample_times: dict[int, tuple[dict, tuple[float, float, float]]],
     ) -> tuple[list[dict], list[tuple[float, float, float]]]:
         """Keep the unavailable fact even when the gauge was the only requested read."""
-        fresh_deadlines: list[tuple[float, float, float]] = []
-        filtered: list[dict] = []
-        now_mono = time.monotonic()
-        now_cont = continuous_monotonic()
-        for fact in facts:
-            sample = sample_times.get(id(fact))
-            if sample is not None and sample[0] is fact:
-                if fuel_sample_fresh(*sample[1], now_mono=now_mono, now_cont=now_cont):
-                    fresh_deadlines.append(sample[1])
-                else:
-                    fact = strip_expired_fuel_from_fact(fact)
-            bmp = fact.get("bmp280")
-            if bmp is not None:
-                sample = sample_times.get(id(bmp))
-                fresh = False
-                if sample is not None and sample[0] is bmp:
-                    remaining, start, continuous = sample[1]
-                    fresh = fuel_sample_fresh(
-                        0, start, continuous, max_age_s=remaining,
-                        now_mono=now_mono, now_cont=now_cont,
-                    )
-                if not fresh:
-                    fact["bmp280"] = {"available": False}
-                    _with_aux_availability(fact)
-            raw_keys = RAW_AUX_MAX_AGE_S.keys() & fact.keys()
-            for key in raw_keys:
-                reading = fact[key]
-                sample = sample_times.get(id(reading))
-                if (sample is None or sample[0] is not reading or not fuel_sample_fresh(
-                    *sample[1], max_age_s=RAW_AUX_MAX_AGE_S[key],
-                    now_mono=now_mono, now_cont=now_cont,
-                )):
-                    fact[key] = {"available": False}
-            if raw_keys:
-                _with_aux_availability(fact)
-            filtered.append(fact)
-        return filtered, fresh_deadlines
+        return filter_fresh_facts_for_speech(
+            facts, sample_times,
+            now_mono=time.monotonic(), now_cont=continuous_monotonic(),
+        )
 
     async def _speak_tool_results(
         self, http: aiohttp.ClientSession, transcript: str,
@@ -2169,20 +2055,11 @@ class NativeOmniSession:
         endpoint = chat_completion_endpoint(self.url)
         # Keep current physical sensor and camera-tool cues alongside the
         # human question; don't force the next model to invent continuity.
-        private_revisions = [
-            fact.get("private_memory_generation")
-            for fact in facts if isinstance(fact, dict)
-            and fact.get("source") == "private_opt_in_memory_not_current_sight"
-        ]
-        private_facts = bool(private_revisions)
-        if private_facts and (
-            any(type(value) is not int or not 0 <= value < 2**63
-                for value in private_revisions)
-            or len(set(private_revisions)) != 1
-        ):
+        try:
+            private_facts, expected_revision = validate_private_memory_revisions(facts)
+        except ValueError:
             self.fail("Cannot validate private memory revision for tool speech")
             return
-        expected_revision = private_revisions[0] if private_facts else None
         live_scene = await self._current_tool_scene(
             http, epoch, request_turn, require_private_consent=private_facts,
             expected_private_memory_generation=expected_revision,
@@ -2208,11 +2085,7 @@ class NativeOmniSession:
             # limitation alone rather than silently drop a requested fact
             # or pretend a partial answer covered the full question.
             visual_target = ""
-            packed_facts = pack_grounded_facts([{
-                "source": "complete_tool_results_over_capacity",
-                "complete_answer_available": False,
-                "tool_measurements_included": False,
-            }], limit=1800)
+            packed_facts = pack_grounded_facts([over_capacity_fact()], limit=1800)
         payload = build_tool_completion_payload(
             model=self.wire.model, robot=self.robot, voice_persona=self._voice_persona,
             question_json=prompt_data_json(transcript[:280]), packed_facts=packed_facts,
@@ -2380,63 +2253,22 @@ class NativeOmniSession:
             # inventing its location or pretending native MiniCPM consumed
             # the previous Mac tool result. The previous sight question must
             # have an actually transmitted tool reply in this pet's RAM.
-            transcript = event.get("transcript")
-            addressed_raw = (
-                strip_own_address_prefix(
-                    transcript, robot_name=self._robot_name,
-                    fleet_names=self._fleet_pet_names,
-                )
-                if isinstance(transcript, str) else None
+            question = visual_followup_question(
+                event.get("transcript"),
+                robot_name=self._robot_name,
+                fleet_names=self._fleet_pet_names,
+                dialogue=self._tool_dialogue,
+                now=time.monotonic(),
             )
-            simple = (
-                addressed_raw.casefold().strip(" ?!.,")
-                if addressed_raw is not None else ""
-            )
-            visual_followup = (
-                re.match(
-                    r"^(?:and |but )?(?:what (?:about|colou?r|shape|size)|"
-                    r"where (?:is|are)|how many|is (?:the|that|this)|"
-                    r"are (?:the|those)|(?:the|that|this) "
-                    r"(?:other |first |second )?(?:one|ones))\b", simple,
-                ) is not None
-                and re.search(
-                    r"\b(?:one|ones|other|beside|next to|near|there|"
-                    r"that|this|that object|that item|the first|the second)\b",
-                    simple,
-                ) is not None
-            )
-            if visual_followup and self._tool_dialogue:
-                stamp, _, _, target = self._tool_dialogue[-1]
-                if target and 0 <= time.monotonic() - stamp <= 45:
-                    question = _visual_prefix(target) + (addressed_raw or transcript)
-                    if len(question) <= 280:
-                        requests = (("look", {"question": question}),)
+            if question is not None:
+                requests = (("look", {"question": question}),)
         if not requests:
             transcript = event.get("transcript")
-            if (not isinstance(transcript, str)
-                    or not 3 <= len(transcript.strip()) <= 280
-                    or "\x00" in transcript
-                    or _advice_only_request(
-                        transcript, robot_name=self._robot_name,
-                        fleet_names=self._fleet_pet_names,
-                    )):
-                return False
-            # Only ambiguous OBSERVATIONAL speech needs semantic selection.
-            # Ordinary social talk and actuator requests never open another
-            # planner call. The Mac model can only SELECT read-only routes.
-            simple = transcript.casefold().strip()
-            observational = re.search(
-                r"\b(?:camera|vision|see|visible|desk|object|battery|power|"
-                r"sensor|touch|temperature|humidity|pressure|proximity|"
-                r"nfc|sht41|bmp280|readings|remember|recall|memory|pickup|grasp|"
-                r"happened|look|notice|picture)\b", simple,
-            )
-            interrogative = re.match(
-                r"^(?:hey [a-z]+[, ]+)?(?:can|could|would|will|do|"
-                r"what|how|where|which|is|are|did|have|has|please|"
-                r"check|tell|show|describe|look)\b", simple,
-            )
-            if observational is None or interrogative is None:
+            if not should_plan_readonly(
+                transcript,
+                robot_name=self._robot_name,
+                fleet_names=self._fleet_pet_names,
+            ):
                 return False
             requests = (("plan-readonly", {"transcript": transcript}),)
         queued = False
@@ -2531,13 +2363,10 @@ class NativeOmniSession:
 
         if not current():
             return []
-        allowed = {
-            "status", "power-status", "aux-status",
-            "latest-pickup", "voice-context",
-        }
-        if not (self._memory_tools_enabled and not self._live_transcript_enabled):
-            allowed |= {"look", "interaction-context"}
-        batch_routes = allowed | {"plan-readonly"}
+        allowed, batch_routes = readonly_batch_routes(
+            memory_tools_enabled=self._memory_tools_enabled,
+            live_transcript_enabled=self._live_transcript_enabled,
+        )
 
         async def invoke(index: int, route: str, payload: dict):
             started_mono = time.monotonic()
@@ -2667,13 +2496,7 @@ class NativeOmniSession:
                 # Verified session has private voice memory disabled: emit a
                 # non-searching limitation fact instead of querying `/voice-context`
                 # and silently dropping the turn on HTTP 403.
-                facts[idx] = {
-                    "source": "private_opt_in_memory_disabled",
-                    "available": False,
-                    "reason": "voice_memory_disabled",
-                    "memory_searched": False,
-                    "physical_action_verified": False,
-                }
+                facts[idx] = voice_memory_disabled_fact()
                 return True
             active_routes[idx] = route
             pending_tasks.add(asyncio.create_task(invoke(idx, route, entry[1])))
@@ -2761,110 +2584,61 @@ class NativeOmniSession:
                         # failed locally. Do not silently answer only the other
                         # half of a compound question. No reading is invented.
                         if route == "plan-readonly":
-                            facts[index] = {
-                                "source": "mac_semantic_planner_unavailable",
-                                "route": "plan-readonly",
-                                "available": False,
-                                "physical_action_verified": False,
-                            }
+                            facts[index] = unavailable_route_fact(
+                                "mac_semantic_planner_unavailable", "plan-readonly",
+                            )
                         else:
-                            facts[index] = {
-                                "source": "mac_tool_execution_unavailable",
-                                "route": route,
-                                "available": False,
-                                "physical_action_verified": False,
-                            }
+                            facts[index] = unavailable_route_fact(
+                                "mac_tool_execution_unavailable", route,
+                            )
                         continue
                     # The 24 s read budget includes laptop sleep even when the
                     # scheduler or the fallback HTTP waiter completed on time.
                     try:
                         now_cont = continuous_monotonic()
-                        elapsed = elapsed_with_sleep(
-                            started_mono, started_cont,
-                            now_mono=time.monotonic(), now_cont=now_cont,
-                        ) if started_cont is not None and now_cont is not None else None
                     except OSError:
-                        elapsed = None
-                    if (route == "look"
-                            and isinstance(result, dict)
-                            and result.get("robot_id") in (None, self.robot)
-                            and result.get("provider_unavailable") is True
-                            and elapsed is not None and elapsed < 24.0):
+                        now_cont = None
+                    elapsed = check_batch_elapsed_s(
+                        started_mono, started_cont,
+                        now_mono=time.monotonic(), now_cont=now_cont,
+                    )
+                    if is_provider_unavailable_result(route, result, self.robot, elapsed):
                         self.native_readonly_tools_dropped += 1
-                        facts[index] = {
-                            "source": "mac_visual_observation_unavailable",
-                            "route": "look",
-                            "available": False,
-                            "physical_action_verified": False,
-                        }
+                        facts[index] = unavailable_route_fact(
+                            "mac_visual_observation_unavailable", "look",
+                        )
                         continue
-                    if (route == "plan-readonly"
-                            and isinstance(result, dict)
-                            and result.get("error")
-                            and not result.get("_desk_robot_turn_superseded")
-                            and result.get("robot_id") in (None, self.robot)
-                            and elapsed is not None and elapsed < 24.0):
+                    if is_planner_error_result(route, result, self.robot, elapsed):
                         self.native_readonly_tools_dropped += 1
-                        facts[index] = {
-                            "source": "mac_semantic_planner_unavailable",
-                            "route": "plan-readonly",
-                            "available": False,
-                            "physical_action_verified": False,
-                        }
+                        facts[index] = unavailable_route_fact(
+                            "mac_semantic_planner_unavailable", "plan-readonly",
+                        )
                         continue
                     # Even an HTTP 200 is not trustworthy if it belongs to
                     # another pet or advertises physical action authority.
-                    if (not isinstance(result, dict)
-                            or result.get("robot_id") != self.robot
-                            or ("motor_authorized" in result
-                                and result["motor_authorized"] is not False)
-                            or ("charging_authorized" in result
-                                and result["charging_authorized"] is not False)
-                            or result.get("error")
-                            or result.get("_desk_robot_turn_superseded")
-                            or elapsed is None or elapsed >= 24.0):
+                    if not is_trusted_readonly_result(result, self.robot, elapsed):
                         self.native_readonly_tools_dropped += 1
                         if route != "plan-readonly":
                             unavailable_routes[positions[index]] = route
                         continue
-                    if result.get("source") == (
-                        "existing_mac_ollama_readonly_route_selection"
-                    ):
+                    if result.get("source") == PLANNER_SOURCE:
                         # Planning is not a tool observation. Queue only the
                         # Mac validated read-only route selections, then they
                         # re-enter this SAME pinned HTTP executor with new turn
                         # fences. Never present planner guesses as scene facts.
-                        intents = result.get("tools")
-                        if (not isinstance(intents, list) or len(intents) > 3
-                                or result.get("untrusted_model_selection") is not True
-                                or result.get("model_can_arm_motors") is not False
-                                or any(
-                                    not isinstance(planned, dict)
-                                    or not isinstance(planned.get("route"), str)
-                                    or planned.get("route") not in allowed
-                                    or not isinstance(planned.get("payload"), dict)
-                                    or (planned["route"] == "voice-context"
-                                        and not _valid_intent_payload(
-                                            _INTENT_RULES["voice-context"],
-                                            planned["payload"],
-                                        ))
-                                    for planned in intents
-                                )
-                                or len({p["route"] for p in intents}) != len(intents)):
+                        validated = validate_planned_tool_batch(
+                            result,
+                            allowed=allowed,
+                            consent_gated_routes=CONSENT_GATED_READONLY_ROUTES,
+                            route=route,
+                        )
+                        if validated is None:
                             # Never partially accept a malformed agent plan,
                             # even if another layer already validates it.
                             self.native_readonly_tools_dropped += 1
                             continue
-                        unavailable = result.get("unavailable_requested_routes")
-                        accepted = {item["route"] for item in intents}
-                        if (
-                            route == "plan-readonly" and isinstance(unavailable, list)
-                            and 1 <= len(unavailable) <= len(CONSENT_GATED_READONLY_ROUTES)
-                            and all(isinstance(name, str)
-                                    and name in CONSENT_GATED_READONLY_ROUTES
-                                    and name not in accepted for name in unavailable)
-                            and len(set(unavailable)) == len(unavailable)
-                        ):
+                        intents, unavailable = validated
+                        if unavailable:
                             # No tool ran for these clauses. Reuse the unavailable
                             # outcome only beside facts from a completed read.
                             clause = positions[index][0]
@@ -2902,57 +2676,21 @@ class NativeOmniSession:
                     # completion and context wakeup semantics for callers.
                     self.native_readonly_tools_completed += 1
                     self._context_wakeup.set()
-                    fact = native_grounded_fact(route, result)
+                    fact, sample_entries = build_grounded_readonly_fact(
+                        route, result, self._tool_question, started_mono, started_cont,
+                    )
                     if fact is not None:
-                        if route == "aux-status" and aux_check_excluding_power(
-                            self._tool_question
-                        ):
-                            fact = strip_expired_fuel_from_fact(fact)
                         facts[index] = fact
-                        fuel_age_ms = tool_receipt_fuel_age_ms(route, result)
-                        if fuel_age_ms is not None and (
-                            route != "aux-status" or "fuel_gauge" in fact
-                        ):
+                        if sample_entries:
                             samples = self._turn_sample_times.setdefault(
                                 (epoch, request_turn), {},
                             )
-                            samples[id(fact)] = (
-                                fact,
-                                (fuel_age_ms / 1000.0, started_mono, started_cont),
-                            )
-                        if route == "aux-status":
-                            bmp = fact.get("bmp280")
-                            if bmp is not None:
-                                remaining = (2000 - result["bmp280"]["age_ms"]) / 1000
-                                samples = self._turn_sample_times.setdefault(
-                                    (epoch, request_turn), {},
-                                )
-                                samples[id(bmp)] = (
-                                    bmp, (remaining, started_mono, started_cont),
-                                )
-                            elif "bmp280" in result or re.search(
-                                r"\b(?:pressure|bmp280)\b", self._tool_question, re.I,
-                            ):
-                                fact["bmp280"] = {"available": False}
-                            readings = requested_raw_aux_readings(self._tool_question, result)
-                            for key, reading in readings.items():
-                                fact[key] = reading
-                                if "source_age_ms" not in reading:
-                                    continue
-                                samples = self._turn_sample_times.setdefault(
-                                    (epoch, request_turn), {},
-                                )
-                                samples[id(reading)] = (
-                                    reading,
-                                    (reading["source_age_ms"] / 1000, started_mono, started_cont),
-                                )
+                            for obj, spec in sample_entries:
+                                samples[id(obj)] = (obj, spec)
                     elif route == "plan-readonly":
-                        facts[index] = {
-                            "source": "mac_semantic_planner_unavailable",
-                            "route": "plan-readonly",
-                            "available": False,
-                            "physical_action_verified": False,
-                        }
+                        facts[index] = unavailable_route_fact(
+                            "mac_semantic_planner_unavailable", "plan-readonly",
+                        )
                     else:
                         # Do not voice the unqualified payload. A valid sibling
                         # fact may only accompany an explicit unavailable clause.
@@ -3062,11 +2800,7 @@ class NativeOmniSession:
                     # Never treat three admitted tools as a complete answer
                     # when another explicitly requested read was never run.
                     # Give the model an explicit limitation, not partial facts.
-                    collected = [{
-                        "source": "complete_tool_results_over_capacity",
-                        "complete_answer_available": False,
-                        "tool_measurements_included": False,
-                    }]
+                    collected = [over_capacity_fact()]
                     self._readonly_capacity_exceeded = None
                 if (collected and self.connected and not self.closed
                         and reads.voice is not None and reads.voice == self._voice_turn_generation()
