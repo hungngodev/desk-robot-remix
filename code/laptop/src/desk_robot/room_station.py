@@ -374,13 +374,7 @@ class RoomStationDecoder:
     ) -> RoomObservation:
         if type(transport_delay_ms) is not int or transport_delay_ms < 0:
             raise ValueError("Invalid room station transport delay")
-        if type(now) not in (float, int):
-            raise ValueError("Finite Mac receive clock is required")
-        try:
-            finite_now = math.isfinite(now)
-        except OverflowError:
-            finite_now = False
-        if not finite_now:
+        if not is_finite_number(now):
             raise ValueError("Finite Mac receive clock is required")
         if continuous_now is not None and not is_valid_clock_sample(continuous_now):
             raise ValueError("Finite non-negative Mac continuous receive clock is required")
