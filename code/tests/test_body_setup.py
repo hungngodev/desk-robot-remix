@@ -359,9 +359,16 @@ def test_command_framing_and_simulator_support_independent_armlift():
         asyncio.run(head.command("grip 100"))
 
 
-def test_setup_cli_routes_direction_stage(monkeypatch, capsys):
+@pytest.mark.parametrize(("stage", "flags", "expected"), [
+    ("direction", [], DirectionalClearanceLimits()),
+    ("direction", ["--dir-left-mm", "110", "--dir-right-mm", "130",
+                   "--dir-rear-mm", "160", "--dir-fresh-ms", "90"],
+     DirectionalClearanceLimits(110, 130, 160, 90)),
+    ("all", [], None),
+    ("all", ["--dir-right-mm", "0"], DirectionalClearanceLimits(right_mm=0)),
+])
+def test_setup_cli_routes_direction_stage(monkeypatch, capsys, stage, flags, expected):
     from desk_robot import body_setup, cli
-    from desk_robot.body_setup import DirectionalClearanceLimits
 
     calls = []
     monkeypatch.setattr(cli, "load_settings", lambda _: pytest.fail("USB setup needs no TOML"))
@@ -372,14 +379,13 @@ def test_setup_cli_routes_direction_stage(monkeypatch, capsys):
     )
     monkeypatch.setattr("sys.argv", [
         "desk-robot", "setup", "--port", "/dev/cu.usbserial0",
-        "--stage", "direction", "--dir-left-mm", "110",
-        "--dir-right-mm", "130", "--dir-rear-mm", "160", "--dir-fresh-ms", "90",
+        "--stage", stage, *flags,
     ])
     cli.main()
     assert calls[0][0] == "/dev/cu.usbserial0"
-    assert calls[0][1]["stage"] == "direction"
-    assert calls[0][1]["direction_limits"] == DirectionalClearanceLimits(110, 130, 160, 90)
-    assert json.loads(capsys.readouterr().out) == {"stage": "direction", "saved": True}
+    assert calls[0][1]["stage"] == stage
+    assert calls[0][1]["direction_limits"] == expected
+    assert json.loads(capsys.readouterr().out) == {"stage": stage, "saved": True}
 
 
 @pytest.mark.parametrize("failure", ["permission", "terminal"])
