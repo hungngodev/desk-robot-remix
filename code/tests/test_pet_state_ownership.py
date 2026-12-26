@@ -71,6 +71,40 @@ async def test_fleet_activity_loop_uses_owned_rng(tmp_path, monkeypatch):
 
 
 
+@pytest.mark.parametrize("failing_sample", [1, 2])
+async def test_fleet_activity_loop_recovers_after_read_clock_failure(
+    tmp_path, monkeypatch, failing_sample,
+):
+    pet = _controller(tmp_path)
+    first, second = list(pet.states)[:2]
+    pet.states[first].enabled = pet.states[second].enabled = True
+    pet.set_voice_monitor_ready(True)
+    samples = 0
+    offered = []
+
+    def continuous_clock():
+        nonlocal samples
+        samples += 1
+        if samples == failing_sample:
+            raise OSError("mock continuous clock unavailable")
+        return 100.0 + samples
+
+    async def capture(robot_id, change, generation, *, offered_continuous_at, **kwargs):
+        offered.append((robot_id, change.kind, offered_continuous_at))
+        pet._closed = True
+
+    monkeypatch.setattr("desk_robot.pet.continuous_monotonic", continuous_clock)
+    monkeypatch.setattr(pet._activity_rng, "uniform", lambda *_: 0.0)
+    monkeypatch.setattr(pet, "_speak", capture)
+    try:
+        await asyncio.wait_for(pet._activity_loop(), timeout=1)
+        assert offered == [(first, "activity_reconsideration", 101.0 + failing_sample)]
+        assert samples == failing_sample + 2
+        assert pet._activity_round == 1
+    finally:
+        await pet.close()
+
+
 async def test_shared_injected_rng_is_only_a_state_snapshot(tmp_path, monkeypatch):
     rng = random.Random(42)
     rng.random()
