@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from io import BytesIO
 from types import SimpleNamespace
@@ -154,6 +155,64 @@ async def test_nfc_scans_need_no_attestation_and_keep_fuel_receipt_clocks(
         assert "fuel_age_s" not in status_receipt
     finally:
         await pet.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool", "pairs"), [
+    ("status", ((100.0, 500.0), (100.125, 500.125))),
+    ("pickup_status", ((100.0, 500.0),)),
+])
+async def test_proactive_inspection_reuses_its_producer_clocks(tmp_path, monkeypatch, tool, pairs):
+    from desk_robot import pet as pet_module
+
+    settings = Settings(mode="simulation", robots=_robots(1), memory_dir=tmp_path)
+    rid = settings.robots[0].id
+    memory = MemoryStore(tmp_path, [rid])
+    conversation = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=memory)
+
+    async def status():
+        return {"robot_id": rid, "armed": False}
+
+    pet = PetController(
+        settings, {rid: SimpleNamespace(status=status)}, conversation, memory, SimulatedScene(),
+    )
+    pet.coordinator_jobs = {}
+    awake, continuous = map(iter, zip(*pairs, strict=True))
+
+    def sample(stamps):
+        try:
+            return next(stamps)
+        except StopIteration as error:
+            raise OSError("Unexpected extra tool receipt clock read") from error
+
+    try:
+        evidence = pet_module.ProactiveEvidence()
+        history = []
+        with monkeypatch.context() as patch:
+            patch.setattr(pet_module, "time", SimpleNamespace(
+                monotonic=lambda: sample(awake), time=pet_module.time.time,
+            ))
+            patch.setattr(pet_module, "continuous_monotonic", lambda: sample(continuous))
+            receipt = await pet._execute_proactive_inspect(
+                rid, pet.states[rid], tool, history,
+                model_context_permitted=lambda: True, evidence=evidence,
+            )
+        assert receipt is not None and evidence.receipt is receipt
+        assert (evidence.received_at, evidence.received_continuous_at) == pairs[-1]
+        assert tuple(awake) == tuple(continuous) == ()
+        assert receipt["data"] == (
+            {"armed": False} if tool == "status" else
+            {"pickup_status": {"available": False, "physical_grasp_verified": False}}
+        )
+        assistant, result = history
+        assert assistant["tool_calls"] == [{"function": {"name": tool, "arguments": {}}}]
+        assert result["role"] == "tool" and result["tool_name"] == tool
+        assert json.loads(result["content"]) == receipt
+    finally:
+        try:
+            await pet.close()
+        finally:
+            conversation.memory_admission.close()
 
 
 @pytest.mark.asyncio
