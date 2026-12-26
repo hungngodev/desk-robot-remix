@@ -258,7 +258,8 @@ _BODY_STATUS_TIMEOUT_SECONDS = 2.5
 _PROACTIVE_BID_DECLINE_RE = re.compile(
     r"\b(?:not\s+now|no\s*,?\s*thanks|no\s*,?\s*thank\s+you|leave\s+me\s+alone|"
     r"be\s+quiet|quiet\s+please|shut\s+up|stop\s+talking|don'?t\s+bother|"
-    r"dont\s+bother|later|maybe\s+later|busy\s+right\s+now)\b",
+    r"dont\s+bother|busy\s+right\s+now)\b"
+    r"|^(?:maybe\s+)?later(?:,?\s+(?:please|thanks|thank\s+you))?[.!?…]*$",
     re.IGNORECASE,
 )
 _PROACTIVE_BACKCHANNEL_ONLY = frozenset({
