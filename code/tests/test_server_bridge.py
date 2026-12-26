@@ -2778,7 +2778,8 @@ async def test_normal_human_barge_cancels_native_reply_without_muting_pet(
 
 async def test_legacy_mac_context_remains_tool_data_never_system_or_human(bridge, monkeypatch):
     """An adversarial ASR/tool string has no path to SYSTEM authority."""
-    system = SimpleNamespace(role="system", content="Trusted robot policy")
+    system_prompt = "Trusted robot policy\n<desk_robot_live_context>\nKeep this section."
+    system = SimpleNamespace(role="system", content=system_prompt)
     human = SimpleNamespace(role="user", content="What is on my desk?")
     conn = SimpleNamespace(
         device_id="mac-01",
@@ -2810,9 +2811,10 @@ async def test_legacy_mac_context_remains_tool_data_never_system_or_human(bridge
         monkeypatch.setitem(sys.modules, key, module)
 
     await bridge.inject_live_context_into_legacy_llm(conn)
-    assert system.content == "Trusted robot policy"
+    assert system.content == system_prompt
     assert conn.dialogue.dialogue == [system, human]
     model = conn.dialogue.get_llm_dialogue_with_memory()
+    assert model[0]["content"] == system_prompt
     assert [item["role"] for item in model] == [
         "system", "user", "assistant", "tool",
     ]
@@ -2905,7 +2907,8 @@ async def test_legacy_mac_context_uses_pinned_upstream_tool_message_serializer(b
     spec.loader.exec_module(module)
     monkeypatch.setitem(sys.modules, "core.utils.dialogue", module)
     dialogue = module.Dialogue()
-    dialogue.put(module.Message(role="system", content="Trusted pet persona"))
+    system_prompt = "Trusted pet persona\n<desk_robot_live_context>\nKeep this section."
+    dialogue.put(module.Message(role="system", content=system_prompt))
     dialogue.put(module.Message(role="user", content="What changed?"))
     conn = SimpleNamespace(device_id="mac-01", dialogue=dialogue)
     bridge.register(conn)
@@ -2940,7 +2943,10 @@ async def test_legacy_mac_context_uses_pinned_upstream_tool_message_serializer(b
     assert [item["role"] for item in messages] == [
         "system", "user", "assistant", "tool",
     ]
-    assert messages[0]["content"] == "Trusted pet persona"
+    assert messages[0]["content"] == system_prompt
+    assert [(message.role, message.content) for message in dialogue.dialogue] == [
+        ("system", system_prompt), ("user", "What changed?"),
+    ]
     assert messages[1]["content"] == "What changed?"
     assert messages[2]["tool_calls"][0]["id"] == messages[3]["tool_call_id"]
     assert json.loads(messages[3]["content"])["model_context"] == (
