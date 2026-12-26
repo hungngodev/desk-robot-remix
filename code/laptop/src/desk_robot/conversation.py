@@ -204,6 +204,7 @@ def conversation_turns(robot_ids: list[str], utterances: int | None = None) -> i
 
 class Conversation:
     _in_flight_memory_reads: set[asyncio.Future] | None = None
+    _has_pending_memory_mutations: Callable[[str], bool] | None = None
     _memory_read_pending: int = 0
     _memory_read_sem: asyncio.Semaphore | None = None
     _timed_quiet_by_robot: dict[str, tuple[float, deque[str]]] | None = None
