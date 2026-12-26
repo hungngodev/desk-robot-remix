@@ -18,7 +18,7 @@ ToolExecutionState = Literal[
 ]
 DeliveryPolicy = Literal["SILENT", "WHEN_IDLE", "INTERRUPT"]
 
-_ALLOWED_READONLY_ROUTES = frozenset({
+READONLY_ROUTE_ORDER = (
     "look",
     "status",
     "power-status",
@@ -26,7 +26,8 @@ _ALLOWED_READONLY_ROUTES = frozenset({
     "latest-pickup",
     "interaction-context",
     "voice-context",
-})
+)
+_ALLOWED_READONLY_ROUTES = frozenset(READONLY_ROUTE_ORDER)
 CONSENT_GATED_READONLY_ROUTES = frozenset({"look", "voice-context"})
 
 
