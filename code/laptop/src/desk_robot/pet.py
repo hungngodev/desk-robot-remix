@@ -3402,6 +3402,8 @@ class PetController:
             )
             if transport_s is None:
                 raise RuntimeError("Proactive tool acquisition clock invalid")
+            if transport_s >= _PROACTIVE_TOOL_TIMEOUT_S:
+                raise TimeoutError("Optional proactive read-only tool timed out")
             transport_ms = transport_s * 1000
         finally:
             if not pending.done() and not pending.cancelling():
