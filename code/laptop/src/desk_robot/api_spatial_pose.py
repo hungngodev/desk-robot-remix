@@ -16,6 +16,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .api_memory_routes import _require_no_pending_memory_mutation
 from .operations import OperationError, bounded_head_reply
 from .spatial_pose import PoseFence, PoseReceipt
 from .transport import HeadError, PoseUnsupported
@@ -177,6 +178,7 @@ def register_spatial_pose_route(
         grant = getattr(settings, "voice_memory_consent_generation", None)
         if getattr(runtime, "_closed", False):
             raise HTTPException(503, "Spatial memory unavailable")
+        _require_no_pending_memory_mutation(app, robot_id)
         try:
             result = await conversation._run_tracked_memory_read(
                 owner.recall_memory, robot_id, object_key,
@@ -205,6 +207,7 @@ def register_spatial_pose_route(
         if (not isinstance(result, dict) or result.get("robot_id") != robot_id
                 or result.get("object_key") != object_key):
             raise HTTPException(503, "Spatial memory identity mismatch")
+        _require_no_pending_memory_mutation(app, robot_id)
         return result
 
     @app.post("/v1/robots/{robot_id}/navigate",
