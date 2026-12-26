@@ -171,6 +171,7 @@ class Runtime:
             on_low_battery_dock=self._on_low_battery_dock,
             on_dock_inhibit_changed=self._on_dock_inhibit_changed,
         )
+        self.conversation._on_timed_quiet_extended = self.pet._record_timed_quiet_extension
         self.spatial = SpatialRuntime(settings, self.memory)
         self.coordinator.spatial = self.spatial
         self.coordinator.is_quiet = self.pet.is_quiet
