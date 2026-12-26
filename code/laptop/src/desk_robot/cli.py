@@ -35,12 +35,7 @@ def load_env(path: Path) -> None:
 
 def write_secrets(path: Path, settings: Settings, *, add_missing: bool = False) -> int:
     """Create credentials, or append new fleet identities without rotating any token."""
-    names = {
-        settings.coordinator_token_env,
-        settings.tools_token_env,
-        settings.speech_bridge_token_env,
-        *(r.token_env for r in settings.robots),
-    }
+    names = set(settings.credential_env_names())
     if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names):
         raise ValueError("Credential environment names must be valid identifiers")
     path.parent.mkdir(parents=True, exist_ok=True)

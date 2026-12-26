@@ -392,12 +392,7 @@ class Settings(BaseModel):
             raise ValueError("At least one robot and unique robot IDs are required")
         if len({pet_name_key(r.name) for r in self.robots}) != len(ids):
             raise ValueError("Fleet requires unique pet names after Unicode and case comparison")
-        credential_names = [
-            self.coordinator_token_env,
-            self.tools_token_env,
-            self.speech_bridge_token_env,
-            *(r.token_env for r in self.robots),
-        ]
+        credential_names = self.credential_env_names()
         if len(set(credential_names)) != len(credential_names):
             raise ValueError("Fleet requires unique credential environment names")
         if self.mode == "hardware":
@@ -461,6 +456,14 @@ class Settings(BaseModel):
         ):
             raise ValueError("Qualified dock approach requires assigned beacon ID")
         return self
+
+    def credential_env_names(self) -> tuple[str, ...]:
+        return (
+            self.coordinator_token_env,
+            self.tools_token_env,
+            self.speech_bridge_token_env,
+            *(robot.token_env for robot in self.robots),
+        )
 
     def _ensure_consent_lock(self) -> threading.RLock:
         """Return this instance's persistent RLock without storing an unpickleable attr."""
