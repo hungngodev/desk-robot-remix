@@ -316,11 +316,7 @@ class Runtime:
             self._room_dispatch_enqueued = False
             current_conn_epoch = self._room_connection_epoch
         if queued is not None:
-            if len(queued) == 4:
-                observation, grant_generation, granted_at_queue, conn_epoch = queued
-            else:
-                observation, grant_generation, granted_at_queue = queued
-                conn_epoch = current_conn_epoch
+            observation, grant_generation, granted_at_queue, conn_epoch = queued
             if (
                 not granted_at_queue
                 or conn_epoch != current_conn_epoch
