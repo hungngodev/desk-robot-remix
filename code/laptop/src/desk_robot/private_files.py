@@ -154,7 +154,11 @@ def read_private_text(path: Path, *, missing_ok: bool = False) -> str:
 
 def read_private_env(path: Path, *, missing_ok: bool = True) -> dict[str, str]:
     """Parse all entries before any caller imports credentials into its environment."""
-    content = read_private_text(path, missing_ok=missing_ok)
+    return parse_private_env(read_private_text(path, missing_ok=missing_ok))
+
+
+def parse_private_env(content: str) -> dict[str, str]:
+    """Validate the complete credential format without reopening the file."""
     values: dict[str, str] = {}
     for line in content.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
