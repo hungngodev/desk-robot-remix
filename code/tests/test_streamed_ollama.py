@@ -94,6 +94,8 @@ async def test_actual_ollama_http_stream_is_sentence_incremental():
 @pytest.mark.parametrize(("text", "expected"), [
     ("Hẹn TS.\u00a0Nguyễn.", ["Hẹn TS.\u00a0Nguyễn."]),
     ("Hẹn TS. Nguyễn.", ["Hẹn TS. Nguyễn."]),
+    ("Mình ở TP. Hồ Chí Minh. Hẹn mai.", ["Mình ở TP. Hồ Chí Minh.", "Hẹn mai."]),
+    ("Mình ở TP.\u00a0Hồ Chí Minh.", ["Mình ở TP.\u00a0Hồ Chí Minh."]),
     ("Ask Dr. Nguyen tomorrow.", ["Ask Dr. Nguyen tomorrow."]),
     ("Pi là 3.14 nhé.", ["Pi là 3.14 nhé."]),
     ("Chào bạn. Hẹn mai.", ["Chào bạn.", "Hẹn mai."]),
