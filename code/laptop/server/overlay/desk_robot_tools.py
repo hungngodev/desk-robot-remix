@@ -249,24 +249,27 @@ async def _await_readonly(request_mac, signal, timeout, *, scope: object = "defa
         turn_task.cancel()
         if not request_task.done():
             request_task.cancel()
-        # Never hold the speaker on an optional task suppressing cancellation.
-        pending = [task for task in (request_task, turn_task) if not task.done()]
-        if pending:
-            await asyncio.wait(
-                pending, timeout=0.2, return_when=asyncio.ALL_COMPLETED
-            )
-        if not request_task.done():
-            retired = _RETIRED_READONLY_TASKS.setdefault(scope, set())
-            retired.add(request_task)
+        try:
+            # Never hold the speaker on an optional task suppressing cancellation.
+            pending = [task for task in (request_task, turn_task) if not task.done()]
+            if pending:
+                await asyncio.wait(
+                    pending, timeout=0.2, return_when=asyncio.ALL_COMPLETED
+                )
+        finally:
+            # Cancellation of the grace wait cannot orphan a live HTTP task.
+            if not request_task.done():
+                retired = _RETIRED_READONLY_TASKS.setdefault(scope, set())
+                retired.add(request_task)
 
-            def _discard(done_task: asyncio.Task, _scope: object = scope) -> None:
-                tasks = _RETIRED_READONLY_TASKS.get(_scope)
-                if tasks is not None:
-                    tasks.discard(done_task)
-                    if not tasks:
-                        _RETIRED_READONLY_TASKS.pop(_scope, None)
+                def _discard(done_task: asyncio.Task, _scope: object = scope) -> None:
+                    tasks = _RETIRED_READONLY_TASKS.get(_scope)
+                    if tasks is not None:
+                        tasks.discard(done_task)
+                        if not tasks:
+                            _RETIRED_READONLY_TASKS.pop(_scope, None)
 
-            request_task.add_done_callback(_discard)
+                request_task.add_done_callback(_discard)
 
 
 def _valid_plan_receipt(result):
