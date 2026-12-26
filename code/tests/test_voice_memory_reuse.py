@@ -733,6 +733,80 @@ def test_voice_transcript_persists_across_sessions_without_unrelated_recall(
             "core": "", "recent": "",
         }
 
+def test_native_recall_labels_an_operator_correction_to_peer_speech(
+    fleet, tokens, monkeypatch,
+):
+    import json
+
+    from desk_robot.api import create_app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.syspath_prepend(str(
+        Path(__file__).resolve().parents[1] / "laptop/server/overlay"
+    ))
+    import desk_robot_voice_intents as intents
+
+    fleet.voice_memory_tools_enabled = True
+    fleet.fleet_text_sharing_enabled = True
+    robot, peer = (pet.id for pet in fleet.robots[:2])
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_OPERATOR_TOKEN"]}
+    corrected = "The violet notebook is inside the drawer."
+
+    with TestClient(create_app(fleet)) as client:
+        memory = client.app.state.runtime.memory
+        assert memory.remember(
+            robot, "peer-note", "The violet notebook is on the desk.",
+            kind="peer_utterance", source_robot=peer, witnessed=False, confidence=0.6,
+        )
+
+        def recall():
+            response = client.get(
+                f"/v1/pet/{robot}/voice-context", headers=tool,
+                params={"query": "What did we discuss about the violet notebook?"},
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        before_json = recall()
+        before, = intents.native_grounded_fact("voice-context", before_json)["recollections"]
+        assert "operator_edited" not in before_json["memories"][0]
+        assert "summary_source" not in before
+        assert before["source_robot"] == peer and before["witnessed"] is False
+        assert "playback_verified" not in before
+
+        edited = client.patch(
+            f"/v1/pet/{robot}/memories/peer-note", headers=operator,
+            json={"summary": corrected},
+        )
+        assert edited.status_code == 200 and edited.json()["corrected"] is True
+        raw = recall()
+        record, = raw["memories"]
+        assert record["operator_edited"] is True
+        fact = intents.native_grounded_fact("voice-context", raw)
+        assert fact["recollections"] == [{
+            **before, "summary": corrected,
+            "summary_source": "Operator edit, not verbatim speech",
+        }]
+        assert json.loads(intents.pack_grounded_facts([fact]))[0]["recollections"] == (
+            fact["recollections"]
+        )
+
+        for change in (
+            {"operator_edited": 1}, {"source_robot": robot},
+            {"source_robot": "invalid/peer"}, {"witnessed": True},
+        ):
+            forged = {**raw, "memories": [{**record, **change}]}
+            row, = intents.native_grounded_fact("voice-context", forged)["recollections"]
+            assert "summary_source" not in row
+
+        fleet.fleet_text_sharing_enabled = False
+        miss = recall()
+        assert miss["matched"] is False and miss["memories"] == []
+        unavailable = intents.native_grounded_fact("voice-context", miss)
+        assert unavailable["available"] is False and unavailable["recollections"] == []
+
+
 def test_trimmed_memory_is_unavailable_in_mac_and_native_facts(
     settings, tokens, tmp_path, monkeypatch,
 ):
