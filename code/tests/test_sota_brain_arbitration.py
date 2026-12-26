@@ -1222,7 +1222,7 @@ async def test_b02_native_omni_heard_route_and_hardware_consent_revoke(
             headers=tool_headers,
             json={
                 "event_id": "omni_" + "a" * 12 + "_" + "2" * 20,
-                "transcript": "Sure, tell me what you see.",
+                "transcript": "Yes, tell me now and remind me later.",
                 "accepted_at_us": now3_us,
                 "audio_committed_at_us": now3_us,
                 "voice_turn_generation": 1,

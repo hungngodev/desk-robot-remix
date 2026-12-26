@@ -403,6 +403,52 @@ def test_bid_backoff_and_quiet_hours_and_punctuated_declines(tmp_path):
         ) == "decline"
 
 
+@pytest.mark.parametrize(("transcript", "expected"), [
+    ("Yes, tell me now and remind me later.", "engagement"),
+    ("Tell me about the “maybe later” option now.", "engagement"),
+    ("Later.", "decline"),
+    ("Later, please!", "decline"),
+    ("Maybe later, thank you.", "decline"),
+    ("Not now; remind me later.", "decline"),
+    ("Okay.", None),
+])
+async def test_proactive_feedback_distinguishes_deferral_from_later_mentions(
+    tmp_path, transcript, expected,
+):
+    settings = _make_settings(tmp_path, num_robots=1, sharing=False, social=False)
+    rid = settings.robots[0].id
+    store = MemoryStore(settings.memory_dir, [rid])
+    prompt = "Would you like a desk update?"
+    speaker = SimulatedSpeaker()
+    conv = Conversation(settings, _StubChat(prompt), speaker, memory=store)
+    pet = PetController(settings, {}, conv, store, _StubScene())
+    _enable_all_pets(pet)
+    try:
+        assert pet._consider_speech(
+            rid, SceneChange("person", "Someone at the desk", 1.0),
+            pet.states[rid].generation, camera_derived=True,
+        )
+        task = pet._speech_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=5.0)
+        assert speaker.spoken == [(rid, prompt)]
+        tracker = pet.proactive_bids
+        bid = tracker.active_bid_for_robot(rid)
+        assert bid is not None and bid.response_seeking and not bid.delivery_confirmed
+        observed_at = bid.issued_at + 1.0
+        assert pet.observe_human_response(rid, transcript, now=observed_at) == expected
+        assert bid.finalized is (expected is not None)
+        assert tracker.streak(rid, "person") == int(expected == "decline")
+        assert tracker.blocked_reason(rid, "unrelated", observed_at) == (
+            "proactive_fleet_backoff" if expected == "decline" else None
+        )
+    finally:
+        try:
+            await pet.close()
+        finally:
+            conv.memory_admission.close()
+
+
 async def test_petting_deep_focus_fleet_backoff_and_social_grant_isolation(tmp_path):
     # #1228: focused initiator declines peer invitation, keeps single-pet petting reply.
     settings = _make_settings(tmp_path, num_robots=2, sharing=True, social=True)
