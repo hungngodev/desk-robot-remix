@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from typing import Literal
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -1005,6 +1006,8 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 transcript = await owner.run(
                     request.robot_ids, request.topic, request.utterances
                 )
+            except httpx.HTTPError as exc:
+                raise HTTPException(503, "Conversation backend unavailable") from exc
             except asyncio.CancelledError:
                 interrupted = owner.consume_interrupted_run(
                     expected_stop_generation=run_stop_generation,
