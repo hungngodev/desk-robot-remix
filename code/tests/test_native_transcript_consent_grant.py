@@ -673,6 +673,9 @@ def test_omni_heard_rejects_stale_and_midwrite_disconnected_generation(
         ("hey pip, be quiet for 5 minutes", 300.0),
         ("hush for half an hour", 1800.0),
         ("stop talking for 30 seconds", 30.0),
+        ("shut up for five minutes", 300.0),
+        ("shut up", None),
+        ("shut up for five minutes?", None),
         ("please stay quiet for twenty-five mins", 1500.0),
         ("hey dot, be quiet for 5 minutes", None),
         ("be quiet", None),
@@ -692,7 +695,10 @@ def test_parse_timed_quiet_duration_s_boundaries(text, expected):
     assert parse_timed_quiet_duration_s(text, robot_name="Pip", fleet_names=("Dot",)) == expected
 
 
-def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(settings, tmp_path):
+@pytest.mark.parametrize("phrase", ["be quiet for 5 minutes", "shut up for five minutes"])
+def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(
+    settings, tmp_path, phrase,
+):
     """#1245: /omni-heard sets per-robot timed quiet with no active bid and no raw transcript."""
     import json
 
@@ -742,6 +748,8 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(setting
             "not now",
             '"be quiet for 5 minutes"',
             f"hey {settings.robots[1].name}, be quiet for 5 minutes",
+            '"shut up for five minutes"',
+            f"hey {settings.robots[1].name}, shut up for five minutes",
         )):
             resp = client.post(url, json={
                 "event_id": f"omni_{'a' * 12}_{idx:020d}",
@@ -757,7 +765,7 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(setting
         eid = "omni_" + "b" * 12 + "_" + "1" * 20
         ok = client.post(url, json={
             "event_id": eid,
-            "transcript": f"hey {settings.robots[0].name}, be quiet for 5 minutes",
+            "transcript": f"hey {settings.robots[0].name}, {phrase}",
             "accepted_at_us": stamp,
             "audio_committed_at_us": stamp,
             "voice_turn_generation": 2,
@@ -768,6 +776,7 @@ def test_omni_heard_sets_per_robot_timed_quiet_without_bid_or_transcript(setting
         persisted_path = settings.memory_dir / "timed_quiet.json"
         raw = persisted_path.read_text(encoding="utf-8")
         assert "quiet" not in raw.lower()
+        assert "shut up" not in raw.lower()
         assert set(json.loads(raw)["by_robot"]) == {robot_id}
         first_expiry = conv._timed_quiet_by_robot[robot_id][0]
         # Replay of the same event_id after hub reset cannot extend expiry.
