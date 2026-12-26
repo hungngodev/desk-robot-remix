@@ -1566,6 +1566,7 @@ class MemoryStore:
         self, robot_id: str, query: str, *, limit: int = 6, own_only: bool = False,
         speech_scope: str | None = None,
         since: float | None = None, until: float | None = None,
+        exclude_event_id: str = "",
     ) -> list[Memory]:
         """Search only this pet's SQLite FTS5 index; never mix peer memories.
 
@@ -1579,6 +1580,10 @@ class MemoryStore:
             raise ValueError("own_only must be a bool")
         if speech_scope not in (None, "human", "conversation"):
             raise ValueError("Invalid speech scope")
+        if type(exclude_event_id) is not str or (
+            exclude_event_id and not _EVENT_ID.fullmatch(exclude_event_id)
+        ):
+            raise ValueError("Invalid excluded memory event id")
         min_observed, before_observed = _validate_time_bounds(since, until)
         _validate_memory_text(query, 240, "Bounded memory question and limit required")
         if type(limit) is not int or not 1 <= limit <= 12:
@@ -1599,11 +1604,12 @@ class MemoryStore:
                     FROM memories_fts
                     JOIN memories AS m ON m.rowid = memories_fts.rowid
                     WHERE memories_fts MATCH ? {owner_filter}
+                    AND m.event_id != ?
                     AND m.observed_at >= ? AND (? IS NULL OR m.observed_at < ?)
                     AND (? IS NULL OR m.kind='heard_human'
                          OR (? AND m.kind IN ('own_utterance','peer_utterance'))) LIMIT 250""",
-                (*args, min_observed, before_observed, before_observed, speech_scope,
-                 speech_scope == "conversation"),
+                (*args, exclude_event_id, min_observed, before_observed, before_observed,
+                 speech_scope, speech_scope == "conversation"),
             ).fetchall()
         rows = _filter_speech_rows(rows, expression, speech_scope)
         return _rank_search_rows(
