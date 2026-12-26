@@ -1,6 +1,6 @@
 # Project decision log
 
-Updated 2026-11-25. This records durable project decisions and superseded choices,
+Updated 2026-12-13. This records durable project decisions and superseded choices,
 not a transcript. Earlier items are reconstructed from saved project checkpoints
 and user instructions; dates below identify records, not invented message times.
 Canonical current requirements: [product-definition.md](product-definition.md).
@@ -8,6 +8,7 @@ Sources and reuse boundaries: [source-map.md](source-map.md).
 
 | Record | Decision / reason / supersession |
 | --- | --- |
+| 2026-12-13 · Brain design | Keep the Mac as the orchestration owner. Adapt proven upstream mechanisms. Shared household recall must preserve who observed each fact. Saved information stays local in both model modes. This supersedes automatic cloud fallback and per-pet-only recall as end goals. [Decisions Q1–Q31](product-definition.md#brain-behavior) · [Current implementation and proposed changes](guides/brain-architecture.md). No change to deployment permissions or physical qualification. |
 | Historical initial robot brief | Camera, screen, speech and real small-object pickup; reuse existing open designs, with small CAD edits only. Original CoreS3 all-in-one estimate was replaced by budget modular components |
 | Saved2026-10-28/30 work | Project folder and preserved upstream/CAD sources, assembly/trial records and dual-controller boundary established. Current work preserves those originals |
 | Saved2026-11-03 inventory correction | No spare S3 N8R8 was actually owned. Later Sense purchase is the active camera/mic head; WROOM remains body. Feather/USB-C breakout/continuous servo are spares, not mandatory integration |

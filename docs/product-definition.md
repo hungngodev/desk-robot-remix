@@ -59,6 +59,81 @@ consolidate necessary physical checks into commissioning. Buying readiness uses
 exact compatible parts and delivered costs, without requiring post-purchase
 calibration before purchase. Software checks never fabricate physical results.
 
+## Brain behavior
+
+**Design decisions, December 13, 2026.** These are the targets for the Mac and
+the five pets. For what works today, see the [implementation map](guides/brain-architecture.md).
+The numbers preserve the design interview order. They are reference IDs, never
+settings the builder needs to configure.
+
+Each pet has its own character, voice and perspective. The character can
+influence when to investigate, ask, joke, gesture, invite another pet or stay
+quiet. An ordinary human interruption preempts optional activity. A name, tap
+or clearly directed speech can invite a reply. When unsure, show listening
+eyes and wait. An explicit request for five minutes of silence binds every
+pet addressed for the whole interval. Character can shape the acknowledgment.
+
+On restart, restore Camera and Mic choices independently with clear indicators.
+Discard interrupted physical jobs. Motion needs a fresh tap and current body
+checks. Within that permission the pet may propose exploring, approaching or
+inspecting on the desk. Only the existing coordinator may issue a bounded
+request. Pickup requires a human request. STOP and local protections always
+win. A remembered goal cannot rearm hardware.
+
+### Initiative and learning
+
+| Decision | Expected behavior |
+| --- | --- |
+| Q1 · Brain owner | Keep the Mac brain. Adapt useful OpenClaw patterns inside it. |
+| Q2 · Ideas | A pet can keep a short-lived, privacy-scoped idea across restart, such as asking about an exam. Reconsider it later and let it expire. It creates no obligation or permission. |
+| Q3 · Research | Before runtime implementation, check every accessible citation across all three research tabs, including skipped ideas. List unavailable and ambiguous sources and distinguish primary evidence from proposals. |
+| Q4 · Reuse | Prefer existing modules and maintained libraries. An additional process must save substantial custom work. The app must install, start and update it automatically. |
+| Q9 · Learning | Timing habits can adapt across days. Make them visible and resettable separately from character. Ask before turning an inference into a lasting personal fact or rule. Silence alone proves nothing. Never infer permission. |
+| Q15 · Attention | After one opt-in, use only local idle time, app-switch events and available Focus status. Discard app identity. Collect no keystrokes, titles or screen content. Missing signals mean unknown. |
+| Q16 · Investigation | The brain may chain several steps and invite peers within time and resource budgets. Yield to the human immediately, discard stale results and re-evaluate before any further step. |
+
+### Requests and shared memory
+
+| Decision | Expected behavior |
+| --- | --- |
+| Q5 · Voice | Save a clear spoken reminder immediately. Acknowledge briefly after saving. Support edits and cancellation by voice or on the Mac. Clarify only material ambiguity. |
+| Q6 · Uncertain identity | Seeing keys may justify asking whether they are yours. The reminder stays open until the condition is established and the message delivered. |
+| Q7 · Household | Share useful conversations and observations with attribution. One eligible pet may speak for another with the witness identified. One shared request gets one speaker. “Keep this between us” stays with the original pet. |
+| Q8 · Uncertain output | If playback may have started, keep the outcome visible. Allow one well-timed check that the person caught it. Never blindly repeat the message. |
+| Q10 · Unknown voice | Accept ordinary creation and immediate same-conversation corrections. Later unverified edits or cancellation of an existing reminder need Mac confirmation. Hearing speech does not authenticate the speaker. |
+| Q11 · Privacy | If a bystander may be present, show a neutral cue on the original pet. Reveal details on the Mac or after an explicit private request. Apply this to follow-ups too. |
+| Q12 · Lifetime | Honor explicit deadlines. Without one, keep the request until delivered or canceled. A relevance check cannot silently delete it. |
+| Q13 · No retention | “Don’t remember this” applies immediately to the current conversation across pets. Remove related details, suggestions and reminders. Acknowledge any cancellation without repeating the content. |
+| Q14 · History | Keep seven days of brief reasons and outcomes. Exclude raw audio, images and transcripts. Track open requests separately. Forgetting removes linked information sooner. |
+| Q19 · Older records | Allow targeted deletion of a shared memory by voice. Confirm private or bulk deletion on the Mac. |
+| Q24 · Linked deletion | If deleting that older shared memory would cancel an older reminder, immediately exclude the disputed evidence and pause the reminder. Require Mac confirmation for the linked change. Reveal no details aloud. Q13 still applies immediately to the current conversation. |
+
+### Local and cloud modes
+
+Choose one model mode at a time, local by default. Never switch providers
+silently. The Mac always manages permissions, recall and the physical controls.
+
+| Decision | Expected behavior |
+| --- | --- |
+| Q17 · Research | In cloud mode the pet may search public information independently. Send only a public query with no personal data. Require approval for external actions. |
+| Q18 · Saved information | All saved memories, derived summaries, learned habits and Mac activity stay on the Mac in both modes. |
+| Q20 · Live media | Only an active conversation may send speech and selected fresh frames from enabled sensors to the chosen cloud model. Keep background observation local. End the stream when the conversation or permission ends. |
+| Q21 · Recall | Retrieve and present memory answers locally even in cloud mode. Exclude results, spoken readbacks and subsequent history containing them from cloud requests. Keep the selected model unchanged. |
+| Q22 · Provider | Compare real-time conversation, vision, privacy, cost and reusable code before selecting one replaceable provider. None has been selected by this decision. |
+| Q23 · Spending | One household limit covers self-started paid calls and searches across all pets. Until the user sets it, only free autonomous work is allowed. Reserve against the limit before dispatch. |
+
+### Renovation decisions
+
+| Decision | Agreed direction |
+| --- | --- |
+| Q25 · Working branch | Keep the [living plan](guides/brain-architecture.md) and subsequent code together on `codex/brain-renovation`. Refresh current behavior from GitHub’s default branch before each change. Label proposals separately. |
+| Q26 · Local expression | Let the head blink, glance, settle and respond subtly through Mac delays or disconnection. The character shapes the style. This local behavior cannot start speech, capture or driving. |
+| Q27 · Attention | Inferred focus usually favors waiting. The character can choose a particularly relevant interruption. Explicit Quiet, timed silence and human speech still take priority. |
+| Q28 · Speaker | A name tells the household it was addressed. The brain may choose a different eligible pet to answer. Keep one speaker at a time, credit the actual witness and keep private details with the original pet. |
+| Q29 · Interrupted search | Yield to the person immediately. Discard the old command. Reconsider an unfinished goal only with fresh observations and current authority. STOP or cancellation retires the task. Motion Off blocks movement. |
+| Q30 · Decision path | Simulation and capable providers share the same decision loop, tool limits and interruption rules. A text-only provider can still chat. Autonomous decisions require the shared contract. |
+| Q31 · Reuse | Try the supported upstream interface first. Next consider a small licensed, attributed module with its tests. A maintained fork needs evidence that it saves substantial ongoing work, including upgrades. |
+
 ## Appearance and shape
 
 The user chose **a rounder existing head case**, replacing the boxy EVA appearance.

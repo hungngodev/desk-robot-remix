@@ -16,6 +16,7 @@ until their independent physical gates pass.
 | First-unit buying decision | [Order review](hardware/first-robot-order-review.md) |
 | Firmware and Mac setup | [Build guide](guides/build.md), [developer entry point](../code/README.md) |
 | Printable source and fit | [CAD guide](cad/README.md) |
+| How the brain decides, remembers and speaks | [Architecture and debugging](guides/brain-architecture.md) · [Interactive diagrams](guides/brain-map.html) (open locally) · [Library choices](source-map.md#brain-reuse-register) · [Design decisions](product-definition.md#brain-behavior) |
 | Voice, vision and initiative ownership | [Multimodal guide](guides/multimodal-voice-video-orchestration.md) |
 | Measured acceptance | [Verification](records/verification.md), [physical trials](records/physical-trials.csv) |
 | Upstream and feature provenance | [Source map](source-map.md), [attribution](ATTRIBUTION.md), [requirements coverage](records/requirements-coverage.md) |

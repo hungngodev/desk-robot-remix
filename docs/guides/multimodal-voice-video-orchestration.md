@@ -1,5 +1,9 @@
 # Native Xiaozhi + adaptive live video: full desk pet orchestration
 
+Start with the [brain map and debugging guide](brain-architecture.md) for the
+current call paths, proposed changes and tests. The dated sections below
+describe specific integration checkpoints.
+
 ## Verify the revision you are using
 
 In [Host verification](https://github.com/hungngodev/desk-robot-remix/actions/workflows/host-verification.yml),
