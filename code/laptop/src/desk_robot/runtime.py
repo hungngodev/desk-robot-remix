@@ -1405,6 +1405,8 @@ class Runtime:
         await step("Mac HTTP client", self.client.aclose, 3.0)
         if tool_scheduler is not None:
             await step("Read-only tools", tool_scheduler.drain, _RUNTIME_TOOL_SHUTDOWN_TIMEOUT_S)
+        if spatial is not None:
+            await step("Spatial planner", spatial.close, 2.0)
         # Audio STOP must never wait on SQLite. Drain only at runtime
         # shutdown, after speech and the optional memory producers stop.
         from .memory_worker import optional_memory_writer
