@@ -14,6 +14,7 @@ from .aux import validate_aux
 from .config import RobotConfig, secret
 from .dock_ir import validate_ir
 from .json_strict import make_unique_pairs_hook
+from .sensor_event_contract import is_uint
 from .spatial_pose import PoseError, PoseFence, PoseReceipt
 from .tof_optics import validate_optics
 
@@ -545,30 +546,20 @@ class HttpHead:
             "rx_queue_overflows", "rx_queue_overflow_bytes",
         )
         if (data.get("robot_id") != self.config.id
-                or type(data.get("boot")) is not int
-                or not 0 <= data["boot"] <= 0xffffffff
-                or any(type(data.get(key)) is not int
-                       or not 0 <= data[key] <= 0xffffffff
-                       for key in uint32_counters)
-                or any(type(data.get(key)) is not int
-                       or not 0 <= data[key] <= 0x1fffffffffffff
+                or not is_uint(data.get("boot"), 0xffffffff)
+                or any(not is_uint(data.get(key), 0xffffffff) for key in uint32_counters)
+                or any(not is_uint(data.get(key), 0x1fffffffffffff)
                        for key in progress_counters)
-                or ("sample_time_us" in data and (
-                    type(data["sample_time_us"]) is not int
-                    or not 0 <= data["sample_time_us"] <= 0x1fffffffffffff
-                ))
-                or any(key in data and (
-                    type(data.get(key)) is not int
-                    or not 0 <= data[key] <= 0xffffffff
-                ) for key in optional_counters)
+                or ("sample_time_us" in data
+                    and not is_uint(data["sample_time_us"], 0x1fffffffffffff))
+                or any(key in data and not is_uint(data[key], 0xffffffff)
+                       for key in optional_counters)
                 or (data.get("rx_queue_overflows", 0) > 0
                     and data.get("reference_integrity_failed") is not True)
                 or type(data.get("reference_integrity_failed")) is not bool
                 or type(data.get("microphone_privacy_muted")) is not bool
-                or type(data.get("microphone_privacy_epoch")) is not int
-                or not 0 <= data["microphone_privacy_epoch"] <= 0xffffffff
-                or type(data.get("aec_delay_config_ms")) is not int
-                or not 0 <= data["aec_delay_config_ms"] <= 250
+                or not is_uint(data.get("microphone_privacy_epoch"), 0xffffffff)
+                or not is_uint(data.get("aec_delay_config_ms"), 250)
                 or data.get("speaker_playback_verified") is not False
                 or data.get("aec_physically_qualified") is not False):
             raise HeadError("Untrusted Sense AEC reference diagnostics")
