@@ -180,3 +180,91 @@ def test_duplicate_camera_episode_cannot_replace_original_receipt(tmp_path):
     assert _camera_rows(reopened, "robot-01") == [
         ("duplicate", now - 3, now, 7, 19, "20"),
     ]
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_camera_relay_preserves_operator_edit_provenance(fleet, tokens, monkeypatch, preexisting):
+    from pathlib import Path
+
+    from desk_robot.api import create_app
+    from fastapi.testclient import TestClient
+
+    monkeypatch.syspath_prepend(str(
+        Path(__file__).resolve().parents[1] / "laptop/server/overlay"
+    ))
+    import desk_robot_voice_intents as intents
+
+    fleet.fleet_text_sharing_enabled = True
+    fleet.voice_memory_tools_enabled = True
+    robot, peer = (pet.id for pet in fleet.robots[:2])
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    event = "camera-relay"
+    original = "A copper key by the sink."
+    corrected = "A brass key by the lamp."
+    receipt = CameraProvenance(100.0, 100.2, (7, 19, 42))
+    share_body = {"to_robot": peer, "event_id": event}
+    with TestClient(create_app(fleet)) as client:
+        memory = client.app.state.runtime.memory
+        assert memory.remember(
+            robot, event, original, kind="key", source_robot=robot, witnessed=True,
+            confidence=0.6, observed_at=100.0, camera_provenance=receipt,
+        )
+
+        def patch(summary):
+            response = client.patch(
+                f"/v1/pet/{robot}/memories/{event}", headers=operator,
+                json={"summary": summary},
+            )
+            assert response.status_code == 200 and response.json()["corrected"] is True
+
+        def share():
+            return client.post(f"/v1/pet/{robot}/share", headers=operator, json=share_body)
+
+        if preexisting:
+            first = share()
+            assert first.status_code == 200 and first.json()["stored"] is True
+        patch(corrected)
+        if preexisting:
+            patch(original)
+        assert memory.get_episode(robot, event).operator_edited is True
+        result = share()
+        if preexisting:
+            assert result.status_code == 400
+            assert result.json()["error"] == "Receiving pet has a conflicting memory event ID"
+        else:
+            assert result.status_code == 200 and result.json()["stored"] is True
+            repeat = share()
+            assert repeat.status_code == 200 and repeat.json()["stored"] is False
+
+        copy = memory.get_episode(peer, event)
+        assert copy.operator_edited is (not preexisting)
+        assert memory.get_camera_provenance(peer, event) == receipt
+        response = client.get(
+            f"/v1/pet/{peer}/voice-context", headers=tool, params={"query": "key"},
+        )
+        assert response.status_code == 200 and response.json()["matched"] is True
+        row, = intents.native_grounded_fact("voice-context", response.json())["recollections"]
+        assert (row["summary"], row["source_robot"], row["witnessed"],
+                row["observed_at"], row["confidence"]) == (
+            original if preexisting else corrected, robot, False, 100.0, 0.6,
+        )
+        assert row.get("summary_source") == (
+            None if preexisting else "Operator edit of a camera guess"
+        )
+
+
+@pytest.mark.parametrize(("edited", "owner"), [
+    (True, {}),
+    (True, {"insert_token": "a" * 32}),
+    (1, {"relay_token": "b" * 32}),
+])
+def test_operator_edit_marker_requires_an_actual_peer_relay(tmp_path, edited, owner):
+    memory = MemoryStore(tmp_path, ["robot-01", "robot-02"])
+    with pytest.raises(ValueError, match="Operator edit provenance requires a peer relay"):
+        memory.remember(
+            "robot-02", "must-not-be-stored", "A key.", kind="key",
+            source_robot="robot-01", witnessed=False, relay_operator_edited=edited,
+            **owner,
+        )
+    assert memory.count("robot-02") == 0
