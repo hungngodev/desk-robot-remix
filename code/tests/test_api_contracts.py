@@ -15,6 +15,7 @@ from desk_robot.api_ingress import APIIngress
 from desk_robot.api_lifecycle import runtime_lifespan, runtime_ready
 from desk_robot.api_robot_status import _register_status_route
 from desk_robot.spatial_pose import PoseError, PoseFence
+from desk_robot.transport import BODY_STATUS_PROTOCOL, HttpHead
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.datastructures import State
@@ -826,3 +827,44 @@ def test_host_stop_state_is_sampled_after_telemetry(fails, initial_blocked):
     else:
         assert len(heard) == 1
         assert ("host_stop=uncertain" in heard[0][-1]) == latest["blocked"]
+
+
+@pytest.mark.asyncio
+async def test_robot_status_is_unavailable_when_head_clock_read_fails(settings, tokens, monkeypatch):
+    robot = settings.robots[0]
+    reads = []
+
+    def reply(request):
+        reads.append((request.method, request.url.path))
+        return httpx.Response(200, json={"robot_id": robot.id, "protocol": BODY_STATUS_PROTOCOL})
+
+    def unavailable_clock():
+        raise OSError("synthetic suspend clock unavailable")
+
+    async def noop():
+        pass
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as device:
+        head = HttpHead(robot, device, require_body_protocol=True)
+        coordinator = SimpleNamespace(robot=settings.robot, heads={robot.id: head})
+        runtime = SimpleNamespace(coordinator=coordinator, start=noop, close=noop)
+        app = create_app(settings, runtime=runtime)
+        path = f"/v1/robots/{robot.id}/status"
+        headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+        asgi = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=asgi, base_url="http://testserver") as client,
+        ):
+            with monkeypatch.context() as fault:
+                fault.setattr("desk_robot.transport.sleep_clock.continuous_monotonic", unavailable_clock)
+                result = await client.get(path, headers=headers)
+            assert result.status_code == 503
+            assert result.json()["error"] == "Robot status unavailable"
+            assert result.json()["health"]["body"] == "unconfirmed"
+            assert reads == []
+
+            healthy = await client.get(path, headers=headers)
+            assert healthy.status_code == 200
+            assert healthy.json()["robot_id"] == robot.id
+            assert reads == [("GET", "/api/status")]
