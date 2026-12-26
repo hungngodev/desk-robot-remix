@@ -10,12 +10,13 @@ import json
 import math
 from collections.abc import Mapping
 from pathlib import Path
-from time import monotonic_ns
+from time import monotonic
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+from . import sleep_clock
 from .api_ingress import require_configured_robot
 from .aux import aux_boot_epoch, fresh_aux_acquisition, ina226_monitor_warning
 from .config import Settings
@@ -407,13 +408,16 @@ def _register_aux_route(
         if not callable(getter):
             return {"robot_id": robot_id, "available": False,
                     "reason": "No physical accessory telemetry adapter"}
-        started_ns = monotonic_ns()
+        started = monotonic()
+        continuous = sleep_clock.continuous_monotonic()
         try:
             data = await getter()
         except (HeadError, TimeoutError):
             _require_current_voice_tool(request, robot_id, owner, current_tool_context)
             raise
-        elapsed_ms = (monotonic_ns() - started_ns) / 1_000_000
+        elapsed_ms = sleep_clock.elapsed_with_sleep(
+            started, continuous, now_monotonic=monotonic(),
+        ) * 1000.0
         _require_current_voice_tool(request, robot_id, owner, current_tool_context)
         _require_telemetry_identity(data, robot_id, "Auxiliary telemetry robot identity mismatch")
         # Validate adapter diagnostics before admitting any tool receipt.
