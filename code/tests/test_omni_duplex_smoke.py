@@ -618,8 +618,10 @@ async def test_native_av_smoke_refuses_empty_completed_response_as_speech():
             )
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("quiet_input", [False, True])
-async def test_smoke_ignores_superseded_completion_and_stale_listen(quiet_input):
+@pytest.mark.parametrize(("quiet_input", "seq_key"), [
+    (False, None), (True, "server_event_seq"), (True, "seq"),
+])
+async def test_smoke_ignores_superseded_completion_and_stale_listen(quiet_input, seq_key):
     import asyncio
     import base64
     import json
@@ -660,10 +662,11 @@ async def test_smoke_ignores_superseded_completion_and_stale_listen(quiet_input)
                 appends.append(event)
                 if len(appends) == 1 and quiet_input:
                     await socket.send_json({"type": "response.listen", "epoch": 2})
+                    await socket.send_json({"type": "response.listen", "epoch": 3, seq_key: None})
                 if len(appends) != 10:
                     continue
                 if quiet_input:
-                    await socket.send_json({"type": "response.listen", "epoch": 3})
+                    await socket.send_json({"type": "response.listen", "epoch": 3, seq_key: 7})
                     continue
 
                 async def created(response_id):
