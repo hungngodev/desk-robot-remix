@@ -310,6 +310,66 @@ async def test_await_readonly_retains_unfinished_tasks_and_bounds_admission(tool
     assert not module._RETIRED_READONLY_TASKS
 
 
+@pytest.mark.asyncio
+async def test_second_readonly_cancel_during_grace_retains_live_request(tools, monkeypatch):
+    import asyncio
+
+    module, head = tools
+    scope = ("robot-01", "mac-01", id(head))
+    entered, grace_waiting, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    request_task = None
+
+    class HeldGraceAsyncio:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        async def wait(self, tasks, *, timeout, return_when):
+            if return_when == asyncio.ALL_COMPLETED:
+                grace_waiting.set()
+                timeout = None
+            return await asyncio.wait(tasks, timeout=timeout, return_when=return_when)
+
+    monkeypatch.setattr(module, "asyncio", HeldGraceAsyncio())
+    monkeypatch.setattr(module, "_MAX_RETIRED_READONLY_TASKS_PER_SCOPE", 1)
+
+    async def request():
+        nonlocal request_task
+        request_task = asyncio.current_task()
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await release.wait()
+        return "old"
+
+    async def next_read():
+        return "new"
+
+    caller = asyncio.create_task(module._await_readonly(
+        request, asyncio.Event(), 5, scope=scope,
+    ))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        caller.cancel()
+        await asyncio.wait_for(grace_waiting.wait(), timeout=5)
+        assert caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(caller), timeout=5)
+        assert request_task is not None and not request_task.done()
+        assert module._RETIRED_READONLY_TASKS.get(scope) == {request_task}
+        with pytest.raises(asyncio.TimeoutError, match="retirement capacity"):
+            await module._await_readonly(next_read, asyncio.Event(), 5, scope=scope)
+    finally:
+        release.set()
+        if not caller.done():
+            caller.cancel()
+        await asyncio.gather(caller, return_exceptions=True)
+        if request_task is not None:
+            await asyncio.wait_for(asyncio.shield(request_task), timeout=5)
+    assert scope not in module._RETIRED_READONLY_TASKS
+    assert await module._await_readonly(next_read, asyncio.Event(), 5, scope=scope) == "new"
+
+
 def test_visual_receipt_rejects_expired_dual_clock_oldest_frame(tools):
     """#365: reject look receipts whose dual-clock oldest frame age exceeds bound."""
     module, _head = tools
