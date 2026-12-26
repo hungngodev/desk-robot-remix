@@ -91,6 +91,9 @@ For a local receipt, start in the real `code/` directory with the
 [locked development environment](../code/README.md), fixtures and toolchains
 prepared. Choose a [fresh report path](records/reports/README.md) without
 symlinks or `..` (see [#794](https://github.com/hungngodev/desk-robot-remix/issues/794)).
+If you used the [build guide’s isolated PlatformIO setup](guides/build.md),
+keep its `PLATFORMIO_CORE_DIR` and add the tool to PATH from `code/`:
+`export PATH="$PWD/../.tools/body-pio-venv/bin:$PATH"`.
 For example, if the filename is unused:
 `uv run --no-sync python scripts/verify_system.py --suite all --report ./new-verification.json`.
 This builds all six room profiles but does not run the separate CI dependency

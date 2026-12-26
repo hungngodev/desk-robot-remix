@@ -295,7 +295,9 @@ def test_missing_tool_returns_incomplete_not_success(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("platformio", ("locked", "older", "missing", "timeout", "unreadable"))
-def test_firmware_receipt_uses_installed_locked_platformio(monkeypatch, tmp_path, platformio):
+def test_firmware_receipt_uses_installed_locked_platformio(
+    monkeypatch, tmp_path, capsys, platformio,
+):
     import json
     import shutil
 
@@ -337,6 +339,8 @@ def test_firmware_receipt_uses_installed_locked_platformio(monkeypatch, tmp_path
     ])
     good = platformio == "locked"
     assert verify.main() == (0 if good else 1)
+    if platformio == "missing":
+        assert "../.tools/body-pio-venv/bin to PATH" in capsys.readouterr().err
     receipt = json.loads(report.read_text())
     assert receipt["source_suite_pass"] is good
     assert receipt["physical_hardware_verified"] is False
