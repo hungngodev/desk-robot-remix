@@ -11,7 +11,7 @@ from .brain_context import (
     is_camera_derived_timeline_item,
     live_asr_in_current_grant,
 )
-from .sleep_clock import continuous_monotonic, is_valid_clock_sample, validate_elapsed_with_sleep
+from .sleep_clock import ClockStamp, continuous_monotonic, is_valid_clock_sample
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -261,23 +261,21 @@ class GroupContextConsent:
         settings = self.settings
         room_stale = False
         if self.room_received_at is not None:
-            room_stale = not is_valid_clock_sample(self.room_received_at) or (
-                self.room_received_continuous_at is not None
-                and not is_valid_clock_sample(self.room_received_continuous_at)
+            room_start = ClockStamp(
+                self.room_received_at, self.room_received_continuous_at,
+            )
+            room_stale = not is_valid_clock_sample(room_start.awake_s) or (
+                room_start.continuous_s is not None
+                and not is_valid_clock_sample(room_start.continuous_s)
             )
             if not room_stale and now is not None:
-                cont_now = (
+                now_stamp = ClockStamp(
+                    now,
                     continuous_monotonic()
-                    if self.room_received_continuous_at is not None
-                    and continuous_now is None
-                    else continuous_now
+                    if room_start.continuous_s is not None and continuous_now is None
+                    else continuous_now,
                 )
-                elapsed, reason = validate_elapsed_with_sleep(
-                    self.room_received_at,
-                    self.room_received_continuous_at,
-                    now_monotonic=now,
-                    now_continuous=cont_now,
-                )
+                elapsed, reason = now_stamp.elapsed_since(room_start)
                 room_stale = (
                     reason is not None
                     or elapsed is None

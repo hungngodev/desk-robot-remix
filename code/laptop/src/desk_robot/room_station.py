@@ -19,7 +19,7 @@ from typing import Callable
 
 from .json_strict import is_finite_number, make_nonfinite_rejector, make_unique_pairs_hook
 from .serial_device import is_local_serial_path, require_local_serial_device
-from .sleep_clock import continuous_monotonic, is_valid_clock_sample
+from .sleep_clock import ClockStamp, continuous_monotonic, is_valid_clock_sample
 from .soil_calibration import SoilCalibration
 
 STATION = "room-pod-01"
@@ -580,14 +580,22 @@ class RoomSerialFeed:
             self.last_error = None
             if not running():
                 return
-            last_clock: tuple[float, float] | None = None
+            last_clock: ClockStamp | None = None
 
-            def checked_now() -> tuple[float, float]:
+            def checked_now() -> ClockStamp:
                 nonlocal last_clock
-                now = time.monotonic(), continuous_monotonic()
-                if (not all(map(is_valid_clock_sample, now))
-                        or (last_clock is not None
-                            and (now[0] < last_clock[0] or now[1] < last_clock[1]))):
+                now = ClockStamp(time.monotonic(), continuous_monotonic())
+                if (
+                    not is_valid_clock_sample(now.awake_s)
+                    or not is_valid_clock_sample(now.continuous_s)
+                    or (
+                        last_clock is not None
+                        and (
+                            now.awake_s < last_clock.awake_s
+                            or now.continuous_s < last_clock.continuous_s
+                        )
+                    )
+                ):
                     raise RuntimeError("Invalid or backwards Mac USB clock")
                 last_clock = now
                 return now
@@ -595,7 +603,7 @@ class RoomSerialFeed:
             # The station accepts repeated SYNC challenges. Re-issue one
             # after each report to exclude stale USB frames after a stall.
             retrying_report = False
-            sync_started_at: tuple[float, float] | None = None
+            sync_started_at: ClockStamp | None = None
             sync_scope: tuple[int, int] | None = None
 
             def read_scope() -> tuple[int, int] | None:
@@ -607,7 +615,7 @@ class RoomSerialFeed:
                     return None
                 return scope
 
-            def request_sync(*, retry: bool = False) -> tuple[bytes, tuple[float, float]]:
+            def request_sync(*, retry: bool = False) -> tuple[bytes, ClockStamp]:
                 nonlocal retrying_report, sync_started_at, sync_scope
                 # A matching ACK alone is not progress. If re-sync still
                 # yields no accepted report, reopen with a new decoder epoch.
@@ -627,15 +635,19 @@ class RoomSerialFeed:
                 if port.write(request) != len(request):
                     raise RuntimeError("Room station SYNC write incomplete")
                 checked_now()
-                return b"SYNC_ACK " + nonce + b"\n", (
-                    started[0] + USB_SYNC_TIMEOUT_S, started[1] + USB_SYNC_TIMEOUT_S,
+                return b"SYNC_ACK " + nonce + b"\n", ClockStamp(
+                    started.awake_s + USB_SYNC_TIMEOUT_S,
+                    started.continuous_s + USB_SYNC_TIMEOUT_S,
                 )
 
             expected, deadline = request_sync()
             synchronized = False
 
-            def expired(stamp: tuple[float, float]) -> bool:
-                return stamp[0] >= deadline[0] or stamp[1] >= deadline[1]
+            def expired(stamp: ClockStamp) -> bool:
+                return (
+                    stamp.awake_s >= deadline.awake_s
+                    or stamp.continuous_s >= deadline.continuous_s
+                )
 
             decoder = RoomStationDecoder(soil_calibration=self.soil_calibration)
             discard_until_newline = False
@@ -682,16 +694,16 @@ class RoomSerialFeed:
                     # terminator while retaining the full unpredictable nonce.
                     if line == expected or line == expected[:-1] + b"\r\n":
                         synchronized = True
-                        deadline = (
-                            now[0] + USB_POST_SYNC_FRAME_TIMEOUT_S,
-                            now[1] + USB_POST_SYNC_FRAME_TIMEOUT_S,
+                        deadline = ClockStamp(
+                            now.awake_s + USB_POST_SYNC_FRAME_TIMEOUT_S,
+                            now.continuous_s + USB_POST_SYNC_FRAME_TIMEOUT_S,
                         )
                     continue
                 delay_ms = 0
                 if sync_started_at is not None:
                     delay_s = max(
-                        now[0] - sync_started_at[0],
-                        now[1] - sync_started_at[1],
+                        now.awake_s - sync_started_at.awake_s,
+                        now.continuous_s - sync_started_at.continuous_s,
                     )
                     if delay_s > 0:
                         delay_ms = math.ceil(delay_s * 1000.0)
@@ -704,8 +716,8 @@ class RoomSerialFeed:
                 try:
                     evidence = decoder.accept(
                         line,
-                        now=now[0],
-                        continuous_now=now[1],
+                        now=now.awake_s,
+                        continuous_now=now.continuous_s,
                         transport_delay_ms=delay_ms,
                     )
                 except ValueError:

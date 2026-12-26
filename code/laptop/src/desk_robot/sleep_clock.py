@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import sys
 import time
+from dataclasses import dataclass
 
 
 def continuous_clock_supported() -> bool:
@@ -45,6 +46,28 @@ def continuous_monotonic() -> float:
     """Return a monotonic clock in seconds that includes host sleep when available."""
     sample, _ = continuous_monotonic_sample()
     return sample
+
+
+@dataclass(frozen=True, slots=True)
+class ClockStamp:
+    """Paired awake monotonic and optional suspend-inclusive clock samples."""
+
+    awake_s: float
+    continuous_s: float | None = None
+
+    def elapsed_since(self, start: ClockStamp) -> tuple[float | None, str | None]:
+        """Return validated ``(elapsed_seconds, error_reason)`` since ``start``.
+
+        Delegates to ``validate_elapsed_with_sleep``; if ``start.continuous_s`` is
+        set and ``self.continuous_s`` is ``None``, that helper reads
+        ``continuous_monotonic()``.
+        """
+        return validate_elapsed_with_sleep(
+            start.awake_s,
+            start.continuous_s,
+            now_monotonic=self.awake_s,
+            now_continuous=self.continuous_s,
+        )
 
 
 def validate_elapsed_with_sleep(
