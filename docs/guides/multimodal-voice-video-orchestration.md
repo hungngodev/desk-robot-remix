@@ -63,9 +63,11 @@ movement and dock safety.
 **Completed read-only tool receipts now close another gap.** The pinned
 Xiaozhi tool adapter marks only its own authenticated Mac calls with a
 receipt header. The existing Mac API records concise WROOM status and
-latest pickup-job results into the one per-pet `tool_history`, only if
-the associated Mac human-turn epoch has not changed during the request.
-Normal operator UI status polling does not generate these memories.
+terminal or unavailable pickup-job reads in the per-pet `tool_history`, only
+if the associated Mac human-turn epoch has not changed during the request.
+Queued and running pickup results still reach the current tool caller, but
+the model's live context reads progress from the Coordinator instead of
+caching that state. Normal operator UI polling does not generate these memories.
 `visual_look` expires after 8 seconds; read-only status and job receipts
 after 30 seconds. Their labels say "head telemetry" or "Mac job receipt",
 never "physical success". They are bounded text only and cannot create an

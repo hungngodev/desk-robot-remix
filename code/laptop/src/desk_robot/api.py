@@ -931,11 +931,12 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             "object_lost: fresh jaw contact low; hold unverified; no retry; "
             if loss else ""
         )
-        remember_tool_context(
-            owner, robot_id, "pickup_status",
-            f"{hold_note}pickup job {job.id[:24]} state={job.state}; "
-            "physical grasp requires separate trial evidence",
-        )
+        if job.state not in ("queued", "running"):
+            remember_tool_context(
+                owner, robot_id, "pickup_status",
+                f"{hold_note}pickup job {job.id[:24]} state={job.state}; "
+                "physical grasp requires separate trial evidence",
+            )
         return {"available": True, **job.data()}
 
     @app.get("/v1/jobs/{job_id}", dependencies=[Depends(authorize)])
