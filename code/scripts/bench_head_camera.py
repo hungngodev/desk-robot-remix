@@ -356,7 +356,8 @@ class _BenchRun:
                 or sample.get("aec_physically_qualified") is not False
                 or any(
                     not is_uint(
-                        sample.get(key), (1 << 53) - 1 if key in AUDIO_PROGRESS_COUNTERS else 0xffffffff,
+                        sample.get(key),
+                        (1 << 53) - 1 if key in AUDIO_PROGRESS_COUNTERS else 0xffffffff,
                     )
                     for key in CONCURRENT_AUDIO_COUNTERS
                 )):
