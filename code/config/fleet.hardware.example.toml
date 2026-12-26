@@ -66,9 +66,8 @@ spatial_navigation_qualified = false
 object_detector_qualified = false
 gesture_interactions_qualified = false
 battery_low_percent = 20
-# Measure raw IR against the actual paw shell before enabling optical contact.
-# Never infer a human pulse or medical measurement from this value.
-paw_contact_interactions_qualified = false
+# Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
+# Use only a measured threshold for consented optical contact, not pulse measurement.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY
@@ -94,9 +93,8 @@ spatial_navigation_qualified = false
 object_detector_qualified = false
 gesture_interactions_qualified = false
 battery_low_percent = 20
-# Measure raw IR against the actual paw shell before enabling optical contact.
-# Never infer a human pulse or medical measurement from this value.
-paw_contact_interactions_qualified = false
+# Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
+# Use only a measured threshold for consented optical contact, not pulse measurement.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY
@@ -122,9 +120,8 @@ spatial_navigation_qualified = false
 object_detector_qualified = false
 gesture_interactions_qualified = false
 battery_low_percent = 20
-# Measure raw IR against the actual paw shell before enabling optical contact.
-# Never infer a human pulse or medical measurement from this value.
-paw_contact_interactions_qualified = false
+# Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
+# Use only a measured threshold for consented optical contact, not pulse measurement.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY
@@ -150,9 +147,8 @@ spatial_navigation_qualified = false
 object_detector_qualified = false
 gesture_interactions_qualified = false
 battery_low_percent = 20
-# Measure raw IR against the actual paw shell before enabling optical contact.
-# Never infer a human pulse or medical measurement from this value.
-paw_contact_interactions_qualified = false
+# Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
+# Use only a measured threshold for consented optical contact, not pulse measurement.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY
@@ -178,9 +174,8 @@ spatial_navigation_qualified = false
 object_detector_qualified = false
 gesture_interactions_qualified = false
 battery_low_percent = 20
-# Measure raw IR against the actual paw shell before enabling optical contact.
-# Never infer a human pulse or medical measurement from this value.
-paw_contact_interactions_qualified = false
+# Leave paw_contact_ir_raw_threshold unset to disable derived Mac paw reactions.
+# Use only a measured threshold for consented optical contact, not pulse measurement.
 # bmp280_pressure_change_pa = 300  # EXAMPLE, physical housing study required
 # ambient_temp_change_centi = 300  # EXAMPLE ONLY; actual SHT41 thermal drift must be measured
 # ambient_humidity_change_centi = 1000  # EXAMPLE ONLY

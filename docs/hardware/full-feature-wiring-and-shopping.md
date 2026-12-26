@@ -150,7 +150,12 @@ Upstream body SDA GPIO21, SCL GPIO22 at **3.3V logic** hosts MPU6050 at 0x68/0x6
 | 6 | AS5600 (0x36) | left wheel rotation |
 | 7 | AS5600 (0x36) | right wheel rotation |
 
-**MAX30102 paw interaction source update:** The selected pad's existing SparkFun-derived bounded FIFO parser now increments `pulse.seq` only when a new physical MAX30102 FIFO read succeeds. `BodyControl` carries that counter through the same read-only `/api/aux` path; Mac `PetController` now supports a per-robot, measured `paw_contact_ir_raw_threshold` and explicit `paw_contact_interactions_qualified` flag, two distinct new threshold-crossing acquisitions, a 25 percent release hysteresis, reset/replay handling, firsthand memory and the existing spontaneous speech arbiter. The flag defaults false for all five pet configurations. This treats a finger touching the LED pad as a playful optical interaction, **not** as real heart rate, SpO2, user identity or medical information. Real pad IR thresholds, finger geometry, LED exposure, susceptibility to room light and device current still require physical checks. Source and mock tests are committed in PR #17 but unverified by the failing GitHub Actions runner.
+**MAX30102 paw contact:** The Mac uses a per-robot measured `paw_contact_ir_raw_threshold`
+and distinct fresh FIFO acquisitions to derive playful contact observations.
+Leave the threshold unset to disable those observations. It does not enable
+firmware sampling or grant consent; see the [raw collection controls](interaction-sensors.md#selected-expansion-sensor-roles).
+This is not heart-rate, SpO2, identity or medical information. Actual contact
+thresholds and optical/electrical behavior remain unverified.
 
 **MAX30102 correction:** The original HTML approved one **robot-mounted** heartbeat paw pad and reported a box of around five MAX30102 boards. Photo confirmation is missing, so count stock before purchasing. Reserve WROOM 0x71 mux lane 0 at 0x57, share lane with CAP1188 at the planned 0x29 (or the supported strapped 0x28 alternative) after voltage and breakout checks. **Never** use XIAO Sense GPIO41/42 because those are the PDM microphone wires. Opt-in playful feedback only, not medical use.
 

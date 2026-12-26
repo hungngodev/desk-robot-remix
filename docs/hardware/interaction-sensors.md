@@ -104,20 +104,19 @@ grants motor permission or establishes a person's identity.
 
 Lane 2 remains ADS1115 force (0x48); lane 4 remains INA226 (0x40) and
 MAX17048 (0x36); lanes 6 and 7 remain isolated AS5600 wheel encoders (0x36).
-Raw MAX30102 collection is disabled by default in WROOM images, including
-`esp32_full` and `esp32_dc_full`. A full-sensor lab build must explicitly set
-`DESK_ROBOT_ENABLE_PAW_RAW=1` to initialize and poll the optical FIFO. The
-`esp32_full_pulse_reversed_lab` image opts in with reversed channel order;
-normal red-first trials use the same explicit collection flag without the
-reversal. Disabled images retain the auxiliary pulse schema for compatibility
-with absent/invalid, zero-valued placeholders, not acquired raw samples.
-This is a boot-time firmware choice, independent of the Mac's runtime
-`paw_contact_interactions_qualified` setting. Enabling raw collection allows
-red/IR readings to travel over auxiliary telemetry even when derived Mac paw
-interactions are disabled; it does not grant physical or medical qualification.
-Do not enable on a person's paw contact without consent. Disabling the firmware
-collection flag is not proof of optical sensor power removal or physical LED
-shutdown after a controller-only reset.
+Standard WROOM images, including `esp32_full` and `esp32_dc_full`, omit raw
+MAX30102 support. A lab image with `DESK_ROBOT_ENABLE_PAW_RAW=1` includes the
+driver; `esp32_full_pulse_reversed_lab` also reverses FIFO channel order.
+Including the driver does not grant consent. WROOM polling and raw auxiliary
+telemetry still require runtime consent, which the production startup path
+does not grant. Without consent, the auxiliary pulse fields are redacted
+rather than acquired readings.
+
+Mac paw reactions are separate: leave `paw_contact_ir_raw_threshold` unset to
+disable derived contact observations. A measured threshold does not start
+firmware sampling or grant consent. Obtain consent before collecting a person's
+contact, and do not assume that disabling collection proves power removal or
+LED shutdown after a controller-only reset.
 
 Optional peripheral failure must never bypass local dock or cliff evidence.
 Do not allocate a second sensor for APDS color/light, a second IMU, or a

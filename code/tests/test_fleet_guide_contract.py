@@ -94,6 +94,13 @@ def test_guide_identity_table_matches_hardware_examples():
     assert "defaults to `balanced`" in guide
 
 
+def test_hardware_template_leaves_optical_paw_reactions_unconfigured():
+    settings = load_settings(ROOT / "config/fleet.hardware.example.toml")
+    for robot in settings.robots:
+        assert robot.paw_contact_ir_raw_threshold is None
+        assert "paw_contact_interactions_qualified" not in robot.model_fields_set
+
+
 def test_hardware_template_uses_selected_station_soil_pin():
     template = (ROOT / "config/fleet.hardware.example.toml").read_text(encoding="utf-8")
     station = ROOT / "firmware/room_station"
