@@ -1096,7 +1096,9 @@ async def test_group_activity_clock_failure_does_not_strand_owner(monkeypatch, t
     ))
     ready = asyncio.create_task(entered.wait())
     try:
-        done, _ = await asyncio.wait({pending, ready}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(
+            {pending, ready}, timeout=1, return_when=asyncio.FIRST_COMPLETED,
+        )
         assert ready in done and not pending.done()
         assert conv.active is pending and conv.pending_social_owner is pending
         assert not speaker.spoken
