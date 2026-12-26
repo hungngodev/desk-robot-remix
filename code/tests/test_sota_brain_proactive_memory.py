@@ -915,7 +915,7 @@ def test_proactive_recall_respects_speech_requested_by_the_question(
     with TestClient(create_app(settings), headers=headers) as client:
         runtime = client.app.state.runtime
         for event, summary, kind, source, stamp in (
-            ("spoken", "Recorder bag", "heard_human", robot, now - 40),
+            ("spoken", "I asked about the recorder bag", "heard_human", robot, now - 40),
             ("reply", "Recorder practice", "own_utterance", robot, now - 30),
             ("peer", "Recorder strap", "peer_utterance", peer, now - 20),
             ("yesterday", "Recorder rehearsal", "heard_human", robot, since + 1),
@@ -933,6 +933,11 @@ def test_proactive_recall_respects_speech_requested_by_the_question(
             ("What did I say about the recorder?", {"spoken", "yesterday"}, None),
             ("What did I say?", {"spoken", "yesterday"}, None),
             ("What did I say about?", set(), None),
+            ("What did I say to you?", {"spoken", "yesterday"}, None),
+            ("What did I say to you yesterday?", {"yesterday"}, None),
+            ("What did I say to you about the recorder?", {"spoken", "yesterday"}, None),
+            ("What did I say to you about my passport?", set(), None),
+            ("What did I say to you about?", set(), None),
             (
                 "What did we discuss about the recorder?",
                 {"spoken", "reply", "peer", "yesterday"}, None,
