@@ -11007,7 +11007,8 @@ async def test_native_terminal_outcome_controls_only_spoken_text_credit(
 
 
 @pytest.mark.asyncio
-async def test_native_counts_only_current_model_listen_after_barge(native):
+@pytest.mark.parametrize("seq_key", [None, "server_event_seq", "seq", "event_seq"])
+async def test_native_counts_only_current_model_listen_after_barge(native, seq_key):
     from aiohttp import WSMsgType
 
     module, bridge = native
@@ -11023,14 +11024,14 @@ async def test_native_counts_only_current_model_listen_after_barge(native):
 
     class Model:
         async def __aiter__(self):
-            for epoch in (0, 1, 2):
-                yield SimpleNamespace(
-                    type=WSMsgType.TEXT,
-                    data=json.dumps({
-                        "type": "response.listen", "epoch": epoch,
-                        "response": {"status": "listening"},
-                    }),
-                )
+            for epoch in ((0, 1, 2, 2) if seq_key is not None else (0, 1, 2)):
+                event = {
+                    "type": "response.listen", "epoch": epoch,
+                    "response": {"status": "listening"},
+                }
+                if seq_key is not None:
+                    event[seq_key] = epoch
+                yield SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps(event))
 
     session._socket = Model()
     await asyncio.wait_for(session._receive_model(), timeout=0.4)
