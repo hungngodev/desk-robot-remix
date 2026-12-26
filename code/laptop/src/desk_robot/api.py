@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import secrets
 import time
@@ -48,7 +49,7 @@ from .api_spatial_pose import register_spatial_pose_route
 from .brain_context import latest_pickup_job
 from .config import Settings, api_credentials, secret
 from .controller import OperationError
-from .conversation import conversation_turns
+from .conversation import Conversation, conversation_turns
 from .operations import bounded_head_reply as _bounded_head_reply
 from .runtime import Runtime
 from .transport import HeadError
@@ -157,7 +158,13 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         async def create_runtime() -> Runtime:
             # Separate operator and model credentials: models cannot mint motion permits.
             app.state.operator_token, app.state.tool_token = api_credentials(settings)
-            return runtime if runtime is not None else await Runtime.create(settings)
+            owner = runtime if runtime is not None else await Runtime.create(settings)
+            conversation = inspect.getattr_static(owner, "conversation", None)
+            if isinstance(conversation, Conversation):
+                conversation._has_pending_memory_mutations = (
+                    app.state._has_pending_memory_mutations
+                )
+            return owner
 
         async with runtime_lifespan(app.state, create_runtime=create_runtime):
             yield
