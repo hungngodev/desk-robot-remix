@@ -683,7 +683,9 @@ def voice_turn_response(result: dict) -> ActionResponse:
                 "Robot tool result superseded by new speech or reconnect"
             and result.get("retried") is False)):
         return ActionResponse(Action.NONE)
-    return ActionResponse(Action.REQLLM, result=result)
+    return ActionResponse(
+        Action.REQLLM, result=json.dumps(result, allow_nan=False, separators=(",", ":")),
+    )
 
 
 def description(name, text, properties=None, required=None):
