@@ -227,8 +227,8 @@ def _order_listing_package_projection(
     source: dict,
     requested: int,
     *,
-    multipack_ids: frozenset = frozenset(),
-    multipack_urls: frozenset = frozenset(),
+    multipack_ids: frozenset,
+    multipack_urls: frozenset,
 ) -> dict:
     """Use exact selected listing packs; retain unit quotes for comparison."""
     quote = source.get("quote")
