@@ -1213,7 +1213,10 @@ class Conversation:
 
         def stamp_activity(record: dict) -> None:
             record["updated_at"] = time.monotonic()
-            record["updated_continuous_at"] = continuous_monotonic()
+            try:
+                record["updated_continuous_at"] = continuous_monotonic()
+            except OSError:
+                record["updated_continuous_at"] = None
 
         for robot in robots:
             self._group_activity[robot.id] = {
