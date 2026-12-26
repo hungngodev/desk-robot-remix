@@ -952,7 +952,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         except KeyError as exc:
             raise HTTPException(404, "Deferred motion request not found") from exc
 
-    @app.post("/v1/conversation", dependencies=[Depends(operator)])
+    @app.post("/v1/conversation", dependencies=[Depends(operator), Depends(require_runtime_ready)])
     async def conversation(request: ChatRequest, http_request: Request):
         nonlocal group_request_active
         if group_request_active:
@@ -971,11 +971,13 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 raise HTTPException(
                     409, "Enable fleet peer text sharing consent before group dialogue"
                 )
-            owner = app.state.runtime.conversation
+            runtime = app.state.runtime
+            owner = runtime.conversation
             stop_generation = owner.stop_generation
 
-            def check_startup() -> None:
-                if (app.state.runtime.conversation is not owner
+            async def check_startup() -> None:
+                await require_runtime_ready(http_request)
+                if (app.state.runtime is not runtime or runtime.conversation is not owner
                         or owner.stop_generation != stop_generation):
                     raise HTTPException(409, "Conversation startup superseded by STOP")
                 if owner.active is not None and not owner.active.done():
@@ -989,12 +991,12 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
                 # cancellation may advance the generation during this handoff.
                 stop_generation += 1
                 await owner.stop()
-                check_startup()
+                await check_startup()
                 if not active.cancelled():
                     raise HTTPException(409, "Social dialogue release unconfirmed")
             for robot in settings.robots:
-                await app.state.runtime.pet.interrupt(robot.id)
-                check_startup()
+                await runtime.pet.interrupt(robot.id)
+                await check_startup()
             # Preemption awaits can allow revocation and immediate regrant.
             # An older request must not inherit a newer consent epoch.
             if ((settings.mode == "hardware" and not settings.fleet_text_sharing_enabled)
