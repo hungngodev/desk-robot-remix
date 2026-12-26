@@ -13,6 +13,7 @@ from typing import Callable
 
 import httpx
 
+from .async_tool_scheduler import READONLY_ROUTE_ORDER
 from .config import RobotConfig, Settings, secret
 from .expression_policy import MODEL_MOODS
 from .json_strict import reject_nonfinite_json, unique_json_pairs
@@ -235,15 +236,6 @@ class OllamaChat:
         head, camera bytes, motion permit or job executor. Actual tools still
         run through the single authenticated Xiaozhi/Mac tool bridge.
         """
-        routes = [
-            "look",
-            "status",
-            "power-status",
-            "aux-status",
-            "latest-pickup",
-            "interaction-context",
-            "voice-context",
-        ]
         schema = {
             "type": "object",
             "properties": {
@@ -253,7 +245,7 @@ class OllamaChat:
                     "items": {
                         "type": "object",
                         "properties": {
-                            "route": {"type": "string", "enum": routes},
+                            "route": {"type": "string", "enum": list(READONLY_ROUTE_ORDER)},
                         },
                         "required": ["route"],
                         "additionalProperties": False,
