@@ -27,9 +27,9 @@ HSM_GLYPHS = {
 def test_prompt_and_mac_allowlist_match():
     mac = CODE / "laptop/src/desk_robot"
     assert set(MAC_MODEL_MOODS) == MODEL_MOODS
-    pet = ast.parse((mac / "pet.py").read_text())
+    pet_proactive = ast.parse((mac / "pet_proactive.py").read_text())
     prompts = [
-        node.value for node in ast.walk(pet)
+        node.value for node in ast.walk(pet_proactive)
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
         and "An optional OLED mood may be" in node.value
     ]

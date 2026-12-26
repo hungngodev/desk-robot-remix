@@ -264,6 +264,7 @@ def test_putdown_requires_prior_possible_lift(fault, lift_evidence, putdown):
 
     pet = SimpleNamespace(
         states={"pet": state}, on_local_fault=stop, _store_observation=store,
+        _persist_body_observation=store,
         _notify_sensor=lambda _, kind, **kwargs: events.append(kind),
     )
 
