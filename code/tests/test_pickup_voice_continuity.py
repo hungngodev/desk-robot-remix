@@ -559,6 +559,82 @@ async def test_kokoro_session_tracks_uncertain_lease_retirement_and_fences_regra
         await asyncio.gather(task, return_exceptions=True)
 
 
+@pytest.mark.parametrize("release_fails", [False, True])
+async def test_kokoro_cancel_during_release_keeps_ownership(settings, monkeypatch, release_fails):
+    """Keep the exact release after cancellation and fence only unconfirmed grants."""
+    import json
+
+    import httpx
+    from desk_robot.speech_adapters import KokoroHeadSpeaker
+
+    monkeypatch.setenv(settings.speech_bridge_token_env, "t" * 32)
+    robot = SimpleNamespace(device_id="head-01")
+    release_started = asyncio.Event()
+    finish_release = asyncio.Event()
+    requests = []
+    first_release = None
+
+    async def respond(request):
+        nonlocal first_release
+        assert request.url.path == "/session"
+        body = json.loads(request.content)
+        requests.append(body)
+        if not body["enabled"] and first_release is None:
+            first_release = asyncio.current_task()
+            release_started.set()
+            await finish_release.wait()
+            if release_fails:
+                raise httpx.ReadTimeout("release response unavailable", request=request)
+        return httpx.Response(200, json={
+            "device_ids": body["device_ids"],
+            "enabled": body["enabled"],
+            "lease_id": body["lease_id"],
+            "expires_in_seconds": 305 if body["enabled"] else 0,
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        speaker = KokoroHeadSpeaker(settings, client)
+
+        async def complete_session():
+            async with speaker.session([robot]):
+                pass
+
+        owner = asyncio.create_task(complete_session())
+        try:
+            await asyncio.wait_for(release_started.wait(), timeout=5)
+            for _ in range(2):
+                owner.cancel()
+                _, pending = await asyncio.wait({owner}, timeout=0)
+                assert owner in pending
+            assert [body["enabled"] for body in requests] == [True, False]
+            assert requests[0]["lease_id"] == requests[1]["lease_id"]
+
+            finish_release.set()
+            done, _ = await asyncio.wait({owner}, timeout=5)
+            assert owner in done
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await owner
+            assert owner.cancelled()
+            assert speaker.lease_retirement_uncertain is release_fails
+            if release_fails:
+                assert caught.value.__notes__ == ["Xiaozhi speaker lease retirement unconfirmed"]
+                with pytest.raises(RuntimeError, match="retirement unconfirmed"):
+                    await complete_session()
+                assert len(requests) == 2
+            else:
+                await complete_session()
+                assert [body["enabled"] for body in requests] == [True, False] * 2
+                assert requests[2]["lease_id"] == requests[3]["lease_id"]
+                assert requests[2]["lease_id"] != requests[0]["lease_id"]
+        finally:
+            finish_release.set()
+            if not owner.done():
+                owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
+            if first_release is not None:
+                await asyncio.gather(first_release, return_exceptions=True)
+
+
 async def test_voice_interrupt_starts_camera_even_if_optional_attention_raises(monkeypatch):
     """#308: optional attention error still passes continuous_at and permits camera start."""
     captured = {}
