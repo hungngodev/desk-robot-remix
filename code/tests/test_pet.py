@@ -1018,7 +1018,7 @@ async def test_explicit_look_preempts_background_vlm_waiting_for_shared_lock(
         pet._vision_lock.release()
         await asyncio.sleep(.1)
         assert scene.calls == 0
-        assert pet.status("robot-01")["camera_change_events"] == 0
+        assert pet.status("robot-01")["observation_events"] == 0
         assert pet.status("robot-01")["enabled"] is True
         assert memory.count("robot-01") == 0
     finally:
@@ -1292,7 +1292,7 @@ async def test_five_cameras_one_group_speech_and_distinct_eyewitness_memories(
     )
     for robot in cameras:
         pet.start(robot)
-    await wait_for(lambda: sum(pet.status(x)["camera_change_events"] for x in cameras) == 5)
+    await wait_for(lambda: sum(pet.status(x)["observation_events"] for x in cameras) == 5)
     await wait_for(lambda: len(speaker.spoken) == 1)
     assert len(speaker.spoken) == 1
     await wait_for(lambda: sum(pet.status(x)["suppressed_speech_candidates"] for x in cameras) == 4)
@@ -1857,7 +1857,7 @@ async def test_old_camera_inference_is_dropped_before_memory_or_spontaneous_spee
         pet.start("robot-01")
         await wait_for(lambda: scene.calls >= 1)
         await wait_for(lambda: pet.status("robot-01")["stale_camera_events_dropped"] == 1)
-        assert pet.status("robot-01")["camera_change_events"] == 0
+        assert pet.status("robot-01")["observation_events"] == 0
         assert memory.count("robot-01") == 0
         assert not speaker.spoken and not chat.prompts
         assert pet.status("robot-01")["motor_control_enabled_by_pet"] is False
@@ -2425,7 +2425,7 @@ async def test_independent_touch_poll_silences_pet_while_camera_vlm_is_blocked(
         )
         scene.release.set()
         await wait_for(lambda: pet.status("robot-01")["stale_camera_events_dropped"] == 1)
-        assert pet.status("robot-01")["camera_change_events"] == 1
+        assert pet.status("robot-01")["observation_events"] == 1
         await asyncio.sleep(.02)
         assert not speaker.spoken
         await pet.pause("robot-01")

@@ -220,7 +220,7 @@ status, not a guarantee that a request passes consent or runtime checks.
 | `POST /v1/robots/{robot_id}/explore` | operator | 202 | Job |
 | `POST /v1/robots/{robot_id}/pickup` | tool or operator | 202 | JSON `target` (key or candy); job, existing permit required |
 | `POST /v1/robots/{robot_id}/stop` | tool or operator | 200 | STOP acknowledgement, not physical acceptance |
-| `GET /v1/pet/{robot_id}` | tool or operator | 200 | Pet status |
+| `GET /v1/pet/{robot_id}` | tool or operator | 200 | Pet status; `observation_events` counts camera and non-camera observations |
 | `POST /v1/pet/{robot_id}/start` | operator | 200 | Start pet mode, not motor authorization |
 | `POST /v1/pet/{robot_id}/pause` | tool or operator | 200 | Pause pet mode |
 | `POST /v1/pet/{robot_id}/quiet` | operator | 200 | JSON `quiet` |

@@ -370,12 +370,22 @@ async def test_external_sound_provenance_reaches_passive_context(
         state.enabled, state.last_safety_fault = True, "cliff_detected"
         pet.attention.begin_topic(robot, "Violin", time.monotonic())
         runtime.conversation.chat.proactive_decision = decide
+        status_path = f"/v1/pet/{robot}"
+        operator = {"Authorization": f"Bearer {tokens['DESK_ROBOT_API_TOKEN']}"}
+        before = await client.get(status_path, headers=operator)
+        assert before.status_code == 200
         response = await client.post(
             f"/v1/pet/{robot}/sound-event",
             headers={"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"},
             json={"kind": kind, "description": "Desk report"},
         )
         assert response.status_code == 200 and response.json()["admitted"] is ready
+        after = await client.get(status_path, headers=operator)
+        assert after.status_code == 200
+        counts = after.json()
+        assert counts["observation_events"] == before.json()["observation_events"] + 1
+        assert "camera_change_events" not in counts
+        assert not hub.frames[robot]
         if pet._speech_task:
             await asyncio.wait_for(pet._speech_task, timeout=2)
         assert state.last_safety_fault == "cliff_detected"
