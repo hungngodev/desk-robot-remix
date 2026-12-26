@@ -1047,6 +1047,9 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         # An idle group STOP must not invalidate an unrelated pet's speech or feedback.
         if group_request_active or owner.active is not None or owner.speaker_stop_unconfirmed:
             await owner.stop()
+        speaker = getattr(owner, "speaker", None)
+        if getattr(speaker, "lease_retirement_uncertain", False) is True:
+            return {"stopped": True, "speaker_release_unconfirmed": True}
         return {"stopped": True}
 
     return app

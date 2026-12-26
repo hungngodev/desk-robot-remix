@@ -345,6 +345,49 @@ async def test_group_stop_cancels_autonomous_peers(group_client):
         await asyncio.gather(peers, return_exceptions=True)
 
 
+async def test_group_stop_reports_unconfirmed_speaker_release(group_client, fleet, monkeypatch):
+    import json
+
+    from desk_robot.speech_adapters import KokoroHeadSpeaker
+
+    client, pet = group_client
+    owner = pet.conversation
+    token = "s" * 40
+    monkeypatch.setenv(fleet.speech_bridge_token_env, token)
+    calls = []
+
+    def bridge_response(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/session"
+        assert request.headers["Authorization"] == f"Bearer {token}"
+        body = json.loads(request.content)
+        calls.append(body)
+        enabled = body["enabled"]
+        return httpx.Response(200, json={
+            "device_ids": sorted(body["device_ids"]),
+            "enabled": enabled,
+            "expires_in_seconds": 305 if enabled else 0,
+            "lease_id": body["lease_id"] if enabled else "different-lease",
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bridge_response)) as speech_http:
+        speaker = KokoroHeadSpeaker(fleet, speech_http)
+        with pytest.raises(RuntimeError, match="session release unconfirmed"):
+            async with speaker.session([SimpleNamespace(device_id="mac-01")]):
+                pass
+        assert speaker.lease_retirement_uncertain is True
+        assert owner.active is None and not owner.speaker_stop_unconfirmed
+        assert [request["enabled"] for request in calls] == [True, False]
+        assert calls[0]["lease_id"] == calls[1]["lease_id"]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "speaker", speaker)
+            stopped = await client.post("/v1/conversation/stop")
+        assert stopped.status_code == 200
+        assert stopped.json() == {"stopped": True, "speaker_release_unconfirmed": True}
+        assert speaker.lease_retirement_uncertain is True
+        assert [request["enabled"] for request in calls] == [True, False]
+
+
 async def test_group_stop_without_active_owner_preserves_decoder_recovery(group_client, fleet):
     client, pet = group_client
     fleet.robots[0].device_id = "simulated-only"
