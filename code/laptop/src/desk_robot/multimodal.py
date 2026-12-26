@@ -1421,7 +1421,7 @@ class CameraFrameHub:
                 item = {
                     "channel": "human_transcript",
                     "kind": "model_asr_completed",
-                    "age_ms": round(1000 * (now - stamp)),
+                    "age_ms": round(1000 * age),
                     # Exact trusted Mac monotonic source time; the rounded
                     # age is only UI presentation and cannot fence consent.
                     "source_at": stamp,
