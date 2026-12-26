@@ -1207,7 +1207,8 @@ def test_xiaozhi_readonly_status_and_job_receipts_share_live_context_only(
         assert result.status_code == 200
         assert result.json()["state"] == state
         cues = hub.recent_tool_context(ids[0], time.monotonic())
-        assert {x["kind"] for x in cues} == {"robot_status", "pickup_status"}
+        expected_kinds = {"robot_status", "pickup_status"} if lost else {"robot_status"}
+        assert {x["kind"] for x in cues} == expected_kinds
         assert all(x["motor_authorized"] is False for x in cues)
         context = compose_brain_context(
             [], [], hub.interaction_timeline(ids[0], time.monotonic())
@@ -1221,7 +1222,7 @@ def test_xiaozhi_readonly_status_and_job_receipts_share_live_context_only(
             settings, tokens, ids[0], status_url, 0, monkeypatch,
         )).status_code == 503
         assert not hub.tool_history[ids[0]]  # Foreign head is never evidence.
-        assert "Mac pickup job receipt, not verified grasp" in context.interaction
+        assert ("Mac pickup job receipt, not verified grasp" in context.interaction) is lost
         assert hub.recent_tool_context(ids[1], time.monotonic()) == []
         assert client.post(
             f"/v1/robots/{ids[0]}/enable", headers=tool
@@ -4184,3 +4185,76 @@ async def test_signed_look_barge_in_reask_fences_old_request_and_provider(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await service.close()
+
+
+@pytest.mark.parametrize("active_state", ["queued", "running"])
+async def test_pickup_progress_uses_live_job_context_and_not_cached_receipt(
+    settings, tokens, monkeypatch, active_state,
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot.controller import Job
+    from desk_robot.multimodal import MultimodalOrchestrator
+
+    settings.voice_vision_tools_enabled = False
+    robot, peer = [item.id for item in settings.robots[:2]]
+    app = create_app(settings)
+    tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    operator = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        runtime = app.state.runtime
+        coord = runtime.coordinator
+        visual = MultimodalOrchestrator(
+            settings, coord.heads, runtime.pet.scene, runtime.pet._vision_lock,
+        )
+        runtime.multimodal = runtime.pet.multimodal = visual
+        runtime.voice_events = SimpleNamespace(monitor_ready=True, _event_generation=0)
+        runtime._voice_turn_generations = {robot: 0, peer: 0}
+
+        async def latest(robot_id):
+            url = f"/v1/robots/{robot_id}/jobs/latest-pickup"
+            response = await client.get(url, headers=_signed_tool_headers(
+                settings, tokens, robot_id, url, 0, monkeypatch,
+            ))
+            assert response.status_code == 200
+            result = response.json()
+            return result["id"], result["state"]
+
+        async def context(robot_id):
+            response = await client.get(f"/v1/pet/{robot_id}/interaction-context", headers=tool)
+            assert response.status_code == 200
+            return response.json()["model_context"]
+
+        coord.jobs["older"] = Job("older", robot, "pickup", state="failed")
+        coord.jobs["peer"] = Job("peer", peer, "pickup", state="succeeded")
+        assert await latest(robot) == ("older", "failed")
+        assert await latest(peer) == ("peer", "succeeded")
+        coord.jobs["active"] = Job("active", robot, "pickup", state=active_state)
+        pending = coord.tasks["active"] = asyncio.create_task(asyncio.Event().wait())
+        try:
+            assert await latest(robot) == ("active", active_state)
+            during = await context(robot)
+            assert f"Mac pickup job is {active_state}" in during
+            assert "pickup job older state=failed" in during
+            assert f"pickup job active state={active_state}" not in during
+
+            response = await client.post(f"/v1/robots/{robot}/stop", headers=operator)
+            assert response.status_code == 200
+            result = await client.get("/v1/jobs/active", headers=tool)
+            assert result.status_code == 200 and result.json()["state"] == "cancelled"
+            after = await context(robot)
+            assert f"Mac pickup job is {active_state}" not in after
+            assert "pickup job older state=failed" in after
+            assert await latest(robot) == ("active", "cancelled")
+            refreshed = await context(robot)
+            assert "pickup job active state=cancelled" in refreshed
+            assert "pickup job older" not in refreshed
+            assert "pickup job peer state=succeeded" in await context(peer)
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)

@@ -4255,7 +4255,11 @@ class PetController:
         if (tool in {"status", "aux_status", "pickup_status"}
                 and self.settings.mode == "hardware"
                 and self.settings.voice_vision_tools_enabled
-                and self.multimodal is not None):
+                and self.multimodal is not None
+                and not (
+                    tool == "pickup_status"
+                    and receipt["data"]["pickup_status"].get("state") in ("queued", "running")
+                )):
             remember = getattr(self.multimodal.hub, "remember_tool", None)
             if callable(remember):
                 data = receipt["data"]

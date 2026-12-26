@@ -677,11 +677,15 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
     calls: list[tuple[str, tuple[str, ...] | None]] = []
     step_tools = ["memory_recall", "pickup_status", "spatial_recall"]
     current_tool = step_tools[0]
+    pickup_states = []
 
     class SmartChat:
         async def proactive_decision(self, history, *, tools=None):
             calls.append((history[0]["content"], tools))
             if history[-1]["role"] == "tool":
+                if history[-1]["tool_name"] == "pickup_status":
+                    pickup = json.loads(history[-1]["content"])["data"]["pickup_status"]
+                    pickup_states.append(pickup["state"])
                 return {"action": "speak", "text": "Noted from read-only recall.", "tool": "none"}
             return {"action": "inspect", "text": "", "tool": current_tool}
 
@@ -720,6 +724,21 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
         assert "pickup_status" in tool_kinds
         assert "memory_recall" not in tool_kinds
         assert "spatial_recall" not in tool_kinds
+
+        terminal = next(item for item in hub.tool_history[r0] if item[0] == "pickup_status")
+        active = SimpleNamespace(
+            id="next-pickup", robot_id=r0, kind="pickup", state="queued", events=(),
+        )
+        pet.coordinator_jobs[active.id] = active
+        current_tool = "pickup_status"
+        for state in ("queued", "running"):
+            active.state = state
+            assert await pet._generate_proactive_line(
+                r0, SceneChange("touch_tap", "Did the pickup finish?", 1.0), ctx,
+                offered_at=time.monotonic(), model_context_permitted=lambda: True,
+            ) == "Noted from read-only recall."
+        assert pickup_states == ["failed", "queued", "running"]
+        assert next(item for item in hub.tool_history[r0] if item[0] == "pickup_status") == terminal
 
         # Consent revocation mid-read aborts memory_recall cleanly.
         orig_core = memory.core_facts
