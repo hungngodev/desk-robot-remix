@@ -454,7 +454,10 @@ _PREFERENCE_MODIFIERS = frozenset({
 })
 
 
-_PREFERENCE_VERB = re.compile(r"\b(?:(not|never|do(?:es)?n['’]t)\s+)?(?:like[ds]?|loves?)\b", re.I)
+_PREFERENCE_VERB = re.compile(
+    r"\b(?:(not|never|no\s+longer|do(?:es)?n['’]t)\s+)?(?:like[ds]?|loves?)\b",
+    re.I,
+)
 
 
 def _preference_polarities(text: str) -> set[str]:
