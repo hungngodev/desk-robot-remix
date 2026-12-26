@@ -14,7 +14,10 @@ from desk_robot.conversation import Conversation
 from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import MultimodalOrchestrator
 from desk_robot.pet import PetController
-from desk_robot.proactive_brain import proactive_memory_recall_receipt
+from desk_robot.proactive_brain import (
+    execute_extended_proactive_tool,
+    proactive_memory_recall_receipt,
+)
 from desk_robot.room_station import RoomObservation, fresh_room_summary
 from desk_robot.simulator import SimulatedChat, SimulatedScene, SimulatedSpeaker
 from desk_robot.vision import SceneChange
@@ -339,6 +342,46 @@ async def test_current_tap_excluded_from_own_proactive_recall(tmp_path):
         ids = {ep["event_id"] for ep in receipt2["data"]["memory_recall"]["episodes"]}
         assert exclude_id not in ids
         assert "human_ctx" in ids
+    finally:
+        await pet.close()
+
+
+@pytest.mark.parametrize("path", ["initial_context", "explicit_tool"])
+async def test_current_tap_does_not_displace_identical_historical_recall(tmp_path, path):
+    settings = _make_settings()
+    robot = settings.robots[0].id
+    mem = MemoryStore(tmp_path, [robot])
+    conv = Conversation(settings, SimulatedChat(), SimulatedSpeaker(), memory=mem)
+    pet = PetController(settings, {}, conv, mem, SimulatedScene())
+    try:
+        tap = SceneChange("touch_tap", "Someone has tapped me", 1.0)
+        now = time.time()
+        for event_id, kind, summary, age in (
+            ("historical_tap", "touch_tap", tap.description, 1000),
+            ("notebook", "scene", "Tapped the red notebook near the window", 100),
+            ("bell", "scene", "Tapped a bell by the kitchen counter", 90),
+            ("lamp", "scene", "Tapped twice to turn on the lamp", 80),
+        ):
+            assert mem.remember(
+                robot, event_id, summary, kind=kind, source_robot=robot, witnessed=True,
+                observed_at=now - age,
+            )
+        assert await pet._persist_body_observation(robot, tap)
+        current_id = pet._stored_change_event_ids[(robot, id(tap))]
+        if path == "initial_context":
+            loaded = await pet._load_proactive_context(robot, tap)
+            assert loaded is not None
+            assert "I observed: Someone has tapped me (" in loaded[1].recent
+        else:
+            receipt = await execute_extended_proactive_tool(
+                pet, robot, "memory_recall", query_hint=tap.description,
+                exclude_event_id=current_id,
+            )
+            ids = {item["event_id"] for item in receipt["data"]["memory_recall"]["episodes"]}
+            assert "historical_tap" in ids
+            assert current_id not in ids
+        saved = mem.get_episode(robot, current_id)
+        assert saved is not None and saved.summary == tap.description
     finally:
         await pet.close()
 
