@@ -271,6 +271,7 @@ class Conversation:
         }
         self._timed_quiet_by_robot: dict[str, tuple[float, deque[str]]] = {}
         self._timed_quiet_corrupt: bool = False
+        self._on_timed_quiet_extended: Callable[[str, float], None] | None = None
         self._restore_timed_quiet()
 
     def _timed_quiet_path(self) -> Path | None:
@@ -379,8 +380,15 @@ class Conversation:
             expiry = max(existing[0], expiry)
         candidate = dict(self._timed_quiet_by_robot)
         candidate[robot_id] = (expiry, event_ids)
+        notify = self._on_timed_quiet_extended
+        changed_at = (
+            time.monotonic()
+            if notify is not None and (existing is None or expiry > existing[0]) else None
+        )
         self._persist_timed_quiet(candidate)
         self._timed_quiet_by_robot = candidate
+        if changed_at is not None and notify is not None:
+            notify(robot_id, changed_at)
         return expiry
 
     def timed_quiet_active(self, robot_id: str, *, now_wall: float | None = None) -> bool:
