@@ -744,7 +744,7 @@ async def test_pet_proactive_inspect_memory_pickup_and_spatial_recall(settings, 
     ("meeting_rule",), ("rest_rule",),
     ("meeting_rule", "rest_rule"), ("rest_rule", "meeting_rule"),
 ])
-@pytest.mark.parametrize("meeting_preference", ["I do not", "The user doesn’t"])
+@pytest.mark.parametrize("meeting_preference", ["I do not", "The user doesn’t", "I no longer"])
 def test_curated_preferences_keep_negation_in_voice_and_proactive_recall(
     settings, tokens, order, meeting_preference,
 ):
@@ -766,6 +766,7 @@ def test_curated_preferences_keep_negation_in_voice_and_proactive_recall(
         for query, slot in (
             ("Do you remember when I do not like jokes at work?", "meeting_rule"),
             ("Do you remember when I like jokes at work?", "rest_rule"),
+            ("Do you remember when I no longer like jokes at work?", "meeting_rule"),
             ("Do you remember when I don’t like jokes at work?", "meeting_rule"),
             ("Do you remember when the user doesn't like jokes at work?", "meeting_rule"),
             ("What do you remember about jokes in meetings?", "meeting_rule"),
