@@ -15,7 +15,12 @@ from itertools import pairwise
 from pathlib import Path
 
 import httpx
-from _cli_common import DEFAULT_API_TOKEN_ENV, DEFAULT_API_URL, operator_robot_endpoint
+from _cli_common import (
+    DEFAULT_API_TOKEN_ENV,
+    DEFAULT_API_URL,
+    _operator_status_client,
+    operator_robot_endpoint,
+)
 from desk_robot.handling import raw_mpu6050, trial_clock_error, trial_low_g_counter
 from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
 from desk_robot.sleep_clock import continuous_monotonic
@@ -26,11 +31,6 @@ _unique_status_fields = make_unique_pairs_hook("Duplicate WROOM status JSON fiel
 _reject_nonfinite_status_json = make_nonfinite_rejector(
     "Nonfinite WROOM status JSON constant: ",
 )
-
-
-def _operator_status_client() -> httpx.AsyncClient:
-    """Keep the operator bearer off ambient proxy routes and redirects."""
-    return httpx.AsyncClient(trust_env=False, follow_redirects=False)
 
 
 def _safe_endpoint(url: str, robot: str) -> str:
