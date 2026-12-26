@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Callable
 
 from desk_robot.json_strict import is_finite_number
-from desk_robot.room_station import SENSORS, STATION, RoomObservation, RoomSerialFeed
+from desk_robot.room_station import SENSORS, STATION, UINT32, RoomObservation, RoomSerialFeed
+from desk_robot.sensor_event_contract import is_uint
 from desk_robot.serial_device import is_local_serial_path
 
 # Twice the nominal maximum one-hour report count, independent of USB rate.
@@ -56,17 +57,13 @@ def _validate_capture_args(port: str, seconds: float) -> None:
         raise ValueError("Bounded live station trial must last 0.5 to 3600 seconds")
 
 
-def _is_uint32(value: object) -> bool:
-    return type(value) is int and 0 <= value <= 0xffffffff
-
-
 def _validate_observation(item: RoomObservation) -> None:
     if (not isinstance(item, RoomObservation) or item.motion_authorized
             or item.charging_authorized or item.person_identified):
         raise ValueError("Room USB data must never carry action or identity authority")
-    if not _is_uint32(item.seq):
+    if not is_uint(item.seq, UINT32):
         raise ValueError("Invalid room station bench sequence")
-    if not _is_uint32(item.at_ms):
+    if not is_uint(item.at_ms, UINT32):
         raise ValueError("Invalid room station bench source timestamp")
     if not is_finite_number(item.received_at):
         raise ValueError("Invalid room station bench receive clock")
@@ -84,7 +81,7 @@ def _validated_sensor_samples(item: RoomObservation, previous_samples: dict[str,
         if not reading["valid"]:
             continue
         sample_ms = reading.get("sample_ms")
-        if not _is_uint32(sample_ms):
+        if not is_uint(sample_ms, UINT32):
             raise ValueError("Invalid room sensor acquisition clock")
         previous = previous_samples.get(name)
         if previous is not None and ((sample_ms - previous) & 0xffffffff) >= 0x80000000:
