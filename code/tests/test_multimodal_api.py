@@ -172,6 +172,7 @@ def test_operator_vision_status_and_look_outcomes(fleet, tokens, monkeypatch):
             assert body["physical_multimodal_latency_verified"] is False
             assert visual.hub.tool_history[robot][-1][:2] == ("visual_look", receipt)
 
+        visual.hub.discard_video(robot)
         now = [time.monotonic(), 200.0]
         awake = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
         monkeypatch.setattr("desk_robot.multimodal.time", awake)
