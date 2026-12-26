@@ -31,9 +31,9 @@ from .memory import (
     EpisodeMemoryMutationSuperseded,
     Memory,
     match_curated_fact,
+    voice_recall_local_window,
     voice_recall_scope,
     voice_recall_time_scope,
-    yesterday_local_window,
 )
 from .memory_worker import MemoryAdmissionController, MemoryWriteBackpressure
 
@@ -451,8 +451,8 @@ async def _read_voice_records(
         time_scope, query = voice_recall_time_scope(query)
         if scope:
             kwargs["speech_scope"] = scope
-        if time_scope == "yesterday":
-            since, until = yesterday_local_window(time.time())
+        if time_scope is not None:
+            since, until = voice_recall_local_window(time.time(), time_scope)
             kwargs["since"] = since
             kwargs["until"] = until
         if query is None:
