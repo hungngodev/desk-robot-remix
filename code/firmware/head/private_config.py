@@ -174,15 +174,17 @@ def main():
     )
     args = p.parse_args()
     try:
-        address = ipaddress.ip_address(args.server_ip)
-        if (
-            address.version != 4
-            or address.is_loopback
-            or address.is_multicast
-            or address.is_reserved
-            or address in ipaddress.IPv4Network("0.0.0.0/8")
-        ):
-            p.error("Use the Mac's reachable LAN IPv4 address")
+        address = ipaddress.IPv4Address(args.server_ip)
+    except ipaddress.AddressValueError:
+        p.error("Use the Mac's reachable LAN IPv4 address")
+    if (
+        address.is_loopback
+        or address.is_multicast
+        or address.is_reserved
+        or address in ipaddress.IPv4Network("0.0.0.0/8")
+    ):
+        p.error("Use the Mac's reachable LAN IPv4 address")
+    try:
         name = robot_token_env(args.config, args.robot)
     except (OSError, ValueError) as error:
         p.error(str(error))
