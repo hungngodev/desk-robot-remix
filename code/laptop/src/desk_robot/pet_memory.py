@@ -561,13 +561,18 @@ async def share_with_peer(
         raise ValueError("Fleet sharing consent revoked before peer write")
     relay_token = uuid.uuid4().hex
 
+    def source_current() -> bool:
+        current = host.memory.get_episode(from_robot, event_id)
+        return (current is not None and current == source
+                and current.operator_edited is source.operator_edited)
+
     def persist_shared_copy() -> bool:
         if not sharing_grant_active():
             return False
         # An operator may delete or correct the original while the first
         # thread is retrieving it. A stale pre-deletion eyewitness must
         # not be propagated as a newly accepted private peer episode.
-        if host.memory.get_episode(from_robot, event_id) != source:
+        if not source_current():
             raise ValueError("Original eyewitness memory changed or expired")
         original_camera = host.memory.get_camera_provenance(
             from_robot, event_id,
@@ -583,6 +588,7 @@ async def share_with_peer(
             confidence=source.confidence,
             camera_provenance=original_camera,
             relay_token=relay_token,
+            relay_operator_edited=source.operator_edited,
         )
         if not stored:
             # A duplicate is idempotent only if the receiver already has
@@ -600,6 +606,7 @@ async def share_with_peer(
                 and prior.summary == source.summary
                 and prior.observed_at == source.observed_at
                 and prior.confidence == source.confidence
+                and prior.operator_edited is source.operator_edited
                 and host.memory.get_camera_provenance(
                     to_robot, source.event_id,
                 ) == original_camera
@@ -609,7 +616,7 @@ async def share_with_peer(
                 )
         if stored and (
             not sharing_grant_active()
-            or host.memory.get_episode(from_robot, event_id) != source
+            or not source_current()
         ):
             # The worker survives cancellation of an operator HTTP
             # request. Retract only THIS newly inserted secondhand copy.
@@ -635,10 +642,7 @@ async def share_with_peer(
         raise ValueError("Fleet sharing consent revoked during peer write")
     # The caller may have been suspended while the source was deleted.
     # Do not return a new share success without one final current read.
-    current_source = await asyncio.to_thread(
-        host.memory.get_episode, from_robot, event_id,
-    )
-    if current_source != source or not sharing_grant_active():
+    if not await asyncio.to_thread(source_current) or not sharing_grant_active():
         if stored:
             await asyncio.to_thread(
                 host.memory.retract_peer_copy,
