@@ -286,7 +286,10 @@ def _installed_platformio() -> tuple[str, str, dict[str, str]]:
     """Identify the already installed Core without upgrading or invoking a build."""
     path = shutil.which("pio")
     if path is None:
-        raise FileNotFoundError("PlatformIO executable not on PATH; use the pinned toolchain")
+        raise FileNotFoundError(
+            "PlatformIO executable not on PATH; from code/, add "
+            "../.tools/body-pio-venv/bin to PATH if using the documented isolated toolchain"
+        )
     path = os.path.abspath(path)
     lock = json.loads((CODE / "toolchain-lock.json").read_text(encoding="utf-8"),
                       object_pairs_hook=_unique_lock_fields)
