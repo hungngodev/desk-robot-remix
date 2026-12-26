@@ -156,6 +156,13 @@ def _visual_requested(utterance: str) -> bool:
         spoken,
     ):
         return False
+    # A standalone present-tense question about the physical scene is a request.
+    if re.fullmatch(
+        r"(?:please )?which (?:items|objects|things) are visible "
+        r"on (?:my|the) (?:desk|table)(?: right now)?",
+        utterance,
+    ):
+        return True
     visual_question = False
     for clause in re.split(r",|\b(?:and|then|also)\b", utterance):
         piece = clause.strip()
