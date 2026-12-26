@@ -246,6 +246,130 @@ def test_mac_existing_ollama_selects_only_consented_readonly_tools(
 
 
 
+@pytest.mark.parametrize("look_crosses_start", [True, False])
+async def test_autonomous_group_uses_only_poststart_camera_inputs(
+    settings, tokens, monkeypatch, look_crosses_start,
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.multimodal import MultimodalOrchestrator
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedHead, SimulatedSpeaker
+    from desk_robot.vision import SceneChange
+
+    settings.mode = "hardware"
+    settings.fleet_text_sharing_enabled = True
+    settings.fleet_social_autonomy_enabled = True
+    settings.voice_vision_tools_enabled = True
+    settings.vision_model = "synthetic-local-vlm"
+    source, peer = [item.id for item in settings.robots[:2]]
+    heads = {rid: SimulatedHead(rid) for rid in (source, peer)}
+    speaker = SimulatedSpeaker()
+    question, answer = "What is beside the striped pen?", "A magenta graphing calculator."
+    entered, release = asyncio.Event(), asyncio.Event()
+    prompts = []
+
+    async def answer_fn(asked, frames):
+        assert asked == question and len(frames) == 1
+        entered.set()
+        await release.wait()
+        return answer
+
+    async def reply(history):
+        prompts.append(" ".join(message["content"] for message in history))
+        return "An ordinary reply."
+
+    async def park(*_args):
+        await asyncio.Event().wait()
+
+    scene = SimpleNamespace(answer=answer_fn)
+    conversation = Conversation(settings, SimpleNamespace(reply=reply), speaker)
+    memory = MemoryStore(settings.memory_dir, list(heads))
+    pet = PetController(settings, heads, conversation, memory, scene)
+    visual = MultimodalOrchestrator(settings, heads, scene, pet._vision_lock)
+    pet.multimodal = conversation.multimodal = visual
+    visual.begin_direct_vision = pet.begin_direct_vision
+    visual.end_direct_vision = pet.end_direct_vision
+    pet.set_voice_monitor_ready(True)
+    monkeypatch.setattr(pet, "_observe", park)
+    monkeypatch.setattr(pet, "_poll_touch", park)
+
+    async def close():
+        try:
+            await pet.close()
+        finally:
+            try:
+                await visual.close()
+            finally:
+                conversation.memory_admission.close()
+
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot), pet=pet,
+        conversation=conversation, multimodal=visual, close=close,
+    )
+    app = create_app(settings, runtime=runtime)
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=auth,
+        ) as client,
+    ):
+        assert (await client.post(f"/v1/pet/{source}/start")).status_code == 200
+        if not look_crosses_start:
+            assert (await client.post(f"/v1/pet/{peer}/start")).status_code == 200
+
+        look = asyncio.create_task(
+            client.post(f"/v1/pet/{peer}/look", json={"question": question}),
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            if look_crosses_start:
+                assert not pet.states[peer].enabled
+                assert (await client.post(f"/v1/pet/{peer}/start")).status_code == 200
+            assert not look.done()
+            release.set()
+            explicit = await asyncio.wait_for(look, timeout=5)
+            assert explicit.status_code == 200, explicit.text
+            assert explicit.json()["answer"] == answer
+        finally:
+            release.set()
+            await asyncio.gather(look, return_exceptions=True)
+
+        for rid in (source, peer):
+            await pet._touch_from_body(rid, pet.states[rid].generation)
+        offered_at = time.monotonic()
+        assert pet._social_peer(source, "nfc_tag", offered_at) == peer
+        await pet._speak_social(
+            source, SceneChange("nfc_tag", "An anonymous tag was presented.", 1.0),
+            pet.states[source].generation, offered_at=offered_at, social_peer_id=peer,
+            camera_derived=False, social_peer_generation=pet.states[peer].generation,
+            newer_human_turn=pet._newer_human_turn_checker(offered_at),
+            offered_quiet_revision=pet.states[source].quiet_revision,
+            social_peer_quiet_revision=pet.states[peer].quiet_revision,
+            sharing_grant=settings.fleet_sharing_consent_generation,
+            social_grant=settings.fleet_social_autonomy_generation,
+        )
+        assert [rid for rid, _ in speaker.spoken] == [source, peer]
+        assert len(prompts) == 2
+        autonomous = prompts[:]
+
+        group = await client.post("/v1/conversation", json={
+            "robot_ids": [source, peer], "topic": "Follow up on my explicit look", "utterances": 2,
+        })
+        assert group.status_code == 200, group.text
+        assert group.json()["physical_playback_verified"] is False
+        assert len(prompts) == 4
+        assert answer in prompts[3] and f"asked: {question}" in prompts[3]
+        assert answer not in autonomous[0] and question not in autonomous[0]
+        assert (answer in autonomous[1]) is (not look_crosses_start)
+        assert (f"asked: {question}" in autonomous[1]) is (not look_crosses_start)
+
+
 def test_semantic_planner_preserves_three_explicit_observation_intents(
     settings, tokens,
 ):
