@@ -1057,3 +1057,66 @@ def test_continuous_sample_fallback_and_oserror_fail_closed(monkeypatch):
     elapsed, err = sc.validate_elapsed_with_sleep(10.0, 10.0, now_monotonic=10.5)
     assert elapsed is None and err == "suspend_clock_unavailable"
     assert math.isinf(sc.elapsed_with_sleep(10.0, 10.0, now_monotonic=10.5))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["waiting", "interrupted"])
+async def test_group_activity_clock_failure_does_not_strand_owner(monkeypatch, tmp_path, phase):
+    fleet = load_settings(ROOT / "config/fleet.simulation.toml")
+    fleet.memory_dir = tmp_path
+    ids = ["robot-01", "robot-02"]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class PendingChat(SimulatedChat):
+        async def reply(self, history):
+            if "Pending social exchange" in history[1]["content"]:
+                entered.set()
+                await release.wait()
+            return await super().reply(history)
+
+    speaker = SimulatedSpeaker()
+    conv = Conversation(fleet, PendingChat(), speaker)
+    fault_robot, other_robot = ids if phase == "interrupted" else ids[::-1]
+    original_clock = conversation_mod.continuous_monotonic
+    injected = False
+
+    def clock():
+        nonlocal injected
+        row = conv._group_activity.get(fault_robot, {})
+        if (not injected and row.get("status") == phase
+                and (phase == "interrupted" or "updated_continuous_at" not in row)):
+            injected = True
+            raise OSError("group activity stamp unavailable")
+        return original_clock()
+
+    monkeypatch.setattr(conversation_mod, "continuous_monotonic", clock)
+    pending = asyncio.create_task(conv.run(
+        ids, "Pending social exchange", utterances=2, origin="autonomous_social",
+        permission_check=lambda: True,
+    ))
+    ready = asyncio.create_task(entered.wait())
+    try:
+        done, _ = await asyncio.wait({pending, ready}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+        assert ready in done and not pending.done()
+        assert conv.active is pending and conv.pending_social_owner is pending
+        assert not speaker.spoken
+        if phase == "waiting":
+            assert injected and conv.group_activity_timeline(fault_robot) == []
+            assert conv.group_activity_timeline(other_robot)[0]["status"] == "speaking"
+        await conv.stop()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert injected and conv.active is None and conv.pending_social_owner is None
+        assert not conv.session_lock.locked() and not conv.speaker_lock.locked()
+        assert conv.group_activity_timeline(other_robot)[0]["status"] == "interrupted"
+        if phase == "interrupted":
+            assert conv.group_activity_timeline(fault_robot) == []
+        transcript = await conv.run(ids, "Operator follow-up", utterances=2)
+        assert [turn["robot_id"] for turn in transcript] == ids
+        assert [rid for rid, _ in speaker.spoken] == ids
+    finally:
+        release.set()
+        for task in (pending, ready):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(pending, ready, return_exceptions=True)
