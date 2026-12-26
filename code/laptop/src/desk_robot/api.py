@@ -261,6 +261,13 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
     def coordinator():
         return app.state.runtime.coordinator
 
+    def _pet_voice_monitor_ready(runtime_owner) -> bool:
+        pet = getattr(runtime_owner, "pet", None)
+        return getattr(pet, "voice_monitor_ready", False) is True
+
+    def _voice_turn_generations(runtime_owner):
+        return getattr(runtime_owner, "_voice_turn_generations", None)
+
     def requested_tool_context(request: Request, robot_id: str):
         # The Xiaozhi read-only tool explicitly marks its own requests.
         # Background UI/status polling must not become conversation history.
@@ -353,7 +360,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         runtime_owner = app.state.runtime
         visual = getattr(runtime_owner, "multimodal", None)
         epochs = getattr(visual, "_turn_epoch", None)
-        source_generations = getattr(runtime_owner, "_voice_turn_generations", None)
+        source_generations = _voice_turn_generations(runtime_owner)
         listener = getattr(runtime_owner, "voice_events", None)
         listener_epoch = getattr(listener, "_event_generation", None)
         # Mac camera epochs cancel local work; they are NOT signed Xiaozhi
@@ -368,9 +375,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             or getattr(listener, "monitor_ready", False) is not True
             or type(listener_epoch) is not int
             or listener_epoch < 0
-            or getattr(
-                getattr(runtime_owner, "pet", None), "voice_monitor_ready", False
-            ) is not True
+            or not _pet_voice_monitor_ready(runtime_owner)
         ):
             return None
 
@@ -394,7 +399,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             raise HTTPException(409, message)
         visual, mac_epoch, source_generation, listener, listener_epoch, owner_robot_id = owner
         epochs = getattr(visual, "_turn_epoch", None)
-        source_generations = getattr(runtime_owner, "_voice_turn_generations", None)
+        source_generations = _voice_turn_generations(runtime_owner)
         if (
             owner_robot_id != robot_id
             or getattr(runtime_owner, "multimodal", None) is not visual
@@ -408,9 +413,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
             or getattr(listener, "monitor_ready", False) is not True
             or type(listener_epoch) is not int
             or getattr(listener, "_event_generation", None) != listener_epoch
-            or getattr(
-                getattr(runtime_owner, "pet", None), "voice_monitor_ready", False
-            ) is not True
+            or not _pet_voice_monitor_ready(runtime_owner)
         ):
             raise HTTPException(409, message)
 
@@ -821,7 +824,7 @@ def create_app(settings: Settings, runtime: Runtime | None = None) -> FastAPI:
         if marked_receipt:
             owner = requested_tool_context(http_request, robot_id)
             current_tool_context(owner, robot_id, "Voice visual tool receipt missing or superseded")
-            generations = getattr(app.state.runtime, "_voice_turn_generations", None)
+            generations = _voice_turn_generations(app.state.runtime)
             if isinstance(generations, Mapping):
                 gen_val = generations.get(robot_id)
                 if type(gen_val) is int and gen_val >= 0:

@@ -776,6 +776,16 @@ def muted(device_id):
     return _lease_active() and device_id in lease_ids
 
 
+def _device_aec_telemetry(conn) -> tuple[bool, bool]:
+    """Read live configured AEC and reference-health flags; never implies A2 measurement."""
+    if conn is None:
+        return False, False
+    return (
+        getattr(conn, "device_aec_configured", False) is True,
+        getattr(conn, "device_aec_reference_healthy", False) is True,
+    )
+
+
 def duplex_available(conn) -> bool:
     """Only realtime sessions with live configured AEC and healthy reference may double-talk.
 
@@ -784,10 +794,11 @@ def duplex_available(conn) -> bool:
     closed unless the authenticated session explicitly reports both live
     configuration and healthy echo-reference telemetry alongside `realtime`.
     """
+    aec_configured, aec_reference_healthy = _device_aec_telemetry(conn)
     return (
         getattr(conn, "client_listen_mode", "") == "realtime"
-        and getattr(conn, "device_aec_configured", False) is True
-        and getattr(conn, "device_aec_reference_healthy", False) is True
+        and aec_configured
+        and aec_reference_healthy
     )
 
 
@@ -1947,18 +1958,15 @@ async def _handle_voice_readiness(request):
             "per_pet_voice_selector_wired": False,
         }
     )
+    aec_configured, aec_reference_healthy = _device_aec_telemetry(conn)
     return web.json_response({
         "device_id": device,
         "connected": connected,
         "reported_listen_mode": mode,
         "realtime_audio_path_available": connected and mode == "realtime",
         "speaking": bool(getattr(conn, "client_is_speaking", False)) if connected else False,
-        "device_aec_configured": (
-            getattr(conn, "device_aec_configured", False) is True if connected else False
-        ),
-        "device_aec_reference_healthy": (
-            getattr(conn, "device_aec_reference_healthy", False) is True if connected else False
-        ),
+        "device_aec_configured": aec_configured,
+        "device_aec_reference_healthy": aec_reference_healthy,
         "device_aec_measured": False,
         "microphone_double_talk_measured": False,
         "audible_flush_measured": False,

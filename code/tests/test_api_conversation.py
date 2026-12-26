@@ -365,12 +365,12 @@ async def test_group_sensor_talk_cannot_speak_revoked_shared_camera_context(
             return "My camera earlier mentioned something private."
 
     class Hub:
-        def interaction_timeline(self, robot_id, now, *, limit):
+        def interaction_timeline_with_room_stamp(self, robot_id, now, *, limit):
             assert robot_id in {"robot-01", "robot-02"}
             return [{
                 "channel": "camera", "kind": "proactive",
                 "trigger_kind": "touch_tap",
-            }]
+            }], None
 
     conversation = Conversation(settings, Chat(), speaker)
     conversation.multimodal = SimpleNamespace(hub=Hub())
@@ -597,14 +597,17 @@ async def test_group_context_revoke_and_regrant_during_model_cannot_speak(
         channel = "tool" if source == "vision" else "room_station"
         kind = "visual_look" if source == "vision" else "climate"
         conv.multimodal = SimpleNamespace(hub=SimpleNamespace(
-            interaction_timeline=lambda *args, **kwargs: [{
-                "channel": channel,
-                "kind": kind,
-                "content": marker,
-                "shared_not_robot_eyewitness": source == "room",
-                "identity_verified": False,
-                "source": "room_usb" if source == "room" else "xiaozhi",
-            }],
+            interaction_timeline_with_room_stamp=lambda *args, **kwargs: (
+                [{
+                    "channel": channel,
+                    "kind": kind,
+                    "content": marker,
+                    "shared_not_robot_eyewitness": source == "room",
+                    "identity_verified": False,
+                    "source": "room_usb" if source == "room" else "xiaozhi",
+                }],
+                (time.monotonic(), 0) if source == "room" else None,
+            ),
         ))
     task = asyncio.create_task(conv.run(
         ["robot-01", "robot-02"], "Discuss what you know", 2,
@@ -2818,7 +2821,7 @@ async def test_group_sensed_event_and_handling_survive_camera_opt_out(settings):
     settings.voice_vision_tools_enabled = False
 
     class MockHub:
-        def interaction_timeline(self, robot_id, now, *, limit=10):
+        def interaction_timeline_with_room_stamp(self, robot_id, now, *, limit=10):
             return [
                 {
                     "channel": "sensor",
@@ -2834,7 +2837,7 @@ async def test_group_sensed_event_and_handling_survive_camera_opt_out(settings):
                     "age_ms": 300,
                     "content": "Secret face",
                 },
-            ]
+            ], None
 
     class RecordingChat(SimulatedChat):
         def __init__(self):
@@ -2867,7 +2870,7 @@ async def test_raising_optional_live_context_cannot_mask_group_speech_cancel(set
             yield "An obsolete second sentence."
 
     class BrokenHub:
-        def interaction_timeline(self, *args, **kwargs):
+        def interaction_timeline_with_room_stamp(self, *args, **kwargs):
             raise RuntimeError("Optional RAM timeline unavailable")
 
     speaker = SimulatedSpeaker()
@@ -3816,12 +3819,12 @@ async def test_group_camera_revoked_during_late_timeline_read_blocks_model(setti
     reads = []
 
     class Hub:
-        def interaction_timeline(self, robot_id, now, *, limit):
+        def interaction_timeline_with_room_stamp(self, robot_id, now, *, limit):
             reads.append((robot_id, limit))
             if robot_id == "robot-01":
-                return []
+                return [], None
             settings.voice_vision_tools_enabled = False
-            return [{"channel": "camera", "kind": "proactive"}]
+            return [{"channel": "camera", "kind": "proactive"}], None
 
     class Chat:
         def __init__(self):

@@ -203,6 +203,12 @@ def conversation_turns(robot_ids: list[str], utterances: int | None = None) -> i
 
 
 class Conversation:
+    _in_flight_memory_reads: set[asyncio.Future] | None = None
+    _memory_read_pending: int = 0
+    _memory_read_sem: asyncio.Semaphore | None = None
+    _timed_quiet_by_robot: dict[str, tuple[float, deque[str]]] | None = None
+    _timed_quiet_corrupt: bool = False
+    _voice_turn_generations_fn = None
     stop_generation: int = 0
 
     def __init__(
@@ -379,9 +385,9 @@ class Conversation:
 
     def timed_quiet_active(self, robot_id: str, *, now_wall: float | None = None) -> bool:
         """True while this robot's timed quiet is active or persisted state is corrupt."""
-        if getattr(self, "_timed_quiet_corrupt", False):
+        if self._timed_quiet_corrupt:
             return True
-        by_robot = getattr(self, "_timed_quiet_by_robot", None)
+        by_robot = self._timed_quiet_by_robot
         if not by_robot:
             return False
         entry = by_robot.get(robot_id)
@@ -409,12 +415,12 @@ class Conversation:
         return future
 
     def has_pending_memory_reads(self) -> bool:
-        reads = getattr(self, "_in_flight_memory_reads", None)
+        reads = self._in_flight_memory_reads
         return bool(reads and any(not future.done() for future in reads))
 
     async def drain_memory_reads(self) -> None:
         while True:
-            reads = getattr(self, "_in_flight_memory_reads", None)
+            reads = self._in_flight_memory_reads
             pending = [future for future in (reads or ()) if not future.done()]
             if not pending:
                 return
@@ -424,11 +430,11 @@ class Conversation:
                     item.exception()
 
     async def _run_tracked_memory_read(self, fn, *args, **kwargs):
-        sem = getattr(self, "_memory_read_sem", None)
+        sem = self._memory_read_sem
         if sem is None:
             sem = asyncio.Semaphore(4)
             self._memory_read_sem = sem
-        pending = getattr(self, "_memory_read_pending", 0)
+        pending = self._memory_read_pending
         if pending >= 16:
             raise RuntimeError("Memory read admission capacity reached")
         self._memory_read_pending = pending + 1
@@ -956,9 +962,7 @@ class Conversation:
         )
         hub = getattr(self.multimodal, "hub", None)
         atomic_read = getattr(hub, "interaction_timeline_with_room_stamp", None)
-        read_timeline = getattr(hub, "interaction_timeline", None)
         atomic_stamp: tuple[float, int] | None = None
-        used_atomic = False
         # Optional context failure must not strand the speaker lease.
         read_mode = "missing_adapter"
         error_type: str | None = None
@@ -969,10 +973,6 @@ class Conversation:
                 raw, atomic_stamp = atomic_read(
                     robot_id, time.monotonic(), limit=read_limit,
                 )
-                used_atomic = True
-            elif callable(read_timeline):
-                read_mode = "legacy"
-                raw = read_timeline(robot_id, time.monotonic(), limit=read_limit)
             else:
                 raw = []
         except Exception as exc:
@@ -980,7 +980,7 @@ class Conversation:
             atomic_stamp = None
             error_type = type(exc).__name__
             self._last_group_media_read_status = {
-                "status": "atomic_error" if read_mode == "atomic" else "legacy_error",
+                "status": "atomic_error",
                 "error_type": error_type,
                 "count": 0,
             }
@@ -1006,19 +1006,19 @@ class Conversation:
         if not self.settings.room_station_context_enabled:
             timeline = [item for item in timeline if item.get("channel") != "room_station"]
         elif room := next((row for row in timeline if row.get("channel") == "room_station"), None):
-            stamp = getattr(hub, "admitted_room_stamp", None)
-            has_stamp_api = used_atomic or callable(stamp)
-            info = atomic_stamp if used_atomic else (stamp() if callable(stamp) else None)
-            if info is not None:
+            if atomic_stamp is not None:
                 bind_room = getattr(hub, "room_cue", None)
                 if callable(bind_room):
                     content = room.get("content")
-                    room_check = bind_room(info, content) if isinstance(content, str) else None
+                    room_check = (
+                        bind_room(atomic_stamp, content)
+                        if isinstance(content, str) else None
+                    )
                     if room_check is None:
                         # The captured snapshot is no longer current. Do not relabel it.
                         timeline = [row for row in timeline if row.get("channel") != "room_station"]
                         return timeline, None
-                received_at, conn_epoch = info
+                received_at, conn_epoch = atomic_stamp
                 room_obj = getattr(hub, "_shared_room", None)
                 received_cont = (
                     getattr(room_obj, "received_continuous_at", None)
@@ -1031,8 +1031,6 @@ class Conversation:
                     received_continuous_at=received_cont,
                     connection_epoch=conn_epoch,
                 )
-            elif not has_stamp_api:
-                consent.admit_room()
             else:
                 # Never admit unscoped room context after disconnect/regrant race.
                 timeline = [
@@ -1109,7 +1107,7 @@ class Conversation:
         consent = GroupContextConsent.capture(
             self.settings,
             has_multimodal=self.multimodal is not None,
-            voice_generations_fn=getattr(self, "_voice_turn_generations_fn", None),
+            voice_generations_fn=self._voice_turn_generations_fn,
         )
         sharing_at_start = consent.sharing_generation is not None
         memory_context_at_start = self.memory is not None and (
