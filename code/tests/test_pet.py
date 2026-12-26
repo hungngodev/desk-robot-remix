@@ -4651,7 +4651,6 @@ async def test_sht41_ambient_change_requires_fresh_distinct_samples(fleet, tmp_p
     """No guessed room weather, replayed climate frames or unqualified voice."""
     fleet.mode = "hardware"
     robot = fleet.robots[0]
-    robot.ambient_interactions_qualified = True
     robot.ambient_temp_change_centi = 200
     robot.ambient_humidity_change_centi = 800
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -4940,9 +4939,7 @@ async def test_wroom_aux_boot_epoch_resets_optional_sources_without_old_replay(
     robot.gesture_interactions_qualified = True
     robot.paw_contact_interactions_qualified = True
     robot.paw_contact_ir_raw_threshold = 20000
-    robot.ambient_interactions_qualified = True
     robot.ambient_temp_change_centi = 100
-    robot.bmp280_interactions_qualified = True
     robot.bmp280_pressure_change_pa = 200
     robot.nfc_interactions_qualified = True
     memory = MemoryStore(tmp_path, [r.id for r in fleet.robots])
@@ -8524,9 +8521,8 @@ async def test_bmp280_air_pressure_events_require_distinct_measurements_and_opt_
         for seq, pa in ((1, 100000), (2, 100700), (3, 100800)):
             await pet._observe_aux("robot-01", 19, report(seq, pa))
         assert memory.count("robot-01") == 0
-        # Configuring a threshold enables observations without the legacy qualification flag.
+        # A configured threshold enables observations from fresh, distinct samples.
         robot.bmp280_pressure_change_pa = 300
-        robot.bmp280_interactions_qualified = False
         await pet._observe_aux("robot-01", 19, report(10, 100000))
         await pet._observe_aux("robot-01", 19, report(11, 100500))
         await pet._observe_aux(

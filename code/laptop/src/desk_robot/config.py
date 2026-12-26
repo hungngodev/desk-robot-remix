@@ -163,14 +163,12 @@ class RobotConfig(BaseModel):
     paw_contact_ir_raw_threshold: int | None = Field(default=None, strict=True, ge=1000, le=250000)
     # Legacy TOML input only; admission derives from configured thresholds and live evidence.
     paw_contact_interactions_qualified: StrictBool = Field(default=False, exclude=True)
-    # Ambient change thresholds use actual SHT41 readings, never guessed room conditions.
-    ambient_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     # Legacy TOML input only; fresh PN532 scans need no measurement attestation.
     nfc_interactions_qualified: StrictBool = Field(default=False, exclude=True)
+    # Ambient change thresholds use actual SHT41 readings, never guessed room conditions.
     ambient_temp_change_centi: int | None = Field(default=None, strict=True, ge=100, le=2000)
     ambient_humidity_change_centi: int | None = Field(default=None, strict=True, ge=500, le=3000)
     # Only opt-in after observing repeatable BMP280 readings in the actual shell.
-    bmp280_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     bmp280_pressure_change_pa: int | None = Field(default=None, strict=True, ge=100, le=5000)
     gesture_interactions_qualified: StrictBool = Field(default=False, exclude=True)
     handling_tilt_threshold_deg: int = Field(default=38, strict=True, ge=25, le=75)
