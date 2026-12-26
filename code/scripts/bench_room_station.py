@@ -19,6 +19,7 @@ from desk_robot.json_strict import is_finite_number
 from desk_robot.room_station import SENSORS, STATION, UINT32, RoomObservation, RoomSerialFeed
 from desk_robot.sensor_event_contract import is_uint
 from desk_robot.serial_device import is_local_serial_path
+from desk_robot.sleep_clock import ClockStamp, continuous_monotonic_sample, is_valid_clock_sample
 
 # Twice the nominal maximum one-hour report count, independent of USB rate.
 MAX_CAPTURE_FRAMES = 7200
@@ -94,7 +95,7 @@ class _CaptureFrames:
     """Bounded, atomically validated observations for one USB epoch."""
 
     def __init__(self) -> None:
-        self.received_at: list[float] = []
+        self.received: list[ClockStamp] = []
         self.sequence: list[int] = []
         self.station_ms: list[int] = []
         self.sensor_counts = dict.fromkeys(SENSORS, 0)
@@ -110,7 +111,7 @@ class _CaptureFrames:
         _validate_observation(item)
         samples = _validated_sensor_samples(item, self.last_sensor_sample_ms)
         # No counter or acquisition baseline changes before all sensors validate.
-        self.received_at.append(item.received_at)
+        self.received.append(ClockStamp(item.received_at, item.received_continuous_at))
         self.sequence.append(item.seq)
         self.station_ms.append(item.at_ms)
         for name, sample_ms in samples.items():
@@ -125,22 +126,37 @@ class _CaptureFrames:
 class _ReceiveTiming:
     """Mac clock chronology and silence, including capture boundaries."""
 
-    def __init__(self, received_at: list[float], start: float, finished: float) -> None:
-        self.elapsed = max(0.0, finished - start)
-        self.gaps = [b - a for a, b in zip(received_at[:-1], received_at[1:], strict=True)]
-        self.leading = max(0.0, received_at[0] - start) if received_at else None
-        self.trailing = max(0.0, finished - received_at[-1]) if received_at else None
-        self.silence_windows = list(self.gaps)
-        if self.leading is not None:
-            self.silence_windows.extend((self.leading, self.trailing))
-        elif self.elapsed > 0:
-            self.silence_windows.append(self.elapsed)
-        self.consistent = (
-            start <= finished
-            and all(start <= at <= finished for at in received_at)
-            and all(b >= a for a, b in
-                    zip(received_at[:-1], received_at[1:], strict=True))
+    def __init__(
+        self, received: list[ClockStamp], start: ClockStamp, finished: ClockStamp,
+    ) -> None:
+        # Duration and rate still describe the existing awake capture window.
+        self.elapsed = (
+            max(0.0, finished.awake_s - start.awake_s)
+            if is_valid_clock_sample(start.awake_s) and is_valid_clock_sample(finished.awake_s)
+            else 0.0
         )
+        self.gaps: list[float] = []
+        self.leading: float | None = None
+        self.trailing: float | None = None
+        self.silence_windows: list[float] = []
+        self.consistent = False
+        stamps = [start, *received, finished]
+        # Timings are captured receipts. Do not re-sample a missing clock later.
+        if any(stamp.continuous_s is None for stamp in stamps):
+            return
+        intervals = []
+        for before, after in zip(stamps[:-1], stamps[1:], strict=True):
+            elapsed, reason = after.elapsed_since(before)
+            if reason is not None or elapsed is None:
+                return
+            intervals.append(elapsed)
+        self.consistent = True
+        if received:
+            self.leading, self.trailing = intervals[0], intervals[-1]
+            self.gaps = intervals[1:-1]
+            self.silence_windows = intervals
+        elif intervals[0] > 0:
+            self.silence_windows = intervals
 
     def silence_bounded(self) -> bool:
         return (
@@ -255,6 +271,14 @@ def _capture_report(
     }
 
 
+def _continuous_report_clock() -> float | None:
+    try:
+        sample, includes_suspend = continuous_monotonic_sample()
+    except OSError:
+        return None
+    return sample if includes_suspend else None
+
+
 def capture(
     port: str, *, seconds: float,
     feed_factory: Callable = RoomSerialFeed,
@@ -264,15 +288,15 @@ def capture(
     _validate_capture_args(port, seconds)
     frames = _CaptureFrames()
     reader = feed_factory(port, frames.observe)
-    start = clock()
-    deadline = start + seconds
+    start = ClockStamp(clock(), _continuous_report_clock())
+    deadline = start.awake_s + seconds
     error = None
     try:
         # One connection; no automatic reconnect that could mask USB outages.
         reader._read_port(lambda: not frames.capture_limit_exceeded and clock() < deadline)
     except Exception as exc:
         error = type(exc).__name__
-    timing = _ReceiveTiming(frames.received_at, start, clock())
+    timing = _ReceiveTiming(frames.received, start, ClockStamp(clock(), _continuous_report_clock()))
     return _capture_report(port, seconds, frames, timing, reader, error)
 
 
