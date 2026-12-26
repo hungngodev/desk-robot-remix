@@ -301,3 +301,45 @@ def test_readonly_planner_expires_room_evidence_across_suspend(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         planner._revalidate_context(app, settings, "robot-01", snapshot)
     assert exc.value.status_code == 409
+
+
+@pytest.mark.parametrize("first_gap", [3.0, 4.0, -0.25])
+def test_readonly_planner_rejects_late_or_invalid_model_clocks_then_accepts_fresh_retry(
+    settings, tokens, monkeypatch, first_gap,
+):
+    from desk_robot import api_readonly_planner as planner
+
+    settings.mode = "hardware"
+    rid = settings.robots[0].id
+    awake, continuous = 100.0, 500.0
+    replies = 0
+
+    async def reply(_history):
+        nonlocal awake, continuous, replies
+        replies += 1
+        awake += 0.125
+        continuous += first_gap if replies == 1 else 2.9375
+        return '{"tools":[{"route":"status"}]}'
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        conversation=SimpleNamespace(chat=SimpleNamespace(readonly_tool_plan=reply)),
+        multimodal=None, start=noop, close=noop,
+    )
+    monkeypatch.setattr(planner, "time", SimpleNamespace(monotonic=lambda: awake))
+    monkeypatch.setattr(planner, "continuous_monotonic", lambda: continuous)
+    headers = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+    payload = {"transcript": "What is your safety status?"}
+    with TestClient(create_app(settings, runtime=runtime), headers=headers) as client:
+        late = client.post(f"/v1/pet/{rid}/plan-readonly", json=payload)
+        fresh = client.post(f"/v1/pet/{rid}/plan-readonly", json=payload)
+    if late.status_code == 409:
+        assert late.json() == {"error": "Existing Mac language model unavailable"}
+    else:
+        assert late.status_code == 200 and late.json()["tools"] == []
+        assert late.json()["motor_authorized"] is False
+    assert fresh.status_code == 200 and replies == 2
+    assert fresh.json()["tools"] == [{"route": "status", "payload": {}}]
+    assert fresh.json()["motor_authorized"] is fresh.json()["charging_authorized"] is False
