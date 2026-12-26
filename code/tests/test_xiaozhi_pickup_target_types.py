@@ -5,6 +5,7 @@ server and its hardware dependencies during this contract regression.
 """
 import ast
 import asyncio
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -133,18 +134,18 @@ def test_real_registry_binds_desk_robot_pickup_schema_and_runtime_guards(monkeyp
 
     monkeypatch.setattr(tools_mod, "call", fake_call)
     missing = asyncio.run(item.func(object()))
-    assert missing.result == {"error": "Invalid robot tool arguments", "retried": False}
+    assert json.loads(missing.result) == {"error": "Invalid robot tool arguments", "retried": False}
 
     wrong = asyncio.run(item.func(object(), 123))
     assert wrong.action == register_mod.Action.REQLLM
-    assert wrong.result == {"error": "Invalid robot tool arguments", "retried": False}
+    assert json.loads(wrong.result) == {"error": "Invalid robot tool arguments", "retried": False}
     coin = asyncio.run(item.func(object(), "coin"))
     assert coin.action == register_mod.Action.REQLLM
-    assert coin.result == {"error": "Invalid robot tool arguments", "retried": False}
+    assert json.loads(coin.result) == {"error": "Invalid robot tool arguments", "retried": False}
     assert bridge_calls == []
 
     conn = object()
     valid = asyncio.run(item.func(conn, "key"))
     assert valid.action == register_mod.Action.REQLLM
-    assert valid.result == {"robot_id": "pet1", "id": "job1"}
+    assert json.loads(valid.result) == {"robot_id": "pet1", "id": "job1"}
     assert bridge_calls == [(conn, "pickup", {"target": "key"})]
