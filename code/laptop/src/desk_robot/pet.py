@@ -1481,7 +1481,7 @@ class PetController:
         state.personality_wait_anchor = None
         self._clear_deferred_speech(state)
         if self.multimodal is not None:
-            self.multimodal.hub.discard_video(robot_id)
+            self.multimodal.hub.begin_pet_observation(robot_id, time.monotonic())
         state.last_touch_count = None
         state.last_touch_events = None
         state.last_touch_boot_id = None
@@ -3764,7 +3764,7 @@ class PetController:
                         return not (item.get("channel") == "tool"
                                     and item.get("kind") == "memory_recall")
 
-                    atomic = getattr(hub, "interaction_timeline_with_room_stamp", None)
+                    atomic = getattr(hub, "automatic_interaction_timeline_with_room_stamp", None)
                     if callable(atomic):
                         raw, stamp = atomic(robot_id, now, limit=limit_arg, eligible=eligible)
                         if stamp is not None:

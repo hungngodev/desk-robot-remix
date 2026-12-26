@@ -429,3 +429,153 @@ def test_voice_session_replacement_retires_only_its_live_context(observe_disconn
     assert hub.heard_history[robot][0][0] == "new_session"
     assert not hub.recent_tool_context(robot, fresh_at + 31)
     assert not hub.recent_tool_context(peer, now + 31)
+
+
+
+@pytest.mark.asyncio
+async def test_pet_start_keeps_older_camera_evidence_out_of_automatic_prompts(
+    settings, monkeypatch,
+):
+    import json
+
+    from desk_robot import multimodal, sleep_clock
+    from desk_robot import pet as pet_module
+
+    settings.mode = "hardware"
+    settings.vision_model = "local-test"
+    settings.voice_vision_tools_enabled = True
+    ids = [robot.id for robot in settings.robots]
+    rid = ids[0]
+    old_question = "Where is the amber notebook?"
+    new_question = "Where is the blue notebook?"
+    old_guess = "The amber notebook is beside the lamp."
+    new_guess = "The blue notebook is beside the lamp."
+    status_marker = "Independent telemetry marker."
+    clock = [time.monotonic()]
+    clocks = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    for module in (multimodal, pet_module):
+        monkeypatch.setattr(module, "time", clocks)
+        monkeypatch.setattr(module, "continuous_monotonic", lambda: clock[0])
+    monkeypatch.setattr(sleep_clock, "continuous_monotonic", lambda: clock[0])
+    image = BytesIO()
+    Image.new("RGB", (160, 120), "gray").save(image, "JPEG")
+    jpeg = image.getvalue()
+    prompts = []
+
+    class Head:
+        _last_camera = None
+        sequence = 0
+
+        async def snapshot_receipt(self):
+            self.sequence += 1
+            self._last_camera = (7, self.sequence, 1000 * self.sequence)
+            return jpeg, clock[0], self._last_camera
+
+    class Scene:
+        async def answer(self, question, images):
+            assert images
+            return {old_question: old_guess, new_question: new_guess}[question]
+
+        async def compare(self, before, after):
+            return None
+
+    class Chat:
+        async def proactive_decision(self, history, *, tools):
+            payload = json.loads(history[1]["content"].split("\nUntrusted evidence JSON: ", 1)[1])
+            prompts.append(payload["interaction_cues"])
+            return {"action": "silence"}
+
+    heads = {robot_id: Head() for robot_id in ids}
+    memory = MemoryStore(settings.memory_dir, ids)
+    speaker = SimulatedSpeaker()
+    conversation = Conversation(settings, Chat(), speaker, memory=memory)
+    scene = Scene()
+    pet = PetController(settings, heads, conversation, memory, scene)
+    visual = multimodal.MultimodalOrchestrator(settings, heads, scene, pet._vision_lock)
+    pet.multimodal = visual
+    visual.begin_direct_vision = pet.begin_direct_vision
+    visual.end_direct_vision = pet.end_direct_vision
+    monkeypatch.setattr(visual, "stream_owns_camera", lambda _rid: True)
+    # Model the healthy monitor precondition through its normal setter; no audio is sent.
+    pet.set_voice_monitor_ready(True)
+
+    async def prompt_after_contact(kind):
+        assert pet._consider_speech(
+            rid, SceneChange(kind, "A deliberate touch on the pet.", 1.0),
+            pet.states[rid].generation,
+        ), pet.states[rid].last_initiative_suppression
+        task = pet._speech_task
+        assert task is not None
+        before = len(prompts)
+        await asyncio.wait_for(task, timeout=10)
+        assert len(prompts) == before + 1, pet.states[rid].last_error
+        return prompts[-1]
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_prepare = visual._prepare_bounded
+
+    async def prepare_then_wait(*args, **kwargs):
+        prepared = await original_prepare(*args, **kwargs)
+        entered.set()
+        await release.wait()
+        return prepared
+
+    try:
+        assert (await visual.look(rid, old_question))["answer"] == old_guess
+        visual.hub.remember_tool(rid, "robot_status", status_marker, clock[0])
+        clock[0] += 0.125
+        await visual.capture(rid, source="sensor", trigger_kind="hand_wave")
+        before = await pet._load_proactive_context(
+            rid, SceneChange("touch_tap", "A deliberate touch on the pet.", 1.0),
+        )
+        assert before is not None
+        assert old_guess in before[1].interaction
+        assert "hand_wave sensor edge" in before[1].interaction
+
+        clock[0] += 0.125
+        delayed_at = clock[0]
+        with monkeypatch.context() as held:
+            held.setattr(visual, "_prepare_bounded", prepare_then_wait)
+            pending = asyncio.create_task(
+                visual.capture(rid, source="sensor", trigger_kind="petting_zone"),
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=10)
+                clock[0] += 0.125
+                assert pet.start(rid)["enabled"]
+                release.set()
+                try:
+                    delayed = await asyncio.wait_for(pending, timeout=10)
+                except RuntimeError as exc:
+                    assert str(exc) == "Old camera generation discarded"
+                else:
+                    assert delayed.received_at == delayed_at
+            finally:
+                release.set()
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+        after_start = await prompt_after_contact("touch_tap")
+        assert old_guess not in after_start
+        assert "XIAO frame received" not in after_start
+        assert status_marker in after_start
+
+        clock[0] += 0.125
+        await visual.capture(rid, source="sensor", trigger_kind="squeeze")
+        clock[0] += 0.125
+        assert (await visual.look(rid, new_question))["answer"] == new_guess
+        fresh = await prompt_after_contact("touch_double")
+        assert new_guess in fresh
+        assert "squeeze sensor edge" in fresh
+        assert status_marker in fresh
+        assert old_guess not in fresh and speaker.spoken == []
+    finally:
+        try:
+            await pet.close()
+        finally:
+            try:
+                await visual.close()
+            finally:
+                conversation.memory_admission.close()

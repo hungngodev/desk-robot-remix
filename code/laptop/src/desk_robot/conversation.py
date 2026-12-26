@@ -932,7 +932,8 @@ class Conversation:
         return self._group_media_timeline_with_room_check(robot_id, remaining, consent)[0]
 
     def _group_media_timeline_with_room_check(
-        self, robot_id: str, remaining: int, consent: GroupContextConsent,
+        self, robot_id: str, remaining: int, consent: GroupContextConsent, *,
+        origin: str = "operator",
     ) -> tuple[list[dict], Callable[[], bool] | None]:
         if self.multimodal is None or not remaining:
             return [], None
@@ -940,7 +941,11 @@ class Conversation:
             self.settings.mode != "hardware" or self.settings.voice_vision_tools_enabled
         )
         hub = getattr(self.multimodal, "hub", None)
-        atomic_read = getattr(hub, "interaction_timeline_with_room_stamp", None)
+        read_name = (
+            "automatic_interaction_timeline_with_room_stamp" if origin == "autonomous_social"
+            else "interaction_timeline_with_room_stamp"
+        )
+        atomic_read = getattr(hub, read_name, None)
         atomic_stamp: tuple[float, int] | None = None
         # Optional context failure must not strand the speaker lease.
         read_mode = "missing_adapter"
@@ -1019,7 +1024,7 @@ class Conversation:
 
     def _group_live_cues(
         self, robot_id: str, consent: GroupContextConsent, *, sharing_at_start: bool,
-        room_checks: list[Callable[[], bool]],
+        room_checks: list[Callable[[], bool]], origin: str = "operator",
     ) -> str:
         # This snapshot changes between turns; no new evidence owner is needed.
         if (not self.settings.fleet_text_sharing_enabled
@@ -1032,7 +1037,7 @@ class Conversation:
         )
         activity.extend(host_stop_timeline(self, robot_id))
         timeline, room_check = self._group_media_timeline_with_room_check(
-            robot_id, max(0, 10 - len(activity)), consent,
+            robot_id, max(0, 10 - len(activity)), consent, origin=origin,
         )
         timeline.extend(activity)
         # The group owner has no verified turn-bound receipt for orphaned recalls.
@@ -1379,7 +1384,7 @@ class Conversation:
                                 ]
                                 latest_cues = self._group_live_cues(
                                     robot.id, consent, sharing_at_start=sharing_at_start,
-                                    room_checks=room_checks,
+                                    room_checks=room_checks, origin=origin,
                                 )
                                 if not consent_still_valid():
                                     raise RuntimeError("Group conversation consent revoked")

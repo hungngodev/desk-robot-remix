@@ -162,10 +162,11 @@ async def observe_camera_loop(
     """
     state = host.states[robot_id]
 
-    def frame_watermark() -> float:
-        # A cached frame retired by quiet cannot wake the observer again.
+    def frame_watermark(camera_after: float) -> float:
+        # A cached frame retired by quiet or from before startup cannot wake the observer.
         last = state.last_scene_frame_at
-        return state.quiet_changed_at if last is None else max(last, state.quiet_changed_at)
+        cutoff = max(state.quiet_changed_at, camera_after)
+        return cutoff if last is None else max(last, cutoff)
 
     while state.enabled and state.generation == generation and not host._closed:
         try:
@@ -209,11 +210,12 @@ async def observe_camera_loop(
             )
             candidates: list[CameraFrameCandidate] = []
             mm = get_multimodal()
+            camera_after = mm.hub.pet_camera_after(robot_id) if mm is not None else float("-inf")
             if mm is not None:
                 hub = mm.hub
                 # Camera captures have exactly one per-robot source owner,
                 # already identity checked and chronologically ordered.
-                after = frame_watermark()
+                after = frame_watermark(camera_after)
                 candidates = [
                     mm.extract_frame(frame)
                     for frame in tuple(hub.frames[robot_id])
@@ -291,8 +293,9 @@ async def observe_camera_loop(
                 if not host._camera_generation_current(robot_id, hub_generation):
                     state.stale_camera_events += 1
                     break
-                if (state.last_scene_frame_at is not None
-                        and received <= state.last_scene_frame_at):
+                if (received <= camera_after
+                        or (state.last_scene_frame_at is not None
+                            and received <= state.last_scene_frame_at)):
                     continue
                 state.last_scene_frame_at = received
                 if preemption_epoch != host._vision_preemption_epoch:
@@ -560,7 +563,7 @@ async def observe_camera_loop(
                     and wait_mm.stream_owns_camera is not None
                     and wait_mm.stream_owns_camera(robot_id)):
                 await wait_mm.wait_for_proactive_frame(
-                    robot_id, frame_watermark(), timeout_s=host.interval,
+                    robot_id, frame_watermark(camera_after), timeout_s=host.interval,
                 )
             else:
                 await asyncio.sleep(host.interval)

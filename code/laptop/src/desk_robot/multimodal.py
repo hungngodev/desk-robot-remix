@@ -243,6 +243,7 @@ class CameraFrameHub:
         # A captured JPEG may be resizing on a worker while a newer frame,
         # pause, or reconnect supersedes it. Only its owner can publish it.
         self._generation = {robot: 0 for robot in robot_ids}
+        self._pet_camera_after = {robot: -math.inf for robot in robot_ids}
         self.previous_gray: dict[str, bytes] = {}
         self.changed_streak = {robot: 0 for robot in robot_ids}
         # Provenance-tagged VAD/touch/gesture hints travel alongside visual
@@ -486,6 +487,47 @@ class CameraFrameHub:
                 return timeline, None
             return timeline, stamp
         return timeline, None
+
+    def begin_pet_observation(self, robot_id: str, started_at: float) -> None:
+        """Start optional camera observation without retiring a direct question."""
+        self._check(robot_id)
+        if not is_valid_clock_sample(started_at):
+            raise ValueError("Invalid pet observation start clock")
+        self._pet_camera_after[robot_id] = max(self._pet_camera_after[robot_id], started_at)
+
+    def pet_camera_after(self, robot_id: str) -> float:
+        self._check(robot_id)
+        return self._pet_camera_after[robot_id]
+
+    def automatic_interaction_timeline_with_room_stamp(
+        self, robot_id: str, now: float, *, limit: int = 10,
+        eligible: Callable[[dict], bool] | None = None,
+    ) -> tuple[list[dict], tuple[float, int] | None]:
+        cutoff = self.pet_camera_after(robot_id)
+        if cutoff == -math.inf:
+            return self.interaction_timeline_with_room_stamp(
+                robot_id, now, limit=limit, eligible=eligible,
+            )
+
+        def current(item: dict) -> bool:
+            if eligible is not None and not eligible(item):
+                return False
+            channel, kind = item.get("channel"), item.get("kind")
+            stamp = item.get("source_at")
+            if channel == "tool" and kind == "visual_look":
+                if not is_valid_clock_sample(stamp):
+                    return False
+                if item.get("content") != "observation_unavailable":
+                    stamp = self.tool_metadata[robot_id].get(
+                        (kind, stamp), {},
+                    ).get("_oldest_camera_frame_at")
+            elif channel != "camera":
+                return True
+            return is_valid_clock_sample(stamp) and stamp > cutoff
+
+        return self.interaction_timeline_with_room_stamp(
+            robot_id, now, limit=limit, eligible=current,
+        )
 
     def _check(self, robot_id: str) -> None:
         if type(robot_id) is not str or robot_id not in self.robots:
@@ -858,6 +900,7 @@ class CameraFrameHub:
         fuel_age_s: float | None = None,
         received_continuous_at: float | None = None,
         without_fuel: str = "",
+        oldest_camera_frame_at: float | None = None,
     ) -> None:
         """Accept only completed current-turn read-only tool interpretations.
 
@@ -895,6 +938,11 @@ class CameraFrameHub:
         # latest-only slot and reject every subsequent genuine tool result.
         if received_at > time.monotonic() + 1:
             raise ValueError("Future read-only tool receipt clock")
+        if oldest_camera_frame_at is not None and (
+            kind != "visual_look" or not is_valid_clock_sample(oldest_camera_frame_at)
+            or oldest_camera_frame_at > received_at
+        ):
+            raise ValueError("Invalid visual receipt frame clock")
         cleaned = " ".join(summary.split())[:160]
         if cleaned:
             # Repeated status queries are not independent events: keep one
@@ -916,6 +964,8 @@ class CameraFrameHub:
                 if key not in live_keys:
                     del metadata[key]
             item_meta: dict[str, object] = {}
+            if oldest_camera_frame_at is not None:
+                item_meta["_oldest_camera_frame_at"] = oldest_camera_frame_at
             if question is not None:
                 cleaned_q = " ".join(question.split())[:160]
                 if cleaned_q:
@@ -955,6 +1005,7 @@ class CameraFrameHub:
             if not without_fuel:
                 return None
             summary, age = without_fuel, elapsed
+        meta.pop("_oldest_camera_frame_at", None)
         return summary, round(1000 * age), meta
 
     def fuel_cue(
@@ -3135,6 +3186,7 @@ class MultimodalOrchestrator:
             robot_id, "visual_look",
             "observation_unavailable" if answer == "I can't tell from my camera right now."
             else answer, completed_at,
+            oldest_camera_frame_at=min(frame.received_at for frame in chosen),
             question=question,
             camera_consent_generation=camera_consent_generation,
             voice_turn_generation=voice_turn_generation,
