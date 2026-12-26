@@ -52,6 +52,38 @@ async def _bounded_monitor_stop(coro, *, on_task=None) -> None:
 
 
 class Runtime:
+    _camera_permission_tasks: set[asyncio.Task] | tuple[asyncio.Task, ...] = ()
+    _close_task: asyncio.Task | None = None
+    _closed: bool = False
+    _closed_owners: set[str] | None = None
+    _drain_operator_memory_mutations = None
+    _fatal_service_error: BaseException | None = None
+    _has_pending_memory_mutations = None
+    _last_room_context_error_log_at: float | None = None
+    _last_voice_turn_generations: dict[str, int] | None = None
+    _room_connection_epoch: int = 0
+    _room_context_outage_active: bool = False
+    _room_stop: asyncio.Event | None = None
+    _room_task: asyncio.Task | None = None
+    _shutdown_step_tasks: dict[str, asyncio.Task] | None = None
+    _unsettled_memory_drain: asyncio.Task | None = None
+    _unsettled_native_stops: set[asyncio.Task] | None = None
+    _voice_deferred_dispatch_task: asyncio.Task | None = None
+    _voice_edge_generation: int = 0
+    _voice_gap_generations: dict[str, int] | None = None
+    _voice_speech_active: set[str] | None = None
+    _voice_stop_attempt: int = 0
+    _voice_stop_unconfirmed: bool = False
+    _voice_turn_generations: dict[str, int] | None = None
+    attention: AttentionLedger | None = None
+    conversation: Conversation | None = None
+    coordinator: Coordinator | None = None
+    memory_admission: MemoryAdmissionController | None = None
+    multimodal: MultimodalOrchestrator | None = None
+    room_context_failures: int = 0
+    spatial: SpatialRuntime | None = None
+    tool_scheduler: AsyncToolScheduler | None = None
+
     @classmethod
     async def create(cls, settings: Settings) -> Runtime:
         """Initialize durable memory off-loop before constructing async owners."""
@@ -131,7 +163,7 @@ class Runtime:
         self.conversation.host_stop_state = self.coordinator.host_stop_state
         self.conversation.attention = self.attention
         self.conversation._voice_turn_generations_fn = (
-            lambda: getattr(self, "_voice_turn_generations", None)
+            lambda: self._voice_turn_generations
         )
         self.pet = PetController(
             settings, heads, self.conversation, self.memory, scene,
@@ -148,7 +180,7 @@ class Runtime:
         self.pet.coordinator_jobs = self.coordinator.jobs
         self.pet.host_stop_state = self.coordinator.host_stop_state
         self.pet._voice_turn_generations_fn = (
-            lambda: getattr(self, "_voice_turn_generations", None)
+            lambda: self._voice_turn_generations
         )
         self.pet.attention = self.attention
         self.multimodal: MultimodalOrchestrator | None = None
@@ -208,15 +240,15 @@ class Runtime:
         if (not self._closed and self.settings.room_station_context_enabled
                 and self.multimodal is not None):
             if epoch is None:
-                epoch = getattr(self, "_room_connection_epoch", 0)
-            if epoch != getattr(self, "_room_connection_epoch", 0):
+                epoch = self._room_connection_epoch
+            if epoch != self._room_connection_epoch:
                 return
             if (grant_generation is not None and grant_generation !=
                     getattr(self.settings, "room_station_consent_generation", None)):
                 return
             hub = self.multimodal.hub
             stamp = getattr(hub, "admitted_room_stamp", None)
-            recovering = getattr(self, "_room_context_outage_active", False) and callable(stamp)
+            recovering = self._room_context_outage_active and callable(stamp)
             previous = stamp() if recovering else None
             hub.remember_room(observation, epoch=epoch, grant_generation=grant_generation)
             if recovering:
@@ -240,10 +272,10 @@ class Runtime:
                     self._last_room_context_error_log_at = None
 
     def _record_room_context_failure(self, exc: Exception) -> None:
-        self.room_context_failures = getattr(self, "room_context_failures", 0) + 1
+        self.room_context_failures += 1
         now = time.monotonic()
-        last_log = getattr(self, "_last_room_context_error_log_at", None)
-        new_outage = not getattr(self, "_room_context_outage_active", False)
+        last_log = self._last_room_context_error_log_at
+        new_outage = not self._room_context_outage_active
         self._room_context_outage_active = True
         if new_outage or last_log is None or now - last_log >= 10.0:
             self._last_room_context_error_log_at = now
@@ -256,10 +288,10 @@ class Runtime:
     def _on_room_disconnect(self) -> None:
         """Invalidate pending and cached room state when USB disconnects."""
         with self._room_dispatch_lock:
-            self._room_connection_epoch = getattr(self, "_room_connection_epoch", 0) + 1
+            self._room_connection_epoch += 1
             epoch = self._room_connection_epoch
             self._room_dispatch_pending = None
-        multimodal = getattr(self, "multimodal", None)
+        multimodal = self.multimodal
         hub = getattr(multimodal, "hub", None)
         if hub is not None and hasattr(hub, "invalidate_room"):
             try:
@@ -282,7 +314,7 @@ class Runtime:
             queued = self._room_dispatch_pending
             self._room_dispatch_pending = None
             self._room_dispatch_enqueued = False
-            current_conn_epoch = getattr(self, "_room_connection_epoch", 0)
+            current_conn_epoch = self._room_connection_epoch
         if queued is not None:
             if len(queued) == 4:
                 observation, grant_generation, granted_at_queue, conn_epoch = queued
@@ -318,7 +350,7 @@ class Runtime:
             )
             if not granted or type(grant_after) is not int or grant_before != grant_after:
                 return None
-            conn_epoch = getattr(self, "_room_connection_epoch", 0)
+            conn_epoch = self._room_connection_epoch
             if type(conn_epoch) is not int:
                 return None
             return (grant_after, conn_epoch)
@@ -350,7 +382,7 @@ class Runtime:
             if not granted or grant_before != grant_after:
                 self._room_dispatch_pending = None
                 return
-            conn_epoch = getattr(self, "_room_connection_epoch", 0)
+            conn_epoch = self._room_connection_epoch
             acq_gen = getattr(observation, "acquisition_consent_generation", None)
             acq_epoch = getattr(observation, "acquisition_connection_epoch", None)
             if (acq_gen is not None and acq_gen != grant_after) or (
@@ -373,14 +405,14 @@ class Runtime:
                 raise
 
     def _on_dock_inhibit_changed(self, robot_id: str, inhibited: bool) -> None:
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
-        setter = getattr(getattr(self, "coordinator", None), "set_dock_charge_inhibition", None)
+        setter = getattr(self.coordinator, "set_dock_charge_inhibition", None)
         if callable(setter):
             setter(robot_id, inhibited)
 
     def _camera_permission_revoked(self, _settings) -> None:
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         self.pet.cancel_active_vision()
         for robot_id, head in self.coordinator.heads.items():
@@ -408,7 +440,7 @@ class Runtime:
             task.add_done_callback(completed)
 
     async def _close_device_camera_permissions(self) -> None:
-        pending = tuple(getattr(self, "_camera_permission_tasks", ()))
+        pending = tuple(self._camera_permission_tasks)
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         calls = []
@@ -427,10 +459,10 @@ class Runtime:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _on_low_battery_dock(self, robot_id: str, initial_low: bool) -> None:
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         requester = getattr(
-            getattr(self, "coordinator", None),
+            self.coordinator,
             "request_autonomous_low_battery_dock",
             None,
         )
@@ -439,7 +471,7 @@ class Runtime:
 
     async def start(self):
         """Bridge Xiaozhi's real voice interruption into Mac speech cancellation."""
-        if getattr(self, "_closed", False):
+        if self._closed:
             raise RuntimeError("Closed runtime cannot restart voice listeners")
         if self.settings.mode != "hardware" or self._voice_task is not None:
             return
@@ -502,7 +534,7 @@ class Runtime:
             )
         if not any(robot.device_id for robot in self.settings.robots):
             return
-        sync_voice = getattr(getattr(self, "coordinator", None), "set_voice_state", None)
+        sync_voice = getattr(self.coordinator, "set_voice_state", None)
         if callable(sync_voice):
             sync_voice(monitor_enforced=True, monitor_ready=False, voice_stop_unconfirmed=False)
         self.voice_events = VoiceEventListener(
@@ -534,7 +566,7 @@ class Runtime:
 
 
     def _clear_ephemeral_heard(self, robot_id: str | None = None) -> None:
-        hub = getattr(getattr(self, "multimodal", None), "hub", None)
+        hub = getattr(self.multimodal, "hub", None)
         if hub is None:
             return
         history = getattr(hub, "heard_history", None)
@@ -554,14 +586,14 @@ class Runtime:
         The voice listener calls this before awaiting a slow human speaker
         STOP. It is not a Mac turn counter, motor grant or tool execution.
         """
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         self._voice_turn_generations = (
             None if generations is None else dict(generations)
         )
         if generations is not None:
-            previous = getattr(self, "_last_voice_turn_generations", {})
-            visual = getattr(self, "multimodal", None)
+            previous = self._last_voice_turn_generations or {}
+            visual = self.multimodal
             retire = getattr(visual, "retire_superseded_looks", None)
             if callable(retire):
                 retire(generations)
@@ -580,8 +612,8 @@ class Runtime:
 
     def _recovered_voice_starts(self, active: frozenset[str]) -> set[str]:
         """Distinguish a missed turn from the same VAD lease after a replay gap."""
-        prior = getattr(self, "_voice_gap_generations", None)
-        current = getattr(self, "_voice_turn_generations", None)
+        prior = self._voice_gap_generations
+        current = self._voice_turn_generations
         if prior is None or current is None:
             return set()
         self._voice_gap_generations = None
@@ -593,7 +625,7 @@ class Runtime:
 
     def _begin_voice_stop(self) -> int:
         """Keep a separate pending STOP receipt while cameras mark human VAD."""
-        attempt = getattr(self, "_voice_stop_attempt", 0) + 1
+        attempt = self._voice_stop_attempt + 1
         self._voice_stop_attempt = attempt
         # Set before any await so cancellation and newer callbacks fail closed.
         self._voice_stop_unconfirmed = True
@@ -601,7 +633,7 @@ class Runtime:
 
     def _confirm_voice_stop(self, attempt: int) -> None:
         # A slower older STOP cannot clear a newer unresolved preemption.
-        if getattr(self, "_voice_stop_attempt", None) == attempt:
+        if self._voice_stop_attempt == attempt:
             self._voice_stop_unconfirmed = False
 
     async def _preempt_audio_floor(self) -> None:
@@ -626,22 +658,22 @@ class Runtime:
         It must be dispatched alongside the urgent speaker stop, never
         serially behind a slow audio or camera task.
         """
-        coordinator = getattr(self, "coordinator", None)
+        coordinator = self.coordinator
         stop = getattr(coordinator, "stop_active_exploration", None)
         if callable(stop):
             await stop()
 
     async def _on_voice_snapshot(self, active: frozenset[str]) -> None:
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
-        visual = getattr(self, "multimodal", None)
+        visual = self.multimodal
         if visual is None:
-            if getattr(self, "_voice_stop_unconfirmed", False):
+            if self._voice_stop_unconfirmed:
                 raise RuntimeError("Unconfirmed speaker STOP without voice owner")
             return
         # The authenticated snapshot describes the server state before
         # asynchronous decoder STOP. Later live VAD edges supersede it.
-        voice_edges_at_snapshot = getattr(self, "_voice_edge_generation", 0)
+        voice_edges_at_snapshot = self._voice_edge_generation
         # A start may be missing from the replay ring after reconnect.
         # Active VAD from the authenticated server is enough to stop any
         # currently playing unsolicited or group speech before reconciliation.
@@ -671,9 +703,9 @@ class Runtime:
         # Camera preparation already set voice_until=inf on a failed STOP.
         # A matching retry snapshot must still retry the unresolved speaker
         # abort instead of publishing a healthy monitor and cursor.
-        retry_unconfirmed_stop = getattr(self, "_voice_stop_unconfirmed", False)
+        retry_unconfirmed_stop = self._voice_stop_unconfirmed
         if missing_starts or retry_unconfirmed_stop:
-            attention = getattr(self, "attention", None)
+            attention = self.attention
             if attention is not None:
                 for robot_id in missing_starts:
                     attention.human_started(robot_id, time.monotonic())
@@ -697,10 +729,10 @@ class Runtime:
             # A recovered VAD snapshot can be the FIRST evidence of a
             # speaking human. Both speech and roaming stop concurrently.
             stop_attempt = self._begin_voice_stop()
-            sync_voice = getattr(getattr(self, "coordinator", None), "set_voice_state", None)
+            sync_voice = getattr(self.coordinator, "set_voice_state", None)
             if callable(sync_voice):
                 sync_voice(
-                    active_robots=set(active) | set(getattr(self, "_voice_speech_active", ())),
+                    active_robots=set(active) | set(self._voice_speech_active or ()),
                     voice_stop_unconfirmed=True,
                 )
             outcomes = await asyncio.gather(
@@ -718,9 +750,9 @@ class Runtime:
                 preempt_error = failures[0]
             else:
                 self._confirm_voice_stop(stop_attempt)
-            if getattr(self, "_closed", False):
+            if self._closed:
                 return
-            if getattr(self, "_voice_edge_generation", 0) != voice_edges_at_snapshot:
+            if self._voice_edge_generation != voice_edges_at_snapshot:
                 # A newer start/end supersedes the entire recovered snapshot.
                 # Do not rearm its camera, release a newer human speech floor,
                 # or resurrect an already ended VAD via stale reconciliation.
@@ -742,7 +774,7 @@ class Runtime:
         # A lost speech_end must stop that head's optional 1 FPS sampler,
         # not just clear the speaker lease in the hub.
         for robot_id in sorted(missing_ends):
-            attention = getattr(self, "attention", None)
+            attention = self.attention
             if attention is not None:
                 attention.human_ended(robot_id, time.monotonic())
             visual.voice_ended(robot_id)
@@ -753,7 +785,7 @@ class Runtime:
         recovering = getattr(visual, "_reconnect_needs_sampler", None)
         if (recovering and getattr(self.pet, "voice_monitor_ready", False)
                 and preempt_error is None
-                and not getattr(self, "_voice_stop_unconfirmed", False)):
+                and not self._voice_stop_unconfirmed):
             read_epoch = getattr(visual, "prepared_turn_epoch", None)
             for robot_id in sorted(active & recovering):
                 if robot_id not in missing_starts and robot_id not in prepared_epochs:
@@ -770,30 +802,30 @@ class Runtime:
         self._voice_speech_active = set(active)
         if active:
             self._cancel_deferred_voice_dispatch()
-        coord = getattr(self, "coordinator", None)
+        coord = self.coordinator
         sync_voice = getattr(coord, "set_voice_state", None)
         if callable(sync_voice):
             sync_voice(
                 active_robots=self._voice_speech_active,
-                voice_stop_unconfirmed=getattr(self, "_voice_stop_unconfirmed", False),
+                voice_stop_unconfirmed=self._voice_stop_unconfirmed,
             )
         if preempt_error is not None:
             raise preempt_error
         if (
             not self._voice_speech_active
-            and not getattr(self, "_voice_stop_unconfirmed", False)
+            and not self._voice_stop_unconfirmed
         ):
             await self._schedule_deferred_voice_dispatch()
 
     async def _on_voice_monitor_ready(self, ready: bool) -> None:
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         # Re-enable spontaneous voice only after a successful authenticated
         # event-stream bootstrap or ordered poll, never on a guessed timeout.
-        coord = getattr(self, "coordinator", None)
+        coord = self.coordinator
         sync_voice = getattr(coord, "set_voice_state", None)
         if ready:
-            if getattr(self, "_voice_stop_unconfirmed", False):
+            if self._voice_stop_unconfirmed:
                 raise RuntimeError("Voice monitor recovery requires confirmed STOP")
             self.pet.set_voice_monitor_ready(True)
             if callable(sync_voice):
@@ -802,7 +834,7 @@ class Runtime:
                     monitor_ready=True,
                     voice_stop_unconfirmed=False,
                 )
-            if not getattr(self, "_voice_speech_active", ()):
+            if not self._voice_speech_active:
                 await self._schedule_deferred_voice_dispatch()
             return
         # A dead VAD monitor cannot certify a current signed tool turn.
@@ -818,7 +850,7 @@ class Runtime:
             await self._stop_autonomous_roaming_for_voice()
 
     async def _on_voice_global(self, reason: str) -> None:
-        if getattr(self, "_closed", False):
+        if self._closed:
             return  # Shutdown owns the final physical STOP and teardown.
         if reason not in ("gap", "reset", "stream_unavailable"):
             raise ValueError("Unsupported global voice transport fault")
@@ -827,15 +859,15 @@ class Runtime:
         # retires the server epoch even when numeric generations coincide.
         if reason == "reset":
             self._voice_gap_generations = {}
-        elif reason == "gap" and getattr(self, "_voice_gap_generations", None) is None:
+        elif reason == "gap" and self._voice_gap_generations is None:
             self._voice_gap_generations = dict(
-                getattr(self, "_last_voice_turn_generations", {})
+                self._last_voice_turn_generations or {}
             )
         self._cancel_deferred_voice_dispatch()
         self._voice_turn_generations = None
         self._clear_ephemeral_heard()
         stop_attempt = self._begin_voice_stop()
-        coord = getattr(self, "coordinator", None)
+        coord = self.coordinator
         sync_voice = getattr(coord, "set_voice_state", None)
         if callable(sync_voice):
             sync_voice(
@@ -850,7 +882,7 @@ class Runtime:
             self.pet.set_voice_monitor_ready(False)
         except Exception as exc:
             failures.append(exc)
-        visual = getattr(self, "multimodal", None)
+        visual = self.multimodal
         invalidate = getattr(visual, "voice_transport_unavailable", None)
         if callable(invalidate):
             try:
@@ -889,27 +921,27 @@ class Runtime:
     async def _on_voice_interrupt(
         self, robot_id: str, kind: str, event: object | None = None,
     ) -> None:
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         if robot_id not in {robot.id for robot in self.settings.robots}:
             raise KeyError(f"Unknown voice source: {robot_id}")
         # The listener validated this real VAD edge. Fence any earlier
         # asynchronously recovering server snapshot before changing leases.
-        self._voice_edge_generation = getattr(self, "_voice_edge_generation", 0) + 1
+        self._voice_edge_generation += 1
         source_turn_gen = getattr(event, "voice_turn_generation", None)
         if not isinstance(source_turn_gen, int) or isinstance(source_turn_gen, bool):
             source_turn_gen = None
         bridge_session_id = getattr(event, "bridge_session_id", None)
         if not isinstance(bridge_session_id, str) or not bridge_session_id:
             bridge_session_id = None
-        attention = getattr(self, "attention", None)
-        speech_active = getattr(self, "_voice_speech_active", None)
+        attention = self.attention
+        speech_active = self._voice_speech_active
         if speech_active is None:
             speech_active = set()
             self._voice_speech_active = speech_active
-        coord = getattr(self, "coordinator", None)
+        coord = self.coordinator
         sync_voice = getattr(coord, "set_voice_state", None)
-        visual = getattr(self, "multimodal", None)
+        visual = self.multimodal
         reports: list[BaseException] = []
         critical_failed = False
 
@@ -950,7 +982,7 @@ class Runtime:
             raise_failures()
             if (
                 not speech_active
-                and not getattr(self, "_voice_stop_unconfirmed", False)
+                and not self._voice_stop_unconfirmed
             ):
                 await self._schedule_deferred_voice_dispatch()
             return
@@ -1006,7 +1038,7 @@ class Runtime:
                 self._confirm_voice_stop(stop_attempt)
         # Authenticated camera work can proceed after an audio or optional
         # attention failure, never after a failed critical turn fence/shutdown.
-        if (visual is not None and not critical_failed and not getattr(self, "_closed", False)
+        if (visual is not None and not critical_failed and not self._closed
                 and kind in ("speech_start", "normal", "group")):
             with report():
                 if type(prepared_epoch) is int:
@@ -1022,18 +1054,18 @@ class Runtime:
         raise_failures(failures)
 
     def _cancel_deferred_voice_dispatch(self) -> None:
-        task = getattr(self, "_voice_deferred_dispatch_task", None)
+        task = self._voice_deferred_dispatch_task
         if task is not None and not task.done():
             task.cancel()
 
     async def _schedule_deferred_voice_dispatch(self) -> None:
         if (
-            getattr(self, "_closed", False)
-            or getattr(self, "_voice_speech_active", ())
-            or getattr(self, "_voice_stop_unconfirmed", False)
+            self._closed
+            or self._voice_speech_active
+            or self._voice_stop_unconfirmed
         ):
             return
-        coord = getattr(self, "coordinator", None)
+        coord = self.coordinator
         schedule = getattr(coord, "schedule_deferred_dispatch", None)
         if callable(schedule):
             schedule()
@@ -1042,17 +1074,17 @@ class Runtime:
         dispatch = getattr(coord, "dispatch_next_deferred", None)
         if not callable(dispatch):
             return
-        existing = getattr(self, "_voice_deferred_dispatch_task", None)
+        existing = self._voice_deferred_dispatch_task
         if existing is not None and not existing.done():
             return
-        edge_gen = getattr(self, "_voice_edge_generation", 0)
+        edge_gen = self._voice_edge_generation
 
         async def _run() -> None:
             if (
-                getattr(self, "_closed", False)
-                or getattr(self, "_voice_edge_generation", 0) != edge_gen
-                or getattr(self, "_voice_speech_active", ())
-                or getattr(self, "_voice_stop_unconfirmed", False)
+                self._closed
+                or self._voice_edge_generation != edge_gen
+                or self._voice_speech_active
+                or self._voice_stop_unconfirmed
             ):
                 return
             await dispatch()
@@ -1068,12 +1100,12 @@ class Runtime:
         stops = self.__dict__.setdefault("_unsettled_native_stops", set())
         stops.add(task)
         task.add_done_callback(stops.discard)
-        track_conv = getattr(getattr(self, "conversation", None), "_track_speaker_abort", None)
+        track_conv = getattr(self.conversation, "_track_speaker_abort", None)
         if callable(track_conv):
             track_conv(task)
 
     def _has_unsettled_native_stop(self) -> bool:
-        stops = getattr(self, "_unsettled_native_stops", None)
+        stops = self._unsettled_native_stops
         return bool(stops and any(not task.done() for task in stops))
 
     def _start_native_monitor_stop(self, stop_fn, robot) -> asyncio.Task:
@@ -1083,9 +1115,9 @@ class Runtime:
 
     def _on_optional_room_service_done(self, task: asyncio.Task) -> None:
         """Invalidate optional room state on permanent exit without stopping pets."""
-        if getattr(self, "_room_task", None) is task:
+        if self._room_task is task:
             self._room_task = None
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         cause = None if task.cancelled() else task.exception()
         self._on_room_disconnect()
@@ -1104,7 +1136,7 @@ class Runtime:
 
     def _on_service_done(self, label: str, task: asyncio.Task) -> None:
         """An unexpected permanent service exit closes every runtime owner."""
-        if getattr(self, "_closed", False):
+        if self._closed:
             return  # Normal shutdown collects the existing task itself.
         cause = None if task.cancelled() else task.exception()
         failure = RuntimeError(f"{label} stopped unexpectedly")
@@ -1132,8 +1164,8 @@ class Runtime:
         self._closed = True
         self._voice_turn_generations = None
         self._clear_ephemeral_heard()
-        task = getattr(self, "_close_task", None)
-        fatal = getattr(self, "_fatal_service_error", None)
+        task = self._close_task
+        fatal = self._fatal_service_error
         retry_failed_fatal = (
             task is not None
             and task.done()
@@ -1169,15 +1201,15 @@ class Runtime:
                     )
             raise
         except Exception as error:
-            fatal = getattr(self, "_fatal_service_error", None)
+            fatal = self._fatal_service_error
             if fatal is not None:
                 raise fatal from error
             raise
         finally:
             if (task.done() and self._close_task is task
-                    and getattr(self, "_fatal_service_error", None) is None):
+                    and self._fatal_service_error is None):
                 self._close_task = None
-        fatal = getattr(self, "_fatal_service_error", None)
+        fatal = self._fatal_service_error
         if fatal is not None:
             raise fatal
 
@@ -1201,10 +1233,10 @@ class Runtime:
         with self._room_dispatch_lock:
             self._room_dispatch_pending = None
         errors: list[Exception] = []
-        pending = getattr(self, "_shutdown_step_tasks", None)
+        pending = self._shutdown_step_tasks
         if pending is None:
             pending = self._shutdown_step_tasks = {}
-        confirmed = getattr(self, "_closed_owners", None)
+        confirmed = self._closed_owners
         if confirmed is None:
             confirmed = self._closed_owners = set()
 
@@ -1251,7 +1283,7 @@ class Runtime:
             except Exception as exc:
                 errors.append(exc)
         await step("WROOM motion", self.coordinator.close, 4.0)
-        tool_scheduler = getattr(self, "tool_scheduler", None)
+        tool_scheduler = self.tool_scheduler
         if tool_scheduler is not None:
             tool_scheduler.seal()
             for robot in self.settings.robots:
@@ -1259,7 +1291,7 @@ class Runtime:
                     tool_scheduler.p0_preempt_robot(robot.id)
                 except Exception as exc:
                     errors.append(exc)
-        spatial = getattr(self, "spatial", None)
+        spatial = self.spatial
         if spatial is not None:
             for robot in self.settings.robots:
                 try:
@@ -1279,7 +1311,7 @@ class Runtime:
         # Signal the independent USB producer promptly after WROOM STOP.
         # Its real thread may need time to drain; joining it must not delay
         # an urgent native decoder STOP.
-        room_stop = getattr(self, "_room_stop", None)
+        room_stop = self._room_stop
         if room_stop is not None:
             room_stop.set()
 
@@ -1307,7 +1339,7 @@ class Runtime:
                                 f"Native speaker shutdown STOP unconfirmed for {robot.id}"
                             ))
         unsettled = [
-            task for task in getattr(self, "_unsettled_native_stops", ())
+            task for task in (self._unsettled_native_stops or ())
             if not task.done()
         ]
         if unsettled:
@@ -1351,7 +1383,7 @@ class Runtime:
         if self.settings.mode == "hardware":
             from .dock_runtime import close_detector_pool
             await step("AprilTag native detector", close_detector_pool, 2.0)
-        room_task = getattr(self, "_room_task", None)
+        room_task = self._room_task
         if room_task is not None:
             async def wait_room_shutdown():
                 # The generic shutdown deadline cancels its OWN waiter.
@@ -1365,7 +1397,7 @@ class Runtime:
             if room_task.done():
                 self._room_task = None
         await step("Pet observer", self.pet.close, _RUNTIME_PET_STOP_TIMEOUT_S)
-        camera = getattr(self, "multimodal", None)
+        camera = self.multimodal
         if camera is not None:
             await step("Camera orchestration", camera.close, 3.0)
         await step("Device camera permission", self._close_device_camera_permissions, 3.0)
@@ -1376,9 +1408,9 @@ class Runtime:
         # Audio STOP must never wait on SQLite. Drain only at runtime
         # shutdown, after speech and the optional memory producers stop.
         from .memory_worker import optional_memory_writer
-        mem_admission = getattr(self, "memory_admission", None)
-        op_drain = getattr(self, "_drain_operator_memory_mutations", None)
-        has_op_pending = getattr(self, "_has_pending_memory_mutations", None)
+        mem_admission = self.memory_admission
+        op_drain = self._drain_operator_memory_mutations
+        has_op_pending = self._has_pending_memory_mutations
 
         async def _drain_all_memory_writes() -> None:
             await optional_memory_writer.drain()
@@ -1414,7 +1446,7 @@ class Runtime:
         if memory_label not in confirmed:
             # Even an idle executor can still be joining its threads when the
             # waiter times out. Retry must consume that same drain's outcome.
-            memory_drain = getattr(self, "_unsettled_memory_drain", None)
+            memory_drain = self._unsettled_memory_drain
             if memory_drain is None:
                 memory_drain = asyncio.create_task(_drain_all_memory_writes())
                 self._unsettled_memory_drain = memory_drain
