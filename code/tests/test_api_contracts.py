@@ -943,7 +943,9 @@ def test_host_stop_state_is_sampled_after_telemetry(fails, initial_blocked):
 
 
 @pytest.mark.asyncio
-async def test_robot_status_is_unavailable_when_head_clock_read_fails(settings, tokens, monkeypatch):
+async def test_robot_status_is_unavailable_when_head_clock_read_fails(
+    settings, tokens, monkeypatch,
+):
     robot = settings.robots[0]
     reads = []
 
@@ -970,7 +972,9 @@ async def test_robot_status_is_unavailable_when_head_clock_read_fails(settings, 
             httpx.AsyncClient(transport=asgi, base_url="http://testserver") as client,
         ):
             with monkeypatch.context() as fault:
-                fault.setattr("desk_robot.transport.sleep_clock.continuous_monotonic", unavailable_clock)
+                fault.setattr(
+                    "desk_robot.transport.sleep_clock.continuous_monotonic", unavailable_clock,
+                )
                 result = await client.get(path, headers=headers)
             assert result.status_code == 503
             assert result.json()["error"] == "Robot status unavailable"
