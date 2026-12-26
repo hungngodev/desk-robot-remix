@@ -3319,6 +3319,11 @@ def crowded_live_context(settings, tokens, monkeypatch):
     monkeypatch.setattr(
         "desk_robot.api_readonly_context.time", SimpleNamespace(monotonic=lambda: now),
     )
+    monkeypatch.setattr(
+        "desk_robot.multimodal.time",
+        SimpleNamespace(monotonic=lambda: now, time=time.time),
+    )
+    monkeypatch.setattr("desk_robot.multimodal.continuous_monotonic", lambda: 200.0)
     settings.voice_vision_tools_enabled = True
     settings.voice_memory_tools_enabled = True
     hub = CameraFrameHub([robot])
