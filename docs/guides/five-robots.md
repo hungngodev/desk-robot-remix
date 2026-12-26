@@ -272,7 +272,7 @@ From `code/`, set `MAC_LAN_IP` in this shell to the Mac’s reachable LAN IPv4
 address. This example is for `robot-05`. Stop on any failure.
 
 ```sh
-python3 firmware/head/private_config.py --config config/local.toml --board sense --robot robot-05 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP to the Mac LAN IPv4}" &&
+uv run --no-sync python firmware/head/private_config.py --config config/local.toml --board sense --robot robot-05 --server-ip "${MAC_LAN_IP:?Set MAC_LAN_IP to the Mac LAN IPv4}" &&
 bash scripts/build_head.sh --board sense --private
 ```
 
