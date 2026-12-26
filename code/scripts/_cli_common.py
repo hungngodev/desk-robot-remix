@@ -67,6 +67,13 @@ def validate_endpoint_url(
     return url
 
 
+def _operator_status_client():
+    """Keep operator credentials off ambient proxy routes and redirects."""
+    import httpx
+
+    return httpx.AsyncClient(trust_env=False, follow_redirects=False)
+
+
 def operator_robot_endpoint(
     base_url: str,
     robot: str,

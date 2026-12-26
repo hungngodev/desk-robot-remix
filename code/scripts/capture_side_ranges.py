@@ -14,16 +14,16 @@ import stat
 from pathlib import Path
 
 import httpx
-from _cli_common import DEFAULT_API_TOKEN_ENV, DEFAULT_API_URL, operator_robot_endpoint
+from _cli_common import (
+    DEFAULT_API_TOKEN_ENV,
+    DEFAULT_API_URL,
+    _operator_status_client,
+    operator_robot_endpoint,
+)
 from desk_robot.sleep_clock import continuous_monotonic
 
 SIDES = {"left": 0, "right": 1, "rear": 2}
 PHASES = tuple((side, label) for side in SIDES for label in ("near", "far"))
-
-
-def _operator_status_client() -> httpx.AsyncClient:
-    """Never route a private operator bearer through ambient HTTP proxies."""
-    return httpx.AsyncClient(trust_env=False, follow_redirects=False)
 
 
 def _status_url(base_url: str, robot: str) -> str:
