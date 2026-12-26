@@ -24,6 +24,7 @@ import wave
 from pathlib import Path
 
 from desk_robot.json_strict import make_unique_pairs_hook
+from desk_robot.sensor_event_contract import is_int_in_range
 
 RATE = 16_000
 FRAMES = 4 * RATE
@@ -79,7 +80,7 @@ def split_pcm(raw: bytes) -> tuple[bytes, bytes]:
 
 
 def _number(value, low: int, high: int, name: str) -> int:
-    if type(value) is not int or not low <= value <= high:
+    if not is_int_in_range(value, low, high):
         raise ValueError(f"Malformed Sense {name}")
     return value
 
