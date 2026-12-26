@@ -11,7 +11,6 @@ import asyncio
 import errno
 import fcntl
 import json
-import math
 import os
 import secrets
 import stat
@@ -22,7 +21,11 @@ import httpx
 from _cli_common import DEFAULT_API_URL, load_jsonl_objects, operator_robot_endpoint
 from desk_robot.dock_ir import dock_beacon_code, validate_ir
 from desk_robot.dock_timing import DOCK_OBSERVATION_MAX_AGE_MS, dock_age_is_fresh
-from desk_robot.json_strict import make_nonfinite_rejector, make_unique_pairs_hook
+from desk_robot.json_strict import (
+    is_nonnegative_finite_number,
+    make_nonfinite_rejector,
+    make_unique_pairs_hook,
+)
 from desk_robot.sleep_clock import continuous_monotonic
 
 POSITION_LABELS = ("left", "center", "right")
@@ -225,14 +228,7 @@ class _TrialContinuity:
                     "Mixed NEC dock beacons in trial: observations must share one assigned dock"
                 )
         stamp = row.get("received_monotonic")
-        try:
-            valid_stamp = (
-                type(stamp) in (int, float) and math.isfinite(stamp)
-                and 0 <= stamp and stamp > self.last_at
-            )
-        except OverflowError:
-            valid_stamp = False
-        if not valid_stamp:
+        if not (is_nonnegative_finite_number(stamp) and stamp > self.last_at):
             raise ValueError("Strictly increasing recorded receive timestamps required")
         sequences = (reading["left_seq"], reading["right_seq"])
         advances = _receiver_advances(reading, sequences, self.previous)
