@@ -2300,7 +2300,7 @@ def test_native_asr_live_optout_during_disk_write_retracts_only_ephemeral_item(
     ("object", True, "{peer} reported a camera model guess"),
     ("heard_human", False, "I may have heard (uncertain transcription)"),
     ("own_utterance", False, "I sent for speech (playback unverified)"),
-    ("peer_utterance", True, "{peer} said (peer report, not my sighting)"),
+    ("peer_utterance", True, "{peer} sent (peer; playback unverified)"),
     ("touch_tap", False, "I observed"),
 ])
 def test_native_memory_tool_receipt_respects_consent_turn_and_pet_isolation(
@@ -2452,7 +2452,7 @@ def test_native_personality_uses_shared_brain_provenance_and_private_core(
         assert "uncertain transcription" in private["recent"]
         assert "I observed: Hello" not in private["recent"]
         peer_text = peer_payload["untrusted_historical_evidence"]["recent"]
-        assert "robot-01 said (peer report, not my sighting): I saw a pink key" in peer_text
+        assert "robot-01 sent (peer; playback unverified): I saw a pink key" in peer_text
         assert "I heard robot-01 say" not in peer_text
         assert "favorite_game" not in peer_payload["untrusted_historical_evidence"]["core"]
         assert "Hello, my little friend" not in peer_text
