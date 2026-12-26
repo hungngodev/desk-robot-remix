@@ -178,6 +178,14 @@ async def probe(url: str, model: str, pcm: bytes, jpeg: bytes | None,
                     if msg.type != aiohttp.WSMsgType.TEXT:
                         raise RuntimeError("Non-JSON response from native backend")
                     event = json.loads(msg.data)
+                    if event.get("type") == "response.listen":
+                        current = wire.model_listen_current(event)
+                        if current and quiet_input and not output:
+                            # Intentional silence is not generated audio or playback.
+                            model_decision = "listen"
+                            decision_at = time.monotonic()
+                            return
+                        continue
                     previous_response = wire.response_id
                     packet = wire.handle_event(event)
                     if wire.response_id != previous_response:
@@ -195,14 +203,6 @@ async def probe(url: str, model: str, pcm: bytes, jpeg: bytes | None,
                             and event.get("response_id") == wire.response_id
                             and len(transcript) < 64):
                         transcript.append(str(event.get("delta", ""))[:512])
-                    if (quiet_input and not output
-                            and wire.model_listen_current(event)):
-                        # In true duplex a silent room may correctly yield a
-                        # model listen decision without response.created/done.
-                        # It is not generated audio, a playback ACK, or a fail.
-                        model_decision = "listen"
-                        decision_at = time.monotonic()
-                        return
                     if packet is not None:
                         if first_audio_at is None:
                             first_audio_at = time.monotonic()
