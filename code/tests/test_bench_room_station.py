@@ -147,10 +147,107 @@ def _packet(seq: int, station_ms: int) -> bytes:
     }).encode()
 
 
+@pytest.mark.parametrize(("phase", "interior", "leading", "trailing"), [
+    ("middle", 1600.0, 500.0, 1300.0),
+    ("leading", 1000.0, 1600.0, 200.0),
+    ("trailing", 1000.0, 500.0, 1600.0),
+])
+def test_hourly_bench_counts_suspended_receive_silence(
+    phase, interior, leading, trailing, monkeypatch,
+):
+    class Feed:
+        rejected = callback_failures = 0
+
+        def __init__(self, _port, on_observation):
+            self.on_observation = on_observation
+
+        def _read_port(self, _running):
+            decoder = RoomStationDecoder()
+            for index in range(3600):
+                if phase == "middle":
+                    continuous = index + 0.5 + (0.6 if index == 500 else 0.0)
+                    awake = continuous - (0.8 if index >= 500 else 0.0)
+                elif phase == "leading":
+                    continuous, awake = index + 1.6, index + 0.8
+                else:
+                    continuous = awake = index + 0.5
+                observation = decoder.accept(
+                    _packet(index, 1000 * index), now=10 + awake, continuous_now=100 + continuous,
+                )
+                assert observation is not None
+                self.on_observation(observation)
+
+    finish = 3601.1 if phase == "trailing" else 3600.8
+    report_ticks = iter((100.0, 100.0 + finish))
+    monkeypatch.setitem(capture.__globals__, "continuous_monotonic_sample",
+                        lambda: (next(report_ticks), True))
+    result = capture(
+        "/dev/cu.synthetic", seconds=3600, feed_factory=Feed, clock=iter((10.0, 3610.0)).__next__,
+    )
+    assert result["accepted_frames"] == result["observed_seconds"] == 3600
+    assert result["receive_clock_consistent"] and result["station_report_cadence_consistent"]
+    assert result["read_only_usb_sample_captured"]
+    assert result["one_hour_failed_checks"] == ["bounded_silence"]
+    assert result["one_hour_usb_continuity_screen_pass"] is False
+    assert result["largest_mac_receive_gap_ms"] == interior
+    assert result["initial_receive_silence_ms"] == leading
+    assert result["trailing_receive_silence_ms"] == trailing
+    assert result["largest_mac_receive_silence_ms"] == 1600.0
+    assert not result["sensor_accuracy_physically_qualified"]
+    assert not result["charging_verified"] and not result["motion_authorized"]
+
+
+@pytest.mark.parametrize("fault", ["missing_frame_clock", "invalid_frame_clock", "fallback"])
+def test_room_bench_leaves_suspend_timing_unknown_with_untrusted_clock(monkeypatch, fault):
+    from dataclasses import replace
+
+    observation = RoomStationDecoder().accept(_packet(1, 1000), now=10.5, continuous_now=100.5)
+    assert observation is not None
+    if fault != "fallback":
+        observation = replace(
+            observation, received_continuous_at=None if fault == "missing_frame_clock" else True,
+        )
+    ticks = iter((100.0, 3700.0))
+    monkeypatch.setitem(capture.__globals__, "continuous_monotonic_sample",
+                        lambda: (next(ticks), fault != "fallback"))
+
+    class Feed:
+        rejected = callback_failures = 0
+
+        def __init__(self, _port, on_observation):
+            self.on_observation = on_observation
+
+        def _read_port(self, _running):
+            self.on_observation(observation)
+
+    result = capture(
+        "/dev/cu.synthetic", seconds=3600, feed_factory=Feed, clock=iter((10.0, 3610.0)).__next__,
+    )
+    assert result["accepted_frames"] == 1 and result["serial_error_type"] is None
+    assert result["valid_sensor_frames"]["scd40"] == 1
+    assert result["observed_seconds"] == 3600
+    assert result["receive_clock_consistent"] is False
+    assert result["read_only_usb_sample_captured"] is False
+    assert "receive_clock" in result["one_hour_failed_checks"]
+    assert all(result[key] is None for key in (
+        "largest_mac_receive_gap_ms", "initial_receive_silence_ms",
+        "trailing_receive_silence_ms", "largest_mac_receive_silence_ms",
+        "observed_frames_per_second",
+    ))
+
+
+def _capture_at_bounds(port, *, seconds, feed_factory, bounds):
+    awake, continuous = iter(bounds), iter(bounds)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(capture.__globals__, "continuous_monotonic_sample",
+                      lambda: (next(continuous), True))
+        return capture(port, seconds=seconds, feed_factory=feed_factory, clock=awake.__next__)
+
+
 def test_room_bench_counts_real_decoder_receipts_without_sensor_person_claim():
     decoder = RoomStationDecoder()
-    first = decoder.accept(_packet(7, 1000), now=1.0)
-    second = decoder.accept(_packet(9, 2000), now=1.5)
+    first = decoder.accept(_packet(7, 1000), now=1.0, continuous_now=1.0)
+    second = decoder.accept(_packet(9, 2000), now=1.5, continuous_now=1.5)
 
     class Feed:
         def __init__(self, port, on_observation):
@@ -163,9 +260,9 @@ def test_room_bench_counts_real_decoder_receipts_without_sensor_person_claim():
             self.on_observation(first)
             self.on_observation(second)
 
-    ticks = iter((0.0, 2.0))
-    result = capture("/dev/cu.room", seconds=1, feed_factory=Feed,
-                     clock=lambda: next(ticks))
+    result = _capture_at_bounds(
+        "/dev/cu.room", seconds=1, feed_factory=Feed, bounds=(0.0, 2.0),
+    )
     assert result["accepted_frames"] == 2
     assert result["rejected_frames"] == 1
     assert result["missing_station_sequences"] == 1
@@ -195,10 +292,10 @@ def test_room_bench_counts_distinct_sensor_acquisitions_not_cached_validity(
 ):
     """Repeated cached values are not fresh acquisitions; uint32 wrap is valid."""
     decoder = RoomStationDecoder()
-    first = decoder.accept(_packet(7, first_ms), now=1.0)
+    first = decoder.accept(_packet(7, first_ms), now=1.0, continuous_now=1.0)
     raw = json.loads(_packet(8, second_station_ms))
     raw["readings"]["scd40"]["sample_ms"] = second_sample_ms
-    second = decoder.accept(json.dumps(raw).encode(), now=2.0)
+    second = decoder.accept(json.dumps(raw).encode(), now=2.0, continuous_now=2.0)
 
     class Feed:
         rejected = 0
@@ -211,9 +308,9 @@ def test_room_bench_counts_distinct_sensor_acquisitions_not_cached_validity(
             self.on_observation(first)
             self.on_observation(second)
 
-    ticks = iter((0.0, 3.0))
-    report = capture("/dev/cu.test", seconds=3,
-                     feed_factory=Feed, clock=lambda: next(ticks))
+    report = _capture_at_bounds(
+        "/dev/cu.test", seconds=3, feed_factory=Feed, bounds=(0.0, 3.0),
+    )
     assert report["valid_sensor_frames"]["scd40"] == 2
     assert report["new_sensor_acquisitions"]["scd40"] == expected_new
     assert report["reused_sensor_samples"]["scd40"] == 2 - expected_new
@@ -236,7 +333,7 @@ def test_room_bench_invalid_callback_metadata_cannot_become_usb_receipt(
     from dataclasses import replace
 
     decoder = RoomStationDecoder()
-    legitimate = decoder.accept(_packet(7, 1000), now=1.0)
+    legitimate = decoder.accept(_packet(7, 1000), now=1.0, continuous_now=1.0)
     invalid = replace(legitimate, **{field: bad_value})
 
     class MalformedFeed:
@@ -277,11 +374,11 @@ def test_room_bench_short_usb_receipts_require_real_capture_clock_order(
     from dataclasses import replace
 
     decoder = RoomStationDecoder()
-    first = decoder.accept(_packet(7, 1000), now=0.4)
-    second = decoder.accept(_packet(8, 2000), now=0.8)
+    first = decoder.accept(_packet(7, 1000), now=0.4, continuous_now=0.4)
+    second = decoder.accept(_packet(8, 2000), now=0.8, continuous_now=0.8)
     observations = (
-        replace(first, received_at=received[0]),
-        replace(second, received_at=received[1]),
+        replace(first, received_at=received[0] + 2, received_continuous_at=received[0] + 2),
+        replace(second, received_at=received[1] + 2, received_continuous_at=received[1] + 2),
     )
 
     class Feed:
@@ -295,9 +392,9 @@ def test_room_bench_short_usb_receipts_require_real_capture_clock_order(
             for item in observations:
                 self.on_observation(item)
 
-    ticks = iter(bounds)
-    report = capture("/dev/cu.synthetic", seconds=1, feed_factory=Feed,
-                     clock=lambda: next(ticks))
+    report = _capture_at_bounds(
+        "/dev/cu.synthetic", seconds=1, feed_factory=Feed, bounds=tuple(at + 2 for at in bounds),
+    )
     assert report["accepted_frames"] == 2
     assert report["receive_clock_consistent"] is expected
     assert report["read_only_usb_sample_captured"] is expected
@@ -310,7 +407,7 @@ def test_room_bench_callback_failure_cannot_count_partial_usb_receipt():
     from dataclasses import replace
 
     decoder = RoomStationDecoder()
-    genuine = decoder.accept(_packet(7, 1000), now=1.0)
+    genuine = decoder.accept(_packet(7, 1000), now=1.0, continuous_now=1.0)
     incomplete = replace(genuine, readings={
         key: value for key, value in genuine.readings.items()
         if key != "amg8833"
@@ -344,7 +441,7 @@ def test_room_bench_callback_error_after_valid_frame_blocks_success_receipt():
     from dataclasses import replace
 
     decoder = RoomStationDecoder()
-    genuine = decoder.accept(_packet(11, 1000), now=1.0)
+    genuine = decoder.accept(_packet(11, 1000), now=1.0, continuous_now=1.0)
     incomplete = replace(genuine, readings={
         key: value for key, value in genuine.readings.items()
         if key != "amg8833"
@@ -375,7 +472,7 @@ def test_room_bench_callback_error_after_valid_frame_blocks_success_receipt():
 
 def test_room_bench_records_terminal_blackout_without_another_frame():
     decoder = RoomStationDecoder()
-    first = decoder.accept(_packet(5, 1000), now=10.2)
+    first = decoder.accept(_packet(5, 1000), now=10.2, continuous_now=10.2)
 
     class OneFrame:
         rejected = 0
@@ -387,9 +484,9 @@ def test_room_bench_records_terminal_blackout_without_another_frame():
         def _read_port(self, running):
             self.on_observation(first)
 
-    ticks = iter((10.0, 15.0))
-    report = capture("/dev/cu.test", seconds=5, feed_factory=OneFrame,
-                     clock=lambda: next(ticks))
+    report = _capture_at_bounds(
+        "/dev/cu.test", seconds=5, feed_factory=OneFrame, bounds=(10.0, 15.0),
+    )
     assert report["accepted_frames"] == 1
     assert report["largest_mac_receive_gap_ms"] is None
     assert report["initial_receive_silence_ms"] == 200.0
@@ -401,9 +498,9 @@ def test_room_bench_records_terminal_blackout_without_another_frame():
         def _read_port(self, running):
             pass
 
-    ticks = iter((10.0, 15.0))
-    absent = capture("/dev/cu.test", seconds=5, feed_factory=NoFrames,
-                     clock=lambda: next(ticks))
+    absent = _capture_at_bounds(
+        "/dev/cu.test", seconds=5, feed_factory=NoFrames, bounds=(10.0, 15.0),
+    )
     assert absent["accepted_frames"] == 0
     assert absent["largest_mac_receive_silence_ms"] == 5000.0
     assert absent["read_only_usb_sample_captured"] is False
@@ -454,12 +551,14 @@ def test_hour_distinguishes_uninterrupted_receipts_from_minimum_count(period_ms,
             for index, stamp in enumerate(range(500, 3_600_000, period_ms)):
                 self.on_observation(RoomObservation(
                     seq=index, at_ms=stamp, received_at=stamp / 1000,
+                    received_continuous_at=stamp / 1000,
                     readings={name: {"valid": False} for name in SENSORS},
                     summary="Synthetic USB frame",
                 ))
 
-    ticks = iter((0.0, 3600.0))
-    report = capture("/dev/cu.synthetic", seconds=3600, feed_factory=Feed, clock=ticks.__next__)
+    report = _capture_at_bounds(
+        "/dev/cu.synthetic", seconds=3600, feed_factory=Feed, bounds=(0.0, 3600.0),
+    )
     nominal = expected_count >= 3600
     assert report["accepted_frames"] == expected_count
     assert report["observed_frames_per_second"] == expected_count / 3600
@@ -519,7 +618,8 @@ def test_one_hour_usb_continuity_screen_requires_complete_read_only_receipts(fau
                 if fault == "source_rollover":
                     at_ms += 0xfffffff0
                 self.on_observation(RoomObservation(
-                    seq=seq, at_ms=at_ms & 0xffffffff, received_at=received_at,
+                    seq=seq, at_ms=at_ms & 0xffffffff, received_at=received_at + 2,
+                    received_continuous_at=received_at + 2,
                     readings={name: {"valid": False} for name in SENSORS},
                     summary="Simulated USB frame; not physical evidence",
                 ))
@@ -532,9 +632,10 @@ def test_one_hour_usb_continuity_screen_requires_complete_read_only_receipts(fau
     )
     if fault == "slight_overrun":
         finished = 3600.5
-    ticks = iter((-1.1 if fault == "startup_silence" else 0.0, float(finished)))
-    result = capture("/dev/cu.synthetic", seconds=duration,
-                     feed_factory=Feed, clock=lambda: next(ticks))
+    result = _capture_at_bounds(
+        "/dev/cu.synthetic", seconds=duration, feed_factory=Feed,
+        bounds=(0.9 if fault == "startup_silence" else 2.0, float(finished) + 2),
+    )
     assert result["one_hour_usb_continuity_screen_pass"] is (
         fault in ("none", "source_rollover", "slight_overrun")
     )
@@ -758,6 +859,8 @@ def test_room_bench_serial_flood_bounds_capture_and_expires_cached_sample(monkey
     port = FloodPort()
     monkeypatch.setattr(room, "require_local_serial_device", lambda _: None)
     monkeypatch.setattr(room, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(room, "continuous_monotonic", lambda: now)
+    monkeypatch.setitem(capture.__globals__, "continuous_monotonic_sample", lambda: (now, True))
     monkeypatch.setitem(sys.modules, "serial", SimpleNamespace(Serial=lambda *a, **kw: port))
     report = capture("/dev/cu.flood", seconds=60, clock=lambda: now)
 
@@ -796,6 +899,7 @@ def test_room_bench_rejected_sensor_record_preserves_previous_acquisitions(
     def observation(seq, sample_ms, received_at):
         return RoomObservation(
             seq=seq, at_ms=seq * 1000, received_at=received_at,
+            received_continuous_at=received_at,
             readings={name: {"valid": True, "sample_ms": sample_ms} for name in SENSORS},
             summary="Synthetic USB receipt; not physical evidence",
         )
@@ -821,9 +925,9 @@ def test_room_bench_rejected_sensor_record_preserves_previous_acquisitions(
                     errors.append(str(exc))
                     self.callback_failures += 1
 
-    ticks = iter((0.0, 1.0))
-    report = capture("/dev/cu.synthetic", seconds=1, feed_factory=Feed,
-                     clock=lambda: next(ticks))
+    report = _capture_at_bounds(
+        "/dev/cu.synthetic", seconds=1, feed_factory=Feed, bounds=(0.0, 1.0),
+    )
     assert errors == [expected_error]
     assert report["accepted_frames"] == 2
     assert report["callback_failures"] == 1
