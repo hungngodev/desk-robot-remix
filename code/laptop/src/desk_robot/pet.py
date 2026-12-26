@@ -4243,9 +4243,12 @@ class PetController:
             return None
         if evidence is not None:
             evidence.receipt = receipt
-            evidence.received_at = receipt.get("received_at", time.monotonic())
-            evidence.received_continuous_at = receipt.get(
-                "received_continuous_at", continuous_monotonic(),
+            evidence.received_at = (
+                receipt["received_at"] if "received_at" in receipt else time.monotonic()
+            )
+            evidence.received_continuous_at = (
+                receipt["received_continuous_at"]
+                if "received_continuous_at" in receipt else continuous_monotonic()
             )
             evidence.source_age_s = receipt.get("fuel_age_s", 0.0)
             if tool_permission is not None:
