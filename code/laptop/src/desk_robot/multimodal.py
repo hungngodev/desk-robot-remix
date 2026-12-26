@@ -441,9 +441,11 @@ class CameraFrameHub:
         grant = self._shared_room_grant
         if room is None or self.admitted_room_stamp() != stamp:
             return None
-        evidence = fresh_room_evidence(
-            room, now=time.monotonic(), continuous_now=continuous_monotonic(),
-        )
+        try:
+            now, cont_now = time.monotonic(), continuous_monotonic()
+        except OSError:
+            return None
+        evidence = fresh_room_evidence(room, now=now, continuous_now=cont_now)
         if evidence is None or evidence[0] != summary:
             return None
         _, sensors = evidence
@@ -451,8 +453,10 @@ class CameraFrameHub:
         def current() -> bool:
             latest = self.admitted_room_stamp()
             latest_room = self._shared_room
-            now = time.monotonic()
-            cont_now = continuous_monotonic()
+            try:
+                now, cont_now = time.monotonic(), continuous_monotonic()
+            except OSError:
+                return False
             return (
                 latest is not None and latest[1] == stamp[1]
                 and self._shared_room_grant == grant

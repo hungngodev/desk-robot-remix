@@ -5503,6 +5503,15 @@ def test_pending_room_cue_respects_sensor_revocation(monkeypatch, transition, re
         queue(2, bme=False, grant=6)
         assert not callbacks
     elif transition == "healthy":
+        def unavailable_clock():
+            raise OSError("synthetic room receipt clock unavailable")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(mm, "continuous_monotonic", unavailable_clock)
+            assert hub.room_cue(stamp, summary) is None
+            assert not pending()
+
+        assert pending()
         queue(2)
         callbacks.pop()()
     else:
