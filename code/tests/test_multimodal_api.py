@@ -2471,6 +2471,7 @@ def test_authoritative_latest_pickup_status_survives_head_reconnect_without_cros
 ):
     from desk_robot.config import RobotConfig
     from desk_robot.controller import Job
+    from desk_robot.proactive_brain import proactive_pickup_status_receipt
 
     # The general simulation fixture has only two pets. Include a third
     # VALID configured identity to test the important empty job response,
@@ -2481,15 +2482,17 @@ def test_authoritative_latest_pickup_status_survives_head_reconnect_without_cros
     ))
     tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
     with TestClient(create_app(settings)) as client:
-        jobs = client.app.state.runtime.coordinator.jobs
-        jobs["first"] = Job(
-            "first", "robot-01", "pickup", state="failed",
+        runtime = client.app.state.runtime
+        jobs = runtime.coordinator.jobs
+        assert runtime.pet.coordinator_jobs is jobs
+        jobs["z-first"] = Job(
+            "z-first", "robot-01", "pickup", state="failed",
             error="Gripper did not detect physical contact",
         )
-        jobs["dock"] = Job("dock", "robot-01", "dock_approach", state="queued")
         jobs["second"] = Job(
             "second", "robot-01", "pickup", state="running"
         )
+        jobs["dock"] = Job("dock", "robot-01", "dock_approach", state="queued")
         # Robot 02 must never inherit Robot 01's physical job progress.
         jobs["peer"] = Job("peer", "robot-02", "pickup", state="queued")
 
@@ -2515,6 +2518,14 @@ def test_authoritative_latest_pickup_status_survives_head_reconnect_without_cros
             "robot_id": "robot-03", "available": False,
             "physical_grasp_verified": False,
         }
+        for rid, job_id in (("robot-01", "second"), ("robot-02", "peer"), ("robot-03", None)):
+            receipt = client.portal.call(
+                proactive_pickup_status_receipt, runtime.pet, rid,
+            )["data"]["pickup_status"]
+            assert receipt["available"] is (job_id is not None)
+            assert receipt.get("job_id") == job_id
+            assert receipt["physical_grasp_verified"] is False
+
         # Removing an otherwise valid peer job also cannot expose Robot 01's
         # pickup state through the Robot 02 owner.
         del jobs["peer"]
@@ -2531,7 +2542,7 @@ def test_authoritative_latest_pickup_status_survives_head_reconnect_without_cros
         ).status_code == 404
         # The old operator job-by-id API remains authoritative and intact.
         assert client.get(
-            "/v1/jobs/first", headers=tool
+            "/v1/jobs/z-first", headers=tool
         ).json()["state"] == "failed"
 
 
