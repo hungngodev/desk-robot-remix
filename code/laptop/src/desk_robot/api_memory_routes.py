@@ -637,6 +637,8 @@ def _voice_context_payload(robot_id, memory_revision, core, curated, records, qu
                     and (
                         (entry.kind in ("own_utterance", "heard_human") and entry.witnessed is True
                          and entry.source_robot == robot_id)
+                        or (entry.kind == "peer_utterance" and entry.witnessed is False
+                            and entry.source_robot != robot_id)
                         or (entry.kind in ("person", "hand", "key", "candy", "object", "scene")
                             and entry.witnessed is (entry.source_robot == robot_id))
                     )
