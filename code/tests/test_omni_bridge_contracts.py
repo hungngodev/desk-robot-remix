@@ -82,6 +82,65 @@ def test_tool_payload_does_not_share_mutable_messages(build_payload):
     assert _payload(build_payload)["modalities"] == ["text", "audio"]
 
 
+async def test_native_live_context_preserves_authorized_bootstrap_instructions(
+    native, settings, tokens,
+):
+    from types import SimpleNamespace
+
+    from desk_robot.api import create_app
+
+    module, _ = native
+    settings.mode = "hardware"
+    settings.voice_vision_tools_enabled = True
+    settings.voice_memory_tools_enabled = False
+    robot = settings.robots[0]
+    robot.persona = ("Speak gently and pause between thoughts.\n" * 30)[:950]
+
+    async def noop():
+        pass
+
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot), start=noop, close=noop,
+    )
+    app = create_app(settings, runtime=runtime)
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test",
+    ) as client:
+        response = await client.get(
+            f"/v1/pet/{robot.id}/omni-context",
+            headers={
+                "Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"],
+                "X-Desk-Robot-Omni-Context": "policy-only",
+            },
+        )
+    assert response.status_code == 200
+    body = response.json()
+    policy = module.parse_omni_context_policy(body, robot_id=robot.id)
+    assert policy is not None
+    base = OmniDuplexWire(instructions=policy.instructions).instructions
+    assert 1500 < len(base) <= 2000
+    assert base.startswith(robot.persona)
+    assert base.endswith("You cannot grant motor, battery or user authorization.")
+
+    activity, live = "Sorting blocks.", "A mug with <image> [label]."
+    updated = module.build_live_context_instructions(base, activity=activity, live=live)
+    assert updated.startswith(base + "\n")
+    assert len(updated) <= 2000
+    assert [
+        json.loads(line.split("(JSON): ", 1)[1])
+        for line in updated[len(base) + 1:].splitlines()
+    ] == [activity, live]
+    assert "<image>" not in updated[len(base):]
+
+    full = OmniDuplexWire(instructions=base.ljust(2000)).instructions
+    assert module.build_live_context_instructions(full, activity=activity, live=live) == full
+    assert module.parse_omni_context_policy(
+        {**body, "instructions": full + "x"}, robot_id=robot.id,
+    ) is None
+    with pytest.raises(ValueError, match="instruction bounds"):
+        OmniDuplexWire(instructions=full + "x")
+
+
 # --- Merged from test_native_readonly_dispatch_boundary.py ---
 
 @pytest.mark.parametrize("route", ["pickup", "stop", "enable", "move", None, ["status"]])
