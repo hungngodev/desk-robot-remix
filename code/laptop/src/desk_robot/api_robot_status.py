@@ -61,6 +61,8 @@ def _room_status(settings: Settings, request: Request) -> str:
     feed = getattr(runtime, "room_feed", None)
     if feed is None:
         return "not_started"
+    if getattr(runtime, "room_station_degraded", False) is True:
+        return "unavailable"
     error = getattr(feed, "last_error", None)
     if isinstance(error, str) and error.startswith("Room observation callback failed:"):
         return "callback_error"
