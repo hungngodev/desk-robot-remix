@@ -1,6 +1,7 @@
 """Offline native video/audio probe checks; no service or robot required."""
 import asyncio
 import json
+import struct
 import wave
 from pathlib import Path
 
@@ -789,6 +790,17 @@ def test_declared_wav_frames_must_actually_exist(tmp_path):
     path.write_bytes(path.read_bytes()[:-2])
     with pytest.raises(ValueError, match="Truncated PCM16 WAV data"):
         smoke.read_wav(path)
+
+
+def test_smoke_wav_rejects_trailing_partial_pcm16_sample(tmp_path):
+    path = tmp_path / "partial.wav"
+    pcm = bytes(3200) + b"\x01"
+    fmt = struct.pack("<4sIHHIIHH", b"fmt ", 16, 1, 1, 16000, 32000, 2, 16)
+    # RIFF alignment padding is outside the data chunk's declared length.
+    riff = b"WAVE" + fmt + b"data" + struct.pack("<I", len(pcm)) + pcm + b"\0"
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(riff)) + riff)
+    with pytest.raises(ValueError, match="complete PCM16 samples"):
+        smoke_module().read_wav(path)
 
 
 @pytest.mark.asyncio
