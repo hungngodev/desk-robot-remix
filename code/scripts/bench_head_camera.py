@@ -18,6 +18,7 @@ import httpx
 from desk_robot.config import load_settings
 from desk_robot.multimodal import change_fraction, prepare_frame
 from desk_robot.private_files import open_private_report_directory
+from desk_robot.sensor_event_contract import is_uint
 from desk_robot.transport import HeadError, HttpHead
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -347,18 +348,15 @@ class _BenchRun:
     def _validate_audio_sample(self, sample):
         if (type(sample) is not dict
                 or sample.get("robot_id") != self.robot_id
-                or type(sample.get("boot")) is not int
-                or not 0 <= sample["boot"] <= 0xffffffff
+                or not is_uint(sample.get("boot"), 0xffffffff)
                 or sample.get("microphone_privacy_muted") is not False
-                or type(sample.get("microphone_privacy_epoch")) is not int
-                or not 0 <= sample["microphone_privacy_epoch"] <= 0xffffffff
+                or not is_uint(sample.get("microphone_privacy_epoch"), 0xffffffff)
                 or sample.get("reference_integrity_failed") is not False
                 or sample.get("speaker_playback_verified") is not False
                 or sample.get("aec_physically_qualified") is not False
                 or any(
-                    type(sample.get(key)) is not int
-                    or not 0 <= sample[key] <= (
-                        (1 << 53) - 1 if key in AUDIO_PROGRESS_COUNTERS else 0xffffffff
+                    not is_uint(
+                        sample.get(key), (1 << 53) - 1 if key in AUDIO_PROGRESS_COUNTERS else 0xffffffff,
                     )
                     for key in CONCURRENT_AUDIO_COUNTERS
                 )):
