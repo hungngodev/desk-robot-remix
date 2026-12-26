@@ -124,6 +124,8 @@ _TRAILING_TIME_QUALIFIER = re.compile(
 )
 _YESTERDAY_TRAILING = re.compile(r"(?:\s+(?:from|about))?\s+yesterday\Z", re.I)
 _YESTERDAY_BARE = re.compile(r"^(?:(?:anything|me)\s+)?(?:(?:from|about)\s+)?yesterday\Z", re.I)
+_EARLIER_TODAY_TRAILING = re.compile(r"\s+(?:from\s+)?earlier\s+today\Z", re.I)
+_EARLIER_TODAY_BARE = re.compile(r"(?:(?:anything|me)\s+)?(?:from\s+)?earlier\s+today\Z", re.I)
 _HEARD_HUMAN_PREFIX = "someone spoke (uncertain asr): "
 
 
@@ -148,6 +150,18 @@ def yesterday_local_window(now: float, *, tz: tzinfo | None = None) -> tuple[flo
     return yesterday_midnight.timestamp(), today_midnight.timestamp()
 
 
+def voice_recall_local_window(
+    now: float, scope: str, *, tz: tzinfo | None = None,
+) -> tuple[float, float]:
+    """Bound explicit calendar recall using one local wall-clock sample."""
+    previous, midnight = yesterday_local_window(now, tz=tz)
+    if scope == "yesterday":
+        return previous, midnight
+    if scope == "earlier_today":
+        return midnight, now
+    raise ValueError("Invalid voice recall day")
+
+
 def voice_recall_time_scope(query: str | None) -> tuple[str | None, str | None]:
     """Extract explicit calendar-day scope (e.g. yesterday) without turning it into FTS text."""
     if query is None:
@@ -160,6 +174,16 @@ def voice_recall_time_scope(query: str | None) -> tuple[str | None, str | None]:
     remainder = folded[wrapper.end():].strip() if wrapper else folded
     if _YESTERDAY_BARE.fullmatch(remainder):
         return "yesterday", None
+    bare_remainder = remainder.lstrip(" ,") if wrapper else remainder
+    if _EARLIER_TODAY_BARE.fullmatch(bare_remainder):
+        return "earlier_today", None
+    earlier_today = _EARLIER_TODAY_TRAILING.search(remainder)
+    if earlier_today is not None:
+        prefix = remainder[:earlier_today.start()].rstrip(" ,?!")
+        if prefix.rsplit(maxsplit=1)[-1:] != ["not"]:
+            match = _EARLIER_TODAY_TRAILING.search(cleaned)
+            if match is not None:
+                return "earlier_today", cleaned[:match.start()].strip(" ,?!")
     match = _YESTERDAY_TRAILING.search(cleaned)
     if match is not None and _YESTERDAY_TRAILING.search(remainder):
         stripped = cleaned[:match.start()].strip(" ,?!")

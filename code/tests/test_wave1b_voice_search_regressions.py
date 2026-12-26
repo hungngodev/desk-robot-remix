@@ -12,7 +12,12 @@ from pathlib import Path
 import httpx
 import pytest
 from desk_robot.api import create_app
-from desk_robot.memory import MemoryStore, voice_recall_time_scope, yesterday_local_window
+from desk_robot.memory import (
+    MemoryStore,
+    voice_recall_local_window,
+    voice_recall_time_scope,
+    yesterday_local_window,
+)
 from desk_robot.multimodal import CameraFrameHub
 from desk_robot.pet import SceneChange
 
@@ -79,6 +84,12 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
     f_lo, f_hi = yesterday_local_window(fall_day, tz=tz)
     assert round(s_hi - s_lo) == 23 * 3600
     assert round(f_hi - f_lo) == 25 * 3600
+
+    for day, month, elapsed in ((8, 3, 11), (1, 11, 13)):
+        noon = datetime(2026, month, day, 12, tzinfo=tz).timestamp()
+        midnight = datetime(2026, month, day, tzinfo=tz).timestamp()
+        assert voice_recall_local_window(noon, "earlier_today", tz=tz) == (midnight, noon)
+        assert noon - midnight == elapsed * 3600
 
     assert voice_recall_time_scope("Do you remember yesterday?") == ("yesterday", None)
     assert voice_recall_time_scope("What did I say about the orchestra yesterday?") == (
@@ -192,6 +203,82 @@ def test_1233_yesterday_window_dst_and_voice_context_filter(
         ):
             generic = client.get(path, headers=headers, params={"query": question}).json()
             assert [record["event_id"] for record in generic["memories"]] == ["ev_t_please"]
+
+
+@pytest.mark.parametrize("query", [
+    "What did I say today?",
+    "What did I say about Task-Earlier Today?",
+    "What did I say about the metronome not earlier today?",
+    "What did I say about the metronome, not from earlier today?",
+])
+def test_earlier_today_does_not_add_a_day_filter_when_unqualified_or_negated(query):
+    assert voice_recall_time_scope(query) == (None, query)
+
+
+async def test_explicit_earlier_today_does_not_recall_yesterday_or_future(
+    settings, tokens, load_overlay, monkeypatch,
+):
+    from desk_robot.proactive_brain import execute_extended_proactive_tool
+
+    intents = load_overlay("desk_robot_voice_intents")
+    _, midnight = yesterday_local_window(time.time())
+    now = midnight + 7200
+    monkeypatch.setattr(time, "time", lambda: now)
+    settings.voice_memory_tools_enabled = True
+    robot = settings.robots[0].id
+    app = create_app(settings)
+    headers = {"Authorization": f"Bearer {tokens['DESK_ROBOT_TOOL_TOKEN']}"}
+    cases = [
+        ("What did I say about not muting the metronome earlier today?", {"metronome_today"}),
+        ("What did I say about the violin earlier today?", set()),
+        ("What did I say about the violin yesterday?", {"violin_yesterday"}),
+        ("What did I say about the violin?", {"violin_yesterday"}),
+        ("What did I say earlier today?", {"metronome_today"}),
+        ("What did I say, earlier today?", {"metronome_today"}),
+        ("Do you remember anything from earlier today?", {"metronome_today"}),
+    ]
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        runtime = app.state.runtime
+        for event_id, summary, stamp in [
+            ("metronome_old", "I muted the metronome.", midnight - 1),
+            ("metronome_today", "Do not mute the metronome.", midnight),
+            ("metronome_at_query", "I muted the metronome now.", now),
+            ("metronome_future", "I muted the metronome again.", now + 1),
+            ("violin_yesterday", "I repaired the violin.", midnight - 2),
+        ]:
+            assert runtime.memory.remember(
+                robot, event_id, summary, observed_at=stamp, kind="heard_human",
+                source_robot=robot, witnessed=True,
+            )
+        actual = {}
+        for question, _ in cases:
+            route, payload = intents.native_readonly_request(question)
+            assert route == "voice-context" and payload == {"question": question}
+            api = await client.get(
+                f"/v1/pet/{robot}/voice-context", headers=headers, params={"query": question},
+            )
+            assert api.status_code == 200
+            records = api.json()
+            receipt = await execute_extended_proactive_tool(
+                runtime.pet, robot, "memory_recall", query_hint=question,
+            )
+            recalled = receipt["data"]["memory_recall"]
+            actual[question] = (records, recalled)
+
+        for question, expected in cases:
+            records, recalled = actual[question]
+            expected_scope = None if question.startswith("Do you remember") else "human"
+            assert records.get("speech_scope") == expected_scope
+            api_ids = {row["event_id"] for row in records["memories"]}
+            pet_ids = {row["event_id"] for row in recalled["episodes"]}
+            assert (api_ids, pet_ids) == (expected, expected), question
+            assert records["matched"] is recalled["matched"] is bool(expected)
+            if expected == {"metronome_today"}:
+                assert records["memories"][0]["summary"] == "Do not mute the metronome."
+                assert recalled["episodes"][0]["summary"] == "Do not mute the metronome."
 
 
 @pytest.mark.asyncio
