@@ -456,7 +456,16 @@ def test_health_does_not_turn_missing_room_usb_into_simulation(settings, tokens)
         assert response.status_code == 200
         assert response.json()["health"]["room_station"] == "not_started"
         response = client.get("/v1/health", headers=operator)
-        assert {"code": "room_usb_unavailable"} not in response.json()["warnings"]
+        assert response.status_code == 200
+        assert response.json() == {
+            "mode": "hardware",
+            "runtime_ready": True,
+            "physical_acceptance_pass": False,
+            "warnings": [
+                {"code": "hardware_connectivity_not_verified_by_health"},
+                {"code": "pyserial_unavailable"},
+            ],
+        }
         runtime._fatal_service_error = RuntimeError("service stopped")
         response = client.get("/v1/health", headers=operator)
         assert response.status_code == 503
