@@ -476,6 +476,7 @@ def test_secret_extension_preserves_values_and_is_idempotent(fleet, tmp_path):
     path = tmp_path / "private.env"
     original = (
         "# existing private credentials\n"
+        "EXTRA_CREDENTIAL=  retained=opaque  \n"
         "DESK_ROBOT_API_TOKEN=old-operator\n"
         "DESK_ROBOT_TOOL_TOKEN=old-model\n"
         "DESK_ROBOT_SPEECH_TOKEN=old-speech\n"
@@ -487,10 +488,11 @@ def test_secret_extension_preserves_values_and_is_idempotent(fleet, tmp_path):
     assert cli.write_secrets(path, fleet, add_missing=True) == 3
     extended = path.read_text()
     assert extended.startswith(original + "\n")
-    values = dict(line.split("=", 1) for line in extended.splitlines() if not line.startswith("#"))
+    values = cli.read_private_env(path)
+    assert values["EXTRA_CREDENTIAL"] == "  retained=opaque  "
     for index in range(3, 6):
         assert len(values[f"DESK_ROBOT_HEAD_{index:02}_TOKEN"]) >= 32
-    assert len(set(values.values())) == 8
+    assert len(set(values.values())) == 9
     assert path.stat().st_mode & 0o777 == 0o600
     assert cli.write_secrets(path, fleet, add_missing=True) == 0
     assert path.read_text() == extended
@@ -509,6 +511,31 @@ def test_secret_extension_rejects_symlinks_and_duplicate_tokens(fleet, tmp_path)
     link.symlink_to(path)
     with pytest.raises(OSError):
         cli.write_secrets(link, fleet, add_missing=True)
+
+
+@pytest.mark.parametrize("extra", [
+    "EXTRA_CREDENTIAL secret-marker",
+    "EXTRA_CREDENTIAL=secret-marker\nEXTRA_CREDENTIAL=other-marker",
+], ids=["malformed-extra", "duplicate-extra"])
+def test_secret_extension_rejects_unusable_file(tmp_path, monkeypatch, capsys, extra):
+    path = tmp_path / "private.env"
+    original = ("DESK_ROBOT_API_TOKEN=existing-token\n" + extra).encode()
+    path.write_bytes(original)
+    path.chmod(0o600)
+    monkeypatch.setattr(sys, "argv", [
+        "desk-robot", "--config", str(ROOT / "config/fleet.simulation.toml"),
+        "--secrets", str(path), "secrets", "--add-missing",
+    ])
+
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    assert not output.out
+    assert output.err == "Credential file contains a malformed or duplicate entry\n"
+    assert path.read_bytes() == original
+    assert path.stat().st_mode & 0o777 == 0o600
 
 
 async def test_cli_group_request_uses_dynamic_default(fleet, tokens, monkeypatch):
