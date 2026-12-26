@@ -29,7 +29,8 @@ from desk_robot.memory import MemoryStore
 from desk_robot.multimodal import MultimodalOrchestrator
 from desk_robot.observation_policy import prepare_camera_receipt, receipt_age_is_current
 from desk_robot.operations import OperationError
-from desk_robot.pet import PetController, _belly_pressure_transition
+from desk_robot.pet import PetController
+from desk_robot.pet_aux import belly_pressure_transition as _belly_pressure_transition
 from desk_robot.simulator import (
     SimulatedChat,
     SimulatedHead,

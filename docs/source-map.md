@@ -42,7 +42,7 @@ delivered cap, physical HOLD, or license requirements.
 
 ### Mac package
 
-All 83 direct Python modules, including the package initializer.
+All 84 direct Python modules, including the package initializer.
 API and policy helpers are part of the same runtime, not additional services.
 
 | File | Responsibility |
@@ -102,6 +102,7 @@ API and policy helpers are part of the same runtime, not additional services.
 | [operations.py](../code/laptop/src/desk_robot/operations.py) | Shared bounded asynchronous command operations |
 | [personality_policy.py](../code/laptop/src/desk_robot/personality_policy.py) | Cosmetic personality and optional initiative timing |
 | [pet.py](../code/laptop/src/desk_robot/pet.py) | Explicitly enabled pet initiative, source-aged fuel claims and speech orchestration |
+| [pet_aux.py](../code/laptop/src/desk_robot/pet_aux.py) | Pure aux-sensor, battery, belly-squeeze and boot-epoch transitions for PetController |
 | [private_files.py](../code/laptop/src/desk_robot/private_files.py) | Private file, directory and SQLite path utilities |
 | [proactive_brain.py](../code/laptop/src/desk_robot/proactive_brain.py) | Proactive deliberation and read-only context receipts. Recall requires explicit fleet sharing before querying and returning peer reports. |
 | [range_context.py](../code/laptop/src/desk_robot/range_context.py) | Nearby range evidence caveats for visual guesses |
