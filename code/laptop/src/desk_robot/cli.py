@@ -590,28 +590,32 @@ def main() -> None:
                 run_setup,
             )
 
-            if args.stage == "imu":
-                print(json.dumps(run_imu_setup(args.port), indent=2))
-                return
-            lift_limits = (
-                LiftLimits(args.lift_min, args.lift_max)
-                if args.lift_min is not None and args.lift_max is not None
-                else None
-            )
-            jaw_limits = (
-                JawLimits(
-                    args.jaw_open, args.jaw_closed, args.jaw_sign,
-                    args.jaw_max_delta, baseline_adc=args.jaw_baseline,
-                )
-                if None not in (args.jaw_open, args.jaw_closed, args.jaw_sign, args.jaw_max_delta)
-                else None
-            )
+            lift_args = (args.lift_min, args.lift_max)
+            jaw_args = (args.jaw_open, args.jaw_closed, args.jaw_sign, args.jaw_max_delta)
             direction_flags = {
                 "left_mm": args.dir_left_mm,
                 "right_mm": args.dir_right_mm,
                 "rear_mm": args.dir_rear_mm,
                 "freshness_ms": args.dir_fresh_ms,
             }
+            if args.stage != "all":
+                for option_stage, values in (
+                    ("lift", lift_args),
+                    ("jaw", (*jaw_args, args.jaw_baseline)),
+                    ("direction", direction_flags.values()),
+                ):
+                    if option_stage != args.stage and any(value is not None for value in values):
+                        p.error(
+                            f"{option_stage} options require --stage {option_stage} or --stage all"
+                        )
+            if args.stage == "imu":
+                print(json.dumps(run_imu_setup(args.port), indent=2))
+                return
+            lift_limits = LiftLimits(*lift_args) if None not in lift_args else None
+            jaw_limits = (
+                JawLimits(*jaw_args, baseline_adc=args.jaw_baseline)
+                if None not in jaw_args else None
+            )
             overrides = {key: value for key, value in direction_flags.items() if value is not None}
             dir_limits = (
                 DirectionalClearanceLimits(**overrides)
