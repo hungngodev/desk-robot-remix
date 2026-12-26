@@ -409,15 +409,21 @@ def _register_aux_route(
             return {"robot_id": robot_id, "available": False,
                     "reason": "No physical accessory telemetry adapter"}
         started = monotonic()
-        continuous = sleep_clock.continuous_monotonic()
+        try:
+            continuous = sleep_clock.continuous_monotonic()
+        except OSError:
+            # Without a freshness sample the raw reading cannot ground live context.
+            continuous = None
         try:
             data = await getter()
         except (HeadError, TimeoutError):
             _require_current_voice_tool(request, robot_id, owner, current_tool_context)
             raise
-        elapsed_ms = sleep_clock.elapsed_with_sleep(
-            started, continuous, now_monotonic=monotonic(),
-        ) * 1000.0
+        elapsed_ms = (
+            math.inf if continuous is None else sleep_clock.elapsed_with_sleep(
+                started, continuous, now_monotonic=monotonic(),
+            ) * 1000.0
+        )
         _require_current_voice_tool(request, robot_id, owner, current_tool_context)
         _require_telemetry_identity(data, robot_id, "Auxiliary telemetry robot identity mismatch")
         # Validate adapter diagnostics before admitting any tool receipt.
