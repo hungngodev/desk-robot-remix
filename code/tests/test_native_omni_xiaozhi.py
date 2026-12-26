@@ -1893,31 +1893,21 @@ async def test_native_handoff_rechecks_failed_stop_after_old_flush_await(native)
     )
     module._sessions.update({"mac-01": previous, "mac-02": next_pet})
     module._output_owner = "mac-01"
-    entered, release = asyncio.Event(), asyncio.Event()
+    events = ({"type": "response.cancel"},)
+    remote_cancels = []
 
     async def old_flush():
-        entered.set()
-        await release.wait()
-        return ({"type": "response.cancel"},)
-
-    previous._invalidate_head_first = old_flush
-    previous._schedule_remote_cancel = lambda _events: None
-    task = asyncio.create_task(module.claim_speaker(next_pet))
-    try:
-        await asyncio.wait_for(entered.wait(), timeout=0.6)
-        # A concurrent failed hardware STOP makes the prior owner uncertain
-        # while this claim is still waiting for the original flush.
+        # Model a failed STOP after the claim starts, before the old flush returns.
         async with module._output_owner_lock:
             module._output_owner_unverified = "mac-01"
-        release.set()
-        assert await asyncio.wait_for(task, timeout=0.7) is False
-        assert module._output_owner == "mac-01"
-        assert module._output_owner_unverified == "mac-01"
-    finally:
-        release.set()
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        return events
+
+    previous._invalidate_head_first = old_flush
+    previous._schedule_remote_cancel = remote_cancels.append
+    assert await module.claim_speaker(next_pet) is False
+    assert remote_cancels == [events]
+    assert module._output_owner == "mac-01"
+    assert module._output_owner_unverified == "mac-01"
 
 
 async def test_native_handoff_slow_old_stop_does_not_block_human_fleet_floor(
