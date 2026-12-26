@@ -225,14 +225,15 @@ def test_doctor_only_requests_live_media_when_requested(
         return {"motor_armed_or_charging_verified": False}
 
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)
-    absent_secrets = tmp_path / "absent.env"
+    selected_secrets = tmp_path / "selected.env"
+    selected_secrets.touch(mode=0o600)
     monkeypatch.setattr(cli, "inspect_live_media", inspect)
     monkeypatch.setattr(sys, "argv", [
-        "desk-robot", "--secrets", str(absent_secrets),
+        "desk-robot", "--secrets", str(selected_secrets),
         "--url", "http://127.0.0.1:9876", "doctor", *flags,
     ])
     cli.main()
-    assert not absent_secrets.exists()
+    assert selected_secrets.read_bytes() == b""
     report = json.loads(capsys.readouterr().out)
     assert report["physical_test_status"] == "not run"
     assert [r["id"] for r in report["robots"]] == [f"robot-{n:02}" for n in range(1, 6)]
@@ -269,7 +270,7 @@ def test_doctor_reports_degraded_optional_subsystems_without_hardware(
             raise ValueError("device unavailable")
 
     monkeypatch.setattr(cli, "load_settings", lambda _: settings)
-    monkeypatch.setattr(cli, "load_env", lambda _: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(cli.shutil, "which", lambda _: None)
     monkeypatch.setattr(cli, "require_local_serial_device", check_device)
     monkeypatch.delenv("DRX_TEST_OPERATOR", raising=False)
@@ -350,7 +351,7 @@ def test_cli_serve_bounds_request_drain_before_runtime_cleanup(monkeypatch):
     app = object()
     calls = []
     monkeypatch.setattr(cli, "load_settings", lambda path: settings)
-    monkeypatch.setattr(cli, "load_env", lambda path: None)
+    monkeypatch.setattr(cli, "load_env", lambda _path, *, missing_ok: None)
     monkeypatch.setattr(api, "create_app", lambda config: app)
     monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
     monkeypatch.setattr(sys, "argv", ["desk-robot", "serve"])
@@ -390,7 +391,7 @@ async def app(scope, receive, send):
             record("cancelled")
 
 cli.load_settings = lambda path: SimpleNamespace(mode="hardware")
-cli.load_env = lambda path: None
+cli.load_env = lambda _path, *, missing_ok: None
 api.create_app = lambda settings: app
 sys.argv = ["desk-robot", "serve", "--port", "0"]
 cli.main()
