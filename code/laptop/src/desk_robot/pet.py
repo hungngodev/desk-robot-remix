@@ -4360,9 +4360,18 @@ class PetController:
         person_cue_fallback: Callable[[], Coroutine[Any, Any, None]] | None,
     ) -> str | None:
         """Reply-only chat adapters, including the local simulator."""
+        declined_at_entry = False
+
+        async def reply_at_entry():
+            nonlocal declined_at_entry
+            if not model_context_permitted():
+                declined_at_entry = True
+                return None
+            return await self.conversation.chat.reply(history)
+
         text = await PetController._timely_proactive_model(
             self,
-            lambda: self.conversation.chat.reply(history),
+            reply_at_entry,
             sources_current=room_current,
             offered_at=offered_at,
             offered_continuous_at=offered_continuous_at,
@@ -4371,6 +4380,7 @@ class PetController:
             state.suppressed += 1
             state.last_initiative_suppression = (
                 "room_context_superseded" if room_current is not None and not room_current()
+                else "model_context_superseded" if declined_at_entry
                 else "event_expired_during_reasoning"
             )
             return None
@@ -4423,7 +4433,13 @@ class PetController:
                 person_cue_fallback=person_cue_fallback,
             )
 
-        def decide_at_entry(allowed_tools):
+        declined_at_entry = False
+
+        async def decide_at_entry(allowed_tools):
+            nonlocal declined_at_entry
+            if not turn_permitted():
+                declined_at_entry = True
+                return None
             receipt = inspected_receipt
             if receipt is not None and "fuel_age_s" in receipt:
                 elapsed = PetController._observation_age_s(
@@ -4443,8 +4459,8 @@ class PetController:
                     message = dict(history[-1], content=json.dumps(
                         current_receipt, ensure_ascii=True, separators=(",", ":"), default=str,
                     ))
-                    return decide([*history[:-1], message], tools=allowed_tools)
-            return decide(history, tools=allowed_tools)
+                    return await decide([*history[:-1], message], tools=allowed_tools)
+            return await decide(history, tools=allowed_tools)
 
         tools = first_tools
         prompt = history[0]["content"]
@@ -4466,9 +4482,10 @@ class PetController:
             )
             if choice is None:
                 room_expired = evidence.room_current is not None and not evidence.room_current()
-                if not room_expired and not evidence.sources_current():
+                if not room_expired and (declined_at_entry or not evidence.sources_current()):
                     state.suppress_initiative(
-                        "tool_result_superseded" if turn_permitted() else "model_context_superseded"
+                        "model_context_superseded" if declined_at_entry or not turn_permitted()
+                        else "tool_result_superseded"
                     )
                     if scheduled_activity:
                         state.last_activity_decision = "defer"
