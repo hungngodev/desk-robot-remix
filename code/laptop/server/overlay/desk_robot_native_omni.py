@@ -3077,6 +3077,14 @@ class NativeOmniSession:
                 if terminal == terminal_response:
                     continue
                 terminal_response = terminal
+                if "response" in event:
+                    response = event["response"]
+                    if (
+                        not isinstance(response, dict)
+                        or response.get("id", response_id) != response_id
+                        or response.get("status", "completed") != "completed"
+                    ):
+                        self._native_output_words.pop(response_id, None)
             previous_response = self.wire.response_id
             pcm = self.wire.handle_event(event)
             if (kind == "response.created" and self.wire.response_id is not None
