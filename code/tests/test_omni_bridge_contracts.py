@@ -390,8 +390,13 @@ async def test_uncertain_dedicated_halt_never_retries_or_restores_commands(
         assert posts == ["/api/stop"]
 
 
-def test_format_receipt_marks_provider_unavailable_only_on_409_vision_detail(monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("tokens")
+async def test_vision_provider_failure_reaches_the_registered_look_tool(monkeypatch, settings):
     from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from desk_robot.api import create_app
 
     reg = ModuleType("plugins_func.register")
     reg.Action = SimpleNamespace(REQLLM=3, NONE=1)
@@ -402,7 +407,7 @@ def test_format_receipt_marks_provider_unavailable_only_on_409_vision_detail(mon
     wire.coordinator_base_url = lambda: "http://127.0.0.1:8765"
     bridge_mod = ModuleType("desk_robot_bridge")
     bridge_mod.connections = {}
-    bridge_mod.robot_for_device = lambda _device: "robot-01"
+    bridge_mod.robot_for_device = lambda _device: settings.robots[0].id
     monkeypatch.setitem(sys.modules, "desk_robot_bridge", bridge_mod)
     monkeypatch.setitem(sys.modules, "plugins_func", ModuleType("plugins_func"))
     monkeypatch.setitem(sys.modules, "plugins_func.register", reg)
@@ -414,24 +419,65 @@ def test_format_receipt_marks_provider_unavailable_only_on_409_vision_detail(mon
     spec.loader.exec_module(desk_robot_tools)
 
     detail = "observation_unavailable: local vision provider failed"
-    matched = desk_robot_tools._format_receipt(
-        httpx.Response(409, json={"detail": detail}), "look", "robot-01", True,
-    )
-    assert matched["error_code"] == "observation_unavailable"
-    assert matched["provider_unavailable"] is True
+    robot = settings.robots[0]
+    head = SimpleNamespace(device_id="head-01")
+    robot.device_id = head.device_id
+    bridge_mod.connections[head.device_id] = head
+    bridge_mod.voice_turn_generation = {head.device_id: 1}
+    monkeypatch.setenv(settings.speech_bridge_token_env, "s" * 40)
+    async def look(robot_id, question, *, turn_is_current, voice_turn_generation):
+        assert (robot_id, question, voice_turn_generation) == (robot.id, "What is there?", 1)
+        assert turn_is_current()
+        raise RuntimeError(detail)
 
-    other_409 = desk_robot_tools._format_receipt(
-        httpx.Response(409, json={"detail": "camera busy"}), "look", "robot-01", True,
+    runtime = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot),
+        multimodal=SimpleNamespace(_turn_epoch={robot.id: 0}, look=look),
+        _voice_turn_generations={robot.id: 1},
+        voice_events=SimpleNamespace(monitor_ready=True, _event_generation=1),
+        pet=SimpleNamespace(voice_monitor_ready=True),
+        close=AsyncMock(),
     )
-    assert other_409["error_code"] == "observation_unavailable"
-    assert "provider_unavailable" not in other_409
+    app = create_app(settings, runtime=runtime)
+    original_client = httpx.AsyncClient
+    mac_responses = []
 
-    bad_json = desk_robot_tools._format_receipt(
-        httpx.Response(409, content=b"not-json"), "look", "robot-01", True,
-    )
-    assert "provider_unavailable" not in bad_json
+    async def capture(response):
+        mac_responses.append((response.status_code, await response.aread()))
 
+    def client_factory(*args, **kwargs):
+        return original_client(
+            *args, transport=httpx.ASGITransport(app=app),
+            event_hooks={"response": [capture]}, **kwargs,
+        )
+
+    monkeypatch.setattr(desk_robot_tools.httpx, "AsyncClient", client_factory)
+    async with app.router.lifespan_context(app):
+        matched = await desk_robot_tools.call(head, "look", {"question": "What is there?"})
+    (status, raw), = mac_responses
+    assert status == 409 and json.loads(raw) == {"error": detail}
+    generic = {
+        "error": "Robot Mac rejected request (409)",
+        "retried": False,
+        "error_code": "observation_unavailable",
+    }
+    assert matched == {**generic, "provider_unavailable": True}
+
+    for response in (
+        httpx.Response(409, json={"error": "camera busy"}),
+        httpx.Response(409, json={"detail": detail}),
+        httpx.Response(409, content=b"not-json"),
+    ):
+        assert desk_robot_tools._format_receipt(response, "look", robot.id, True) == generic
     non_look = desk_robot_tools._format_receipt(
-        httpx.Response(409, json={"detail": detail}), "status", "robot-01", True,
+        httpx.Response(409, json={"error": detail}), "status", robot.id, True,
     )
-    assert "provider_unavailable" not in non_look
+    assert non_look == {"error": "Robot Mac rejected request (409)", "retried": False}
+
+    bounded = raw.ljust(desk_robot_tools._MAX_TOOL_RESPONSE_BYTES, b" ")
+    assert desk_robot_tools._format_receipt(
+        httpx.Response(409, content=bounded), "look", robot.id, True,
+    ) == matched
+    oversized = httpx.Response(409, content=bounded + b" ")
+    monkeypatch.setattr(oversized, "json", lambda **_: pytest.fail("Oversized receipt parsed"))
+    assert desk_robot_tools._format_receipt(oversized, "look", robot.id, True) == generic
