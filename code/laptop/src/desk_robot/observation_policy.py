@@ -1,7 +1,57 @@
 """Pure observation receipt calculations, without a database or clock owner."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from .sleep_clock import is_valid_clock_sample, validate_elapsed_with_sleep
+
+
+def is_valid_scope_generation(value: object) -> bool:
+    """Return True for an optional non-negative integer generation (rejects bool)."""
+    return value is None or (type(value) is int and value >= 0)
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeFence:
+    """Immutable consent, epoch, and turn snapshot for volatile observation checks."""
+
+    consent_generation: int | None = None
+    connection_epoch: int | None = None
+    turn_generation: int | None = None
+    question_epoch: int | None = None
+
+    def is_current(
+        self,
+        *,
+        consent_enabled: bool = True,
+        consent_generation: int | None = None,
+        connection_epoch: int | None = None,
+        turn_generation: int | None = None,
+        question_epoch: int | None = None,
+        require_exact_consent: bool = True,
+    ) -> bool:
+        """Return True only when every fence dimension matches live state.
+
+        When ``require_exact_consent`` is False, an absent ``consent_generation``
+        argument skips consent-generation matching; all other dimensions always
+        compare exactly so missing stored epochs fail closed.
+        """
+        if consent_enabled is not True:
+            return False
+        consent_ok = (
+            self.consent_generation == consent_generation
+            if require_exact_consent
+            else (
+                consent_generation is None
+                or self.consent_generation == consent_generation
+            )
+        )
+        return (
+            consent_ok
+            and self.connection_epoch == connection_epoch
+            and self.turn_generation == turn_generation
+            and self.question_epoch == question_epoch
+        )
 
 
 def receipt_age_is_current(

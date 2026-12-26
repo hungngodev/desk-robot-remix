@@ -4,7 +4,9 @@ import math
 
 import pytest
 from desk_robot.observation_policy import (
+    ScopeFence,
     camera_receipt_is_current,
+    is_valid_scope_generation,
     prepare_camera_receipt,
     receipt_age_is_current,
 )
@@ -127,3 +129,40 @@ def test_valid_explicit_wall_receipt_survives_clock_offset_change(stamp):
         monotonic_now=100.0, received_at=95.0, max_age=10.0,
         source_identity=None, receipt_wall_at=stamp,
     ) == ("event", stamp)
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (None, True), (0, True), (7, True), (-1, False), (True, False), ("1", False), (1.0, False),
+])
+def test_is_valid_scope_generation(value, expected):
+    assert is_valid_scope_generation(value) is expected
+
+
+def test_scope_fence_exact_and_optional_consent_checks():
+    fence = ScopeFence(
+        consent_generation=2, connection_epoch=4, turn_generation=9, question_epoch=3,
+    )
+    assert fence.is_current(
+        consent_generation=2, connection_epoch=4, turn_generation=9, question_epoch=3,
+    )
+    assert not fence.is_current(
+        consent_enabled=False, consent_generation=2,
+        connection_epoch=4, turn_generation=9, question_epoch=3,
+    )
+    assert not fence.is_current(
+        consent_generation=None, connection_epoch=4, turn_generation=9, question_epoch=3,
+    )
+    assert fence.is_current(
+        consent_generation=None, connection_epoch=4, turn_generation=9, question_epoch=3,
+        require_exact_consent=False,
+    )
+    assert not fence.is_current(
+        consent_generation=3, connection_epoch=4, turn_generation=9, question_epoch=3,
+        require_exact_consent=False,
+    )
+    assert not fence.is_current(
+        consent_generation=2, connection_epoch=None, turn_generation=9, question_epoch=3,
+    )
+    assert not ScopeFence(consent_generation=2, connection_epoch=None).is_current(
+        consent_generation=2, connection_epoch=0,
+    )

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Sequence
 
 from .brain_context import evidence_excerpt
+from .observation_policy import ScopeFence, is_valid_scope_generation
 from .sensor_event_contract import (
     SOUND_EVENT_KINDS,
     TOUCH_BURST_WINDOW_S,
@@ -388,8 +389,7 @@ class AttentionLedger:
         if (not isinstance(event_id, str)
                 or re.fullmatch(r"omni_[0-9a-f]{12}_[0-9a-f]{20}", event_id) is None):
             return False
-        if (consent_generation is not None
-                and (type(consent_generation) is not int or consent_generation < 0)):
+        if not is_valid_scope_generation(consent_generation):
             return False
         if event_id in state.heard_ids or not self.heard_is_current(robot_id, at):
             # An old model transcript completing after a newer authenticated
@@ -661,10 +661,12 @@ class AttentionLedger:
         # The accepted model transcript belongs to a newer authenticated
         # human voice epoch than the previous topic. It is still uncertain
         # ASR, NEVER a motion command, but must not be masked by old dialogue.
-        asr_permitted = (
-            live_consent_enabled is True
-            and (live_consent_generation is None
-                 or state.asr_consent_generation == live_consent_generation)
+        asr_permitted = ScopeFence(
+            consent_generation=state.asr_consent_generation,
+        ).is_current(
+            consent_enabled=live_consent_enabled is True,
+            consent_generation=live_consent_generation,
+            require_exact_consent=False,
         )
         newer_asr = (
             asr_permitted
@@ -684,11 +686,14 @@ class AttentionLedger:
             )
         if state.interrupted_asr is not None:
             _, fragment, stamp, grant = state.interrupted_asr
-            if (live_consent_enabled is True
-                    and _within_window(
-                        stamp, state.interrupted_asr_cont_at, now, cont_now, 90.0,
-                    )
-                    and (live_consent_generation is None or grant == live_consent_generation)):
+            if (
+                ScopeFence(consent_generation=grant).is_current(
+                    consent_enabled=live_consent_enabled is True,
+                    consent_generation=live_consent_generation,
+                    require_exact_consent=False,
+                )
+                and _within_window(stamp, state.interrupted_asr_cont_at, now, cont_now, 90.0)
+            ):
                 pieces.append("Earlier ASR (uncertain context): " + fragment[:40])
         # A voluntary social topic has lower conversational priority than
         # the recent user's completed/interrupted topic. Preserve that fact

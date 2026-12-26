@@ -31,7 +31,11 @@ if TYPE_CHECKING:
 from .brain_context import requested_tool_kinds
 from .config import quiet_hours_active
 from .cue_ranking import rank_cues
-from .observation_policy import receipt_age_is_current
+from .observation_policy import (
+    ScopeFence,
+    is_valid_scope_generation,
+    receipt_age_is_current,
+)
 from .operations import bounded_head_reply as _bounded_head_reply
 from .room_station import (
     ROOM_OBSERVATION_SOURCE,
@@ -330,13 +334,20 @@ class CameraFrameHub:
             room_listeners.append(weakref.ref(_purge_revoked_room))
             self._room_listener_ref = _purge_revoked_room
 
+    def _room_fence_is_current(self, allowed: bool, grant: int | None) -> bool:
+        return ScopeFence(
+            consent_generation=self._shared_room_grant,
+            connection_epoch=self._shared_room_epoch,
+        ).is_current(
+            consent_enabled=allowed,
+            consent_generation=grant,
+            connection_epoch=getattr(self, "_room_connection_epoch", 0),
+        )
+
     def _sync_room_consent(self) -> tuple[bool, int | None]:
         """Purge a cached observation after consent or USB connection turnover."""
         allowed, grant = self._room_grant()
-        if self._shared_room is not None and (
-            not allowed or grant != self._shared_room_grant
-            or self._shared_room_epoch != self._room_connection_epoch
-        ):
+        if self._shared_room is not None and not self._room_fence_is_current(allowed, grant):
             self._shared_room = None
             self._shared_room_grant = None
             self._shared_room_epoch = None
@@ -391,7 +402,15 @@ class CameraFrameHub:
         if epoch != getattr(self, "_room_connection_epoch", 0):
             return  # Reject delayed callback from disconnected serial epoch.
         allowed, grant = self._sync_room_consent()
-        if not allowed or (grant_generation is not None and grant_generation != grant):
+        if not ScopeFence(
+            consent_generation=grant,
+            connection_epoch=getattr(self, "_room_connection_epoch", 0),
+        ).is_current(
+            consent_enabled=allowed,
+            consent_generation=grant_generation,
+            connection_epoch=epoch,
+            require_exact_consent=False,
+        ):
             return  # Never admit a shared observation under a different grant.
         acq_gen = getattr(observation, "acquisition_consent_generation", None)
         acq_epoch = getattr(observation, "acquisition_connection_epoch", None)
@@ -412,13 +431,7 @@ class CameraFrameHub:
         allowed, grant = self._sync_room_consent()
         room = self._shared_room
         epoch = self._shared_room_epoch
-        if (
-            not allowed
-            or grant != self._shared_room_grant
-            or room is None
-            or epoch is None
-            or epoch != getattr(self, "_room_connection_epoch", 0)
-        ):
+        if room is None or epoch is None or not self._room_fence_is_current(allowed, grant):
             return None
         return room.received_at, epoch
 
@@ -873,13 +886,9 @@ class CameraFrameHub:
             not isinstance(question, str) or "\x00" in question
         ):
             raise ValueError("Invalid read-only tool question provenance")
-        if camera_consent_generation is not None and (
-            type(camera_consent_generation) is not int or camera_consent_generation < 0
-        ):
+        if not is_valid_scope_generation(camera_consent_generation):
             raise ValueError("Invalid camera consent generation")
-        if voice_turn_generation is not None and (
-            type(voice_turn_generation) is not int or voice_turn_generation < 0
-        ):
+        if not is_valid_scope_generation(voice_turn_generation):
             raise ValueError("Invalid voice turn generation")
         # Receipt stamps are local Mac monotonic time, not untrusted device
         # clocks. A far-future completion would otherwise occupy this kind's
@@ -1113,9 +1122,7 @@ class CameraFrameHub:
                 or not 1 <= len(transcript.strip()) <= 240
                 or "\x00" in transcript or not _finite(received_at)):
             raise ValueError("Invalid native ASR turn evidence")
-        if voice_turn_generation is not None and (
-            type(voice_turn_generation) is not int or voice_turn_generation < 0
-        ):
+        if not is_valid_scope_generation(voice_turn_generation):
             raise ValueError("Invalid native ASR turn generation")
         # A future Mac receipt could remain dormant and later reappear as
         # a new human request. Keep historical ASR only within its normal TTL.
@@ -1235,12 +1242,8 @@ class CameraFrameHub:
     ) -> None:
         allowed, grant = self._sync_room_consent()
         room = self._shared_room
-        epoch_ok = getattr(self, "_shared_room_epoch", None) == getattr(
-            self, "_room_connection_epoch", 0
-        )
         cont_now = continuous_monotonic()
-        if (allowed and grant == self._shared_room_grant and epoch_ok
-                and room is not None):
+        if room is not None and self._room_fence_is_current(allowed, grant):
             age_s = _room_receipt_age(room, now, continuous_now=cont_now)
             if age_s is None:
                 return
@@ -1677,7 +1680,43 @@ class MultimodalOrchestrator:
             self._camera_grants[robot_id] = current
             self.hub.discard_video(robot_id)
         self._camera_consent_last_enabled[robot_id] = enabled
-        return enabled and current == origin
+        return ScopeFence(consent_generation=origin).is_current(
+            consent_enabled=enabled,
+            consent_generation=current,
+        )
+
+    def _camera_scope(
+        self, robot_id: str, *,
+        consent_generation: int | None,
+        include_connection: bool = False,
+        include_turn: bool = False,
+        include_question: bool = False,
+    ) -> ScopeFence:
+        return ScopeFence(
+            consent_generation=consent_generation,
+            connection_epoch=(
+                self.hub._generation[robot_id] if include_connection else None
+            ),
+            turn_generation=self._turn_epoch[robot_id] if include_turn else None,
+            question_epoch=self._question_epoch[robot_id] if include_question else None,
+        )
+
+    def _camera_scope_current(self, robot_id: str, scope: ScopeFence) -> bool:
+        if self._closed or not self._camera_grant_valid(robot_id, scope.consent_generation):
+            return False
+        return scope.is_current(
+            consent_enabled=True,
+            consent_generation=scope.consent_generation,
+            connection_epoch=(
+                self.hub._generation[robot_id] if scope.connection_epoch is not None else None
+            ),
+            turn_generation=(
+                self._turn_epoch[robot_id] if scope.turn_generation is not None else None
+            ),
+            question_epoch=(
+                self._question_epoch[robot_id] if scope.question_epoch is not None else None
+            ),
+        )
 
     def _scheduled_camera_quiet(self, source: str) -> bool:
         return source in ("sensor", "proactive") and quiet_hours_active(
@@ -1977,14 +2016,16 @@ class MultimodalOrchestrator:
                         source = "speech" if local_speech else "proactive"
                         turn = self._turn_epoch[robot_id]
                         generation = self.hub._generation[robot_id]
+                        frame_scope = self._camera_scope(
+                            robot_id, consent_generation=camera_grant,
+                            include_connection=True, include_turn=True,
+                        )
                         try:
                             prepared = await self._prepare_bounded(
                                 jpeg, priority=source == "speech",
                                 robot_id=robot_id, received=received,
-                                admit=lambda generation=generation, turn=turn, received=received: (
-                                    self._camera_grant_valid(robot_id, camera_grant)
-                                    and generation == self.hub._generation[robot_id]
-                                    and turn == self._turn_epoch[robot_id]
+                                admit=lambda scope=frame_scope, received=received: (
+                                    self._camera_scope_current(robot_id, scope)
                                     and received > self._last_fleet_human_turn_at
                                 ),
                             )
@@ -2328,9 +2369,11 @@ class MultimodalOrchestrator:
             # Keep the 1 FPS visual stream for a genuinely long utterance,
             # but cap unacknowledged camera work if a VAD end is lost. The
             # voice floor itself remains held until explicit end/disconnect.
+            speech_scope = ScopeFence(
+                consent_generation=camera_grant, turn_generation=turn,
+            )
             for _ in range(60):
-                if (self._closed or turn != self._turn_epoch[robot_id]
-                        or not self._camera_grant_valid(robot_id, camera_grant)
+                if (not self._camera_scope_current(robot_id, speech_scope)
                         or not self.hub.user_active(
                             robot_id, time.monotonic()
                         )):
@@ -2346,8 +2389,7 @@ class MultimodalOrchestrator:
                         if turn != self._turn_epoch[robot_id]:
                             return  # Older cancelled sampler cannot own a new VAD turn.
                     except Exception as exc:
-                        if (self._closed or turn != self._turn_epoch[robot_id]
-                                or not self._camera_grant_valid(robot_id, camera_grant)):
+                        if not self._camera_scope_current(robot_id, speech_scope):
                             return
                         # A question can take over during decode. Keep its comparison
                         # frames and resume the same utterance at the normal cadence.
@@ -2453,9 +2495,10 @@ class MultimodalOrchestrator:
     ) -> tuple[bytes, float, tuple[int, int, int] | None]:
         """One real device read until its task exits, even after a timeout."""
         camera_grant = getattr(self.settings, "camera_consent_generation", None)
-        turn = self._turn_epoch[robot_id]
-        question = self._question_epoch[robot_id]
-        generation = self.hub._generation[robot_id]
+        owner_scope = self._camera_scope(
+            robot_id, consent_generation=camera_grant,
+            include_connection=True, include_turn=True, include_question=True,
+        )
 
         def require_owner():
             if self._closed:
@@ -2463,10 +2506,15 @@ class MultimodalOrchestrator:
             if (getattr(self.settings, "mode", "hardware") == "hardware"
                     and not self._camera_grant_valid(robot_id, camera_grant)):
                 raise RuntimeError("Camera consent revoked before device capture")
-            if (turn != self._turn_epoch[robot_id]
-                    or question != self._question_epoch[robot_id]
-                    or generation != self.hub._generation[robot_id]
-                    or (current_turn is not None and not current_turn())):
+            if (not ScopeFence(
+                connection_epoch=owner_scope.connection_epoch,
+                turn_generation=owner_scope.turn_generation,
+                question_epoch=owner_scope.question_epoch,
+            ).is_current(
+                connection_epoch=self.hub._generation[robot_id],
+                turn_generation=self._turn_epoch[robot_id],
+                question_epoch=self._question_epoch[robot_id],
+            ) or (current_turn is not None and not current_turn())):
                 raise FrameAdmissionDropped("Camera capture superseded before device read")
             if self._scheduled_camera_quiet(source):
                 raise RuntimeError("Scheduled quiet hours block speculative camera capture")
@@ -2523,7 +2571,7 @@ class MultimodalOrchestrator:
             # for native speech coalescing. Preserve a genuinely newer
             # receipt or consent generation published while the read waited.
             self.hub.discard_video_if_current(
-                robot_id, generation=generation, last_capture=last_capture,
+                robot_id, generation=owner_scope.connection_epoch, last_capture=last_capture,
             )
             raise
         finally:
@@ -2970,10 +3018,13 @@ class MultimodalOrchestrator:
         self._sync_camera_boot(robot_id)
         now = time.monotonic()
         cont_now = continuous_monotonic()
+        look_scope = ScopeFence(
+            consent_generation=camera_consent_generation,
+            connection_epoch=camera_generation,
+        )
         return (
             current_turn()
-            and self._camera_grant_valid(robot_id, camera_consent_generation)
-            and camera_generation == self.hub._generation[robot_id]
+            and self._camera_scope_current(robot_id, look_scope)
             and self._look_frames_fresh(chosen, now, now_continuous=cont_now)
         )
 
@@ -3035,10 +3086,13 @@ class MultimodalOrchestrator:
         if not current_turn():
             raise RuntimeError("Visual answer superseded by new speech")
         # Revoking consent during inference must not publish private evidence.
-        if (not self.settings.voice_vision_tools_enabled
-                or (camera_consent_generation is not None
-                    and getattr(self.settings, "camera_consent_generation", None)
-                    != camera_consent_generation)):
+        if not ScopeFence(
+            consent_generation=getattr(self.settings, "camera_consent_generation", None),
+        ).is_current(
+            consent_enabled=bool(self.settings.voice_vision_tools_enabled),
+            consent_generation=camera_consent_generation,
+            require_exact_consent=False,
+        ):
             raise RuntimeError("Camera consent revoked during visual analysis")
         self._sync_camera_boot(robot_id)
         if camera_generation != self.hub._generation[robot_id]:
@@ -3150,10 +3204,14 @@ class MultimodalOrchestrator:
         metrics, turn, question_epoch, current, reserved, end = self._claim_look(robot_id)
         self._look_sources[robot_id] = voice_turn_generation
 
+        look_turn_scope = ScopeFence(turn_generation=turn, question_epoch=question_epoch)
+
         def current_turn() -> bool:
             return (not self._closed
-                    and self._turn_epoch[robot_id] == turn
-                    and self._question_epoch[robot_id] == question_epoch
+                    and look_turn_scope.is_current(
+                        turn_generation=self._turn_epoch[robot_id],
+                        question_epoch=self._question_epoch[robot_id],
+                    )
                     and self._look_sources.get(robot_id) == voice_turn_generation
                     and (turn_is_current is None or turn_is_current()))
 
@@ -3167,13 +3225,12 @@ class MultimodalOrchestrator:
             raise
         except asyncio.CancelledError:
             metrics["visual_errors"] += 1
-            if (
-                not getattr(self.settings, "voice_vision_tools_enabled", False)
-                or (
-                    camera_consent_generation is not None
-                    and getattr(self.settings, "camera_consent_generation", None)
-                    != camera_consent_generation
-                )
+            if not ScopeFence(
+                consent_generation=getattr(self.settings, "camera_consent_generation", None),
+            ).is_current(
+                consent_enabled=bool(getattr(self.settings, "voice_vision_tools_enabled", False)),
+                consent_generation=camera_consent_generation,
+                require_exact_consent=False,
             ):
                 raise RuntimeError("Camera consent revoked during visual query") from None
             if not current_turn():
