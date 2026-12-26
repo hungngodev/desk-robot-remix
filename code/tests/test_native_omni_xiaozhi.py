@@ -13795,8 +13795,12 @@ async def test_native_pressure_at_prompt(
         ),
         start=AsyncMock(), close=AsyncMock(),
     )
-    ticks = iter((0, 10_000_000))
-    monkeypatch.setattr(api_robot_status, "monotonic_ns", lambda: next(ticks))
+    awake_ticks = iter((0.0, 0.010))
+    continuous_ticks = iter((0.0, 0.010))
+    monkeypatch.setattr(api_robot_status, "monotonic", lambda: next(awake_ticks))
+    monkeypatch.setattr(
+        api_robot_status.sleep_clock, "continuous_monotonic", lambda: next(continuous_ticks),
+    )
     session = make_session()
     session.token = tokens["DESK_ROBOT_TOOL_TOKEN"]
     session._tool_question = "What is the current pressure?"
