@@ -2596,12 +2596,16 @@ class NativeOmniSession:
                     # scheduler or the fallback HTTP waiter completed on time.
                     try:
                         now_cont = continuous_monotonic()
+                        elapsed = (
+                            check_batch_elapsed_s(
+                                started_mono, started_cont,
+                                now_mono=time.monotonic(), now_cont=now_cont,
+                            )
+                            if started_cont is not None and now_cont is not None
+                            else None
+                        )
                     except OSError:
-                        now_cont = None
-                    elapsed = check_batch_elapsed_s(
-                        started_mono, started_cont,
-                        now_mono=time.monotonic(), now_cont=now_cont,
-                    )
+                        elapsed = None
                     if is_provider_unavailable_result(route, result, self.robot, elapsed):
                         self.native_readonly_tools_dropped += 1
                         facts[index] = unavailable_route_fact(
