@@ -1203,11 +1203,13 @@ def _ground_voice_context(result: dict) -> dict | None:
                 and item.get("operator_edited") is True):
             recollection["summary_source"] = "Operator edit, not verbatim speech"
         elif (item.get("operator_edited") is True
-                and recollection["kind"] in ("person", "hand", "key", "candy", "object", "scene")
                 and source_robot == recollection["source_robot"] and len(source_robot) <= 40
                 and isinstance(robot_id, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", robot_id)
                 and witnessed is (source_robot == robot_id)):
-            recollection["summary_source"] = "Operator edit of a camera guess"
+            if recollection["kind"] in ("person", "hand", "key", "candy", "object", "scene"):
+                recollection["summary_source"] = "Operator edit of a camera guess"
+            elif kind == "peer_utterance" and witnessed is False:
+                recollection["summary_source"] = "Operator edit, not verbatim speech"
         event_id = item.get("event_id")
         observed_at = item.get("observed_at")
         confidence = item.get("confidence")
