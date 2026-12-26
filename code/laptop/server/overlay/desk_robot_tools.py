@@ -769,13 +769,12 @@ async def desk_robot_memories(conn, /, question="", **unexpected):
     "desk_robot_situation",
     description(
         "desk_robot_situation",
-        "Read THIS robot's current authenticated camera receipt metadata, "
-        "recent physical sensor cues and completed local visual tool results. "
-        "Use when the human asks about something happening now or a recent "
-        "interaction. Requires live vision consent, but NOT persistent memory "
-        "consent. Camera receipts are not object sightings. A prior VLM "
-        "interpretation is untrusted and may already be outdated. This tool "
-        "cannot inspect stored memories, issue motion or enable charging.",
+        "Read THIS robot's recent sensor and interaction cues. Use for questions about "
+        "what just happened. Recent touch and reported safety status can be available "
+        "with the camera off. Camera receipts, visual interpretations and live voice "
+        "transcripts require live vision consent. A camera receipt is not an object "
+        "sighting, and prior visual interpretations may be outdated. This tool cannot "
+        "inspect stored memories, issue motion or enable charging.",
     ),
     ToolType.IOT_CTL,
 )
