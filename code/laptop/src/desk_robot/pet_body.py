@@ -228,7 +228,8 @@ async def observe_imu(
             state.events += 1
             state.handling_events += 1
             state.last_event = description
-            if not await host._persist_body_observation(robot_id, change):
+            if (not await host._persist_body_observation(robot_id, change)
+                    or (batch is not None and batch.cleanup_errors)):
                 continue
             host._consider_speech(
                 robot_id, change, generation, received_at=received_at,
