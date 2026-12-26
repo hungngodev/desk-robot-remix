@@ -982,6 +982,14 @@ async def test_b02_pet_controller_live_proactive_bid_lifecycle_and_restart(
             "robot-01", SceneChange("person", "User nearby", 1.0), 1,
             offered_at=clock[0], offered_continuous_at=clock[0],
         )
+        live_bid = pet.proactive_bids.active_bid_for_robot("robot-01")
+        assert live_bid is not None and live_bid.issued_at == clock[0]
+        assert pet.observe_human_response(
+            "robot-01", "Not now, thanks.", now=clock[0] - 1.0,
+        ) is None
+        assert pet.proactive_bids.active_bid_for_robot("robot-01") is live_bid
+        assert pet.proactive_bids.streak("robot-01", "person") == 0
+
         assert pet.observe_human_response(
             "robot-01", "Not now, thanks.", now=clock[0] + 2.0,
         ) == "decline"
