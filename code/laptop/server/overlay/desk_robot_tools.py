@@ -464,12 +464,7 @@ def _format_receipt(response, route, robot, readonly):
                 ):
                     result["provider_unavailable"] = True
         return result
-    raw_content = getattr(response, "content", None)
-    if isinstance(raw_content, (bytes, bytearray)) and len(raw_content) > _MAX_TOOL_RESPONSE_BYTES:
-        return {"error": "Robot Mac tool response exceeds size limit", "retried": False}
-    raw_text = getattr(response, "text", None)
-    if (raw_content is None and isinstance(raw_text, str)
-            and len(raw_text.encode("utf-8", errors="ignore")) > _MAX_TOOL_RESPONSE_BYTES):
+    if len(response.content) > _MAX_TOOL_RESPONSE_BYTES:
         return {"error": "Robot Mac tool response exceeds size limit", "retried": False}
     try:
         result = response.json(object_pairs_hook=unique_json_pairs)
