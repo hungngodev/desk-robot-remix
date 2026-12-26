@@ -37,6 +37,9 @@ def test_runtime_bench_runtime_handoff_discards_previous_epoch(monkeypatch, tmp_
     nonces = iter(f"{n:016x}" for n in range(1, 10))
     monkeypatch.setattr(room_station.secrets, "token_hex", lambda _: next(nonces))
     monkeypatch.setattr(room_station, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(room_station, "continuous_monotonic", lambda: clock[0])
+    monkeypatch.setitem(capture.__globals__, "continuous_monotonic_sample",
+                        lambda: (clock[0], True))
 
     class Port:
         """Model CDC buffering using real POSIX advisory lock contention."""
