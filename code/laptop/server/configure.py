@@ -186,7 +186,12 @@ def main():
         validate_selected_providers(data, target.parent.parent / "config.yaml")
     except ValueError as exc:
         p.error(str(exc))
-    target.parent.mkdir(exist_ok=True)
+    try:
+        target.parent.mkdir(exist_ok=True)
+    except FileExistsError:
+        p.error("A non-directory entry occupies the installed Xiaozhi data path.")
+    except OSError:
+        p.error("Cannot create the installed Xiaozhi data directory; check build path permissions.")
     try:
         write_private_config(target, data)
     except FileExistsError:
