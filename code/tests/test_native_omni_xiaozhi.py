@@ -13254,6 +13254,47 @@ async def test_native_look_admits_only_timely_results(native, monkeypatch, sched
         assert facts == [] and not session._context_wakeup.is_set()
 
 
+@pytest.mark.parametrize("scheduled", [True, False])
+@pytest.mark.parametrize("elapsed", [23.999, 24.0, 60.0])
+async def test_native_look_rechecks_elapsed_before_tool_dispatch(
+    native, monkeypatch, scheduled, elapsed,
+):
+    module, _ = native
+    if not scheduled:
+        monkeypatch.setattr(module, "AsyncToolScheduler", None)
+    session = _fleet_read_session(native, "deferred-clock")
+    assert (getattr(session, "_tool_scheduler", None) is not None) is scheduled
+    reads = module._TurnReads(voice=session._voice_turn_generation())
+    wake = 100.0 + elapsed
+    samples = iter([100.0, wake])
+    monkeypatch.setattr(module, "continuous_monotonic", lambda: next(samples, wake))
+    calls = []
+
+    async def call(_conn, route, _payload):
+        calls.append(route)
+        if route == "look":
+            return {
+                "robot_id": session.robot,
+                "source": "authenticated_xiao_camera_and_local_vlm", "answer": "Two mugs.",
+            }
+        return {"robot_id": session.robot, "armed": False, "safety": {"fault": "none"}}
+
+    await _patch_plugins_tools(monkeypatch, call)
+    facts = await session._run_readonly_batch([("look", {"question": "Desk?"}, 0, 0)], reads=reads)
+    if elapsed < 24.0:
+        assert calls == ["look"]
+        assert facts[0]["interpretation_not_proof"] == "Two mugs."
+        return
+    assert calls == [] and facts == [] and not session._context_wakeup.is_set()
+    unavailable, status = await session._run_readonly_batch([("status", {}, 0, 0)], reads=reads)
+    assert calls == ["status"]
+    assert unavailable == {
+        "source": "mac_tool_execution_unavailable", "route": "look",
+        "available": False, "physical_action_verified": False,
+    }
+    assert status["source"] == "wroom_status" and status["armed"] is False
+
+
 async def test_native_late_read_does_not_hide_a_sibling_or_enqueue_a_plan(native, monkeypatch):
     module, _ = native
     session = _fleet_read_session(native, "mixed")
