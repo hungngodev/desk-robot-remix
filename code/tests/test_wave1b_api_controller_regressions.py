@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from desk_robot import conversation as conversation_module
 from desk_robot.api import create_app
 from desk_robot.brain_context import _coordinator_job_cue, active_job_timeline
 from desk_robot.controller import Job
+from desk_robot.vision import SceneChange
 
 
 @pytest.mark.asyncio
@@ -283,6 +286,95 @@ async def group_client(fleet, tokens):
         ) as client,
     ):
         yield client, app.state.runtime.pet
+
+
+async def test_timed_quiet_retires_an_autonomous_reply_after_expiry(
+    group_client, fleet, monkeypatch,
+):
+    client, pet = group_client
+    fleet.fleet_text_sharing_enabled = True
+    fleet.fleet_social_autonomy_enabled = True
+    source, peer = "robot-01", "robot-02"
+    pet.states[source].enabled = pet.states[peer].enabled = True
+    pet.set_voice_monitor_ready(True)
+    conversation = pet.conversation
+    reached, release = asyncio.Event(), asyncio.Event()
+    wall = 1_800_000_000.0
+    monkeypatch.setattr(conversation_module, "time", SimpleNamespace(
+        time=lambda: wall, monotonic=time.monotonic,
+    ))
+
+    async def reply(_history):
+        reached.set()
+        await release.wait()
+        return "I noticed a brass key."
+
+    monkeypatch.setattr(conversation.chat, "reply", reply)
+
+    def social_turn(desc):
+        return pet._speak_social(
+            source, SceneChange("key", desc, 0.99), pet.states[source].generation,
+            offered_at=time.monotonic(), social_peer_id=peer, camera_derived=False,
+            social_peer_generation=pet.states[peer].generation, newer_human_turn=lambda: False,
+            offered_quiet_revision=pet.states[source].quiet_revision,
+            social_peer_quiet_revision=pet.states[peer].quiet_revision,
+        )
+
+    pending = asyncio.create_task(social_turn("An earlier key observation"))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        response = await client.post(f"/v1/pet/{peer}/timed-quiet", json={"duration_s": 1})
+        assert response.status_code == 200 and response.json()["timed_quiet_until"] == wall + 1
+        assert pet.is_quiet(peer) and not pet.is_quiet(source)
+        wall += 2
+        assert not pet.is_quiet(peer)
+        release.set()
+        (old_result,) = await asyncio.wait_for(
+            asyncio.gather(pending, return_exceptions=True), timeout=5,
+        )
+        assert conversation.speaker.spoken == []
+        assert isinstance(old_result, RuntimeError)
+        assert "Group conversation consent revoked" in str(old_result)
+
+        await asyncio.wait_for(social_turn("A fresh key observation"), timeout=5)
+        assert conversation.speaker.spoken == [
+            (source, "I noticed a brass key."), (peer, "I noticed a brass key."),
+        ]
+    finally:
+        release.set()
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+async def test_timed_quiet_revision_changes_only_after_a_persisted_extension(
+    group_client, monkeypatch,
+):
+    _, pet = group_client
+    conversation = pet.conversation
+    robot, peer = "robot-01", "robot-02"
+    monkeypatch.setattr(conversation_module, "time", SimpleNamespace(
+        time=lambda: 1_800_000_000.0, monotonic=time.monotonic,
+    ))
+    state, other = pet.states[robot], pet.states[peer]
+    initial, other_revision = state.quiet_revision, other.quiet_revision
+    expiry = conversation.set_timed_quiet(120, robot_id=robot, event_id="heard-1")
+    assert state.quiet_revision == initial + 1
+    changed_at = state.quiet_changed_at
+    assert conversation.set_timed_quiet(180, robot_id=robot, event_id="heard-1") == expiry
+    assert conversation.set_timed_quiet(30, robot_id=robot, event_id="heard-2") == expiry
+    assert state.quiet_revision == initial + 1 and state.quiet_changed_at == changed_at
+
+    def fail_write(_candidate):
+        raise OSError("synthetic timed quiet storage failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(conversation, "_persist_timed_quiet", fail_write)
+        with pytest.raises(OSError, match="synthetic timed quiet storage failure"):
+            conversation.set_timed_quiet(180, robot_id=robot, event_id="heard-3")
+    assert state.quiet_revision == initial + 1 and state.quiet_changed_at == changed_at
+    assert conversation.set_timed_quiet(180, robot_id=robot, event_id="heard-3") == expiry + 60
+    assert state.quiet_revision == initial + 2 and other.quiet_revision == other_revision
 
 
 @pytest.mark.parametrize("pause_at", ["decision", "send"])
