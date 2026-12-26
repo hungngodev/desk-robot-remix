@@ -9047,6 +9047,75 @@ async def test_proactive_completed_tool_rejoins_native_mac_timeline(
         await pet.close()
 
 
+@pytest.mark.parametrize("structured", [False, True], ids=["reply-only", "structured"])
+@pytest.mark.parametrize("revoke", [False, True], ids=["current", "revoked"])
+async def test_proactive_provider_dispatch_rechecks_memory_grant(
+    fleet, tmp_path, monkeypatch, structured, revoke,
+):
+    from desk_robot.vision_admission import VisionCallAdmission
+
+    fleet.mode = "hardware"
+    fleet.voice_memory_tools_enabled = True
+    ids = [robot.id for robot in fleet.robots]
+    rid = ids[0]
+    memory = MemoryStore(tmp_path, ids)
+    assert memory.remember(
+        rid, "before-provider", "I prefer cobalt blue.", kind="key",
+        source_robot=rid, witnessed=True,
+    )
+    calls = []
+
+    async def reply(history):
+        calls.append(("reply", history))
+        return ""
+
+    async def decide(history, *, tools):
+        calls.append(("decision", history))
+        return {"action": "silence", "text": "", "tool": "none"}
+
+    chat = SimpleNamespace(reply=reply)
+    if structured:
+        chat.proactive_decision = decide
+    speaker = SimulatedSpeaker()
+    pet = PetController(
+        fleet, {}, Conversation(fleet, chat, speaker, memory=memory),
+        memory, KeyScene(),
+    )
+    pet.set_voice_monitor_ready(True)
+    state = pet.states[rid]
+    state.enabled, state.generation = True, 91
+    admission = pet._vision_admission = VisionCallAdmission()
+    start_owned = admission.start
+    admissions = 0
+
+    def start(request):
+        nonlocal admissions
+        admissions += 1
+        task = start_owned(request)
+        if revoke:
+            fleet.voice_memory_tools_enabled = False
+        return task
+
+    monkeypatch.setattr(admission, "start", start)
+    try:
+        await pet._speak(
+            rid, SceneChange("paw_contact", "A paw was touched", 1.0),
+            91, offered_at=time.monotonic(),
+        )
+        assert admissions == 1
+        assert speaker.spoken == []
+        if revoke:
+            assert calls == []
+            assert state.last_initiative_suppression == "model_context_superseded"
+        else:
+            [(mode, history)] = calls
+            assert mode == ("decision" if structured else "reply")
+            assert "I prefer cobalt blue." in history[1]["content"]
+    finally:
+        state.enabled = False
+        await pet.close()
+
+
 @pytest.mark.parametrize("revocation", [
     "private_memory", "live_context", "quiet", "generation",
 ])
