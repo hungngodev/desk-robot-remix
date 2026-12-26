@@ -899,6 +899,49 @@ async def test_proactive_recall_limits_yesterday_to_dated_episodes(
         await pet.close()
 
 
+async def test_proactive_recall_attributes_operator_edited_sensor_text(settings, tokens):
+    app = create_app(settings)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        pet = app.state.runtime.pet
+        robot = settings.robots[0].id
+        edited = SceneChange("touch_tap", "A tap beside the notebook", 0.7)
+        control = SceneChange("touch_tap", "A second tap near the notebook", 0.9)
+        for change in (edited, control):
+            assert await pet._persist_body_observation(robot, change)
+        edited_id = pet._stored_change_event_ids[(robot, id(edited))]
+        control_id = pet._stored_change_event_ids[(robot, id(control))]
+
+        async def rows():
+            receipt = await execute_extended_proactive_tool(
+                pet, robot, "memory_recall", query_hint="notebook",
+            )
+            return {item["event_id"]: item for item in receipt["data"]["memory_recall"]["episodes"]}
+
+        before = await rows()
+        assert set(before) == {edited_id, control_id}
+        assert all(
+            row["provenance"] == "I observed" and row["witnessed"] for row in before.values()
+        )
+        summary = "The notebook tap was the cover closing."
+        response = await client.patch(
+            f"/v1/pet/{robot}/memories/{edited_id}", json={"summary": summary},
+            headers={"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]},
+        )
+        assert response.status_code == 200 and response.json()["corrected"] is True
+
+        after = await rows()
+        assert after == {
+            **before,
+            edited_id: {
+                **before[edited_id], "summary": summary,
+                "provenance": "My observation (operator edit)",
+            },
+        }
+
+
 def test_proactive_recall_respects_speech_requested_by_the_question(
     settings, tokens, monkeypatch,
 ):
