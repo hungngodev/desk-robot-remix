@@ -86,7 +86,7 @@ def test_manual_raw_camera_requires_operator_token(settings, tokens):
         assert calls == ["operator_snapshot"]
 
 
-def test_operator_vision_status_and_look_outcomes(fleet, tokens):
+def test_operator_vision_status_and_look_outcomes(fleet, tokens, monkeypatch):
     """The stream, a direct snapshot, and a useful interpretation are distinct."""
     import asyncio
     from io import BytesIO
@@ -171,6 +171,57 @@ def test_operator_vision_status_and_look_outcomes(fleet, tokens):
             assert body["image_capture_exposure_verified"] is False
             assert body["physical_multimodal_latency_verified"] is False
             assert visual.hub.tool_history[robot][-1][:2] == ("visual_look", receipt)
+
+        visual.hub.discard_video(robot)
+        now = [time.monotonic(), 200.0]
+        awake = SimpleNamespace(monotonic=lambda: now[0], time=time.time)
+        monkeypatch.setattr("desk_robot.multimodal.time", awake)
+        monkeypatch.setattr("desk_robot.api_readonly_context.time", awake)
+        for module in ("multimodal", "sleep_clock"):
+            monkeypatch.setattr(f"desk_robot.{module}.continuous_monotonic", lambda: now[1])
+        tool = {"Authorization": "Bearer " + tokens["DESK_ROBOT_TOOL_TOKEN"]}
+        context = f"/v1/pet/{robot}/interaction-context"
+
+        def read_context():
+            response = client.get(context, headers=tool)
+            assert response.status_code == 200
+            return response.json()
+
+        answer.return_value = "A violet cup."
+        assert look().json()["answer"] == "A violet cup."
+        receipt_at = now[0]
+        now[0] += 0.25
+        visual.hub.remember_tool(robot, "robot_status", "Head status available", now[0])
+        for delta, age_ms in [(0.25, 250), (8.0, 8000), (8.001, None), (60.0, None)]:
+            now[1] = 200.0 + delta
+            body = read_context()
+            tools = {r["kind"]: r for r in body["current_interaction_timeline"]
+                     if r["channel"] == "tool"}
+            recent = {r["kind"]: r for r in visual.hub.recent_tool_context(robot, now[0])}
+            assert tools["robot_status"]["content"] == recent["robot_status"]["summary"] == (
+                "Head status available"
+            )
+            assert "Head status available" in body["model_context"]
+            found = age_ms is not None
+            assert ("visual_look" in tools) == ("visual_look" in recent) == found
+            assert ("A violet cup." in body["model_context"]) == found
+            if found:
+                row, item = tools["visual_look"], recent["visual_look"]
+                assert row["age_ms"] == item["age_ms"] == age_ms
+                assert row["source_at"] == receipt_at
+                assert row["camera_consent_generation"] == fleet.camera_consent_generation
+                assert not any(k.startswith("_") for k in row.keys() | item.keys())
+                assert row["physical_action_verified"] is item["motor_authorized"] is False
+        answer.return_value = "A green notebook."
+        assert look().json()["answer"] == "A green notebook."
+        assert "A green notebook." in read_context()["model_context"]
+        grant = fleet.camera_consent_generation
+        fleet.voice_vision_tools_enabled = False
+        fleet.voice_vision_tools_enabled = True
+        assert fleet.camera_consent_generation == grant + 1
+        body = read_context()
+        assert "A green notebook." not in body["model_context"]
+        assert "Head status available" in body["model_context"]
 
 
 def test_mac_existing_ollama_selects_only_consented_readonly_tools(

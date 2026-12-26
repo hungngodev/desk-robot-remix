@@ -882,6 +882,9 @@ class CameraFrameHub:
             or not isinstance(without_fuel, str) or len(without_fuel) > 2000
         ):
             raise ValueError("Invalid fuel receipt")
+        if (kind == "visual_look" and received_continuous_at is not None
+                and not is_valid_clock_sample(received_continuous_at)):
+            raise ValueError("Invalid visual receipt clock")
         if question is not None and (
             not isinstance(question, str) or "\x00" in question
         ):
@@ -926,17 +929,22 @@ class CameraFrameHub:
                 item_meta["voice_turn_generation"] = voice_turn_generation
             if fuel_age_s is not None:
                 item_meta["_fuel"] = (fuel_age_s, received_continuous_at, without_fuel[:160])
+            if kind == "visual_look" and received_continuous_at is not None:
+                item_meta["_visual_received_continuous_at"] = received_continuous_at
             if item_meta:
                 metadata[(kind, received_at)] = item_meta
 
     def _tool_view(
         self, robot_id: str, kind: str, summary: str, stamp: float, now: float,
     ) -> tuple[str, int, dict] | None:
-        """Use the original fuel sample age in both views; keep timing private."""
-        age = now - stamp
-        if not 0 <= age <= (8 if kind == "visual_look" else 30):
-            return None
+        """Apply receipt freshness in both views without exposing private clocks."""
         meta = self.tool_metadata[robot_id].get((kind, stamp), {}).copy()
+        visual_at = meta.pop("_visual_received_continuous_at", None)
+        age = now - stamp
+        if visual_at is not None:
+            age, _ = validate_elapsed_with_sleep(stamp, visual_at, now_monotonic=now)
+        if age is None or not 0 <= age <= (8 if kind == "visual_look" else 30):
+            return None
         fuel = meta.pop("_fuel", None)
         if fuel is not None:
             spent, continuous, without_fuel = fuel
@@ -3138,6 +3146,7 @@ class MultimodalOrchestrator:
             question=question,
             camera_consent_generation=camera_consent_generation,
             voice_turn_generation=voice_turn_generation,
+            received_continuous_at=completed_cont,
         )
         return {
             "robot_id": robot_id,
