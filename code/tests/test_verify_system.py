@@ -470,36 +470,69 @@ def test_body_cli_interprets_build_path_from_invoking_directory(monkeypatch, tmp
     import json
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(verify.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(verify.tempfile, "tempdir", str(tmp_path))
     monkeypatch.setattr(verify, "source_snapshot", lambda: {
         "sha": "a" * 40, "tracked_clean": True,
         "root_tree_intact": True, "error": None,
     })
-    calls = []
+    calls, builds, existed_after = [], [], []
+    flags = ("-B", "--build", "--test-dir")
 
     def run(argv, *, cwd, **kwargs):
-        calls.append((argv, cwd))
+        flag = flags[len(calls)]
+        build = Path(argv[argv.index(flag) + 1])
+        if build_path == "default":
+            assert build.parent == tmp_path
+            build.mkdir(exist_ok=True)
+        calls.append((build, cwd))
         return verify.subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(verify.subprocess, "run", run)
-    args = ["verify_system.py", "--suite", "body", "--report", "verification.json"]
-    build = tmp_path / "build output" / "profile"
-    if build_path == "default":
-        build = tmp_path / "desk-robot-body-verify"
-    else:
-        value = build.relative_to(tmp_path) if build_path == "relative" else build
-        args.extend(["--build-dir", str(value)])
-    monkeypatch.setattr(verify.sys, "argv", args)
+    requested = tmp_path / "build output" / "profile"
+    if build_path != "default":
+        requested.mkdir(parents=True)
+    for index in range(2):
+        calls.clear()
+        report = tmp_path / f"verification-{index}.json"
+        args = ["verify_system.py", "--suite", "body", "--report", report.name]
+        if build_path != "default":
+            value = requested.relative_to(tmp_path) if build_path == "relative" else requested
+            args.extend(["--build-dir", str(value)])
+        monkeypatch.setattr(verify.sys, "argv", args)
 
-    assert verify.main() == 0
-    assert len(calls) == 3
-    for (argv, cwd), flag in zip(calls, ("-B", "--build", "--test-dir"), strict=True):
-        assert cwd == ROOT
-        assert argv[argv.index(flag) + 1] == str(build)
-    receipt = json.loads((tmp_path / "verification.json").read_text(encoding="utf-8"))
-    assert receipt["source_suite_pass"] is True
-    assert receipt["physical_hardware_verified"] is False
-    assert not build.exists()
+        assert verify.main() == 0
+        actual = calls[0][0]
+        assert calls == [(actual, ROOT)] * 3
+        existed_after.append(actual.exists())
+        if build_path != "default":
+            assert actual == requested
+        builds.append(actual)
+        receipt = json.loads(report.read_text(encoding="utf-8"))
+        assert receipt["source_suite_pass"] is True
+        assert receipt["physical_hardware_verified"] is False
+    assert len(set(builds)) == (2 if build_path == "default" else 1)
+    assert existed_after == [build_path != "default"] * 2
+
+
+def test_body_verification_refuses_unavailable_temporary_build_dir(monkeypatch, tmp_path, capsys):
+    report = tmp_path / "verification.json"
+    monkeypatch.setattr(verify.sys, "argv", [
+        "verify_system.py", "--suite", "body", "--report", str(report),
+    ])
+    monkeypatch.setattr(verify, "source_snapshot", lambda: {})
+
+    def no_temp(**_kwargs):
+        raise OSError("temporary directory unavailable")
+
+    monkeypatch.setattr(verify.tempfile, "TemporaryDirectory", no_temp)
+    monkeypatch.setattr(verify, "run_stages", lambda _: pytest.fail("started verification"))
+    with pytest.raises(SystemExit) as exc:
+        verify.main()
+    assert exc.value.code == 1
+    assert capsys.readouterr().err == (
+        "Cannot create temporary body build directory; use --build-dir.\n"
+    )
+    assert not report.exists()
 
 
 def test_source_snapshot_rejects_unverified_or_dirty_git(monkeypatch):
