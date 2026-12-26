@@ -750,3 +750,88 @@ async def test_continuous_shake_has_one_social_edge_and_no_false_baseline(
     finally:
         state.enabled = False
         await pet.close()
+
+
+@pytest.mark.parametrize("error_type", [None, TimeoutError, RuntimeError])
+async def test_body_poll_keeps_handling_evidence_without_speech_after_failed_cleanup(
+    tmp_path, fleet, monkeypatch, error_type,
+):
+    from desk_robot import attention as attention_module
+    from desk_robot import pet as pet_module
+    from desk_robot.attention import AttentionLedger
+
+    fleet.mode = "hardware"
+    fleet.fleet_text_sharing_enabled = False
+    rid = "robot-01"
+    robot_ids = [robot.id for robot in fleet.robots]
+    memory = MemoryStore(tmp_path, robot_ids)
+    speaker = SimulatedSpeaker()
+    cleanup_error = error_type("speaker release unconfirmed") if error_type else None
+    ownership, offered = [], []
+    now = pet_module.time.monotonic()
+
+    async def on_local_fault(robot_id):
+        ownership.append(("motion-stop", robot_id))
+
+    async def cancel_speech(robot_id):
+        ownership.append(("speech-cancel", robot_id))
+        if cleanup_error is not None:
+            raise cleanup_error
+
+    def packet(acc=(0, 0, 16384), *, bumps=0):
+        return dict(status(acc=acc), robot_id=rid, extras={
+            "mask": 1, "bumps": bumps, "reed_count": 0, "pir_count": 0,
+            "bumper": bool(bumps), "reed": False, "pir": False,
+        })
+
+    async def read_body():
+        nonlocal now
+        now += 0.05
+        return frame
+
+    monkeypatch.setattr(pet_module, "time", SimpleNamespace(
+        monotonic=lambda: now, time=pet_module.time.time,
+    ))
+    monkeypatch.setattr(pet_module, "continuous_monotonic", lambda: now)
+    monkeypatch.setattr(attention_module, "continuous_monotonic", lambda: now)
+    conversation = Conversation(fleet, NoneChat(), speaker, memory=memory)
+    pet = PetController(
+        fleet, {rid: SimpleNamespace(status=read_body)},
+        conversation, memory, NoneVision(), on_local_fault=on_local_fault,
+    )
+    pet.attention = AttentionLedger(robot_ids)
+    pet.attention.begin_topic(rid, "Holding a conversation", now, continuous_at=now)
+    state = pet.states[rid]
+    state.enabled, state.generation = True, 3
+    monkeypatch.setattr(
+        pet, "_consider_speech", lambda _, change, *a, **kw: offered.append(change.kind),
+    )
+    try:
+        for _ in range(8):
+            frame = packet()
+            await pet._touch_from_body(rid, 3)
+        frame = packet((12551, 0, 10531))
+        await pet._touch_from_body(rid, 3)
+        assert memory.recent(rid) == [] and offered == []
+        frame = packet((12551, 0, 10531), bumps=1)
+        with monkeypatch.context() as patch:
+            patch.setattr(pet, "_cancel_speech", cancel_speech)
+            if error_type is None:
+                await pet._touch_from_body(rid, 3)
+            else:
+                with pytest.raises(error_type) as caught:
+                    await pet._touch_from_body(rid, 3)
+                assert caught.value is cleanup_error
+        assert ownership == [("motion-stop", rid), ("speech-cancel", rid)]
+        records = memory.recent(rid)
+        assert {item.kind for item in records} == {"bumper", "handling_tilt"}
+        assert all(item.source_robot == rid and item.witnessed is True for item in records)
+        cue, = pet.attention.timeline(rid, now, now_continuous=now)
+        assert "handling_tilt" in cue["content"] and "bumper" in cue["content"]
+        assert cue["motor_authorized"] is False and speaker.spoken == []
+        assert offered == (["handling_tilt"] if error_type is None else [])
+    finally:
+        try:
+            await pet.close()
+        finally:
+            conversation.memory_admission.close()
