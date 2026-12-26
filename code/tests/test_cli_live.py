@@ -293,18 +293,25 @@ async def test_real_camera_cli_commands_route_to_existing_mac_authorities(
     assert battery["charging_verified"] is False
     assert all("/v1/pet/robot-01/" in item[1] for item in observed)
     settings.voice_vision_tools_enabled = False
-    # Power is real authenticated read-only WROOM telemetry and does NOT
-    # require camera permission; visual questions still do.
+    # Power and situation remain available with the camera off. Visual
+    # questions still require consent.
     assert (await request(args, settings))["gauge_available"] is True
-    assert [item[0] for item in observed] == [
-        "POST", "GET", "GET", "GET", "GET"
+    args.action = "situation"
+    context = await request(args, settings)
+    assert context["current_interaction_timeline"] == [
+        {"channel": "sensor", "kind": "touch_tap"},
     ]
-    assert options == [False] * 5
+    assert context["raw_media_included"] is False
+    assert observed[-1] == ("GET", "/v1/pet/robot-01/interaction-context")
+    assert [item[0] for item in observed] == [
+        "POST", "GET", "GET", "GET", "GET", "GET"
+    ]
+    assert options == [False] * 6
     args.action = "look"
     with pytest.raises(ValueError, match="consent"):
         await request(args, settings)
     # Even the rejected request must not configure a proxy for the bearer.
-    assert options == [False] * 6
+    assert options == [False] * 7
 
 
 @pytest.mark.parametrize(
