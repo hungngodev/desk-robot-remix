@@ -141,3 +141,46 @@ def test_enabled_room_station_no_receipt_reports_unverified_and_exits_2(
     assert payload["health"]["room_station"] == "unverified"
     assert payload["health"]["state"] == "unverified"
     assert payload["health"]["physical_acceptance_pass"] is False
+
+
+@pytest.mark.parametrize(("packet", "confirmed"), [
+    ({"ok": True, "robot_id": "robot-01", "reply": "OK halt"}, True),
+    ({"ok": True, "robot_id": "robot-02", "reply": "OK halt"}, False),
+    ({"ok": True, "reply": "OK halt"}, False),
+    ({"ok": True, "robot_id": "robot-01", "reply": "OK arm"}, False),
+    ({"ok": 1, "robot_id": "robot-01", "reply": "OK halt"}, False),
+    (None, False),
+])
+def test_stop_cli_requires_matching_acknowledgement(
+    packet, confirmed, settings, tokens, tmp_path, monkeypatch, capsys,
+):
+    settings.mode = "hardware"
+    requests = []
+
+    def respond(req):
+        requests.append((req.method, req.url.path))
+        assert req.headers["Authorization"] == "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]
+        return httpx.Response(200, content=json.dumps(packet).encode("utf-8"))
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(cli.httpx, "AsyncClient", lambda **kwargs: original(
+        transport=httpx.MockTransport(respond), **kwargs,
+    ))
+    monkeypatch.setattr(cli, "load_settings", lambda _: settings)
+    monkeypatch.setattr(sys, "argv", [
+        "desk-robot", "--config", str(tmp_path / "robot.toml"), "stop", "robot-01",
+    ])
+    if confirmed:
+        cli.main()
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        assert stopped.value.code == 1
+    output = capsys.readouterr()
+    if confirmed:
+        assert json.loads(output.out) == packet
+        assert output.err == ""
+    else:
+        assert output.out == ""
+        assert output.err == "Coordinator STOP acknowledgement invalid; completion unconfirmed.\n"
+    assert requests == [("POST", "/v1/robots/robot-01/stop")]
