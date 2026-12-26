@@ -407,6 +407,29 @@ def test_malformed_capture_metadata_cannot_supply_a_metric_hint(capture):
     assert result.confirmed_floor_mm is None and result.search_hint_mm is None
 
 
+@pytest.mark.parametrize("bad", [{"receipt_us": None}, {"captured_us": "950000"}])
+def test_malformed_capture_interval_does_not_discard_other_sightings(bad):
+    _, _, seen = fixtures()
+    valid = replace(seen, captured_earliest_us=940_000, captured_latest_us=950_000)
+    invalid = replace(
+        valid, frame_seq=24, seen_at_wall_s=1800000001.1, floor_mm=(330, 440), **bad,
+    )
+
+    missing = resolve([invalid])
+    assert (missing.status, missing.reason) == ("unknown", "no_qualified_observation")
+    assert missing.confirmed_floor_mm is None and missing.search_hint_mm is None
+    assert not missing.arrived and not missing.may_execute
+
+    current = resolve([valid])
+    assert current.status == "current_sighting"
+    assert current.confirmed_floor_mm == valid.floor_mm
+    assert not current.arrived and not current.may_execute
+    assert resolve([invalid, valid]) == current
+    historical = resolve([valid], now_us=1_300_001)
+    assert historical.status == "last_seen"
+    assert resolve([valid, invalid], now_us=1_300_001) == historical
+
+
 def test_pre_request_capture_with_new_receipt_is_historical_only():
     _, _, seen = fixtures()
     result = resolve([replace(seen, captured_us=899_999)])

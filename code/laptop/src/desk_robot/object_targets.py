@@ -170,16 +170,6 @@ def valid_object_evidence(e: object) -> bool:
                 and e.frame_seq is None and e.floor_mm is None
                 and e.projection_qualified is False
                 and e.uncertainty_mm is None)
-    interval_valid = (
-        (e.captured_earliest_us is None and e.captured_latest_us is None)
-        or (
-            type(e.captured_earliest_us) is int
-            and type(e.captured_latest_us) is int
-            and 0 <= e.captured_earliest_us <= e.captured_latest_us <= e.receipt_us
-            and (e.captured_us is None
-                 or e.captured_earliest_us <= e.captured_us <= e.captured_latest_us)
-        )
-    )
     return (e.reported_us is None and type(e.receipt_us) is int and e.receipt_us >= 0
             and (e.captured_us is None or
                  (type(e.captured_us) is int and 0 <= e.captured_us <= e.receipt_us))
@@ -190,7 +180,16 @@ def valid_object_evidence(e: object) -> bool:
                      and e.captured_earliest_continuous_us >= 0
                      and (e.receipt_continuous_us is None
                           or e.captured_earliest_continuous_us <= e.receipt_continuous_us)))
-            and interval_valid
+            and (
+                (e.captured_earliest_us is None and e.captured_latest_us is None)
+                or (
+                    type(e.captured_earliest_us) is int
+                    and type(e.captured_latest_us) is int
+                    and 0 <= e.captured_earliest_us <= e.captured_latest_us <= e.receipt_us
+                    and (e.captured_us is None
+                         or e.captured_earliest_us <= e.captured_us <= e.captured_latest_us)
+                )
+            )
             and type(e.camera_boot) is int and 0 <= e.camera_boot <= 0xFFFFFFFF
             and _identity(e.host_boot_id)
             and type(e.camera_grant) is int and 0 <= e.camera_grant <= 0xFFFFFFFF
