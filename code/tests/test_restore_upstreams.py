@@ -139,11 +139,25 @@ def test_ignored_file_not_overwritten_by_checkout(tmp_path, monkeypatch):
     git(path, "commit", "-qm", "add file")
     pin = git(path, "rev-parse", "HEAD")
     git(path, "checkout", "-q", "HEAD~1")
+    original = git(path, "rev-parse", "HEAD")
     (path / ".git/info/exclude").write_text("local-secret\n")
     (path / "local-secret").write_text("private local data")
     configure(tmp_path, monkeypatch, commit=pin)
     with pytest.raises(subprocess.CalledProcessError):
         restore.main()
+    assert (path / "local-secret").read_text() == "private local data"
+
+    script = tmp_path / "scripts/restore_upstreams.py"
+    script.parent.mkdir()
+    script.write_bytes(Path(restore.__file__).read_bytes())
+    result = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 1 and "Verified " not in result.stdout
+    assert "Traceback" not in result.stderr
+    assert "local-secret" in result.stderr
+    assert "Preserve local files and check the Git error above" in result.stderr
+    assert git(path, "rev-parse", "HEAD") == original
     assert (path / "local-secret").read_text() == "private local data"
 
 
