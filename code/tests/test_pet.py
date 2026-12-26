@@ -10144,9 +10144,8 @@ async def test_comparison_keeps_one_model_slot_until_actual_exit(fleet, monkeypa
 
     def offer(robot_id):
         owner.pet.start(robot_id)
-        now = time.monotonic()
-        for index, frame in enumerate((WHITE, RED, RED)):
-            visual.hub.offer(robot_id, frame, now - .1 + index * .01, source="sensor")
+        for frame in (WHITE, RED, RED):
+            visual.hub.offer(robot_id, frame, time.monotonic(), source="sensor")
 
     try:
         owner.pet.set_voice_monitor_ready(True)
@@ -12299,8 +12298,11 @@ async def test_pet_restart_waits_for_every_pause_cleanup(
     state.task = asyncio.create_task(asyncio.sleep(3600))
     entered = [asyncio.Event(), asyncio.Event()]
     release = [asyncio.Event(), asyncio.Event()]
-    discarded = []
-    pet.multimodal = SimpleNamespace(hub=SimpleNamespace(discard_video=discarded.append))
+    discarded, observation_begins = [], []
+    pet.multimodal = SimpleNamespace(hub=SimpleNamespace(
+        discard_video=discarded.append,
+        begin_pet_observation=lambda rid, stamp: observation_begins.append((rid, stamp)),
+    ))
     calls = 0
 
     async def cancel_speech(_robot_id):
@@ -12340,7 +12342,8 @@ async def test_pet_restart_waits_for_every_pause_cleanup(
                 await asyncio.wait_for(pauses[1], timeout=1)
             assert not state.enabled
             assert pet.start(robot_id)["enabled"]
-            assert discarded == [robot_id, robot_id, robot_id]
+            assert discarded == [robot_id, robot_id]
+            assert len(observation_begins) == 1 and observation_begins[0][0] == robot_id
         finally:
             for event in release:
                 event.set()

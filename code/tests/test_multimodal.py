@@ -2704,6 +2704,61 @@ async def test_unavailable_visual_model_retires_prior_sighting_and_reaches_brain
         await visual.close()
 
 
+async def test_automatic_camera_context_uses_oldest_input_not_completion(monkeypatch):
+    from desk_robot import multimodal, sleep_clock
+
+    now, rid = 101.0, "robot-01"
+    monkeypatch.setattr(multimodal, "time", SimpleNamespace(monotonic=lambda: now))
+    for module in (multimodal, sleep_clock):
+        monkeypatch.setattr(module, "continuous_monotonic", lambda: now)
+    service = MultimodalOrchestrator(
+        config(), {rid: Head(), "robot-02": Head()}, Vision(), asyncio.Lock(),
+    )
+    hub = service.hub
+
+    def ordinary():
+        return hub.interaction_timeline_with_room_stamp(rid, now)[0]
+
+    def automatic():
+        return hub.automatic_interaction_timeline_with_room_stamp(rid, now)[0]
+
+    def visual_rows(timeline):
+        return [row for row in timeline if row["kind"] == "visual_look"]
+
+    try:
+        hub.remember_tool(rid, "robot_status", "Independent status.", 100.0)
+        hub.remember_tool(rid, "visual_look", "Unstamped guess.", 100.0)
+        assert automatic() == ordinary()
+        hub.begin_pet_observation(rid, 100.25)
+        assert not visual_rows(automatic())
+        assert visual_rows(ordinary())[0]["content"] == "Unstamped guess."
+        assert any(row["content"] == "Independent status." for row in automatic())
+        old, fresh = [
+            CameraEvidence(image(), stamp, 0.0, "voice_question", received_continuous_at=stamp)
+            for stamp in (100.125, 100.5)
+        ]
+        service._publish_look(
+            rid, "Two frames show the desk.", [old, fresh], 100.75, {"visual_answers": 0},
+            completed_continuous_at=100.75,
+        )
+        (public,) = visual_rows(ordinary())
+        assert public["content"] == "Two frames show the desk." and public["source_at"] == 100.75
+        assert all("oldest_camera_frame_at" not in key for key in public)
+        assert not visual_rows(automatic())
+
+        service._publish_look(
+            rid, "Fresh image only.", [fresh], 100.875, {"visual_answers": 0},
+            completed_continuous_at=100.875,
+        )
+        assert visual_rows(automatic()) == visual_rows(ordinary())
+        assert visual_rows(automatic())[0]["content"] == "Fresh image only."
+        hub.remember_tool(rid, "visual_look", "observation_unavailable", now)
+        assert visual_rows(automatic()) == visual_rows(ordinary())
+        assert visual_rows(automatic())[0]["content"] == "observation_unavailable"
+    finally:
+        await service.close()
+
+
 def test_readonly_tool_context_rejects_untrusted_shapes():
     hub = CameraFrameHub(["robot-01", "robot-02"])
     for kind, summary, when in (

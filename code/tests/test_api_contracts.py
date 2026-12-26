@@ -123,6 +123,119 @@ async def test_operator_camera_preview_deadline_rejects_late_jpeg(settings, monk
 
 # --- Merged from test_api_ingress_auth_contract.py ---
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["none", "start", "revoke"])
+async def test_pet_start_preserves_an_admitted_explicit_look(settings, tokens, monkeypatch, change):
+    from io import BytesIO
+
+    from desk_robot import multimodal
+    from desk_robot.conversation import Conversation
+    from desk_robot.memory import MemoryStore
+    from desk_robot.pet import PetController
+    from desk_robot.simulator import SimulatedSpeaker
+    from PIL import Image
+
+    settings.mode = "hardware"
+    settings.vision_model = "local-test"
+    settings.voice_vision_tools_enabled = True
+    ids = [robot.id for robot in settings.robots]
+    rid = ids[0]
+    path = f"/v1/pet/{rid}"
+    monkeypatch.setattr(
+        multimodal, "time",
+        SimpleNamespace(monotonic=lambda: 100.0, time=lambda: 1_700_000_000.0),
+    )
+    monkeypatch.setattr(multimodal, "continuous_monotonic", lambda: 100.0)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    question = "What is in front of you?"
+    answer = "A blue notebook is visible."
+    image = BytesIO()
+    Image.new("RGB", (160, 120), "gray").save(image, "JPEG")
+    jpeg = image.getvalue()
+
+    class Head:
+        _last_camera = (7, 1, 1000)
+
+        async def snapshot_receipt(self):
+            return jpeg, 100.0, self._last_camera
+
+    class Scene:
+        async def answer(self, asked, images):
+            assert asked == question and images
+            entered.set()
+            await release.wait()
+            return answer
+
+    heads = {robot_id: Head() for robot_id in ids}
+    memory = MemoryStore(settings.memory_dir, ids)
+    conversation = Conversation(settings, None, SimulatedSpeaker(), memory=memory)
+    scene = Scene()
+    pet = PetController(settings, heads, conversation, memory, scene)
+    visual = multimodal.MultimodalOrchestrator(settings, heads, scene, pet._vision_lock)
+    pet.multimodal = visual
+    monkeypatch.setattr(visual, "stream_owns_camera", lambda _rid: True)
+    visual.begin_direct_vision = pet.begin_direct_vision
+    visual.end_direct_vision = pet.end_direct_vision
+
+    async def noop():
+        pass
+
+    async def close():
+        try:
+            await pet.close()
+        finally:
+            try:
+                await visual.close()
+            finally:
+                conversation.memory_admission.close()
+
+    owner = SimpleNamespace(
+        coordinator=SimpleNamespace(robot=settings.robot),
+        pet=pet, multimodal=visual, start=noop, close=close,
+    )
+    app = create_app(settings, runtime=owner)
+    auth = {"Authorization": "Bearer " + tokens["DESK_ROBOT_API_TOKEN"]}
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=auth,
+        ) as client:
+            pending = asyncio.create_task(client.post(f"{path}/look", json={"question": question}))
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=10)
+                assert not pet.states[rid].enabled
+                assert pet._direct_vision_requests == 1
+                grant = settings.camera_consent_generation
+                generation = visual.hub._generation[rid]
+                if change == "start":
+                    started = await client.post(f"{path}/start")
+                    assert started.status_code == 200, started.text
+                    assert started.json()["enabled"] is True
+                    assert settings.camera_consent_generation == grant
+                    assert not pending.done()
+                elif change == "revoke":
+                    settings.voice_vision_tools_enabled = False
+                    assert settings.camera_consent_generation != grant
+                release.set()
+                result = await asyncio.wait_for(pending, timeout=10)
+                if change == "revoke":
+                    assert result.status_code == 409, result.text
+                    assert result.json() == {"error": "Camera consent revoked during visual query"}
+                    assert not visual.hub.tool_history[rid]
+                else:
+                    assert result.status_code == 200, result.text
+                    body = result.json()
+                    assert body["answer"] == answer and body["frames_used"] == 1
+                    assert body["motor_authorized"] is body["charging_authorized"] is False
+                    assert visual.hub._generation[rid] == generation
+                assert not pet._direct_vision_requests
+            finally:
+                release.set()
+                if not pending.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+
 @pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
 @pytest.mark.parametrize("authorization", [None, b"Bearer invalid-token", b"Basic operator-token"])
 def test_rejected_credentials_never_read_body_or_dispatch(method, authorization):
